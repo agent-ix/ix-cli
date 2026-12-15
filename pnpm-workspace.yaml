@@ -5,7 +5,7 @@ packages:
 minimumReleaseAge: 14400
 minimumReleaseAgeExclude:
   - "@agent-ix/*"
-  # Security patch needed sooner than the 4h soak: 5.0.8 fixes the high
+  # Security patch needed sooner than the soak: 5.0.12 fixes the
   # brace-expansion DoS advisories reaching us through @oclif/core.
   - "brace-expansion"
 
