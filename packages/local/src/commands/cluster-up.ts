@@ -7,6 +7,7 @@ import type { IxConfig, ClusterConfig } from "../config.js";
 import type { Deployable } from "../discovery.js";
 import { runInitCluster } from "./init-cluster.js";
 import { runImageModeUp } from "./up-image.js";
+import { loadSiteValues } from "../site-values.js";
 import { loadRegistry, findDeployable } from "../registry.js";
 import { resolveGhcrToken } from "../credentials.js";
 
@@ -87,8 +88,13 @@ export async function runClusterUp(
     return;
   }
 
+  // FR-046-AC-6: read every site values file before the first install.
+  const siteValues = deploySet.map((d) => loadSiteValues(d.name));
+
   // Each runImageModeUp call frames its own display (PhaseTable or Listr).
   for (let i = 0; i < deploySet.length; i++) {
-    await runImageModeUp(deploySet[i], config, null, undefined, {});
+    await runImageModeUp(deploySet[i], config, null, undefined, {
+      siteValues: siteValues[i],
+    });
   }
 }

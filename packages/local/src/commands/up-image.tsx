@@ -42,7 +42,10 @@ export async function runImageModeUp(
 ): Promise<void> {
   const header = `ix local up · ${deployable.name}`;
   // Read before any pull or install so a bad file fails the run early.
-  const siteValues = loadSiteValues(deployable.name);
+  const siteValues =
+    opts.siteValues !== undefined
+      ? opts.siteValues
+      : loadSiteValues(deployable.name);
   const siteValuesFile = siteValues?.path ?? null;
   const preflight = (
     <>
@@ -52,6 +55,9 @@ export async function runImageModeUp(
       <FlowLine>{`${colors.dim(
         deployable.role === "app" ? "Starting App:" : "Starting Service:",
       )} ${blue(deployable.name)}`}</FlowLine>
+      {siteValues && (
+        <FlowLine>{`${colors.dim("Site values:")} ${blue(siteValues.path)}`}</FlowLine>
+      )}
     </>
   );
 

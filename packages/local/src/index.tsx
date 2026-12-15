@@ -20,6 +20,7 @@ import path from "node:path";
 import os from "node:os";
 import { loadConfig } from "./config.js";
 import { runImageModeUp } from "./commands/up-image.js";
+import { loadSiteValues } from "./site-values.js";
 import { runSourceModeUp } from "./commands/up-source.js";
 import {
   loadRegistry,
@@ -298,6 +299,11 @@ export async function runUp(
   }
   const config = loadConfig();
   await ensureCertOrLog(config);
+  // FR-046-AC-6: every requested name's site values file is read before the
+  // first install, so a bad file for a later name fails the whole run first.
+  const siteValues = new Map(
+    services.map((svc) => [svc, loadSiteValues(svc)] as const),
+  );
   const registry = await loadRegistryForCommand(config);
   for (const svc of services) {
     const deployable = findDeployable(registry, svc);
@@ -335,6 +341,7 @@ export async function runUp(
       {
         continueOnError: opts.continueOnError,
         namespaceOverride: opts.namespace,
+        siteValues: siteValues.get(svc) ?? null,
       },
     );
   }

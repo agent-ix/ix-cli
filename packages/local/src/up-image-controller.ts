@@ -37,7 +37,7 @@ import {
   type HookStatus,
 } from "./rollout.js";
 import { AppInstallRows } from "./app-row-state.js";
-import { siteValuesArgs } from "./site-values.js";
+import { siteValuesArgs, type SiteValues } from "./site-values.js";
 
 export interface ChildInstall {
   name: string;
@@ -49,6 +49,13 @@ export interface ChildInstall {
 export interface UpImageOptions {
   continueOnError?: boolean;
   namespaceOverride?: string;
+  /**
+   * Site values already loaded for this deployable (null = none exists).
+   * Callers that install several deployables load every file first so a bad
+   * file fails the run before the first install; when omitted, the
+   * deployable's file is loaded on entry.
+   */
+  siteValues?: SiteValues | null;
 }
 
 interface RawDependency {

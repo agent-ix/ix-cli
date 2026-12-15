@@ -67,6 +67,12 @@ keep precedence over the site file. The `-f` arguments are emitted before the
   fails `ix local up` before any chart pull, secret application or install,
   with an error that names the file.
 
+### Several names and cluster bring-up
+
+`ix local up <a> <b>` and `ix local cluster up` read the site values file of
+every deployable they will install before the first one is installed, so an
+invalid file for any of them fails the run before any pull or install.
+
 ### Output
 
 When a file is applied, the `ix local up` output states the file path in one
@@ -86,7 +92,7 @@ is present the line is absent.
 | FR-046-AC-1 | The site values file path for app `<app>` is `values.d/<app>.yaml` under the ix config root that also holds `config.d/local.yaml`, honoring `XDG_CONFIG_HOME`. | Test |
 | FR-046-AC-2 | In image mode for an umbrella app with a site values file, the single `helm upgrade --install` carries `-f <file>` before every `--set` and `--set-string` argument. | Test |
 | FR-046-AC-3 | In image mode for a single service with a site values file, its `helm upgrade --install` carries `-f <file>` before every `--set` and `--set-string` argument. | Test |
-| FR-046-AC-4 | In source mode for an app, each child release's values files end with a generated file holding the site file's `global` key plus the child's key, after the repo overlay slice; a child absent from the file and without `global` receives none. | Test |
+| FR-046-AC-4 | In source mode for an app, each child release's values files end with a generated file holding the site file's `global` key plus the mapping under the key named after the child, after the repo overlay slice; a child absent from the file and without `global` receives none. | Test |
 | FR-046-AC-5 | With no site values file, the Helm arguments in image and source mode are identical to those emitted without this requirement. | Test |
 | FR-046-AC-6 | A site values file that is unreadable, invalid YAML, or not a mapping makes `ix local up` fail before any pull, secret application or install, and the error names the file. | Test |
 | FR-046-AC-7 | When a site values file is applied, the `ix local up` output contains one line `Site values: <path>`; with no file the line is absent. | Test |
@@ -102,7 +108,7 @@ is present the line is absent.
   `--set-string` argument.
 - **FR-046-AC-4**: In source mode for an app, each child release's values
   files end with a generated file holding the site file's `global` key plus
-  the child's key, after the repo overlay slice; a child absent from the file
+  the mapping under the key named after the child, after the repo overlay slice; a child absent from the file
   and without `global` receives none.
 - **FR-046-AC-5**: With no site values file, the Helm arguments in image and
   source mode are identical to those emitted without this requirement.
