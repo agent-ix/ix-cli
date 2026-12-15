@@ -29,6 +29,7 @@ import {
 import { ensureNamespace } from "./namespaces.js";
 import { PhaseRows, createPhaseRows } from "./phase-rows.js";
 import { waitForRollout } from "./rollout.js";
+import { loadSiteValues, type SiteValues } from "./site-values.js";
 import { restartReleaseWorkloads } from "./workload-restart.js";
 
 /**
@@ -231,6 +232,20 @@ function buildAppChildOverrideFile(
   childName: string,
 ): string | null {
   const parsed = (readYamlFile(appValuesPath) as Record<string, unknown>) ?? {};
+  return writeChildSlice(tmpDir, parsed, childName, `${childName}.values.yaml`);
+}
+
+/**
+ * Write the slice of an umbrella-shaped mapping that one child release
+ * receives: the top-level `global` key plus the mapping under the child's
+ * name. Returns null when the mapping holds neither.
+ */
+function writeChildSlice(
+  tmpDir: string,
+  parsed: Record<string, unknown>,
+  childName: string,
+  fileName: string,
+): string | null {
   const child = parsed[childName];
   const hasChild = child != null && typeof child === "object";
   const hasGlobal = parsed.global !== undefined;
@@ -241,7 +256,7 @@ function buildAppChildOverrideFile(
     ...(hasGlobal ? { global: parsed.global } : {}),
     ...(hasChild ? (child as Record<string, unknown>) : {}),
   };
-  const filePath = path.join(tmpDir, `${childName}.values.yaml`);
+  const filePath = path.join(tmpDir, fileName);
   fs.writeFileSync(filePath, stringifyYaml(generated), "utf-8");
   return filePath;
 }
@@ -251,6 +266,7 @@ function resolveAppInstalls(
   devDir: string,
   tmpDir: string,
   opts: UpFilterOptions,
+  siteValues: SiteValues | null,
 ): { appRepoDir: string; installs: LocalInstall[] } {
   const repoDir = path.join(devDir, appName);
   const chartPath = path.join(repoDir, "helm", appName);
@@ -278,11 +294,23 @@ function resolveAppInstalls(
           appValuesPath,
           depName,
         );
+        // FR-046-AC-4: the site slice follows the repo overlay slice so
+        // the operator's values win.
+        const siteFile = siteValues
+          ? writeChildSlice(
+              tmpDir,
+              siteValues.values,
+              depName,
+              `${depName}.site-values.yaml`,
+            )
+          : null;
         return {
           ...serviceInstall,
-          valuesFiles: overrideFile
-            ? [...serviceInstall.valuesFiles, overrideFile]
-            : serviceInstall.valuesFiles,
+          valuesFiles: [
+            ...serviceInstall.valuesFiles,
+            ...(overrideFile ? [overrideFile] : []),
+            ...(siteFile ? [siteFile] : []),
+          ],
         };
       })
       .filter((install): install is LocalInstall => install !== null),
@@ -294,10 +322,11 @@ function resolveLocalInstalls(
   devDir: string,
   tmpDir: string,
   opts: UpFilterOptions,
+  siteValues: SiteValues | null,
 ): { secretRepoDirs: string[]; installs: LocalInstall[] } {
   const appChartPath = path.join(devDir, name, "helm", name, "Chart.yaml");
   if (fs.existsSync(appChartPath)) {
-    const app = resolveAppInstalls(name, devDir, tmpDir, opts);
+    const app = resolveAppInstalls(name, devDir, tmpDir, opts, siteValues);
     return {
       secretRepoDirs: [
         app.appRepoDir,
@@ -306,7 +335,11 @@ function resolveLocalInstalls(
       installs: app.installs,
     };
   }
-  const install = resolveServiceInstall(name, devDir);
+  const resolved = resolveServiceInstall(name, devDir);
+  // A single service receives the site file unchanged (FR-046).
+  const install = siteValues
+    ? { ...resolved, valuesFiles: [...resolved.valuesFiles, siteValues.path] }
+    : resolved;
   if (!matchesTagFilters(install.tags, opts)) {
     return { secretRepoDirs: [install.secretContractDir], installs: [] };
   }
@@ -363,6 +396,8 @@ export interface SourceModePlan {
   >[];
   requiresRegistryAuth: boolean;
   imageTag: string;
+  /** Site values files applied to this run, one per requested name that has one. */
+  siteValuesFiles: string[];
   tmpDir: string;
   dispose: () => void;
 }
@@ -375,10 +410,12 @@ export async function planSourceModeUp(
   opts: UpFilterOptions,
 ): Promise<SourceModePlan> {
   const imageTag = tagOverride ?? config.imageTag;
+  // Read before any build, secret or install so a bad file fails early.
+  const siteValues = services.map((service) => loadSiteValues(service));
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ix-local-source-"));
   try {
-    const plans = services.map((service) =>
-      resolveLocalInstalls(service, devDir, tmpDir, opts),
+    const plans = services.map((service, i) =>
+      resolveLocalInstalls(service, devDir, tmpDir, opts, siteValues[i]),
     );
     const rawInstalls = plans.flatMap((plan) => plan.installs);
     const override = opts.namespaceOverride?.trim();
@@ -410,6 +447,7 @@ export async function planSourceModeUp(
       secretContracts,
       requiresRegistryAuth,
       imageTag,
+      siteValuesFiles: siteValues.flatMap((v) => (v ? [v.path] : [])),
       tmpDir,
       dispose: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
     };

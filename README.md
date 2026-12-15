@@ -22,6 +22,12 @@ For the full usage guide — authoring walkthroughs, command reference,
 end-to-end example, concepts, and the `WorkflowPlugin` contract — see
 the [ix-agent-skills README](../ix-agent-skills/README.md).
 
+## Site values
+
+`ix local up <app>` applies an optional operator-owned values file from
+`values.d/<app>.yaml` in the ix config directory. See
+[docs/site-values.md](docs/site-values.md).
+
 ## Local auth
 
 `ix local auth` manages the identity service on your local `ix-local`

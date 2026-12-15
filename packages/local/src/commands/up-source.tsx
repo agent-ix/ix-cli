@@ -46,6 +46,11 @@ export async function runSourceModeUp(
           <FlowLine>{`${colors.dim(
             plan.installs.length > 1 ? "Starting App:" : "Starting Service:",
           )} ${blue(services.join(", "))}`}</FlowLine>
+          {plan.siteValuesFiles.map((file) => (
+            <FlowLine key={file}>{`${colors.dim("Site values:")} ${blue(
+              file,
+            )}`}</FlowLine>
+          ))}
         </>
       ),
       initialServices: initialSourceRows(plan.installs),

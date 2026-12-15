@@ -37,6 +37,7 @@ import {
   type HookStatus,
 } from "./rollout.js";
 import { AppInstallRows } from "./app-row-state.js";
+import { siteValuesArgs } from "./site-values.js";
 
 export interface ChildInstall {
   name: string;
@@ -157,10 +158,11 @@ function parseHookFailureMessage(
   return null;
 }
 
-function buildHelmInstallArgs(
+export function buildHelmInstallArgs(
   install: ChildInstall,
   config: IxConfig,
   imageTagOverride: string | null,
+  siteValuesFile: string | null,
 ): string[] {
   const args = [
     "upgrade",
@@ -174,6 +176,8 @@ function buildHelmInstallArgs(
     "--create-namespace",
     "--take-ownership",
   ];
+  // FR-046-AC-3: `-f` precedes every `--set`, which Helm applies last.
+  args.push(...siteValuesArgs(siteValuesFile));
   args.push(...buildGlobalSetArgs(config));
   // Single-service release: tunnel toggle, when present, applies at
   // top-level (entryKey=null). buildTunnelSetArgs returns [] when the
@@ -197,7 +201,7 @@ function shouldForceImagePull(imageTagOverride: string | null): boolean {
   return imageTagOverride === null || imageTagOverride === "latest";
 }
 
-function buildUmbrellaInstallArgs(
+export function buildUmbrellaInstallArgs(
   releaseName: string,
   tgzPath: string,
   namespace: string,
@@ -205,6 +209,7 @@ function buildUmbrellaInstallArgs(
   imageTagOverride: string | null,
   childInstalls: ChildInstall[],
   entryKey: string | null,
+  siteValuesFile: string | null,
 ): string[] {
   const args = [
     "upgrade",
@@ -216,6 +221,8 @@ function buildUmbrellaInstallArgs(
     "--create-namespace",
     "--take-ownership",
   ];
+  // FR-046-AC-2: `-f` precedes every `--set`, which Helm applies last.
+  args.push(...siteValuesArgs(siteValuesFile));
   args.push(...buildGlobalSetArgs(config));
   // Umbrella release: tunnel toggle (when intent is recorded) goes on
   // the entry subchart only — non-entry subcharts stay LAN-scoped per
@@ -328,6 +335,8 @@ export function initialImageRows(
 export interface SingleServicePipelineOptions {
   install: ChildInstall;
   deployable: Deployable;
+  /** Site values file applied with `-f`, or null when none exists. */
+  siteValuesFile: string | null;
   config: IxConfig;
   tagOverride: string | null;
   opts: UpImageOptions;
@@ -355,6 +364,7 @@ export async function runSingleServicePipeline(
   {
     install,
     deployable,
+    siteValuesFile,
     config,
     tagOverride,
     opts,
@@ -424,6 +434,7 @@ export async function runSingleServicePipeline(
         { ...install, chartRef },
         config,
         tagOverride,
+        siteValuesFile,
       );
       await execa("helm", args, { all: true });
       rows.setPhase(install.name, "install", "done");
@@ -465,6 +476,8 @@ export async function runSingleServicePipeline(
 
 interface AppInstallPipelineOptions {
   deployable: Deployable;
+  /** Site values file applied with `-f`, or null when none exists. */
+  siteValuesFile: string | null;
   installs: ChildInstall[];
   config: IxConfig;
   tagOverride: string | null;
@@ -474,6 +487,7 @@ interface AppInstallPipelineOptions {
 
 export async function runAppInstallPipeline({
   deployable,
+  siteValuesFile,
   installs,
   config,
   tagOverride,
@@ -589,6 +603,7 @@ export async function runAppInstallPipeline({
         tagOverride,
         installs,
         deployable.role === "app" ? (deployable.entry ?? null) : null,
+        siteValuesFile,
       );
       const hookFailureRef: { current: HookStatus | null } = { current: null };
       const subprocess = execa("helm", args, { all: true });
