@@ -11,6 +11,7 @@ import type { Deployable } from "../discovery.js";
 import { PHASES, PHASE_LABELS, type Phase } from "../phases.js";
 import { renderPhaseTableRun } from "../phase-table-runner.js";
 import { AppInstallRows } from "../app-row-state.js";
+import { loadSiteValues } from "../site-values.js";
 import {
   appRowServices,
   defaultExpandApp,
@@ -40,6 +41,12 @@ export async function runImageModeUp(
   opts: UpImageOptions = {},
 ): Promise<void> {
   const header = `ix local up · ${deployable.name}`;
+  // Read before any pull or install so a bad file fails the run early.
+  const siteValues =
+    opts.siteValues !== undefined
+      ? opts.siteValues
+      : loadSiteValues(deployable.name);
+  const siteValuesFile = siteValues?.path ?? null;
   const preflight = (
     <>
       <FlowLine>{`${colors.dim("Loading Helm charts from")} ${blue(
@@ -48,6 +55,9 @@ export async function runImageModeUp(
       <FlowLine>{`${colors.dim(
         deployable.role === "app" ? "Starting App:" : "Starting Service:",
       )} ${blue(deployable.name)}`}</FlowLine>
+      {siteValues && (
+        <FlowLine>{`${colors.dim("Site values:")} ${blue(siteValues.path)}`}</FlowLine>
+      )}
     </>
   );
 
@@ -71,7 +81,14 @@ export async function runImageModeUp(
       if (plan.mode === "service") {
         emit(initialImageRows([plan.install]));
         return runSingleServicePipeline(
-          { install: plan.install, deployable, config, tagOverride, opts },
+          {
+            install: plan.install,
+            deployable,
+            siteValuesFile,
+            config,
+            tagOverride,
+            opts,
+          },
           emit,
         );
       }
@@ -79,6 +96,7 @@ export async function runImageModeUp(
       const appRows = new AppInstallRows(appRowServices(plan.installs), emit);
       return runAppInstallPipeline({
         deployable,
+        siteValuesFile,
         installs: plan.installs,
         config,
         tagOverride,

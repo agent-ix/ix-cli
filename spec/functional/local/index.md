@@ -32,4 +32,5 @@ description: "Index of artifacts in this directory."
 * [FR-043: ix local auth create-user — One-shot user creation](./FR-043-auth-create-user.md)
 * [FR-044: ix local auth kubeconfig issue — Emit operator-scoped kubeconfig](./FR-044-auth-kubeconfig-issue.md)
 * [FR-045: ix local auth kubeconfig rotate — Invalidate and reissue SA token](./FR-045-auth-kubeconfig-rotate.md)
+* [FR-046: Operator Site Values — Optional Per-App Values File Applied by ix local up](./FR-046-site-values-per-app.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

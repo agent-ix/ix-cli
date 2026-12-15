@@ -64,6 +64,7 @@ describe("runSourceModePipeline", () => {
       ],
       requiresRegistryAuth: false,
       imageTag: "latest",
+      siteValuesFiles: [],
       tmpDir: "/tmp/ix-local-source-test",
       dispose: vi.fn(),
     };
