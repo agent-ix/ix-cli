@@ -32,12 +32,12 @@ For a single service, write the values of that service's chart.
 
 ## How it is applied
 
-| Mode | Applied as |
-|---|---|
-| Image, app | `-f <file>` on the single umbrella install |
-| Image, single service | `-f <file>` on that service's install |
-| Source, app | Each child release receives `global` plus the key named after the child, after the repo's own profile overlay, so your values win |
-| Source, single service | `-f <file>` after the chart's own values |
+| Mode                   | Applied as                                                                                                                        |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Image, app             | `-f <file>` on the single umbrella install                                                                                        |
+| Image, single service  | `-f <file>` on that service's install                                                                                             |
+| Source, app            | Each child release receives `global` plus the key named after the child, after the repo's own profile overlay, so your values win |
+| Source, single service | `-f <file>` after the chart's own values                                                                                          |
 
 Values `ix` sets from `ix config` (domains, tunnel, host mounts, image tag)
 are passed with `--set` and always win over the file.
