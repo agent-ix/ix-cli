@@ -1,5 +1,7 @@
 # ix-cli
 
+See `CLAUDE.md` for repository-wide engineering contracts and structure.
+
 ## Commands
 
 ```bash

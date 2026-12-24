@@ -10,3 +10,7 @@ description: "Requirements for the Rust IX host."
 
 * [FR-047 Rust IX host contract](./FR-047-rust-host-contract.md)
 * [FR-049 Rust IX host dispatch lifecycle](./FR-049-host-dispatch-lifecycle.md)
+* [FR-050 IX composition and build topology](./FR-050-composition-and-build.md)
+* [FR-051 Invocation settings, credentials and observation](./FR-051-settings-credentials-and-observability.md)
+* [FR-052 Module discovery and host integration](./FR-052-module-contribution-integration.md)
+* [FR-057 Native candidates, update ownership and parity evidence](./FR-057-distribution-update-and-parity.md)

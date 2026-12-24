@@ -1,0 +1,39 @@
+---
+id: FR-054
+title: "Deployment discovery, planning and execution"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-031"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-046"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-052"
+    type: requires
+---
+
+## Description
+
+The local deployment controller shall normalize discovered inputs into a validated plan before performing cluster changes.
+
+## Behavior
+
+An OCI entry, source checkout or admitted marketplace server becomes a typed deployable, carrying origin, immutable chart or source revision, declared namespace, tags, and service or umbrella role. A marketplace server or profile reaches the explicit deployment action through the typed contribution reference and matching `ReceiptLease` from FR-052. Preserve the receipt, installation scope and activation through plan and apply. At apply, obtain current authorization before starting work for the pinned contribution. A stale or wrong-scope plan fails before credential lookup and Helm mutation. Honor the legacy GHCR annotation rules, refresh and TTL. Select by qualified source when names collide. Offline mode uses trusted cached metadata and verified local artifacts. Snapshot the selected cluster and derive release keys before resolving credentials or invoking Helm.
+
+Planning validates source paths, dependencies, site values, tag filters, namespace overrides, chart contracts and tunnel overlays. Build an ordered plan from the selected defaults, profile, chart values, operator YAML and command options using baseline precedence. Explicit settings win over contributed defaults. Plan, diff and dry-run end before mutating state. For image-mode umbrella deployment invoke one Helm install and observe child workloads. For standalone and source-mode services preserve the configured dependencies, bounded concurrency and existing refresh rules. Scope materialized chart secrets and GHCR pull credentials to required namespaces. Release- and workload-level transitions feed progress and a complete partial-failure report.
+
+`local up` and `local refresh` retain canonical targeting and changed output. `local halt` selects existing releases, honors confirmation and source mode, and supports halt-all without deleting the cluster. Retry observes actual release and workload states and applies remaining actions. It does not infer a rollback from an incomplete progress report.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-054-AC-1 | OCI and admitted marketplace entries produce the same plan model for equivalent inputs. TTL, explicit refresh, collision and offline cache-miss fixtures preserve source and namespace identity. | bdd-spec-by-example |
+| FR-054-AC-2 | Plan, diff and dry-run show deterministic actions. Invalid site values, dependency cycles or missing offline artifacts result in zero mutating calls. Explicit namespace, tag and values inputs take precedence at the documented stage. A stale or wrong-scope marketplace contribution fails before credential lookup or Helm mutation. | bdd-spec-by-example |
+| FR-054-AC-3 | An image umbrella uses one Helm install, scoped registry and chart credentials, and per-workload readiness. Source mode preserves its refresh/restart behavior. A failed service reports partial results under the baseline policy and retry reuses successful releases. | fault-injection |
+| FR-054-AC-4 | `up`, `down` and `list` produce the same results and effects as their canonical routes. Halt-all removes the selected releases without deleting the cluster. Refresh surfaces the changed set. | bdd-spec-by-example |
+
+## Dependencies
+
+- [Source refresh](./FR-030-up-refresh.md), [umbrella installs](./FR-031-umbrella-install.md), [registry credentials](./FR-032-ghcr-creds-autoprovision.md), [chart secrets](./FR-033-image-mode-secrets-from-chart.md)
+- [Refresh output](./FR-034-refresh-changed-output.md), [halt all](./FR-035-halt-all-image-mode.md), [site values](./FR-046-site-values-per-app.md)
+- [Verified marketplace contribution handoff](../host/FR-052-module-contribution-integration.md)
