@@ -314,7 +314,7 @@ fn email() -> Arg {
 }
 
 fn tenant() -> Arg {
-    required("tenant", "TENANT")
+    option("tenant").required(true)
 }
 
 fn services() -> Arg {

@@ -51,6 +51,7 @@ fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
 #[trace("FR-047-AC-1", "FR-047-AC-14")]
 #[test]
 fn registers_all_baseline_builtin_routes_and_flags() {
+    let mut missing_flags = Vec::new();
     for row in BASELINE.lines() {
         let mut cells = row.split('\t');
         let route = cells.next().expect("baseline route");
@@ -70,13 +71,15 @@ fn registers_all_baseline_builtin_routes_and_flags() {
         assert!(help.contains(&format!("ix {route}")), "{route}: {help}");
         for flag in flags.split([';', ',']).map(str::trim) {
             let spelling = flag.split('=').next().expect("baseline flag spelling");
-            assert!(
-                help.split_whitespace()
-                    .any(|word| word.trim_end_matches(',') == spelling),
-                "{route} is missing {spelling} in {help}"
-            );
+            if !help
+                .split_whitespace()
+                .any(|word| word.trim_end_matches(',') == spelling)
+            {
+                missing_flags.push(format!("{route} lacks {spelling}"));
+            }
         }
     }
+    assert!(missing_flags.is_empty(), "{}", missing_flags.join("\n"));
 }
 
 #[trace("FR-047-AC-1", "FR-047-AC-2")]
