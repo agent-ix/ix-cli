@@ -5,6 +5,8 @@ type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-052"
     type: derives_from
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-061"
+    type: references
 ---
 
 # Read configured marketplace catalog sources
@@ -21,12 +23,14 @@ and private registrations use HTTPS. Operator additions can also name a custom
 HTTPS endpoint, a Git repository over HTTPS at a full commit ID, or an absolute
 local JSON file. A Git registration reads the root `ix-index.json` from that
 commit. Source IDs are unique within a request. An input URL must have a host
-and must exclude credentials, query parameters and fragments. Network reads have
+and must exclude credentials, query parameters and fragments. Locator text
+uses at most 4096 bytes. Network reads have
 a 30-second deadline, authenticate TLS peer identity and refuse redirects. The
 HTTPS transport uses only explicit source-bound authorization supplied by its
 caller. It ignores ambient authentication and proxy settings. A Git read uses
 an isolated temporary repository and prohibits ambient credentials, repository
-checkout and execution of publisher content.
+checkout and execution of publisher content. The Git adapter stops acquisition
+if the staging pack grows past 64 MiB.
 
 A V1 catalog is UTF-8 JSON with `schema_version: 1`, `publisher` and `entries`.
 Each entry has `name`, a SemVer `version`, and a nonempty distinct list of
@@ -53,3 +57,4 @@ owns artifact trust and verification under the module lifecycle contract.
 - [Marketplace and activation boundaries](../../architecture/ADR-001-rust-ix-host.md)
 - [Marketplace and host ownership](../../assurance/AD-001-ix-application.md)
 - [Host discovery and contributions](../host/FR-052-module-contribution-integration.md)
+- [Artifact verification and admission](../modules/FR-061-verify-and-admit-module-candidates.md)
