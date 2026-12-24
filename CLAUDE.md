@@ -30,6 +30,7 @@ Extend the root `tsconfig.json` in each package: `"extends": "../../tsconfig.jso
 
 ## Engineering contracts
 
+- For every change, including tests, documentation, and tooling, apply `/rust-style` and `/specify` alongside these repository rules.
 - Apply these standards to every change, including tests, documentation, and tooling.
 - Define behavior through typed contracts. Use domain types that make invalid or ambiguous values difficult to represent; avoid unvalidated `any`, stringly typed state, and duplicate interface shapes.
 - State the invariants a change relies on and preserve them at module boundaries. Validate caller-controlled data and return explicit, typed failures instead of relying on incidental exceptions or malformed state.
