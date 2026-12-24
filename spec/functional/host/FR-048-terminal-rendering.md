@@ -7,6 +7,8 @@ relationships:
     type: "satisfies"
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-047"
     type: "depends_on"
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
+    type: "depends_on"
   - target: "ix://agent-ix/ix-cli/spec/non-functional/local/NFR-002"
     type: "depends_on"
 ---
@@ -35,6 +37,8 @@ The UI library shall accept plain Rust view data, caller-owned input and writers
 One progress session shall own redraws or transition logging for its diagnostic writer until it finishes. The caller publishes snapshots and supplies elapsed time for each draw. At an 80 ms refresh, a terminal session can redraw the latest snapshot while a phase remains active. A pipe session emits only state transitions, including when the caller submits the same snapshot at successive ticks.
 
 The session shall freeze its last frame on completion and restore the prior cursor state. If a draw fails or the controller cancels, the session shall attempt cursor restoration before relinquishing its writer. The renderer shall restore the prior terminal input mode when an interactive prompt returns, including on cancellation and I/O failure. The caller supplies the initial cursor state when it already owns the terminal.
+
+The host shall construct one diagnostic terminal session per invocation as described in [FR-051](./FR-051-settings-credentials-and-observability.md). That session owns stderr while a progress view, prompt or diagnostic writes to it. To prompt mid-progress, the live view yields the writer and clears its redraw region. When the prompt returns, the view resumes from the latest semantic snapshot. When stderr uses machine diagnostics, the session serializes the typed kit record without human framing.
 
 ### Theme and layout
 
@@ -79,6 +83,7 @@ An interactive prompt shall require terminal input and terminal stderr. For dest
 | FR-048-AC-9 | Render an equivalent listing, diagnostic, help page and progress snapshot from a test consumer that imports the UI library without the host, router or providers. Verify matching rendered bytes for identical view data and capabilities. Inspect the dependency graph and callers for one owner of palette, layout and terminal controls. | Test |
 | FR-048-AC-10 | Drive the reusable prompts with default choices and a password sentinel. Assert the focused single-select row starts with `› ` and retains label alignment as focus moves. Toggle a multi-select row and verify `[ ]` changes to `[•]` with the label at the same column. Verify the frozen password summary displays eight bullets with zero occurrences of the sentinel in captured bytes. Check restored cursor and input mode after submission and Escape. | Test |
 | FR-048-AC-11 | Drive a terminal progress session at successive 80 ms ticks and finish with a final snapshot. Assert one current frame, a final frame left on screen, and restoration of the supplied cursor state. Interrupt an active renderer with an injected writer error and assert it attempts cursor restoration. Interrupt a real terminal prompt with an output error, then compare terminal input attributes before and after. | Test |
+| FR-048-AC-12 | At the host entrypoint, redirect stdout while stdin and stderr share an 80-column PTY. Assert help and version output on stdout stays plain and a human diagnostic on terminal stderr retains its enabled styling. In the same host terminal composition seam, start a live stderr view, interrupt it with a prompt, submit or send Ctrl-C, and assert one resumed snapshot and restored terminal attributes. With stderr redirected or explicitly requested as JSON, assert static output and no cursor controls. | Test |
 
 ### FR-048-AC-1
 
