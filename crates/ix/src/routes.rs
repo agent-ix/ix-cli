@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Built-in route names and argument definitions for FR-047.
+
+use std::ffi::OsString;
+
+use clap::builder::{OsStringValueParser, PossibleValuesParser};
+use clap::{Arg, ArgAction, ColorChoice, Command, value_parser};
+use clap_complete::Shell;
+use ix_cli_kit::streams::DiagnosticsFormat;
+use ix_trace_rs::implements;
+
+pub(crate) const DIAGNOSTICS_FORMAT: &str = "diagnostics-format";
+pub(crate) const ALIASES: [(&str, &str); 3] = [("up", "up"), ("down", "halt"), ("list", "list")];
+
+#[implements("FR-047-AC-1", "FR-047-AC-2", "FR-047-AC-14")]
+pub(crate) fn command() -> Command {
+    let local = local();
+    let mut root = group("ix", "Agent IX command-line host")
+        .bin_name("ix")
+        .color(ColorChoice::Never)
+        .version(env!("CARGO_PKG_VERSION"))
+        .long_version(crate::LONG_VERSION)
+        .args([
+            option("config-root")
+                .value_parser(value_parser!(OsString))
+                .help("Override the IX configuration root")
+                .global(true),
+            flag("no-project-config")
+                .help("Ignore project configuration")
+                .global(true),
+            option(DIAGNOSTICS_FORMAT)
+                .value_name("FORMAT")
+                .value_parser(value_parser!(DiagnosticsFormat))
+                .help("Format diagnostics as human or json")
+                .global(true),
+        ]);
+    for (alias, target) in ALIASES {
+        if let Some(route) = local.find_subcommand(target) {
+            root = root.subcommand(route.clone().name(alias));
+        }
+    }
+
+    root.subcommands([
+        config(),
+        elements(),
+        local,
+        secrets(),
+        tunnel(),
+        leaf("update", "Check or update the Rust IX installation")
+            .args([flag("check"), option("registry")]),
+        leaf("version", "Show Rust IX version and source provenance")
+            .arg(flag("json").help("Write version information as JSON")),
+        leaf(
+            "completion",
+            "Generate shell completion from the built-in routes",
+        )
+        .arg(required("shell", "SHELL").value_parser(value_parser!(Shell))),
+    ])
+}
+
+fn config() -> Command {
+    group("config", "Read and edit plugin configuration").subcommands([
+        leaf("doctor", "Check IX configuration"),
+        leaf("edit", "Open a plugin configuration for editing").arg(positional("plugin", "PLUGIN")),
+        leaf("get", "Read a configuration value").args([
+            required("plugin-or-key", "PLUGINORKEY"),
+            positional("key", "KEY"),
+        ]),
+        leaf("set", "Set a configuration value").args([
+            required("plugin-or-key", "PLUGINORKEY"),
+            required("key-or-value", "KEYORVALUE"),
+            positional("value", "VALUE"),
+        ]),
+    ])
+}
+
+fn elements() -> Command {
+    group("elements", "Find elements and scaffold repositories").subcommands([
+        leaf("init", "Initialize a repository from an element").args([
+            required("type", "TYPE"),
+            required("name", "NAME"),
+            option("org"),
+            option("output-dir"),
+            flag("no-git"),
+            flag("no-github"),
+            flag("refresh"),
+        ]),
+        leaf("list", "List available elements").arg(flag("refresh")),
+        leaf("new", "Create a new element").arg(required("name", "NAME")),
+        group("tap", "Manage element sources").subcommands([
+            leaf("add", "Add an element source").arg(required("url", "URL")),
+            leaf("list", "List element sources"),
+            leaf("remove", "Remove an element source").arg(required("url", "URL")),
+        ]),
+    ])
+}
+
+fn local() -> Command {
+    group("local", "Manage the local cluster and services").subcommands([
+        leaf("admin-reset", "Reset the local administrator password").arg(option("user")),
+        auth(),
+        group("cluster", "Manage an existing local cluster").subcommands([
+            leaf("down", "Delete the local cluster").arg(flag("yes").short('y')),
+            leaf("refresh-cert", "Refresh local cluster certificates").arg(flag("if-needed")),
+            leaf("start", "Start the local cluster"),
+            leaf("status", "Show local cluster status"),
+            leaf("stop", "Stop the local cluster"),
+        ]),
+        leaf("halt", "Stop selected services").args([
+            services(),
+            flag("from-source"),
+            flag("src"),
+            flag("yes").short('y'),
+        ]),
+        leaf("init", "Bootstrap the local cluster").args([
+            flag("reconfigure-credentials"),
+            option("include-tag").action(ArgAction::Append),
+            option("exclude-tag").action(ArgAction::Append),
+            flag("skip-auth"),
+        ]),
+        leaf("list", "List deployable services").args([
+            flag("refresh"),
+            choice("role", ["app", "service"]),
+            option("category"),
+            option("tag"),
+        ]),
+        leaf("refresh", "Refresh the deployable service catalog"),
+        leaf("status", "Show the status of local services"),
+        leaf("up", "Deploy selected services").args([
+            services(),
+            flag("from-source"),
+            flag("src"),
+            option("tag"),
+            option("namespace").short('n'),
+            option("include-tag").action(ArgAction::Append),
+            option("exclude-tag").action(ArgAction::Append),
+            flag("continue-on-error"),
+            flag("latest"),
+            flag("refresh"),
+            flag("expose"),
+        ]),
+    ])
+}
+
+fn auth() -> Command {
+    group("auth", "Manage authentication in the local cluster").subcommands([
+        leaf("accept-invite", "Accept a local invitation").args([
+            required("token", "TOKEN"),
+            flag("password-stdin"),
+            flag("generate"),
+            flag("show-generated"),
+        ]),
+        auth_config(),
+        leaf("create-user", "Create a local user").args([
+            email(),
+            option("tenant").required(true),
+            option("username"),
+            option("display-name"),
+            flag("password-stdin"),
+            option("vault-name"),
+            flag("no-save-vault"),
+        ]),
+        leaf("invite", "Invite a user").args([
+            email(),
+            option("username"),
+            option("display-name"),
+            option("groups"),
+            option("ttl"),
+        ]),
+        group("kubeconfig", "Manage operator kubeconfigs").subcommand(
+            leaf("issue", "Issue an operator kubeconfig").args([
+                option("output").short('o').required(true),
+                option("context-name"),
+                flag("force"),
+            ]),
+        ),
+        leaf("reset-admin", "Reset the local administrator password").arg(option("user")),
+        leaf("reset-user", "Reset a local user password").args([email(), option("ttl")]),
+        leaf("rotate-password", "Rotate a local user password").args([
+            email(),
+            flag("current-password-stdin"),
+            flag("new-password-stdin"),
+            flag("generate"),
+            flag("show-generated"),
+        ]),
+        group("tenant", "Manage local tenant membership").subcommands([
+            leaf("add", "Add a user to a tenant").args([
+                email(),
+                tenant(),
+                choice("role", ["member", "admin", "owner"]),
+                flag("is-default"),
+            ]),
+            leaf("list", "List a user's tenants").arg(email()),
+            leaf("remove", "Remove a user from a tenant").args([email(), tenant()]),
+            leaf("set-default", "Set a user's default tenant").args([email(), tenant()]),
+        ]),
+        leaf("uninvite", "Revoke an invitation").arg(email()),
+    ])
+}
+
+fn auth_config() -> Command {
+    group("config", "Configure local authentication").subcommands([
+        group("email", "Configure email delivery").subcommands([
+            leaf("disable", "Disable email delivery").arg(option("rollout-timeout")),
+            leaf("enable", "Enable email delivery").args([
+                option("smtp-host").required(true),
+                option("smtp-port").required(true),
+                option("smtp-user").required(true),
+                option("from").required(true),
+                flag("smtp-password-stdin"),
+                flag("no-starttls"),
+                option("rollout-timeout"),
+            ]),
+            leaf("show", "Show email delivery settings"),
+            leaf("test", "Send a test email").arg(required("to", "TO")),
+        ]),
+        group("password-reset", "Configure password resets").subcommands([
+            leaf("set", "Set the password reset mode").arg(required("mode", "MODE")),
+            leaf("show", "Show the password reset mode"),
+        ]),
+        group("registration", "Configure user registration").subcommands([
+            leaf("set", "Set the registration mode").arg(required("mode", "MODE")),
+            leaf("show", "Show the registration mode"),
+        ]),
+        group("social", "Manage social login providers").subcommands([
+            leaf("add", "Add a social login provider").args([
+                id(),
+                option("display-name").required(true),
+                choice("type", ["oidc", "oauth2"]).required(true),
+                option("client-id").required(true),
+                flag("client-secret-stdin"),
+                option("issuer"),
+                option("authorize-url"),
+                option("token-url"),
+                option("userinfo-url"),
+                option("scopes"),
+            ]),
+            leaf("list", "List social login providers"),
+            leaf("remove", "Remove a social login provider").arg(id()),
+            leaf("show", "Show a social login provider").arg(id()),
+        ]),
+    ])
+}
+
+fn secrets() -> Command {
+    group("secrets", "Manage IX credentials").subcommands([
+        leaf("list", "List registered secret names"),
+        leaf("rm", "Remove a stored secret").args([id(), flag("strict")]),
+        leaf("set", "Store a secret").arg(id()),
+        leaf("which", "Show how a secret is resolved").arg(id()),
+    ])
+}
+
+fn tunnel() -> Command {
+    group("tunnel", "Manage Cloudflare Tunnel exposure").subcommands([
+        leaf("domain", "Read or set the tunnel domain").arg(positional("domain", "VALUE")),
+        leaf("down", "Stop the tunnel"),
+        leaf("expose", "Expose an app through the tunnel")
+            .args([required("app", "APP"), option("hostname")]),
+        leaf("status", "Show tunnel status"),
+        leaf("unexpose", "Stop exposing an app through the tunnel").arg(required("app", "APP")),
+        leaf("up", "Start the tunnel"),
+    ])
+}
+
+fn leaf(name: &'static str, description: &'static str) -> Command {
+    Command::new(name).about(description)
+}
+
+fn group(name: &'static str, description: &'static str) -> Command {
+    leaf(name, description)
+        .arg_required_else_help(true)
+        .external_subcommand_value_parser(OsStringValueParser::new())
+}
+
+fn option(name: &'static str) -> Arg {
+    Arg::new(name).long(name).value_name("VALUE")
+}
+
+fn flag(name: &'static str) -> Arg {
+    Arg::new(name).long(name).action(ArgAction::SetTrue)
+}
+
+fn choice<const N: usize>(name: &'static str, choices: [&'static str; N]) -> Arg {
+    option(name).value_parser(PossibleValuesParser::new(choices))
+}
+
+fn positional(name: &'static str, label: &'static str) -> Arg {
+    Arg::new(name).value_name(label)
+}
+
+fn required(name: &'static str, label: &'static str) -> Arg {
+    positional(name, label).required(true)
+}
+
+fn id() -> Arg {
+    required("id", "ID")
+}
+
+fn email() -> Arg {
+    required("email", "EMAIL")
+}
+
+fn tenant() -> Arg {
+    required("tenant", "TENANT")
+}
+
+fn services() -> Arg {
+    positional("services", "SERVICES")
+        .num_args(0..)
+        .action(ArgAction::Append)
+}

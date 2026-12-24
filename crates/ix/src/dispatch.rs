@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Dispatch parsed routes and preserve executable provider outcomes (FR-047).
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command as ProcessCommand, ExitCode, ExitStatus};
+
+use clap::{ArgMatches, Command};
+use clap_complete::Shell;
+use ix_cli_kit::Outcome;
+use ix_cli_kit::exit::caller_exit_code;
+use ix_cli_kit::streams::write_result;
+use ix_trace_rs::implements;
+use serde::Serialize;
+
+use crate::LONG_VERSION;
+use crate::diagnostics::HostError;
+use crate::routes::{self, ALIASES};
+
+pub(crate) trait Executables {
+    /// Resolve a reserved route against the active, verified installation set.
+    fn entrypoint(&self, route: OptionalRoute) -> Option<&Path>;
+}
+
+pub(crate) struct BaseDistribution;
+
+impl Executables for BaseDistribution {
+    fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OptionalRoute {
+    Login,
+    Logout,
+    Whoami,
+    Flow,
+}
+
+impl OptionalRoute {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "login" => Some(Self::Login),
+            "logout" => Some(Self::Logout),
+            "whoami" => Some(Self::Whoami),
+            "flow" => Some(Self::Flow),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Logout => "logout",
+            Self::Whoami => "whoami",
+            Self::Flow => "flow",
+        }
+    }
+
+    fn activation(self) -> &'static str {
+        match self {
+            Self::Login | Self::Logout | Self::Whoami => "Enable the IX service login provider.",
+            Self::Flow => "Install and enable the ix-flow provider.",
+        }
+    }
+}
+
+#[implements("FR-047-AC-1", "FR-047-AC-2", "FR-047-AC-14")]
+pub(crate) fn run(
+    command: &Command,
+    matches: &ArgMatches,
+    providers: &impl Executables,
+    stdout: &mut impl Write,
+) -> Result<ExitCode, HostError> {
+    let mut path = Vec::new();
+    let mut definition = command;
+    let mut parsed = matches;
+    while let Some((name, child)) = parsed.subcommand() {
+        let Some(subcommand) = definition.find_subcommand(name) else {
+            return match path.as_slice() {
+                [] => OptionalRoute::from_name(name)
+                    .map_or(Err(HostError::UnknownCommand), |route| {
+                        passthrough(route, child, matches, providers)
+                    }),
+                ["local", "cluster"] if name == "up" => Err(HostError::RemovedClusterUp),
+                _ => Err(HostError::UnknownCommand),
+            };
+        };
+        path.push(name);
+        definition = subcommand;
+        parsed = child;
+    }
+
+    match path.as_slice() {
+        ["version"] => version(parsed, stdout),
+        ["completion"] => completion(parsed, stdout),
+        ["update"] => update(parsed, stdout),
+        _ if definition.has_subcommands() => {
+            definition
+                .clone()
+                .write_long_help(stdout)
+                .map_err(HostError::OutputWrite)?;
+            stdout.flush().map_err(HostError::OutputWrite)?;
+            Ok(Outcome::Ok.into())
+        }
+        _ => Err(HostError::BuiltinUnavailable(canonical_route(&path))),
+    }
+}
+
+fn canonical_route(path: &[&str]) -> String {
+    if let [name] = path
+        && let Some((_, target)) = ALIASES.iter().find(|(alias, _)| alias == name)
+    {
+        return format!("local {target}");
+    }
+    path.join(" ")
+}
+
+#[derive(Serialize)]
+struct Version {
+    version: &'static str,
+    revision: &'static str,
+    source_state: &'static str,
+}
+
+fn version(matches: &ArgMatches, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
+    if matches.get_flag("json") {
+        let version = Version {
+            version: env!("CARGO_PKG_VERSION"),
+            revision: env!("IX_SOURCE_REVISION"),
+            source_state: env!("IX_SOURCE_STATE"),
+        };
+        let output = ix_cli_kit::json::encode_canonical(&version, false)
+            .map_err(HostError::OutputEncoding)?;
+        return result_line(stdout, &output);
+    }
+    result_line(stdout, &format!("ix {LONG_VERSION}"))
+}
+
+fn completion(matches: &ArgMatches, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
+    let shell = matches
+        .get_one::<Shell>("shell")
+        .copied()
+        .ok_or(HostError::InvalidInvocation(
+            "A completion shell is required.",
+        ))?;
+    let mut output = Vec::new();
+    clap_complete::generate(shell, &mut routes::command(), "ix", &mut output);
+    write_output(stdout, &output)
+}
+
+fn update(matches: &ArgMatches, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
+    if matches.contains_id("registry") {
+        return Err(HostError::UnsupportedRegistry);
+    }
+
+    let action = if matches.get_flag("check") {
+        "check for a newer Rust IX release"
+    } else {
+        "update Rust IX"
+    };
+    result_line(
+        stdout,
+        &format!(
+            "To {action}, visit https://github.com/agent-ix/ix-cli/releases or use your installation manager."
+        ),
+    )
+}
+
+fn result_line(stdout: &mut impl Write, message: &str) -> Result<ExitCode, HostError> {
+    write_result(stdout, message).map_err(HostError::OutputWrite)?;
+    stdout.flush().map_err(HostError::OutputWrite)?;
+    Ok(Outcome::Ok.into())
+}
+
+pub(crate) fn write_output(stdout: &mut impl Write, output: &[u8]) -> Result<ExitCode, HostError> {
+    stdout
+        .write_all(output)
+        .and_then(|()| stdout.flush())
+        .map_err(HostError::OutputWrite)?;
+    Ok(Outcome::Ok.into())
+}
+
+#[implements("FR-047-AC-8")]
+fn passthrough(
+    route: OptionalRoute,
+    parsed: &ArgMatches,
+    globals: &ArgMatches,
+    providers: &impl Executables,
+) -> Result<ExitCode, HostError> {
+    let name = route.name();
+    let path = providers
+        .entrypoint(route)
+        .ok_or(HostError::OptionalUnavailable {
+            route: name,
+            activation: route.activation(),
+        })?;
+    if !path.is_absolute() {
+        return Err(HostError::ProviderPath(name));
+    }
+
+    let mut child = ProcessCommand::new(path);
+    child.env_clear();
+    if let Some(args) = parsed.get_raw("") {
+        child.args(args);
+    }
+    if let Some(root) = globals.get_one::<OsString>("config-root") {
+        child.env("IX_CONFIG_ROOT", root);
+    }
+
+    let status = child
+        .status()
+        .map_err(|source| HostError::ProviderProcess {
+            route: name,
+            source,
+        })?;
+    provider_status(name, status)
+}
+
+fn provider_status(route: &'static str, status: ExitStatus) -> Result<ExitCode, HostError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            let code = signal
+                .checked_add(128)
+                .and_then(|code| u8::try_from(code).ok())
+                .ok_or(HostError::ChildStatus(route))?;
+            return Ok(ExitCode::from(code));
+        }
+    }
+
+    let code = status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .ok_or(HostError::ChildStatus(route))?;
+    caller_exit_code(code).map_err(|_| HostError::ChildStatus(route))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::{ExitCode, ExitStatus};
+
+    use ix_trace_rs::trace;
+
+    use super::{Executables, HostError, OptionalRoute, provider_status, routes, run};
+
+    struct Fixture;
+
+    impl Executables for Fixture {
+        fn entrypoint(&self, route: OptionalRoute) -> Option<&Path> {
+            (route == OptionalRoute::Flow).then(|| Path::new("/bin/test"))
+        }
+    }
+
+    #[trace("FR-047-AC-8")]
+    #[test]
+    fn passes_native_arguments_directly_to_a_provider() -> Result<(), Box<dyn std::error::Error>> {
+        let value = OsString::from_vec(vec![b' ', b'-', 0xff]);
+        let args = [
+            OsString::from("ix"),
+            OsString::from("flow"),
+            value.clone(),
+            OsString::from("="),
+            value,
+        ];
+        let command = routes::command();
+        let parsed = command.clone().try_get_matches_from(args)?;
+        let exit = run(&command, &parsed, &Fixture, &mut Vec::new())?;
+        assert_eq!(exit, ExitCode::SUCCESS);
+        Ok(())
+    }
+
+    #[trace("FR-047-AC-8")]
+    #[test]
+    fn preserves_permitted_status_and_signal_and_refuses_reserved_status() -> Result<(), HostError>
+    {
+        assert_eq!(
+            provider_status("flow", ExitStatus::from_raw(23 << 8))?,
+            ExitCode::from(23)
+        );
+        assert_eq!(
+            provider_status("flow", ExitStatus::from_raw(15))?,
+            ExitCode::from(143)
+        );
+        assert!(matches!(
+            provider_status("flow", ExitStatus::from_raw(5 << 8)),
+            Err(HostError::ChildStatus("flow"))
+        ));
+        Ok(())
+    }
+}
