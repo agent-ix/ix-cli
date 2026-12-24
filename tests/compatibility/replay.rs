@@ -2,12 +2,17 @@
 
 #![forbid(unsafe_code)]
 
+use ix_trace_rs::trace;
 use std::env;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const ARGV: &str = include_str!("argv.tsv");
 const MATRIX: &str = include_str!("../../docs/compatibility.md");
@@ -22,7 +27,8 @@ struct Sandbox {
 
 impl Sandbox {
     fn new() -> Self {
-        let launcher = fs::canonicalize("apps/ix/bin/ix.js").expect("run from ix-cli root");
+        let launcher = env::var_os("IX_BASELINE_LAUNCHER").expect("set IX_BASELINE_LAUNCHER");
+        let launcher = fs::canonicalize(launcher).expect("resolve the pinned npm launcher");
         let node = PathBuf::from(env::var_os("IX_BASELINE_NODE").expect("set IX_BASELINE_NODE"));
         assert!(node.is_absolute(), "IX_BASELINE_NODE must be absolute");
         let directory = env::temp_dir().join(format!(
@@ -54,10 +60,9 @@ impl Sandbox {
         self.run_with(args, &[])
     }
 
-    fn run_with(&self, args: &[&str], environment: &[(&str, &str)]) -> Output {
-        Command::new(&self.node)
-            .arg(&self.launcher)
-            .args(args)
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
             .current_dir(&self.directory)
             .env_clear()
             .env("HOME", self.directory.join("home"))
@@ -69,11 +74,29 @@ impl Sandbox {
             .env("PATH", self.directory.join("bin"))
             .env("IX_SECRETS_BACKEND", "age-file")
             .env("NO_COLOR", "1")
-            .env("LC_ALL", "C.UTF-8")
+            .env("LC_ALL", "C.UTF-8");
+        command
+    }
+
+    fn run_with(&self, args: &[&str], environment: &[(&str, &str)]) -> Output {
+        self.command(&self.node)
+            .arg(&self.launcher)
+            .args(args)
             .envs(environment.iter().copied())
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|error| panic!("ix {args:?}: {error}"))
+    }
+}
+
+fn wait_for_prompt(lines: &Receiver<String>, transcript: &mut String, prompt: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !transcript.contains(prompt) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let line = lines.recv_timeout(remaining).unwrap_or_else(|error| {
+            panic!("prompt {prompt:?} missing from terminal transcript {transcript:?}: {error}")
+        });
+        transcript.push_str(&line);
     }
 }
 
@@ -117,7 +140,7 @@ fn check(sandbox: &Sandbox, args: &[&str], code: i32, stdout: &str, stderr: &str
     verify(args, &sandbox.run(args), code, stdout, stderr);
 }
 
-/// Trace: FR-004-AC-3, FR-038-AC-19
+#[trace("FR-004-AC-3", "FR-038-AC-19")]
 #[test]
 fn command_usage_and_flag_spellings() {
     let sandbox = Sandbox::new();
@@ -166,7 +189,7 @@ fn command_usage_and_flag_spellings() {
     }
 }
 
-/// Trace: FR-035-AC-6, FR-035-AC-8
+#[trace("FR-035-AC-6", "FR-035-AC-8")]
 #[test]
 fn top_level_aliases_share_their_local_handlers() {
     let sandbox = Sandbox::new();
@@ -215,7 +238,7 @@ fn spec_and_documentation_only_paths_are_absent() {
     }
 }
 
-/// Trace: FR-020-AC-2
+#[trace("FR-020-AC-2")]
 #[test]
 fn config_values_precedence_and_diagnostics() {
     let sandbox = Sandbox::new();
@@ -265,7 +288,7 @@ fn config_values_precedence_and_diagnostics() {
     check(&sandbox, &["config", "doctor"], 1, "failed validation", "");
 }
 
-/// Trace: FR-046-AC-1, FR-046-AC-6
+#[trace("FR-046-AC-1", "FR-046-AC-6")]
 #[test]
 fn invalid_site_values_name_the_file() {
     let sandbox = Sandbox::new();
@@ -280,7 +303,7 @@ fn invalid_site_values_name_the_file() {
     );
 }
 
-/// Trace: FR-006-AC-3
+#[trace("FR-006-AC-3")]
 #[test]
 fn absent_cluster_and_unavailable_status() {
     let sandbox = Sandbox::new();
@@ -308,7 +331,86 @@ fn absent_cluster_and_unavailable_status() {
     );
 }
 
-/// Trace: FR-020-AC-6
+#[trace("FR-006-AC-1", "FR-006-AC-6", "NFR-002-AC-1")]
+#[test]
+fn terminal_teardown_rejects_a_mismatched_name() {
+    let sandbox = Sandbox::new();
+    // `kind get clusters` would create these files if confirmation leaked through.
+    symlink("/usr/bin/touch", sandbox.directory.join("bin/kind"))
+        .expect("install inert kind double");
+
+    let mut child = sandbox
+        .command(Path::new("/usr/bin/timeout"))
+        .args([
+            "--kill-after=2s",
+            "10s",
+            "/usr/bin/script",
+            "--quiet",
+            "--return",
+            "--echo=never",
+            "--command",
+            "exec \"$IX_BASELINE_NODE\" \"$IX_BASELINE_LAUNCHER\" local cluster down",
+            "/dev/null",
+        ])
+        .env("IX_BASELINE_NODE", &sandbox.node)
+        .env("IX_BASELINE_LAUNCHER", &sandbox.launcher)
+        .env("IX_KIND_CLUSTER_NAME", "fixture-cluster")
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("start bounded pseudo-terminal");
+    let mut input = child.stdin.take().expect("terminal input");
+    let output = child.stdout.take().expect("terminal output");
+
+    thread::scope(|scope| {
+        let (send, lines) = mpsc::channel();
+        scope.spawn(move || {
+            for line in BufReader::new(output.take(64 * 1024)).lines() {
+                if send.send(line.expect("UTF-8 terminal output")).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut transcript = String::new();
+        wait_for_prompt(
+            &lines,
+            &mut transcript,
+            "Delete kind cluster 'fixture-cluster'?",
+        );
+        input.write_all(b"y").expect("confirm first prompt");
+        wait_for_prompt(
+            &lines,
+            &mut transcript,
+            "Type the cluster name 'fixture-cluster' to confirm deletion:",
+        );
+        input
+            .write_all(b"wrong-name")
+            .expect("type a different cluster name");
+        wait_for_prompt(&lines, &mut transcript, "wrong-name");
+        input.write_all(b"\r").expect("submit the mismatched name");
+        wait_for_prompt(
+            &lines,
+            &mut transcript,
+            "Name did not match 'fixture-cluster'. Aborting",
+        );
+        assert_eq!(
+            child.wait().expect("wait for terminal exit").code(),
+            Some(0)
+        );
+    });
+    assert!(
+        !sandbox.directory.join("get").exists(),
+        "teardown reached kind after the mismatch"
+    );
+    assert!(
+        !sandbox.directory.join("clusters").exists(),
+        "teardown reached kind after the mismatch"
+    );
+}
+
+#[trace("FR-020-AC-6")]
 #[test]
 fn secret_source_and_errors_hide_values() {
     let sandbox = Sandbox::new();
@@ -367,7 +469,7 @@ fn secret_source_and_errors_hide_values() {
     );
 }
 
-/// Trace: FR-038-AC-1, FR-038-AC-24, FR-038-AC-25
+#[trace("FR-038-AC-1", "FR-038-AC-24", "FR-038-AC-25")]
 #[test]
 fn tunnel_domain_round_trips_local_config() {
     let sandbox = Sandbox::new();
@@ -395,7 +497,14 @@ fn tunnel_domain_round_trips_local_config() {
     assert_eq!(fs::read_to_string(&path).expect("local config"), before);
 }
 
-/// Trace: FR-012-AC-1, FR-012-AC-2, FR-012-AC-4, FR-012-AC-5, FR-012-AC-6, FR-012-AC-7
+#[trace(
+    "FR-012-AC-1",
+    "FR-012-AC-2",
+    "FR-012-AC-4",
+    "FR-012-AC-5",
+    "FR-012-AC-6",
+    "FR-012-AC-7"
+)]
 #[test]
 fn legacy_tap_state_and_listing() {
     let sandbox = Sandbox::new();
@@ -446,7 +555,7 @@ fn legacy_tap_state_and_listing() {
     assert!(!cache.exists(), "remove must invalidate the affected cache");
 }
 
-/// Trace: FR-021-AC-4, FR-022-AC-1, FR-023-AC-3
+#[trace("FR-021-AC-4", "FR-022-AC-1", "FR-023-AC-3")]
 #[test]
 fn built_in_account_commands_without_credentials() {
     let sandbox = Sandbox::new();

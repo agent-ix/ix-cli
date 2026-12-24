@@ -10,7 +10,7 @@ The built binary exposes 63 command paths. The [parity plan](https://linear.app/
 
 ## Compatibility matrix
 
-Every row has a replayed `--help` result on stdout with exit `0`. The behavior column records runtime results from the source and the targeted replays below. A successful handler returns `0` unless stated otherwise. `Listing` and `PhaseTable` are the IX terminal components. Listings generally write to stdout, including failed listings. oclif `this.error` writes to stderr and generally exits `1`. The replay distinguishes these streams where it asserts runtime output.
+Each command's `--help` writes to stdout and exits `0`. Listings generally use stdout, including failure listings. oclif `this.error` uses stderr and generally exits `1`. Successful handlers return `0` unless indicated.
 
 | Command                                  | npm behavior and output                                                      | Persistent state or external effect                                 | Rust delivery          |
 | ---------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------- |
@@ -73,7 +73,7 @@ Every row has a replayed `--help` result on stdout with exit `0`. The behavior c
 | ix tunnel expose                         | Listing of derived or overridden hostname. Handler failure exits `1`.        | Upgrades release ingress and stores exposure intent.                | AGE-2354               |
 | ix tunnel status                         | Listing of cloudflared deployment and exposed hosts.                         | Reads Helm release, deployment and ingress.                         | AGE-2354               |
 | ix tunnel unexpose                       | Listing of removed exposure. Handler failure exits `1`.                      | Removes release ingress overlay and stored exposure intent.         | AGE-2354               |
-| ix tunnel up                             | Listing for cloudflared and reconciliation. Reconcile failures exit `1`.     | Installs cloudflared and reapplies exposure intent.                 | AGE-2354               |
+| ix tunnel up                             | A failed reconciliation row still exits `0`.                                 | Installs cloudflared and reapplies exposure intent.                 | AGE-2354               |
 | ix up                                    | Alias of `local up`, including `-n` and `--src`.                             | Same deployment path as `local up`.                                 | AGE-2352               |
 | ix update                                | Listing of registry and version. `--check` skips install. Failure exits `1`. | Queries npm, optionally installs the next version globally.         | Self-update contract   |
 | ix whoami                                | Listing of session metadata. Empty or unknown host succeeds.                 | Reads host metadata, displays expiry and audience.                  | Optional auth          |
@@ -86,8 +86,9 @@ Every row has a replayed `--help` result on stdout with exit `0`. The behavior c
 - Preserve successful piped values. Move config and secrets diagnostics observed on stdout to stderr in Rust and verify redaction. Use the [ix-cli-kit stream contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-003-stream-discipline.md), [color contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-005-colour-resolution.md) and [exit taxonomy](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-001-exit-taxonomy.md) for the Rust outcomes. An oclif parser error exits `2`. The replay records legacy outcomes separately from the Rust contracts.
 - Preserve the IX terminal layout from [NFR-001](../spec/non-functional/local/NFR-001-output-via-ix-ui-cli.md), including Listing status glyphs, PhaseTable progress and prompts. The piped tap-list fixture records legacy ANSI even with `NO_COLOR=1`. The Rust color contract governs plain piped results.
 - Use the [ix-cli-kit self-update contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-018-self-update.md) to classify `update` by the Rust binary's installation channel.
+- Return nonzero on tunnel reconciliation errors in Rust, as required by [FR-038-AC-30](../spec/functional/local/FR-038-cloudflare-tunnel-exposure.md#acceptance-criteria). The npm implementation exits `0` for per-release failures it catches and reports. An installation failure that propagates still exits `1` in npm.
 
-Two observed spec differences travel with the baseline. `config set` rejects a core `cluster.*` key, and its diagnostic omits the doctor hint from [FR-020-AC-5](../spec/functional/core/FR-020-core-plugin-schema.md#acceptance-criteria). The cluster teardown runner returns after a mismatched name and renders a failed Listing, which gives the npm command exit `0`. [FR-006](../spec/functional/local/FR-006-cluster-down.md) describes a nonzero exit for that mismatch.
+The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-5](../spec/functional/core/FR-020-core-plugin-schema.md#acceptance-criteria). The npm teardown exits `0` after a name mismatch. [FR-006](../spec/functional/local/FR-006-cluster-down.md) specifies a nonzero exit.
 
 ## Paths absent from the npm build
 
@@ -114,20 +115,26 @@ The default config root is `$XDG_CONFIG_HOME/ix` or `$HOME/.config/ix`. `IX_CONF
 
 ## Usage
 
-Run from the repository root on Linux with Node 22, pnpm 10.33.4 and Rust. The fixture boots the TypeScript reference binary with a temporary home, isolated XDG roots, an empty subprocess search path, piped streams and the `age-file` backend. It checks each help invocation, then selected runtime paths and filesystem effects. The checked-in age identity and blob form a public test pair generated by the pinned `ix secrets set` with a synthetic value.
+Run from the repository root on Linux with Node 22, pnpm 10.33.4, Rust, util-linux `script` and GNU `timeout`. Build the npm reference from an archive of the pinned commit. Point `IX_BASELINE_LAUNCHER` at that build's `apps/ix/bin/ix.js`, or use an existing build from the same commit.
 
 ```sh
-pnpm install --frozen-lockfile
-make build
-pnpm --filter @agent-ix/ix exec oclif manifest
-replay_dir=$(mktemp -d)
-rustc --edition 2024 --test tests/compatibility/replay.rs -o "$replay_dir/replay"
-IX_BASELINE_NODE=$(command -v node) "$replay_dir/replay" --test-threads=4
+baseline_dir=$(mktemp -d)
+git archive 091ba35d93d3d7b74d9e5813a2f8df3a31171c9c | tar -x -C "$baseline_dir"
+pnpm --dir "$baseline_dir" install --frozen-lockfile
+make -C "$baseline_dir" build
+pnpm --dir "$baseline_dir" --filter @agent-ix/ix exec oclif manifest
+IX_BASELINE_NODE=$(command -v node) \
+IX_BASELINE_LAUNCHER="$baseline_dir/apps/ix/bin/ix.js" \
+IX_BUILD_PASS_ENV=IX_BASELINE_NODE,IX_BASELINE_LAUNCHER \
+  ix-build run --ticket AGE-2335 --class point -- \
+  cargo test --locked --manifest-path tests/compatibility/Cargo.toml -j 4 -- --test-threads=4
 ```
+
+The replay uses a temporary home, isolated XDG roots and the `age-file` backend. It verifies help and selected runtime paths with piped streams. A bounded pseudo-terminal run confirms the first cluster teardown prompt, submits a mismatched name to the second prompt and asserts the legacy exit `0` and absence of a `kind` call. The isolated search path contains only an inert `kind` double for that run. The checked-in age identity and blob form a public test pair generated by the pinned `ix secrets set` with a synthetic value.
 
 ## Examples
 
-The focused legacy tests replay state transitions whose process dependencies are mocked at the controller boundary.
+The focused legacy tests replay state transitions whose process dependencies are mocked at the controller boundary. Run these commands from the extracted baseline directory.
 
 ```sh
 pnpm --filter @agent-ix/ix exec vitest run tests/init-hook.test.ts tests/static-checks.test.ts
@@ -135,4 +142,4 @@ pnpm --filter @agent-ix/ix-cli-local exec vitest run tests/cluster-down.test.ts 
 pnpm --filter @agent-ix/ix-cli-elements exec vitest run tests/tap-config.test.ts tests/tap-list.test.ts tests/scaffold.test.ts
 ```
 
-Live device authorization, a populated OS keyring, interactive terminal input, real package-manager updates, cluster provisioning and network-backed catalog operations are outside this replay. The matrix identifies their expected effects from the pinned source and requirements.
+Live device authorization, a populated OS keyring, real package-manager updates, cluster provisioning and network-backed catalog operations are outside this replay. The matrix identifies their expected effects from the pinned source and requirements.
