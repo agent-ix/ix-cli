@@ -1,0 +1,40 @@
+---
+id: FR-068
+title: "Pause and resume the selected kind nodes"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/usecase/US-009"
+    type: satisfies
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-036"
+    type: derives_from
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-065"
+    type: requires
+---
+
+## Description
+
+The cluster power controller SHALL change the power state of the selected kind cluster's existing member nodes while retaining its volumes, release state and ingress settings.
+
+## Behavior
+
+When `ix local cluster stop` or `ix local cluster start` is invoked, the controller SHALL discover the exact member set from the bound kind provider and resolve those members to stable Docker container IDs before issuing effects. A missing cluster produces a failed listing with an init hint and exit 1. An unavailable provider produces a distinct failure and exit 1.
+
+The controller SHALL request Docker stop or start for each verified member that requires the transition, continue through ordinary per-node provider errors and report every node's terminal result as `Stopped`, `Running`, `Failed`, `Skipped` or `Unknown`. A member already in the requested state counts as that state. A node effect that fails or cannot be observed produces a degraded listing with the actual results and legacy exit 0. Cancellation terminates scheduling and follows the host interrupt outcome. The commands have no create, delete, reinstall or volume removal effect.
+
+When the node start requests finish, the controller SHALL poll reachability of the selected Kubernetes API with a 60-second total deadline and a two-second retry interval. If that deadline expires following successful node transitions, then start SHALL report that nodes started and the API is pending, with the shipped warning and exit 0. It SHALL give actual failed node results when there are also node failures. A refused or malformed target remains a target failure.
+
+Where `tunnel.autoStart` is enabled and the target API is ready, start SHALL invoke optional tunnel reconciliation using the same target and without asking for credentials. A missing credential yields a skip and an optional reconciliation error yields a warning. These optional outcomes preserve the cluster start result. When the API stays pending or auto-start is disabled, the controller SHALL make zero tunnel calls.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-068-AC-1 | On a cluster with several members, repeated stop and repeated start reach the same requested power state and yield one resulting row per member. A neighboring container receives zero operations, and live release, ingress and PVC data survive a stop/start. | Test |
+| FR-068-AC-2 | On an absent target or failed discovery, no node mutation occurs and the failure distinguishes absence from provider failure. | Test |
+| FR-068-AC-3 | If one node transition fails, the remaining valid nodes are attempted. The report identifies the actual mixed results, preserves legacy exit 0 and a retry addresses only members still needing transition. | Test |
+| FR-068-AC-4 | With successful node starts and a stale current context that has a ready API, the wait still follows the selected target. Target timeout warns and exits 0 with zero tunnel calls. | Test |
+| FR-068-AC-5 | A ready target with auto-start enabled triggers the bound optional hook once. Missing credentials or a hook error leaves the cluster start result successful. With auto-start disabled, there is no hook output or invocation. | Test |
+
+## Dependencies
+
+The npm start and stop runners under `packages/local/src/commands/` report individual Docker errors but label the overall listing as passed and count all nodes as started or stopped. Rust preserves the exit status and reports degraded counts from observed nodes. `cluster-start.tsx` uses ambient `kubectl get ns`; the Rust readiness probe follows the verified target.
