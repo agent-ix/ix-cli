@@ -1,0 +1,36 @@
+---
+id: FR-075
+title: "Resolve invocation configuration with provenance"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
+    type: requires
+---
+
+## Description
+
+The Rust host shall make the configuration snapshot and its origins available through `ix-config` to commands that need settings.
+
+## Behavior
+
+- The host shall resolve the selected configuration root once from `--config-root`, nonempty `IX_CONFIG_ROOT`, nonempty `XDG_CONFIG_HOME` plus `ix`, then the platform home plus `.config/ix`. It shall resolve cache to `cache` within an explicitly selected root, or use nonempty `XDG_CACHE_HOME` plus `ix` and the home fallback `.cache/ix`. Relative paths resolve against the invocation working directory. Root resolution performs no writes.
+- `ix-config` shall use `config.yaml` for `core` and `config.d/<namespace>.yaml` for each other registered namespace. Core and local are registered by the base distribution. Configuration owners admit schemas and environment bindings through their namespace declaration. Namespace names use a lowercase ASCII letter followed by at most 63 lowercase ASCII letters, digits or hyphens.
+- An invocation shall merge maps in order of increasing precedence from schema defaults, user YAML, project YAML under the invocation cwd's `.ix`, nonempty declared environment values, and explicit setting flags. Scalar, list and null values replace earlier values. `--no-project-config` excludes project reads and discovery. Each effective leaf carries the winning origin. A composite lookup can carry multiple contributing origins.
+- A read shall record missing, valid, or failed file states independently. Malformed, unreadable and over-permissioned files contribute no values and record sanitized incidents. If the merged namespace fails schema validation, the effective snapshot falls back to its schema defaults and records the invalid field and input layer. Unrelated namespaces remain usable.
+- The config routes shall use the registered binding table. Local deployment consumers shall apply their documented ingress-specific overrides when binding runtime settings. A nonempty `IX_INTERNAL_BASE_DOMAIN` takes precedence over the trimmed, nonempty comma-separated entries of `IX_INTERNAL_BASE_DOMAINS`. Local runtime binding retains the existing external-host and public-URL rules. Core login metadata may contain host, expiry, scope and audience. Tokens and other credential bytes remain in the secrets provider. Telemetry consent is bound by the operator-only rules of [FR-051](./FR-051-settings-credentials-and-observability.md).
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-075-AC-1 | A seeded invocation selects the expected config, cache and project roots for each flag, environment and home case. Resolving an absent root creates no directory. | Test |
+| FR-075-AC-2 | Nested user and project YAML merge by leaf. Nonempty bound environment and explicit flags take precedence. The snapshot returns the effective values and their origins. The no-project flag excludes project files, including malformed files. | Test |
+| FR-075-AC-3 | A malformed YAML layer records a typed file incident and leaves the healthy layer usable. A merged schema error produces defaults for the failing namespace. The other namespace retains its effective settings. | Test |
+| FR-075-AC-4 | Core and local fixtures from the pinned npm baseline resolve the documented defaults, coerced values, optional metadata, and namespace-specific environment bindings. Local runtime input applies singular ingress precedence and rejects an invalid domain. | Test |
+| FR-075-AC-5 | Only registered schemas and their declared configuration keys contribute values. Credentials in files or undeclared environment variables never enter a configuration snapshot or diagnostic value. | Test |
+
+## Dependencies
+
+- [Application settings ownership](../../assurance/AD-001-ix-application.md)
+- [Pinned executable and coexistence fixtures](../../integration/IT-001-host-and-state-coexistence.md)
+- [Core settings declarations](../core/FR-020-core-plugin-schema.md)
