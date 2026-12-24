@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#![forbid(unsafe_code)]
+
+use std::env;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const ARGV: &str = include_str!("argv.tsv");
+const MATRIX: &str = include_str!("../../docs/compatibility.md");
+const SENTINEL: &str = "fixture-secret-do-not-print";
+static NEXT_SANDBOX: AtomicUsize = AtomicUsize::new(0);
+
+struct Sandbox {
+    directory: PathBuf,
+    launcher: PathBuf,
+    node: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let launcher = fs::canonicalize("apps/ix/bin/ix.js").expect("run from ix-cli root");
+        let node = PathBuf::from(env::var_os("IX_BASELINE_NODE").expect("set IX_BASELINE_NODE"));
+        assert!(node.is_absolute(), "IX_BASELINE_NODE must be absolute");
+        let directory = env::temp_dir().join(format!(
+            "ix-compatibility-{}-{}",
+            std::process::id(),
+            NEXT_SANDBOX.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).expect("create isolated fixture directory");
+        let sandbox = Self {
+            directory,
+            launcher,
+            node,
+        };
+        fs::create_dir(sandbox.directory.join("home")).expect("create fixture home");
+        fs::create_dir(sandbox.directory.join("bin")).expect("create empty PATH");
+        sandbox
+    }
+
+    fn config(&self, file: &str) -> PathBuf {
+        self.directory.join("config/ix").join(file)
+    }
+
+    fn write(&self, path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().expect("fixture parent")).expect("create fixture parent");
+        fs::write(path, contents).expect("seed fixture file");
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_with(args, &[])
+    }
+
+    fn run_with(&self, args: &[&str], environment: &[(&str, &str)]) -> Output {
+        Command::new(&self.node)
+            .arg(&self.launcher)
+            .args(args)
+            .current_dir(&self.directory)
+            .env_clear()
+            .env("HOME", self.directory.join("home"))
+            .env("XDG_CONFIG_HOME", self.directory.join("config"))
+            .env("XDG_CACHE_HOME", self.directory.join("cache"))
+            .env("XDG_DATA_HOME", self.directory.join("data"))
+            .env("XDG_STATE_HOME", self.directory.join("state"))
+            .env("KUBECONFIG", self.directory.join("no-kubeconfig"))
+            .env("PATH", self.directory.join("bin"))
+            .env("IX_SECRETS_BACKEND", "age-file")
+            .env("NO_COLOR", "1")
+            .env("LC_ALL", "C.UTF-8")
+            .envs(environment.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("ix {args:?}: {error}"))
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn verify(args: &[&str], output: &Output, code: i32, stdout: &str, stderr: &str) {
+    let actual_stdout = std::str::from_utf8(&output.stdout).expect("UTF-8 stdout");
+    let actual_stderr = std::str::from_utf8(&output.stderr).expect("UTF-8 stderr");
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "ix {args:?}: stdout={actual_stdout:?}, stderr={actual_stderr:?}"
+    );
+    for (stream, actual, expected) in [
+        ("stdout", actual_stdout, stdout),
+        ("stderr", actual_stderr, stderr),
+    ] {
+        assert!(
+            !actual.contains(SENTINEL),
+            "ix {args:?} disclosed a secret on {stream}"
+        );
+        if expected.is_empty() {
+            assert!(
+                actual.is_empty(),
+                "ix {args:?}: unexpected {stream} {actual:?}"
+            );
+        } else {
+            assert!(
+                actual.contains(expected),
+                "ix {args:?}: {stream} lacks {expected:?}: {actual:?}"
+            );
+        }
+    }
+}
+
+fn check(sandbox: &Sandbox, args: &[&str], code: i32, stdout: &str, stderr: &str) {
+    verify(args, &sandbox.run(args), code, stdout, stderr);
+}
+
+/// Trace: FR-004-AC-3, FR-038-AC-19
+#[test]
+fn command_usage_and_flag_spellings() {
+    let sandbox = Sandbox::new();
+    let rows: Vec<_> = ARGV.lines().collect();
+    assert_eq!(rows.len(), 63);
+    let documented: Vec<_> = MATRIX
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("| ix ")?
+                .split_once('|')
+                .map(|(route, _)| route.trim_end())
+        })
+        .collect();
+    assert_eq!(
+        documented.len(),
+        rows.len(),
+        "one matrix row per captured command"
+    );
+    for (row, documented_route) in rows.into_iter().zip(documented) {
+        let [route, syntax, flags] = row.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("bad argv fixture row: {row}");
+        };
+        assert_eq!(route, documented_route);
+        let mut args: Vec<_> = route.split_whitespace().collect();
+        args.push("--help");
+        let output = sandbox.run(&args);
+        verify(&args, &output, 0, "USAGE\n", "");
+        let stdout = std::str::from_utf8(&output.stdout).expect("UTF-8 help");
+        let usage = stdout.split_once("\nUSAGE\n").expect("usage block").1;
+        let usage = usage.split("\n\n").next().expect("usage text");
+        assert_eq!(
+            usage.split_whitespace().collect::<Vec<_>>().join(" "),
+            format!("$ ix {route} {syntax}")
+        );
+        let actual_flags: Vec<_> = stdout
+            .split("\n\n")
+            .filter(|section| {
+                section.starts_with("FLAGS\n") || section.starts_with("GLOBAL FLAGS\n")
+            })
+            .flat_map(str::lines)
+            .map(str::trim)
+            .filter(|line| line.starts_with('-'))
+            .map(|line| line.split("  ").next().expect("flag spelling"))
+            .collect();
+        assert_eq!(actual_flags.join("; "), flags, "ix {route} flag spellings");
+    }
+}
+
+/// Trace: FR-035-AC-6, FR-035-AC-8
+#[test]
+fn top_level_aliases_share_their_local_handlers() {
+    let sandbox = Sandbox::new();
+    for args in [
+        ["down", "all", "fixture"].as_slice(),
+        &["local", "halt", "all", "fixture"],
+    ] {
+        check(
+            &sandbox,
+            args,
+            1,
+            "",
+            "Cannot mix \"all\" with named services",
+        );
+    }
+    for args in [
+        ["up", "all", "fixture"].as_slice(),
+        &["local", "up", "all", "fixture"],
+    ] {
+        check(&sandbox, args, 1, "requires --from-source", "");
+    }
+    for args in [
+        ["list", "--role", "invalid"].as_slice(),
+        &["local", "list", "--role", "invalid"],
+    ] {
+        check(
+            &sandbox,
+            args,
+            2,
+            "",
+            "Expected --role=invalid to be one of: app, service",
+        );
+    }
+}
+
+#[test]
+fn spec_and_documentation_only_paths_are_absent() {
+    let sandbox = Sandbox::new();
+    for args in [
+        ["local", "cluster", "up", "--help"].as_slice(),
+        &["local", "auth", "kubeconfig", "rotate", "--help"],
+        &["flow", "--help"],
+        &["workflow", "--help"],
+    ] {
+        check(&sandbox, args, 2, "", "not found.");
+    }
+}
+
+/// Trace: FR-020-AC-2
+#[test]
+fn config_values_precedence_and_diagnostics() {
+    let sandbox = Sandbox::new();
+    check(&sandbox, &["config", "set", "theme", "dark"], 0, "Set", "");
+    let core = sandbox.config("config.yaml");
+    assert!(
+        fs::read_to_string(&core)
+            .expect("core config")
+            .contains("theme: dark")
+    );
+    check(&sandbox, &["config", "get", "theme"], 0, "dark", "");
+    let get = ["config", "get", "theme"];
+    verify(
+        &get,
+        &sandbox.run_with(&get, &[("IX_THEME", "light")]),
+        0,
+        "light",
+        "",
+    );
+    check(
+        &sandbox,
+        &["config", "get", "unset-fixture"],
+        0,
+        "core.unset-fixture is unset",
+        "",
+    );
+    check(
+        &sandbox,
+        &["config", "get", "unknown-fixture", "theme"],
+        1,
+        "unknown-fixture",
+        "",
+    );
+    check(
+        &sandbox,
+        &["config", "set", "cluster.context", "fixture"],
+        1,
+        "Unrecognized key: \"cluster\"",
+        "",
+    );
+    assert!(
+        !fs::read_to_string(&core)
+            .expect("core config")
+            .contains("cluster:")
+    );
+    sandbox.write(&core, "theme: unknown-fixture\n");
+    check(&sandbox, &["config", "doctor"], 1, "failed validation", "");
+}
+
+/// Trace: FR-046-AC-1, FR-046-AC-6
+#[test]
+fn invalid_site_values_name_the_file() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.config("values.d/fixture.yaml");
+    sandbox.write(&path, "- not-a-mapping\n");
+    let args = ["local", "up", "fixture"];
+    let diagnostic = format!("Site values file {} is not a YAML mapping", path.display());
+    check(&sandbox, &args, 1, &diagnostic, "");
+    assert_eq!(
+        fs::read_to_string(path).expect("site values"),
+        "- not-a-mapping\n"
+    );
+}
+
+/// Trace: FR-006-AC-3
+#[test]
+fn absent_cluster_and_unavailable_status() {
+    let sandbox = Sandbox::new();
+    let down = ["local", "cluster", "down", "-y"];
+    verify(
+        &down,
+        &sandbox.run_with(&down, &[("IX_KIND_CLUSTER_NAME", "fixture")]),
+        0,
+        "Cluster 'fixture' does not exist. Nothing to delete.",
+        "",
+    );
+    check(
+        &sandbox,
+        &["local", "status"],
+        1,
+        "Cannot reach cluster",
+        "",
+    );
+    check(
+        &sandbox,
+        &["local", "cluster", "status"],
+        1,
+        "Cannot reach cluster",
+        "kubectl",
+    );
+}
+
+/// Trace: FR-020-AC-6
+#[test]
+fn secret_source_and_errors_hide_values() {
+    let sandbox = Sandbox::new();
+    let environment = [("IX_GITHUB_TOKEN", SENTINEL)];
+    let which = ["secrets", "which", "core.github-token"];
+    verify(&which, &sandbox.run(&which), 0, "unset", "");
+    let identity = sandbox.config("secrets.key");
+    let blob = sandbox.config("secrets.d/core.age");
+    let identity_bytes = include_str!("age-fixture/secrets.key");
+    sandbox.write(&identity, identity_bytes);
+    fs::set_permissions(&identity, fs::Permissions::from_mode(0o600))
+        .expect("protect fixture identity");
+    fs::create_dir_all(blob.parent().expect("secrets directory"))
+        .expect("create fixture secrets directory");
+    fs::write(&blob, include_bytes!("age-fixture/core.age")).expect("seed legacy age blob");
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).expect("protect fixture blob");
+    verify(&which, &sandbox.run(&which), 0, "age-file", "");
+    verify(
+        &which,
+        &sandbox.run_with(&which, &environment),
+        0,
+        "env",
+        "",
+    );
+    let list = ["secrets", "list"];
+    verify(
+        &list,
+        &sandbox.run_with(&list, &environment),
+        0,
+        "env (backend=age-file)",
+        "",
+    );
+    let remove = ["secrets", "rm", "core.github-token", "--strict"];
+    verify(
+        &remove,
+        &sandbox.run_with(&remove, &environment),
+        1,
+        "which=env",
+        "",
+    );
+    assert!(
+        !blob.exists(),
+        "remove deletes the persisted entry despite the environment override"
+    );
+    assert_eq!(
+        fs::read_to_string(identity).expect("legacy identity"),
+        identity_bytes
+    );
+    check(&sandbox, &which, 0, "unset", "");
+    check(
+        &sandbox,
+        &["secrets", "which", "bad-id"],
+        1,
+        "invalid secret id",
+        "",
+    );
+}
+
+/// Trace: FR-038-AC-1, FR-038-AC-24, FR-038-AC-25
+#[test]
+fn tunnel_domain_round_trips_local_config() {
+    let sandbox = Sandbox::new();
+    check(&sandbox, &["tunnel", "domain"], 0, "agent-ix.dev", "");
+    let path = sandbox.config("config.d/local.yaml");
+    assert!(!path.exists());
+    check(
+        &sandbox,
+        &["tunnel", "domain", "site.example.test"],
+        0,
+        "CNAME",
+        "",
+    );
+    let before = fs::read_to_string(&path).expect("local config");
+    assert!(before.contains("baseDomain: site.example.test"));
+    check(&sandbox, &["tunnel", "domain"], 0, "site.example.test", "");
+    let bad = ["tunnel", "domain", "single-label"];
+    verify(
+        &bad,
+        &sandbox.run(&bad),
+        1,
+        "Invalid base domain",
+        "Invalid base domain",
+    );
+    assert_eq!(fs::read_to_string(&path).expect("local config"), before);
+}
+
+/// Trace: FR-012-AC-1, FR-012-AC-2, FR-012-AC-4, FR-012-AC-5, FR-012-AC-6, FR-012-AC-7
+#[test]
+fn legacy_tap_state_and_listing() {
+    let sandbox = Sandbox::new();
+    let list = ["elements", "tap", "list"];
+    let output = sandbox.run(&list);
+    verify(&list, &output, 0, "(root)", "");
+    assert_eq!(
+        output.stdout,
+        "  \x1b[90m⊙\x1b[39m  \x1b[90m[\x1b[39m ix elements tap list \x1b[90m]\x1b[39m\n\x1b[2m┌─┘\x1b[22m\n\x1b[36m•\x1b[39m github.com/agent-ix\x1b[2m  — \x1b[22m(root)\n\n\x1b[36m✧\x1b[39m 1 tap(s) configured.\n".as_bytes()
+    );
+    let file = sandbox.config("elements-taps.yaml");
+    let cache = sandbox
+        .directory
+        .join("cache/ix/elements/github_com_fixture_catalog.json");
+    let tap = "github.com/fixture/catalog";
+    let add = ["elements", "tap", "add", tap];
+    sandbox.write(&cache, "{}");
+    check(&sandbox, &add, 0, "Added tap", "");
+    let saved = fs::read_to_string(&file).expect("tap config");
+    assert_eq!(
+        saved,
+        "taps:\n  - github.com/agent-ix\n  - github.com/fixture/catalog\n"
+    );
+    assert!(!cache.exists(), "add must invalidate the affected cache");
+    sandbox.write(&cache, "{}");
+    check(&sandbox, &add, 0, "already configured", "");
+    assert_eq!(fs::read_to_string(&file).expect("tap config"), saved);
+    assert!(cache.exists(), "duplicate add preserves cache");
+    check(&sandbox, &list, 0, tap, "");
+    check(
+        &sandbox,
+        &["elements", "tap", "remove", "github.com/agent-ix"],
+        1,
+        "Cannot remove the root tap",
+        "",
+    );
+    check(
+        &sandbox,
+        &["elements", "tap", "remove", tap],
+        0,
+        "Removed tap",
+        "",
+    );
+    assert_eq!(
+        fs::read_to_string(&file).expect("tap config"),
+        "taps:\n  - github.com/agent-ix\n"
+    );
+    assert!(!cache.exists(), "remove must invalidate the affected cache");
+}
+
+/// Trace: FR-021-AC-4, FR-022-AC-1, FR-023-AC-3
+#[test]
+fn built_in_account_commands_without_credentials() {
+    let sandbox = Sandbox::new();
+    check(&sandbox, &["whoami"], 0, "not logged in", "");
+    check(&sandbox, &["logout"], 0, "nothing to do", "");
+    check(
+        &sandbox,
+        &["login", "http://example.invalid", "--no-browser"],
+        1,
+        "refusing to fetch service discovery over plain HTTP",
+        "",
+    );
+    assert!(!sandbox.config("config.yaml").exists());
+}

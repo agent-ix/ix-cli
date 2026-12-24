@@ -1,0 +1,138 @@
+---
+type: reference
+---
+
+# IX command compatibility baseline
+
+This compatibility baseline records the npm `ix` command surface at `091ba35d93d3d7b74d9e5813a2f8df3a31171c9c`. Use the observed arguments, streams, exits and state changes to verify the Rust migration.
+
+The built binary exposes 63 command paths. The [parity plan](https://linear.app/agent-ix/document/ix-command-parity-baseline-and-migration-decisions-850b35e80c96) lists 59 of them. The same Vite build also emits `login`, `logout`, `update` and `whoami`. The [argv fixture](../tests/compatibility/argv.tsv) records each command's usage and complete help flag spellings, including short forms and required options. `--config-root` and `--no-project-config` appear in every help result. Their effects depend on how each command enters `BaseCommand`.
+
+## Compatibility matrix
+
+Every row has a replayed `--help` result on stdout with exit `0`. The behavior column records runtime results from the source and the targeted replays below. A successful handler returns `0` unless stated otherwise. `Listing` and `PhaseTable` are the IX terminal components. Listings generally write to stdout, including failed listings. oclif `this.error` writes to stderr and generally exits `1`. The replay distinguishes these streams where it asserts runtime output.
+
+| Command                                  | npm behavior and output                                                      | Persistent state or external effect                                 | Rust delivery          |
+| ---------------------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------- | ---------------------- |
+| ix config doctor                         | Listing of valid, invalid and unregistered files. Invalid exits `1`.         | Reads config files and validation incidents.                        | AGE-2339               |
+| ix config edit                           | Launches `$VISUAL`, `$EDITOR` or `vi`, then validates. Failure exits `1`.    | Ensures and edits a plugin YAML file.                               | AGE-2339               |
+| ix config get                            | Value or unset listing. Unknown plugin on stdout, exit `1`.                  | Reads resolved plugin config.                                       | AGE-2339               |
+| ix config set                            | Listing after schema coercion. Invalid input logs to stdout, exit `1`.       | Writes validated plugin YAML.                                       | AGE-2339               |
+| ix down                                  | Alias of `local halt`, including `-y` and `--src`.                           | Service release teardown.                                           | AGE-2352               |
+| ix elements init                         | Scaffolding listing. Failure exits `1`.                                      | Clones template, creates project, optionally commits and publishes. | AGE-2355               |
+| ix elements list                         | Listing grouped by tap. Failure exits `1`.                                   | Reads or refreshes per-tap discovery cache.                         | AGE-2355               |
+| ix elements new                          | Template creation listing. Failure exits `1`.                                | Scaffolds template repository and sets its GitHub topic.            | AGE-2355               |
+| ix elements tap add                      | Listing. Duplicate succeeds. Invalid URL exits `1`.                          | Appends to tap YAML and invalidates affected cache.                 | AGE-2355, migrate taps |
+| ix elements tap list                     | Listing labels `github.com/agent-ix` as `(root)`.                            | Reads tap YAML or uses root default.                                | AGE-2355, migrate taps |
+| ix elements tap remove                   | Listing. Removing the root exits `1`.                                        | Removes tap and invalidates affected cache.                         | AGE-2355, migrate taps |
+| ix list                                  | Alias of `local list`.                                                       | Reads or refreshes deployable registry cache.                       | AGE-2352               |
+| ix local admin-reset                     | Same reset-admin runner and `--user` option as local auth.                   | Re-seeds administrator temporary credential.                        | AGE-2353               |
+| ix local auth accept-invite              | Listing. Handler failure exits `1`.                                          | Consumes an invite and sets the user's password.                    | AGE-2353               |
+| ix local auth config email disable       | Listing. Handler failure exits `1`.                                          | Updates identity config and rolls out identity.                     | AGE-2353               |
+| ix local auth config email enable        | Listing. Handler failure exits `1`.                                          | Updates SMTP config and credential, then rolls out identity.        | AGE-2353               |
+| ix local auth config email show          | Listing of email settings with password redacted.                            | Reads identity config.                                              | AGE-2353               |
+| ix local auth config email test          | Listing with recipient. Handler failure exits `1`.                           | Sends a test email via identity.                                    | AGE-2353               |
+| ix local auth config password-reset set  | Listing of selected mode. Handler failure exits `1`.                         | Updates password-reset mode and rolls out identity.                 | AGE-2353               |
+| ix local auth config password-reset show | Listing of current mode. Handler failure exits `1`.                          | Reads identity config.                                              | AGE-2353               |
+| ix local auth config registration set    | Listing of selected mode. Handler failure exits `1`.                         | Updates registration mode and rolls out identity.                   | AGE-2353               |
+| ix local auth config registration show   | Listing of current mode. Handler failure exits `1`.                          | Reads identity config.                                              | AGE-2353               |
+| ix local auth config social add          | Listing of provider ID. Handler failure exits `1`.                           | Sets provider config and credential, then rolls out identity.       | AGE-2353               |
+| ix local auth config social list         | Listing of configured providers. Handler failure exits `1`.                  | Reads identity config.                                              | AGE-2353               |
+| ix local auth config social remove       | Listing of removed provider. Handler failure exits `1`.                      | Removes provider config and credential, then rolls out identity.    | AGE-2353               |
+| ix local auth config social show         | Listing of one provider. Unknown ID reports absence, exit `0`.               | Reads identity config and reports secret presence.                  | AGE-2353               |
+| ix local auth create-user                | Listing. Handler failure exits `1`.                                          | Creates identity and may save generated credentials to a vault.     | AGE-2353               |
+| ix local auth invite                     | Listing with invite URL. Handler failure exits `1`.                          | Creates or refreshes the invite record.                             | AGE-2353               |
+| ix local auth kubeconfig issue           | Listing of destination. Failure exits `1`.                                   | Writes scoped kubeconfig with mode `0600`.                          | AGE-2353               |
+| ix local auth reset-admin                | Reset listing. Handler failure exits `1`.                                    | Re-seeds administrator temporary credential.                        | AGE-2353               |
+| ix local auth reset-user                 | Listing with reset URL. Handler failure exits `1`.                           | Issues identity reset token.                                        | AGE-2353               |
+| ix local auth rotate-password            | Listing. Generated password disclosure requires explicit option.             | Rotates password and clears `must_rotate`.                          | AGE-2353               |
+| ix local auth tenant add                 | Listing of membership. Handler failure exits `1`.                            | Adds tenant membership.                                             | AGE-2353               |
+| ix local auth tenant list                | Listing of memberships. Handler failure exits `1`.                           | Reads identity tenant memberships.                                  | AGE-2353               |
+| ix local auth tenant remove              | Listing of result. Handler failure exits `1`.                                | Soft-deletes tenant membership.                                     | AGE-2353               |
+| ix local auth tenant set-default         | Listing of result. Handler failure exits `1`.                                | Changes default tenant membership.                                  | AGE-2353               |
+| ix local auth uninvite                   | Listing of result. Handler failure exits `1`.                                | Revokes outstanding invites.                                        | AGE-2353               |
+| ix local cluster down                    | Two confirmations. Decline or absent cluster succeeds. `-y` bypasses both.   | Deletes the configured kind cluster.                                | AGE-2349               |
+| ix local cluster refresh-cert            | Certificate listing. Handler failure exits `1`.                              | Reissues wildcard and ingress TLS certificates.                     | AGE-2349               |
+| ix local cluster start                   | Node listing. API wait timeout warns and returns `0`.                        | Starts kind node containers and may restart tunnel.                 | AGE-2349               |
+| ix local cluster status                  | Node and unhealthy-pod listing. Node discovery failure exits `1`.            | Reads Kubernetes status.                                            | AGE-2349               |
+| ix local cluster stop                    | Node listing. Missing cluster exits `1`.                                     | Stops kind node containers and preserves volumes.                   | AGE-2349               |
+| ix local halt                            | `all` previews releases and prompts. Mixed names exit `1` on stderr.         | Uninstalls releases and cleans PVCs, or calls source teardown.      | AGE-2352               |
+| ix local init                            | PhaseTable and next-step listing. Handler failure exits `1`.                 | Creates kind cluster, deploys services, optionally seeds admin.     | AGE-2349               |
+| ix local list                            | Registry listing. Invalid `--role` exits `2` on stderr.                      | Reads or refreshes OCI discovery cache.                             | AGE-2352               |
+| ix local refresh                         | Listing of new and changed charts. Handler failure exits `1`.                | Forces registry cache refresh.                                      | AGE-2352               |
+| ix local status                          | Calls cluster status runner. Failed listing on stdout, exit `1`.             | Reads Kubernetes status.                                            | AGE-2352               |
+| ix local up                              | PhaseTable. Image-mode `all` exits `1` on stdout. `--src` selects source.    | Deploys releases with site values and optional tunnel exposure.     | AGE-2352               |
+| ix login                                 | Device approval listing. Denied or refused login exits `1`.                  | Stores per-host token secrets and metadata.                         | Optional auth          |
+| ix logout                                | Listing. Empty login state returns `0`.                                      | Removes one or all stored host tokens and metadata.                 | Optional auth          |
+| ix secrets list                          | Listing of secret IDs, source and backend. Handler failure exits `1`.        | Reads secret metadata.                                              | AGE-2340               |
+| ix secrets rm                            | Listing. `--strict` with env override exits `1`.                             | Removes backend value while leaving environment resolution intact.  | AGE-2340               |
+| ix secrets set                           | Masked entry and listing. Handler failure exits `1`.                         | Writes value to the chosen secret backend.                          | AGE-2340               |
+| ix secrets which                         | Listing of source. Invalid ID logs to stdout and exits `1`.                  | Reads secret environment and backend presence.                      | AGE-2340               |
+| ix tunnel domain                         | Domain listing. Invalid domain renders failure and exits `1`.                | Updates `tunnel.baseDomain` only on a valid set.                    | AGE-2354               |
+| ix tunnel down                           | Listing. Missing release succeeds.                                           | Uninstalls cloudflared release.                                     | AGE-2354               |
+| ix tunnel expose                         | Listing of derived or overridden hostname. Handler failure exits `1`.        | Upgrades release ingress and stores exposure intent.                | AGE-2354               |
+| ix tunnel status                         | Listing of cloudflared deployment and exposed hosts.                         | Reads Helm release, deployment and ingress.                         | AGE-2354               |
+| ix tunnel unexpose                       | Listing of removed exposure. Handler failure exits `1`.                      | Removes release ingress overlay and stored exposure intent.         | AGE-2354               |
+| ix tunnel up                             | Listing for cloudflared and reconciliation. Reconcile failures exit `1`.     | Installs cloudflared and reapplies exposure intent.                 | AGE-2354               |
+| ix up                                    | Alias of `local up`, including `-n` and `--src`.                             | Same deployment path as `local up`.                                 | AGE-2352               |
+| ix update                                | Listing of registry and version. `--check` skips install. Failure exits `1`. | Queries npm, optionally installs the next version globally.         | Self-update contract   |
+| ix whoami                                | Listing of session metadata. Empty or unknown host succeeds.                 | Reads host metadata, displays expiry and audience.                  | Optional auth          |
+
+## Porting decisions
+
+- Keep the 59 planned paths in the compatibility inventory. Standard installs include `local auth`. The observed `login`, `logout` and `whoami` are the optional service-auth surface under [FR-021](../spec/functional/core/FR-021-ix-login.md), [FR-022](../spec/functional/core/FR-022-ix-whoami.md) and [FR-023](../spec/functional/core/FR-023-ix-logout.md).
+- Preserve the dispatch from `up`, `down` and `list` to local service commands. `down` follows [FR-035](../spec/functional/local/FR-035-halt-all-image-mode.md). Cluster deletion has its own two-stage confirmation under [FR-006](../spec/functional/local/FR-006-cluster-down.md) and [NFR-002](../spec/non-functional/local/NFR-002-destructive-operation-confirmation.md).
+- Migrate `taps` from `elements-taps.yaml` to marketplace repositories and keep elements as a repository type. Use the root, duplicate and cache cases from [FR-012](../spec/functional/elements/FR-012-elements-tap.md) as migration inputs.
+- Preserve successful piped values. Move config and secrets diagnostics observed on stdout to stderr in Rust and verify redaction. Use the [ix-cli-kit stream contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-003-stream-discipline.md), [color contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-005-colour-resolution.md) and [exit taxonomy](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-001-exit-taxonomy.md) for the Rust outcomes. An oclif parser error exits `2`. The replay records legacy outcomes separately from the Rust contracts.
+- Preserve the IX terminal layout from [NFR-001](../spec/non-functional/local/NFR-001-output-via-ix-ui-cli.md), including Listing status glyphs, PhaseTable progress and prompts. The piped tap-list fixture records legacy ANSI even with `NO_COLOR=1`. The Rust color contract governs plain piped results.
+- Use the [ix-cli-kit self-update contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-018-self-update.md) to classify `update` by the Rust binary's installation channel.
+
+Two observed spec differences travel with the baseline. `config set` rejects a core `cluster.*` key, and its diagnostic omits the doctor hint from [FR-020-AC-5](../spec/functional/core/FR-020-core-plugin-schema.md#acceptance-criteria). The cluster teardown runner returns after a mismatched name and renders a failed Listing, which gives the npm command exit `0`. [FR-006](../spec/functional/local/FR-006-cluster-down.md) describes a nonzero exit for that mismatch.
+
+## Paths absent from the npm build
+
+These names appear in the specifications, README or migration plan.
+
+| Path                                     | Baseline                                                                      | Migration classification                                                                                                                                                        |
+| ---------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `local cluster up`                       | Help is absent, exit `2`. `local init` calls cluster bootstrap.               | Spec-only spelling in [FR-004](../spec/functional/local/FR-004-cluster-subcommand-group.md) and [FR-005](../spec/functional/local/FR-005-cluster-up.md). Preserve `local init`. |
+| `local auth kubeconfig rotate`           | Help is absent, exit `2`.                                                     | Spec-only in [FR-045](../spec/functional/local/FR-045-auth-kubeconfig-rotate.md).                                                                                               |
+| `workflow`, `flow`                       | Help is absent, exit `2`. The package declares an empty `oclif.plugins` list. | README describes a preinstalled workflow plugin. The migration plan delivers optional `ix flow`.                                                                                |
+| `init`, `init admin`, top-level `auth …` | Historical spellings in the migrated command table.                           | [FR-001](../spec/functional/local/FR-001-migrated-commands.md) locates these operations in the `local` tree.                                                                    |
+
+## Persistent state and verification
+
+The default config root is `$XDG_CONFIG_HOME/ix` or `$HOME/.config/ix`. `IX_CONFIG_ROOT` and `--config-root` provide an override. The shared [XDG](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-012-xdg-available-never-imposed.md) and [config-file](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-011-configuration-file-loading.md) contracts allow the host to retain these paths.
+
+- Core uses `config.yaml`. Local uses `config.d/local.yaml`. Config bindings override YAML. Service-auth metadata lives under `auth.hosts`. The config and tunnel replays cover both files, and `init-hook.test.ts` covers schema and backend initialization. [FR-020](../spec/functional/core/FR-020-core-plugin-schema.md)
+- Site values live at `values.d/<app>.yaml` alongside `config.d`. Image installs pass `-f` before explicit `--set` flags. Source mode applies `global` and each child's key after the child's repo overlay. `site-values.test.ts` and `site-values-output.test.ts` cover path, precedence, validation and output. [FR-046-AC-1–7](../spec/functional/local/FR-046-site-values-per-app.md#acceptance-criteria)
+- The keyring service is `ix-cli`, with account `<plugin>.<name>`. Age uses identity `secrets.key` and plugin file `secrets.d/<plugin>.age`. The env binding wins when populated. The secret replay verifies source precedence, redaction and removal against a legacy blob. [Credential identity](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-014-os-credential-store.md), [secret precedence](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-015-secret-source-precedence.md)
+- Taps use `elements-taps.yaml`. Discovery and template checkouts use `$XDG_CACHE_HOME/ix/elements` or `$HOME/.cache/ix/elements`. The tap replay, `tap-config.test.ts`, `tap-list.test.ts` and `scaffold.test.ts` cover persisted sources, cache invalidation and scaffolding. [FR-010–FR-013](../spec/functional/elements/index.md)
+- The local chart catalog uses `$XDG_CACHE_HOME/ix-local/registry.json` or `$HOME/.cache/ix-local/registry.json`. `refresh-diff.test.ts` and `halt-resolve.test.ts` cover cache identity, chart diffs and release selection. [FR-034](../spec/functional/local/FR-034-refresh-changed-output.md), [FR-035](../spec/functional/local/FR-035-halt-all-image-mode.md)
+- Cluster lifecycle operations track configured kind nodes, volumes and managed TLS. Tunnel exposure intent lives in `tunnel.exposed` in local YAML. The focused cluster and tunnel controller tests cover confirmation, pause and resume, and ingress overlays. [FR-006](../spec/functional/local/FR-006-cluster-down.md), [FR-036](../spec/functional/local/FR-036-cluster-stop-start.md), [FR-038](../spec/functional/local/FR-038-cloudflare-tunnel-exposure.md)
+- Local identity operations use cluster state. Kubeconfig issue writes a scoped file at `--output`. `auth-kubeconfig-issue.test.ts` covers permissions, overwrite policy and token omission from output and argv. [FR-044](../spec/functional/local/FR-044-auth-kubeconfig-issue.md)
+
+## Usage
+
+Run from the repository root on Linux with Node 22, pnpm 10.33.4 and Rust. The fixture boots the TypeScript reference binary with a temporary home, isolated XDG roots, an empty subprocess search path, piped streams and the `age-file` backend. It checks each help invocation, then selected runtime paths and filesystem effects. The checked-in age identity and blob form a public test pair generated by the pinned `ix secrets set` with a synthetic value.
+
+```sh
+pnpm install --frozen-lockfile
+make build
+pnpm --filter @agent-ix/ix exec oclif manifest
+replay_dir=$(mktemp -d)
+rustc --edition 2024 --test tests/compatibility/replay.rs -o "$replay_dir/replay"
+IX_BASELINE_NODE=$(command -v node) "$replay_dir/replay" --test-threads=4
+```
+
+## Examples
+
+The focused legacy tests replay state transitions whose process dependencies are mocked at the controller boundary.
+
+```sh
+pnpm --filter @agent-ix/ix exec vitest run tests/init-hook.test.ts tests/static-checks.test.ts
+pnpm --filter @agent-ix/ix-cli-local exec vitest run tests/cluster-down.test.ts tests/cluster-start.test.ts tests/cluster-stop.test.ts tests/halt-resolve.test.ts tests/refresh-diff.test.ts tests/site-values.test.ts tests/site-values-output.test.ts tests/auth-kubeconfig-issue.test.ts tests/tunnel/expose-overlay.test.ts tests/tunnel/tunnel-config.test.ts
+pnpm --filter @agent-ix/ix-cli-elements exec vitest run tests/tap-config.test.ts tests/tap-list.test.ts tests/scaffold.test.ts
+```
+
+Live device authorization, a populated OS keyring, interactive terminal input, real package-manager updates, cluster provisioning and network-backed catalog operations are outside this replay. The matrix identifies their expected effects from the pinned source and requirements.
