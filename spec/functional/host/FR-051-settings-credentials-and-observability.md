@@ -1,0 +1,38 @@
+---
+id: FR-051
+title: "Invocation settings, credentials and observation"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-047"
+    type: requires
+---
+
+## Description
+
+The host shall bind one validated settings snapshot and credential backend selection per invocation. The terminal and telemetry consume typed observations of the invocation.
+
+## Behavior
+
+Resolve config-root flag, environment and XDG defaults once, then apply the documented user, project, environment and flag precedence. `--no-project-config` excludes project settings before resolving values. Track an origin for each value used by config and doctor, and expose only safe diagnostic metadata. Resolve legacy special cases from the parity fixtures. A settings change transitions `Read → Validate → Commit` under the namespace writer lock. Release the lock before unrelated external I/O.
+
+Credential references resolve through registered secret declarations and supported environment, keyring and age inputs. Keep missing values, locked stores and corrupt ciphertext distinguishable. Legacy age reads and isolated Rust writes follow ADR-001. An explicit import stages validated ciphertext before publishing the Rust-owned store. A shared-store mutation ends before any domain side effect that needs that write.
+
+The invocation owns one terminal session. Its progression is `Plain | Interactive → Reporting → Finished`. A live region can yield to a prompt and then resume from the most recent semantic snapshot. Interruption, input failure and write failure restore terminal modes. On a pipe no raw input or animated control sequences are used. Results are rendered through the kit stream conventions.
+
+Telemetry starts disabled. ADR-001's operator-only consent is evaluated independently of the invocation config root. A consent-bound sink accepts typed operation events, with bounded queue and send lifetime. Revoking consent stops new sends and discards queued observations. Offline mode suppresses remote send initialization even if local consent is enabled. Exporter failure remains separate from the requested operation's status.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-051-AC-1 | For seeded file and environment fixtures, the result reports each resolved setting and its origin consistently across config and doctor. Adding `--no-project-config` removes project values without altering files. | bdd-spec-by-example |
+| FR-051-AC-2 | A rejected YAML edit preserves the prior file. Concurrent successful edits to separate permitted keys within one namespace retain both edits under the compatible legacy lock. | deterministic-simulation |
+| FR-051-AC-3 | A shared age write or failed isolated import aborts before any consuming operation mutates resources. Valid isolated import preserves the legacy identity and ciphertext and exposes selected values only to an authorized provider. | negative-abuse-testing |
+| FR-051-AC-4 | A PTY fixture regains its original terminal mode and cursor after progress, prompt, interruption and output failure. Piped stdout retains result bytes and progress uses plain stderr. | integration-testing |
+| FR-051-AC-5 | With project-only consent, invalid consent, revoked consent or offline mode, remote exporter sends are zero. Enabled online telemetry contains only allowed event fields, and a failing exporter preserves command status. | bdd-spec-by-example |
+
+## Dependencies
+
+- [Host configuration, credentials and terminal contract](./FR-047-rust-host-contract.md)
+- [Core configuration](../core/FR-020-core-plugin-schema.md)
+- [Terminal policy](../../non-functional/local/NFR-001-output-via-ix-ui-cli.md)
