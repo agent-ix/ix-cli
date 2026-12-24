@@ -166,7 +166,7 @@ fn auth() -> Command {
             option("username"),
             option("display-name"),
             option("groups"),
-            option("ttl"),
+            integer_option("ttl"),
         ]),
         group("kubeconfig", "Manage operator kubeconfigs").subcommand(
             leaf("issue", "Issue an operator kubeconfig").args([
@@ -176,7 +176,7 @@ fn auth() -> Command {
             ]),
         ),
         leaf("reset-admin", "Reset the local administrator password").arg(option("user")),
-        leaf("reset-user", "Reset a local user password").args([email(), option("ttl")]),
+        leaf("reset-user", "Reset a local user password").args([email(), integer_option("ttl")]),
         leaf("rotate-password", "Rotate a local user password").args([
             email(),
             flag("current-password-stdin"),
@@ -202,25 +202,27 @@ fn auth() -> Command {
 fn auth_config() -> Command {
     group("config", "Configure local authentication").subcommands([
         group("email", "Configure email delivery").subcommands([
-            leaf("disable", "Disable email delivery").arg(option("rollout-timeout")),
+            leaf("disable", "Disable email delivery").arg(integer_option("rollout-timeout")),
             leaf("enable", "Enable email delivery").args([
                 option("smtp-host").required(true),
-                option("smtp-port").required(true),
+                integer_option("smtp-port").required(true),
                 option("smtp-user").required(true),
                 option("from").required(true),
                 flag("smtp-password-stdin"),
                 flag("no-starttls"),
-                option("rollout-timeout"),
+                integer_option("rollout-timeout"),
             ]),
             leaf("show", "Show email delivery settings"),
             leaf("test", "Send a test email").arg(required("to", "TO")),
         ]),
         group("password-reset", "Configure password resets").subcommands([
-            leaf("set", "Set the password reset mode").arg(required("mode", "MODE")),
+            leaf("set", "Set the password reset mode")
+                .args([required("mode", "MODE"), integer_option("rollout-timeout")]),
             leaf("show", "Show the password reset mode"),
         ]),
         group("registration", "Configure user registration").subcommands([
-            leaf("set", "Set the registration mode").arg(required("mode", "MODE")),
+            leaf("set", "Set the registration mode")
+                .args([required("mode", "MODE"), integer_option("rollout-timeout")]),
             leaf("show", "Show the registration mode"),
         ]),
         group("social", "Manage social login providers").subcommands([
@@ -235,9 +237,12 @@ fn auth_config() -> Command {
                 option("token-url"),
                 option("userinfo-url"),
                 option("scopes"),
+                option("auto-link"),
+                integer_option("rollout-timeout"),
             ]),
             leaf("list", "List social login providers"),
-            leaf("remove", "Remove a social login provider").arg(id()),
+            leaf("remove", "Remove a social login provider")
+                .args([id(), integer_option("rollout-timeout")]),
             leaf("show", "Show a social login provider").arg(id()),
         ]),
     ])
@@ -276,6 +281,12 @@ fn group(name: &'static str, description: &'static str) -> Command {
 
 fn option(name: &'static str) -> Arg {
     Arg::new(name).long(name).value_name("VALUE")
+}
+
+fn integer_option(name: &'static str) -> Arg {
+    option(name)
+        .value_parser(value_parser!(i64))
+        .allow_negative_numbers(true)
 }
 
 fn flag(name: &'static str) -> Arg {

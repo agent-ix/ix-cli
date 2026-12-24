@@ -138,6 +138,19 @@ fn separates_unknown_invalid_and_inactive_commands_without_echoing_input() {
     diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
     assert!(!text(&output.stderr).contains("omit-this-secret"));
 
+    let output = ix(&[
+        "--diagnostics-format=json",
+        "local",
+        "auth",
+        "config",
+        "password-reset",
+        "set",
+        "email",
+        "--rollout-timeout",
+        "not-an-integer",
+    ]);
+    diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
+
     for route in ["flow", "login", "logout", "whoami"] {
         let output = ix(&["--diagnostics-format=json", route, "--help"]);
         let json = diagnostic(&output, Outcome::Refused.code(), "provider_unavailable");
