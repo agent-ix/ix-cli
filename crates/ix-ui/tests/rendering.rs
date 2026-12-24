@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::io;
+use std::io::{self, Write};
 use std::time::Duration;
 
 use ix_trace_rs::trace;
 use ix_ui::{
     Alignment, Background, Capabilities, Choice, Column, Completion, DiagnosticFields, FrameStatus,
     HelpPage, HelpSection, Key, ListingRow, NamedEntry, PhaseRow, PhaseSnapshot, PhaseState,
-    ProgressLog, Prompt, PromptAnswer, PromptKind, Record, Renderer, Theme,
+    ProgressLog, ProgressSession, Prompt, PromptAnswer, PromptKind, Record, Renderer, Theme,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -351,6 +351,79 @@ fn plain_progress_emits_each_transition_once() -> io::Result<()> {
         b"[T+1.2s] auth: install running\n[T+1.2s] auth: install done\n"
     );
     Ok(())
+}
+
+#[test]
+#[trace("FR-048-AC-11")]
+fn progress_session_replaces_its_frame_and_restores_the_cursor() -> io::Result<()> {
+    let active = [row("auth", PhaseState::Running, None)];
+    let running = PhaseSnapshot {
+        title: "ix local up · auth",
+        status: FrameStatus::Running,
+        preflight: &[],
+        rows: &active,
+        elapsed: Duration::ZERO,
+        completion: None,
+    };
+    let done = [row("auth", PhaseState::Done, Some("1/1"))];
+    let final_snapshot = PhaseSnapshot {
+        status: FrameStatus::Passed,
+        rows: &done,
+        completion: Some(Completion::Success("Ready.")),
+        ..running
+    };
+    let mut sink = Vec::new();
+    let mut session = ProgressSession::new(plain(80), &mut sink);
+    session.update(running)?;
+    session.update(PhaseSnapshot {
+        elapsed: Duration::from_millis(80),
+        ..running
+    })?;
+    session.finish(final_snapshot)?;
+    let screen = String::from_utf8_lossy(&sink);
+    assert_eq!(screen.matches("\x1b[?25l").count(), 1);
+    assert_eq!(screen.matches("\x1b[4A\x1b[J").count(), 2);
+    assert!(screen.contains("⠋"));
+    assert!(screen.contains("⠙"));
+    assert!(screen.ends_with("✧ Ready.\r\n\x1b[?25h"));
+
+    let capabilities = Capabilities::new(80, true, true, false).with_cursor_visible(false);
+    sink.clear();
+    ProgressSession::new(Renderer::new(capabilities, Theme::Dark, None), &mut sink)
+        .finish(final_snapshot)?;
+    assert!(!String::from_utf8_lossy(&sink).contains("\x1b[?25"));
+
+    let mut failing = FlushFailsOnce::default();
+    let mut session = ProgressSession::new(plain(80), &mut failing);
+    let error = session
+        .update(running)
+        .expect_err("first display flush must fail");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert!(session.update(running).is_err());
+    drop(session);
+    assert!(failing.bytes.ends_with(b"\x1b[?25h"));
+    Ok(())
+}
+
+#[derive(Default)]
+struct FlushFailsOnce {
+    failed: bool,
+    bytes: Vec<u8>,
+}
+
+impl Write for FlushFailsOnce {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.failed {
+            Ok(())
+        } else {
+            self.failed = true;
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
 }
 
 fn drive(

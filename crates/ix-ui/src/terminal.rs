@@ -11,12 +11,14 @@ use crate::Capabilities;
 
 /// In-place view on a caller-owned terminal writer.
 ///
-/// Dropping this view restores a visible cursor and leaves its latest frame.
+/// Dropping this view restores the caller's cursor state and leaves its latest frame.
 pub struct LiveFrame<'a, W: Write> {
     writer: &'a mut W,
     lines: usize,
     interactive: bool,
-    cursor_hidden: bool,
+    hide_cursor: bool,
+    cursor_changed: bool,
+    failed: bool,
 }
 
 impl<'a, W: Write> LiveFrame<'a, W> {
@@ -27,7 +29,9 @@ impl<'a, W: Write> LiveFrame<'a, W> {
             writer,
             lines: 0,
             interactive: capabilities.interactive(),
-            cursor_hidden: false,
+            hide_cursor: capabilities.cursor_visible,
+            cursor_changed: false,
+            failed: false,
         }
     }
 
@@ -37,12 +41,25 @@ impl<'a, W: Write> LiveFrame<'a, W> {
     ///
     /// Returns the writer's I/O error.
     #[implements("FR-048-AC-4")]
+    #[implements("FR-048-AC-11")]
     pub fn draw(&mut self, frame: &str) -> io::Result<()> {
         if !self.interactive {
             return Ok(());
         }
-        if !self.cursor_hidden {
-            self.cursor_hidden = true;
+        if self.failed {
+            return Err(io::Error::other("The terminal session has already failed."));
+        }
+        let result = self.draw_frame(frame);
+        if result.is_err() {
+            self.failed = true;
+            let _ = self.restore_cursor();
+        }
+        result
+    }
+
+    fn draw_frame(&mut self, frame: &str) -> io::Result<()> {
+        if self.hide_cursor && !self.cursor_changed {
+            self.cursor_changed = true;
             self.writer.write_all(b"\x1b[?25l")?;
         }
         if self.lines > 0 {
@@ -66,10 +83,10 @@ impl<'a, W: Write> LiveFrame<'a, W> {
     }
 
     fn restore_cursor(&mut self) -> io::Result<()> {
-        if self.cursor_hidden {
+        if self.cursor_changed {
             self.writer.write_all(b"\x1b[?25h")?;
             self.writer.flush()?;
-            self.cursor_hidden = false;
+            self.cursor_changed = false;
         }
         Ok(())
     }

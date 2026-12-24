@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::layout::{cells, hanging, line, safe};
 use crate::theme::Style;
-use crate::{Completion, FrameStatus, Renderer};
+use crate::{Completion, FrameStatus, LiveFrame, Renderer};
 
 /// The current phase state supplied by a controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,6 +306,79 @@ impl ProgressLog {
         writer.write_all(output.as_bytes())?;
         self.previous
             .insert(service.to_owned(), (phase.to_owned(), state));
-        Ok(())
+        writer.flush()
+    }
+}
+
+enum ProgressOutput<'a, W: Write> {
+    Terminal(LiveFrame<'a, W>),
+    Plain { writer: &'a mut W, log: ProgressLog },
+}
+
+/// One live or redirected progress presentation on a diagnostic writer.
+///
+/// Publish operation snapshots as they arrive. On a terminal, redraw with the
+/// latest snapshot and updated elapsed time on an 80 ms tick. The same tick on
+/// a pipe emits nothing unless a phase changes.
+pub struct ProgressSession<'a, W: Write> {
+    renderer: Renderer,
+    output: ProgressOutput<'a, W>,
+}
+
+impl<'a, W: Write> ProgressSession<'a, W> {
+    /// Borrow a diagnostic writer for this operation.
+    #[must_use]
+    #[implements("FR-048-AC-11")]
+    pub fn new(renderer: Renderer, writer: &'a mut W) -> Self {
+        let output = if renderer.capabilities.interactive() {
+            ProgressOutput::Terminal(LiveFrame::new(writer, renderer.capabilities))
+        } else {
+            ProgressOutput::Plain {
+                writer,
+                log: ProgressLog::default(),
+            }
+        };
+        Self { renderer, output }
+    }
+
+    /// Present the current snapshot as a redraw or a sequence of transitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic-writer I/O error.
+    #[implements("FR-048-AC-7")]
+    #[implements("FR-048-AC-11")]
+    pub fn update(&mut self, snapshot: PhaseSnapshot<'_>) -> io::Result<()> {
+        match &mut self.output {
+            ProgressOutput::Terminal(frame) => frame.draw(&self.renderer.phases(snapshot)),
+            ProgressOutput::Plain { writer, log } => {
+                for row in snapshot.rows {
+                    log.transition(*writer, row.service, row.phase, row.state, snapshot.elapsed)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Publish the final snapshot and release the diagnostic writer.
+    ///
+    /// A pipe receives each final transition and any final diagnostic. The
+    /// caller emits any command result through its existing result stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic-writer I/O error.
+    #[implements("FR-048-AC-11")]
+    pub fn finish(mut self, snapshot: PhaseSnapshot<'_>) -> io::Result<()> {
+        self.update(snapshot)?;
+        match self.output {
+            ProgressOutput::Terminal(frame) => frame.finish(),
+            ProgressOutput::Plain { writer, .. } => {
+                if let Some(Completion::Diagnostic(record)) = snapshot.completion {
+                    writer.write_all(self.renderer.diagnostic(record).as_bytes())?;
+                }
+                writer.flush()
+            }
+        }
     }
 }

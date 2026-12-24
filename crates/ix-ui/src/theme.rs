@@ -32,6 +32,7 @@ pub struct Capabilities {
     columns: usize,
     interactive: bool,
     colored: bool,
+    pub(crate) cursor_visible: bool,
 }
 
 impl Capabilities {
@@ -48,7 +49,16 @@ impl Capabilities {
             columns: columns.max(2),
             interactive,
             colored: ColorChoice::Auto.decide(interactive, no_color),
+            cursor_visible: true,
         }
+    }
+
+    /// Record the current cursor state when reusing a terminal already
+    /// controlled by another UI session.
+    #[must_use]
+    pub const fn with_cursor_visible(mut self, visible: bool) -> Self {
+        self.cursor_visible = visible;
+        self
     }
 
     /// Whether this surface supports interactive presentation.

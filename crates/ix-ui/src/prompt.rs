@@ -146,6 +146,7 @@ impl Renderer {
     /// Returns an error from terminal mode changes, input, or output.
     #[implements("FR-048-AC-8")]
     #[implements("FR-048-AC-10")]
+    #[implements("FR-048-AC-11")]
     pub fn terminal_prompt(
         self,
         writer: &mut impl Write,
@@ -157,8 +158,8 @@ impl Renderer {
         }
         let mut mode = RawMode::enter()?;
         let answer = self.prompt(writer, input_terminal, prompt, terminal_key);
-        mode.restore()?;
-        answer
+        let restored = mode.restore();
+        answer.and_then(|answer| restored.map(|()| answer))
     }
 
     fn prompt_view(

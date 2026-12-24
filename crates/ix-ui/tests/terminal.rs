@@ -19,6 +19,7 @@ const DRIVER: &str = "IX_UI_TEST_PROMPT_DRIVER";
 
 #[test]
 #[trace("FR-048-AC-10")]
+#[trace("FR-048-AC-11")]
 fn real_terminal_prompt_restores_mode_on_submit_and_escape() -> io::Result<()> {
     if let Ok(mode) = env::var(DRIVER) {
         return prompt_driver(&mode);
@@ -26,6 +27,7 @@ fn real_terminal_prompt_restores_mode_on_submit_and_escape() -> io::Result<()> {
     for (mode, input, ending) in [
         ("submit", "private-fixture\r", "? Password ••••••••"),
         ("cancel", "private-fixture\x1b", "? Password «cancelled»"),
+        ("output-error", "", "\x1b[?25l"),
     ] {
         let pair = openpty(None, None)?;
         let slave = File::from(pair.slave);
@@ -44,8 +46,10 @@ fn real_terminal_prompt_restores_mode_on_submit_and_escape() -> io::Result<()> {
                 .spawn()?,
         );
         let mut transcript = Vec::new();
-        read_until(&mut master, &mut transcript, "? Password")?;
-        master.write_all(input.as_bytes())?;
+        if !input.is_empty() {
+            read_until(&mut master, &mut transcript, "? Password")?;
+            master.write_all(input.as_bytes())?;
+        }
         read_until(&mut master, &mut transcript, "\x1b[?25h")?;
         let status = child.0.wait()?;
         assert!(status.success(), "{mode} child status: {status}");
@@ -64,11 +68,41 @@ fn prompt_driver(mode: &str) -> io::Result<()> {
         hint: None,
         kind: PromptKind::Text { masked: true },
     };
-    let answer = renderer.terminal_prompt(&mut io::stderr().lock(), true, prompt)?;
+    let mut stderr = io::stderr().lock();
+    if mode == "output-error" {
+        let mut writer = FailFrameOnce {
+            writer: &mut stderr,
+            writes: 0,
+        };
+        return match renderer.terminal_prompt(&mut writer, true, prompt) {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(io::Error::other("expected the injected output failure")),
+        };
+    }
+    let answer = renderer.terminal_prompt(&mut stderr, true, prompt)?;
     match (mode, answer) {
         ("submit", PromptAnswer::Text(value)) if value == "private-fixture" => Ok(()),
         ("cancel", PromptAnswer::Cancelled) => Ok(()),
         _ => Err(io::Error::other("unexpected prompt answer")),
+    }
+}
+
+struct FailFrameOnce<'a, W> {
+    writer: &'a mut W,
+    writes: usize,
+}
+
+impl<W: std::io::Write> std::io::Write for FailFrameOnce<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        if self.writes == 2 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.writer.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
     }
 }
 
