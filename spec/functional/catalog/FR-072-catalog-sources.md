@@ -1,0 +1,55 @@
+---
+id: FR-072
+title: "Read configured marketplace catalog sources"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-052"
+    type: derives_from
+---
+
+# Read configured marketplace catalog sources
+
+## Description
+
+When a catalog is requested, the marketplace shall validate its metadata against
+an operator-selected source registration before exposing any entries.
+
+## Behavior
+
+Each source has its own path-safe ID, permitted publisher and locator. Official
+and private registrations use HTTPS. Operator additions can also name a custom
+HTTPS endpoint, a Git repository over HTTPS at a full commit ID, or an absolute
+local JSON file. A Git registration reads the root `ix-index.json` from that
+commit. Source IDs are unique within a request. An input URL must have a host
+and must exclude credentials, query parameters and fragments. Network reads have
+a 30-second deadline, authenticate TLS peer identity and refuse redirects. The
+HTTPS transport uses only explicit source-bound authorization supplied by its
+caller. It ignores ambient authentication and proxy settings. A Git read uses
+an isolated temporary repository and prohibits ambient credentials, repository
+checkout and execution of publisher content.
+
+A V1 catalog is UTF-8 JSON with `schema_version: 1`, `publisher` and `entries`.
+Each entry has `name`, a SemVer `version`, and a nonempty distinct list of
+`contributions` chosen from `command`, `server`, `element`, `profile` and
+`bundle`. Source IDs, publishers and module names use lowercase ASCII identifiers
+beginning with a letter and followed by letters, digits or hyphens, up to 64
+bytes each. Catalog decoding rejects unknown fields or values, unsupported
+versions and duplicate `(name, version)` pairs. The catalog encoded size limit is
+1 MiB. The declared publisher must equal the operator's registered publisher
+for that source, including when a cache entry is reopened. Discovery metadata
+carries no authority for installation, activation or execution. The installer
+owns artifact trust and verification under the module lifecycle contract.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-072-AC-1 | Official, private, Git, local and HTTPS fixture registrations yield distinct source identities and the matching registered publisher. Duplicate source IDs, malformed locators and a mismatched catalog publisher return typed failures. | Test |
+| FR-072-AC-2 | Unknown fields or contribution kinds, unsupported versions, malformed identities or SemVer, duplicate entries or contribution kinds, empty contribution lists and oversized inputs are refused before they produce discovery records. | Test |
+| FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure supplies a typed error. | Test |
+
+## Dependencies
+
+- [Marketplace and activation boundaries](../../architecture/ADR-001-rust-ix-host.md)
+- [Marketplace and host ownership](../../assurance/AD-001-ix-application.md)
+- [Host discovery and contributions](../host/FR-052-module-contribution-integration.md)
