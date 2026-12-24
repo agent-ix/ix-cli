@@ -39,7 +39,13 @@ fn main() -> ExitCode {
     )
 }
 
-#[implements("FR-047-AC-2", "FR-047-AC-5")]
+#[implements(
+    "FR-047-AC-2",
+    "FR-047-AC-5",
+    "FR-049-AC-1",
+    "FR-049-AC-2",
+    "FR-049-AC-6"
+)]
 fn execute(
     args: Vec<OsString>,
     providers: &impl dispatch::Executables,
@@ -79,5 +85,149 @@ fn execute(
             }
             error.exit_code()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::ffi::OsString;
+    use std::io::{self, Write};
+    use std::path::Path;
+    use std::process::ExitCode;
+
+    use ix_cli_kit::Outcome;
+    use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
+    use ix_trace_rs::trace;
+
+    use super::{ColorDecision, execute};
+    use crate::dispatch::{Executables, OptionalRoute};
+
+    #[derive(Default)]
+    struct Resolver<'a> {
+        calls: Cell<usize>,
+        route: Cell<Option<OptionalRoute>>,
+        path: Option<&'a Path>,
+    }
+
+    impl Executables for Resolver<'_> {
+        fn entrypoint(&self, route: OptionalRoute) -> Option<&Path> {
+            self.calls.set(self.calls.get() + 1);
+            self.route.set(Some(route));
+            self.path
+        }
+    }
+
+    fn invoke(
+        args: &[&str],
+        resolver: &Resolver<'_>,
+        stdout: &mut impl Write,
+    ) -> (ExitCode, Vec<u8>) {
+        let args = ["ix", "--diagnostics-format=json"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect();
+        let mut stderr = Vec::new();
+        let status = execute(
+            args,
+            resolver,
+            stdout,
+            &mut stderr,
+            ColorDecision::default(),
+        );
+        (status, stderr)
+    }
+
+    #[trace("FR-049-AC-1", "FR-049-AC-2")]
+    #[test]
+    fn offline_and_rejected_requests_skip_provider_resolution() {
+        let resolver = Resolver::default();
+        for args in [&["--help"][..], &["version"], &["completion", "bash"]] {
+            let mut output = Vec::new();
+            let (exit, diagnostics) = invoke(args, &resolver, &mut output);
+            assert_eq!(exit, ExitCode::SUCCESS, "{args:?}: {diagnostics:?}");
+            assert!(!output.is_empty(), "{args:?}");
+            assert!(diagnostics.is_empty(), "{args:?}");
+        }
+        for (args, expected) in [
+            (
+                &["local", "cluster", "unknown"][..],
+                ExitCode::from(RESERVED_COMMAND_NOT_FOUND),
+            ),
+            (&["config", "set"][..], Outcome::Invalid.into()),
+        ] {
+            let mut output = Vec::new();
+            let (exit, diagnostics) = invoke(args, &resolver, &mut output);
+            assert_eq!(exit, expected, "{args:?}: {diagnostics:?}");
+            assert!(output.is_empty(), "{args:?}");
+            assert!(!diagnostics.is_empty(), "{args:?}");
+        }
+        assert_eq!(resolver.calls.get(), 0);
+    }
+
+    #[trace("FR-049-AC-3", "FR-049-AC-4")]
+    #[test]
+    fn provider_resolution_distinguishes_absence_invalid_path_and_spawn_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let executable = std::env::current_exe()?;
+        let impossible_path = executable.join("ix-provider");
+        for (path, outcome, kind, reason) in [
+            (None, Outcome::Refused, "provider_unavailable", None),
+            (
+                Some(Path::new("relative-provider")),
+                Outcome::Internal,
+                "provider_failed",
+                None,
+            ),
+            (
+                Some(impossible_path.as_path()),
+                Outcome::Internal,
+                "provider_failed",
+                Some("spawn"),
+            ),
+        ] {
+            let resolver = Resolver {
+                path,
+                ..Resolver::default()
+            };
+            let mut output = Vec::new();
+            let (exit, diagnostics) = invoke(&["flow"], &resolver, &mut output);
+            assert_eq!(exit, outcome.into(), "{path:?}");
+            assert_eq!(resolver.route.get(), Some(OptionalRoute::Flow));
+            assert_eq!(resolver.calls.get(), 1);
+            assert!(output.is_empty());
+            let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
+            assert_eq!(record["kind"], kind);
+            assert_eq!(record["reason"].as_str(), reason);
+            if path.is_none() {
+                assert_eq!(record["remedy"], "Install and enable the ix-flow provider.");
+            }
+        }
+        Ok(())
+    }
+
+    struct ClosedOutput;
+
+    impl Write for ClosedOutput {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[trace("FR-049-AC-6")]
+    #[test]
+    fn failed_output_terminates_with_a_diagnostic() -> Result<(), serde_json::Error> {
+        let resolver = Resolver::default();
+        let (exit, diagnostics) = invoke(&["version"], &resolver, &mut ClosedOutput);
+        assert_eq!(exit, Outcome::Internal.into());
+        let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
+        assert_eq!(record["kind"], "output_failed");
+        assert_eq!(resolver.calls.get(), 0);
+        Ok(())
     }
 }

@@ -3,7 +3,7 @@
 
 //! Dispatch parsed routes and preserve executable provider outcomes (FR-047).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command as ProcessCommand, ExitCode, ExitStatus};
@@ -69,23 +69,73 @@ impl OptionalRoute {
     }
 }
 
-#[implements("FR-047-AC-1", "FR-047-AC-2", "FR-047-AC-14")]
+enum Operation<'a> {
+    Help(&'a Command),
+    Version(VersionFormat),
+    Completion(Shell),
+    Update(UpdateMode),
+    Builtin(Vec<&'a str>),
+    Executable(ExecutableInvocation<'a>),
+}
+
+enum VersionFormat {
+    Text,
+    Json,
+}
+
+enum UpdateMode {
+    Check,
+    Install,
+}
+
+struct ExecutableInvocation<'a> {
+    route: OptionalRoute,
+    args: Vec<&'a OsStr>,
+    config_root: Option<&'a OsStr>,
+}
+
+#[implements("FR-049-AC-1", "FR-049-AC-2", "FR-049-AC-6")]
 pub(crate) fn run(
     command: &Command,
     matches: &ArgMatches,
     providers: &impl Executables,
     stdout: &mut impl Write,
 ) -> Result<ExitCode, HostError> {
+    match select(command, matches)? {
+        Operation::Help(definition) => {
+            definition
+                .clone()
+                .write_long_help(stdout)
+                .map_err(HostError::OutputWrite)?;
+            stdout.flush().map_err(HostError::OutputWrite)?;
+            Ok(Outcome::Ok.into())
+        }
+        Operation::Version(format) => version(format, stdout),
+        Operation::Completion(shell) => completion(shell, stdout),
+        Operation::Update(mode) => update(mode, stdout),
+        Operation::Builtin(path) => Err(HostError::BuiltinUnavailable(canonical_route(&path))),
+        Operation::Executable(invocation) => passthrough(invocation, providers),
+    }
+}
+
+#[implements("FR-047-AC-1", "FR-047-AC-2", "FR-047-AC-14", "FR-049-AC-2")]
+fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation<'a>, HostError> {
     let mut path = Vec::new();
     let mut definition = command;
     let mut parsed = matches;
     while let Some((name, child)) = parsed.subcommand() {
         let Some(subcommand) = definition.find_subcommand(name) else {
             return match path.as_slice() {
-                [] => OptionalRoute::from_name(name)
-                    .map_or(Err(HostError::UnknownCommand), |route| {
-                        passthrough(route, child, matches, providers)
-                    }),
+                [] => match OptionalRoute::from_name(name) {
+                    Some(route) => Ok(Operation::Executable(ExecutableInvocation {
+                        route,
+                        args: child.get_raw("").into_iter().flatten().collect(),
+                        config_root: matches
+                            .get_one::<OsString>("config-root")
+                            .map(OsString::as_os_str),
+                    })),
+                    None => Err(HostError::UnknownCommand),
+                },
                 ["local", "cluster"] if name == "up" => Err(HostError::RemovedClusterUp),
                 _ => Err(HostError::UnknownCommand),
             };
@@ -95,20 +145,25 @@ pub(crate) fn run(
         parsed = child;
     }
 
-    match path.as_slice() {
-        ["version"] => version(parsed, stdout),
-        ["completion"] => completion(parsed, stdout),
-        ["update"] => update(parsed, stdout),
-        _ if definition.has_subcommands() => {
-            definition
-                .clone()
-                .write_long_help(stdout)
-                .map_err(HostError::OutputWrite)?;
-            stdout.flush().map_err(HostError::OutputWrite)?;
-            Ok(Outcome::Ok.into())
-        }
-        _ => Err(HostError::BuiltinUnavailable(canonical_route(&path))),
-    }
+    let operation = match path.as_slice() {
+        ["version"] => Operation::Version(if parsed.get_flag("json") {
+            VersionFormat::Json
+        } else {
+            VersionFormat::Text
+        }),
+        ["completion"] => Operation::Completion(parsed.get_one::<Shell>("shell").copied().ok_or(
+            HostError::InvalidInvocation("A completion shell is required."),
+        )?),
+        ["update"] if parsed.contains_id("registry") => return Err(HostError::UnsupportedRegistry),
+        ["update"] => Operation::Update(if parsed.get_flag("check") {
+            UpdateMode::Check
+        } else {
+            UpdateMode::Install
+        }),
+        _ if definition.has_subcommands() => Operation::Help(definition),
+        _ => Operation::Builtin(path),
+    };
+    Ok(operation)
 }
 
 fn canonical_route(path: &[&str]) -> String {
@@ -127,8 +182,8 @@ struct Version {
     source_state: &'static str,
 }
 
-fn version(matches: &ArgMatches, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
-    if matches.get_flag("json") {
+fn version(format: VersionFormat, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
+    if matches!(format, VersionFormat::Json) {
         let version = Version {
             version: env!("CARGO_PKG_VERSION"),
             revision: env!("IX_SOURCE_REVISION"),
@@ -141,27 +196,16 @@ fn version(matches: &ArgMatches, stdout: &mut impl Write) -> Result<ExitCode, Ho
     result_line(stdout, &format!("ix {LONG_VERSION}"))
 }
 
-fn completion(matches: &ArgMatches, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
-    let shell = matches
-        .get_one::<Shell>("shell")
-        .copied()
-        .ok_or(HostError::InvalidInvocation(
-            "A completion shell is required.",
-        ))?;
+fn completion(shell: Shell, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
     let mut output = Vec::new();
     clap_complete::generate(shell, &mut routes::command(), "ix", &mut output);
     write_output(stdout, &output)
 }
 
-fn update(matches: &ArgMatches, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
-    if matches.contains_id("registry") {
-        return Err(HostError::UnsupportedRegistry);
-    }
-
-    let action = if matches.get_flag("check") {
-        "check for a newer Rust IX release"
-    } else {
-        "update Rust IX"
+fn update(mode: UpdateMode, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
+    let action = match mode {
+        UpdateMode::Check => "check for a newer Rust IX release",
+        UpdateMode::Install => "update Rust IX",
     };
     result_line(
         stdout,
@@ -185,13 +229,12 @@ pub(crate) fn write_output(stdout: &mut impl Write, output: &[u8]) -> Result<Exi
     Ok(Outcome::Ok.into())
 }
 
-#[implements("FR-047-AC-8")]
+#[implements("FR-047-AC-8", "FR-049-AC-3", "FR-049-AC-4", "FR-049-AC-5")]
 fn passthrough(
-    route: OptionalRoute,
-    parsed: &ArgMatches,
-    globals: &ArgMatches,
+    invocation: ExecutableInvocation<'_>,
     providers: &impl Executables,
 ) -> Result<ExitCode, HostError> {
+    let route = invocation.route;
     let name = route.name();
     let path = providers
         .entrypoint(route)
@@ -203,21 +246,20 @@ fn passthrough(
         return Err(HostError::ProviderPath(name));
     }
 
-    let mut child = ProcessCommand::new(path);
-    child.env_clear();
-    if let Some(args) = parsed.get_raw("") {
-        child.args(args);
-    }
-    if let Some(root) = globals.get_one::<OsString>("config-root") {
-        child.env("IX_CONFIG_ROOT", root);
+    let mut command = ProcessCommand::new(path);
+    command.args(invocation.args).env_clear();
+    if let Some(root) = invocation.config_root {
+        command.env("IX_CONFIG_ROOT", root);
     }
 
-    let status = child
-        .status()
-        .map_err(|source| HostError::ProviderProcess {
-            route: name,
-            source,
-        })?;
+    let mut child = command.spawn().map_err(|source| HostError::ProviderSpawn {
+        route: name,
+        source,
+    })?;
+    let status = child.wait().map_err(|source| HostError::ProviderWait {
+        route: name,
+        source,
+    })?;
     provider_status(name, status)
 }
 
@@ -261,7 +303,7 @@ mod tests {
         }
     }
 
-    #[trace("FR-047-AC-8")]
+    #[trace("FR-047-AC-8", "FR-049-AC-5")]
     #[test]
     fn passes_native_arguments_directly_to_a_provider() -> Result<(), Box<dyn std::error::Error>> {
         let value = OsString::from_vec(vec![b' ', b'-', 0xff]);
@@ -279,7 +321,7 @@ mod tests {
         Ok(())
     }
 
-    #[trace("FR-047-AC-8")]
+    #[trace("FR-047-AC-8", "FR-049-AC-5")]
     #[test]
     fn preserves_permitted_status_and_signal_and_refuses_reserved_status() -> Result<(), HostError>
     {

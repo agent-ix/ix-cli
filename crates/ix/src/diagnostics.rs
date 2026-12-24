@@ -51,8 +51,14 @@ pub(crate) enum HostError {
     },
     #[error("`ix {0}` requires a built-in command provider in this Rust installation.")]
     BuiltinUnavailable(String),
-    #[error("Could not start or wait for the `ix {route}` provider.")]
-    ProviderProcess {
+    #[error("Could not start the `ix {route}` provider.")]
+    ProviderSpawn {
+        route: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Could not wait for the `ix {route}` provider.")]
+    ProviderWait {
         route: &'static str,
         #[source]
         source: io::Error,
@@ -90,9 +96,10 @@ impl HostError {
             Self::OptionalUnavailable { .. } | Self::BuiltinUnavailable(_) => {
                 ErrorCode::ProviderUnavailable
             }
-            Self::ProviderProcess { .. } | Self::ProviderPath(_) | Self::ChildStatus(_) => {
-                ErrorCode::ProviderFailed
-            }
+            Self::ProviderSpawn { .. }
+            | Self::ProviderWait { .. }
+            | Self::ProviderPath(_)
+            | Self::ChildStatus(_) => ErrorCode::ProviderFailed,
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
         }
     }
@@ -121,6 +128,16 @@ impl HostError {
             },
             Self::BuiltinUnavailable(route) => DiagnosticFields {
                 subject: Some(route),
+                ..DiagnosticFields::default()
+            },
+            Self::ProviderSpawn { route, .. } => DiagnosticFields {
+                subject: Some(route),
+                reason: Some("spawn"),
+                ..DiagnosticFields::default()
+            },
+            Self::ProviderWait { route, .. } => DiagnosticFields {
+                subject: Some(route),
+                reason: Some("wait"),
                 ..DiagnosticFields::default()
             },
             Self::RemovedClusterUp => DiagnosticFields {
