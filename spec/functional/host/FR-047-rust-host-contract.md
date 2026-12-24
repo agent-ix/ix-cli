@@ -21,7 +21,7 @@ The Rust IX host shall compose the shipped IX command surface and explicitly act
 | FR-047-AC-7 | Manifest admission rejects unsupported versions, unsafe paths, reserved routes, legacy storage names and conflicting declarations without spawning an executable or writing storage. Distinct qualified IDs derive distinct storage namespaces. Help and completion use static metadata from the admitted manifest. | bdd-spec-by-example |
 | FR-047-AC-8 | Passthrough preserves remaining argv, streams and permitted child status. Structured mode streams progress and emits a result only after a version-compatible completed exchange. If the child or its pipes remain open past the completion deadline, the host emits a protocol error without a final payload and terminates the child and its descendants. | bdd-spec-by-example |
 | FR-047-AC-9 | The broker accepts only an operation from the current verified receipt matching a grant, approved audience and typed parameters. Denial precedes secret lookup. The host sends no brokered credential bytes in arguments, environment or frames and returns only projected result fields. Replacing the active receipt invalidates previous grants. | negative-abuse-testing |
-| FR-047-AC-10 | Catalog results provide source and publisher identity. A lock request alone cannot activate code. A validated install atomically activates its pinned receipt, and untrusted, ambiguous, incompatible or interrupted operations leave the previous activation intact. | bdd-spec-by-example |
+| FR-047-AC-10 | Catalog results provide source and publisher identity. A lock request alone cannot activate code. A validated activation atomically publishes the pinned receipt bindings. Trust, ambiguity and compatibility rejections and interruption before publication preserve the previous active set. Interruption after durable publication preserves the new complete set. A remaining publication intent blocks affected operations until recovery. | bdd-spec-by-example |
 | FR-047-AC-11 | Installing or listing a server, profile or element has no deployment, application or scaffolding side effects. An explicit selection resolves the verified pinned contribution. | bdd-spec-by-example |
 | FR-047-AC-12 | Host, first-party Rust libraries and module SDK package metadata identify AGPL-3.0-or-later. The implementation diff preserves the npm entrypoint and downstream install definitions. | inspection |
 | FR-047-AC-13 | Rust update accepts `--check`, rejects explicit `--registry` for the first Rust distribution, and dispatches Cargo only for a confirmed Cargo-owned binary. Standalone and unowned Rust invocations return successful manual reports. A sibling legacy npm package receives no Rust update calls or writes. | bdd-spec-by-example |
@@ -30,6 +30,7 @@ The Rust IX host shall compose the shipped IX command surface and explicitly act
 ## Dependencies
 
 - [ADR-001](../../architecture/ADR-001-rust-ix-host.md)
+- [Module installation, activation and recovery](../modules/index.md)
 - [Local command requirements](../local/index.md)
 - [Core schema and service login requirements](../core/index.md)
 - [Element requirements](../elements/index.md)
