@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Exercise the standalone IX host through its native entry point.
+
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    reason = "a failed command or decode is a test failure"
+)]
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use ix_cli_kit::Outcome;
+use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
+use ix_cli_kit::version::Agreement;
+use ix_trace_rs::trace;
+use serde_json::Value;
+
+const BIN: &str = env!("CARGO_BIN_EXE_ix");
+const BASELINE: &str = include_str!("../../../tests/compatibility/argv.tsv");
+
+fn ix(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run built ix")
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).expect("IX output is UTF-8")
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(code)),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.contains(&0x1b));
+    let json: Value = serde_json::from_slice(&output.stderr).expect("one JSON diagnostic");
+    assert_eq!(field(&json, "kind"), Some(kind));
+    assert_eq!(field(&json, "severity"), Some("error"));
+    json
+}
+
+#[trace("FR-047-AC-1", "FR-047-AC-14")]
+#[test]
+fn registers_all_baseline_builtin_routes_and_flags() {
+    let mut missing_flags = Vec::new();
+    for row in BASELINE.lines() {
+        let mut cells = row.split('\t');
+        let route = cells.next().expect("baseline route");
+        if matches!(route, "login" | "logout" | "whoami") {
+            continue;
+        }
+        let _usage = cells.next().expect("baseline usage");
+        let flags = cells.next().expect("baseline flag spellings");
+        let args = route
+            .split_whitespace()
+            .chain(["--help"])
+            .collect::<Vec<_>>();
+        let output = ix(&args);
+        assert!(output.status.success(), "{route}: {}", text(&output.stderr));
+        assert!(output.stderr.is_empty(), "{route}");
+        let help = text(&output.stdout);
+        assert!(help.contains(&format!("ix {route}")), "{route}: {help}");
+        for flag in flags.split([';', ',']).map(str::trim) {
+            let spelling = flag.split('=').next().expect("baseline flag spelling");
+            if !help
+                .split_whitespace()
+                .any(|word| word.trim_end_matches(',') == spelling)
+            {
+                missing_flags.push(format!("{route} lacks {spelling}"));
+            }
+        }
+    }
+    assert!(missing_flags.is_empty(), "{}", missing_flags.join("\n"));
+}
+
+#[trace("FR-047-AC-1", "FR-047-AC-2", "FR-049-AC-7")]
+#[test]
+fn aliases_use_the_same_native_route_and_validation() {
+    for (alias, target) in [("up", "up"), ("down", "halt"), ("list", "list")] {
+        let flags = [
+            "--diagnostics-format=json",
+            "--config-root",
+            "unavailable-test-root",
+        ];
+        let alias_args = [flags.as_slice(), &[alias]].concat();
+        let target_args = [flags.as_slice(), &["local", target]].concat();
+        let alias = diagnostic(
+            &ix(&alias_args),
+            Outcome::Refused.code(),
+            "provider_unavailable",
+        );
+        let canonical = diagnostic(
+            &ix(&target_args),
+            Outcome::Refused.code(),
+            "provider_unavailable",
+        );
+        assert_eq!(alias, canonical);
+        assert_eq!(
+            field(&alias, "subject"),
+            Some(format!("local {target}").as_str())
+        );
+    }
+    for args in [
+        vec!["list", "--role", "not-a-role"],
+        vec!["local", "list", "--role", "not-a-role"],
+    ] {
+        let output = ix(&[&["--diagnostics-format=json"][..], &args].concat());
+        diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
+    }
+}
+
+#[trace("FR-047-AC-1", "FR-049-AC-2", "FR-049-AC-7")]
+#[test]
+fn config_set_accepts_the_legacy_variadic_tail() {
+    let help = ix(&["config", "set", "--help"]);
+    assert!(help.status.success());
+    let usage = text(&help.stdout)
+        .lines()
+        .find(|line| line.starts_with("Usage: "));
+    assert!(
+        usage.is_some_and(|line| line.ends_with("<PLUGINORKEY> <KEYORVALUE> [VALUE]...")),
+        "{}",
+        text(&help.stdout)
+    );
+
+    for values in [
+        &["logLevel", "debug"][..],
+        &["local", "concurrency.dockerPull", "7", "trailing"],
+    ] {
+        let args = [&["--diagnostics-format=json", "config", "set"][..], values].concat();
+        let record = diagnostic(&ix(&args), Outcome::Refused.code(), "provider_unavailable");
+        assert_eq!(field(&record, "subject"), Some("config set"));
+    }
+    let output = ix(&["--diagnostics-format=json", "config", "set", "logLevel"]);
+    diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
+}
+
+#[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14")]
+#[test]
+fn separates_unknown_invalid_and_inactive_commands_without_echoing_input() {
+    let output = ix(&["--diagnostics-format=json", "unsupported-route"]);
+    diagnostic(&output, RESERVED_COMMAND_NOT_FOUND, "command_not_found");
+
+    let output = ix(&["local", "cluster", "up", "--diagnostics-format=json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(RESERVED_COMMAND_NOT_FOUND))
+    );
+    assert!(text(&output.stderr).contains("ix local init"));
+
+    let output = ix(&[
+        "config",
+        "set",
+        "--fixture-value=omit-this-secret",
+        "--diagnostics-format",
+        "json",
+    ]);
+    diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
+    assert!(!text(&output.stderr).contains("omit-this-secret"));
+
+    let output = ix(&[
+        "--diagnostics-format=json",
+        "local",
+        "auth",
+        "config",
+        "password-reset",
+        "set",
+        "email",
+        "--rollout-timeout",
+        "not-an-integer",
+    ]);
+    diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
+
+    for route in ["flow", "login", "logout", "whoami"] {
+        let output = ix(&["--diagnostics-format=json", route, "--help"]);
+        let json = diagnostic(&output, Outcome::Refused.code(), "provider_unavailable");
+        assert_eq!(field(&json, "subject"), Some(route));
+        assert!(field(&json, "remedy").is_some_and(|remedy| remedy.contains("provider")));
+    }
+}
+
+#[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14")]
+#[test]
+fn renders_offline_help_completion_and_version() {
+    let missing_root = std::env::temp_dir().join(format!("ix-host-help-{}", std::process::id()));
+    assert!(!missing_root.exists(), "test needs an unused config root");
+    for args in [vec!["--help"], vec!["completion", "bash"]] {
+        let output = Command::new(BIN)
+            .args(["--config-root"])
+            .arg(&missing_root)
+            .args(&args)
+            .output()
+            .expect("run offline surface");
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(output.stderr.is_empty());
+        assert!(!output.stdout.contains(&0x1b));
+        let stdout = text(&output.stdout);
+        for name in ["local", "tunnel", "config", "secrets", "elements"] {
+            assert!(stdout.contains(name), "{name} is missing from {args:?}");
+        }
+        for name in ["login", "logout", "whoami", "flow"] {
+            assert!(
+                !stdout
+                    .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
+                    .any(|word| word == name),
+                "{name} is advertised by {args:?}"
+            );
+        }
+    }
+    assert!(!missing_root.exists());
+
+    let cluster = ix(&["local", "cluster", "--help"]);
+    assert!(cluster.status.success());
+    let help = text(&cluster.stdout);
+    for command in ["down", "refresh-cert", "start", "status", "stop"] {
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with(&format!("{command} ")))
+        );
+    }
+    assert!(
+        !help
+            .lines()
+            .any(|line| line.trim_start().starts_with("up "))
+    );
+
+    let report = Agreement::new()
+        .surface("manifest", env!("CARGO_PKG_VERSION"))
+        .command("--version", Path::new(BIN), &["--version"])
+        .command("version", Path::new(BIN), &["version"])
+        .assert_agreed();
+    assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
+
+    let output = ix(&["version", "--json"]);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let json: Value = serde_json::from_slice(&output.stdout).expect("version result JSON");
+    assert_eq!(field(&json, "version"), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(field(&json, "revision"), Some(env!("IX_SOURCE_REVISION")));
+    assert_eq!(field(&json, "source_state"), Some(env!("IX_SOURCE_STATE")));
+}
+
+#[trace("FR-047-AC-13")]
+#[test]
+fn standalone_update_reports_its_channel_and_rejects_an_npm_registry() {
+    for args in [vec!["update"], vec!["update", "--check"]] {
+        let output = ix(&args);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert!(text(&output.stdout).contains("https://github.com/agent-ix/ix-cli/releases"));
+    }
+    let output = ix(&[
+        "--diagnostics-format=json",
+        "update",
+        "--check",
+        "--registry",
+        "https://invalid.example",
+    ]);
+    diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
+}

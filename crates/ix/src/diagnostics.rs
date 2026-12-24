@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Host diagnostics and their process outcomes (FR-047).
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use clap::error::ErrorKind;
+use ix_cli_kit::Outcome;
+use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
+use ix_cli_kit::streams::{DiagnosticFields, Diagnostics, DiagnosticsFormat, Record};
+use ix_trace_rs::implements;
+
+#[derive(Clone, Copy)]
+enum ErrorCode {
+    CommandNotFound,
+    InvalidInvocation,
+    ProviderUnavailable,
+    ProviderFailed,
+    OutputFailed,
+}
+
+impl ErrorCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CommandNotFound => "command_not_found",
+            Self::InvalidInvocation => "invalid_invocation",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::ProviderFailed => "provider_failed",
+            Self::OutputFailed => "output_failed",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HostError {
+    #[error("Unknown command. Run `ix --help` for available commands.")]
+    UnknownCommand,
+    #[error("`ix local cluster up` is unavailable. Use `ix local init` to bootstrap the cluster.")]
+    RemovedClusterUp,
+    #[error("{0} Run the command with `--help` for usage.")]
+    InvalidInvocation(&'static str),
+    #[error("`ix update --registry` requires an npm distribution of Rust IX.")]
+    UnsupportedRegistry,
+    #[error("`ix {route}` is unavailable. {activation}")]
+    OptionalUnavailable {
+        route: &'static str,
+        activation: &'static str,
+    },
+    #[error("`ix {0}` requires a built-in command provider in this Rust installation.")]
+    BuiltinUnavailable(String),
+    #[error("Could not start the `ix {route}` provider.")]
+    ProviderSpawn {
+        route: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Could not wait for the `ix {route}` provider.")]
+    ProviderWait {
+        route: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("The `ix {0}` provider is missing a verified absolute executable path.")]
+    ProviderPath(&'static str),
+    #[error("The `ix {0}` provider returned an unsupported exit status.")]
+    ChildStatus(&'static str),
+    #[error("Could not encode the IX result.")]
+    OutputEncoding(#[source] ix_cli_kit::json::JsonError),
+    #[error("Could not write the IX result.")]
+    OutputWrite(#[source] io::Error),
+}
+
+impl HostError {
+    pub(crate) fn invalid_invocation(kind: ErrorKind) -> Self {
+        // Parser text can repeat values, including credentials and malformed secret arguments.
+        let message = match kind {
+            ErrorKind::UnknownArgument => "Unrecognized option or extra argument.",
+            ErrorKind::MissingRequiredArgument => "A required argument or option is missing.",
+            ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+                "An argument or option has an invalid value."
+            }
+            ErrorKind::InvalidUtf8 => "An argument must be valid UTF-8.",
+            ErrorKind::ArgumentConflict => "Two options cannot be combined.",
+            _ => "The command arguments are invalid.",
+        };
+        Self::InvalidInvocation(message)
+    }
+
+    fn code(&self) -> ErrorCode {
+        match self {
+            Self::UnknownCommand | Self::RemovedClusterUp => ErrorCode::CommandNotFound,
+            Self::InvalidInvocation(_) | Self::UnsupportedRegistry => ErrorCode::InvalidInvocation,
+            Self::OptionalUnavailable { .. } | Self::BuiltinUnavailable(_) => {
+                ErrorCode::ProviderUnavailable
+            }
+            Self::ProviderSpawn { .. }
+            | Self::ProviderWait { .. }
+            | Self::ProviderPath(_)
+            | Self::ChildStatus(_) => ErrorCode::ProviderFailed,
+            Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
+        }
+    }
+
+    #[implements("FR-047-AC-2", "FR-047-AC-14")]
+    pub(crate) fn exit_code(&self) -> ExitCode {
+        match self.code() {
+            ErrorCode::CommandNotFound => ExitCode::from(RESERVED_COMMAND_NOT_FOUND),
+            ErrorCode::InvalidInvocation => Outcome::Invalid.into(),
+            ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
+            ErrorCode::ProviderFailed | ErrorCode::OutputFailed => Outcome::Internal.into(),
+        }
+    }
+
+    #[implements("FR-047-AC-5")]
+    pub(crate) fn write(
+        &self,
+        diagnostics: Diagnostics,
+        stderr: &mut impl Write,
+    ) -> io::Result<()> {
+        let fields = match self {
+            Self::OptionalUnavailable { route, activation } => DiagnosticFields {
+                subject: Some(route),
+                remedy: Some(activation),
+                ..DiagnosticFields::default()
+            },
+            Self::BuiltinUnavailable(route) => DiagnosticFields {
+                subject: Some(route),
+                ..DiagnosticFields::default()
+            },
+            Self::ProviderSpawn { route, .. } => DiagnosticFields {
+                subject: Some(route),
+                reason: Some("spawn"),
+                ..DiagnosticFields::default()
+            },
+            Self::ProviderWait { route, .. } => DiagnosticFields {
+                subject: Some(route),
+                reason: Some("wait"),
+                ..DiagnosticFields::default()
+            },
+            Self::RemovedClusterUp => DiagnosticFields {
+                subject: Some("local cluster up"),
+                remedy: Some("Use `ix local init`."),
+                ..DiagnosticFields::default()
+            },
+            _ => DiagnosticFields::default(),
+        };
+        Record::error(self.code().as_str(), &self.to_string())
+            .with_fields(fields)
+            .write(diagnostics, stderr)
+    }
+}
+
+pub(crate) fn format_for_parse_error(args: &[OsString]) -> DiagnosticsFormat {
+    let mut args = args.iter().skip(1);
+    let mut format = DiagnosticsFormat::default();
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else { continue };
+        let value = match arg {
+            "--" => break,
+            "--diagnostics-format" => args.next().and_then(|value| value.to_str()),
+            _ => arg.strip_prefix("--diagnostics-format="),
+        };
+        if let Some(value) = value.and_then(|value| value.parse().ok()) {
+            format = value;
+        }
+    }
+    format
+}
