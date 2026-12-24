@@ -7,6 +7,8 @@ relationships:
     type: satisfies
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-047"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
+    type: requires
 ---
 
 ## Description
@@ -33,13 +35,13 @@ The local controller SHALL bind each cluster lifecycle invocation to one kind pr
 | `Starting` | The current operation is creating or resuming that target, or its bounded readiness wait is in progress. |
 | `Running` | All observed members are running and the selected API is reachable. |
 | `Stopped` | The provider lists members and all are stopped. |
-| `Degraded` | Known members have mixed or failed power observations, the bounded API wait failed, or a required bootstrap stage failed. |
+| `Degraded` | Known members have mixed or failed power observations, the bounded API wait failed, or this invocation observed an unsatisfied bootstrap prerequisite after the target was created or resumed. |
 
 An unavailable observation is a typed error outside these states. A reachable but unhealthy workload can be reported by status separately from node power. Per-effect outcomes distinguish applied, already satisfied, failed, skipped and unknown completion. A canceled invocation may include both completed and unknown effects.
 
 ## Behavior
 
-When resolving a target, the controller SHALL use one invocation settings snapshot and bind the same target through kind, Docker, Kubernetes, Helm and nested identity or tunnel calls. When preparing Kubernetes or Helm operations, the controller SHALL verify the selected client configuration against provider evidence and use its credentials with an explicit context. For a verified kind context, the explicitly bound context takes precedence over an unrelated current-context alias. The controller SHALL preserve the operator's credential scope, including a verified scoped kubeconfig, and refuse missing, mismatched or ambiguous context evidence. Bootstrap export is authorized only by [initialization](./FR-066-cluster-infrastructure-bootstrap.md).
+When resolving a target, the controller SHALL use one invocation settings snapshot and bind the same target through kind, Docker, Kubernetes, Helm and nested identity or tunnel calls. When preparing Kubernetes or Helm operations, the controller SHALL verify the selected client configuration against provider evidence and use its credentials with an explicit context. For a verified kind context, the explicitly bound context takes precedence over an unrelated current-context alias. The controller SHALL preserve the operator's credential scope, including a verified scoped kubeconfig, and refuse missing, mismatched or ambiguous context evidence. Only [init](./FR-066-cluster-infrastructure-bootstrap.md) can export kind admin credentials for cluster bootstrap. Other lifecycle routes SHALL use the verified operator configuration for API calls.
 
 While a lifecycle mutation is in progress, the controller SHALL exclude conflicting IX lifecycle mutations for the same provider/name across config roots. A busy invocation returns a typed result before any target mutation. Nested phases share the invocation's authority. When membership or instance evidence changes during an operation, the controller SHALL stop issuing effects against stale identities. The provider defines the guarantee for direct external operations that bypass IX, including name-based deletion.
 

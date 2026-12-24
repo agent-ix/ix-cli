@@ -11,6 +11,12 @@ relationships:
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-066"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-054"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-055"
+    type: requires
 ---
 
 ## Description
@@ -19,11 +25,13 @@ The init controller SHALL resolve an ordered default release set and run only th
 
 ## Inputs
 
-`InitOptions` contains the shipped optional single include-tag and exclude-tag values, reconfigure-credentials flag and skip-auth flag. The shared settings snapshot provides `defaultTags` (default `ix-core`), `extraApps` and `skipApps`. The deployment catalog supplies checked app references, tags and namespace metadata. `ReleaseKey` binds cluster, namespace and name. Initial credentials are bound through the shared secret service before the first cluster mutation.
+`InitOptions` contains the shipped optional single include-tag and exclude-tag values, reconfigure-credentials flag and skip-auth flag. The shared settings snapshot provides `defaultTags` (default `ix-core`), `extraApps` and `skipApps`. The deployment catalog supplies checked app references, tags and namespace metadata. `ReleaseKey` binds cluster, namespace and name. Required credentials are bound through the shared secret service before the first cluster mutation. A fully local offline plan has no remote credential prerequisite.
 
 ## Behavior
 
 When resolving GHCR credentials in normal mode, the credential service SHALL check `IX_GHCR_TOKEN`, then `GITHUB_TOKEN`, `GH_TOKEN`, `GHCR_TOKEN`, `CR_PAT`, then the active secret backend before prompting. When `--reconfigure-credentials` is set, the controller SHALL obtain a fresh credential via masked input, store it in the active writable backend and bind that value for the entire init, including nested deployments. If the input is refused, cancelled or unusable, then the controller SHALL stop before cluster mutation.
+
+When credential setup would write to a shared legacy age store, the controller SHALL refuse before prompting or mutating the cluster. Read-only shared-store access follows the [settings and credential contract](../host/FR-051-settings-credentials-and-observability.md).
 
 The controller SHALL pass credential values only through protected input channels and redact them from process arguments, progress rows and diagnostics.
 
@@ -43,7 +51,7 @@ The controller SHALL report completed, failed, skipped and interrupted stages th
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-067-AC-1 | Selection of tagged apps with a duplicate extra, chart annotation and skipped app preserves registry then configured-extra order, filters by the supplied tags and dispatches exact release keys. An unknown extra or invalid selected site values causes zero release writes. | Test |
-| FR-067-AC-2 | The forced credential flag prompts once despite an existing environment/backend value. Downstream steps receive the new secret reference and diagnostics contain zero secret material. Cancellation or inability to accept protected input causes zero cluster mutations. | Test |
+| FR-067-AC-2 | With a writable backend the forced credential flag prompts once despite an existing environment/backend value. Downstream steps receive the new secret reference and diagnostics contain zero secret material. Cancellation, unavailable protected input or a shared legacy age backend causes zero cluster mutations. | Test |
 | FR-067-AC-3 | Even when filters select `auth` with `--skip-auth`, only its normal default deploy runs and in-pod seed is never called. Without the flag and with an empty default set, dedicated deployment runs once, seed runs only after health, and the scoped handoff is printed. | Test |
 | FR-067-AC-4 | After one healthy release and one failed release, retry retains the healthy release and completes the failed release before auth. After identity commits but Secret publication fails, the result reports recovery and a retry does not implicitly reset the administrator. | Test |
 

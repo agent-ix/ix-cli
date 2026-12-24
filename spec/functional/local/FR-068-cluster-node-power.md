@@ -9,6 +9,8 @@ relationships:
     type: derives_from
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-065"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-055"
+    type: requires
 ---
 
 ## Description
@@ -23,7 +25,7 @@ The controller SHALL request Docker stop or start for each verified member that 
 
 When the node start requests finish, the controller SHALL poll reachability of the selected Kubernetes API with a 60-second total deadline and a two-second retry interval. If that deadline expires following successful node transitions, then start SHALL report that nodes started and the API is pending, with the shipped warning and exit 0. It SHALL give actual failed node results when there are also node failures. A refused or malformed target remains a target failure.
 
-Where `tunnel.autoStart` is enabled and the target API is ready, start SHALL invoke optional tunnel reconciliation using the same target and without asking for credentials. A missing credential yields a skip and an optional reconciliation error yields a warning. These optional outcomes preserve the cluster start result. When the API stays pending or auto-start is disabled, the controller SHALL make zero tunnel calls.
+Where `tunnel.autoStart` is enabled and the target API is ready, start SHALL invoke optional [tunnel reconciliation](./FR-055-identity-and-tunnel-reconciliation.md) using the same target and without asking for credentials. A missing credential yields a skip and an optional reconciliation error yields a warning. These optional outcomes preserve the cluster start result. When the API stays pending, auto-start is disabled or the invocation is offline, the controller SHALL make zero tunnel provider calls.
 
 ## Acceptance Criteria
 
