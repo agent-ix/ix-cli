@@ -308,13 +308,14 @@ mod tests {
     #[trace("FR-047-AC-8", "FR-049-AC-5")]
     #[test]
     fn passes_native_arguments_directly_to_a_provider() -> Result<(), Box<dyn std::error::Error>> {
-        let value = OsString::from_vec(vec![b' ', b'-', 0xff]);
+        let first = OsString::from_vec(vec![b' ', b'-', 0xff]);
+        let second = OsString::from_vec(vec![b' ', b'-', 0xfe]);
         let args = [
             OsString::from("ix"),
             OsString::from("flow"),
-            value.clone(),
-            OsString::from("="),
-            value,
+            first,
+            OsString::from("!="),
+            second,
         ];
         let command = routes::command();
         let parsed = command.clone().try_get_matches_from(args)?;
