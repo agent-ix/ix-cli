@@ -1,6 +1,6 @@
 # ix-cli
 
-pnpm workspace monorepo. All commands run recursively across packages unless noted.
+The `make` commands below apply to the legacy npm workspace only and run recursively across npm packages unless noted. The standalone Rust compatibility replay and its focused test commands are documented in [Compatibility replay usage](docs/compatibility.md#usage) and [examples](docs/compatibility.md#examples).
 
 ## Commands
 
