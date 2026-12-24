@@ -178,7 +178,7 @@ fn canonical_route(path: &[&str]) -> String {
 }
 
 #[derive(Serialize)]
-struct Version {
+struct VersionReport {
     version: &'static str,
     revision: &'static str,
     source_state: &'static str,
@@ -186,7 +186,7 @@ struct Version {
 
 fn version(format: VersionFormat, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
     if matches!(format, VersionFormat::Json) {
-        let version = Version {
+        let version = VersionReport {
             version: env!("CARGO_PKG_VERSION"),
             revision: env!("IX_SOURCE_REVISION"),
             source_state: env!("IX_SOURCE_STATE"),

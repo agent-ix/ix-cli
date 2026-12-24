@@ -311,3 +311,45 @@ fn services() -> Arg {
         .num_args(0..)
         .action(ArgAction::Append)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use clap::Command;
+    use ix_trace_rs::trace;
+
+    use super::command;
+
+    fn leaf_routes(command: &Command, prefix: &str, paths: &mut BTreeSet<String>) {
+        for child in command.get_subcommands() {
+            let name = child.get_name();
+            let path = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix} {name}")
+            };
+            if child.has_subcommands() {
+                leaf_routes(child, &path, paths);
+            } else {
+                paths.insert(path);
+            }
+        }
+    }
+
+    #[trace("FR-047-AC-1", "FR-047-AC-2")]
+    #[test]
+    fn registry_matches_the_baseline_with_the_host_operations_added() {
+        let fixture = include_str!("../../../tests/compatibility/argv.tsv");
+        let expected = fixture
+            .lines()
+            .filter_map(|line| line.split_once('\t').map(|(path, _)| path))
+            .filter(|path| !matches!(*path, "login" | "logout" | "whoami"))
+            .chain(["completion", "version"])
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let mut actual = BTreeSet::new();
+        leaf_routes(&command(), "", &mut actual);
+        assert_eq!(actual, expected);
+    }
+}
