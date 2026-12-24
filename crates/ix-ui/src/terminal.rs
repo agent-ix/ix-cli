@@ -17,9 +17,14 @@ pub struct LiveFrame<'a, W: Write> {
     writer: &'a mut W,
     lines: usize,
     interactive: bool,
-    hide_cursor: bool,
-    cursor_changed: bool,
+    cursor: CursorState,
     failed: bool,
+}
+
+enum CursorState {
+    InitiallyHidden,
+    Visible,
+    HiddenByFrame,
 }
 
 impl<'a, W: Write> LiveFrame<'a, W> {
@@ -30,8 +35,11 @@ impl<'a, W: Write> LiveFrame<'a, W> {
             writer,
             lines: 0,
             interactive: capabilities.interactive(),
-            hide_cursor: capabilities.cursor_visible,
-            cursor_changed: false,
+            cursor: if capabilities.cursor_visible {
+                CursorState::Visible
+            } else {
+                CursorState::InitiallyHidden
+            },
             failed: false,
         }
     }
@@ -59,8 +67,8 @@ impl<'a, W: Write> LiveFrame<'a, W> {
     }
 
     fn draw_frame(&mut self, frame: &str) -> io::Result<()> {
-        if self.hide_cursor && !self.cursor_changed {
-            self.cursor_changed = true;
+        if matches!(self.cursor, CursorState::Visible) {
+            self.cursor = CursorState::HiddenByFrame;
             self.writer.write_all(b"\x1b[?25l")?;
         }
         self.clear_region()?;
@@ -104,10 +112,10 @@ impl<'a, W: Write> LiveFrame<'a, W> {
     }
 
     fn restore_cursor(&mut self) -> io::Result<()> {
-        if self.cursor_changed {
+        if matches!(self.cursor, CursorState::HiddenByFrame) {
             self.writer.write_all(b"\x1b[?25h")?;
             self.writer.flush()?;
-            self.cursor_changed = false;
+            self.cursor = CursorState::Visible;
         }
         Ok(())
     }

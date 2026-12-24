@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
+//! Exercise the reusable UI through its public rendering and input surfaces.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::panic, reason = "an impossible fixture state fails the test")]
+
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -396,9 +401,9 @@ fn progress_session_replaces_its_frame_and_restores_the_cursor() -> io::Result<(
 
     let mut failing = FlushFailsOnce::default();
     let mut session = ProgressSession::new(plain(80), &mut failing);
-    let error = session
-        .update(running)
-        .expect_err("first display flush must fail");
+    let Err(error) = session.update(running) else {
+        return Err(io::Error::other("first display flush must fail"));
+    };
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     assert!(session.update(running).is_err());
     drop(session);

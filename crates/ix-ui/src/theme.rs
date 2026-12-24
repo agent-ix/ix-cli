@@ -8,6 +8,11 @@ use std::io::{IsTerminal, Stderr, Stdout};
 use ix_cli_kit::streams::ColorChoice;
 use ix_trace_rs::implements;
 
+#[cfg(not(unix))]
+use console_columns as terminal_columns;
+#[cfg(unix)]
+use unix_columns as terminal_columns;
+
 /// The user's resolved IX theme setting.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Theme {
@@ -104,7 +109,7 @@ impl Capabilities {
 }
 
 #[cfg(unix)]
-fn terminal_columns(stream: impl std::os::fd::AsFd) -> usize {
+fn unix_columns(stream: impl std::os::fd::AsFd) -> usize {
     rustix::termios::tcgetwinsize(stream)
         .ok()
         .map(|size| usize::from(size.ws_col))
@@ -113,7 +118,7 @@ fn terminal_columns(stream: impl std::os::fd::AsFd) -> usize {
 }
 
 #[cfg(not(unix))]
-fn terminal_columns<T>(_stream: T) -> usize {
+fn console_columns<T>(_stream: T) -> usize {
     crossterm::terminal::size()
         .map(|(columns, _)| usize::from(columns))
         .unwrap_or(80)

@@ -208,7 +208,7 @@ impl Renderer {
             }
             PromptKind::Select { choices, .. } => self.choice_rows(&mut out, choices, state, false),
             PromptKind::MultiSelect { choices, .. } => {
-                self.choice_rows(&mut out, choices, state, true)
+                self.choice_rows(&mut out, choices, state, true);
             }
         }
         if let Some(hint) = prompt.hint {
@@ -320,7 +320,6 @@ impl PromptState {
             Key::Enter if self.error.is_none() => {
                 Some(PromptAnswer::Text(std::mem::take(&mut self.text)))
             }
-            Key::Enter => None,
             Key::Backspace => {
                 if let Some((start, _)) = self.text.grapheme_indices(true).next_back() {
                     self.text.truncate(start);
@@ -336,7 +335,7 @@ impl PromptState {
                 }
                 None
             }
-            Key::Char(_) | Key::Up | Key::Down | Key::Cancel => None,
+            Key::Enter | Key::Char(_) | Key::Up | Key::Down | Key::Cancel => None,
         }
     }
 

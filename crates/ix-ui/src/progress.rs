@@ -86,7 +86,7 @@ const BRAILLE: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 impl Renderer {
     /// Render a progress snapshot with an injected clock value.
     ///
-    /// Use [ProgressLog] for redirected streams.
+    /// Use [`ProgressLog`] for redirected streams.
     #[must_use]
     #[implements("FR-048-AC-4")]
     pub fn phases(self, snapshot: PhaseSnapshot<'_>) -> String {

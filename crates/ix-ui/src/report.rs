@@ -361,14 +361,13 @@ impl Renderer {
         hanging(&mut out, width, "  $ ", 4, &safe(page.usage), str::to_owned);
         for section in sections {
             match section {
-                HelpSection::Version(_) => {}
                 HelpSection::Description(text) => help_text(&mut out, width, "DESCRIPTION", text),
                 HelpSection::Arguments(entries) => {
-                    self.help_entries(&mut out, "ARGUMENTS", entries)
+                    self.help_entries(&mut out, "ARGUMENTS", entries);
                 }
                 HelpSection::Flags(entries) => self.help_entries(&mut out, "FLAGS", entries),
                 HelpSection::GlobalFlags(entries) => {
-                    self.help_entries(&mut out, "GLOBAL FLAGS", entries)
+                    self.help_entries(&mut out, "GLOBAL FLAGS", entries);
                 }
                 HelpSection::Topics(entries) => self.help_entries(&mut out, "TOPICS", entries),
                 HelpSection::Commands(entries) => self.help_entries(&mut out, "COMMANDS", entries),
@@ -378,7 +377,7 @@ impl Renderer {
                         hanging(&mut out, width, "  ", 2, &safe(example), str::to_owned);
                     }
                 }
-                HelpSection::Examples(_) => {}
+                HelpSection::Version(_) | HelpSection::Examples(_) => {}
             }
         }
         out
