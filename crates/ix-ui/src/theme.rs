@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
 
 //! Shared styles and per-stream capability resolution.
+
+use std::io::{IsTerminal, Stderr, Stdout};
 
 use ix_cli_kit::streams::ColorChoice;
 use ix_trace_rs::implements;
@@ -53,6 +56,32 @@ impl Capabilities {
         }
     }
 
+    /// Resolve stdout separately from stdin and stderr.
+    #[must_use]
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn stdout(stream: &Stdout, terminal_controls: bool, no_color: bool) -> Self {
+        let terminal = terminal_controls && stream.is_terminal();
+        let columns = if terminal {
+            terminal_columns(stream)
+        } else {
+            80
+        };
+        Self::new(columns, terminal, no_color, false)
+    }
+
+    /// Resolve stderr separately from stdin and stdout.
+    #[must_use]
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn stderr(stream: &Stderr, terminal_controls: bool, no_color: bool) -> Self {
+        let terminal = terminal_controls && stream.is_terminal();
+        let columns = if terminal {
+            terminal_columns(stream)
+        } else {
+            80
+        };
+        Self::new(columns, terminal, no_color, false)
+    }
+
     /// Record the current cursor state when reusing a terminal already
     /// controlled by another UI session.
     #[must_use]
@@ -72,6 +101,22 @@ impl Capabilities {
     pub const fn columns(self) -> usize {
         self.columns
     }
+}
+
+#[cfg(unix)]
+fn terminal_columns(stream: impl std::os::fd::AsFd) -> usize {
+    rustix::termios::tcgetwinsize(stream)
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|columns| *columns != 0)
+        .unwrap_or(80)
+}
+
+#[cfg(not(unix))]
+fn terminal_columns<T>(_stream: T) -> usize {
+    crossterm::terminal::size()
+        .map(|(columns, _)| usize::from(columns))
+        .unwrap_or(80)
 }
 
 /// The presentation policy for one caller-owned stream.

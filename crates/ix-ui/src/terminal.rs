@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
 
 //! Cursor and input mode lifetimes for interactive sessions.
 
@@ -62,15 +63,35 @@ impl<'a, W: Write> LiveFrame<'a, W> {
             self.cursor_changed = true;
             self.writer.write_all(b"\x1b[?25l")?;
         }
-        if self.lines > 0 {
-            write!(self.writer, "\r\x1b[{}A\x1b[J", self.lines)?;
-        }
-        self.lines = 0;
+        self.clear_region()?;
         for line in frame.lines() {
             write!(self.writer, "{line}\r\n")?;
             self.lines += 1;
         }
         self.writer.flush()
+    }
+
+    pub(crate) fn pause<T>(&mut self, run: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
+        if self.failed {
+            return Err(io::Error::other("The terminal session has already failed."));
+        }
+        let result = self
+            .clear_region()
+            .and_then(|()| self.restore_cursor())
+            .and_then(|()| run(self.writer));
+        if result.is_err() {
+            self.failed = true;
+            let _ = self.restore_cursor();
+        }
+        result
+    }
+
+    fn clear_region(&mut self) -> io::Result<()> {
+        if self.lines > 0 {
+            write!(self.writer, "\r\x1b[{}A\x1b[J", self.lines)?;
+            self.lines = 0;
+        }
+        Ok(())
     }
 
     /// Restore the visible cursor and flush the final frame.

@@ -14,6 +14,7 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::caller_exit_code;
 use ix_cli_kit::streams::write_result;
 use ix_trace_rs::implements;
+use ix_ui::Renderer;
 use serde::Serialize;
 
 use crate::LONG_VERSION;
@@ -115,16 +116,13 @@ pub(crate) fn run(
     command: &Command,
     matches: &ArgMatches,
     providers: &impl Providers,
+    renderer: Renderer,
     stdout: &mut impl Write,
 ) -> Result<ExitCode, HostError> {
     match select(command, matches)? {
         Operation::Help(definition) => {
-            definition
-                .clone()
-                .write_long_help(stdout)
-                .map_err(HostError::OutputWrite)?;
-            stdout.flush().map_err(HostError::OutputWrite)?;
-            Ok(Outcome::Ok.into())
+            let output = crate::help::render(&mut definition.clone(), renderer);
+            write_output(stdout, output.as_bytes())
         }
         Operation::Version(format) => version(format, stdout),
         Operation::Completion(shell) => completion(shell, stdout),
@@ -319,10 +317,10 @@ mod tests {
     use clap::ArgMatches;
     use ix_cli_kit::Outcome;
     use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
-    use ix_cli_kit::streams::ColorDecision;
     use ix_trace_rs::trace;
 
     use super::{BuiltinRoute, HostError, OptionalRoute, Providers, routes, run};
+    use crate::terminal::Terminal;
 
     struct Fixture<'a>(&'a Path);
 
@@ -374,7 +372,13 @@ mod tests {
                 .chain(spelling.iter().copied())
                 .chain(["--yes", "svc"]);
             let parsed = command.clone().try_get_matches_from(args)?;
-            let exit = run(&command, &parsed, &HaltFixture, &mut Vec::new())?;
+            let exit = run(
+                &command,
+                &parsed,
+                &HaltFixture,
+                Terminal::piped().stdout,
+                &mut Vec::new(),
+            )?;
             assert_eq!(exit, ExitCode::SUCCESS);
         }
         Ok(())
@@ -399,6 +403,7 @@ mod tests {
             &command,
             &parsed,
             &Fixture(Path::new("/bin/test")),
+            Terminal::piped().stdout,
             &mut Vec::new(),
         )?;
         assert_eq!(exit, ExitCode::SUCCESS);
@@ -417,7 +422,7 @@ mod tests {
             &Fixture(executable),
             &mut Vec::new(),
             &mut stderr,
-            ColorDecision::default(),
+            &Terminal::piped(),
         );
         (exit, stderr)
     }

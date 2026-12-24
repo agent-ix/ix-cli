@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
 
 //! Terminal phase snapshots, piped progress, and ingress results.
 
@@ -12,7 +13,7 @@ use url::Url;
 
 use crate::layout::{cells, hanging, line, safe};
 use crate::theme::Style;
-use crate::{Completion, FrameStatus, LiveFrame, Renderer};
+use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Renderer};
 
 /// The current phase state supplied by a controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -323,6 +324,7 @@ enum ProgressOutput<'a, W: Write> {
 pub struct ProgressSession<'a, W: Write> {
     renderer: Renderer,
     output: ProgressOutput<'a, W>,
+    input_terminal: bool,
 }
 
 impl<'a, W: Write> ProgressSession<'a, W> {
@@ -338,7 +340,41 @@ impl<'a, W: Write> ProgressSession<'a, W> {
                 log: ProgressLog::default(),
             }
         };
-        Self { renderer, output }
+        Self {
+            renderer,
+            output,
+            input_terminal: false,
+        }
+    }
+
+    pub(crate) const fn with_input(mut self, input_terminal: bool) -> Self {
+        self.input_terminal = input_terminal;
+        self
+    }
+
+    /// Yield terminal stderr to a prompt, then repaint the latest snapshot.
+    ///
+    /// The parent session supplies the input capability. Redirected or
+    /// machine stderr leaves interaction unavailable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from terminal input, output, or mode restoration.
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn prompt(
+        &mut self,
+        prompt: Prompt<'_>,
+        latest: PhaseSnapshot<'_>,
+    ) -> io::Result<PromptAnswer> {
+        let ProgressOutput::Terminal(frame) = &mut self.output else {
+            return Ok(PromptAnswer::Cancelled);
+        };
+        if !self.input_terminal {
+            return Ok(PromptAnswer::Cancelled);
+        }
+        let answer = frame.pause(|writer| self.renderer.terminal_prompt(writer, true, prompt))?;
+        frame.draw(&self.renderer.phases(latest))?;
+        Ok(answer)
     }
 
     /// Present the current snapshot as a redraw or a sequence of transitions.

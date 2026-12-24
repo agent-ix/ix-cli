@@ -7,7 +7,9 @@
 
 mod diagnostics;
 mod dispatch;
+mod help;
 mod routes;
+mod terminal;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -15,10 +17,11 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use ix_cli_kit::Outcome;
-use ix_cli_kit::streams::{ColorChoice, ColorDecision, Diagnostics, DiagnosticsFormat};
+use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
 
 use diagnostics::HostError;
+use terminal::Terminal;
 
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -31,18 +34,23 @@ const LONG_VERSION: &str = concat!(
 
 fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let terminal = Terminal::process(&stdout, &stderr);
     execute(
         &args,
         &dispatch::BaseDistribution,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-        ColorChoice::Auto.resolve(),
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+        &terminal,
     )
 }
 
 #[implements(
     "FR-047-AC-2",
     "FR-047-AC-5",
+    "FR-048-AC-5",
+    "FR-048-AC-12",
     "FR-049-AC-1",
     "FR-049-AC-2",
     "FR-049-AC-6"
@@ -52,7 +60,7 @@ fn execute(
     providers: &impl dispatch::Providers,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
-    color: ColorDecision,
+    terminal: &Terminal,
 ) -> ExitCode {
     let mut command = routes::command();
     let parsed = command.try_get_matches_from_mut(args);
@@ -63,12 +71,15 @@ fn execute(
             .unwrap_or_default(),
         Err(_) => diagnostics::format_for_parse_error(args),
     };
+    let mut diagnostics = terminal.diagnostic_session(stderr, format);
     let result = match parsed {
-        Ok(matches) => dispatch::run(&command, &matches, providers, stdout),
+        Ok(matches) => dispatch::run(&command, &matches, providers, terminal.stdout, stdout),
         Err(error) => match error.kind() {
-            ErrorKind::DisplayHelp
-            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-            | ErrorKind::DisplayVersion => {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                help::requested(args, terminal.stdout)
+                    .and_then(|help| dispatch::write_output(stdout, help.as_bytes()))
+            }
+            ErrorKind::DisplayVersion => {
                 dispatch::write_output(stdout, error.to_string().as_bytes())
             }
             ErrorKind::InvalidSubcommand => Err(HostError::UnknownCommand),
@@ -78,10 +89,7 @@ fn execute(
     match result {
         Ok(exit) => exit,
         Err(error) => {
-            if error
-                .write(Diagnostics::new(format, color), stderr)
-                .is_err()
-            {
+            if error.write(&mut diagnostics).is_err() {
                 return Outcome::Internal.into();
             }
             error.exit_code()
@@ -101,7 +109,7 @@ mod tests {
     use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
     use ix_trace_rs::trace;
 
-    use super::{ColorDecision, execute};
+    use super::{Terminal, execute};
     use crate::dispatch::{OptionalRoute, Providers};
 
     #[derive(Default)]
@@ -130,13 +138,7 @@ mod tests {
             .map(OsString::from)
             .collect::<Vec<_>>();
         let mut stderr = Vec::new();
-        let status = execute(
-            &args,
-            resolver,
-            stdout,
-            &mut stderr,
-            ColorDecision::default(),
-        );
+        let status = execute(&args, resolver, stdout, &mut stderr, &Terminal::piped());
         (status, stderr)
     }
 
