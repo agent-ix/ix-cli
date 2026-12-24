@@ -1,0 +1,63 @@
+config doctor	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+config edit	[PLUGIN] [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+config get	PLUGINORKEY [KEY] [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+config set	A... B... [C...] [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+down	[SERVICES...] [--config-root <value>] [--no-project-config] [--from-source] [--src] [-y]	-y, --yes; --from-source; --src; --config-root=<value>; --no-project-config
+elements init	TYPE NAME [--config-root <value>] [--no-project-config] [--org <value>] [--output-dir <value>] [--no-git] [--no-github] [--refresh]	--no-git; --no-github; --org=<value>; --output-dir=<value>; --refresh; --config-root=<value>; --no-project-config
+elements list	[--config-root <value>] [--no-project-config] [--refresh]	--refresh; --config-root=<value>; --no-project-config
+elements new	NAME [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+elements tap add	URL [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+elements tap list	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+elements tap remove	URL [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+list	[--config-root <value>] [--no-project-config] [--refresh] [--role app|service] [--category <value>] [--tag <value>]	--category=<value>; --refresh; --role=<option>; --tag=<value>; --config-root=<value>; --no-project-config
+local admin-reset	[--config-root <value>] [--no-project-config] [--user <value>]	--user=<value>; --config-root=<value>; --no-project-config
+local auth accept-invite	TOKEN [--config-root <value>] [--no-project-config] [--password-stdin] [--generate] [--show-generated]	--generate; --password-stdin; --show-generated; --config-root=<value>; --no-project-config
+local auth config email disable	[--config-root <value>] [--no-project-config] [--rollout-timeout <value>]	--rollout-timeout=<value>; --config-root=<value>; --no-project-config
+local auth config email enable	--smtp-host <value> --smtp-port <value> --smtp-user <value> --from <value> [--config-root <value>] [--no-project-config] [--smtp-password-stdin] [--no-starttls] [--rollout-timeout <value>]	--from=<value>; --no-starttls; --rollout-timeout=<value>; --smtp-host=<value>; --smtp-password-stdin; --smtp-port=<value>; --smtp-user=<value>; --config-root=<value>; --no-project-config
+local auth config email show	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local auth config email test	TO [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local auth config password-reset set	MODE [--config-root <value>] [--no-project-config] [--rollout-timeout <value>]	--rollout-timeout=<value>; --config-root=<value>; --no-project-config
+local auth config password-reset show	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local auth config registration set	MODE [--config-root <value>] [--no-project-config] [--rollout-timeout <value>]	--rollout-timeout=<value>; --config-root=<value>; --no-project-config
+local auth config registration show	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local auth config social add	ID --display-name <value> --type oidc|oauth2 --client-id <value> [--config-root <value>] [--no-project-config] [--client-secret-stdin] [--issuer <value>] [--authorize-url <value>] [--token-url <value>] [--userinfo-url <value>] [--scopes <value>] [--auto-link <value>] [--rollout-timeout <value>]	--authorize-url=<value>; --auto-link=<value>; --client-id=<value>; --client-secret-stdin; --display-name=<value>; --issuer=<value>; --rollout-timeout=<value>; --scopes=<value>; --token-url=<value>; --type=<option>; --userinfo-url=<value>; --config-root=<value>; --no-project-config
+local auth config social list	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local auth config social remove	ID [--config-root <value>] [--no-project-config] [--rollout-timeout <value>]	--rollout-timeout=<value>; --config-root=<value>; --no-project-config
+local auth config social show	ID [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local auth create-user	EMAIL --tenant <value> [--config-root <value>] [--no-project-config] [--username <value>] [--display-name <value>] [--password-stdin] [--vault-name <value>] [--no-save-vault]	--display-name=<value>; --no-save-vault; --password-stdin; --tenant=<value>; --username=<value>; --vault-name=<value>; --config-root=<value>; --no-project-config
+local auth invite	EMAIL [--config-root <value>] [--no-project-config] [--username <value>] [--display-name <value>] [--groups <value>] [--ttl <value>]	--display-name=<value>; --groups=<value>; --ttl=<value>; --username=<value>; --config-root=<value>; --no-project-config
+local auth kubeconfig issue	-o <value> [--config-root <value>] [--no-project-config] [--context-name <value>] [--force]	-o, --output=<value>; --context-name=<value>; --force; --config-root=<value>; --no-project-config
+local auth reset-admin	[--config-root <value>] [--no-project-config] [--user <value>]	--user=<value>; --config-root=<value>; --no-project-config
+local auth reset-user	EMAIL [--config-root <value>] [--no-project-config] [--ttl <value>]	--ttl=<value>; --config-root=<value>; --no-project-config
+local auth rotate-password	EMAIL [--config-root <value>] [--no-project-config] [--current-password-stdin] [--new-password-stdin] [--generate] [--show-generated]	--current-password-stdin; --generate; --new-password-stdin; --show-generated; --config-root=<value>; --no-project-config
+local auth tenant add	EMAIL --tenant <value> [--config-root <value>] [--no-project-config] [--role member|admin|owner] [--is-default]	--is-default; --role=<option>; --tenant=<value>; --config-root=<value>; --no-project-config
+local auth tenant list	EMAIL [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local auth tenant remove	EMAIL --tenant <value> [--config-root <value>] [--no-project-config]	--tenant=<value>; --config-root=<value>; --no-project-config
+local auth tenant set-default	EMAIL --tenant <value> [--config-root <value>] [--no-project-config]	--tenant=<value>; --config-root=<value>; --no-project-config
+local auth uninvite	EMAIL [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local cluster down	[--config-root <value>] [--no-project-config] [-y]	-y, --yes; --config-root=<value>; --no-project-config
+local cluster refresh-cert	[--config-root <value>] [--no-project-config] [--if-needed]	--if-needed; --config-root=<value>; --no-project-config
+local cluster start	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local cluster status	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local cluster stop	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local halt	[SERVICES...] [--config-root <value>] [--no-project-config] [--from-source] [--src] [-y]	-y, --yes; --from-source; --src; --config-root=<value>; --no-project-config
+local init	[--config-root <value>] [--no-project-config] [--reconfigure-credentials] [--include-tag <value>] [--exclude-tag <value>] [--skip-auth]	--exclude-tag=<value>; --include-tag=<value>; --reconfigure-credentials; --skip-auth; --config-root=<value>; --no-project-config
+local list	[--config-root <value>] [--no-project-config] [--refresh] [--role app|service] [--category <value>] [--tag <value>]	--category=<value>; --refresh; --role=<option>; --tag=<value>; --config-root=<value>; --no-project-config
+local refresh	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local status	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+local up	[SERVICES...] [--config-root <value>] [--no-project-config] [--from-source] [--src] [--tag <value>] [-n <value>] [--include-tag <value>] [--exclude-tag <value>] [--continue-on-error] [--latest] [--refresh] [--expose]	-n, --namespace=<value>; --continue-on-error; --exclude-tag=<value>; --expose; --from-source; --include-tag=<value>; --latest; --refresh; --src; --tag=<value>; --config-root=<value>; --no-project-config
+login	HOST [--config-root <value>] [--no-project-config] [--no-browser] [--insecure]	--insecure; --no-browser; --config-root=<value>; --no-project-config
+logout	[--config-root <value>] [--no-project-config] [--host <value>]	--host=<value>; --config-root=<value>; --no-project-config
+secrets list	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+secrets rm	ID [--config-root <value>] [--no-project-config] [--strict]	--strict; --config-root=<value>; --no-project-config
+secrets set	ID [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+secrets which	ID [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+tunnel domain	[VALUE] [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+tunnel down	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+tunnel expose	APP [--config-root <value>] [--no-project-config] [--hostname <value>]	--hostname=<value>; --config-root=<value>; --no-project-config
+tunnel status	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+tunnel unexpose	APP [--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+tunnel up	[--config-root <value>] [--no-project-config]	--config-root=<value>; --no-project-config
+up	[SERVICES...] [--config-root <value>] [--no-project-config] [--from-source] [--src] [--tag <value>] [-n <value>] [--include-tag <value>] [--exclude-tag <value>] [--continue-on-error] [--latest] [--refresh] [--expose]	-n, --namespace=<value>; --continue-on-error; --exclude-tag=<value>; --expose; --from-source; --include-tag=<value>; --latest; --refresh; --src; --tag=<value>; --config-root=<value>; --no-project-config
+update	[--config-root <value>] [--no-project-config] [--check] [--registry <value>]	--check; --registry=<value>; --config-root=<value>; --no-project-config
+whoami	[--config-root <value>] [--no-project-config] [--host <value>]	--host=<value>; --config-root=<value>; --no-project-config
