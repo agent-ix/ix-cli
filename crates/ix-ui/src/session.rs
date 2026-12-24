@@ -44,6 +44,14 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         }
     }
 
+    /// Keep stderr static while the invocation writes a machine result.
+    #[must_use]
+    #[implements("FR-048-AC-7", "FR-051-AC-4")]
+    pub fn with_machine_result(mut self) -> Self {
+        self.renderer.capabilities = Capabilities::new(self.renderer.width(), false, false, true);
+        self
+    }
+
     /// Write one typed diagnostic and flush the diagnostic writer.
     ///
     /// # Errors
@@ -51,26 +59,15 @@ impl<'a, W: Write> TerminalSession<'a, W> {
     /// Returns the caller's writer error or a serialization error.
     #[implements("FR-048-AC-6", "FR-048-AC-12")]
     pub fn diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
-        match self.format {
-            DiagnosticsFormat::Human => {
-                self.writer
-                    .write_all(self.renderer.diagnostic(record).as_bytes())?;
-            }
-            DiagnosticsFormat::Json => {
-                record.write(
-                    Diagnostics::new(self.format, ColorDecision::default()),
-                    self.writer,
-                )?;
-            }
-        }
-        self.writer.flush()
+        write_diagnostic(self.writer, self.renderer, self.format, record)
     }
 
     /// Borrow the diagnostic writer for one progress presentation.
     #[must_use]
     #[implements("FR-048-AC-12", "FR-051-AC-4")]
     pub fn progress(&mut self) -> ProgressSession<'_, W> {
-        ProgressSession::new(self.renderer, self.writer).with_input(self.input_terminal)
+        ProgressSession::new(self.renderer, self.writer)
+            .with_session_policy(self.input_terminal, self.format)
     }
 
     /// Present an interaction when both the diagnostic writer and stdin are terminals.
@@ -83,4 +80,19 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         self.renderer
             .terminal_prompt(self.writer, self.input_terminal, prompt)
     }
+}
+
+pub(crate) fn write_diagnostic(
+    writer: &mut impl Write,
+    renderer: Renderer,
+    format: DiagnosticsFormat,
+    record: Record<'_>,
+) -> io::Result<()> {
+    match format {
+        DiagnosticsFormat::Human => writer.write_all(renderer.diagnostic(record).as_bytes())?,
+        DiagnosticsFormat::Json => {
+            record.write(Diagnostics::new(format, ColorDecision::default()), writer)?;
+        }
+    }
+    writer.flush()
 }

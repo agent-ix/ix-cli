@@ -17,7 +17,7 @@ use ix_ui::{Capabilities, Renderer, TerminalSession, Theme};
 pub(crate) struct Terminal {
     pub(crate) stdout: Renderer,
     stderr: Renderer,
-    input_terminal: bool,
+    stdin_is_tty: bool,
 }
 
 impl Terminal {
@@ -41,7 +41,7 @@ impl Terminal {
                 theme,
                 None,
             ),
-            input_terminal: io::stdin().is_terminal(),
+            stdin_is_tty: io::stdin().is_terminal(),
         }
     }
 
@@ -51,7 +51,7 @@ impl Terminal {
         writer: &'writer mut W,
         format: DiagnosticsFormat,
     ) -> TerminalSession<'writer, W> {
-        TerminalSession::new(writer, self.stderr, format, self.input_terminal)
+        TerminalSession::new(writer, self.stderr, format, self.stdin_is_tty)
     }
 
     #[cfg(test)]
@@ -64,7 +64,7 @@ impl Terminal {
         Self {
             stdout: renderer,
             stderr: renderer,
-            input_terminal: false,
+            stdin_is_tty: false,
         }
     }
 }

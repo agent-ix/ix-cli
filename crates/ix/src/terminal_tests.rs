@@ -33,6 +33,7 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
         ("cancel", "private-fixture\x1b", "? Password «cancelled»"),
         ("interrupt", "\x03", "? Password «cancelled»"),
         ("output-error", "", "\x1b[?25l"),
+        ("machine", "", "[T+0.0s] auth: initial phase running"),
     ] {
         let pair = openpty(
             Some(&Winsize {
@@ -68,7 +69,11 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
         let captured = String::from_utf8_lossy(&transcript);
         assert!(captured.contains(ending), "{mode}: {captured:?}");
         assert!(!captured.contains("private-fixture"));
-        assert!(captured.contains("\x1b[?25h"));
+        if mode == "machine" {
+            assert!(!captured.contains('\x1b'));
+        } else {
+            assert!(captured.contains("\x1b[?25h"));
+        }
         if mode != "output-error" {
             assert_eq!(captured.matches("latest phase").count(), 1);
             assert!(captured.find(ending) < captured.find("latest phase"));
@@ -124,6 +129,9 @@ fn prompt_driver(mode: &str) -> io::Result<()> {
         }
     } else {
         let mut session = terminal.diagnostic_session(&mut stderr, DiagnosticsFormat::Human);
+        if mode == "machine" {
+            session = session.with_machine_result();
+        }
         let mut progress = session.progress();
         let initial = PhaseRow {
             service: "auth",
@@ -155,10 +163,10 @@ fn prompt_driver(mode: &str) -> io::Result<()> {
         let answer = progress.prompt(prompt, latest)?;
         match (mode, answer) {
             ("submit", PromptAnswer::Text(value)) if value == "private-fixture" => {}
-            ("cancel" | "interrupt" | "pipe", PromptAnswer::Cancelled) => {}
+            ("cancel" | "interrupt" | "pipe" | "machine", PromptAnswer::Cancelled) => {}
             _ => return Err(io::Error::other("unexpected prompt answer")),
         }
-        if mode == "pipe" {
+        if matches!(mode, "pipe" | "machine") {
             progress.update(latest)?;
             progress.finish(latest)?;
         }

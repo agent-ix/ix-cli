@@ -72,6 +72,9 @@ fn execute(
         Err(_) => diagnostics::format_for_parse_error(args),
     };
     let mut diagnostics = terminal.diagnostic_session(stderr, format);
+    if parsed.as_ref().is_ok_and(dispatch::machine_result) {
+        diagnostics = diagnostics.with_machine_result();
+    }
     let result = match parsed {
         Ok(matches) => dispatch::run(&command, &matches, providers, terminal.stdout, stdout),
         Err(error) => match error.kind() {

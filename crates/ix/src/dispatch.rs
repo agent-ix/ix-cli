@@ -90,6 +90,22 @@ enum VersionFormat {
     Json,
 }
 
+impl VersionFormat {
+    fn selected(args: &ArgMatches) -> Self {
+        if args.get_flag("json") {
+            Self::Json
+        } else {
+            Self::Text
+        }
+    }
+}
+
+pub(crate) fn machine_result(matches: &ArgMatches) -> bool {
+    matches
+        .subcommand_matches("version")
+        .is_some_and(|args| matches!(VersionFormat::selected(args), VersionFormat::Json))
+}
+
 #[derive(Clone, Copy)]
 enum UpdateMode {
     Check,
@@ -166,11 +182,7 @@ fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation
     }
 
     let operation = match path.as_slice() {
-        ["version"] => Operation::Version(if parsed.get_flag("json") {
-            VersionFormat::Json
-        } else {
-            VersionFormat::Text
-        }),
+        ["version"] => Operation::Version(VersionFormat::selected(parsed)),
         ["completion"] => Operation::Completion(parsed.get_one::<Shell>("shell").copied().ok_or(
             HostError::InvalidInvocation("A completion shell is required."),
         )?),

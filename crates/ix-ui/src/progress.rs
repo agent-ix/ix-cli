@@ -8,10 +8,12 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
 use url::Url;
 
 use crate::layout::{cells, hanging, line, safe};
+use crate::session::write_diagnostic;
 use crate::theme::Style;
 use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Renderer};
 
@@ -325,6 +327,7 @@ pub struct ProgressSession<'a, W: Write> {
     renderer: Renderer,
     output: ProgressOutput<'a, W>,
     input_terminal: bool,
+    format: DiagnosticsFormat,
 }
 
 impl<'a, W: Write> ProgressSession<'a, W> {
@@ -344,11 +347,17 @@ impl<'a, W: Write> ProgressSession<'a, W> {
             renderer,
             output,
             input_terminal: false,
+            format: DiagnosticsFormat::Human,
         }
     }
 
-    pub(crate) const fn with_input(mut self, input_terminal: bool) -> Self {
+    pub(crate) const fn with_session_policy(
+        mut self,
+        input_terminal: bool,
+        format: DiagnosticsFormat,
+    ) -> Self {
         self.input_terminal = input_terminal;
+        self.format = format;
         self
     }
 
@@ -411,7 +420,7 @@ impl<'a, W: Write> ProgressSession<'a, W> {
             ProgressOutput::Terminal(frame) => frame.finish(),
             ProgressOutput::Plain { writer, .. } => {
                 if let Some(Completion::Diagnostic(record)) = snapshot.completion {
-                    writer.write_all(self.renderer.diagnostic(record).as_bytes())?;
+                    write_diagnostic(writer, self.renderer, self.format, record)?;
                 }
                 writer.flush()
             }
