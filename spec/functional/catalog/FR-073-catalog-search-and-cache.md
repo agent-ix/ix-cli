@@ -39,6 +39,14 @@ remains available to recover from invalid persisted data. A per-source
 snapshot uses one strict versioned reader and writer under the host-selected
 cache directory.
 
+`ix search [query]` and `ix marketplace search [query]` run the same discovery
+operation. `--source` restricts the view, `--offline` selects cache-only search,
+and `--refresh` or `ix marketplace refresh` explicitly refreshes. Combining
+offline and refresh returns `offline_catalog_refresh` before performing I/O.
+The host uses `marketplace` below the selected cache root for snapshots.
+The CLI reports source failures on diagnostics and returns discovery rows on
+the result stream. Search and refresh offer JSON rows with the same metadata.
+
 An exact selection accepts `name` or `publisher/name` and may be restricted by
 source ID. If an unqualified exact selection matches multiple publishers, then
 the marketplace shall return `module_ambiguous`. If matches for one publisher
@@ -56,6 +64,7 @@ selection returns the source's failure before taking a partial view as unique.
 | FR-073-AC-2 | A cache miss fetches online. A failed refresh preserves the prior snapshot. A successful refresh survives reopening, and a publisher or locator change cannot replay the old cache entry. | Test |
 | FR-073-AC-3 | Reordered inputs return equal ordered results. An unqualified name across publishers reports `module_ambiguous`, the same qualified name across sources reports `resolution_conflict`, and an explicit selection returns only the chosen publisher and source. Selection refuses an incomplete source view. | Test |
 | FR-073-AC-4 | Malformed persisted data returns `cache_invalid`. An explicit valid refresh recovers that source without replacing other source snapshots. | Test |
+| FR-073-AC-5 | The two native search routes return equivalent fixture rows. After refresh, offline search reads a cached row even when the source is unavailable. Offline refresh refuses with its typed code and a removed source no longer appears. | Test |
 
 ## Dependencies
 

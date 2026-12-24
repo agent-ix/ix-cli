@@ -44,6 +44,21 @@ for that source, including when a cache entry is reopened. Discovery metadata
 carries no authority for installation, activation or execution. The installer
 owns artifact trust and verification under the module lifecycle contract.
 
+`ix marketplace add owner/repo` registers the root index from the default branch
+via `https://raw.githubusercontent.com/owner/repo/HEAD/ix-index.json`. The
+lowercase owner supplies the publisher and the lowercase owner and repository
+derive the source ID, with dots and underscores in the repository mapped to
+hyphens. Operators can also use `ix marketplace add <source>` with explicit
+`--publisher`, `--kind`, `--location` and a `--revision` for Git. A duplicate
+source ID requires a different explicit ID or removal of its prior registration.
+`ix marketplace list` enumerates the current registrations in source-ID order.
+`ix marketplace remove <source>` unregisters one registration by ID. These
+routes work without any provider call. The selected user config root owns the
+versioned `marketplace/sources.json` registry. A writer serializes updates under
+that root and atomically publishes the complete registry. Project configuration
+has no authority to add a registration. Removing a source makes its snapshots
+ineligible for search under the remaining configuration.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -51,6 +66,7 @@ owns artifact trust and verification under the module lifecycle contract.
 | FR-072-AC-1 | Official, private, Git, local and HTTPS fixture registrations yield distinct source identities and the matching registered publisher. Duplicate source IDs, malformed locators and a mismatched catalog publisher return typed failures. | Test |
 | FR-072-AC-2 | Unknown fields or contribution kinds, unsupported versions, malformed identities or SemVer, duplicate entries or contribution kinds, empty contribution lists and oversized inputs are refused before they produce discovery records. | Test |
 | FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure supplies a typed error. | Test |
+| FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate and malformed inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
 
 ## Dependencies
 
