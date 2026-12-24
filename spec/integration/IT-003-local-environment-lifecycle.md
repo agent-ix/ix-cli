@@ -19,7 +19,7 @@ Verify local operations across cluster, deployment planning and Helm, namespace 
 
 ## Target Integration
 
-The Rust binary, an isolated kind cluster, Kubernetes API and test Helm charts, a fixture OCI registry/provider and a Cloudflare adapter fixture. Use a second empty context as a target-scope sentinel.
+The Rust binary, pinned baseline npm entrypoint, isolated kind cluster, Kubernetes API and test Helm charts, a fixture OCI registry/provider and a Cloudflare adapter fixture. Use a second empty context as a target-scope sentinel.
 
 ## Preconditions
 
@@ -39,8 +39,10 @@ Baseline-style site values and namespace overrides, deterministic rollout failur
    - IT-003-SC-03: Both outcomes report the correct changed and failed work. Retry retains successful releases and halt leaves the cluster available.
 4. Seed a legacy exposure entry with the shared release name, then try automatic reconciliation. Explicitly bind and expose one target. Interrupt unexpose after Helm succeeds but before final intent persistence. Restart the tunnel and exercise the cluster-start reconciliation hook before any explicit retry.
    - IT-003-SC-04: The unbound legacy name exposes neither release. Explicit selection exposes only the chosen target. Restart confirms or resumes pending removal. The released hostname stays unexposed, the other namespace stays private, and LAN ingress keys and sibling installations remain unchanged.
-5. Stop and restart the cluster, decline teardown and then confirm teardown with the disposable target.
-   - IT-003-SC-05: Stop/start preserves test data. Decline causes no deletion and confirmed teardown affects only the fixture cluster.
+5. Use the npm entrypoint to expose a fixture release without importing its intent into Rust. Attempt Rust unexpose using the shared config root without resolving the legacy entry. Then explicitly resolve the legacy entry to that release and retry Rust unexpose. Restart with npm `ix tunnel up` against the same root and target.
+   - IT-003-SC-05: The first Rust attempt reports unresolved legacy intent with zero Helm mutations and leaves shared YAML unchanged. The retry clears the legacy key before Helm while preserving unrelated keys. The later npm restart issues no exposure for that release, and its hostname remains unexposed.
+6. Stop and restart the cluster, decline teardown and then confirm teardown with the disposable target.
+   - IT-003-SC-06: Stop/start preserves test data. Decline causes no deletion and confirmed teardown affects only the fixture cluster.
 
 ## Expected Results
 
