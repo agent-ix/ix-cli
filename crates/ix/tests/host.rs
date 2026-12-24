@@ -82,7 +82,7 @@ fn registers_all_baseline_builtin_routes_and_flags() {
     assert!(missing_flags.is_empty(), "{}", missing_flags.join("\n"));
 }
 
-#[trace("FR-047-AC-1", "FR-047-AC-2")]
+#[trace("FR-047-AC-1", "FR-047-AC-2", "FR-049-AC-7")]
 #[test]
 fn aliases_use_the_same_native_route_and_validation() {
     for (alias, target) in [("up", "up"), ("down", "halt"), ("list", "list")] {
@@ -116,6 +116,32 @@ fn aliases_use_the_same_native_route_and_validation() {
         let output = ix(&[&["--diagnostics-format=json"][..], &args].concat());
         diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
     }
+}
+
+#[trace("FR-047-AC-1", "FR-049-AC-2", "FR-049-AC-7")]
+#[test]
+fn config_set_accepts_the_legacy_variadic_tail() {
+    let help = ix(&["config", "set", "--help"]);
+    assert!(help.status.success());
+    let usage = text(&help.stdout)
+        .lines()
+        .find(|line| line.starts_with("Usage: "));
+    assert!(
+        usage.is_some_and(|line| line.ends_with("<PLUGINORKEY> <KEYORVALUE> [VALUE]...")),
+        "{}",
+        text(&help.stdout)
+    );
+
+    for values in [
+        &["logLevel", "debug"][..],
+        &["local", "concurrency.dockerPull", "7", "trailing"],
+    ] {
+        let args = [&["--diagnostics-format=json", "config", "set"][..], values].concat();
+        let record = diagnostic(&ix(&args), Outcome::Refused.code(), "provider_unavailable");
+        assert_eq!(field(&record, "subject"), Some("config set"));
+    }
+    let output = ix(&["--diagnostics-format=json", "config", "set", "logLevel"]);
+    diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
 }
 
 #[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14")]

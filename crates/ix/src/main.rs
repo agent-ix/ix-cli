@@ -49,7 +49,7 @@ fn main() -> ExitCode {
 )]
 fn execute(
     args: &[OsString],
-    providers: &impl dispatch::Executables,
+    providers: &impl dispatch::Providers,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     color: ColorDecision,
@@ -102,7 +102,7 @@ mod tests {
     use ix_trace_rs::trace;
 
     use super::{ColorDecision, execute};
-    use crate::dispatch::{Executables, OptionalRoute};
+    use crate::dispatch::{OptionalRoute, Providers};
 
     #[derive(Default)]
     struct Resolver<'a> {
@@ -111,7 +111,7 @@ mod tests {
         path: Option<&'a Path>,
     }
 
-    impl Executables for Resolver<'_> {
+    impl Providers for Resolver<'_> {
         fn entrypoint(&self, route: OptionalRoute) -> Option<&Path> {
             self.calls.set(self.calls.get() + 1);
             self.route.set(Some(route));
@@ -213,6 +213,27 @@ mod tests {
                     Some("Install and enable the ix-flow provider.")
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[trace("FR-049-AC-3")]
+    #[test]
+    fn inactive_login_refuses_before_provider_argument_validation() -> Result<(), serde_json::Error>
+    {
+        for args in [&["login"][..], &["login", "--unknown-provider-flag"]] {
+            let resolver = Resolver::default();
+            let mut output = Vec::new();
+            let (exit, diagnostics) = invoke(args, &resolver, &mut output);
+            assert_eq!(exit, Outcome::Refused.into());
+            assert_eq!(resolver.route.get(), Some(OptionalRoute::Login));
+            assert_eq!(resolver.calls.get(), 1);
+            assert!(output.is_empty());
+            let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
+            assert_eq!(
+                record.get("kind").and_then(serde_json::Value::as_str),
+                Some("provider_unavailable")
+            );
         }
         Ok(())
     }

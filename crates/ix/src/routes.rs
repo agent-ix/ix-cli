@@ -70,7 +70,9 @@ fn config() -> Command {
         leaf("set", "Set a configuration value").args([
             required("plugin-or-key", "PLUGINORKEY"),
             required("key-or-value", "KEYORVALUE"),
-            positional("value", "VALUE"),
+            positional("value", "VALUE")
+                .num_args(0..)
+                .action(ArgAction::Append),
         ]),
     ])
 }

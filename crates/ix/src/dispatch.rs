@@ -20,14 +20,19 @@ use crate::LONG_VERSION;
 use crate::diagnostics::HostError;
 use crate::routes::{self, ALIASES};
 
-pub(crate) trait Executables {
+pub(crate) trait Providers {
+    /// Run the selected built-in handler with its validated arguments.
+    fn builtin(&self, route: BuiltinRoute<'_>, _args: &ArgMatches) -> Result<ExitCode, HostError> {
+        Err(HostError::BuiltinUnavailable(route.0.join(" ")))
+    }
+
     /// Resolve a reserved route against the active, verified installation set.
     fn entrypoint(&self, route: OptionalRoute) -> Option<&Path>;
 }
 
 pub(crate) struct BaseDistribution;
 
-impl Executables for BaseDistribution {
+impl Providers for BaseDistribution {
     fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
         None
     }
@@ -74,7 +79,7 @@ enum Operation<'a> {
     Version(VersionFormat),
     Completion(Shell),
     Update(UpdateMode),
-    Builtin(Vec<&'a str>),
+    Builtin(BuiltinInvocation<'a>),
     Executable(ExecutableInvocation<'a>),
 }
 
@@ -90,17 +95,26 @@ enum UpdateMode {
     Install,
 }
 
+/// A canonical path in the native registry, with aliases resolved.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct BuiltinRoute<'a>(Vec<&'a str>);
+
+struct BuiltinInvocation<'a> {
+    route: BuiltinRoute<'a>,
+    args: &'a ArgMatches,
+}
+
 struct ExecutableInvocation<'a> {
     route: OptionalRoute,
     args: Vec<&'a OsStr>,
     config_root: Option<&'a OsStr>,
 }
 
-#[implements("FR-049-AC-1", "FR-049-AC-2", "FR-049-AC-6")]
+#[implements("FR-049-AC-1", "FR-049-AC-2", "FR-049-AC-6", "FR-049-AC-7")]
 pub(crate) fn run(
     command: &Command,
     matches: &ArgMatches,
-    providers: &impl Executables,
+    providers: &impl Providers,
     stdout: &mut impl Write,
 ) -> Result<ExitCode, HostError> {
     match select(command, matches)? {
@@ -115,12 +129,18 @@ pub(crate) fn run(
         Operation::Version(format) => version(format, stdout),
         Operation::Completion(shell) => completion(shell, stdout),
         Operation::Update(mode) => update(mode, stdout),
-        Operation::Builtin(path) => Err(HostError::BuiltinUnavailable(canonical_route(&path))),
+        Operation::Builtin(invocation) => providers.builtin(invocation.route, invocation.args),
         Operation::Executable(invocation) => passthrough(invocation, providers),
     }
 }
 
-#[implements("FR-047-AC-1", "FR-047-AC-2", "FR-047-AC-14", "FR-049-AC-2")]
+#[implements(
+    "FR-047-AC-1",
+    "FR-047-AC-2",
+    "FR-047-AC-14",
+    "FR-049-AC-2",
+    "FR-049-AC-7"
+)]
 fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation<'a>, HostError> {
     let mut path = Vec::new();
     let mut definition = command;
@@ -163,18 +183,21 @@ fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation
             UpdateMode::Install
         }),
         _ if definition.has_subcommands() => Operation::Help(definition),
-        _ => Operation::Builtin(path),
+        _ => Operation::Builtin(BuiltinInvocation {
+            route: canonical_route(path),
+            args: parsed,
+        }),
     };
     Ok(operation)
 }
 
-fn canonical_route(path: &[&str]) -> String {
-    if let [name] = path
+fn canonical_route(path: Vec<&str>) -> BuiltinRoute<'_> {
+    if let [name] = path.as_slice()
         && let Some((_, target)) = ALIASES.iter().find(|(alias, _)| alias == name)
     {
-        return format!("local {target}");
+        return BuiltinRoute(vec!["local", target]);
     }
-    path.join(" ")
+    BuiltinRoute(path)
 }
 
 #[derive(Serialize)]
@@ -234,7 +257,7 @@ pub(crate) fn write_output(stdout: &mut impl Write, output: &[u8]) -> Result<Exi
 #[implements("FR-047-AC-8", "FR-049-AC-3", "FR-049-AC-4", "FR-049-AC-5")]
 fn passthrough(
     invocation: ExecutableInvocation<'_>,
-    providers: &impl Executables,
+    providers: &impl Providers,
 ) -> Result<ExitCode, HostError> {
     let route = invocation.route;
     let name = route.name();
@@ -285,26 +308,79 @@ fn provider_status(route: &'static str, status: ExitStatus) -> Result<ExitCode, 
     caller_exit_code(code).map_err(|_| HostError::ChildStatus(route))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
-    use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
-    use std::process::{ExitCode, ExitStatus};
+    use std::process::ExitCode;
 
+    use clap::ArgMatches;
+    use ix_cli_kit::Outcome;
+    use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
+    use ix_cli_kit::streams::ColorDecision;
     use ix_trace_rs::trace;
 
-    use super::{Executables, HostError, OptionalRoute, provider_status, routes, run};
+    use super::{BuiltinRoute, HostError, OptionalRoute, Providers, routes, run};
 
-    struct Fixture;
+    struct Fixture<'a>(&'a Path);
 
-    impl Executables for Fixture {
+    impl Providers for Fixture<'_> {
         fn entrypoint(&self, route: OptionalRoute) -> Option<&Path> {
-            (route == OptionalRoute::Flow).then(|| Path::new("/bin/test"))
+            (route == OptionalRoute::Flow).then_some(self.0)
         }
     }
 
+    struct HaltFixture;
+
+    impl Providers for HaltFixture {
+        fn builtin(
+            &self,
+            route: BuiltinRoute<'_>,
+            args: &ArgMatches,
+        ) -> Result<ExitCode, HostError> {
+            assert_eq!(route, BuiltinRoute(vec!["local", "halt"]));
+            assert!(args.get_flag("yes"));
+            assert_eq!(
+                args.get_many::<String>("services")
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["svc"]
+            );
+            assert_eq!(
+                args.get_one::<OsString>("config-root")
+                    .map(OsString::as_os_str),
+                Some(OsStr::new("fixture-root"))
+            );
+            Ok(Outcome::Ok.into())
+        }
+
+        fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
+            None
+        }
+    }
+
+    #[trace("FR-047-AC-1", "FR-049-AC-7")]
+    #[test]
+    fn aliases_dispatch_the_canonical_route_with_identical_validated_arguments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let command = routes::command();
+        for spelling in [&["down"][..], &["local", "halt"]] {
+            let args = ["ix", "--config-root=fixture-root"]
+                .into_iter()
+                .chain(spelling.iter().copied())
+                .chain(["--yes", "svc"]);
+            let parsed = command.clone().try_get_matches_from(args)?;
+            let exit = run(&command, &parsed, &HaltFixture, &mut Vec::new())?;
+            assert_eq!(exit, ExitCode::SUCCESS);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[trace("FR-047-AC-8", "FR-049-AC-5")]
     #[test]
     fn passes_native_arguments_directly_to_a_provider() -> Result<(), Box<dyn std::error::Error>> {
@@ -319,27 +395,96 @@ mod tests {
         ];
         let command = routes::command();
         let parsed = command.clone().try_get_matches_from(args)?;
-        let exit = run(&command, &parsed, &Fixture, &mut Vec::new())?;
+        let exit = run(
+            &command,
+            &parsed,
+            &Fixture(Path::new("/bin/test")),
+            &mut Vec::new(),
+        )?;
         assert_eq!(exit, ExitCode::SUCCESS);
+        Ok(())
+    }
+
+    fn run_child(executable: &Path, args: &[&str]) -> (ExitCode, Vec<u8>) {
+        let args = ["ix", "--diagnostics-format=json", "flow"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let mut stderr = Vec::new();
+        let exit = crate::execute(
+            &args,
+            &Fixture(executable),
+            &mut Vec::new(),
+            &mut stderr,
+            ColorDecision::default(),
+        );
+        (exit, stderr)
+    }
+
+    const RESERVED_FIXTURE: &str = "dispatch::tests::fixture_reserved_exit";
+    #[cfg(unix)]
+    const SIGNAL_FIXTURE: &str = "dispatch::tests::fixture_signal_exit";
+
+    fn fixture_selected(name: &str) -> bool {
+        std::env::args_os()
+            .skip_while(|arg| arg != "--exact")
+            .nth(1)
+            .is_some_and(|arg| arg == name)
+    }
+
+    #[test]
+    #[ignore = "Subprocess fixture for reserved_child_exit_becomes_internal"]
+    fn fixture_reserved_exit() {
+        if fixture_selected(RESERVED_FIXTURE) {
+            std::process::exit(i32::from(RESERVED_COMMAND_NOT_FOUND));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "Subprocess fixture for preserves_permitted_nonzero_exit_and_signal"]
+    fn fixture_signal_exit() -> std::io::Result<()> {
+        if fixture_selected(SIGNAL_FIXTURE) {
+            let _status = std::process::Command::new("/bin/kill")
+                .args(["-s", "TERM"])
+                .arg(std::process::id().to_string())
+                .status()?;
+        }
         Ok(())
     }
 
     #[trace("FR-047-AC-8", "FR-049-AC-5")]
     #[test]
-    fn preserves_permitted_status_and_signal_and_refuses_reserved_status() -> Result<(), HostError>
-    {
+    fn reserved_child_exit_becomes_internal() -> Result<(), Box<dyn std::error::Error>> {
+        let executable = std::env::current_exe()?;
+        let (exit, stderr) = run_child(&executable, &["--ignored", "--exact", RESERVED_FIXTURE]);
+        assert_eq!(exit, Outcome::Internal.into());
+        let record: serde_json::Value = serde_json::from_slice(&stderr)?;
         assert_eq!(
-            provider_status("flow", ExitStatus::from_raw(23 << 8))?,
-            ExitCode::from(23)
+            record.get("kind").and_then(serde_json::Value::as_str),
+            Some("provider_failed")
         );
-        assert_eq!(
-            provider_status("flow", ExitStatus::from_raw(15))?,
-            ExitCode::from(143)
-        );
-        assert!(matches!(
-            provider_status("flow", ExitStatus::from_raw(5 << 8)),
-            Err(HostError::ChildStatus("flow"))
-        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[trace("FR-047-AC-8", "FR-049-AC-5")]
+    #[test]
+    fn preserves_permitted_nonzero_exit_and_signal() -> std::io::Result<()> {
+        let executable = std::env::current_exe()?;
+        for (path, args, expected) in [
+            (Path::new("/bin/test"), &["left", "=", "right"][..], 1),
+            (
+                executable.as_path(),
+                &["--ignored", "--exact", SIGNAL_FIXTURE][..],
+                143,
+            ),
+        ] {
+            let (exit, stderr) = run_child(path, args);
+            assert_eq!(exit, ExitCode::from(expected), "{args:?}");
+            assert!(stderr.is_empty(), "{args:?}: {stderr:?}");
+        }
         Ok(())
     }
 }
