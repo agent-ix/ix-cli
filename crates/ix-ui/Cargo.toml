@@ -15,3 +15,6 @@ textwrap = "0.16"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 url = "2.5"
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31", default-features = false, features = ["poll", "term"] }

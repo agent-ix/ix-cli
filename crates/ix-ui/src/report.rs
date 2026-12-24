@@ -41,6 +41,15 @@ pub struct Column<'a> {
     pub alignment: Alignment,
 }
 
+/// One table and its ordered rows in a framed report.
+#[derive(Clone, Copy, Debug)]
+pub struct Table<'a> {
+    /// Column names and alignment.
+    pub columns: &'a [Column<'a>],
+    /// Values in each row, in column order.
+    pub rows: &'a [&'a [&'a str]],
+}
+
 /// A named help item and its description, supplied by the route registry.
 #[derive(Clone, Copy, Debug)]
 pub struct NamedEntry<'a> {
@@ -263,6 +272,31 @@ impl Renderer {
             self.table_row(&mut out, columns, &widths, row, false);
         }
         border(&mut out, &widths, '└', '┴', '┘');
+        out
+    }
+
+    /// Render one or more tables inside the common static report frame.
+    #[must_use]
+    #[implements("FR-048-AC-3")]
+    pub fn table_report(
+        self,
+        title: &str,
+        tables: &[Table<'_>],
+        completion: Option<Completion<'_>>,
+    ) -> String {
+        let mut out = String::new();
+        let status = match completion {
+            Some(Completion::Diagnostic(record)) if record.severity == Severity::Error => {
+                FrameStatus::Failed
+            }
+            _ => FrameStatus::Passed,
+        };
+        self.header(&mut out, title, status, Duration::ZERO);
+        self.preflight(&mut out, &[], !tables.is_empty());
+        for table in tables {
+            out.push_str(&self.table(table.columns, table.rows));
+        }
+        self.completion(&mut out, completion);
         out
     }
 
