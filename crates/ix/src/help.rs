@@ -52,6 +52,7 @@ pub(crate) fn render(definition: &mut Command, renderer: Renderer) -> String {
         .or_else(|| definition.get_version());
     let description = definition.get_long_about().map(ToString::to_string);
     let path = definition.get_bin_name().unwrap_or(definition.get_name());
+    let labels = path.strip_prefix("ix ").unwrap_or(path);
 
     let args = definition.get_arguments().filter(|arg| !arg.is_hide_set());
     let mut positional = Vec::new();
@@ -78,7 +79,7 @@ pub(crate) fn render(definition: &mut Command, renderer: Renderer) -> String {
             if path == "ix" {
                 name.to_owned()
             } else {
-                format!("{path} {name}")
+                format!("{labels} {name}")
             },
             child
                 .get_about()

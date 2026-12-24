@@ -222,16 +222,22 @@ fn renders_offline_help_completion_and_version() {
     assert!(cluster.status.success());
     let help = text(&cluster.stdout);
     for command in ["down", "refresh-cert", "start", "status", "stop"] {
-        assert!(help.lines().any(|line| {
-            line.trim_start()
-                .starts_with(&format!("local cluster {command} "))
-        }));
+        assert!(
+            help.lines().any(|line| {
+                line.trim_start()
+                    .starts_with(&format!("local cluster {command} "))
+            }),
+            "{command} is missing from {help}"
+        );
     }
     assert!(
         !help
             .lines()
             .any(|line| line.trim_start().starts_with("local cluster up "))
     );
+    let explicit = ix(&["help", "local", "cluster"]);
+    assert!(explicit.status.success());
+    assert_eq!(explicit.stdout, cluster.stdout);
 
     let report = Agreement::new()
         .surface("manifest", env!("CARGO_PKG_VERSION"))

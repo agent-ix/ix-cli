@@ -67,14 +67,10 @@ fn execute(
     let format = match &parsed {
         Ok(matches) => matches
             .get_one::<DiagnosticsFormat>(routes::DIAGNOSTICS_FORMAT)
-            .copied()
-            .unwrap_or_default(),
-        Err(_) => diagnostics::format_for_parse_error(args),
+            .copied(),
+        Err(_) => Some(diagnostics::format_for_parse_error(args)),
     };
-    let mut diagnostics = terminal.diagnostic_session(stderr, format);
-    if parsed.as_ref().is_ok_and(dispatch::machine_result) {
-        diagnostics = diagnostics.with_machine_result();
-    }
+    let machine_result = parsed.as_ref().is_ok_and(dispatch::machine_result);
     let result = match parsed {
         Ok(matches) => dispatch::run(&command, &matches, providers, terminal.stdout, stdout),
         Err(error) => match error.kind() {
@@ -92,6 +88,21 @@ fn execute(
     match result {
         Ok(exit) => exit,
         Err(error) => {
+            let format = format.unwrap_or_else(|| {
+                if matches!(
+                    error,
+                    HostError::UnknownCommand | HostError::RemovedClusterUp
+                ) {
+                    // These names have no provider that owns the remaining arguments.
+                    diagnostics::format_for_parse_error(args)
+                } else {
+                    DiagnosticsFormat::default()
+                }
+            });
+            let mut diagnostics = terminal.diagnostic_session(stderr, format);
+            if machine_result {
+                diagnostics = diagnostics.with_machine_result();
+            }
             if error.write(&mut diagnostics).is_err() {
                 return Outcome::Internal.into();
             }
