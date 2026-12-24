@@ -1,0 +1,15 @@
+[package]
+name = "ix"
+version = "0.1.0"
+description = "Agent IX command-line host"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ix-cli-kit.workspace = true
+
+[lints]
+workspace = true
