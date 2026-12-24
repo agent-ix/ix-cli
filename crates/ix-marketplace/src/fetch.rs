@@ -10,6 +10,7 @@ use std::time::Duration;
 use ix_trace_rs::implements;
 use ureq::http::HeaderValue;
 
+use crate::index::index_too_large;
 use crate::storage::{open_regular, read_bounded};
 use crate::{
     CatalogError, CatalogErrorCode, CatalogSource, HttpsEndpoint, MAX_INDEX_BYTES, SourceLocation,
@@ -91,18 +92,18 @@ impl NativeFetcher {
         {
             request = request.header("authorization", value.clone());
         }
-        let response = request.call().map_err(|error| {
-            if matches!(error, ureq::Error::Timeout(_)) {
-                timed_out("HTTPS")
-            } else {
-                fetch_failed("could not read HTTPS catalog")
-            }
-        })?;
+        let response = request.call().map_err(https_error)?;
         if !response.status().is_success() {
             return Err(fetch_failed("HTTPS catalog returned a non-success status")
                 .with_context("status", response.status().as_u16().to_string()));
         }
-        read_bounded(response.into_body().into_reader(), MAX_INDEX_BYTES)
+        let limit = u64::try_from(MAX_INDEX_BYTES).map_err(|_| index_too_large())?;
+        response
+            .into_body()
+            .into_with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(https_error)
     }
 }
 
@@ -144,4 +145,60 @@ fn timed_out(transport: &str) -> CatalogError {
 
 fn fetch_failed(message: &str) -> CatalogError {
     CatalogError::new(CatalogErrorCode::FetchFailed, message)
+}
+
+fn https_error(error: ureq::Error) -> CatalogError {
+    match error {
+        ureq::Error::Timeout(_) => timed_out("HTTPS"),
+        ureq::Error::BodyExceedsLimit(_) => index_too_large(),
+        _ => fetch_failed("could not read HTTPS catalog"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FETCH_TIMEOUT, NativeFetcher};
+    use crate::{
+        CatalogErrorCode, CatalogSource, CatalogSourceId, HttpsEndpoint, PublisherId,
+        SourceLocation,
+    };
+
+    /// Trace: FR-072-AC-3
+    #[test]
+    #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+    fn https_transport_disables_redirects_and_uses_only_bound_authorization() {
+        let native = NativeFetcher::new();
+        let config = native.https.config();
+        assert!(config.https_only());
+        assert_eq!(config.max_redirects(), 0);
+        assert!(config.max_redirects_will_error());
+        assert!(config.proxy().is_none());
+        assert_eq!(config.timeouts().global, Some(FETCH_TIMEOUT));
+        assert!(native.authorization.is_empty());
+
+        let id = CatalogSourceId::try_new("private").unwrap();
+        let publisher = PublisherId::try_new("fixture").unwrap();
+        let endpoint = HttpsEndpoint::try_new("https://private.example.test/").unwrap();
+        let private = CatalogSource::new(
+            id.clone(),
+            publisher.clone(),
+            SourceLocation::Private {
+                endpoint: endpoint.clone(),
+            },
+        );
+        let public = CatalogSource::new(id, publisher, SourceLocation::Https { endpoint });
+        assert_eq!(
+            NativeFetcher::new()
+                .with_private_authorization(&public, "Bearer fixture")
+                .err()
+                .unwrap()
+                .code(),
+            CatalogErrorCode::SourceInvalid
+        );
+        let native = native
+            .with_private_authorization(&private, "Bearer fixture")
+            .unwrap();
+        assert_eq!(native.authorization[0].0, private);
+        assert!(native.authorization[0].1.is_sensitive());
+    }
 }

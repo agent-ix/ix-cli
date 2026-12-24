@@ -3,7 +3,7 @@
 
 //! Public marketplace catalog contracts exercised with fixture indexes (FR-072–FR-074).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 use std::cell::{Cell, RefCell};
 use std::fs;

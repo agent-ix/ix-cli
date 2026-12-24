@@ -12,6 +12,8 @@ use url::Url;
 
 use crate::{CatalogError, CatalogErrorCode};
 
+const MAX_LOCATOR_BYTES: usize = 4096;
+
 macro_rules! identifier {
     ($(#[$doc:meta])* $name:ident, $code:ident, $description:literal) => {
         $(#[$doc])*
@@ -97,7 +99,8 @@ impl HttpsEndpoint {
         let authority = value
             .strip_prefix("https://")
             .and_then(|rest| rest.split('/').next());
-        if !authority.is_some_and(|authority| !authority.contains('@'))
+        if value.len() > MAX_LOCATOR_BYTES
+            || !authority.is_some_and(|authority| !authority.is_empty() && !authority.contains('@'))
             || value
                 .bytes()
                 .any(|byte| byte.is_ascii_whitespace() || byte == b'\\')
@@ -110,7 +113,11 @@ impl HttpsEndpoint {
         {
             return Err(invalid());
         }
-        Ok(Self(url.into()))
+        let locator: String = url.into();
+        if locator.len() > MAX_LOCATOR_BYTES {
+            return Err(invalid());
+        }
+        Ok(Self(locator))
     }
 
     /// Returns the canonical HTTPS URL.
@@ -176,9 +183,12 @@ impl LocalCatalogPath {
     /// Validates the configured path without reading it.
     ///
     /// # Errors
-    /// Returns `catalog_source_invalid` for a relative, non-UTF-8 or root-only path.
+    /// Returns `catalog_source_invalid` for a relative, non-UTF-8, root-only or oversized path.
     pub fn try_new(path: &Path) -> Result<Self, CatalogError> {
-        if !path.is_absolute() || path.file_name().is_none() || path.to_str().is_none() {
+        let usable_utf8 = path.to_str().is_some_and(|value| {
+            value.len() <= MAX_LOCATOR_BYTES && !value.chars().any(char::is_control)
+        });
+        if !path.is_absolute() || path.file_name().is_none() || !usable_utf8 {
             return Err(CatalogError::new(
                 CatalogErrorCode::SourceInvalid,
                 "local catalog requires an absolute UTF-8 file path",

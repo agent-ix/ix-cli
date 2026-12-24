@@ -5,7 +5,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Seek};
 use std::path::Path;
 use std::process::Stdio;
@@ -21,7 +21,11 @@ use process_wrap::std::ProcessGroup;
 use crate::fetch::{FETCH_TIMEOUT, fetch_failed, timed_out};
 use crate::index::index_too_large;
 use crate::storage::read_bounded;
-use crate::{CatalogError, GitRevision, HttpsEndpoint, INDEX_FILENAME, MAX_INDEX_BYTES};
+use crate::{
+    CatalogError, CatalogErrorCode, GitRevision, HttpsEndpoint, INDEX_FILENAME, MAX_INDEX_BYTES,
+};
+
+const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn fetch(
     repository: &HttpsEndpoint,
@@ -36,7 +40,7 @@ pub(super) fn fetch(
         "--object-format=sha256"
     };
     git.output(&["init", "--bare", "--template=", object_format, "."], 4096)?;
-    git.output(
+    git.run(
         &[
             "fetch",
             "--quiet",
@@ -50,6 +54,7 @@ pub(super) fn fetch(
             revision.as_str(),
         ],
         4096,
+        || check_pack_size(temporary.path()),
     )?;
     git.read_index(revision)
 }
@@ -108,6 +113,15 @@ impl<'a> Git<'a> {
     }
 
     fn output(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, CatalogError> {
+        self.run(args, limit, || Ok(()))
+    }
+
+    fn run(
+        &self,
+        args: &[&str],
+        limit: usize,
+        check: impl Fn() -> Result<(), CatalogError>,
+    ) -> Result<Vec<u8>, CatalogError> {
         if Instant::now() >= self.deadline {
             return Err(timed_out("git"));
         }
@@ -116,20 +130,23 @@ impl<'a> Git<'a> {
         let mut command = self.command(stdout);
         command.command_mut().args(args);
         let mut child = command.spawn().map_err(git_io)?;
-        let exit = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < self.deadline => {
-                    thread::sleep(Duration::from_millis(10))
+        let result = (|| {
+            loop {
+                check()?;
+                if Instant::now() >= self.deadline {
+                    return Err(timed_out("git"));
                 }
-                status => {
-                    let killed = child.kill();
-                    let reaped = child.wait();
-                    killed.and(reaped).map_err(git_io)?;
-                    return Err(status.err().map_or_else(|| timed_out("git"), git_io));
+                if let Some(status) = child.try_wait().map_err(git_io)? {
+                    check()?;
+                    return Ok(status);
                 }
+                thread::sleep(Duration::from_millis(10));
             }
-        };
+        })();
+        let exit = result.inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
         if !exit.success() {
             return Err(fetch_failed("Git catalog read failed"));
         }
@@ -143,6 +160,8 @@ impl<'a> Git<'a> {
                 .current_dir(self.directory)
                 .env_clear()
                 .env("PATH", &self.executable_path)
+                .env("HOME", self.directory)
+                .env("USERPROFILE", self.directory)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env(
                     "GIT_CONFIG_GLOBAL",
@@ -157,6 +176,10 @@ impl<'a> Git<'a> {
                     "http.proxy=",
                     "-c",
                     "credential.helper=",
+                    "-c",
+                    "fetch.unpackLimit=1",
+                    "-c",
+                    "fetch.fsckObjects=true",
                     "-c",
                     "protocol.allow=never",
                     "-c",
@@ -174,7 +197,71 @@ impl<'a> Git<'a> {
     }
 }
 
+fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
+    let mut bytes = 0_u64;
+    for entry in fs::read_dir(directory.join("objects/pack")).map_err(git_io)? {
+        let entry = entry.map_err(git_io)?;
+        match entry.metadata() {
+            Ok(metadata) => bytes = bytes.saturating_add(metadata.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(git_io(error)),
+        }
+        if bytes > MAX_PACK_BYTES {
+            return Err(CatalogError::new(
+                CatalogErrorCode::FetchFailed,
+                "Git catalog pack exceeds its staging limit",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn git_io(error: io::Error) -> CatalogError {
     fetch_failed("could not run isolated Git catalog transport")
         .with_context("io", error.kind().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{FETCH_TIMEOUT, Git, GitRevision, INDEX_FILENAME, Instant};
+    use crate::{CatalogErrorCode, CatalogIndex};
+
+    /// Trace: FR-072-AC-3
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn git_reads_the_pinned_blob_without_reading_the_working_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path();
+        let git = Git::new(directory, Instant::now() + FETCH_TIMEOUT).unwrap();
+        git.output(&["init", "--template=", "."], 4096).unwrap();
+
+        let index = include_bytes!("../../tests/fixtures/alpha.json");
+        fs::write(directory.join(INDEX_FILENAME), index).unwrap();
+        git.output(&["add", "--", INDEX_FILENAME], 4096).unwrap();
+        let tree = git.output(&["write-tree"], 128).unwrap();
+        let tree = str::from_utf8(&tree).unwrap().trim();
+        let commit = format!(
+            "tree {tree}\nauthor Catalog Fixture <catalog@example.test> 1700000000 +0000\ncommitter Catalog Fixture <catalog@example.test> 1700000000 +0000\n\nFixture\n"
+        );
+        fs::write(directory.join("commit-object"), commit).unwrap();
+        let revision = git
+            .output(&["hash-object", "-w", "-t", "commit", "commit-object"], 128)
+            .unwrap();
+        let revision = GitRevision::try_new(str::from_utf8(&revision).unwrap().trim()).unwrap();
+        fs::write(directory.join(INDEX_FILENAME), b"working tree sentinel").unwrap();
+
+        let bytes = git.read_index(&revision).unwrap();
+        assert_eq!(bytes, index);
+        assert_eq!(
+            CatalogIndex::decode(&bytes).unwrap().publisher().as_str(),
+            "alpha"
+        );
+        let missing = GitRevision::try_new(&"a".repeat(40)).unwrap();
+        assert_eq!(
+            git.read_index(&missing).unwrap_err().code(),
+            CatalogErrorCode::FetchFailed
+        );
+    }
 }
