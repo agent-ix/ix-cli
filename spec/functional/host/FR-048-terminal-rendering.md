@@ -30,6 +30,12 @@ The UI library shall accept plain Rust view data, caller-owned input and writers
 | Help | Render usage, arguments, switches, commands and aliases from the same static route metadata the host registers. |
 | Diagnostic | Render a severity, safe summary and optional remedy from a typed diagnostic. The host retains the stable code and fields for machine consumers. |
 
+### Interactive lifecycle
+
+One progress session shall own redraws or transition logging for its diagnostic writer until it finishes. The caller publishes snapshots and supplies elapsed time for each draw. At an 80 ms refresh, a terminal session can redraw the latest snapshot while a phase remains active. A pipe session emits only state transitions, including when the caller submits the same snapshot at successive ticks.
+
+The session shall freeze its last frame on completion and restore the prior cursor state. If a draw fails or the controller cancels, the session shall attempt cursor restoration before relinquishing its writer. The renderer shall restore the prior terminal input mode when an interactive prompt returns, including on cancellation and I/O failure. The caller supplies the initial cursor state when it already owns the terminal.
+
 ### Theme and layout
 
 Columns are zero-based display cells from the start of the frame. Width calculations shall ignore terminal styling and count wide and combining characters by their rendered cells. A wrapped line shall align to the first cell of its text. At narrow widths, descriptions and status can wrap or move below their labels. Preserve decision-critical names, values and URLs by wrapping. Output shall stay inside the supplied width on supported terminals.
@@ -56,7 +62,7 @@ Successful human reports and help go to stdout. An interactive report may style 
 
 Resolve capabilities per stream. Human TTY surfaces shall use the kit's automatic color decision with `NO_COLOR`. Redirected reports keep their static layout as plain text and suppress terminal controls, even if the other stream is interactive. Piped progress emits `[T+<seconds>s] <service>: <phase> <state>` once per state transition, in arrival order, with elapsed seconds to one decimal place. Requested machine output uses the same plain progress and diagnostic formats on stderr even when stderr is a TTY. Structured module events use the host renderer. Executable passthrough follows the byte and stream contract in [FR-047](./FR-047-rust-host-contract.md).
 
-An interactive prompt shall require terminal input and terminal stderr. The host shall restore its prior cursor and input mode when a prompt or live progress ends, including on cancellation and failure. For destructive cluster teardown the first prompt names the target and defaults to No, then an affirmative answer requires an exact case-sensitive name match. Decline, cancellation and unavailable interaction exit successfully with zero destructive calls. A mismatched name returns the nonzero outcome in [FR-006](../local/FR-006-cluster-down.md). An accepted `--yes` bypasses both prompts.
+An interactive prompt shall require terminal input and terminal stderr. For destructive cluster teardown the first prompt names the target and defaults to No, then an affirmative answer requires an exact case-sensitive name match. Decline, cancellation and unavailable interaction exit successfully with zero destructive calls. A mismatched name returns the nonzero outcome in [FR-006](../local/FR-006-cluster-down.md). An accepted `--yes` bypasses both prompts.
 
 ## Acceptance Criteria
 
@@ -72,6 +78,7 @@ An interactive prompt shall require terminal input and terminal stderr. The host
 | FR-048-AC-8 | At an 80-column PTY drive `ix local cluster down` through Enter at the default, Escape, wrong name, and exact name. Assert the question names `'ix'`, the next row starts with ` › (y/N)`, and only the exact name or `--yes` reaches the destructive double. Prompt displays go to stderr. An input pipe returns without reading a confirmation or calling the double. | Test |
 | FR-048-AC-9 | Render an equivalent listing, diagnostic, help page and progress snapshot from a test consumer that imports the UI library without the host, router or providers. Verify matching rendered bytes for identical view data and capabilities. Inspect the dependency graph and callers for one owner of palette, layout and terminal controls. | Test |
 | FR-048-AC-10 | Drive the reusable prompts with default choices and a password sentinel. Assert the focused single-select row starts with `› ` and retains label alignment as focus moves. Toggle a multi-select row and verify `[ ]` changes to `[•]` with the label at the same column. Verify the frozen password summary displays eight bullets with zero occurrences of the sentinel in captured bytes. Check restored cursor and input mode after submission and Escape. | Test |
+| FR-048-AC-11 | Drive a terminal progress session at successive 80 ms ticks and finish with a final snapshot. Assert one current frame, a final frame left on screen, and restoration of the supplied cursor state. Interrupt an active renderer with an injected writer error and assert it attempts cursor restoration. Interrupt a real terminal prompt with an output error, then compare terminal input attributes before and after. | Test |
 
 ### FR-048-AC-1
 
