@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use std::io;
+use std::time::Duration;
+
+use ix_trace_rs::trace;
+use ix_ui::{
+    Alignment, Background, Capabilities, Choice, Column, Completion, DiagnosticFields, FrameStatus,
+    HelpPage, HelpSection, Key, ListingRow, NamedEntry, PhaseRow, PhaseSnapshot, PhaseState,
+    ProgressLog, Prompt, PromptAnswer, PromptKind, Record, Renderer, Theme,
+};
+use unicode_width::UnicodeWidthStr;
+
+fn plain(width: usize) -> Renderer {
+    Renderer::new(
+        Capabilities::new(width, true, true, false),
+        Theme::Dark,
+        None,
+    )
+}
+
+fn tap_list(renderer: Renderer) -> String {
+    renderer.listing(
+        "ix elements tap list",
+        FrameStatus::Passed,
+        &[],
+        &[ListingRow::Item("github.com/agent-ix", Some("(root)"))],
+        Some(Completion::Success("1 tap configured.")),
+    )
+}
+
+#[test]
+#[trace("FR-048-AC-1")]
+#[trace("FR-048-AC-9")]
+fn listing_uses_the_pinned_frame() {
+    assert_eq!(
+        tap_list(plain(80)),
+        "  ⊙  [ ix elements tap list ]\n┌─┘\n• github.com/agent-ix  — (root)\n\n✧ 1 tap configured.\n"
+    );
+    assert_eq!(
+        plain(80).listing(
+            "ix elements tap list",
+            FrameStatus::Passed,
+            &[],
+            &[],
+            Some(Completion::Success("No taps.")),
+        ),
+        "  ⊙  [ ix elements tap list ]\n\n✧ No taps.\n",
+    );
+}
+
+#[test]
+#[trace("FR-048-AC-2")]
+#[trace("FR-048-AC-7")]
+fn theme_resolves_against_each_surface_and_preserves_layout() {
+    let tty = Capabilities::new(80, true, false, false);
+    let dark = Renderer::new(tty, Theme::Dark, Some(Background::Light));
+    let light = Renderer::new(tty, Theme::Light, Some(Background::Dark));
+    let dark_output = tap_list(dark);
+    let light_output = tap_list(light);
+    assert!(dark_output.contains("\x1b[36m•\x1b[0m"));
+    assert!(dark_output.contains("\x1b[90m[\x1b[0m"));
+    assert!(dark_output.contains("\x1b[2m┌─┘\x1b[0m"));
+    assert!(light_output.contains("\x1b[38;5;30m•\x1b[0m"));
+    assert!(light_output.contains("\x1b[38;5;240m[\x1b[0m"));
+    assert_eq!(
+        light_output,
+        tap_list(Renderer::new(tty, Theme::Auto, Some(Background::Light)))
+    );
+    assert_eq!(dark_output, tap_list(Renderer::new(tty, Theme::Auto, None)));
+    assert_eq!(
+        dark_output,
+        tap_list(Renderer::new(tty, Theme::Auto, Some(Background::Dark)))
+    );
+    for renderer in [dark, light] {
+        assert!(
+            renderer
+                .diagnostic(Record::error("test", "Denied."))
+                .contains("\x1b[38;5;167m")
+        );
+    }
+    assert!(
+        dark.diagnostic(Record::warning("test", "Degraded."))
+            .contains("\x1b[33m")
+    );
+    assert!(
+        light
+            .diagnostic(Record::warning("test", "Degraded."))
+            .contains("\x1b[38;5;94m")
+    );
+    for capabilities in [
+        Capabilities::new(80, false, false, false),
+        Capabilities::new(80, true, true, false),
+        Capabilities::new(80, true, false, true),
+    ] {
+        assert_eq!(
+            tap_list(Renderer::new(capabilities, Theme::Light, None)),
+            tap_list(plain(80))
+        );
+    }
+}
+
+#[test]
+#[trace("FR-048-AC-3")]
+fn table_borders_and_numeric_values_align_in_display_cells() {
+    let columns = [
+        Column {
+            name: "NAMESPACE",
+            alignment: Alignment::Left,
+        },
+        Column {
+            name: "NAME",
+            alignment: Alignment::Left,
+        },
+        Column {
+            name: "PHASE",
+            alignment: Alignment::Left,
+        },
+        Column {
+            name: "RESTARTS",
+            alignment: Alignment::Right,
+        },
+    ];
+    let rows: &[&[&str]] = &[
+        &["agent-ix", "界-monitor", "Failed", "2"],
+        &["default", "e\u{301}-monitor", "Pending", "12"],
+    ];
+    for width in [80, 40] {
+        let table = plain(width).table(&columns, rows);
+        assert!(table.lines().all(|line| line.width() <= width));
+        assert!(table.contains("界"));
+        assert!(table.contains("e\u{301}"));
+        let lines = table
+            .lines()
+            .filter(|line| line.starts_with('│'))
+            .collect::<Vec<_>>();
+        let border_positions = |line: &str| {
+            line.match_indices('│')
+                .map(|(i, _)| line.get(..i).unwrap_or("").width())
+                .collect::<Vec<_>>()
+        };
+        assert!(!lines.is_empty());
+        assert!(lines.windows(2).all(|pair| matches!(pair, [first, second] if border_positions(first) == border_positions(second))));
+        let numeric_positions = table
+            .lines()
+            .filter_map(|line| line.find("2 │").and_then(|i| line.get(..i)))
+            .map(UnicodeWidthStr::width)
+            .collect::<Vec<_>>();
+        assert_eq!(numeric_positions.len(), 2);
+        assert!(
+            numeric_positions
+                .windows(2)
+                .all(|pair| matches!(pair, [left, right] if left == right))
+        );
+    }
+}
+
+fn row<'a>(service: &'a str, state: PhaseState, detail: Option<&'a str>) -> PhaseRow<'a> {
+    PhaseRow {
+        service,
+        name: service,
+        phase: "install",
+        state,
+        detail,
+        elapsed: Some(Duration::from_millis(12_100)),
+        ready: state == PhaseState::Done,
+    }
+}
+
+#[test]
+#[trace("FR-048-AC-4")]
+fn progress_renders_aligned_rows_and_one_failure_summary() {
+    let elapsed = Duration::from_millis(12_100);
+    let states = [
+        row("auth", PhaseState::Queued, None),
+        row("界-worker", PhaseState::Running, Some("1/2")),
+    ];
+    let snapshot = PhaseSnapshot {
+        title: "ix local up · auth",
+        status: FrameStatus::Running,
+        preflight: &["Loading Helm charts from ghcr.io", "Starting app auth."],
+        rows: &states,
+        elapsed,
+        completion: None,
+    };
+    let output = plain(80).phases(snapshot);
+    assert!(output.contains("[ ix local up · auth ]"));
+    assert!(output.contains("Loading Helm charts from ghcr.io\n|\n"));
+    let rows: Vec<_> = output
+        .lines()
+        .filter(|line| line.ends_with("12.1s"))
+        .collect();
+    let [queued, running] = rows.as_slice() else {
+        panic!("expected two service rows, got {rows:?}");
+    };
+    let column = |line: &str, text| {
+        line.find(text)
+            .and_then(|i| line.get(..i))
+            .map(UnicodeWidthStr::width)
+    };
+    assert_eq!(column(queued, "auth"), Some(4));
+    assert_eq!(column(running, "界-worker"), Some(4));
+    assert_eq!(column(queued, "install queued"), column(running, "1/2"));
+    assert_eq!(queued.width(), 80);
+    assert_eq!(running.width(), 80);
+    assert_ne!(
+        output,
+        plain(80).phases(PhaseSnapshot {
+            elapsed: elapsed + Duration::from_millis(240),
+            ..snapshot
+        })
+    );
+
+    let done = [
+        row("auth", PhaseState::Done, Some("1/1")),
+        row("界-worker", PhaseState::Done, Some("2/2")),
+    ];
+    assert!(
+        plain(80)
+            .phases(PhaseSnapshot {
+                status: FrameStatus::Passed,
+                rows: &done,
+                ..snapshot
+            })
+            .contains("elapsed 12.1s · 2/2 ready")
+    );
+    let failed = [row("auth", PhaseState::Failed, Some("Chart unavailable."))];
+    let failure = plain(80).phases(PhaseSnapshot {
+        status: FrameStatus::Failed,
+        rows: &failed,
+        completion: Some(Completion::Diagnostic(Record::error(
+            "deploy",
+            "1 service failed",
+        ))),
+        ..snapshot
+    });
+    assert!(failure.starts_with("  ⊗  [ ix local up · auth ]\n"));
+    assert!(failure.contains("\n      Chart unavailable.\n"));
+    assert_eq!(failure.matches("1 service failed").count(), 1);
+}
+
+#[test]
+#[trace("FR-048-AC-4")]
+fn ingress_groups_preserve_order_and_match_on_label_boundaries() {
+    let urls = [
+        "https://auth.apps.dev.ix",
+        "https://auth.dev.ix",
+        "https://worker.apps.dev.ix",
+        "https://other-apps.dev.ix",
+    ];
+    assert_eq!(
+        plain(80).ingress(&urls, &["dev.ix", "apps.dev.ix"]),
+        concat!(
+            "  ◎ Ingress · apps.dev.ix\n  └─┐\n",
+            "    →  https://auth.apps.dev.ix\n    →  https://worker.apps.dev.ix\n",
+            "\n  ◎ Ingress · dev.ix\n  └─┐\n",
+            "    →  https://auth.dev.ix\n    →  https://other-apps.dev.ix\n",
+        ),
+    );
+}
+
+#[test]
+#[trace("FR-048-AC-5")]
+fn help_preserves_registry_order_and_hanging_descriptions() {
+    let commands = [
+        NamedEntry {
+            name: "local cluster down",
+            description: "Destroy the local kind cluster with two-stage confirmation.",
+        },
+        NamedEntry {
+            name: "local cluster refresh-cert",
+            description: "Reissue the local cluster certificate.",
+        },
+    ];
+    let page = HelpPage {
+        summary: "Manage the local cluster.",
+        usage: "ix local cluster COMMAND",
+        sections: &[
+            HelpSection::Commands(&commands),
+            HelpSection::Version("0.1.0"),
+        ],
+    };
+    let wide = plain(80).help(page);
+    assert!(
+        wide.contains("\nVERSION\n  0.1.0\n\nUSAGE\n  $ ix local cluster COMMAND\n\nCOMMANDS\n")
+    );
+    assert!(wide.contains("\n  local cluster down          Destroy"));
+    assert!(wide.contains("\n                              confirmation."));
+    let narrow = plain(40).help(page);
+    assert!(narrow.contains("\n  local cluster refresh-cert\n    Reissue the local cluster"));
+    assert!(narrow.lines().all(|line| line.width() <= 40));
+}
+
+#[test]
+#[trace("FR-048-AC-6")]
+fn diagnostics_keep_one_cause_and_escape_display_controls() {
+    let record = Record::error("tap", "Cannot remove the root tap 'github.com/agent-ix'.");
+    let tty = plain(80);
+    let pipe = Renderer::new(
+        Capabilities::new(80, false, false, false),
+        Theme::Auto,
+        None,
+    );
+    let view = |renderer: Renderer| {
+        renderer.listing(
+            "ix elements tap remove",
+            FrameStatus::Failed,
+            &[],
+            &[],
+            Some(Completion::Diagnostic(record)),
+        )
+    };
+    assert_eq!(
+        view(tty),
+        "  ⊗  [ ix elements tap remove ]\n\n⊗ Cannot remove the root tap 'github.com/agent-ix'.\n"
+    );
+    assert_eq!(
+        view(pipe),
+        "error: Cannot remove the root tap 'github.com/agent-ix'.\n"
+    );
+    let diagnostic = tty.diagnostic(
+        Record::error("command_not_found", "Unknown command \x1b[J").with_fields(
+            DiagnosticFields {
+                remedy: Some("ix local init"),
+                ..DiagnosticFields::default()
+            },
+        ),
+    );
+    assert_eq!(
+        diagnostic,
+        "⊗ Unknown command \\u{1b}[J\n  Try: ix local init\n"
+    );
+}
+
+#[test]
+#[trace("FR-048-AC-7")]
+fn plain_progress_emits_each_transition_once() -> io::Result<()> {
+    let mut sink = Vec::new();
+    let mut log = ProgressLog::default();
+    for state in [PhaseState::Running, PhaseState::Running, PhaseState::Done] {
+        log.transition(
+            &mut sink,
+            "auth",
+            "install",
+            state,
+            Duration::from_millis(1200),
+        )?;
+    }
+    assert_eq!(
+        sink,
+        b"[T+1.2s] auth: install running\n[T+1.2s] auth: install done\n"
+    );
+    Ok(())
+}
+
+fn drive(
+    prompt: Prompt<'_>,
+    keys: impl IntoIterator<Item = Key>,
+) -> io::Result<(PromptAnswer, String)> {
+    let mut keys = keys.into_iter();
+    let mut sink = Vec::new();
+    let answer = plain(80).prompt(&mut sink, true, prompt, || {
+        keys.next()
+            .ok_or_else(|| io::Error::other("ran out of fixture keys"))
+    })?;
+    Ok((answer, String::from_utf8_lossy(&sink).into_owned()))
+}
+
+#[test]
+#[trace("FR-048-AC-8")]
+fn destructive_confirmation_input_defaults_to_decline_and_skips_pipes() -> io::Result<()> {
+    let prompt = Prompt {
+        message: "Delete kind cluster 'ix'?",
+        hint: None,
+        kind: PromptKind::Confirm(false),
+    };
+    let (answer, transcript) = drive(prompt, [Key::Enter])?;
+    assert!(matches!(answer, PromptAnswer::Declined));
+    assert!(transcript.contains("? Delete kind cluster 'ix'?\r\n › (y/N)\r\n"));
+    assert!(transcript.ends_with("\x1b[?25h"));
+    let (answer, _) = drive(prompt, [Key::Cancel])?;
+    assert!(matches!(answer, PromptAnswer::Cancelled));
+    let mut untouched = Vec::new();
+    let answer = plain(80).prompt(&mut untouched, false, prompt, || {
+        Err(io::Error::other("unexpected read"))
+    })?;
+    assert!(untouched.is_empty());
+    assert!(matches!(answer, PromptAnswer::Cancelled));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-048-AC-10")]
+fn prompt_focus_and_mask_preserve_layout_and_redaction() -> io::Result<()> {
+    let choices = [
+        Choice {
+            label: "First",
+            hint: None,
+        },
+        Choice {
+            label: "Second",
+            hint: None,
+        },
+    ];
+    let selection = Prompt {
+        message: "Select",
+        hint: None,
+        kind: PromptKind::Select {
+            choices: &choices,
+            default: Some(0),
+        },
+    };
+    let (answer, screen) = drive(selection, [Key::Down, Key::Enter])?;
+    assert!(matches!(answer, PromptAnswer::Choice(1)));
+    assert!(screen.contains("› First\r\n  Second\r\n"));
+    assert!(screen.contains("  First\r\n› Second\r\n"));
+    let multi = Prompt {
+        kind: PromptKind::MultiSelect {
+            choices: &choices,
+            defaults: &[],
+            required: true,
+        },
+        ..selection
+    };
+    let (answer, screen) = drive(multi, [Key::Enter, Key::Char(' '), Key::Enter])?;
+    assert!(matches!(answer, PromptAnswer::Choices(selected) if selected == [0]));
+    assert!(screen.contains("› [ ] First"));
+    assert!(screen.contains("› [•] First"));
+    assert!(screen.contains("Select at least one option."));
+    let password = Prompt {
+        message: "Password",
+        hint: None,
+        kind: PromptKind::Text { masked: true },
+    };
+    let sentinel = "fixture-only-secret";
+    let (answer, screen) = drive(
+        password,
+        sentinel.chars().map(Key::Char).chain([Key::Enter]),
+    )?;
+    assert!(matches!(answer, PromptAnswer::Text(secret) if secret == sentinel));
+    assert!(!screen.contains(sentinel));
+    assert!(screen.ends_with("? Password ••••••••\r\n\x1b[?25h"));
+    let (_, cancelled) = drive(password, [Key::Char('x'), Key::Cancel])?;
+    assert!(cancelled.ends_with("? Password «cancelled»\r\n\x1b[?25h"));
+    Ok(())
+}
