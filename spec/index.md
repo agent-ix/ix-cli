@@ -8,6 +8,7 @@ okf_version: "0.1"
 
 ## Contents
 
+* [Architecture Decisions](./architecture/index.md) - Architecture decisions.
 * [Functional](./functional/index.md) - Functional artifacts.
 * [Non Functional](./non-functional/index.md) - Non Functional artifacts.
 * [Reviews](./reviews/index.md) - Reviews artifacts.
