@@ -78,11 +78,13 @@ enum Operation<'a> {
     Executable(ExecutableInvocation<'a>),
 }
 
+#[derive(Clone, Copy)]
 enum VersionFormat {
     Text,
     Json,
 }
 
+#[derive(Clone, Copy)]
 enum UpdateMode {
     Check,
     Install,

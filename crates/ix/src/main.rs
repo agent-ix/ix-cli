@@ -30,8 +30,9 @@ const LONG_VERSION: &str = concat!(
 );
 
 fn main() -> ExitCode {
+    let args = std::env::args_os().collect::<Vec<_>>();
     execute(
-        std::env::args_os().collect(),
+        &args,
         &dispatch::BaseDistribution,
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
@@ -47,20 +48,20 @@ fn main() -> ExitCode {
     "FR-049-AC-6"
 )]
 fn execute(
-    args: Vec<OsString>,
+    args: &[OsString],
     providers: &impl dispatch::Executables,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     color: ColorDecision,
 ) -> ExitCode {
     let mut command = routes::command();
-    let parsed = command.try_get_matches_from_mut(&args);
+    let parsed = command.try_get_matches_from_mut(args);
     let format = match &parsed {
         Ok(matches) => matches
             .get_one::<DiagnosticsFormat>(routes::DIAGNOSTICS_FORMAT)
             .copied()
             .unwrap_or_default(),
-        Err(_) => diagnostics::format_for_parse_error(&args),
+        Err(_) => diagnostics::format_for_parse_error(args),
     };
     let result = match parsed {
         Ok(matches) => dispatch::run(&command, &matches, providers, stdout),
@@ -127,10 +128,10 @@ mod tests {
             .into_iter()
             .chain(args.iter().copied())
             .map(OsString::from)
-            .collect();
+            .collect::<Vec<_>>();
         let mut stderr = Vec::new();
         let status = execute(
-            args,
+            &args,
             resolver,
             stdout,
             &mut stderr,
@@ -198,10 +199,19 @@ mod tests {
             assert_eq!(resolver.calls.get(), 1);
             assert!(output.is_empty());
             let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
-            assert_eq!(record["kind"], kind);
-            assert_eq!(record["reason"].as_str(), reason);
+            assert_eq!(
+                record.get("kind").and_then(serde_json::Value::as_str),
+                Some(kind)
+            );
+            assert_eq!(
+                record.get("reason").and_then(serde_json::Value::as_str),
+                reason
+            );
             if path.is_none() {
-                assert_eq!(record["remedy"], "Install and enable the ix-flow provider.");
+                assert_eq!(
+                    record.get("remedy").and_then(serde_json::Value::as_str),
+                    Some("Install and enable the ix-flow provider.")
+                );
             }
         }
         Ok(())
@@ -226,7 +236,10 @@ mod tests {
         let (exit, diagnostics) = invoke(&["version"], &resolver, &mut ClosedOutput);
         assert_eq!(exit, Outcome::Internal.into());
         let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
-        assert_eq!(record["kind"], "output_failed");
+        assert_eq!(
+            record.get("kind").and_then(serde_json::Value::as_str),
+            Some("output_failed")
+        );
         assert_eq!(resolver.calls.get(), 0);
         Ok(())
     }

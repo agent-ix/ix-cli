@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 
 use clap::builder::{OsStringValueParser, PossibleValuesParser};
-use clap::{Arg, ArgAction, ColorChoice, Command, value_parser};
+use clap::{Arg, ArgAction, Command, value_parser};
 use clap_complete::Shell;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
@@ -19,7 +19,6 @@ pub(crate) fn command() -> Command {
     let local = local();
     let mut root = group("ix", "Agent IX command-line host")
         .bin_name("ix")
-        .color(ColorChoice::Never)
         .version(env!("CARGO_PKG_VERSION"))
         .long_version(crate::LONG_VERSION)
         .args([

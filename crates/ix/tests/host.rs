@@ -29,6 +29,10 @@ fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).expect("IX output is UTF-8")
 }
 
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
 fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
     assert_eq!(
         output.status.code(),
@@ -39,8 +43,8 @@ fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.contains(&0x1b));
     let json: Value = serde_json::from_slice(&output.stderr).expect("one JSON diagnostic");
-    assert_eq!(json["kind"], kind);
-    assert_eq!(json["severity"], "error");
+    assert_eq!(field(&json, "kind"), Some(kind));
+    assert_eq!(field(&json, "severity"), Some("error"));
     json
 }
 
@@ -97,7 +101,10 @@ fn aliases_use_the_same_native_route_and_validation() {
             "provider_unavailable",
         );
         assert_eq!(alias, canonical);
-        assert_eq!(alias["subject"], format!("local {target}"));
+        assert_eq!(
+            field(&alias, "subject"),
+            Some(format!("local {target}").as_str())
+        );
     }
     for args in [
         vec!["list", "--role", "not-a-role"],
@@ -134,12 +141,8 @@ fn separates_unknown_invalid_and_inactive_commands_without_echoing_input() {
     for route in ["flow", "login", "logout", "whoami"] {
         let output = ix(&["--diagnostics-format=json", route, "--help"]);
         let json = diagnostic(&output, Outcome::Refused.code(), "provider_unavailable");
-        assert_eq!(json["subject"], route);
-        assert!(
-            json["remedy"]
-                .as_str()
-                .is_some_and(|remedy| remedy.contains("provider"))
-        );
+        assert_eq!(field(&json, "subject"), Some(route));
+        assert!(field(&json, "remedy").is_some_and(|remedy| remedy.contains("provider")));
     }
 }
 
@@ -199,9 +202,9 @@ fn renders_offline_help_completion_and_version() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     let json: Value = serde_json::from_slice(&output.stdout).expect("version result JSON");
-    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(json["revision"], env!("IX_SOURCE_REVISION"));
-    assert_eq!(json["source_state"], env!("IX_SOURCE_STATE"));
+    assert_eq!(field(&json, "version"), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(field(&json, "revision"), Some(env!("IX_SOURCE_REVISION")));
+    assert_eq!(field(&json, "source_state"), Some(env!("IX_SOURCE_STATE")));
 }
 
 #[trace("FR-047-AC-13")]
