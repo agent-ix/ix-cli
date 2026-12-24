@@ -33,4 +33,7 @@ description: "Index of artifacts in this directory."
 * [FR-044: ix local auth kubeconfig issue — Emit operator-scoped kubeconfig](./FR-044-auth-kubeconfig-issue.md)
 * [FR-045: ix local auth kubeconfig rotate — Invalidate and reissue SA token](./FR-045-auth-kubeconfig-rotate.md)
 * [FR-046: Operator Site Values — Optional Per-App Values File Applied by ix local up](./FR-046-site-values-per-app.md)
+* [FR-053 Local cluster targeting, bootstrap and recovery](./FR-053-cluster-lifecycle.md)
+* [FR-054 Deployment discovery, planning and execution](./FR-054-deployment-planning-and-recovery.md)
+* [FR-055 Local identity and ingress reconciliation](./FR-055-identity-and-tunnel-reconciliation.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)
