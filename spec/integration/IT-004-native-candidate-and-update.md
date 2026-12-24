@@ -21,7 +21,7 @@ Public build job, authenticated conformance job during the ownership transition,
 
 ## Preconditions
 
-Use a clean build environment without private credentials for the public target. Stage all candidates privately until source availability and release approval are recorded. Prepare an old candidate and a pinned legacy npm install.
+Use a clean build environment without private credentials for the public target. Stage all candidates privately until source availability and release approval are recorded. Prepare a supported previous Rust candidate, a deliberately incompatible rollback target and a pinned legacy npm install.
 
 ## Inputs
 
@@ -35,9 +35,9 @@ Candidate package manifests, expected artifact digests, update ownership fixture
    - IT-004-SC-02: Binary digest, version and provenance agree. The legacy executable and global package state remain unchanged.
 3. Exercise manual, Cargo-owned, checks-only and npm-registry override paths.
    - IT-004-SC-03: Manager calls occur only for a verified supported owner and explicit mutation request. The sibling npm prefix and files are unchanged.
-4. Restore the prior candidate and rerun configuration and command replay. Inspect release metadata.
-   - IT-004-SC-04: The restored binary reads unchanged operator state. The candidate records source availability and exact inputs before any publication.
+4. With the new candidate, perform an ordinary config edit and an approved module activation or trust change in the test scope. Attempt an incompatible rollback, then restore the supported previous Rust binary and read the resulting state. Inspect release metadata.
+   - IT-004-SC-04: The incompatible target is rejected before binary replacement. The supported previous binary reads the committed setting and the current receipt, activation and trust state, including the effect of any revocation. The candidate records source availability and exact inputs before any publication.
 
 ## Expected Results
 
-A single candidate artifact per platform underlies both packaging formats. Update uses its proven owner, rollback leaves state usable, and a candidate cannot change the default or downstream installs.
+A single candidate artifact per platform underlies both packaging formats. Update uses its proven owner. Supported rollback leaves state written by the candidate usable. Default and downstream installs are outside candidate staging.

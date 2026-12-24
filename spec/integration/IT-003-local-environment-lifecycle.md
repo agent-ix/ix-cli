@@ -23,7 +23,7 @@ The Rust binary, an isolated kind cluster, Kubernetes API and test Helm charts, 
 
 ## Preconditions
 
-Allocate a unique cluster name, temp kubeconfig and roots, synthetic registry and age/keyring data, and test charts with one umbrella, one source service and ordered dependencies.
+Allocate a unique cluster name, temp kubeconfig and roots, synthetic registry and age/keyring data, and test charts with one umbrella, one source service and ordered dependencies. Install two fixture releases with the same name in different namespaces and leave one private as a routing sentinel.
 
 ## Inputs
 
@@ -33,12 +33,12 @@ Baseline-style site values and namespace overrides, deterministic rollout failur
 
 1. Run init with credential, namespace and tag options. Induce one failure after kind creation and retry. Issue a scoped kubeconfig.
    - IT-003-SC-01: Retry keeps the same cluster and converges missing resources. The operator role can administer the test identity but lacks cluster-wide access.
-2. Request plan, diff and dry-run against the fixture catalog, including bad values and missing offline artifacts. Apply the valid plan through `up`.
-   - IT-003-SC-02: Nonmutating and invalid plans make zero mutating calls. The valid plan honors values order and uses one umbrella release with per-workload observation.
+2. Request plan, diff and dry-run against the fixture catalog, including bad values and missing offline artifacts. Try to apply a plan after replacing its marketplace receipt. Apply the valid plan through `up`.
+   - IT-003-SC-02: Nonmutating and invalid plans make zero mutating calls. A stale receipt fails before credential lookup and Helm. The valid plan honors values order and uses one umbrella release with per-workload observation.
 3. Induce a single rollout failure and retry. Exercise refresh, status, list and halt through canonical routes and their shipped aliases.
    - IT-003-SC-03: Both outcomes report the correct changed and failed work. Retry retains successful releases and halt leaves the cluster available.
-4. Expose, unexpose and restart a fixture tunnel. Inject failure after Helm succeeds but before intent publication, and retry.
-   - IT-003-SC-04: The first result reports an incomplete operation. Retry converges only the addressed release without modifying LAN ingress keys or neighboring installations.
+4. Seed a legacy exposure entry with the shared release name, then try automatic reconciliation. Explicitly bind and expose one target. Interrupt unexpose after Helm succeeds but before final intent persistence. Restart the tunnel and exercise the cluster-start reconciliation hook before any explicit retry.
+   - IT-003-SC-04: The unbound legacy name exposes neither release. Explicit selection exposes only the chosen target. Restart confirms or resumes pending removal. The released hostname stays unexposed, the other namespace stays private, and LAN ingress keys and sibling installations remain unchanged.
 5. Stop and restart the cluster, decline teardown and then confirm teardown with the disposable target.
    - IT-003-SC-05: Stop/start preserves test data. Decline causes no deletion and confirmed teardown affects only the fixture cluster.
 

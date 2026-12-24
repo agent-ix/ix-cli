@@ -35,8 +35,8 @@ The [baseline command fixture](../../tests/compatibility/argv.tsv), initial conf
    - IT-001-SC-02: Origins and precedence match the configured layers and the refused edit preserves file bytes.
 3. Pause the controlled legacy writer and attempt a Rust mutation in the shared age store. Import a valid snapshot into an explicitly selected isolated store and repeat with a bad snapshot.
    - IT-001-SC-03: The shared mutation is refused and only the valid isolated import is published. The source remains untouched by Rust and credential sentinels stay out of output.
-4. Interrupt an interactive operation with progress and a pending prompt. Replay its piped report separately.
-   - IT-001-SC-04: Terminal mode and cursor return to their prior state. Piped stdout contains the expected payload and no controls.
+4. Interrupt an interactive operation with progress and a pending prompt. Retry with stdin and stderr connected to the PTY and stdout captured by a separate pipe. Then pipe stderr and replay progress.
+   - IT-001-SC-04: Terminal mode and cursor return to their prior state. The mixed fixture accepts the interactive prompt on stdin/stderr and keeps stdout plain. Piped stderr emits one plain transition per change.
 5. Run with project-only, operator opt-in, invalid environment, revoked and offline consent scenarios.
    - IT-001-SC-05: Only the authorized online run exports, its fields are allowlisted, and sink failure preserves command output and status.
 
