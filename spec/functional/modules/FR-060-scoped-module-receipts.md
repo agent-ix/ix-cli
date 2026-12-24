@@ -41,7 +41,8 @@ activation and current trust policy.
 | `ResolutionLock` and `InstallApproval` | A lock names the exact same-scope dependency closure and pinned contributions selected for the request in canonical order. Approval is scoped host authority for that exact lock and requested action. A lock or manifest read from project data conveys no approval. |
 | `VerificationEvidence` | Records the source and publisher binding and applicable trust evidence for the exact artifact identity. The operator's trust store owns authority, including revocation. A cache entry, receipt or manifest assertion cannot create authority. |
 | `ScopeGeneration` and `ActivationId` | A generation is the immutable committed snapshot of available receipts and active bindings in one scope. An active binding selects one receipt and one activation ID for a module. An activation ID identifies one activation instance, survives unrelated generation changes and is never reused. |
-| `RouteBinding` and `ReceiptLease` | A binding carries its scope, receipt, activation and contribution keys. A lease pairs a current authorization check with the immutable artifact or contribution reference used at operation start. Path strings, receipt IDs and cached bindings alone convey no lease. |
+| `RouteBinding` and `ReceiptLease` | A binding carries its scope, receipt, activation and typed contribution reference. A receipt lease pairs the short authorization lease for operation start with the pin that retains the immutable artifact or contribution input for use. Path strings, receipt IDs and cached bindings alone convey no lease. Only the marketplace issues the lease. |
+| `TrustPolicy` and `OperationGrant` | Trust policy records scoped or shared operator approvals and their revocation. An operation grant binds one exact activation and operation under the host broker contract. Artifact trust and mediated operation grants have separate revocation effects. |
 
 The marketplace shall reuse the current module contract's manifest, module
 identity and admission types. The in-memory `AdmittedModule` is a result of
@@ -54,6 +55,12 @@ host derives module storage namespaces under
 [ADR-001](../../architecture/ADR-001-rust-ix-host.md). Lifecycle records carry
 credential references or grant identifiers where needed. They carry no
 credential values.
+
+While a previous Rust release is a supported rollback target, the
+marketplace shall publish only state formats that release can reopen while
+enforcing the current approvals, activation and revocation rules.
+[Native distribution rollback](../host/FR-057-distribution-update-and-parity.md)
+owns the compatibility window and incompatible-format refusal.
 
 ## Acceptance Criteria
 

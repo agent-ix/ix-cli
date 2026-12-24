@@ -5,19 +5,25 @@ type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-047"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-060"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-063"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-064"
+    type: requires
 ---
 
 ## Description
 
-IX shall accept one verified module identity across resolution, admission, installation and use. AGE-2363 owns installer and activation transition details. This requirement defines what each consuming surface receives.
+IX shall accept one verified module identity across resolution, admission, installation and use. The [module lifecycle requirements](../modules/index.md) define the installer and activation transitions. This requirement defines what each consuming surface receives.
 
 ## Behavior
 
 Search presents source, publisher, module, version, contribution kind and cache provenance. A scoped resolution binds concrete versions, platforms, dependencies and digests. An ambiguous unqualified request, incompatible constraint, missing offline artifact or dependency cycle produces a typed refusal with no execution. A staged artifact is immutable across verification and admission. Admission receives a host-supplied scope snapshot for protected routes, module IDs and storage namespaces.
 
-Activation publishes one consistent registry generation under the durable commit rules in AGE-2363. Until activation commits, the old active set remains authoritative, even if a new receipt was committed as installed and inactive. After durable activation commit, the new complete set remains authoritative even if the caller received no result. If publication is uncertain, reopen the durable generation reference and report the outcome without replaying or rolling back based on the earlier failure alone.
+Activation publishes one consistent registry generation under the [durable publication rules](../modules/FR-063-recover-module-publication.md). Until activation commits, the old active set remains authoritative, even if a new receipt was committed as installed and inactive. After durable activation commit, the new complete set remains authoritative even if the caller received no result. If publication is uncertain, reopen the durable generation reference and report the outcome without replaying or rolling back based on the earlier failure alone.
 
-For an explicit action, hand the consumer the canonical typed contribution reference and matching `ReceiptLease` from AGE-2363. A receipt or cached reference alone supplies no authority. The handoff binds the contribution, install scope, receipt, current activation and immutable artifact. Local development link captures an operator-approved immutable snapshot and activates that verified snapshot through the normal admission and receipt path. Source edits take effect only after an explicit re-link, approval and verification. Author commands create, validate, fixture-test and package without activating a module. Catalog generation may emit an IX-specific index beside existing catalogs.
+For an explicit action, hand the consumer the canonical typed contribution reference and matching [receipt lease](../modules/FR-060-scoped-module-receipts.md). A receipt or cached reference alone supplies no authority. The handoff binds the contribution, install scope, receipt, current activation and immutable artifact. Local development link captures an operator-approved immutable snapshot and activates that verified snapshot through the normal admission and receipt path. Source edits take effect only after an explicit re-link, approval and verification. Author commands create, validate, fixture-test and package without activating a module. Catalog generation may emit an IX-specific index beside existing catalogs.
 
 In passthrough mode the host supervises a verified executable, preserves native arguments and uses its scoped environment policy. SDK mode uses closed typed frames, bounded negotiation, progress and cancellation. Static metadata is sufficient for help and completion. Pinning an artifact until child exit retains bytes without blocking activation or revocation. For each broker request, acquire a short authorization lease, recheck current activation and the exact grant, validate operation, destination, audience and result shape, then proceed to secret lookup and dispatch under that lease. Release the authority lease at operation start, without waiting for child exit or operation completion. A dispatch already started follows its operation lifetime. A later request needs a new authorization.
 
@@ -34,5 +40,6 @@ In passthrough mode the host supervises a verified executable, preserves native 
 
 ## Dependencies
 
-- [Module state transitions and recovery](https://linear.app/agent-ix/issue/AGE-2363)
+- [Module state transitions and recovery](../modules/index.md)
+- [Receipt leases and revocation](../modules/FR-064-authorize-module-use.md)
 - [Host trust and executable policy](./FR-047-rust-host-contract.md)

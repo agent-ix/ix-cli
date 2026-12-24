@@ -28,28 +28,33 @@ artifact and obtains an immutable artifact pin that protects the selected
 entrypoint through spawn. A caller cannot replace the pin with a path lookup.
 Keep the artifact pin for as long as execution can access the artifact.
 
-The host shall serialize the final authorization and operation start against
-publication, replacement, removal and trust revocation. The start boundary
-is spawn for an executable, handing off a pinned contribution to its
-explicit consumer, or the broker's authorized operation start including
-credential lookup. The lifetime pin required for safe reads does not
-reserve permission for later operations or block a subsequent lifecycle
-write. Every broker request, including one from a running child, rechecks
-the current binding and its exact `OperationGrant` before any credential
-lookup. Grant identity and operation restrictions follow
+The host shall hold a short authorization lease from the final authorization
+check through operation start. This orders starts against publication,
+replacement, removal and revocation. Operation start means spawning the
+executable, starting the explicit consumer with the pinned contribution, or
+completing the broker's credential lookup and initiating provider dispatch.
+Release authorization once the action starts. A plan or queued consumer
+must obtain current authorization at apply or staging, before credentials
+or mutation. The artifact pin can outlive authorization through child exit
+or the consumer's use of the artifact. Every broker request, including one
+from a running child, rechecks the current binding and exact `OperationGrant`
+before any credential lookup. Grant identity and operation restrictions follow
 [ADR-001](../../architecture/ADR-001-rust-ix-host.md).
 
 The operator-owned trust store shall durably revoke the matching authorizations
 when the operator revokes a source, publisher or artifact. Revocation is
 ordered with operation start and activation publication across every affected
-scope. After revocation commits, new uses of matching activations and active
-bindings that require those authorizations fail, including starts against
-previously read registry snapshots. Retained receipts record installation
+scope. After trust revocation commits, new uses of matching activations and
+active bindings that require those authorizations fail, including starts
+against previously read registry snapshots. Other trust bindings retain
+their eligibility. Retained receipts record installation
 history. A revoked activation stays ineligible and its grants stay invalid
 if trust is later restored. Restoring trust enables explicit revalidation
 and fresh activation. Revocation leaves already-started work subject to
 its existing completion and cancellation contract. It conveys no right
-to start another brokered operation from that work.
+to start another brokered operation from that work. Revoking an individual
+operation grant denies later requests using that grant and preserves the
+artifact's trust and activation.
 
 | Condition at start | Stable code and effect |
 |---|---|
@@ -78,6 +83,7 @@ credentials, mutate state, or refresh remote data.
 | FR-064-AC-3 | Hold a dispatch and a broker request immediately before their final authorization boundaries. Commit trust revocation and release the requests. Assert `trust_denied`, zero spawns and credential lookups, and omission from static discovery, including for a dependent binding and another affected scope. | Test |
 | FR-064-AC-4 | Start a child before revocation. Its next broker request fails before lookup. Restore trust and retry its old binding and grant, then explicitly reactivate. The new activation accepts only a fresh matching grant. | Test |
 | FR-064-AC-5 | Pass a prior approval, a receipt or a cached route without the current matching lease to an executable, broker and pinned contribution consumer. Each fails before a child, provider, credential or deployment call. | Test |
+| FR-064-AC-6 | Allow one request from a structured child to start provider dispatch, then revoke only its grant while the child and dispatched operation remain alive. The revocation completes, the started operation can finish, and the child's next request returns `capability_denied` with zero additional credential lookups or provider calls. The artifact remains eligible for a new launch. | Test |
 
 ## Dependencies
 

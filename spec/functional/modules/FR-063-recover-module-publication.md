@@ -45,10 +45,14 @@ publication. An external crash can interrupt the boundary at any point,
 including after commit and before replying.
 
 When reopening a scope, the marketplace shall read and validate the
-authoritative generation reference and its records. With genuinely absent
-scope state, use an empty registry. If the committed reference or record
-is corrupt, unsupported or inaccessible, then the marketplace shall fail
-closed for affected bindings with `state_invalid` or `storage_unavailable`.
+authoritative generation reference and its records. A never-published
+scope starts with an empty registry. Once a scope has published, a missing
+authoritative reference is invalid state. If a committed reference or
+record is missing, corrupt, unsupported or inaccessible, then the
+marketplace shall fail closed for affected bindings with `state_invalid`
+or `storage_unavailable`. If durability remains uncertain, then the
+marketplace shall refuse affected operations with `publication_uncertain`
+until recovery establishes the durable reference.
 A valid record whose content is missing or changed fails with
 `artifact_mismatch` at use. Recovery never promotes a temporary file,
 orphan receipt or older retained activation in response to missing or
@@ -72,7 +76,7 @@ abandoned writer.
 | FR-063-AC-2 | Inject interruption after receipt commit but before activation replacement. An old route remains bound to its previous receipt. The new receipt is listable as inactive. Restart performs zero activations. | Test |
 | FR-063-AC-3 | Interrupt at the publication durability boundary with fixtures for each allowed durable outcome. Reopening selects exactly the generation named by the durable reference, with all references intact. Returning a publication-uncertain error triggers no replay or rollback. | Test |
 | FR-063-AC-4 | Cancel at a controlled boundary before activation commit and again after a durable activation but before result delivery. The first request reports cancellation without switching the active set. The second preserves and reports the committed activation. Retry the identical install and observe the same activation ID. | Test |
-| FR-063-AC-5 | Seed unsupported, malformed and inaccessible committed states and a separate missing-artifact fixture. Each returns its typed failure, leaves staged and historical records inactive, and leaves unrelated built-ins usable. Read-only help and completion cause no repair or remote I/O. | Test |
+| FR-063-AC-5 | Seed unsupported, malformed and inaccessible committed states, remove a previously published scope's reference, and separately remove an active artifact. Each returns its typed failure, leaves staged and historical records inactive, and leaves unrelated built-ins usable. Read-only help and completion cause no repair or remote I/O. | Test |
 | FR-063-AC-6 | Interrupt cleanup while an invocation holds a lease and while a receipt is retained for rollback. A subsequent cleanup run preserves both referenced objects and may remove only the unreachable stage. | Test |
 
 ## Dependencies
