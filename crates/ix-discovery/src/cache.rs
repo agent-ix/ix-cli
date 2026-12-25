@@ -237,7 +237,7 @@ pub fn chart_changes(prior: &[Chart], fresh: &[Chart]) -> Vec<ChartChange> {
     changes
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     let file = {
         use rustix::fs::{Mode, OFlags, open};
@@ -259,11 +259,11 @@ fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn cache_invalid() -> DiscoveryError {
+pub(crate) fn cache_invalid() -> DiscoveryError {
     DiscoveryError::new(DiscoveryErrorCode::InvalidCache, "invalid chart cache")
 }
 
-fn cache_write() -> DiscoveryError {
+pub(crate) fn cache_write() -> DiscoveryError {
     DiscoveryError::new(
         DiscoveryErrorCode::CacheWrite,
         "could not publish chart cache",

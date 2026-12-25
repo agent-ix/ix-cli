@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use ureq::http::HeaderValue;
 use ureq::tls::TlsConfig;
-use url::Url;
+use url::{Origin, Url};
 use zeroize::Zeroizing;
 
 use crate::error::invalid;
@@ -37,6 +37,9 @@ const HELM_CHART_LAYER: &str = "application/vnd.cncf.helm.chart.content.v1.tar+g
 const GH_API: &str = "application/vnd.github+json";
 const MAX_CREDENTIAL_BYTES: usize = 4_096;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+const MAX_CHART_BYTES: u64 = 8 * 1024 * 1024;
+/// Fixed GHCR blob origin a registry redirect may name.
+const BLOB_ORIGIN: &str = "https://pkg-containers.githubusercontent.com/";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_PAGES: u8 = 10;
@@ -48,6 +51,74 @@ pub trait ChartSource {
     /// # Errors
     /// Returns a discovery diagnostic when a complete snapshot is unavailable.
     fn discover(&self, organization: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError>;
+}
+
+/// Digest-verified OCI bytes for one selected package.
+#[derive(Debug)]
+pub struct ChartArtifact {
+    manifest: Vec<u8>,
+    package: Vec<u8>,
+}
+
+impl ChartArtifact {
+    /// Verify OCI bytes against one selected manifest digest and its Helm content layer.
+    ///
+    /// # Errors
+    /// Refuses bytes that do not match the pin or do not describe one Helm chart.
+    #[implements("FR-107-AC-2")]
+    pub fn verify(
+        pin: &ChartPin,
+        manifest: Vec<u8>,
+        package: Vec<u8>,
+    ) -> Result<Self, DiscoveryError> {
+        let layer = chart_layer(pin, &manifest)?;
+        if package.len() as u64 != layer.size || digest_of(&package)? != layer.digest {
+            return Err(invalid(
+                "the Helm content layer does not match its digest and size",
+            ));
+        }
+        Ok(Self { manifest, package })
+    }
+
+    /// Deployment metadata declared by the verified manifest.
+    ///
+    /// # Errors
+    /// Refuses a manifest without a recognized IX deployment role.
+    pub fn metadata(&self) -> Result<DeploymentMetadata, DiscoveryError> {
+        chart_metadata(decode(&self.manifest)?)?
+            .ok_or_else(|| invalid("the selected package is not an IX Helm chart"))
+    }
+
+    /// Exact resolved OCI manifest bytes.
+    #[must_use]
+    pub fn manifest(&self) -> &[u8] {
+        &self.manifest
+    }
+
+    /// Exact verified Helm content layer bytes.
+    #[must_use]
+    pub fn package(&self) -> &[u8] {
+        &self.package
+    }
+}
+
+/// Read-only transport for an explicit public chart and its pinned package.
+pub trait PublicChartSource {
+    /// Resolve the latest chart in one exact OCI repository anonymously.
+    ///
+    /// # Errors
+    /// Returns a typed access, integrity or discovery error.
+    fn public_chart(
+        &self,
+        organization: &GhcrOrganization,
+        repository: &ChartRepository,
+    ) -> Result<Chart, DiscoveryError>;
+
+    /// Acquire exact pinned bytes without using a host credential.
+    ///
+    /// # Errors
+    /// Returns a typed access or artifact identity error.
+    fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError>;
 }
 
 /// A host-supplied registry credential with no display or wire representation.
@@ -82,12 +153,37 @@ pub trait RegistryCredentialLookup {
     ) -> Result<RegistryCredential, DiscoveryError>;
 }
 
-/// Native, redirect-free HTTPS adapter for the fixed GitHub Packages and GHCR origins.
+/// Lookup for invocations that have no authority to read a registry credential.
+struct NoCredential;
+
+impl RegistryCredentialLookup for NoCredential {
+    fn registry_credential(
+        &self,
+        _: &GhcrOrganization,
+    ) -> Result<RegistryCredential, DiscoveryError> {
+        Err(credential_unavailable())
+    }
+}
+
+/// Native HTTPS adapter for the fixed GitHub Packages and GHCR origins.
+///
+/// Only a chart blob read follows a redirect, once and to the fixed blob origin.
 pub struct Ghcr<'a> {
     agent: ureq::Agent,
     lookup: &'a dyn RegistryCredentialLookup,
     github: Url,
     registry: Url,
+    blobs: Origin,
+}
+
+impl Ghcr<'static> {
+    /// Creates an adapter that cannot obtain a registry credential.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the built-in HTTPS endpoints cannot be parsed.
+    pub fn anonymous() -> Result<Self, DiscoveryError> {
+        Self::new(&NoCredential)
+    }
 }
 
 impl<'a> Ghcr<'a> {
@@ -101,6 +197,7 @@ impl<'a> Ghcr<'a> {
             TlsConfig::default(),
             "https://api.github.com/",
             "https://ghcr.io/",
+            BLOB_ORIGIN,
         )
     }
 
@@ -109,6 +206,7 @@ impl<'a> Ghcr<'a> {
         tls: TlsConfig,
         github: &str,
         registry: &str,
+        blobs: &str,
     ) -> Result<Self, DiscoveryError> {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
@@ -123,6 +221,7 @@ impl<'a> Ghcr<'a> {
             lookup,
             github: Url::parse(github).map_err(|_| fetch_failed())?,
             registry: Url::parse(registry).map_err(|_| fetch_failed())?,
+            blobs: Url::parse(blobs).map_err(|_| fetch_failed())?.origin(),
         })
     }
 }
@@ -185,6 +284,94 @@ impl ChartSource for Ghcr<'_> {
     }
 }
 
+impl PublicChartSource for Ghcr<'_> {
+    #[implements("FR-107-AC-2", "FR-114-AC-1")]
+    fn public_chart(
+        &self,
+        organization: &GhcrOrganization,
+        repository: &ChartRepository,
+    ) -> Result<Chart, DiscoveryError> {
+        let start = Instant::now();
+        let token = self.registry_token(organization, repository, None, start)?;
+        let mut last: Option<String> = None;
+        let mut best: Option<(ChartTag, Option<Version>)> = None;
+        for _ in 0..MAX_PAGES {
+            let mut url = self.repository_url(organization, repository, &["tags", "list"])?;
+            url.query_pairs_mut().append_pair("n", "100");
+            if let Some(last) = &last {
+                url.query_pairs_mut().append_pair("last", last);
+            }
+            let (body, next) = self.get(&url, "application/json", &token, start)?;
+            let tags: TagList = decode(&body)?;
+            if tags.tags.len() > 100 {
+                return Err(discovery_limit());
+            }
+            for tag in &tags.tags {
+                let tag = ChartTag::try_new(tag)?;
+                let parsed = helm_tag_version(&tag);
+                let use_tag = match (&parsed, &best) {
+                    (_, None) | (Some(_), Some((_, None))) => true,
+                    (Some(candidate), Some((_, Some(current)))) => {
+                        candidate.cmp_precedence(current).is_gt()
+                    }
+                    _ => false,
+                };
+                if use_tag {
+                    best = Some((tag, parsed));
+                }
+            }
+            if !next {
+                let (version, _) =
+                    best.ok_or_else(|| invalid("public chart has no valid registry tag"))?;
+                let url = self.repository_url(
+                    organization,
+                    repository,
+                    &["manifests", version.as_str()],
+                )?;
+                let (body, _) = self.get(&url, MANIFESTS, &token, start)?;
+                let metadata = chart_metadata(decode(&body)?)?.ok_or_else(|| {
+                    invalid("the selected public package is not an IX Helm chart")
+                })?;
+                return Ok(Chart {
+                    pin: ChartPin {
+                        organization: organization.clone(),
+                        repository: repository.clone(),
+                        version,
+                        digest: digest_of(&body)?,
+                    },
+                    metadata,
+                });
+            }
+            let next = tags.tags.last().ok_or_else(discovery_limit)?.clone();
+            if last.as_ref() == Some(&next) {
+                return Err(discovery_limit());
+            }
+            last = Some(next);
+        }
+        Err(discovery_limit())
+    }
+
+    #[implements("FR-107-AC-2", "FR-114-AC-1")]
+    fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
+        let start = Instant::now();
+        let token = self.registry_token(&pin.organization, &pin.repository, None, start)?;
+        let url = self.repository_url(
+            &pin.organization,
+            &pin.repository,
+            &["manifests", pin.digest.as_str()],
+        )?;
+        let (manifest, _) = self.get(&url, MANIFESTS, &token, start)?;
+        let layer = chart_layer(pin, &manifest)?;
+        let url = self.repository_url(
+            &pin.organization,
+            &pin.repository,
+            &["blobs", layer.digest.as_str()],
+        )?;
+        let package = self.chart_blob(&url, &token, layer.size, start)?;
+        ChartArtifact::verify(pin, manifest, package)
+    }
+}
+
 impl Ghcr<'_> {
     fn pages<T: DeserializeOwned>(
         &self,
@@ -220,37 +407,65 @@ impl Ghcr<'_> {
         credential: &HeaderValue,
         start: Instant,
     ) -> Result<Manifest, DiscoveryError> {
+        let registry = self.registry_token(
+            &chart.organization,
+            &chart.repository,
+            Some(credential),
+            start,
+        )?;
+        let url = self.repository_url(
+            &chart.organization,
+            &chart.repository,
+            &["manifests", chart.digest.as_str()],
+        )?;
+        let (bytes, _) = self.get(&url, MANIFESTS, &registry, start)?;
+        if chart.digest != digest_of(&bytes)? {
+            return Err(invalid(
+                "the OCI manifest does not match the selected digest",
+            ));
+        }
+        decode(&bytes)
+    }
+
+    fn registry_token(
+        &self,
+        organization: &GhcrOrganization,
+        repository: &ChartRepository,
+        credential: Option<&HeaderValue>,
+        start: Instant,
+    ) -> Result<HeaderValue, DiscoveryError> {
         let mut endpoint_token = endpoint(&self.registry, &["token"])?;
         endpoint_token
             .query_pairs_mut()
             .append_pair("service", "ghcr.io")
             .append_pair(
                 "scope",
-                &format!(
-                    "repository:{}/{}:pull",
-                    chart.organization, chart.repository
-                ),
+                &format!("repository:{organization}/{repository}:pull"),
             );
-        let (bytes, _) = self.get(&endpoint_token, "application/json", credential, start)?;
+        let (bytes, _) = self.get_bytes(
+            &endpoint_token,
+            "application/json",
+            credential,
+            MAX_RESPONSE_BYTES,
+            start,
+        )?;
         let token: TokenResponse = decode(&Zeroizing::new(bytes))?;
         let token = RegistryCredential::try_new(token.token)?;
-        let registry = authorization("Bearer", &token.0)?;
-        let mut url = endpoint(&self.registry, &["v2", chart.organization.as_str()])?;
+        authorization("Bearer", &token.0)
+    }
+
+    fn repository_url(
+        &self,
+        organization: &GhcrOrganization,
+        repository: &ChartRepository,
+        segments: &[&str],
+    ) -> Result<Url, DiscoveryError> {
+        let mut url = endpoint(&self.registry, &["v2", organization.as_str()])?;
         url.path_segments_mut()
             .map_err(|()| fetch_failed())?
-            .extend(chart.repository.as_str().split('/'))
-            .extend(["manifests", chart.digest.as_str()]);
-        let (bytes, _) = self.get(&url, MANIFESTS, &registry, start)?;
-        let mut actual = String::from("sha256:");
-        for byte in digest(&SHA256, &bytes).as_ref() {
-            write!(actual, "{byte:02x}").map_err(|_| fetch_failed())?;
-        }
-        if chart.digest.as_str() != actual {
-            return Err(invalid(
-                "the OCI manifest does not match the selected digest",
-            ));
-        }
-        decode(&bytes)
+            .extend(repository.as_str().split('/'))
+            .extend(segments);
+        Ok(url)
     }
 
     fn get(
@@ -260,49 +475,149 @@ impl Ghcr<'_> {
         credential: &HeaderValue,
         start: Instant,
     ) -> Result<(Vec<u8>, bool), DiscoveryError> {
-        if start.elapsed() >= DISCOVERY_TIMEOUT {
-            return Err(discovery_limit());
-        }
-        let response = self
-            .agent
-            .get(url.as_str())
-            .header("authorization", credential.clone())
-            .header("accept", accept)
-            .call()
-            .map_err(|error| match error {
-                ureq::Error::StatusCode(401 | 403) => DiscoveryError::new(
-                    DiscoveryErrorCode::Authentication,
-                    "registry metadata access was refused",
-                ),
-                _ => fetch_failed(),
-            })?;
-        if !response.status().is_success() {
-            return Err(fetch_failed());
-        }
-        let next = response.headers().get_all("link").iter().any(|link| {
-            link.to_str().is_ok_and(|value| {
-                value.split(',').any(|segment| {
-                    segment
-                        .split(';')
-                        .skip(1)
-                        .any(|parameter| parameter.trim() == "rel=\"next\"")
-                })
-            })
-        });
-        let bytes = response
-            .into_body()
-            .into_with_config()
-            .limit(MAX_RESPONSE_BYTES)
-            .read_to_vec()
-            .map_err(|error| match error {
-                ureq::Error::BodyExceedsLimit(_) => discovery_limit(),
-                _ => fetch_failed(),
-            })?;
-        if start.elapsed() >= DISCOVERY_TIMEOUT {
-            return Err(discovery_limit());
-        }
-        Ok((bytes, next))
+        self.get_bytes(url, accept, Some(credential), MAX_RESPONSE_BYTES, start)
     }
+
+    fn get_bytes(
+        &self,
+        url: &Url,
+        accept: &str,
+        credential: Option<&HeaderValue>,
+        limit: u64,
+        start: Instant,
+    ) -> Result<(Vec<u8>, bool), DiscoveryError> {
+        let response = self.request(url, accept, credential, start)?;
+        read_response(response, limit, start)
+    }
+
+    fn request(
+        &self,
+        url: &Url,
+        accept: &str,
+        credential: Option<&HeaderValue>,
+        start: Instant,
+    ) -> Result<ureq::http::Response<ureq::Body>, DiscoveryError> {
+        if start.elapsed() >= DISCOVERY_TIMEOUT {
+            return Err(discovery_limit());
+        }
+        let mut request = self.agent.get(url.as_str()).header("accept", accept);
+        if let Some(credential) = credential {
+            request = request.header("authorization", credential.clone());
+        }
+        request.call().map_err(|error| match error {
+            ureq::Error::StatusCode(401 | 403) => DiscoveryError::new(
+                DiscoveryErrorCode::Authentication,
+                "registry metadata access was refused",
+            ),
+            _ => fetch_failed(),
+        })
+    }
+
+    fn chart_blob(
+        &self,
+        url: &Url,
+        token: &HeaderValue,
+        limit: u64,
+        start: Instant,
+    ) -> Result<Vec<u8>, DiscoveryError> {
+        let response = self.request(url, HELM_CHART_LAYER, Some(token), start)?;
+        let response = if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|header| header.to_str().ok())
+                .and_then(|url| Url::parse(url).ok())
+                .filter(|url| {
+                    url.origin() == self.blobs
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none()
+                })
+                .ok_or_else(fetch_failed)?;
+            self.request(&location, HELM_CHART_LAYER, None, start)?
+        } else {
+            response
+        };
+        read_response(response, limit, start).map(|(bytes, _)| bytes)
+    }
+}
+
+fn read_response(
+    response: ureq::http::Response<ureq::Body>,
+    limit: u64,
+    start: Instant,
+) -> Result<(Vec<u8>, bool), DiscoveryError> {
+    if !response.status().is_success() {
+        return Err(fetch_failed());
+    }
+    let next = response.headers().get_all("link").iter().any(|link| {
+        link.to_str().is_ok_and(|value| {
+            value.split(',').any(|segment| {
+                segment
+                    .split(';')
+                    .skip(1)
+                    .any(|parameter| parameter.trim() == "rel=\"next\"")
+            })
+        })
+    });
+    let bytes = response
+        .into_body()
+        .into_with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|error| match error {
+            ureq::Error::BodyExceedsLimit(_) => discovery_limit(),
+            _ => fetch_failed(),
+        })?;
+    if start.elapsed() >= DISCOVERY_TIMEOUT {
+        return Err(discovery_limit());
+    }
+    Ok((bytes, next))
+}
+
+struct ContentLayer {
+    digest: ArtifactDigest,
+    size: u64,
+}
+
+/// Select the one Helm content layer of a manifest that matches `pin`.
+fn chart_layer(pin: &ChartPin, manifest: &[u8]) -> Result<ContentLayer, DiscoveryError> {
+    if digest_of(manifest)? != pin.digest {
+        return Err(invalid(
+            "the OCI manifest does not match the selected digest",
+        ));
+    }
+    let manifest: Manifest = decode(manifest)?;
+    if manifest.schema_version != 2
+        || manifest
+            .config
+            .is_none_or(|part| part.media_type != HELM_CONFIG)
+    {
+        return Err(invalid("the OCI manifest does not describe a Helm chart"));
+    }
+    let mut layers = manifest
+        .layers
+        .into_iter()
+        .filter(|part| part.media_type == HELM_CHART_LAYER);
+    let layer = layers
+        .next()
+        .filter(|_| layers.next().is_none())
+        .ok_or_else(|| invalid("the Helm manifest has an ambiguous content layer"))?;
+    let (Some(digest), Some(size)) = (layer.digest, layer.size) else {
+        return Err(invalid("the Helm content layer has no exact identity"));
+    };
+    if size == 0 || size > MAX_CHART_BYTES {
+        return Err(discovery_limit());
+    }
+    Ok(ContentLayer { digest, size })
+}
+
+pub(crate) fn digest_of(bytes: &[u8]) -> Result<ArtifactDigest, DiscoveryError> {
+    let mut result = String::from("sha256:");
+    for byte in digest(&SHA256, bytes).as_ref() {
+        write!(&mut result, "{byte:02x}").map_err(|_| fetch_failed())?;
+    }
+    ArtifactDigest::try_from(result).map_err(|_| invalid("invalid OCI digest"))
 }
 
 fn endpoint(base: &Url, path: &[&str]) -> Result<Url, DiscoveryError> {
@@ -350,6 +665,11 @@ struct TokenResponse {
 }
 
 #[derive(Deserialize)]
+struct TagList {
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema_version: u8,
@@ -364,6 +684,8 @@ struct Manifest {
 #[serde(rename_all = "camelCase")]
 struct Descriptor {
     media_type: String,
+    digest: Option<ArtifactDigest>,
+    size: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
