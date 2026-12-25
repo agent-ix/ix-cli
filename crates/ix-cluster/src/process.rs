@@ -213,7 +213,15 @@ mod unix {
                 format!("Could not start {}.", request.program.name()),
             )
         })?;
-        let result = supervise(cancelled, &mut child, &request);
+        supervise_and_reap(cancelled, &mut child, &request)
+    }
+
+    fn supervise_and_reap(
+        cancelled: &Cancellation,
+        child: &mut Child,
+        request: &CommandRequest<'_>,
+    ) -> Result<CommandResult, Error> {
+        let result = supervise(cancelled, child, request);
         if result.is_err() {
             if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
                 let _ = kill_process_group(group, Signal::KILL);
@@ -244,7 +252,12 @@ mod unix {
         let mut input = request.input;
         let mut bytes = Vec::new();
         let mut chunk = [0; 8192];
-        let deadline = Instant::now() + request.timeout;
+        let deadline = Instant::now().checked_add(request.timeout).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Provider deadline is outside the supported range.",
+            )
+        })?;
         let mut eof = false;
         loop {
             cancelled.check()?;
@@ -300,5 +313,62 @@ mod unix {
             error.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::os::unix::process::CommandExt as _;
+        use std::thread;
+
+        use ix_trace_rs::trace;
+
+        use super::{
+            Cancellation, Command, CommandRequest, Duration, ErrorCode, Program, Stdio,
+            supervise_and_reap,
+        };
+
+        #[test]
+        #[ignore = "spawned only by the supervision test"]
+        fn waiting_fixture() {
+            if std::env::args().any(|argument| argument == "process::unix::tests::waiting_fixture")
+            {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+
+        #[test]
+        #[trace("FR-065-AC-4")]
+        fn cancellation_reaps_the_real_supervised_child() -> Result<(), Box<dyn std::error::Error>>
+        {
+            let mut child = Command::new(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "process::unix::tests::waiting_fixture",
+                ])
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let cancelled = Cancellation::default();
+            cancelled.cancel();
+            let result = supervise_and_reap(
+                &cancelled,
+                &mut child,
+                &CommandRequest {
+                    program: Program::Kind,
+                    args: &[],
+                    input: &[],
+                    docker_host: None,
+                    kubeconfig: None,
+                    timeout: Duration::from_secs(2),
+                },
+            );
+            assert_eq!(
+                result.err().map(|error| error.code()),
+                Some(ErrorCode::Interrupted)
+            );
+            assert!(child.try_wait()?.is_some());
+            Ok(())
+        }
     }
 }

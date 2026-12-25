@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::certificates::{INGRESS, WILDCARD, desired_sans};
@@ -35,7 +35,7 @@ pub trait CredentialBroker {
 }
 
 /// Deployment and identity composition required by the init route.
-pub trait BootstrapServices<C> {
+pub trait BootstrapServices<C: CredentialBroker> {
     /// A prevalidated deployment plan bound to this invocation.
     type Plan;
 
@@ -47,7 +47,7 @@ pub trait BootstrapServices<C> {
         &mut self,
         target: &Target,
         request: &BootstrapRequest,
-        credentials: &mut C,
+        credential: Option<C::Credential>,
     ) -> Result<Self::Plan, Error>;
 
     /// Reconcile the selected service releases, retaining confirmed matching work.
@@ -182,10 +182,10 @@ impl Mount {
 }
 
 /// One pinned Kubernetes manifest source.
-pub enum ManifestSource {
-    /// HTTPS release manifest from an approved publisher and configured version.
-    Remote(&'static str, String),
-    /// Pinned file already admitted by the invoking host.
+pub struct ManifestSource(Source);
+
+enum Source {
+    Remote(String),
     Local(PathBuf),
 }
 
@@ -198,6 +198,7 @@ impl ManifestSource {
         version_source(
             "https://github.com/jetstack/cert-manager/releases/download/",
             version,
+            "cert-manager.yaml",
         )
     }
 
@@ -209,15 +210,20 @@ impl ManifestSource {
         version_source(
             "https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-",
             version,
+            "deploy/static/provider/kind/deploy.yaml",
         )
     }
 
-    fn input(&self, suffix: &str, offline: bool) -> Result<OsString, Error> {
-        match self {
-            Self::Remote(base, version) if !offline => {
-                Ok(format!("{base}{version}/{suffix}").into())
-            }
-            Self::Local(path) if path.is_absolute() && path.is_file() => {
+    /// Use a pinned local file previously admitted by the host.
+    #[must_use]
+    pub const fn admitted_local(path: PathBuf) -> Self {
+        Self(Source::Local(path))
+    }
+
+    fn input(&self, offline: bool) -> Result<OsString, Error> {
+        match &self.0 {
+            Source::Remote(url) if !offline => Ok(url.into()),
+            Source::Local(path) if path.is_absolute() && path.is_file() => {
                 Ok(path.as_os_str().to_os_string())
             }
             _ => Err(Error::new(
@@ -228,7 +234,7 @@ impl ManifestSource {
     }
 }
 
-fn version_source(base: &'static str, version: String) -> Result<ManifestSource, Error> {
+fn version_source(base: &str, version: String, suffix: &str) -> Result<ManifestSource, Error> {
     let valid = version.strip_prefix('v').is_some_and(|plain| {
         let parts = plain.split('.').collect::<Vec<_>>();
         parts.len() == 3
@@ -237,7 +243,9 @@ fn version_source(base: &'static str, version: String) -> Result<ManifestSource,
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
     });
     if valid {
-        Ok(ManifestSource::Remote(base, version))
+        Ok(ManifestSource(Source::Remote(format!(
+            "{base}{version}/{suffix}"
+        ))))
     } else {
         Err(Error::new(
             ErrorCode::Invalid,
@@ -368,12 +376,8 @@ impl<E: Executor> Cluster<'_, E> {
         let _lease = self.lease()?;
         let mut progress = Progress(&mut observer);
         let (manager, ingress, plan) = progress.run(Phase::Preflight, || {
-            let manager = config
-                .cert_manager
-                .input("cert-manager.yaml", request.offline)?;
-            let ingress = config
-                .ingress
-                .input("deploy/static/provider/kind/deploy.yaml", request.offline)?;
+            let manager = config.cert_manager.input(request.offline)?;
+            let ingress = config.ingress.input(request.offline)?;
             if [
                 config.cert_manager_timeout,
                 config.ingress_timeout,
@@ -388,10 +392,18 @@ impl<E: Executor> Cluster<'_, E> {
                 ));
             }
             self.executor.check_cancelled()?;
-            let plan =
-                capabilities
-                    .services
-                    .preflight(&self.target, request, capabilities.credentials)?;
+            let credential = if request.offline && !request.reconfigure_credentials {
+                None
+            } else {
+                Some(
+                    capabilities
+                        .credentials
+                        .resolve(request.reconfigure_credentials)?,
+                )
+            };
+            let plan = capabilities
+                .services
+                .preflight(&self.target, request, credential)?;
             Ok((manager, ingress, plan))
         })?;
         let context = progress.run(Phase::Kind, || self.init_kind(&config.mounts))?;
@@ -864,7 +876,7 @@ struct PortMapping {
     protocol: &'static str,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct MountBinding<'a> {
     host_path: &'a Path,

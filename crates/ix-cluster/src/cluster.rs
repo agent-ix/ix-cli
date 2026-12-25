@@ -6,9 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -363,10 +362,7 @@ impl<E: Executor> Cluster<'_, E> {
             PROVIDER_LIMIT,
         )?;
         let clusters = output_text(clusters)?;
-        if !clusters
-            .lines()
-            .any(|name| name.trim() == self.target.name())
-        {
+        if !inventory(&clusters)?.contains(self.target.name()) {
             return Ok(None);
         }
         let nodes = self.provider(
@@ -376,12 +372,8 @@ impl<E: Executor> Cluster<'_, E> {
             PROVIDER_LIMIT,
         )?;
         let nodes = output_text(nodes)?;
-        let names = nodes
-            .lines()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .collect::<BTreeSet<_>>();
-        if names.is_empty() || names.iter().any(|name| !dns_label(name)) {
+        let names = inventory(&nodes)?;
+        if names.is_empty() {
             return Err(changed());
         }
         let mut args = argv(["inspect", "--type=container", "--"]);
@@ -513,16 +505,24 @@ impl<E: Executor> Cluster<'_, E> {
     ) -> Result<PowerReport, Error> {
         let _lease = self.lease()?;
         let instance = self.existing()?;
-        let context = if desired == Power::Start {
-            Some(self.context()?)
-        } else {
-            None
-        };
         let nodes = self.set_power(&instance, desired)?;
-        let api_ready = context
-            .as_ref()
-            .map(|context| self.wait_api(context))
-            .transpose()?;
+        let (context, api_ready) = if desired == Power::Stop {
+            (None, None)
+        } else {
+            match self.context() {
+                Ok(context) => {
+                    let ready = self.wait_api(&context)?;
+                    (Some(context), Some(ready))
+                }
+                Err(error)
+                    if error.code() == ErrorCode::Provider
+                        && nodes.iter().any(|node| node.running.is_none()) =>
+                {
+                    (None, Some(false))
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let tunnel_warning =
             if let (Some(true), Some(context), Some(hook)) = (api_ready, context, optional_hook) {
                 match hook.reconcile(&self.target, &context) {
@@ -695,6 +695,23 @@ fn require(result: CommandResult, action: &str) -> Result<CommandResult, Error> 
 
 fn output_text(result: CommandResult) -> Result<String, Error> {
     String::from_utf8(result.stdout).map_err(|_| malformed())
+}
+
+fn inventory(output: &str) -> Result<BTreeSet<&str>, Error> {
+    if output.trim() == "No kind clusters found." {
+        return Ok(BTreeSet::new());
+    }
+    let mut names = BTreeSet::new();
+    for name in output
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if !dns_label(name) || !names.insert(name) {
+            return Err(malformed());
+        }
+    }
+    Ok(names)
 }
 
 pub(crate) fn malformed() -> Error {

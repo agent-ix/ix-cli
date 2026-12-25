@@ -56,18 +56,15 @@ impl Providers for BaseDistribution {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
             ["local", "init"] => cluster::run(ClusterRoute::Init, args, output),
-            ["local", "status" | "cluster", ..] => match route.0.as_slice() {
-                ["local", "status"] | ["local", "cluster", "status"] => {
-                    cluster::run(ClusterRoute::Status, args, output)
-                }
-                ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
-                ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
-                ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
-                ["local", "cluster", "refresh-cert"] => {
-                    cluster::run(ClusterRoute::Refresh, args, output)
-                }
-                _ => Err(HostError::BuiltinUnavailable(route.0.join(" "))),
-            },
+            ["local", "status"] | ["local", "cluster", "status"] => {
+                cluster::run(ClusterRoute::Status, args, output)
+            }
+            ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
+            ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
+            ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
+            ["local", "cluster", "refresh-cert"] => {
+                cluster::run(ClusterRoute::Refresh, args, output)
+            }
             _ => Err(HostError::BuiltinUnavailable(route.0.join(" "))),
         }
     }

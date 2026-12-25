@@ -365,7 +365,7 @@ struct Issuer<T> {
 
 impl<T: PartialEq<&'static str>> PartialEq<Issuer<&'static str>> for Issuer<T> {
     fn eq(&self, other: &Issuer<&'static str>) -> bool {
-        self.name == &other.name && self.kind == &other.kind && self.group == &other.group
+        self.name == other.name && self.kind == other.kind && self.group == other.group
     }
 }
 

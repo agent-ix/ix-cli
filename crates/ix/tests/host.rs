@@ -48,6 +48,31 @@ fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
     json
 }
 
+#[trace("FR-066-AC-7", "FR-069-AC-1")]
+#[test]
+fn unavailable_init_and_unconfirmed_down_refuse_before_provider_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join("sentinel-kubeconfig");
+    std::fs::write(&config, b"do not touch this fixture")?;
+    for args in [
+        &["local", "init", "--reconfigure-credentials"][..],
+        &["local", "cluster", "down"],
+    ] {
+        let output = Command::new(BIN)
+            .arg("--diagnostics-format=json")
+            .args(args)
+            .env("HOME", root.path())
+            .env("KUBECONFIG", &config)
+            .env("PATH", root.path().join("no-provider-in-this-path"))
+            .output()?;
+        diagnostic(&output, 1, "cluster_unavailable");
+        assert_eq!(std::fs::read(&config)?, b"do not touch this fixture");
+        assert!(!root.path().join(".cache/ix/cluster-locks").exists());
+    }
+    Ok(())
+}
+
 #[trace("FR-047-AC-1", "FR-047-AC-14")]
 #[test]
 fn registers_all_baseline_builtin_routes_and_flags() {
