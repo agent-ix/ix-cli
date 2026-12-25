@@ -141,6 +141,70 @@ fn equal_release_names_in_distinct_namespaces_are_distinct_plan_targets() -> Tes
     Ok(())
 }
 
+/// Declare one generated Secret and, optionally, a reference to another release's Secret.
+fn linked(root: &Path, name: &str, needs: Option<&str>) -> io::Result<()> {
+    project(root, name)?;
+    let reference = needs.map_or_else(String::new, |other| {
+        format!(
+            "  - name: {name}-uses\n    keys:\n      - secretKey: value\n        valueFrom:\n          secretKeyRef:\n            namespace: apps\n            name: {other}-gives\n            key: value\n"
+        )
+    });
+    write(
+        &root.join(format!("dev/{name}/helm/ix-local.secrets.yaml")),
+        format!(
+            "secrets:\n  - name: {name}-gives\n    keys:\n      - secretKey: value\n        generate: uuidV4\n{reference}"
+        ),
+    )
+}
+
+#[test]
+#[trace("FR-105-AC-2")]
+fn releases_order_by_prerequisite_and_refuse_cycles_or_conflicting_inputs() -> Test {
+    let root = TempDir::new()?;
+    linked(root.path(), "last", Some("middle"))?;
+    linked(root.path(), "middle", Some("base"))?;
+    linked(root.path(), "base", None)?;
+    project(root.path(), "independent")?;
+    let selected = ["last", "independent", "middle", "base"];
+    let umbrella = images::Umbrella::new()?;
+    for _ in 0..2 {
+        let releases = umbrella
+            .prepared()?
+            .releases
+            .into_iter()
+            .chain(source(root.path(), &selected, None)?.releases)
+            .collect();
+        let plan = Plan::new("fixture".to_owned(), releases)?;
+        assert_eq!(
+            plan.releases()
+                .iter()
+                .map(|release| release.key().name().as_str())
+                .collect::<Vec<_>>(),
+            ["demo", "independent", "base", "middle", "last"]
+        );
+    }
+
+    let merged = |tag| -> Result<_, DeployError> {
+        let first = planned(root.path(), &["independent"], |_| ())?;
+        let second = planned(root.path(), &["independent"], |options| {
+            options.image_tag = tag;
+        })?;
+        Plan::new(
+            "fixture".to_owned(),
+            first.releases.into_iter().chain(second.releases).collect(),
+        )
+    };
+    assert_eq!(merged("sample,v=evil")?.releases().len(), 1);
+    assert_eq!(code(merged("another")), Some(DeployErrorCode::Conflict));
+
+    linked(root.path(), "base", Some("last"))?;
+    assert_eq!(
+        code(source(root.path(), &selected, None)),
+        Some(DeployErrorCode::Conflict)
+    );
+    Ok(())
+}
+
 #[test]
 #[trace("FR-106-AC-2")]
 fn vendored_dependencies_need_no_resolution_and_offline_needs_refuse() -> Test {
