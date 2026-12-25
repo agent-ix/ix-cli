@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! One invocation's snapshot of active module commands.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::Path;
+
+use ix_module::manifest::{
+    AdmittedModule, CommandContribution, CommandRoute, DispatchMode, ModuleId,
+};
+use ix_module::protocol::{BrokerFailure, Operation};
+use ix_trace_rs::implements;
+
+use super::authority::{self, RetainedArtifact, RouteAuthority};
+use super::broker::OperationProvider;
+use super::error::ExecutionError;
+
+/// Active command roots, roots that cannot run, and mediated operations.
+///
+/// Reading the registry starts no process and confers no authority.
+#[derive(Default)]
+pub struct ModuleRegistry<'a> {
+    reserved: BTreeSet<String>,
+    commands: BTreeMap<String, ModuleCommand<'a>>,
+    ineligible: BTreeMap<String, BrokerFailure>,
+    unavailable: Option<BrokerFailure>,
+    operations: Vec<&'a dyn OperationProvider>,
+}
+
+impl<'a> ModuleRegistry<'a> {
+    /// Create an empty registry for a host that owns `reserved` command roots.
+    #[must_use]
+    pub fn new(reserved: BTreeSet<String>) -> Self {
+        Self {
+            reserved,
+            ..Self::default()
+        }
+    }
+
+    /// Return the host's own command roots, for manifest admission.
+    #[must_use]
+    pub fn reserved_roots(&self) -> &BTreeSet<String> {
+        &self.reserved
+    }
+
+    /// Register one command root of an admitted module with its bound authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::RootConflict`] when the host or another
+    /// registration owns the root, and [`ExecutionError::RootUndeclared`] when the
+    /// module does not declare it.
+    #[implements("FR-049-AC-8")]
+    pub fn register(
+        &mut self,
+        module: &'a AdmittedModule,
+        root: &str,
+        authority: &'a dyn RouteAuthority,
+    ) -> Result<(), ExecutionError> {
+        let contribution = module
+            .manifest()
+            .commands
+            .iter()
+            .find(|command| command.root == root)
+            .ok_or_else(|| ExecutionError::RootUndeclared(root.to_owned()))?;
+        self.claim(root)?;
+        self.commands.insert(
+            root.to_owned(),
+            ModuleCommand {
+                module,
+                contribution,
+                authority,
+            },
+        );
+        Ok(())
+    }
+
+    /// Record an installed root that cannot run, with the reason to report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::RootConflict`] when the root already has an owner.
+    pub fn register_ineligible(
+        &mut self,
+        root: &str,
+        reason: BrokerFailure,
+    ) -> Result<(), ExecutionError> {
+        self.claim(root)?;
+        self.ineligible.insert(root.to_owned(), reason);
+        Ok(())
+    }
+
+    /// Record that the installation set could not be read completely.
+    ///
+    /// Roots without a registration then report `reason` instead of being unknown.
+    pub fn mark_unavailable(&mut self, reason: BrokerFailure) {
+        self.unavailable = Some(reason);
+    }
+
+    /// Register the provider of a mediated operation. The first registration wins.
+    pub fn register_operation(&mut self, provider: &'a dyn OperationProvider) {
+        self.operations.push(provider);
+    }
+
+    /// Return the active command for `root`, or `None` when no module owns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::Denied`] for an ineligible root.
+    pub fn command(&self, root: &str) -> Result<Option<ModuleCommand<'a>>, ExecutionError> {
+        if let Some(command) = self.commands.get(root) {
+            return Ok(Some(*command));
+        }
+        match self.ineligible.get(root).copied().or(self.unavailable) {
+            Some(reason) => Err(ExecutionError::Denied(reason)),
+            None => Ok(None),
+        }
+    }
+
+    /// Iterate over active commands in root order.
+    pub fn commands(&self) -> impl Iterator<Item = ModuleCommand<'a>> {
+        self.commands.values().copied()
+    }
+
+    pub(super) fn operation(&self, operation: &Operation) -> Option<&'a dyn OperationProvider> {
+        self.operations
+            .iter()
+            .copied()
+            .find(|provider| provider.operation() == operation)
+    }
+
+    fn claim(&self, root: &str) -> Result<(), ExecutionError> {
+        if self.reserved.contains(root)
+            || self.commands.contains_key(root)
+            || self.ineligible.contains_key(root)
+        {
+            return Err(ExecutionError::RootConflict(root.to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// One active command root.
+#[derive(Clone, Copy)]
+pub struct ModuleCommand<'a> {
+    module: &'a AdmittedModule,
+    contribution: &'a CommandContribution,
+    authority: &'a dyn RouteAuthority,
+}
+
+impl<'a> ModuleCommand<'a> {
+    /// Return the identity of the module that owns the root.
+    #[must_use]
+    pub fn module_id(&self) -> &'a ModuleId {
+        &self.module.manifest().id
+    }
+
+    /// Return the admitted root and route declarations.
+    #[must_use]
+    pub fn contribution(&self) -> &'a CommandContribution {
+        self.contribution
+    }
+
+    /// Select the route whose path begins `args` and return the arguments after it.
+    ///
+    /// Admission guarantees that no route path is a prefix of another.
+    #[must_use]
+    pub fn select<'list, 'args>(
+        &self,
+        args: &'list [&'args OsStr],
+    ) -> Option<(ModuleRoute<'a>, &'list [&'args OsStr])> {
+        self.contribution.routes.iter().find_map(|route| {
+            let (path, rest) = args.split_at_checked(route.path.len())?;
+            let selected = path
+                .iter()
+                .zip(&route.path)
+                .all(|(arg, name)| *arg == name.as_str());
+            selected.then_some((
+                ModuleRoute {
+                    command: *self,
+                    route,
+                },
+                rest,
+            ))
+        })
+    }
+}
+
+/// One admitted executable route.
+#[derive(Clone, Copy)]
+pub struct ModuleRoute<'a> {
+    pub(super) command: ModuleCommand<'a>,
+    pub(super) route: &'a CommandRoute,
+}
+
+impl<'a> ModuleRoute<'a> {
+    /// Return the route's admitted help and argument metadata.
+    #[must_use]
+    pub fn metadata(&self) -> &'a CommandRoute {
+        self.route
+    }
+
+    /// Return how the executable is invoked.
+    #[must_use]
+    pub fn mode(&self) -> DispatchMode {
+        self.route.executable.mode
+    }
+
+    /// Return the command path, beginning with the root.
+    #[must_use]
+    pub fn command_path(&self) -> Vec<String> {
+        std::iter::once(&self.command.contribution.root)
+            .chain(&self.route.path)
+            .cloned()
+            .collect()
+    }
+
+    /// Start the route's executable under the authority's lease.
+    pub(super) fn launch<T>(
+        &self,
+        spawn: impl FnOnce(&Path) -> Result<T, ExecutionError>,
+    ) -> Result<(T, Box<dyn RetainedArtifact>), ExecutionError> {
+        let entrypoint = self
+            .command
+            .module
+            .entrypoint(&self.route.executable.entrypoint)
+            .ok_or(ExecutionError::Denied(BrokerFailure::ArtifactMismatch))?;
+        authority::launch(self.command.authority, self.route, entrypoint, spawn)
+    }
+
+    pub(super) fn protocol(&self) -> Option<u32> {
+        self.command.module.protocol()
+    }
+
+    pub(super) fn authority(&self) -> &'a dyn RouteAuthority {
+        self.command.authority
+    }
+}

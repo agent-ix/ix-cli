@@ -758,3 +758,46 @@ fn prompt_focus_and_mask_preserve_layout_and_redaction() -> io::Result<()> {
     assert!(cancelled.ends_with("? Password «cancelled»\r\n\x1b[?25h"));
     Ok(())
 }
+
+#[test]
+#[trace("FR-048-AC-11")]
+fn diagnostics_stay_above_a_resumed_view_and_keep_arrival_order_on_a_pipe() -> io::Result<()> {
+    let rows = [row("auth", PhaseState::Running, None)];
+    let running = PhaseSnapshot {
+        title: "ix local up · auth",
+        status: FrameStatus::Running,
+        preflight: &[],
+        rows: &rows,
+        elapsed: Duration::ZERO,
+        completion: None,
+    };
+    let done = [row("auth", PhaseState::Done, None)];
+    let finished = PhaseSnapshot {
+        status: FrameStatus::Passed,
+        rows: &done,
+        ..running
+    };
+    for interactive in [true, false] {
+        let renderer = Renderer::new(
+            Capabilities::new(80, interactive, false, false),
+            Theme::Dark,
+            None,
+        );
+        let mut sink = Vec::new();
+        let mut session = ProgressSession::new(renderer, &mut sink);
+        session.update(running)?;
+        session.diagnostic(Record::warning("fixture", "Image is stale."))?;
+        session.finish(finished)?;
+        let screen = String::from_utf8_lossy(&sink);
+        assert_eq!(screen.matches("Image is stale.").count(), 1, "{screen}");
+        let position = |text: &str| screen.rfind(text);
+        assert!(position("Image is stale.") < position("auth"), "{screen}");
+        if interactive {
+            // The cleared region holds only the frame that preceded the diagnostic.
+            let clears = screen.match_indices("\x1b[J").map(|(index, _)| index);
+            assert!(clears.max() < position("Image is stale."), "{screen}");
+            assert!(screen.ends_with("\x1b[?25h"), "{screen}");
+        }
+    }
+    Ok(())
+}
