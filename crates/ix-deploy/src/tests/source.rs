@@ -631,6 +631,9 @@ fn only_a_load_recipe_bound_to_the_selected_cluster_is_admitted() -> Test {
         format!("IX_KIND_CLUSTER_NAME ?= platform\nbuild:\nkind-load:\n{load}"),
         format!("build:\n\tdocker build .\n\nkind-load:\n\n# load both\n{load}\n{load}\nclean:\n\trm x\n"),
         "IMAGE := $(REPOSITORY)/demo\nREPOSITORY = registry.invalid\nTAG ?= v1\nbuild:\n\tdocker build --build-arg TAG=$(TAG) .\nkind-load:\n\tkind load image-archive $(IMAGE):$(TAG) --name $(IX_KIND_CLUSTER_NAME)\n".to_owned(),
+        // Commands of an open rule, conditionals and continued values are not opaque.
+        load_image("x", "ifeq ($(CI),1)\nMODE = ci\nendif\nall: ## a=b\n\t$(MAKE) image\n\tdocker tag $(A):$(B)\nLIST = a \\\n\t$(MODE)\n"),
+        load_image("x", "all:\nifdef CI\n\t$(MAKE) image\nendif\n\t$(MAKE) test\n"),
     ];
     for makefile in &proven {
         assert_eq!(prerequisites(makefile)?, [build], "{makefile}");
@@ -669,6 +672,22 @@ fn only_a_load_recipe_bound_to_the_selected_cluster_is_admitted() -> Test {
         load_image("x", "include shared.mk\n"),
         load_image("x", "-include shared.mk\n"),
         load_image("x", ".RECIPEPREFIX = >\n"),
+        // Make reads a line with a leading tab as syntax while no rule is open.
+        load_image("x", "ifneq (,$(wildcard .env))\n\tinclude .env\nendif\n"),
+        load_image("x", "all:\nA = 1\n\tinclude .env\n"),
+        load_image("x", "all: A = 1\n\tinclude .env\n"),
+        load_image("x", "ifdef CI\nall:\nendif\n\tinclude .env\n"),
+        load_image("x", "ifdef CI\nall:\nelse\n\tinclude .env\nendif\n"),
+        load_image("x", "A = 1\n\t$(NAME) = platform\n"),
+        // A reference alone on a line can expand to a rule or an assignment.
+        load_image(
+            "x",
+            "RULES = kind-load: ; kind load docker-image x --name platform\n$(RULES)\n",
+        ),
+        load_image(
+            "x",
+            "RULES = kind-load: ; kind load docker-image x --name platform\n\t${RULES}\n",
+        ),
     ];
     for makefile in &unproven {
         assert_eq!(prerequisites(makefile)?, [build, target], "{makefile}");
@@ -680,6 +699,8 @@ fn only_a_load_recipe_bound_to_the_selected_cluster_is_admitted() -> Test {
         (repeated, vec![build, target]),
         ("build:\nkind-load:\n", vec![build, target]),
         ("build:\n", vec![]),
+        // The second line continues a command, so no rule defines `kind-load`.
+        ("build:\n\ttrue \\\nkind-load:\n\ttrue\n", vec![]),
         ("kind-load:\n\tkubectl config current-context\n", vec![]),
     ] {
         assert_eq!(prerequisites(makefile)?, expected, "{makefile}");

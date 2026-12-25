@@ -12,10 +12,27 @@ const CLUSTER: &str = "IX_KIND_CLUSTER_NAME";
 const TARGET: &str = "$(IX_KIND_CLUSTER_NAME)";
 /// Constructs that can redefine a rule or a variable outside the lines read here.
 const DYNAMIC: [&str; 3] = ["$(eval", "${eval", ".RECIPEPREFIX"];
-const DIRECTIVES: [&str; 6] = [
-    "include", "-include", "sinclude", "define", "override", "load",
+const DIRECTIVES: [&str; 7] = [
+    "include", "-include", "sinclude", "define", "override", "load", "-load",
 ];
 const MAX_REFERENCES: usize = 8;
+
+/// One logical line, as Make reads it.
+enum Line {
+    /// A command of an open rule, without its leading tab.
+    Recipe(String),
+    /// Makefile syntax, without surrounding space.
+    Syntax(String),
+}
+
+impl Line {
+    fn syntax(&self) -> Option<&str> {
+        match self {
+            Self::Syntax(line) => Some(line),
+            Self::Recipe(_) => None,
+        }
+    }
+}
 
 /// Classify the build and load pair of one captured Makefile.
 #[implements("FR-106-AC-3")]
@@ -23,54 +40,113 @@ pub(crate) fn source_build(bytes: &[u8]) -> SourceBuild {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return SourceBuild::None;
     };
+    let lines = logical_lines(text);
     let declares = |target: &str| {
-        text.lines()
+        lines
+            .iter()
+            .filter_map(Line::syntax)
             .filter_map(rule)
             .any(|(targets, _)| targets.split_whitespace().any(|name| name == target))
     };
     if !declares("build") || !declares(LOAD) {
         SourceBuild::None
-    } else if loads_bound_cluster(text) {
+    } else if !DYNAMIC.iter().any(|construct| text.contains(construct))
+        && loads_bound_cluster(&lines)
+    {
         SourceBuild::Bound
     } else {
         SourceBuild::Unbound
     }
 }
 
-/// Targets and the rest of a rule line, or none for another kind of line.
-fn rule(line: &str) -> Option<(&str, &str)> {
-    if line.starts_with(['\t', '#']) {
-        return None;
+/// Join continued lines, drop blank lines and comments, and tell commands from syntax.
+///
+/// A line that starts with a tab is a command only while a rule is certainly open.
+fn logical_lines(text: &str) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut physical = text.lines();
+    let mut depth = 0_usize;
+    // Conditional depth at which the open rule started.
+    let mut open: Option<usize> = None;
+    while let Some(first) = physical.next() {
+        let mut line = first.to_owned();
+        while is_continued(&line)
+            && let Some(next) = physical.next()
+        {
+            line.push('\n');
+            line.push_str(next);
+        }
+        if open.is_some()
+            && let Some(command) = line.strip_prefix('\t')
+        {
+            if !command.trim().is_empty() {
+                lines.push(Line::Recipe(command.to_owned()));
+            }
+            continue;
+        }
+        let line = line.replace("\\\n", " ").trim().to_owned();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(keyword) = conditional(&line) {
+            if keyword.starts_with("if") {
+                depth += 1;
+            } else {
+                // The branch that opened this rule may not be the active one.
+                open = open.filter(|start| *start < depth);
+                if keyword == "endif" {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        } else {
+            open = rule(&line)
+                .is_some_and(|(_, rest)| !uncommented(rest).contains('='))
+                .then_some(depth);
+        }
+        lines.push(Line::Syntax(line));
     }
+    lines
+}
+
+/// Whether an odd number of backslashes ends the line.
+fn is_continued(line: &str) -> bool {
+    line.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1
+}
+
+fn uncommented(rest: &str) -> &str {
+    match rest.split_once('#') {
+        Some((before, _)) if !before.ends_with('\\') => before,
+        _ => rest,
+    }
+}
+
+/// Targets and the rest of a rule line, or none for another kind of syntax.
+fn rule(line: &str) -> Option<(&str, &str)> {
     let (targets, rest) = line.split_once(':')?;
     let assignment = targets.contains('=') || rest.trim_start_matches(':').starts_with('=');
     (!assignment).then_some((targets, rest))
 }
 
-fn loads_bound_cluster(text: &str) -> bool {
-    if DYNAMIC.iter().any(|construct| text.contains(construct)) {
-        return false;
-    }
-    let computed_name = |line: &str| {
-        line.split([':', '='])
-            .next()
-            .is_some_and(|name| name.len() < line.len() && name.contains('$'))
-    };
-    if text
-        .lines()
-        .filter(|line| !line.starts_with(['\t', '#']))
-        .any(|line| {
-            line.split_whitespace()
+/// Whether a line can add a rule or a variable that its own text does not show.
+fn is_opaque(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .is_some_and(|word| DIRECTIVES.contains(&word))
+        || conditional(line).is_none()
+            && line
+                .split([':', '='])
                 .next()
-                .is_some_and(|word| DIRECTIVES.contains(&word))
-                || computed_name(line)
-        })
-    {
+                .is_some_and(|name| name.contains('$'))
+}
+
+fn loads_bound_cluster(makefile: &[Line]) -> bool {
+    if makefile.iter().filter_map(Line::syntax).any(is_opaque) {
         return false;
     }
-    let mut lines = text.lines();
+    let mut lines = makefile.iter();
     let Some((targets, prerequisites)) = lines
         .by_ref()
+        .filter_map(Line::syntax)
         .filter_map(rule)
         .find(|(targets, _)| names_load(targets))
     else {
@@ -81,30 +157,26 @@ fn loads_bound_cluster(text: &str) -> bool {
     }
     let mut commands = 0;
     for line in lines.by_ref() {
-        if let Some(command) = line.strip_prefix('\t') {
-            if command.trim().is_empty() {
-                continue;
-            }
-            if !selects_bound_target(command, text) {
-                return false;
-            }
-            commands += 1;
-        } else if !line.trim().is_empty() && !line.starts_with('#') {
-            if is_conditional(line) {
-                return false;
-            }
+        match line {
+            Line::Recipe(command) if selects_bound_target(command, makefile) => commands += 1,
+            Line::Recipe(_) => return false,
             // Any other line ends the recipe. It may itself be another rule.
-            if rule(line).is_some_and(|(targets, _)| names_load(targets)) {
-                return false;
+            Line::Syntax(line) => {
+                if conditional(line).is_some()
+                    || rule(line).is_some_and(|(targets, _)| names_load(targets))
+                {
+                    return false;
+                }
+                break;
             }
-            break;
         }
     }
     commands > 0
         && !lines
+            .filter_map(Line::syntax)
             .filter_map(rule)
             .any(|(targets, _)| names_load(targets))
-        && assignments(text, CLUSTER)
+        && assignments(makefile, CLUSTER)
             .is_some_and(|found| found.iter().all(|(operator, _)| *operator == "?="))
 }
 
@@ -112,15 +184,20 @@ fn names_load(targets: &str) -> bool {
     targets.split_whitespace().any(|name| name == LOAD)
 }
 
-fn is_conditional(line: &str) -> bool {
-    matches!(
-        line.split(|c: char| c.is_whitespace() || c == '(').next(),
-        Some("ifeq" | "ifneq" | "ifdef" | "ifndef" | "else" | "endif")
-    )
+/// The keyword of a conditional line.
+fn conditional(line: &str) -> Option<&str> {
+    line.split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .filter(|word| {
+            matches!(
+                *word,
+                "ifeq" | "ifneq" | "ifdef" | "ifndef" | "else" | "endif"
+            )
+        })
 }
 
 /// Whether one command is a `kind load` of proven images into the bound target only.
-fn selects_bound_target(command: &str, makefile: &str) -> bool {
+fn selects_bound_target(command: &str, makefile: &[Line]) -> bool {
     let command = command.trim();
     let mut words = command
         .strip_prefix('@')
@@ -150,7 +227,7 @@ fn selects_bound_target(command: &str, makefile: &str) -> bool {
 }
 
 /// Whether a word is literal text or references that expand to one literal word.
-fn is_literal(word: &str, makefile: &str, depth: usize) -> bool {
+fn is_literal(word: &str, makefile: &[Line], depth: usize) -> bool {
     let Some(depth) = depth.checked_sub(1) else {
         return false;
     };
@@ -177,7 +254,7 @@ fn is_literal(word: &str, makefile: &str, depth: usize) -> bool {
 }
 
 /// Every plain assignment of one variable, or none when a line sets it in another way.
-fn assignments<'a>(makefile: &'a str, name: &str) -> Option<Vec<(&'a str, &'a str)>> {
+fn assignments<'a>(makefile: &'a [Line], name: &str) -> Option<Vec<(&'a str, &'a str)>> {
     if name.is_empty()
         || !name
             .bytes()
@@ -187,15 +264,7 @@ fn assignments<'a>(makefile: &'a str, name: &str) -> Option<Vec<(&'a str, &'a st
     }
     let reference = format!("$({name})");
     let mut found = Vec::new();
-    // A line that starts with a tab is a command only while a rule is open.
-    let mut in_rule = false;
-    for line in makefile.lines() {
-        if line.trim().is_empty() || line.starts_with('#') || (in_rule && line.starts_with('\t')) {
-            continue;
-        }
-        in_rule = rule(line).is_some_and(|(_, rest)| !rest.contains('='))
-            || in_rule && is_conditional(line);
-        let line = line.trim();
+    for line in makefile.iter().filter_map(Line::syntax) {
         if let Some(rest) = line.strip_prefix(name)
             && let rest = rest.trim_start()
             && let Some(operator) = ["?=", "::=", ":=", "="]
