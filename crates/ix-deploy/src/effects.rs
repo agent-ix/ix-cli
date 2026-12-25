@@ -17,7 +17,7 @@ use crate::{Content, DeployError, ReleaseKey};
 pub(crate) const HELM_STORAGE: &str = "sh.helm.release.v1.";
 
 /// Supported API version, kind and plural of each admitted object.
-const KINDS: [(&str, &str, &str); 14] = [
+pub(crate) const KINDS: [(&str, &str, &str); 14] = [
     ("v1", "ConfigMap", "configmaps"),
     ("v1", "Secret", "secrets"),
     ("v1", "Service", "services"),

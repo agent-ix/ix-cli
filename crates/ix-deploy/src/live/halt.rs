@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Remove selected releases with only their own objects (FR-161).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::time::Duration;
+
+use ix_cluster::Executor;
+use ix_discovery::Namespace;
+use ix_trace_rs::implements;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{DeployEvent, LiveSession, recorded};
+use crate::error::{conflict, unavailable};
+use crate::gate::{Admission, Operation};
+use crate::kube::object_version;
+use crate::revision::Revision;
+use crate::{
+    DeployError, DeployErrorCode, Effect, EffectKind, EffectOwner, ObjectKey, ObjectObservation,
+    ReleaseKey, RenderMode, WritePrecondition, admit_effects,
+};
+
+const CLAIM_LIMIT: Duration = Duration::from_secs(120);
+const INTERVAL: Duration = Duration::from_millis(500);
+const VOLUMES: &str = "/api/v1/persistentvolumes";
+
+/// Final state of one selected release.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaltOutcome {
+    /// Its owned objects and revisions were removed.
+    Removed,
+    /// It was observed absent.
+    Absent,
+    /// It is still present or its state is not known.
+    Failed,
+}
+
+/// Result for one selected release.
+#[derive(Debug, Serialize)]
+pub struct HaltRow {
+    /// Selected release.
+    pub key: ReleaseKey,
+    /// Observed outcome.
+    pub outcome: HaltOutcome,
+    /// Stable diagnostic code of a failure.
+    pub diagnostic: Option<&'static str>,
+    /// Sanitized explanation of a failure.
+    pub message: Option<String>,
+    /// Recorded objects that belong to another owner and were kept.
+    pub kept: Vec<ObjectKey>,
+}
+
+/// Result of a halt.
+#[derive(Debug, Default, Serialize)]
+pub struct HaltReport {
+    /// One row for each selected release in halt order.
+    pub releases: Vec<HaltRow>,
+    /// Persistent volume claims that were deleted.
+    pub claims: Vec<ObjectKey>,
+    /// Released volumes whose claim reference was cleared.
+    pub volumes: Vec<String>,
+    /// Failure while claims or volumes were cleaned up.
+    pub cleanup: Option<String>,
+}
+
+impl HaltReport {
+    /// Whether every selected release is gone and the cleanup finished.
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        self.cleanup.is_none()
+            && self
+                .releases
+                .iter()
+                .all(|row| row.outcome != HaltOutcome::Failed)
+    }
+}
+
+impl<E: Executor + Sync> LiveSession<'_, '_, E> {
+    /// Remove the selected releases in order and, when requested, their volume claims.
+    ///
+    /// # Errors
+    /// Refuses the whole halt when the Helm client is unsupported.
+    #[implements("FR-161-AC-1", "FR-161-AC-4")]
+    pub fn halt(
+        &mut self,
+        releases: &[ReleaseKey],
+        delete_claims: bool,
+    ) -> Result<HaltReport, DeployError> {
+        self.check_helm()?;
+        let mut report = HaltReport::default();
+        for key in releases {
+            let mut kept = Vec::new();
+            let result = match self.executor.check_cancelled() {
+                Ok(()) => self.uninstall(key, &mut kept),
+                Err(_) => Err(interrupted()),
+            };
+            let (outcome, error) = match result {
+                Ok(outcome) => (outcome, None),
+                Err(error) => (HaltOutcome::Failed, Some(error)),
+            };
+            report.releases.push(HaltRow {
+                key: key.clone(),
+                outcome,
+                diagnostic: error.as_ref().map(|error| error.code().as_str()),
+                message: error.map(|error| error.to_string()),
+                kept,
+            });
+        }
+        if delete_claims {
+            let failed = report
+                .releases
+                .iter()
+                .filter(|row| row.outcome == HaltOutcome::Failed)
+                .map(|row| row.key.namespace().clone())
+                .collect::<BTreeSet<_>>();
+            let namespaces = releases
+                .iter()
+                .map(ReleaseKey::namespace)
+                .filter(|namespace| !failed.contains(namespace))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if let Err(error) = self.release_storage(&namespaces, &mut report) {
+                report.cleanup = Some(error.to_string());
+            }
+        }
+        Ok(report)
+    }
+
+    #[implements("FR-161-AC-3")]
+    fn uninstall(
+        &mut self,
+        key: &ReleaseKey,
+        kept: &mut Vec<ObjectKey>,
+    ) -> Result<HaltOutcome, DeployError> {
+        let revisions = self.revisions(key)?;
+        let Some(last) = revisions.last() else {
+            return Ok(HaltOutcome::Absent);
+        };
+        self.progress.event(DeployEvent::Halting(key.clone()));
+        let scope = recorded(key, last, RenderMode::Uninstall)?;
+        let hooks = recorded_hooks(key, last)?;
+        let observed = self.observe_objects(key, scope.objects(), &hooks)?;
+        let owner = EffectOwner::Release(key.clone());
+        let mut effects = Vec::new();
+        for (object, state) in &observed {
+            let hook = scope.hook(object).is_some();
+            let mut effect = Effect {
+                key: object.clone(),
+                kind: EffectKind::Create,
+                owner: owner.clone(),
+                live_owner: None,
+                precondition: WritePrecondition::Absent,
+                failed_hook: false,
+                content: scope.content(object),
+            };
+            match state {
+                ObjectObservation::Absent if hook => effects.push(effect),
+                ObjectObservation::Absent => {}
+                ObjectObservation::Present {
+                    owner: live_owner, ..
+                } if !hook && live_owner.as_ref() != Some(&owner) => kept.push(object.clone()),
+                ObjectObservation::Present {
+                    owner: live_owner,
+                    version,
+                    failed_hook,
+                } => {
+                    effects.push(Effect {
+                        key: object.clone(),
+                        kind: if hook {
+                            EffectKind::DeleteFailedHook
+                        } else {
+                            EffectKind::Prune
+                        },
+                        owner: owner.clone(),
+                        live_owner: live_owner.clone(),
+                        precondition: WritePrecondition::Exact(version.clone()),
+                        failed_hook: *failed_hook,
+                        content: None,
+                    });
+                    if hook {
+                        effect.content = scope.content(object);
+                        effects.push(effect);
+                    }
+                }
+            }
+        }
+        let args = [
+            "uninstall",
+            key.name().as_str(),
+            "--namespace",
+            key.namespace().as_str(),
+            "--kube-context",
+            self.guard.context().name(),
+        ]
+        .map(OsString::from);
+        self.guarded(
+            Admission {
+                release: key,
+                scope: &scope,
+                previous: None,
+                effects: admit_effects(effects)?,
+                revisions,
+                operation: Operation::Uninstall,
+            },
+            args.to_vec(),
+        )?;
+        if self.revisions(key)?.is_empty() {
+            Ok(HaltOutcome::Removed)
+        } else {
+            Err(DeployError::new(
+                DeployErrorCode::Indeterminate,
+                "The release still has a recorded revision.",
+            ))
+        }
+    }
+
+    /// Delete the claims of halted namespaces and free the volumes that they used.
+    #[implements("FR-161-AC-5")]
+    fn release_storage(
+        &self,
+        namespaces: &BTreeSet<Namespace>,
+        report: &mut HaltReport,
+    ) -> Result<(), DeployError> {
+        let mut deleted = BTreeMap::new();
+        for namespace in namespaces {
+            let prototype =
+                ObjectKey::try_new("v1", "PersistentVolumeClaim", namespace.clone(), "x")?;
+            for claim in self.kube.list(&prototype.collection(), None)? {
+                let key = claim
+                    .pointer("/metadata/name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| prototype.named(name))
+                    .ok_or_else(|| unavailable("A volume claim has no valid name."))?;
+                let version = object_version(&claim)
+                    .ok_or_else(|| unavailable("A volume claim has no version."))?;
+                self.kube.delete(&key.path(), &version)?;
+                deleted.insert(key.clone(), version.uid().to_owned());
+                report.claims.push(key);
+            }
+        }
+        let deadline = self.executor.now() + CLAIM_LIMIT;
+        while self.claims_remain(&deleted)? || self.volumes_bound(&deleted)? {
+            if self.executor.check_cancelled().is_err() {
+                return Err(interrupted());
+            }
+            if self.executor.now() >= deadline {
+                return Err(unavailable("A deleted volume claim is still in use."));
+            }
+            self.executor.pause(INTERVAL);
+        }
+        for volume in self.kube.list(VOLUMES, None)? {
+            let text = |pointer: &str| volume.pointer(pointer).and_then(Value::as_str);
+            let halted = text("/spec/claimRef/namespace")
+                .is_some_and(|claimed| namespaces.iter().any(|name| name.as_str() == claimed));
+            if !halted || text("/status/phase") != Some("Released") {
+                continue;
+            }
+            let (Some(name), Some(version)) = (text("/metadata/name"), object_version(&volume))
+            else {
+                return Err(conflict("A released volume has no version."));
+            };
+            self.kube.merge(
+                &format!("{VOLUMES}/{name}"),
+                json!({"spec": {"claimRef": null}}),
+                &version,
+            )?;
+            report.volumes.push(name.to_owned());
+        }
+        Ok(())
+    }
+
+    fn claims_remain(&self, deleted: &BTreeMap<ObjectKey, String>) -> Result<bool, DeployError> {
+        for (key, uid) in deleted {
+            let present = self.kube.read(&key.path())?;
+            if present
+                .as_ref()
+                .and_then(|claim| claim.pointer("/metadata/uid"))
+                .and_then(Value::as_str)
+                == Some(uid)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn volumes_bound(&self, deleted: &BTreeMap<ObjectKey, String>) -> Result<bool, DeployError> {
+        Ok(!deleted.is_empty()
+            && self.kube.list(VOLUMES, None)?.iter().any(|volume| {
+                let text = |pointer: &str| volume.pointer(pointer).and_then(Value::as_str);
+                text("/status/phase") == Some("Bound")
+                    && text("/spec/claimRef/uid")
+                        .is_some_and(|uid| deleted.values().any(|claim| claim == uid))
+            }))
+    }
+}
+
+fn recorded_hooks(
+    key: &ReleaseKey,
+    revision: &Revision,
+) -> Result<BTreeSet<ObjectKey>, DeployError> {
+    let scope = recorded(key, revision, RenderMode::Uninstall)?;
+    Ok(scope
+        .objects()
+        .filter(|object| scope.hook(object).is_some())
+        .cloned()
+        .collect())
+}
+
+fn interrupted() -> DeployError {
+    DeployError::new(DeployErrorCode::Interrupted, "The halt was interrupted.")
+}

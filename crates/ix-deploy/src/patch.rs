@@ -12,7 +12,7 @@ const MAX_DEPTH: usize = 64;
 /// Lists that a strategic merge patch joins by a key, for the admitted kinds.
 ///
 /// The API server replaces every other list as a whole.
-const MERGED: [(&str, &[&str]); 12] = [
+pub(crate) const MERGED: [(&str, &[&str]); 12] = [
     ("containers", &["name"]),
     ("initContainers", &["name"]),
     ("volumes", &["name"]),

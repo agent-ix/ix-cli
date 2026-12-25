@@ -332,6 +332,7 @@ fn release(
     );
     Ok(DesiredRelease {
         key: ReleaseKey::new(name, namespace),
+        chart_name: metadata.name,
         chart,
         staging,
         layers,

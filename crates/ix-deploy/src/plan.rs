@@ -95,6 +95,7 @@ pub(crate) struct LocalBuild {
 /// Exact staged chart inputs, validated values, and inter-release prerequisites.
 pub struct DesiredRelease {
     pub(crate) key: ReleaseKey,
+    pub(crate) chart_name: String,
     pub(crate) chart: PathBuf,
     pub(crate) staging: TempDir,
     pub(crate) layers: Vec<Values>,
@@ -172,6 +173,23 @@ impl DesiredRelease {
     #[must_use]
     pub fn secret_contracts(&self) -> &[SecretContract] {
         &self.secrets
+    }
+
+    /// Shared pull Secret of the workload namespace, when a rendered pod uses it.
+    pub(crate) fn pull_destination(&self) -> Result<Option<SecretDestination>, DeployError> {
+        if !self.pull_secret {
+            return Ok(None);
+        }
+        Ok(Some(SecretDestination {
+            key: ObjectKey::try_new(
+                "v1",
+                "Secret",
+                self.workload_namespace.clone(),
+                "ghcr-creds",
+            )?,
+            owner: EffectOwner::Registry,
+            keys: BTreeMap::from([(".dockerconfigjson".to_owned(), "ghcr".to_owned())]),
+        }))
     }
 
     /// Associate an observed release with this complete, private intent.
@@ -439,6 +457,7 @@ impl Plan {
                     key: key.clone(),
                     environment: Vec::new(),
                     source: None,
+                    prompt: None,
                 }));
             }
         }
@@ -607,6 +626,7 @@ impl Plan {
             stopped |= report.diagnostic == Some(DeployErrorCode::Interrupted.as_str())
                 || !continue_on_error && !report.outcome.succeeded();
             outcomes.insert(release.key.clone(), report.outcome);
+            provider.finished(&report);
             reports.push(report);
         }
         Ok(reports)
@@ -625,18 +645,7 @@ fn collect_destinations(
                 .iter()
                 .map(|secret| secret.destination().clone()),
         );
-        if release.pull_secret {
-            destinations.push(SecretDestination {
-                key: ObjectKey::try_new(
-                    "v1",
-                    "Secret",
-                    release.workload_namespace.clone(),
-                    "ghcr-creds",
-                )?,
-                owner: EffectOwner::Registry,
-                keys: BTreeMap::from([(".dockerconfigjson".to_owned(), "ghcr".to_owned())]),
-            });
-        }
+        destinations.extend(release.pull_destination()?);
     }
     admit_secrets(destinations, reserved)
 }
@@ -787,6 +796,11 @@ fn settle(
                     ..ApplyReport::diagnostic(release, Stage::Helm, &error, outcome)
                 }
             }
+            // A refused write leaves an object behind that the revision records.
+            Err(error) if error.code() == DeployErrorCode::Conflict => ApplyReport {
+                revision: Some(revision),
+                ..ApplyReport::diagnostic(release, Stage::Helm, &error, Outcome::Failed)
+            },
             _ => finish(provider, release, deployed, images),
         };
     }
@@ -934,6 +948,9 @@ pub trait ApplySession {
         expected: ReleaseObservation,
         command: &HelmUpgrade,
     ) -> Result<(), DeployError>;
+
+    /// Receive the final report of each planned release in order.
+    fn finished(&mut self, _report: &ApplyReport) {}
 
     /// Verify remaining workload effects for one confirmed Helm revision.
     ///

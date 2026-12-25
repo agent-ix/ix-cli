@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Observe and restart one workload under a committed revision (FR-110 and FR-162).
+
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use ix_cluster::Executor;
+use ix_trace_rs::implements;
+use serde_json::{Value, json};
+
+use super::DeployEvent;
+use crate::error::{conflict, unavailable};
+use crate::kube::{Kube, object_version};
+use crate::rollout::{self, RESTART, RolloutDetail};
+use crate::{
+    DeployError, DeployErrorCode, ObjectKey, Readiness, ReleaseKey, RenderScope, RestartEvidence,
+    Rollout, WorkloadObservation, WorkloadRuntime,
+};
+
+const INTERVAL: Duration = Duration::from_millis(500);
+/// Attempts to restart while the controller updates its own status.
+const ATTEMPTS: usize = 5;
+
+/// Runtime for the workloads of one release.
+pub(super) struct Watcher<'a, E> {
+    pub(super) executor: &'a E,
+    pub(super) kube: Kube<'a>,
+    pub(super) release: &'a ReleaseKey,
+    pub(super) scope: &'a RenderScope,
+    pub(super) revision: u64,
+    /// Loaded image identity that requires a restart.
+    pub(super) image: Option<&'a str>,
+    pub(super) installed: Option<&'a str>,
+    pub(super) limit: Duration,
+    pub(super) events: &'a Sender<DeployEvent>,
+}
+
+impl<E: Executor> Watcher<'_, E> {
+    fn read(&self, workload: &ObjectKey) -> Result<Value, DeployError> {
+        self.kube
+            .read(&workload.path())?
+            .ok_or_else(|| unavailable("A rendered workload does not exist."))
+    }
+
+    fn evidence(&self, live: &Value) -> RestartEvidence {
+        self.image.map_or(RestartEvidence::Complete, |image| {
+            rollout::restart_evidence(live, self.revision, image, self.installed)
+        })
+    }
+
+    fn snapshot(&self, workload: &ObjectKey, live: &Value) -> Result<Rollout, DeployError> {
+        if rollout::is_finished(live) {
+            return Ok(rollout::rollout(live, &[]));
+        }
+        let namespace = workload.namespace();
+        let selector = rollout::selector(live)
+            .ok_or_else(|| unavailable("A workload has no plain pod selector."))?;
+        let sets = if workload.kind() == "Deployment" {
+            let path = format!("/apis/apps/v1/namespaces/{namespace}/replicasets");
+            self.kube.list(&path, Some(&selector))?
+        } else {
+            Vec::new()
+        };
+        let path = format!("/api/v1/namespaces/{namespace}/pods");
+        let pods = self.kube.list(&path, Some(&selector))?;
+        Ok(rollout::rollout(
+            live,
+            &rollout::current_pods(live, &sets, &pods),
+        ))
+    }
+
+    fn report(&self, workload: &ObjectKey, rollout: Rollout) {
+        let child = self
+            .scope
+            .workloads()
+            .find(|(key, _)| *key == workload)
+            .and_then(|(_, child)| child.cloned());
+        // The receiver outlives every watcher.
+        let _ = self.events.send(DeployEvent::Workload {
+            release: self.release.clone(),
+            child,
+            workload: workload.clone(),
+            rollout,
+        });
+    }
+}
+
+impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
+    #[implements("FR-162-AC-1", "FR-162-AC-2")]
+    fn observe(&self, workload: &ObjectKey) -> Result<WorkloadObservation, DeployError> {
+        let deadline = self.executor.now() + self.limit;
+        let mut reported = None;
+        loop {
+            self.executor.check_cancelled().map_err(|_| {
+                DeployError::new(
+                    DeployErrorCode::Interrupted,
+                    "The rollout observation was interrupted.",
+                )
+            })?;
+            let live = self.read(workload)?;
+            let restart = self.evidence(&live);
+            if restart != RestartEvidence::Complete {
+                return Ok(WorkloadObservation {
+                    restart,
+                    readiness: Readiness::Pending,
+                });
+            }
+            let rollout = self.snapshot(workload, &live)?;
+            if reported != Some(rollout) {
+                self.report(workload, rollout);
+                reported = Some(rollout);
+            }
+            let readiness = match rollout.detail {
+                RolloutDetail::Ready => Readiness::Ready,
+                RolloutDetail::Failed(_) => Readiness::Failed,
+                _ => Readiness::Pending,
+            };
+            if rollout.detail.is_final() || self.executor.now() >= deadline {
+                return Ok(WorkloadObservation { restart, readiness });
+            }
+            self.executor.pause(INTERVAL);
+        }
+    }
+
+    #[implements("FR-110-AC-3", "FR-110-AC-5")]
+    fn restart(&self, workload: &ObjectKey) -> Result<(), DeployError> {
+        let image = self
+            .image
+            .ok_or_else(|| conflict("No loaded image requires a restart."))?;
+        let patch = json!({"spec": {"template": {"metadata": {"annotations": {
+            RESTART: rollout::restart_value(self.revision, image),
+        }}}}});
+        let mut identity = None;
+        let mut result = Err(conflict("A workload changed before its restart."));
+        for _ in 0..ATTEMPTS {
+            let live = self.read(workload)?;
+            let version =
+                object_version(&live).ok_or_else(|| unavailable("A workload has no version."))?;
+            // Only the same object with the same missing restart is tried again.
+            if self.evidence(&live) != RestartEvidence::Missing
+                || *identity.get_or_insert_with(|| version.uid().to_owned()) != version.uid()
+            {
+                return result;
+            }
+            result = self
+                .kube
+                .merge(&workload.path(), patch.clone(), &version)
+                .map(drop);
+            match &result {
+                Err(error) if error.code() == DeployErrorCode::Conflict => {}
+                _ => return result,
+            }
+        }
+        result
+    }
+}

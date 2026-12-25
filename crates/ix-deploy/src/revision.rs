@@ -19,6 +19,8 @@ use crate::{DeployError, DeployErrorCode, ObjectKey, ObjectVersion, ReleaseKey};
 
 /// Label of a revision Secret that holds the applied intent.
 pub(crate) const INTENT_LABEL: &str = "ix.agent-ix.org/intent";
+/// Label of a revision Secret that holds the image identity of a source install.
+pub(crate) const IMAGE_LABEL: &str = "ix.agent-ix.org/image";
 const SECRET_TYPE: &str = "helm.sh/release.v1";
 const MAX_RELEASE: u64 = 64 * 1024 * 1024;
 
@@ -40,6 +42,8 @@ pub(crate) struct Revision {
     pub(crate) number: u64,
     pub(crate) state: RevisionState,
     pub(crate) intent: Option<Intent>,
+    /// Label form of the image identity that this revision was applied with.
+    pub(crate) image: Option<String>,
     pub(crate) version: ObjectVersion,
     pub(crate) record: Record,
 }
@@ -171,6 +175,8 @@ struct SecretLabels {
     version: String,
     #[serde(rename = "ix.agent-ix.org/intent")]
     intent: Option<String>,
+    #[serde(rename = "ix.agent-ix.org/image")]
+    image: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -216,7 +222,7 @@ fn record(release: &ReleaseKey, number: u64, secret: &Secret) -> Option<Record> 
 /// # Errors
 /// A Secret that does not decode as a revision of this release is indeterminate.
 #[implements("FR-110-AC-2")]
-pub(crate) fn observed(release: &ReleaseKey, list: &Value) -> Result<Vec<Revision>, DeployError> {
+pub(crate) fn observed(release: &ReleaseKey, list: &[Value]) -> Result<Vec<Revision>, DeployError> {
     let failure = || {
         DeployError::new(
             DeployErrorCode::Indeterminate,
@@ -224,9 +230,6 @@ pub(crate) fn observed(release: &ReleaseKey, list: &Value) -> Result<Vec<Revisio
         )
     };
     let mut revisions = list
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(failure)?
         .iter()
         .map(|item| {
             let (secret, number) = parse(release, item)?;
@@ -234,6 +237,7 @@ pub(crate) fn observed(release: &ReleaseKey, list: &Value) -> Result<Vec<Revisio
                 number,
                 state: state(&secret.metadata.labels.status)?,
                 intent: secret.metadata.labels.intent.as_deref().and_then(intent),
+                image: secret.metadata.labels.image.clone(),
                 record: record(release, number, &secret)?,
                 version: ObjectVersion::try_new(
                     secret.metadata.uid,

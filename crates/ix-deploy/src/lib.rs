@@ -12,13 +12,18 @@ mod error;
 mod gate;
 mod helm;
 mod image;
+mod kube;
+mod live;
 mod local_image;
 mod makefile;
+mod materialize;
 mod patch;
 mod plan;
 mod render;
 mod revision;
+mod rollout;
 mod source;
+mod source_image;
 mod values;
 mod workload;
 
@@ -33,14 +38,20 @@ pub use helm::{Helm, HelmUpgrade, PreviewMode};
 pub use image::{
     AdmittedChart, ImageOptions, ImagePackage, ServerPackage, plan_image, plan_server,
 };
+pub use live::{
+    DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, LiveOptions,
+    LiveParts, LiveSession,
+};
 pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
+pub use materialize::CredentialSource;
 pub use plan::{
     ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
     Plan, PreparedImage, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,
 };
 pub use render::{Content, HookDeletion, RenderMode, RenderScope};
+pub use rollout::{Rollout, RolloutDetail};
 pub use source::{SourceOptions, SourceRequest, plan_source};
 pub use values::{Values, read_values};
 pub use workload::{

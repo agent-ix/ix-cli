@@ -6,8 +6,11 @@
 mod apply;
 mod binary;
 mod images;
+mod kube;
+mod live;
 mod preview;
 mod source;
+mod synthetic_helm;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -53,6 +56,15 @@ fn planned(
     items: &[&str],
     change: impl FnOnce(&mut SourceOptions<'_>),
 ) -> Result<Plan, DeployError> {
+    planned_for("fixture-instance", root, items, change)
+}
+
+fn planned_for(
+    cluster: &str,
+    root: &Path,
+    items: &[&str],
+    change: impl FnOnce(&mut SourceOptions<'_>),
+) -> Result<Plan, DeployError> {
     let settings = BTreeMap::new();
     let mut options = SourceOptions {
         namespace: None,
@@ -67,7 +79,7 @@ fn planned(
     };
     change(&mut options);
     plan_source(SourceRequest {
-        cluster: "fixture-instance".to_owned(),
+        cluster: cluster.to_owned(),
         development_root: &root.join("dev"),
         config_root: &root.join("config"),
         names: &names(items)?,
@@ -345,6 +357,27 @@ fn kubeconfig() -> serde_json::Value {
     })
 }
 
+/// What Docker, kind and kubectl report about one synthetic cluster.
+fn cluster_reply(program: Program, args: &[&str]) -> Option<String> {
+    match (program, args) {
+        (Program::Docker, ["info", ..]) => Some("fixture-daemon".to_owned()),
+        (Program::Docker, ["inspect", ..]) => Some(
+            json!([{
+                "Id": "a".repeat(64), "Name": "/example-control-plane",
+                "Config": {"Labels": {"io.x-k8s.kind.cluster": "example"}},
+                "State": {"Running": true}, "Mounts": [],
+            }])
+            .to_string(),
+        ),
+        (Program::Kind, ["get", "clusters"]) => Some("example".to_owned()),
+        (Program::Kind, ["get", "nodes", ..]) => Some("example-control-plane".to_owned()),
+        (Program::Kind, ["get", "kubeconfig", ..]) | (Program::Kubectl, ["config", ..]) => {
+            Some(kubeconfig().to_string())
+        }
+        _ => None,
+    }
+}
+
 impl Executor for Provider {
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, ix_cluster::Error> {
         let args = request
@@ -352,23 +385,9 @@ impl Executor for Provider {
             .iter()
             .map(|arg| arg.to_str().unwrap_or_default())
             .collect::<Vec<_>>();
-        let reply = match (request.program, args.as_slice()) {
-            (Program::Helm, args) => self.helm(&request, args),
-            (Program::Docker, ["info", ..]) => Some("fixture-daemon".to_owned()),
-            (Program::Docker, ["inspect", ..]) => Some(
-                json!([{
-                    "Id": "a".repeat(64), "Name": "/example-control-plane",
-                    "Config": {"Labels": {"io.x-k8s.kind.cluster": "example"}},
-                    "State": {"Running": true}, "Mounts": [],
-                }])
-                .to_string(),
-            ),
-            (Program::Kind, ["get", "clusters"]) => Some("example".to_owned()),
-            (Program::Kind, ["get", "nodes", ..]) => Some("example-control-plane".to_owned()),
-            (Program::Kind, ["get", "kubeconfig", ..]) | (Program::Kubectl, ["config", ..]) => {
-                Some(kubeconfig().to_string())
-            }
-            _ => None,
+        let reply = match request.program {
+            Program::Helm => self.helm(&request, &args),
+            program => cluster_reply(program, &args),
         };
         // A refused provider call echoes its payload, as Helm does on a failed render.
         Ok(reply.map_or_else(

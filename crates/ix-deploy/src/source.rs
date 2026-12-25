@@ -280,6 +280,7 @@ fn release(
     )?;
     Ok(Some(DesiredRelease {
         key,
+        chart_name: metadata.name,
         chart: staged.chart,
         staging: staged.directory,
         layers,

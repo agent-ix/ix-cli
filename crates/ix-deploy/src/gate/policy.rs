@@ -7,13 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::sync::{Mutex, PoisonError};
 
-use ix_cluster::{ApiMethod, ApiReply, ApiRequest, KubernetesApi};
+use ix_cluster::{ApiMethod, ApiRequest, KubernetesApi};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
 use super::http::Request;
 use crate::error::conflict;
+use crate::kube::{delete_options, job_state, object_version, received, with_version};
 use crate::patch::{admits_patch, helm_object, same_object};
 use crate::plan::Intent;
 use crate::revision::{self, Record, Revision};
@@ -22,8 +23,6 @@ use crate::{
     ObjectVersion, ReleaseKey, RenderScope, WritePrecondition,
 };
 
-/// Longest reply that is not a watch, above the size of an `OpenAPI` document.
-const MAX_REPLY: u64 = 64 * 1024 * 1024;
 /// Seconds after which the API server ends a watch that Helm can open again.
 const WATCH_SECONDS: &str = "5";
 const STRATEGIC: &str = "application/strategic-merge-patch+json";
@@ -248,21 +247,6 @@ fn read(api: &dyn KubernetesApi, path: &str, request: &Request, watch: bool) -> 
     }
 }
 
-/// The complete reply, or nothing when it broke off or exceeds the limit.
-fn received(reply: ApiReply) -> Option<(u16, Option<String>, Vec<u8>)> {
-    let mut bytes = Vec::new();
-    reply
-        .body
-        .take(MAX_REPLY + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (u64::try_from(bytes.len()).ok()? <= MAX_REPLY).then_some((
-        reply.status,
-        reply.content_type,
-        bytes,
-    ))
-}
-
 const OUTSIDE: &str = "The write is outside the admitted effects of this release.";
 const REVISION: &str = "The revision Secret does not match the admitted release.";
 
@@ -413,7 +397,7 @@ impl<'a> Policy<'a> {
             .api
             .send(ApiRequest {
                 method,
-                path,
+                path: &managed(method, path),
                 accept: None,
                 content_type: Some(kind),
                 body: &bytes,
@@ -629,6 +613,16 @@ impl<'a> Policy<'a> {
     }
 }
 
+/// Name Helm as the field manager, as its own requests do.
+fn managed(method: ApiMethod, path: &str) -> String {
+    match method {
+        ApiMethod::Get | ApiMethod::Delete => path.to_owned(),
+        ApiMethod::Post | ApiMethod::Put | ApiMethod::Patch => {
+            format!("{path}?fieldManager=helm")
+        }
+    }
+}
+
 /// Reply to one forwarded write, with the accepted object.
 struct Forwarded {
     answer: Answer,
@@ -703,54 +697,4 @@ impl ConditionalApi for Conditional<'_, '_, '_> {
     ) -> Result<(), DeployError> {
         Err(conflict(OUTSIDE))
     }
-}
-
-/// Add the observed identity and version, which the API server compares.
-pub(crate) fn with_version(mut body: Value, version: &ObjectVersion) -> Option<Value> {
-    let metadata = body
-        .as_object_mut()?
-        .entry("metadata")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()?;
-    metadata.insert("uid".to_owned(), version.uid().into());
-    metadata.insert(
-        "resourceVersion".to_owned(),
-        version.resource_version().into(),
-    );
-    Some(body)
-}
-
-/// Deletion of exactly the observed object, with the propagation that Helm selected.
-pub(crate) fn delete_options(requested: &Value, version: &ObjectVersion) -> Value {
-    let propagation = requested
-        .get("propagationPolicy")
-        .and_then(Value::as_str)
-        .filter(|policy| *policy == "Foreground")
-        .unwrap_or("Background");
-    json!({
-        "apiVersion": "v1",
-        "kind": "DeleteOptions",
-        "propagationPolicy": propagation,
-        "preconditions": {
-            "uid": version.uid(),
-            "resourceVersion": version.resource_version(),
-        },
-    })
-}
-
-pub(crate) fn object_version(object: &Value) -> Option<ObjectVersion> {
-    let field = |name| object.pointer(name)?.as_str().map(str::to_owned);
-    ObjectVersion::try_new(field("/metadata/uid")?, field("/metadata/resourceVersion")?).ok()
-}
-
-/// Whether a Job reports the named terminal condition.
-pub(crate) fn job_state(job: &Value, state: &str) -> bool {
-    job.pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|condition| {
-            condition.get("type").and_then(Value::as_str) == Some(state)
-                && condition.get("status").and_then(Value::as_str) == Some("True")
-        })
 }

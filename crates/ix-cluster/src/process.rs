@@ -28,6 +28,8 @@ pub enum Program {
     Kubectl,
     /// Helm CLI in an invocation-owned environment.
     Helm,
+    /// Make for the build of an explicitly selected source checkout.
+    Make,
 }
 
 impl Program {
@@ -37,6 +39,7 @@ impl Program {
             Self::Kind => "kind",
             Self::Kubectl => "kubectl",
             Self::Helm => "helm",
+            Self::Make => "make",
         }
     }
 }
