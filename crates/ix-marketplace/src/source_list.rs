@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Projection of the shared plugin and module source list onto the catalog index (FR-184).
+//! Projection of the shared plugin and module source list onto the catalog index (FR-186).
 //!
 //! The list also feeds the agent plugin catalogs, so their keys are ignored here.
 
@@ -54,7 +54,7 @@ impl CatalogIndex {
     ///
     /// # Errors
     /// Returns `catalog_index_too_large` or `catalog_index_invalid` for the list or its projection.
-    #[implements("FR-184-AC-2")]
+    #[implements("FR-186-AC-2")]
     pub fn from_source_list(publisher: PublisherId, bytes: &[u8]) -> Result<Self, CatalogError> {
         if bytes.len() > MAX_INDEX_BYTES {
             return Err(index_too_large());

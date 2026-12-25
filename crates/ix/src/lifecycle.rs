@@ -406,7 +406,7 @@ pub(crate) fn confirm_install(
 }
 
 /// The release approved in advance for unattended machines.
-#[implements("FR-185-AC-2")]
+#[implements("FR-187-AC-2")]
 fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
     let Some(value) = std::env::var_os(APPROVED_RELEASE_VARIABLE) else {
         return Ok(None);
@@ -418,7 +418,7 @@ fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
 }
 
 /// Planned command roots that `PATH` already provides outside `ix`.
-#[implements("FR-185-AC-4")]
+#[implements("FR-187-AC-4")]
 fn standalone_commands(lock: &ResolutionLock, search_path: &OsStr) -> Vec<(String, PathBuf)> {
     lock.artifacts()
         .iter()

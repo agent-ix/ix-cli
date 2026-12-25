@@ -1,5 +1,5 @@
 ---
-id: FR-184
+id: FR-186
 title: "Supply the official catalog and generate it from one source list"
 type: FR
 relationships:
@@ -41,8 +41,8 @@ A change that adds or changes a published entry runs `ix module validate` and
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-184-AC-1 | A fresh root searches and installs from the `official` source bound to `agent-ix` with no registration; registering the `official` ID is refused. | Test |
-| FR-184-AC-2 | A source list yields an index with each published entry's module name, version, group, description and release, and omits entries without a release. A malformed list is refused and preserves the previous index. | Test |
+| FR-186-AC-1 | A fresh root searches and installs from the `official` source bound to `agent-ix` with no registration; registering the `official` ID is refused. | Test |
+| FR-186-AC-2 | A source list yields an index with each published entry's module name, version, group, description and release, and omits entries without a release. A malformed list is refused and preserves the previous index. | Test |
 
 ## Dependencies
 

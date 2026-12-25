@@ -14,5 +14,5 @@ description: "Marketplace catalog source, search and publication requirements."
 * [FR-085 Resolve scoped marketplace dependencies](./FR-085-resolve-marketplace-dependencies.md)
 * [FR-086 Encode and validate scoped resolution lockfiles](./FR-086-scoped-resolution-lockfiles.md)
 * [FR-116 Locate exact locked artifacts](./FR-116-locate-locked-artifacts.md)
-* [FR-184 Official catalog](./FR-184-official-catalog.md)
-* [FR-185 Starter bundle setup](./FR-185-starter-bundle.md)
+* [FR-186 Official catalog](./FR-186-official-catalog.md)
+* [FR-187 Starter bundle setup](./FR-187-starter-bundle.md)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Module standings, update planning and pins against real local catalog files (FR-184).
+//! Module standings, update planning and pins against real local catalog files (FR-188).
 
 #![allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used)]
 
@@ -185,7 +185,7 @@ fn expected(rows: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-#[trace("FR-184-AC-1")]
+#[trace("FR-188-AC-1")]
 #[test]
 fn each_active_module_has_one_standing() {
     let statuses = Fixture::new().statuses(&["beta"]);
@@ -205,7 +205,7 @@ fn each_active_module_has_one_standing() {
     );
 }
 
-#[trace("FR-184-AC-2", "FR-184-AC-4")]
+#[trace("FR-188-AC-2", "FR-188-AC-4")]
 #[test]
 fn one_lock_moves_modules_and_a_bundle_and_holds_a_pin() {
     let fixture = Fixture::new();
@@ -218,7 +218,7 @@ fn one_lock_moves_modules_and_a_bundle_and_holds_a_pin() {
     assert_eq!(update.pinned[0].module, id("beta"));
 }
 
-#[trace("FR-184-AC-2")]
+#[trace("FR-188-AC-2")]
 #[test]
 fn a_named_update_moves_only_its_own_closure() {
     let fixture = Fixture::new();
@@ -232,7 +232,7 @@ fn a_named_update_moves_only_its_own_closure() {
     );
 }
 
-#[trace("FR-184-AC-4")]
+#[trace("FR-188-AC-4")]
 #[test]
 fn pins_belong_to_one_scope_and_can_be_removed() {
     let fixture = Fixture::new();

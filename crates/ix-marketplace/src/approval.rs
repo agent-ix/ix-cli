@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! One exact release an operator approved in advance for unattended installs (FR-185).
+//! One exact release an operator approved in advance for unattended installs (FR-187).
 
 use std::str::FromStr;
 
@@ -20,7 +20,7 @@ pub struct ApprovedRelease {
 impl ApprovedRelease {
     /// Whether the lock's single requested root is exactly this release.
     #[must_use]
-    #[implements("FR-185-AC-2")]
+    #[implements("FR-187-AC-2")]
     pub fn covers(&self, lock: &ResolutionLock) -> bool {
         matches!(lock.roots(), [root] if *root == self.module)
             && lock.artifacts().iter().any(|locked| {
@@ -33,7 +33,7 @@ impl ApprovedRelease {
 impl FromStr for ApprovedRelease {
     type Err = CatalogError;
 
-    #[implements("FR-185-AC-2")]
+    #[implements("FR-187-AC-2")]
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let invalid = || {
             CatalogError::new(

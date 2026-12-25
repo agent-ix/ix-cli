@@ -1,9 +1,9 @@
 ---
-id: FR-185
+id: FR-187
 title: "Set up the starter bundle with one approval"
 type: FR
 relationships:
-  - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-184"
+  - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-186"
     type: requires
 ---
 
@@ -38,7 +38,7 @@ in.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-185-AC-1 | With bundled archives and no network, setup leaves `ix quoin --version`, `ix quire --version` and `ix flow --version` answering. | Test |
-| FR-185-AC-2 | The unattended setting approves only the exact named release; malformed values are refused. | Test |
-| FR-185-AC-3 | A removed starter module is not restored by an update, and set update and rollback act on all members together. | Test |
-| FR-185-AC-4 | A standalone `quoin` or `quire` is reported and left unchanged. | Test |
+| FR-187-AC-1 | With bundled archives and no network, setup leaves `ix quoin --version`, `ix quire --version` and `ix flow --version` answering. | Test |
+| FR-187-AC-2 | The unattended setting approves only the exact named release; malformed values are refused. | Test |
+| FR-187-AC-3 | A removed starter module is not restored by an update, and set update and rollback act on all members together. | Test |
+| FR-187-AC-4 | A standalone `quoin` or `quire` is reported and left unchanged. | Test |

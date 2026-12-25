@@ -1,5 +1,5 @@
 ---
-id: FR-184
+id: FR-188
 title: "Update installed modules"
 type: FR
 relationships:
@@ -37,12 +37,12 @@ newer catalog version and move them forward in one approved activation.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-184-AC-1 | Each active module gets one standing, and `ix modules --outdated` names each `behind` module with both versions and changes no state. | Test |
-| FR-184-AC-2 | Two modules and a bundle update after one approval in one generation, and the printed `ix rollback` command restores the earlier versions. | Test |
-| FR-184-AC-3 | A declined approval or a missing artifact leaves the earlier active set. | Test |
-| FR-184-AC-4 | A pinned module keeps its version through `ix update --modules` and is listed as pinned. | Test |
-| FR-184-AC-5 | A newer version whose manifest needs a newer host reports that reason and is not installed. | Test |
-| FR-184-AC-6 | The module notice appears only when automatic checks are active and the cached catalog has a newer version, and it causes zero source calls. | Test |
+| FR-188-AC-1 | Each active module gets one standing, and `ix modules --outdated` names each `behind` module with both versions and changes no state. | Test |
+| FR-188-AC-2 | Two modules and a bundle update after one approval in one generation, and the printed `ix rollback` command restores the earlier versions. | Test |
+| FR-188-AC-3 | A declined approval or a missing artifact leaves the earlier active set. | Test |
+| FR-188-AC-4 | A pinned module keeps its version through `ix update --modules` and is listed as pinned. | Test |
+| FR-188-AC-5 | A newer version whose manifest needs a newer host reports that reason and is not installed. | Test |
+| FR-188-AC-6 | The module notice appears only when automatic checks are active and the cached catalog has a newer version, and it causes zero source calls. | Test |
 
 ## Dependencies
 

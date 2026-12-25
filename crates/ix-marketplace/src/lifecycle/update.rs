@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Which installed modules are behind their catalog, and the one lock that moves them (FR-184).
+//! Which installed modules are behind their catalog, and the one lock that moves them (FR-188).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -106,7 +106,7 @@ pub type Resolve<'a> =
 ///
 /// # Errors
 /// Returns a catalog failure other than the source not listing a module.
-#[implements("FR-184-AC-1", "FR-184-AC-4")]
+#[implements("FR-188-AC-1", "FR-188-AC-4")]
 pub fn standings(
     rows: &[ModuleListing],
     pins: &BTreeSet<ModuleId>,
@@ -180,7 +180,7 @@ fn request(installed: &ArtifactIdentity, operator: &str) -> Result<ModuleRequest
 ///
 /// # Errors
 /// Returns a resolution failure, which leaves every module in place.
-#[implements("FR-184-AC-2", "FR-184-AC-4")]
+#[implements("FR-188-AC-2", "FR-188-AC-4")]
 pub fn plan_update(
     statuses: &[ModuleStatus],
     selection: &UpdateSelection,
@@ -307,7 +307,7 @@ impl ModulePins {
     ///
     /// # Errors
     /// Returns a state or storage error and leaves the earlier file.
-    #[implements("FR-184-AC-4")]
+    #[implements("FR-188-AC-4")]
     pub fn set(&self, module: ModuleId, pinned: bool) -> Result<(), LifecycleError> {
         let mut all = self.all()?;
         let pins = all.entry(self.scope.clone()).or_default();

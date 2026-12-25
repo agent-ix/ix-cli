@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Listing, pinning and updating of installed modules (FR-184).
+//! Listing, pinning and updating of installed modules (FR-188).
 
 use std::fmt::{self, Write as _};
 use std::io::Write;
@@ -140,7 +140,7 @@ fn resolve(
 }
 
 /// List the modules that are behind or pinned, changing nothing.
-#[implements("FR-184-AC-1", "FR-184-AC-4")]
+#[implements("FR-188-AC-1", "FR-188-AC-4")]
 pub(crate) fn outdated(
     args: &ArgMatches,
     fetcher: Fetcher,
@@ -203,7 +203,7 @@ fn listing(statuses: &[ModuleStatus]) -> String {
 }
 
 /// Keep or release one active module.
-#[implements("FR-184-AC-4")]
+#[implements("FR-188-AC-4")]
 pub(crate) fn pin(
     args: &ArgMatches,
     pinned: bool,
@@ -250,7 +250,7 @@ const fn not_installed() -> LifecycleError {
 }
 
 /// Present the whole update, ask once and publish one activation.
-#[implements("FR-184-AC-2", "FR-184-AC-3", "FR-184-AC-5")]
+#[implements("FR-188-AC-2", "FR-188-AC-3", "FR-188-AC-5")]
 pub(crate) fn update(
     args: &ArgMatches,
     fetcher: Fetcher,
@@ -363,7 +363,7 @@ fn heading(update: &ModuleUpdate) -> String {
 }
 
 /// Count the user modules behind the cached catalog, contacting no source.
-#[implements("FR-184-AC-6")]
+#[implements("FR-188-AC-6")]
 pub(crate) fn cached_behind(roots: &ConfigRoots, fetcher: Fetcher) -> Option<usize> {
     if !roots.user().is_dir() {
         return None;
