@@ -11,9 +11,11 @@ publish = false
 [dependencies]
 aws-lc-rs = { version = "1.20.0", default-features = false }
 flate2 = "1.1.11"
+hex = "0.4.3"
 ix-cluster = { path = "../ix-cluster" }
 ix-discovery = { path = "../ix-discovery" }
 ix-marketplace = { path = "../ix-marketplace" }
+ix-module.workspace = true
 ix-secrets = { path = "../ix-secrets" }
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 semver = "1.0.28"
@@ -23,6 +25,9 @@ tar = "0.4.46"
 tempfile = "3.27.0"
 thiserror = "2.0.20"
 yaml_serde = "0.10.7"
+
+[dev-dependencies]
+sha2 = "0.11.3"
 
 [lints]
 workspace = true

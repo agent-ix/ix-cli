@@ -138,6 +138,26 @@ pub(crate) fn project_directory<'a>(
         ))
 }
 
+/// Returns the selected scope of an operation that uses an installed module.
+pub(crate) fn installed_scope(
+    args: &ArgMatches,
+    roots: &ConfigRoots,
+) -> Result<InstallScope, HostError> {
+    let project = project_directory(args, roots)?;
+    let state = roots.user();
+    if !state.is_dir() {
+        return Err(LifecycleError::new(
+            LifecycleCode::ReceiptMissing,
+            "The module is not installed in the selected scope.",
+        )
+        .into());
+    }
+    Ok(match project {
+        Some(project) => InstallScope::project(state, project),
+        None => InstallScope::user(state),
+    }?)
+}
+
 /// Run an operation that requires canonical admission.
 fn change(
     path: &[&str],

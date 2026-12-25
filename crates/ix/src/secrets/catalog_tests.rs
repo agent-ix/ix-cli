@@ -32,6 +32,7 @@ use super::*;
 use crate::Terminal;
 use crate::dispatch::BaseDistribution;
 use crate::module_tests::package;
+use crate::telemetry::Telemetry;
 
 #[path = "../../tests/support/credential_pty.rs"]
 mod credential_pty;
@@ -589,12 +590,14 @@ fn assembled_catalog_fixture_driver() {
     let base = BaseDistribution::with_catalog_fixture(&args, || {
         NativeFetcher::with_root_certificate(TLS_CA)
     });
-    let exit = crate::execute(
+    let exit = crate::execute_with_telemetry(
         &args,
         &base,
         &mut stdout.lock(),
         &mut stderr.lock(),
         &terminal,
+        // The parent reads the record, so a loaded host must not end the delivery early.
+        &Telemetry::process_within(Duration::from_secs(60)),
     );
     let outcome = [
         Outcome::Ok,

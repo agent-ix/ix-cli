@@ -224,7 +224,7 @@ pub(crate) fn parse(
     scope: &Namespace,
 ) -> Result<Vec<SecretContract>, DeployError> {
     let failure = || invalid("A chart Secret contract is malformed.");
-    let parsed: File = yaml_serde::from_slice(bytes).map_err(|_| failure())?;
+    let parsed: File = crate::values::decode(bytes).ok_or_else(failure)?;
     let mut seen = BTreeSet::new();
     parsed
         .secrets

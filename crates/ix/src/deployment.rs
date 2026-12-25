@@ -14,14 +14,17 @@ use clap::ArgMatches;
 use ix_cluster::{Cluster, SystemExecutor, Target};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
-    Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, Plan, Preview,
-    PreviewMode, ReleaseName, SourceOptions, SourceRequest, plan_image, plan_source, read_values,
+    Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, ModuleServers, Plan,
+    Preview, PreviewMode, ReleaseName, SourceOptions, SourceRequest, Values, plan_image,
+    plan_source, read_values,
 };
 use ix_discovery::{
     Chart, ChartCache, ChartPackages, ChartRepository, ChartSource, ChartTag, DeployableRole,
     DiscoveryError, DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization, Namespace,
     PublicChartSource, StoredChart,
 };
+use ix_marketplace::lifecycle::{ArtifactLimits, AuthorityStore, Installer, LocalArtifacts};
+use ix_marketplace::{ContributionKey, ContributionKind, ModuleId};
 use ix_trace_rs::implements;
 
 use crate::cluster::Ambient;
@@ -42,7 +45,8 @@ pub(crate) fn run(
         .map_err(|_| invalid("Invalid requested deployment namespace."))?;
     let names = collected(args, "services");
     let from_source = args.get_flag("from-source") || args.get_flag("src");
-    let all = names.is_empty() || names.iter().any(|name| name == "all");
+    let module = module_selection(args)?;
+    let all = module.is_none() && (names.is_empty() || names.iter().any(|name| name == "all"));
     if all && !from_source {
         return Err(invalid(
             "Image deployment requires explicitly named releases. 'all' requires --from-source.",
@@ -61,7 +65,15 @@ pub(crate) fn run(
     let executor = SystemExecutor::process()?;
     let cluster = Cluster::connect(&executor, target, ambient.environment())?;
     let bound = cluster.deployment_context()?;
-    let plan = if from_source {
+    let plan = if let Some((module, contribution)) = module {
+        inputs.module_plan(
+            args,
+            bound.identity().to_string(),
+            &module,
+            &contribution,
+            namespace,
+        )?
+    } else if from_source {
         inputs.source_plan(args, bound.identity().to_string(), &names, namespace)?
     } else {
         inputs.image_plan(args, bound.identity().to_string(), &names, namespace)?
@@ -248,6 +260,82 @@ impl Inputs {
             },
         )
     }
+
+    /// Plan the servers of an installed profile or bundle from its pinned receipts.
+    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
+    fn module_plan(
+        &self,
+        args: &ArgMatches,
+        cluster: String,
+        module: &ModuleId,
+        contribution: &ContributionKey,
+        namespace: Option<Namespace>,
+    ) -> Result<Plan, HostError> {
+        let scope = crate::lifecycle::installed_scope(args, &self.roots)?;
+        let artifacts = LocalArtifacts::new(&[]);
+        let authority = AuthorityStore::new(&scope);
+        let admission = crate::installed::admission()?;
+        let reservations = crate::routes::reserved_roots();
+        let installer = Installer::new(
+            scope,
+            &artifacts,
+            &authority,
+            Some(&admission),
+            &reservations,
+            ArtifactLimits::default(),
+        )?;
+        let servers = ModuleServers::select(&installer, module, contribution)?;
+        let mut sites = BTreeMap::new();
+        for name in servers.names() {
+            if let Some(site) = site_values(&self.roots, name)? {
+                sites.insert(name.clone(), site);
+            }
+        }
+        Ok(servers.plan(
+            &installer,
+            cluster,
+            &sites,
+            &|metadata| self.tags.matches(&metadata.tags),
+            &ImageOptions {
+                namespace,
+                image_tag: args.get_one::<String>("tag").map(String::as_str),
+                settings: &self.settings,
+                auth_audience: self.auth_audience.as_deref(),
+                excluded_children: &BTreeSet::new(),
+                advertised_versions: &BTreeMap::new(),
+            },
+        )?)
+    }
+}
+
+/// Read the explicit profile or bundle option.
+#[implements("FR-181-AC-4")]
+fn module_selection(args: &ArgMatches) -> Result<Option<(ModuleId, ContributionKey)>, HostError> {
+    for (option, kind) in [
+        ("profile", ContributionKind::Profile),
+        ("bundle", ContributionKind::Bundle),
+    ] {
+        if let Some(selector) = args.get_one::<String>(option) {
+            return ContributionKey::qualified(kind, selector).map(Some).ok_or(
+                HostError::InvalidInvocation(
+                    "A profile or bundle is written as `<publisher>/<module>:<name>`.",
+                ),
+            );
+        }
+    }
+    Ok(None)
+}
+
+/// Read the operator's optional values for one release.
+fn site_values(
+    roots: &ConfigRoots,
+    name: &ReleaseName,
+) -> Result<Option<(PathBuf, Values)>, DeployError> {
+    let path = roots
+        .user()
+        .join("values.d")
+        .join(format!("{}.yaml", name.as_str()));
+    Ok(read_values(&path)?.map(|values| (path, values)))
 }
 
 fn collected(args: &ArgMatches, name: &str) -> Vec<String> {
@@ -369,11 +457,7 @@ fn plan_images(
             Selection::Public(_, repository) => repository.name(),
             Selection::Cataloged(chart) => chart.pin.repository.name(),
         };
-        let path = roots
-            .user()
-            .join("values.d")
-            .join(format!("{}.yaml", ReleaseName::try_new(release)?.as_str()));
-        let site = read_values(&path)?.map(|values| (path, values));
+        let site = site_values(roots, &ReleaseName::try_new(release)?)?;
         selections.push((selection, site));
     }
     let store = ChartPackages::new(cache.join("charts"));

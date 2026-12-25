@@ -88,11 +88,26 @@ type InjectedExporter =
 #[derive(Clone)]
 enum Factory {
     Local,
+    /// The local exporter with a delivery budget that a loaded test host can meet.
+    #[cfg(all(test, target_os = "linux"))]
+    LocalWithin(Duration),
     #[cfg(all(test, target_os = "linux"))]
     Injected(InjectedExporter),
 }
 
 impl Factory {
+    /// Opens the delivery window at the final outcome of the command.
+    fn window(&self) -> Window {
+        let started = Instant::now();
+        match self {
+            Self::Local => Window::opening_at(started),
+            #[cfg(all(test, target_os = "linux"))]
+            Self::LocalWithin(budget) => Window::until(started + *budget),
+            #[cfg(all(test, target_os = "linux"))]
+            Self::Injected(_) => Window::opening_at(started),
+        }
+    }
+
     fn initialize(
         self,
         root: Option<PathBuf>,
@@ -100,6 +115,8 @@ impl Factory {
     ) -> Result<Box<dyn Exporter>, ExportError> {
         match self {
             Self::Local => local::exporter(root, window),
+            #[cfg(all(test, target_os = "linux"))]
+            Self::LocalWithin(_) => local::exporter(root, window),
             #[cfg(all(test, target_os = "linux"))]
             Self::Injected(create) => create(window),
         }
@@ -116,6 +133,15 @@ impl Telemetry<'_> {
         Self {
             environment: &crate::config::process_env,
             factory: Factory::Local,
+        }
+    }
+
+    /// The process telemetry for a fixture that reads the delivered record.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn process_within(budget: Duration) -> Self {
+        Self {
+            factory: Factory::LocalWithin(budget),
+            ..Self::process()
         }
     }
 
@@ -174,7 +200,8 @@ impl Invocation {
         "FR-051-AC-5"
     )]
     pub(super) fn finish(self, exit: ExitCode) {
-        let _ = self.finish_within(&Window::opening_at(Instant::now()), exit);
+        let window = self.factory.window();
+        let _ = self.finish_within(&window, exit);
     }
 
     /// Returns the worker's disposition if it arrives before the window expires.

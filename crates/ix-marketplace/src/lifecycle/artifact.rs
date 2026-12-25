@@ -312,7 +312,7 @@ impl Stage {
     }
 }
 
-fn validate_member(name: &str) -> Result<()> {
+pub(super) fn validate_member(name: &str) -> Result<()> {
     if name.len() > 1024
         || name.split('/').count() > 64
         || !name.split('/').all(|part| {

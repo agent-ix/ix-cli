@@ -38,6 +38,8 @@ and shall inspect only that copy. The checks run in this order.
 4. The declared contributions convert to the
    [catalog's contribution declarations](../catalog/FR-084-catalog-release-metadata.md).
    A module without a contribution returns `catalog_index_invalid`.
+5. A [deployment definition](../modules/FR-180-module-deployment-definitions.md)
+   is valid for the manifest.
 
 A module directory that contains `.git` at its root returns
 `version_control_present`, because every file in the directory becomes part of

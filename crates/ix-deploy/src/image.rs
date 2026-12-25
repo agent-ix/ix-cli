@@ -11,8 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use aws_lc_rs::digest::{SHA256, digest};
 use flate2::read::GzDecoder;
 use ix_discovery::{
-    Chart, ChartArtifact, ChartTag, DeployableOrigin, DeployableRole, DeploymentMetadata,
-    Namespace, PinnedServer,
+    Chart, ChartAnnotations, ChartArtifact, ChartTag, DeployableOrigin, DeployableRole,
+    DeploymentMetadata, Namespace, PinnedServer,
 };
 use ix_marketplace::{ArtifactDigest, ArtifactIdentity, ContributionRef};
 use ix_trace_rs::implements;
@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use crate::error::{conflict, invalid, unavailable};
 use crate::plan::SourceBuild;
-use crate::values::{MAX_INPUT, read_bounded};
+use crate::values::{MAX_INPUT, decode, read_bounded};
 use crate::{
     ChildPreview, DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, RenderScope, Values,
 };
@@ -46,7 +46,7 @@ pub struct AdmittedChart<'a> {
     pub artifact: &'a ArtifactIdentity,
     /// Server contribution that declares the chart.
     pub contribution: &'a ContributionRef,
-    /// Digest of the chart archive recorded in the admitted definition.
+    /// Digest of the chart archive that the host read from the admitted artifact.
     pub digest: &'a ArtifactDigest,
     /// Local chart archive extracted from the admitted artifact.
     pub archive: &'a Path,
@@ -58,6 +58,8 @@ pub struct ServerPackage<'a, L> {
     pub server: PinnedServer<L>,
     /// Definition from the admitted artifact, when it supplies one.
     pub chart: Option<AdmittedChart<'a>>,
+    /// Contributed values applied above chart defaults and below the operator's.
+    pub defaults: Option<Values>,
     /// Operator-owned values captured before artifact access, when present.
     pub site: Option<(PathBuf, Values)>,
 }
@@ -84,6 +86,7 @@ struct Metadata {
     version: Option<String>,
     #[serde(default)]
     dependencies: Vec<Subchart>,
+    annotations: Option<yaml_serde::Value>,
 }
 
 #[derive(Deserialize)]
@@ -120,12 +123,15 @@ pub(crate) struct PendingImage {
 
 impl PendingImage {
     /// Keep only the child rows and credential contracts of rendered children.
-    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2")]
+    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2", "FR-181-AC-7")]
     pub(crate) fn bind(
         self,
         release: &mut DesiredRelease,
         rendered: &RenderScope,
     ) -> Result<(), DeployError> {
+        if release.authority.is_some() && rendered.registry_named() {
+            return Err(ungranted(&release.key));
+        }
         let children = rendered.children();
         if children
             .iter()
@@ -161,6 +167,21 @@ impl PendingImage {
                 &release.key,
                 &release.workload_namespace,
             )?);
+        }
+        Ok(())
+    }
+
+    /// Refuse every declared Secret, because a module artifact grants no credential source.
+    #[implements("FR-181-AC-7")]
+    fn refuse_credentials(
+        &self,
+        key: &ReleaseKey,
+        namespace: &Namespace,
+    ) -> Result<(), DeployError> {
+        for contract in &self.contracts {
+            if !crate::credentials::parse(&contract.bytes, key, namespace)?.is_empty() {
+                return Err(ungranted(key));
+            }
         }
         Ok(())
     }
@@ -233,6 +254,22 @@ pub fn plan_server<L: 'static>(
     package: ServerPackage<'_, L>,
     options: &ImageOptions<'_>,
 ) -> Result<Plan, DeployError> {
+    Plan::new(cluster, vec![server_release(package, options)?])
+}
+
+fn ungranted(release: &ReleaseKey) -> DeployError {
+    unavailable(format!(
+        "The module chart of {} needs a deployment credential, and no operator grant covers it.",
+        release.name().as_str()
+    ))
+}
+
+/// Prepare one marketplace release that owns its exact handoff.
+#[implements("FR-105-AC-1", "FR-181-AC-3")]
+pub(crate) fn server_release<L: 'static>(
+    package: ServerPackage<'_, L>,
+    options: &ImageOptions<'_>,
+) -> Result<DesiredRelease, DeployError> {
     let deployable = package.server.deployable();
     let DeployableOrigin::Marketplace {
         artifact,
@@ -252,7 +289,7 @@ pub fn plan_server<L: 'static>(
     }
     let bytes = read_bounded(chart.archive)
         .map_err(|_| unavailable("The admitted chart archive is unavailable locally."))?;
-    if !matches_digest(&bytes, chart.digest) {
+    if chart_digest(&bytes)? != *chart.digest {
         return Err(conflict(
             "The chart archive does not match its admitted definition.",
         ));
@@ -274,8 +311,12 @@ pub fn plan_server<L: 'static>(
         package.site,
         options,
     )?;
+    if let Some(pending) = &release.pending_image {
+        pending.refuse_credentials(&release.key, &release.workload_namespace)?;
+    }
+    release.layers.splice(..0, package.defaults);
     release.authority = Some(Box::new(package.server));
-    Plan::new(cluster, vec![release])
+    Ok(release)
 }
 
 /// Chart bytes that already matched their selected identity.
@@ -436,15 +477,24 @@ fn service_settings(name: &ReleaseName, options: &ImageOptions<'_>) -> BTreeMap<
     settings
 }
 
-fn matches_digest(bytes: &[u8], expected: &ArtifactDigest) -> bool {
-    use std::fmt::Write as _;
-    let mut actual = String::from("sha256:");
-    for byte in digest(&SHA256, bytes).as_ref() {
-        if write!(&mut actual, "{byte:02x}").is_err() {
-            return false;
-        }
-    }
-    actual == expected.as_str()
+/// Identity of the exact chart archive bytes.
+pub(crate) fn chart_digest(bytes: &[u8]) -> Result<ArtifactDigest, DeployError> {
+    let digest = hex::encode(digest(&SHA256, bytes));
+    ArtifactDigest::try_new(&format!("sha256:{digest}"))
+        .map_err(|_| invalid("The chart archive has no valid digest."))
+}
+
+/// Deployment metadata that a packaged chart declares through its annotations.
+#[implements("FR-181-AC-4")]
+pub(crate) fn declared_metadata(bytes: &[u8]) -> Result<DeploymentMetadata, DeployError> {
+    inspect(bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?
+        .metadata
+        .annotations
+        .and_then(|value| yaml_serde::from_value::<ChartAnnotations>(value).ok())
+        .and_then(|annotations| annotations.metadata().ok().flatten())
+        .ok_or_else(|| {
+            invalid("The packaged chart declares no valid deployable role and namespace.")
+        })
 }
 
 /// Name and version that a packaged chart declares for itself.
@@ -521,9 +571,9 @@ fn inspect(
             }
         } else if matches!(file, ["Chart.yaml"]) {
             match parents.as_slice() {
-                [] => metadata = Some(yaml_serde::from_slice(&raw).map_err(|_| failure())?),
+                [] => metadata = Some(decode(&raw).ok_or_else(failure)?),
                 [directory] => {
-                    let child: Metadata = yaml_serde::from_slice(&raw).map_err(|_| failure())?;
+                    let child: Metadata = decode(&raw).ok_or_else(failure)?;
                     directories.insert((*directory).to_owned(), child.name);
                 }
                 _ => (),

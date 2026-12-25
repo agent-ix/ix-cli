@@ -30,20 +30,17 @@ pub struct ElementSelector {
 /// # Errors
 /// Returns `element_name_invalid` for other text.
 pub fn element_selector(selector: &str) -> Result<ElementSelector, ElementError> {
-    let parse = || {
-        let (module, element) = selector.split_once(':')?;
-        let (publisher, name) = module.split_once('/')?;
-        Some(ElementSelector {
-            module: ModuleId::try_new(publisher, name).ok()?,
-            element: ContributionName::try_new(element).ok()?,
+    ContributionKey::qualified(ContributionKind::Element, selector)
+        .map(|(module, key)| ElementSelector {
+            module,
+            element: key.name,
         })
-    };
-    parse().ok_or_else(|| {
-        ElementError::new(
-            ElementErrorCode::NameInvalid,
-            "A marketplace element is written as '<publisher>/<module>:<element>'.",
-        )
-    })
+        .ok_or_else(|| {
+            ElementError::new(
+                ElementErrorCode::NameInvalid,
+                "A marketplace element is written as '<publisher>/<module>:<element>'.",
+            )
+        })
 }
 
 /// An element read under one exact receipt and activation.

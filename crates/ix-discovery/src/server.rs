@@ -24,6 +24,34 @@ pub struct ActiveServer<L> {
     pub lease: L,
 }
 
+impl<L> ActiveServer<L> {
+    /// Normalizes the handoff for planning and keeps its exact lease.
+    ///
+    /// # Errors
+    /// Refuses a contribution that is not a server of the active artifact.
+    pub fn pin(self) -> Result<PinnedServer<L>, DiscoveryError> {
+        if ContributionKind::from(self.contribution.kind) != ContributionKind::Server
+            || self.contribution.module != self.artifact.module
+        {
+            return Err(DiscoveryError::new(
+                DiscoveryErrorCode::ActivationMismatch,
+                "the active contribution is not a server of its artifact",
+            ));
+        }
+        Ok(PinnedServer {
+            deployable: Deployable {
+                origin: DeployableOrigin::Marketplace {
+                    artifact: self.artifact,
+                    contribution: self.contribution,
+                    scope: self.scope,
+                },
+                metadata: self.metadata,
+            },
+            lease: self.lease,
+        })
+    }
+}
+
 /// Host-owned port for obtaining an admitted server and current receipt lease.
 pub trait ActivatedServerProvider {
     /// Host receipt lease type. This layer treats it as opaque.
@@ -89,15 +117,5 @@ pub fn pin_active_server<P: ActivatedServerProvider>(
             "the active marketplace server does not match the selected offer and scope",
         ));
     }
-    Ok(PinnedServer {
-        deployable: Deployable {
-            origin: DeployableOrigin::Marketplace {
-                artifact: active.artifact,
-                contribution: active.contribution,
-                scope: active.scope,
-            },
-            metadata: active.metadata,
-        },
-        lease: active.lease,
-    })
+    active.pin()
 }

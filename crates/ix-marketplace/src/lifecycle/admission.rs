@@ -14,6 +14,7 @@ use ix_module::protocol::PROTOCOL_VERSION;
 use ix_trace_rs::implements;
 use semver::Version;
 
+use super::deployment::DeploymentDefinition;
 use super::engine::LinkCandidate;
 use super::model::{
     Admission, AdmissionContext, Admitted, LifecycleCause, LifecycleCode, LifecycleError, Result,
@@ -156,7 +157,7 @@ impl CanonicalAdmission {
 impl Admission for CanonicalAdmission {
     type Manifest = ModuleManifest;
 
-    #[implements("FR-061-AC-5")]
+    #[implements("FR-061-AC-5", "FR-180-AC-4")]
     fn admit(
         &self,
         context: AdmissionContext<'_>,
@@ -166,6 +167,7 @@ impl Admission for CanonicalAdmission {
         let admitted = self.module(context.reserved_roots, identity, sealed)?;
         let manifest = admitted.manifest().clone();
         let contributions = contributions(&manifest)?;
+        DeploymentDefinition::read(sealed, &manifest)?;
         Ok(Admitted {
             manifest,
             contributions,
