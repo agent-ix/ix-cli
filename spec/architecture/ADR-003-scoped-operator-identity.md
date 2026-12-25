@@ -36,7 +36,9 @@ Three Kubernetes facts constrain the transport:
 
 ## Consequences
 
-The identity, auth-service and auth repositories must implement and release their halves before a live scoped route works. Until then the Rust host keeps its typed refusal. Its fixture tests can proceed against the contract.
+The identity, auth-service and auth repositories must implement and release their halves before a live scoped route works. Until then the Rust host keeps its typed refusal. Its fixture tests can proceed against the contract. AGE-2369 stays open for that host work.
+
+Once the host checks the exact profile, `ix local auth kubeconfig issue` refuses every chart that does not carry it. That includes every chart published before the contract. The first compatible `auth` release therefore ships before the host check.
 
 The operator kubeconfig stops being sufficient for `reset-admin`. Recovery uses the elevated context instead.
 

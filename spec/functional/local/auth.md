@@ -73,7 +73,8 @@ If anything in this file disagrees with the auth or identity specs, the auth/ide
 > **Note — Rust transport.** The Rust host sends non-administrator routes through
 > the same kubeconfig-gated Service proxy. It uses the grant and header in
 > [FR-151](./FR-151-exchange-scoped-operator-grant.md) and [FR-152](./FR-152-admit-scoped-identity-provider.md). Administrator reset needs an elevated
-> kubeconfig under [FR-150](./FR-150-verify-operator-kubernetes-profile.md).
+> kubeconfig under [FR-150](./FR-150-verify-operator-kubernetes-profile.md). For the Rust host, FR-150 decides which
+> principal may run each route, ahead of the upstream lifecycle text.
 
 ## Hard rule (security invariant)
 

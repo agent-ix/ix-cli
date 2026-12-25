@@ -60,17 +60,27 @@ ix local auth kubeconfig rotate [--reissue --output <path>] [--force]
 1. **Confirm intent.** If stdin is a TTY and `--force` is not set, prompt
    `This will invalidate ALL outstanding ix-local scoped kubeconfigs. Proceed? [y/N]`.
    Declining the prompt SHALL exit 0 with no Kubernetes-side mutation.
-2. **Replace the ServiceAccount.** Read the ServiceAccount and the Secret and
-   keep their names, labels and annotations. Delete the ServiceAccount with its
-   observed UID as a precondition. Kubernetes then removes the Secret. Create
-   the ServiceAccount again under the same name.
-3. **Create the Secret.** Create `system/ix-cli-admin-token` with type
-   `kubernetes.io/service-account-token` and the retained metadata. Wait up to 30
-   seconds for the token controller to fill in a token that differs from the
-   old one.
-4. **(Optional) Reissue.** If `--reissue` was supplied, invoke the
+2. **Delete the ServiceAccount.** Read the ServiceAccount and the Secret. Keep
+   the ServiceAccount's labels, annotations, `imagePullSecrets` and
+   `automountServiceAccountToken`. Keep the Secret's labels and annotations
+   except every key with the prefix `kubernetes.io/`, because the token
+   controller writes those for the old account. Delete the ServiceAccount with
+   its observed UID as a precondition.
+3. **Wait for the old Secret to go.** The token controller removes it
+   asynchronously. Wait up to 30 seconds until the API reports it absent.
+4. **Create the replacements.** Create the ServiceAccount under the same name.
+   Then create `system/ix-cli-admin-token` with type
+   `kubernetes.io/service-account-token`, the kept metadata and the annotation
+   `kubernetes.io/service-account.name: ix-cli-admin`. The request omits
+   `kubernetes.io/service-account.uid`. With the old UID there, the controller
+   deletes the new Secret. Wait up to 30 seconds for the controller to fill in a
+   token.
+5. **(Optional) Reissue.** If `--reissue` was supplied, invoke the
    [FR-044](./FR-044-auth-kubeconfig-issue.md) emission path with `--output` and (implicitly) `--force` so the
    freshly-rotated kubeconfig overwrites the stale file at the same path.
+
+If the Secret is already absent at the start, the command uses the
+ServiceAccount's labels and annotations for the new Secret and continues.
 
 The decoded token value SHALL NOT appear in stdout, stderr, logs, or any
 other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfig-issue.md).
@@ -81,6 +91,8 @@ other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfi
 |---|---|---|
 | `identity_not_found` | The ServiceAccount is missing before rotation | "The operator ServiceAccount was never provisioned or a rotation was interrupted. Redeploy the auth release to restore it." |
 | `rotation_forbidden` | Caller cannot replace the ServiceAccount and the Secret | "Caller cannot replace `system/ix-cli-admin`. Re-run from an elevated kubeconfig." |
+| `removal_timeout` | The old Secret is still present 30s after the ServiceAccount deletion | "The old token Secret was not removed within 30s. Earlier kubeconfigs are already invalid. Redeploy the auth release to restore the operator ServiceAccount." |
+| `rotation_conflict` | Another writer created the ServiceAccount or the Secret first | "Another process created `system/ix-cli-admin` or its Secret during rotation. Earlier kubeconfigs are already invalid. Check for a running deployment, then rotate again." |
 | `recreate_timeout` | No new token within 30s of creating the Secret | "The token controller did not fill the new Secret within 30s. Earlier kubeconfigs are already invalid. Check `kubectl describe sa -n system ix-cli-admin` and the controller-manager logs." |
 | `reissue_failed` | `--reissue` was set and the [FR-044](./FR-044-auth-kubeconfig-issue.md) emission step failed | Propagates the [FR-044](./FR-044-auth-kubeconfig-issue.md) error envelope; the rotation itself has already succeeded at this point, so the caller MUST treat all outstanding scoped kubeconfigs as invalid even on this error. |
 
@@ -119,6 +131,10 @@ other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfi
 | FR-045-AC-7 | When `--reissue` is passed without `--output`, the command SHALL reject with exit code 2 and message `--reissue requires --output <path>`. No Secret deletion SHALL occur. | Unit test |
 | FR-045-AC-8 | The command creates the Secret itself, and it holds a token within 30s | Integration test (kind cluster) |
 | FR-045-AC-9 | The token value in the new Secret differs from the pre-rotation value | Integration test (kind cluster) |
+| FR-045-AC-10 | The create request for the new Secret names `ix-cli-admin` in `kubernetes.io/service-account.name` and carries no other `kubernetes.io/` key from the old Secret. Its remaining labels and annotations equal the old ones. On a real cluster the filled Secret is still present 60s later, with the new account's UID | Unit test and integration test (kind cluster) |
+| FR-045-AC-11 | While a fixture still returns the old Secret, the command sends no create request. If the Secret stays for 30s, the command exits non-zero with `removal_timeout` | Unit test |
+| FR-045-AC-12 | An `AlreadyExists` reply to either create request exits non-zero with `rotation_conflict` and leaves the other writer's object unchanged | Unit test |
+| FR-045-AC-13 | With the Secret absent before rotation, the command completes and creates it with the ServiceAccount's labels and annotations | Unit test |
 
 ## Sequence
 
@@ -133,7 +149,11 @@ sequenceDiagram
     Op->>CLI: ix local auth kubeconfig rotate --force --reissue --output ~/.kube/ix-local.yaml
     CLI->>K8s: read ServiceAccount and Secret metadata
     CLI->>K8s: delete ServiceAccount with UID precondition
-    CLI->>K8s: create ServiceAccount and typed token Secret
+    SAC->>K8s: remove the old Secret
+    loop until absent or 30s
+        CLI->>K8s: read the Secret
+    end
+    CLI->>K8s: create ServiceAccount, then typed token Secret
     SAC->>K8s: fill the Secret with a token for the new UID
     loop until token present or 30s
         CLI->>K8s: read the Secret

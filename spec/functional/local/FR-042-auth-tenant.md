@@ -25,6 +25,10 @@ endpoints so operators can manage tenant membership from the CLI. Every
 verb first resolves email → user_id via identity [FR-036](ix://agent-ix/identity/FR-036)
 (`POST /internal/users/lookup`), then issues the relevant [FR-033](ix://agent-ix/identity/FR-033) HTTP verb.
 
+The lookup rule above and the paths below describe the npm baseline. The Rust host
+sends the requests in [FR-152](./FR-152-admit-scoped-identity-provider.md) instead. Its `add` names the user by
+email or username and makes no lookup.
+
 | Subcommand | Verb | Path |
 |---|---|---|
 | (resolve) | POST | `/internal/users/lookup` ([FR-036](ix://agent-ix/identity/FR-036)) |
@@ -55,8 +59,8 @@ membership reads or mutations. [FR-095](./FR-095-bind-local-identity-authority.m
 |---|---|---|
 | FR-042-AC-1 | `list` resolves the user then GETs memberships and renders one Item per authorized row. Rust receives no out-of-scope rows. | Unit test |
 | FR-042-AC-2 | `list` reports "no user matched" when the [FR-036](./FR-036-cluster-stop-start.md) lookup returns 404 `user_not_found`. | Unit test |
-| FR-042-AC-9 | The resolver uses the lookup operation. Input containing `@` is sent as `{email}`, and username input is sent as `{username}`. Rust binds the lookup to its tenant grant. | Unit test |
-| FR-042-AC-3 | `add` POSTs `{tenant_id, role, is_default}` and renders the response. | Unit test |
+| FR-042-AC-9 | The resolver uses the lookup operation. Input containing `@` is sent as `{email}`, and username input is sent as `{username}`. Rust `add` sends the same selector in its own request. For the other verbs, Rust binds the lookup to its tenant grant. | Unit test |
+| FR-042-AC-3 | `add` POSTs `{tenant_id, role, is_default}` and renders the response. The Rust body also carries the user selector. | Unit test |
 | FR-042-AC-4 | `add` 409 `membership_exists` surfaces "already exists". | Unit test |
 | FR-042-AC-5 | `add` 403 `cross_tenant_admin_forbidden` surfaces an admin-authorization message. | Unit test |
 | FR-042-AC-6 | `set-default` PATCHes `{is_default: true}` and renders the result. | Unit test |
