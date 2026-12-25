@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Marketplace source validation, catalog search and index publication (FR-072–FR-074).
+//! Marketplace catalogs, dependency resolution and scoped installation locks.
 
 #![forbid(unsafe_code)]
 
 mod error;
 mod fetch;
 mod index;
+mod lock;
 mod registry;
+mod release;
+mod resolve;
 mod search;
 mod source;
 mod storage;
@@ -16,12 +19,18 @@ mod storage;
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, NativeFetcher};
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
+pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
 pub use registry::CatalogSources;
+pub use release::{
+    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
+    ContributionRef, DependencyRequirement, ModuleId, PlatformArtifact, TargetPlatform,
+};
+pub use resolve::{ModuleRequest, Resolution, ResolutionRequest};
 pub use search::{
     CatalogRow, Marketplace, MetadataOrigin, SearchFailure, SearchMode, SearchReport, SearchRequest,
 };
 pub use source::{
-    CatalogCredentialRef, CatalogSource, CatalogSourceId, GitRevision, HttpsEndpoint,
-    LocalCatalogPath, ModuleName, PublisherId, SourceLocation,
+    CatalogCredentialRef, CatalogSource, CatalogSourceId, ContributionName, GitRevision,
+    HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, SourceLocation,
 };
 pub use storage::{CatalogCache, write_index};

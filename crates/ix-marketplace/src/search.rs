@@ -10,10 +10,11 @@ use semver::Version;
 use serde::Serialize;
 
 use crate::index::newest_first;
+use crate::resolve;
 use crate::storage::Snapshot;
 use crate::{
     CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource,
-    CatalogSourceId, ContributionKind, ModuleName, PublisherId,
+    CatalogSourceId, ContributionKind, ModuleName, PublisherId, Resolution, ResolutionRequest,
 };
 
 /// Controls whether search can obtain a new catalog snapshot.
@@ -123,6 +124,34 @@ impl<F: CatalogFetcher> Marketplace<F> {
             cache,
             fetcher,
         })
+    }
+
+    /// Resolves exact artifacts for one scope using all registrations of this marketplace.
+    ///
+    /// Catalog access follows the requested fetch mode. This operation never opens artifact bytes
+    /// or publishes install state.
+    ///
+    /// # Errors
+    /// Returns a catalog diagnostic for an incomplete view or a resolution diagnostic if no
+    /// complete compatible closure can be selected.
+    #[implements("FR-085-AC-2", "FR-085-AC-3")]
+    pub fn resolve(
+        &self,
+        request: ResolutionRequest<'_>,
+        mode: SearchMode,
+        now: u64,
+    ) -> Result<Resolution, CatalogError> {
+        request.validate()?;
+        let snapshots = self
+            .sources
+            .values()
+            .map(|source| {
+                self.snapshot(source, mode, now)
+                    .map(|(snapshot, _)| snapshot)
+                    .map_err(|error| error.with_context("source", source.id().as_str()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        resolve::resolve(request, &snapshots)
     }
 
     /// Returns matching rows and source diagnostics under the requested fetch policy.

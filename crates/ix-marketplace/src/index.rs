@@ -11,8 +11,9 @@ use ix_trace_rs::implements;
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::release::present;
 use crate::storage::{open_regular, read_bounded};
-use crate::{CatalogError, CatalogErrorCode, ModuleName, PublisherId};
+use crate::{CatalogError, CatalogErrorCode, CatalogRelease, ModuleId, ModuleName, PublisherId};
 
 /// Name of the generated index alongside other publisher catalogs.
 pub const INDEX_FILENAME: &str = "ix-index.json";
@@ -41,6 +42,12 @@ pub enum ContributionKind {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogEntry {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    release: Option<CatalogRelease>,
     name: ModuleName,
     version: Version,
     contributions: Vec<ContributionKind>,
@@ -51,10 +58,24 @@ impl CatalogEntry {
     #[must_use]
     pub fn new(name: ModuleName, version: Version, contributions: Vec<ContributionKind>) -> Self {
         Self {
+            release: None,
             name,
             version,
             contributions,
         }
+    }
+
+    /// Attaches release metadata for validation by the enclosing index.
+    #[must_use]
+    pub fn with_release(mut self, release: CatalogRelease) -> Self {
+        self.release = Some(release);
+        self
+    }
+
+    /// Returns the release metadata, if this entry advertises installable artifacts.
+    #[must_use]
+    pub fn release(&self) -> Option<&CatalogRelease> {
+        self.release.as_ref()
     }
 
     /// Returns the unqualified module name.
@@ -149,7 +170,7 @@ impl CatalogIndex {
         &self.0.entries
     }
 
-    #[implements("FR-072-AC-2", "FR-074-AC-1")]
+    #[implements("FR-072-AC-2", "FR-074-AC-1", "FR-084-AC-1", "FR-084-AC-2")]
     fn validate(mut document: CatalogDocument) -> Result<Self, CatalogError> {
         if document.schema_version != SCHEMA_VERSION {
             return Err(index_invalid(
@@ -167,6 +188,14 @@ impl CatalogIndex {
                 return Err(index_invalid(
                     "index entries require distinct contribution kinds",
                 ));
+            }
+            if let Some(release) = &mut entry.release {
+                if !ModuleId::components_fit_storage_namespace(&document.publisher, &entry.name) {
+                    return Err(index_invalid(
+                        "release exceeds the module storage namespace limit",
+                    ));
+                }
+                release.validate(&entry.contributions)?;
             }
         }
         document.entries.sort_unstable_by(|left, right| {
@@ -193,6 +222,7 @@ impl<'de> Deserialize<'de> for CatalogIndex {
 pub(crate) fn newest_first(left: &Version, right: &Version) -> Ordering {
     right
         .cmp_precedence(left)
+        // BuildMetadata orders numeric identifiers by value and breaks equal-value ties by width.
         .then_with(|| left.build.cmp(&right.build))
 }
 
