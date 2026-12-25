@@ -1671,6 +1671,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "flate2",
+ "hex",
  "ix-cluster",
  "ix-discovery",
  "ix-marketplace",
@@ -1680,6 +1681,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
