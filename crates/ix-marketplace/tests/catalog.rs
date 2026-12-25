@@ -241,7 +241,7 @@ fn source_kinds_preserve_binding_and_report_invalid_registrations() {
         SearchMode::Refresh,
         11,
     );
-    assert!(report.rows.is_empty());
+    assert_eq!(report.rows, []);
     assert_eq!(
         report.failures[0].error.code(),
         CatalogErrorCode::PublisherMismatch
@@ -427,7 +427,7 @@ fn refresh_preserves_last_good_snapshot_and_recovers_invalid_cache() {
     ] {
         let marketplace = Marketplace::try_new([changed], cache.clone(), fetcher.clone()).unwrap();
         let report = search(&marketplace, None, None, SearchMode::Offline, 32);
-        assert!(report.rows.is_empty());
+        assert_eq!(report.rows, []);
         assert_eq!(
             report.failures[0].error.code(),
             CatalogErrorCode::OfflineCacheMiss
@@ -459,7 +459,7 @@ fn cache_reopen_enforces_the_nested_index_wire_limit() {
     let marketplace =
         Marketplace::try_new([source], CatalogCache::new(root.path()), fetcher.clone()).unwrap();
     let report = search(&marketplace, None, None, SearchMode::Offline, 31);
-    assert!(report.rows.is_empty());
+    assert_eq!(report.rows, []);
     assert_eq!(
         report.failures[0].error.code(),
         CatalogErrorCode::CacheInvalid
