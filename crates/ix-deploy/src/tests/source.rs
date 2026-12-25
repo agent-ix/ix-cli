@@ -675,6 +675,9 @@ fn only_a_load_recipe_bound_to_the_selected_cluster_is_admitted() -> Test {
         // Make reads a line with a leading tab as syntax while no rule is open.
         load_image("x", "ifneq (,$(wildcard .env))\n\tinclude .env\nendif\n"),
         load_image("x", "all:\nA = 1\n\tinclude .env\n"),
+        load_image("x", "vpath %.c src:lib\n\tinclude .env\n"),
+        load_image("x", "export A: B\n\tinclude .env\n"),
+        load_image("x", "unexport A: B\n\tinclude .env\n"),
         load_image("x", "all: A = 1\n\tinclude .env\n"),
         load_image("x", "ifdef CI\nall:\nendif\n\tinclude .env\n"),
         load_image("x", "ifdef CI\nall:\nelse\n\tinclude .env\nendif\n"),

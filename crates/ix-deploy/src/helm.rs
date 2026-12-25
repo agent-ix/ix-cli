@@ -9,12 +9,14 @@ use std::fs;
 use std::io::Write as _;
 use std::time::Duration;
 
-use ix_cluster::{CommandRequest, Context, ErrorCode, Executor, Program};
+use ix_cluster::{CommandRequest, Context, ErrorCode, Executor, KubernetesApi, Program};
 use ix_trace_rs::implements;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
 use crate::error::unavailable;
+use crate::kube::{Capabilities, Kube};
+use crate::revision;
 use crate::values::strings;
 use crate::{
     Change, DeployError, DeployErrorCode, DesiredRelease, Plan, Preview, ReleaseKey, RenderMode,
@@ -129,6 +131,33 @@ impl<'a, E: Executor> Helm<'a, E> {
         plan.preview((mode != PreviewMode::Plan).then_some(&changes))
     }
 
+    /// Bind the render that an apply must produce in the live cluster to each release.
+    ///
+    /// A chart sees the version and the kinds of that cluster, as it does during the apply.
+    ///
+    /// # Errors
+    /// Refuses an unreadable cluster and an inadmissible render.
+    #[implements("FR-112-AC-1", "FR-160-AC-5")]
+    pub fn prepare_apply(&self, api: &dyn KubernetesApi, plan: Plan) -> Result<Plan, DeployError> {
+        let kube = Kube::new(api);
+        let capabilities = kube.capabilities()?;
+        let mut scopes = BTreeMap::new();
+        for release in plan.releases() {
+            let storage = revision::secret_key(release.key(), 1)?.collection();
+            let recorded = kube.list(&storage, Some(&revision::selector(release.key())))?;
+            let mode = if recorded.is_empty() {
+                RenderMode::Install
+            } else {
+                RenderMode::Upgrade
+            };
+            scopes.insert(
+                release.key().clone(),
+                self.render_for(release, mode, Some(&capabilities))?,
+            );
+        }
+        plan.bind_renders(scopes)
+    }
+
     /// Bind a classified render to each release that the observed state lets Helm render.
     #[implements("FR-112-AC-1", "FR-114-AC-1")]
     pub(crate) fn prepare(
@@ -203,6 +232,15 @@ impl<'a, E: Executor> Helm<'a, E> {
         release: &DesiredRelease,
         mode: RenderMode,
     ) -> Result<RenderScope, DeployError> {
+        self.render_for(release, mode, None)
+    }
+
+    fn render_for(
+        &self,
+        release: &DesiredRelease,
+        mode: RenderMode,
+        capabilities: Option<&Capabilities>,
+    ) -> Result<RenderScope, DeployError> {
         check_dependencies(release)?;
         let mut args = args(["template", release.key.name().as_str()]);
         args.push(release.chart.as_os_str().to_owned());
@@ -212,10 +250,16 @@ impl<'a, E: Executor> Helm<'a, E> {
         if mode == RenderMode::Upgrade {
             args.push(OsString::from("--is-upgrade"));
         }
+        if let Some(capabilities) = capabilities {
+            args.extend(["--kube-version", &capabilities.version].map(OsString::from));
+            for api in &capabilities.apis {
+                args.extend(["--api-versions", api].map(OsString::from));
+            }
+        }
         let config = client_configuration(release)?;
         let output = self.read(&args, config.path().as_os_str())?;
-        let mut scope = RenderScope::new(mode);
-        scope.collect(release, &output)?;
+        let mut scope = RenderScope::new(release.binding(), mode);
+        scope.collect(&output)?;
         Ok(scope)
     }
 
@@ -262,7 +306,7 @@ impl<'a, E: Executor> Helm<'a, E> {
         release: &DesiredRelease,
         revision: u64,
     ) -> Result<RenderScope, DeployError> {
-        let mut scope = RenderScope::new(RenderMode::Upgrade);
+        let mut scope = RenderScope::new(release.binding(), RenderMode::Upgrade);
         let revision = revision.to_string();
         for kind in ["manifest", "hooks"] {
             let mut command = args([
@@ -274,7 +318,7 @@ impl<'a, E: Executor> Helm<'a, E> {
             ]);
             command.extend(bound_options(context, release)?);
             let output = self.read(&command, context.kubeconfig().as_os_str())?;
-            scope.collect(release, &output)?;
+            scope.collect(&output)?;
         }
         Ok(scope)
     }

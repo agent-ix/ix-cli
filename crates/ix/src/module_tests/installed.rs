@@ -6,13 +6,19 @@
 use std::collections::BTreeSet;
 use std::env::consts::{ARCH, OS};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use ix_discovery::{
+    Chart, ChartCache, ChartPin, ChartRepository, ChartSource, ChartTag, DeployableRole,
+    DeploymentMetadata, DiscoveryError, DiscoveryErrorCode, DiscoveryMode, GhcrOrganization,
+    Namespace,
+};
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, ContributionBinding,
     GrantBinding, GrantId, InstalledModules, Installer, LocalArtifacts, ModuleHost, ModuleSecrets,
     Revocation, Uninterrupted, module_config_file,
 };
-use ix_marketplace::{InstallScope, ResolutionLock, TargetPlatform};
+use ix_marketplace::{ArtifactDigest, InstallScope, ResolutionLock, TargetPlatform};
 
 use super::*;
 use package::Published;
@@ -747,5 +753,85 @@ fn reopened_host() -> Result {
         credentials: host.catalog.credentials.get(),
     };
     fs::write(state.scratch("report.json"), serde_json::to_vec(&report)?)?;
+    Ok(())
+}
+
+/// Registry with one synthetic chart.
+struct OneChart;
+
+impl ChartSource for OneChart {
+    fn discover(
+        &self,
+        organization: &GhcrOrganization,
+    ) -> std::result::Result<Vec<Chart>, DiscoveryError> {
+        let invalid = |_| DiscoveryError::new(DiscoveryErrorCode::FetchFailed, "invalid fixture");
+        Ok(vec![Chart {
+            pin: ChartPin {
+                organization: organization.clone(),
+                repository: ChartRepository::try_new("charts/alpha")?,
+                version: ChartTag::try_new("1.0.0")?,
+                digest: ArtifactDigest::try_new(&format!("sha256:{}", "a".repeat(64)))
+                    .map_err(invalid)?,
+            },
+            metadata: DeploymentMetadata {
+                role: DeployableRole::Service,
+                namespace: Namespace::try_new("apps")?,
+                title: None,
+                category: None,
+                tags: Vec::new(),
+                source: None,
+                entry: None,
+            },
+        }])
+    }
+}
+
+#[trace("FR-163-AC-1", "FR-163-AC-2")]
+#[test]
+fn a_granted_module_reaches_the_local_operations_of_the_base_distribution() -> Result {
+    let state = State::new()?;
+    let manifest = module(DEMO, "demo", "1.0.0").replace("^1.2", "*");
+    let demo = state.publish(&manifest, &[])?;
+    state.install(&state.user, &[&demo])?;
+    let root = state.user.state_root().as_os_str().to_owned();
+    let options = ["--no-project-config".into(), "--config-root".into(), root];
+    let request = |operation: &str| {
+        let scenario = format!("broker-request={operation}");
+        let args = options
+            .iter()
+            .cloned()
+            .chain(["demo", "inspect", &scenario].map(OsString::from))
+            .collect::<Vec<_>>();
+        let complete = [&["ix".into()], &args[..]].concat();
+        let base = crate::dispatch::BaseDistribution::new(&complete);
+        run_host(&base, args.iter().cloned(), |_| {})
+    };
+    request("ix.local.list").succeeded("\"capability_denied\"\n");
+    for operation in ["ix.local.list", "ix.local.up", "ix.local.halt"] {
+        state.store().grant(GrantBinding {
+            operation: Operation {
+                name: OperationName::try_new(operation)?,
+                version: 1.try_into()?,
+            },
+            audience: "ix-local".to_owned(),
+            secret: None,
+            ..state.lookup_grant()?
+        })?;
+    }
+    // The recorded catalog answers, so this test needs no registry.
+    let roots = crate::config::resolve_roots(options.last().map(OsString::as_os_str), true)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    ChartCache::new(roots.cache().join("deployments/metadata")).load(
+        &OneChart,
+        &GhcrOrganization::try_new("agent-ix")?,
+        DiscoveryMode::Refresh,
+        now,
+    )?;
+    request("ix.local.list").succeeded(
+        "{\"deployables\":[{\"name\":\"alpha\",\"namespace\":\"apps\",\"role\":\"service\",\"version\":\"1.0.0\"}]}\n",
+    );
+    for operation in ["ix.local.up", "ix.local.halt"] {
+        request(operation).succeeded("\"invalid_parameters\"\n");
+    }
     Ok(())
 }

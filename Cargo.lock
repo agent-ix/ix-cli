@@ -1670,7 +1670,9 @@ name = "ix-deploy"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.22.1",
  "flate2",
+ "form_urlencoded",
  "hex",
  "ix-cluster",
  "ix-discovery",
@@ -1686,6 +1688,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]

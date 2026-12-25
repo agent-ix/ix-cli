@@ -29,6 +29,12 @@ When observation cannot resolve it, report an indeterminate result and stop
 effects for that release. Helm revision, deployed status and matching observed
 intent are all needed to treat an interrupted Helm write as complete.
 
+IX records the intent as an opaque label on the revision Secret that Helm writes.
+The label holds a digest and no input value. A deployed revision without this
+label is eligible for an upgrade when its recorded chart has the name of the
+selected chart. Its recorded intent never equals a selected intent. Another
+chart name is a foreign release and is refused.
+
 Use workload observations to distinguish a healthy release, a pending rollout
 and restart work that remains after a confirmed source upgrade. Match the
 observed applied revision, exact supported workload and intended local image
@@ -41,6 +47,16 @@ values for existing keys and preserve effects confirmed for successful siblings.
 newly selected artifact or changed values require a new comparison. A chart
 diff compares selected intent and live release state. A chart version string,
 healthy old pods or a prior progress report alone is insufficient evidence.
+
+IX records a restart as an annotation on the pod template. It names the Helm
+revision and the loaded image identity that required the restart. The exact value
+is evidence of a completed restart. No annotation, or one that names an earlier
+revision or another image, is evidence of a missing restart. A later revision or
+an unreadable value is ambiguous. Restart with the observed UID and resource
+version. A first install needs no restart, because its pods start with the loaded
+image. IX records the image identity of an apply as a second opaque label on the
+revision Secret. A first revision with the present identity and no annotation is
+evidence of a completed restart.
 
 For a source build, associate the exact verified output image identities with
 the captured build inputs and invocation. Reuse the associated artifact only
@@ -71,6 +87,7 @@ workload as well as normal rollout state.
 | FR-110-AC-3 | After a source upgrade and a partial restart, retry keeps completed restarts and applies only independently verified missing restarts. A preexisting generated Secret key keeps its original value. Ambiguous restart evidence produces an indeterminate outcome rather than a duplicate restart. | Test |
 | FR-110-AC-4 | A load imports the exact output to only one of two bound nodes before its response is lost. Retry verifies and reuses the build, loads only the second node, and starts Helm only after both nodes verify. An unreadable runtime, replaced node or ambiguous output yields an indeterminate result and no Helm or restart call. | Test |
 | FR-110-AC-5 | Two builds produce different exact image identities for the same tag while the chart and Helm values stay equal. After per-node verification the second image triggers the required exact workload restart without a new Helm revision. Retry of that verified image and rollout adds no restart. | Test |
+| FR-110-AC-6 | A deployed release without a recorded intent and with the selected chart name is upgraded once and then matches. The same release with another chart name is refused without a write. The recorded label contains no input value. | Test |
 
 ## Dependencies
 

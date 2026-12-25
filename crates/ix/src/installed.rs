@@ -79,7 +79,7 @@ fn scopes(roots: &ConfigRoots) -> Result<Vec<InstallScope>, ix_marketplace::Cata
 /// The parser's own definition supplies the options that take a value.
 /// Arguments after a module root belong to the module.
 #[implements("FR-131-AC-5")]
-fn global_options(args: &[OsString]) -> (Option<OsString>, bool) {
+pub(crate) fn global_options(args: &[OsString]) -> (Option<OsString>, bool) {
     let definition = routes::command();
     let takes_value = |name: &str| {
         definition.get_arguments().any(|option| {

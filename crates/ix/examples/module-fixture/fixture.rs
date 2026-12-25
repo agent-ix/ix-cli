@@ -349,6 +349,12 @@ fn structured() -> Result<ExitCode> {
             let reply = module.reply()?;
             module.ok(&reply.to_string())?;
         }
+        "broker-request" => {
+            module.ready()?;
+            module.request(&path.to_string_lossy(), 1, &json!({}))?;
+            let reply = module.reply()?;
+            module.ok(&reply.to_string())?;
+        }
         "broker-denied" => {
             module.ready()?;
             module.request("fixture.lookup", 1, &json!({"name": "alpha"}))?;

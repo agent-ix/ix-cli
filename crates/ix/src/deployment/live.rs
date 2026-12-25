@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Live deployment under one cluster guard (FR-109 through FR-113 and FR-162).
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::num::NonZeroUsize;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::ArgMatches;
+use ix_cli_kit::streams::Record;
+use ix_cluster::{Cluster, Context, DeploymentGuard, Executor, KubernetesApi};
+use ix_deploy::{
+    ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
+    Plan, RenderScope,
+};
+use ix_discovery::{ChartSource, PublicChartSource};
+use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
+use ix_secrets::SecretValue;
+use ix_trace_rs::implements;
+use ix_tunnel::Unadmitted;
+use ix_ui::{Completion, FrameStatus};
+
+use super::catalog::RegistryTokens;
+use super::exposure::{Exposures, Routes, TunnelRoutes};
+use super::progress::{Console, Credentials, Events};
+use super::{Inputs, Selected, Systems, unavailable, with_installer};
+use crate::cluster::{certificate_timeout, has_prompt, positive_seconds};
+use crate::config::process_env;
+use crate::diagnostics::HostError;
+use crate::dispatch::{InvocationOutput, write_output};
+use crate::secrets::{invocation_session, legacy_ghcr_value};
+
+type OpenApi<'a> = dyn Fn(&Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> + 'a;
+
+/// Providers of one live operation.
+pub(super) struct Providers<'a, 'c, E: Executor> {
+    pub(super) executor: &'a E,
+    pub(super) cluster: &'a Cluster<'c, E>,
+    /// Open the Kubernetes API of a verified context.
+    pub(super) api: &'a OpenApi<'a>,
+    pub(super) environment: &'a dyn Fn(&str) -> Option<OsString>,
+    pub(super) token: &'a dyn Fn() -> Result<Option<SecretValue>, DeployError>,
+    /// Lifecycle of the scope that supplies a selected profile or bundle.
+    pub(super) installer: Option<&'a Installer<'a, CanonicalAdmission>>,
+    /// Whether an operator can answer a question.
+    pub(super) interactive: bool,
+}
+
+/// Limits from the environment and the settings of one invocation.
+pub(super) fn options(watchers: NonZeroUsize) -> Result<LiveOptions, HostError> {
+    Ok(LiveOptions {
+        watchers,
+        rollout: positive_seconds("IX_ROLLOUT_TIMEOUT_SECONDS", 300)?,
+    })
+}
+
+/// Deploy the selection and return the exit status with one report for each release.
+#[implements("FR-162-AC-6", "FR-162-AC-7")]
+pub(super) fn run(
+    systems: &impl Systems,
+    inputs: &Inputs,
+    selected: &Selected<'_>,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
+    let request = Request {
+        certificates: certificate_timeout()?,
+        options: options(inputs.watchers)?,
+        continue_on_error: args.get_flag("continue-on-error"),
+        json: args.get_flag("json"),
+    };
+    let session = invocation_session(args)?;
+    let tokens = RegistryTokens {
+        session: &session,
+        compatible: legacy_ghcr_value,
+    };
+    let charts = systems.charts(&tokens)?;
+    let mut start = |installer: Option<&Installer<'_, CanonicalAdmission>>| {
+        systems.on_cluster(|executor, cluster| {
+            let providers = Providers {
+                executor,
+                cluster,
+                api: &|context| systems.api(context),
+                environment: &process_env,
+                token: &|| {
+                    tokens.token().map_err(|error| {
+                        unavailable(format!("The registry token cannot be read: {error}"))
+                    })
+                },
+                installer,
+                interactive: has_prompt(args) && output.terminal.interactive(),
+            };
+            let routes = TunnelRoutes {
+                executor,
+                roots: &inputs.roots,
+                authority: &Unadmitted,
+            };
+            deploy(
+                (&providers, &routes),
+                inputs,
+                selected,
+                &charts,
+                &request,
+                output,
+            )
+        })
+    };
+    if selected.module.is_some() {
+        with_installer(args, &inputs.roots, |installer| start(Some(installer)))
+    } else {
+        start(None)
+    }
+}
+
+/// Bounds and presentation of one deployment.
+pub(super) struct Request {
+    pub(super) certificates: Duration,
+    pub(super) options: LiveOptions,
+    pub(super) continue_on_error: bool,
+    pub(super) json: bool,
+}
+
+/// Plan, apply and report the selected releases on one bound cluster.
+#[implements(
+    "FR-105-AC-1",
+    "FR-109-AC-2",
+    "FR-129-AC-3",
+    "FR-162-AC-3",
+    "FR-162-AC-8"
+)]
+pub(super) fn deploy<E: Executor + Sync>(
+    (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
+    inputs: &Inputs,
+    selected: &Selected<'_>,
+    charts: &(impl ChartSource + PublicChartSource),
+    request: &Request,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
+    let (executor, cluster) = (providers.executor, providers.cluster);
+    let bound = cluster.deployment_context()?;
+    let plan = if let Some(module) = &selected.module {
+        let installer = providers.installer.ok_or_else(|| {
+            unavailable("The module lifecycle of the selected scope is unavailable.")
+        })?;
+        inputs.module_plan(selected, bound.identity().to_string(), module, installer)?
+    } else if selected.from_source {
+        inputs.source_plan(selected, bound.identity().to_string())?
+    } else {
+        inputs.live_plan(selected, bound.identity().to_string(), charts)?
+    };
+    let mut plan = Helm::new(executor).resolve_dependencies(plan)?;
+    if let Some(error) = cluster.refresh_for_deployment(&inputs.hosts, request.certificates)? {
+        warn(
+            output,
+            Record::warning(
+                "cluster_certificates",
+                &format!("The cluster certificates are not verified: {error}"),
+            ),
+        )?;
+    }
+    let guard = cluster.guard_deployment(&bound)?;
+    let mut exposures = Exposures::new(routes, &bound);
+    let applied = exposures.prepare(&mut plan).and_then(|()| {
+        let title = format!("ix local up · {}", selected.title());
+        apply(providers, &guard, plan, title, request, output)
+    });
+    let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
+    for (key, error) in &unconfirmed {
+        let message = format!(
+            "The tunnel exposure of {}/{} is not confirmed: {error}",
+            key.namespace(),
+            key.name().as_str()
+        );
+        warn(output, Record::error(error.code().as_str(), &message))?;
+    }
+    let (plan, reports) = applied?;
+    let deployed = reports.iter().all(|report| report.outcome.succeeded());
+    let mut text = if request.json {
+        let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
+            .map_err(HostError::OutputEncoding)?;
+        json.push('\n');
+        json
+    } else {
+        report(&plan, &reports, inputs, output)
+    };
+    let mut complete = deployed && unconfirmed.is_empty();
+    if complete && selected.expose {
+        for release in plan.releases() {
+            match routes.expose(&bound, release.key()) {
+                Ok(host) if request.json => drop(host),
+                Ok(host) => {
+                    let _ = writeln!(
+                        text,
+                        "The tunnel routes https://{host}. Cloudflare DNS and edge routing are separate."
+                    );
+                }
+                Err(error) => {
+                    complete = false;
+                    let message = format!("The release is deployed but not exposed: {error}");
+                    warn(output, Record::error(error.code().as_str(), &message))?;
+                }
+            }
+        }
+    }
+    write_output(output.stdout, text.as_bytes())?;
+    let exit = if complete {
+        ExitCode::SUCCESS
+    } else if executor.check_cancelled().is_err() {
+        ExitCode::from(130)
+    } else {
+        ExitCode::from(1)
+    };
+    Ok((exit, reports))
+}
+
+fn warn(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    record: Record<'_>,
+) -> Result<(), HostError> {
+    output
+        .terminal
+        .diagnostic(record)
+        .map_err(HostError::OutputWrite)
+}
+
+/// Verify the render of every release, then apply them with live progress.
+#[implements("FR-111-AC-1", "FR-162-AC-1")]
+fn apply<E: Executor + Sync>(
+    providers: &Providers<'_, '_, E>,
+    guard: &DeploymentGuard<'_>,
+    plan: Plan,
+    title: String,
+    request: &Request,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<(Plan, Vec<ApplyReport>), HostError> {
+    let api = (providers.api)(guard.context())?;
+    let plan = Helm::new(providers.executor).prepare_apply(&*api, plan)?;
+    let console = RefCell::new(Console::deployment(
+        output.terminal.progress(),
+        title,
+        preflight(&plan)?,
+        &plan,
+    )?);
+    let applied = {
+        let mut credentials = Credentials {
+            console: &console,
+            interactive: providers.interactive,
+            environment: providers.environment,
+            token: providers.token,
+        };
+        let mut progress = Events(&console);
+        let mut session = LiveSession::new(
+            LiveParts {
+                executor: providers.executor,
+                cluster: providers.cluster,
+                guard,
+                api: &*api,
+                credentials: &mut credentials,
+                progress: &mut progress,
+                receipts: providers
+                    .installer
+                    .map(|installer| installer as &dyn ModuleReceipts),
+            },
+            request.options,
+        );
+        plan.apply(&mut session, request.continue_on_error)
+    };
+    let console = console.into_inner();
+    let reports = match applied {
+        Ok(reports) => reports,
+        Err(error) => {
+            console.finish(FrameStatus::Failed, None);
+            return Err(error.into());
+        }
+    };
+    let failed = reports
+        .iter()
+        .filter(|report| !report.outcome.succeeded())
+        .count();
+    if failed == 0 {
+        let summary = format!("Deployed {} release(s).", reports.len());
+        console.finish(FrameStatus::Passed, Some(Completion::Success(&summary)));
+    } else {
+        let summary = format!(
+            "{failed} of {} release(s) did not converge. Run the same command again to continue.",
+            reports.len()
+        );
+        let record = Record::error("deploy_incomplete", &summary);
+        console.finish(FrameStatus::Failed, Some(Completion::Diagnostic(record)));
+    }
+    Ok((plan, reports))
+}
+
+fn preflight(plan: &Plan) -> Result<Vec<String>, DeployError> {
+    let mut lines = Vec::new();
+    for row in plan.preview(None)? {
+        lines.push(format!("Chart: {}", row.provenance));
+        lines.extend(
+            row.site_path
+                .map(|path| format!("Site values: {}", path.display())),
+        );
+    }
+    Ok(lines)
+}
+
+#[implements("FR-162-AC-3")]
+fn report(
+    plan: &Plan,
+    reports: &[ApplyReport],
+    inputs: &Inputs,
+    output: &InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> String {
+    let mut text = String::new();
+    let mut addresses = Vec::new();
+    for (release, report) in plan.releases().iter().zip(reports) {
+        let _ = writeln!(text, "{report}");
+        if !matches!(report.outcome, Outcome::Converged | Outcome::Unchanged) {
+            continue;
+        }
+        for address in release
+            .scope()
+            .map(RenderScope::addresses)
+            .unwrap_or_default()
+        {
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    let urls = addresses.iter().map(String::as_str).collect::<Vec<_>>();
+    let hosts = inputs.hosts.iter().map(String::as_str).collect::<Vec<_>>();
+    text.push_str(&output.renderer.ingress(&urls, &hosts));
+    text
+}

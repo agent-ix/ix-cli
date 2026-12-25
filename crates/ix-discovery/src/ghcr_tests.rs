@@ -20,7 +20,9 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::json;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
-use super::{ChartSource, Ghcr, RegistryCredential, RegistryCredentialLookup, latest_tag};
+use super::{
+    AuthorizedCharts, ChartSource, Ghcr, RegistryCredential, RegistryCredentialLookup, latest_tag,
+};
 use crate::{
     Chart, ChartArtifact, ChartRepository, DeployableRole, DiscoveryError, DiscoveryErrorCode,
     GhcrOrganization, PublicChartSource,
@@ -457,6 +459,56 @@ fn private_replaced_and_redirected_packages_are_refused_without_a_credential_loo
             io::ErrorKind::WouldBlock
         );
     }
+}
+
+#[test]
+#[trace("FR-107-AC-6")]
+fn a_private_pin_uses_the_credential_only_after_the_anonymous_refusal() {
+    let content = public_manifest();
+    let pin = public_pin(&content);
+    let read = |replies: &[Reply]| {
+        let api = listener();
+        let registry = listener();
+        let lookup = Lookup::default();
+        let charts = AuthorizedCharts::new(native(&lookup, &api, &registry));
+        let result = thread::scope(|scope| {
+            let fixture = scope.spawn(|| serve(&registry, replies));
+            let result = charts.public_artifact(&pin);
+            fixture.join().unwrap();
+            result
+        });
+        (result, lookup.0.get())
+    };
+    let package = || blob("200 OK", String::new(), PACKAGE);
+
+    let (public, lookups) = read(&[
+        anonymous_token(),
+        manifest("charts/demo", PULL, &content),
+        package(),
+    ]);
+    assert_eq!(public.unwrap().package(), PACKAGE.as_bytes());
+    assert_eq!(lookups, 0);
+
+    let refused = Reply {
+        status: "403 Forbidden",
+        ..anonymous_token()
+    };
+    let (private, lookups) = read(&[
+        refused,
+        token("charts%2Fdemo", "anonymous-pull"),
+        manifest("charts/demo", PULL, &content),
+        package(),
+    ]);
+    assert_eq!(private.unwrap().package(), PACKAGE.as_bytes());
+    assert_eq!(lookups, 1);
+
+    let broken = Reply {
+        status: "500 Internal Server Error",
+        ..anonymous_token()
+    };
+    let (failed, lookups) = read(&[broken]);
+    assert_eq!(failed.unwrap_err().code(), DiscoveryErrorCode::FetchFailed);
+    assert_eq!(lookups, 0);
 }
 
 fn package_version(manifest: &str, tags: &[&str]) -> serde_json::Value {

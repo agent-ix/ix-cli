@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod api;
 mod bootstrap;
 mod bootstrap_admission;
 mod bootstrap_images;
@@ -14,6 +15,7 @@ mod health;
 mod process;
 mod readiness;
 
+pub use api::{ApiClient, ApiMethod, ApiReply, ApiRequest, KubernetesApi};
 pub use bootstrap::{
     BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
     CredentialBroker, InitProgress, InitReport, ManifestSource, Mount, Phase, PhaseResult,

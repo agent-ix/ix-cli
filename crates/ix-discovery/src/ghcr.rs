@@ -114,7 +114,7 @@ pub trait PublicChartSource {
         repository: &ChartRepository,
     ) -> Result<Chart, DiscoveryError>;
 
-    /// Acquire exact pinned bytes without using a host credential.
+    /// Acquire exact pinned bytes, anonymously unless the source holds a granted credential.
     ///
     /// # Errors
     /// Returns a typed access or artifact identity error.
@@ -231,9 +231,7 @@ impl ChartSource for Ghcr<'_> {
     fn discover(&self, organization: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
         let credential = self.lookup.registry_credential(organization)?;
         let github = authorization("Bearer", &credential.0)?;
-        let credentials = Zeroizing::new(format!("x:{}", *credential.0));
-        let registry = Zeroizing::new(STANDARD.encode(credentials.as_bytes()));
-        let registry = authorization("Basic", &registry)?;
+        let registry = token_authorization(&credential)?;
         let start = Instant::now();
 
         let packages = self.pages::<Package>(
@@ -353,8 +351,64 @@ impl PublicChartSource for Ghcr<'_> {
 
     #[implements("FR-107-AC-2", "FR-107-AC-5", "FR-114-AC-1")]
     fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
+        self.artifact(pin, None)
+    }
+}
+
+/// Registry reads that use the host credential only after an anonymous refusal.
+pub struct AuthorizedCharts<'a>(Ghcr<'a>);
+
+impl<'a> AuthorizedCharts<'a> {
+    /// Grants pinned chart reads the credential lookup of `registry`.
+    #[must_use]
+    pub const fn new(registry: Ghcr<'a>) -> Self {
+        Self(registry)
+    }
+}
+
+impl ChartSource for AuthorizedCharts<'_> {
+    fn discover(&self, organization: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
+        self.0.discover(organization)
+    }
+}
+
+impl PublicChartSource for AuthorizedCharts<'_> {
+    fn public_chart(
+        &self,
+        organization: &GhcrOrganization,
+        repository: &ChartRepository,
+    ) -> Result<Chart, DiscoveryError> {
+        self.0.public_chart(organization, repository)
+    }
+
+    #[implements("FR-107-AC-6")]
+    fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
+        match self.0.artifact(pin, None) {
+            Err(error) if error.code() == DiscoveryErrorCode::Authentication => {
+                let credential = self.0.lookup.registry_credential(&pin.organization)?;
+                self.0
+                    .artifact(pin, Some(&token_authorization(&credential)?))
+            }
+            result => result,
+        }
+    }
+}
+
+/// Authorization of the host credential for the registry token endpoint.
+fn token_authorization(credential: &RegistryCredential) -> Result<HeaderValue, DiscoveryError> {
+    let credentials = Zeroizing::new(format!("x:{}", *credential.0));
+    let encoded = Zeroizing::new(STANDARD.encode(credentials.as_bytes()));
+    authorization("Basic", &encoded)
+}
+
+impl Ghcr<'_> {
+    fn artifact(
+        &self,
+        pin: &ChartPin,
+        credential: Option<&HeaderValue>,
+    ) -> Result<ChartArtifact, DiscoveryError> {
         let start = Instant::now();
-        let token = self.registry_token(&pin.organization, &pin.repository, None, start)?;
+        let token = self.registry_token(&pin.organization, &pin.repository, credential, start)?;
         let url = self.repository_url(
             &pin.organization,
             &pin.repository,
@@ -370,9 +424,7 @@ impl PublicChartSource for Ghcr<'_> {
         let package = self.chart_blob(&url, &token, layer.size, start)?;
         ChartArtifact::verify(pin, manifest, package)
     }
-}
 
-impl Ghcr<'_> {
     fn pages<T: DeserializeOwned>(
         &self,
         base: &Url,

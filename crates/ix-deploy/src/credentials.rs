@@ -15,6 +15,7 @@ use crate::{DeployError, EffectOwner, ObjectKey, ReleaseKey, SecretDestination};
 /// A Secret key destination with its source declarations and release authority.
 pub struct SecretContract {
     destination: SecretDestination,
+    declared: Declared,
     sources: Vec<ClusterSecretSource>,
     generated: BTreeSet<String>,
     required: Vec<CredentialRequirement>,
@@ -33,6 +34,8 @@ pub struct CredentialRequirement {
     pub environment: Vec<String>,
     /// Admitted cluster Secret and key, used when no environment name is set.
     pub source: Option<(ObjectKey, String)>,
+    /// Question for an interactive terminal, when the value can be entered there.
+    pub prompt: Option<String>,
 }
 
 impl SecretContract {
@@ -57,6 +60,11 @@ impl SecretContract {
     #[must_use]
     pub fn requirements(&self) -> &[CredentialRequirement] {
         &self.required
+    }
+
+    /// Declared sources of each value, without a value.
+    pub(crate) const fn declared(&self) -> &Declared {
+        &self.declared
     }
 
     pub(crate) fn cluster_sources(&self) -> &[ClusterSecretSource] {
@@ -101,6 +109,14 @@ struct Declaration {
     registries: Vec<Registry>,
 }
 
+/// Sources that a chart declares for one Secret.
+pub(crate) enum Declared {
+    /// Independent keys.
+    Keys(Vec<Key>),
+    /// Entries of one registry login document.
+    Registries(Vec<Registry>),
+}
+
 #[derive(Default, Deserialize)]
 enum SecretKind {
     #[default]
@@ -112,17 +128,27 @@ enum SecretKind {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Key {
+pub(crate) struct Key {
     #[serde(rename = "secretKey")]
-    name: String,
+    pub(crate) name: String,
     env: Option<EnvironmentNames>,
     prompt: Option<String>,
-    required: Option<bool>,
-    generate: Option<Generator>,
+    pub(crate) required: Option<bool>,
+    pub(crate) generate: Option<Generator>,
     value_from: Option<ValueFrom>,
 }
 
 impl Key {
+    /// Environment names in priority order.
+    pub(crate) fn environment(&self) -> &[String] {
+        self.env.as_ref().map_or(&[], EnvironmentNames::names)
+    }
+
+    /// Declared cluster source.
+    pub(crate) fn source(&self) -> Option<&ClusterSecretSource> {
+        self.value_from.as_ref().map(|from| &from.secret_key_ref)
+    }
+
     /// What a declared source must supply, unless this key is generated or optional.
     fn requirement(
         &self,
@@ -141,25 +167,27 @@ impl Key {
         Ok(Some(CredentialRequirement {
             secret: secret.clone(),
             key: self.name.clone(),
-            environment: self
-                .env
-                .as_ref()
-                .map_or(&[][..], EnvironmentNames::names)
-                .to_vec(),
+            environment: self.environment().to_vec(),
             source,
+            prompt: Some(
+                self.prompt
+                    .clone()
+                    .filter(|prompt| !prompt.trim().is_empty())
+                    .unwrap_or_else(|| format!("Enter value for {}", self.name)),
+            ),
         }))
     }
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
-enum EnvironmentNames {
+pub(crate) enum EnvironmentNames {
     One(String),
     Many(Vec<String>),
 }
 
 impl EnvironmentNames {
-    fn names(&self) -> &[String] {
+    pub(crate) fn names(&self) -> &[String] {
         match self {
             Self::One(name) => std::slice::from_ref(name),
             Self::Many(names) => names.as_slice(),
@@ -183,7 +211,7 @@ impl EnvironmentNames {
 }
 
 #[derive(Deserialize, Serialize)]
-enum Generator {
+pub(crate) enum Generator {
     #[serde(rename = "randomHex32")]
     RandomHex,
     #[serde(rename = "uuidV4")]
@@ -198,11 +226,11 @@ struct ValueFrom {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Registry {
-    host: String,
-    username: Option<String>,
-    password_env: EnvironmentNames,
-    required: Option<bool>,
+pub(crate) struct Registry {
+    pub(crate) host: String,
+    pub(crate) username: Option<String>,
+    pub(crate) password_env: EnvironmentNames,
+    pub(crate) required: Option<bool>,
 }
 
 pub(crate) fn key_is_valid(key: &str) -> bool {
@@ -248,66 +276,69 @@ pub(crate) fn parse(
             let mut sources = Vec::new();
             let mut generated = BTreeSet::new();
             let mut required = Vec::new();
-            match declaration.kind {
-                SecretKind::Opaque
-                    if !declaration.keys.is_empty() && declaration.registries.is_empty() =>
-                {
-                    for key in declaration.keys {
-                        if !key_is_valid(&key.name)
-                            || key.env.as_ref().is_some_and(|env| !env.valid())
-                        {
-                            return Err(failure());
-                        }
-                        if let Some(source) = &key.value_from {
-                            source.secret_key_ref.object()?;
-                            if !key_is_valid(source.secret_key_ref.key()) {
+            let declared =
+                match declaration.kind {
+                    SecretKind::Opaque
+                        if !declaration.keys.is_empty() && declaration.registries.is_empty() =>
+                    {
+                        for key in &declaration.keys {
+                            if !key_is_valid(&key.name)
+                                || key.env.as_ref().is_some_and(|env| !env.valid())
+                            {
                                 return Err(failure());
                             }
-                            if key.env.is_none() {
-                                sources.push(source.secret_key_ref.clone());
+                            if let Some(source) = &key.value_from {
+                                source.secret_key_ref.object()?;
+                                if !key_is_valid(source.secret_key_ref.key()) {
+                                    return Err(failure());
+                                }
+                                if key.env.is_none() {
+                                    sources.push(source.secret_key_ref.clone());
+                                }
+                            }
+                            if key.generate.is_some() {
+                                generated.insert(key.name.clone());
+                            }
+                            required.extend(key.requirement(&object)?);
+                            let identity = serde_json::to_string(key).map_err(|_| failure())?;
+                            if keys.insert(key.name.clone(), identity).is_some() {
+                                return Err(conflict(
+                                    "A chart declares multiple sources for one Secret key.",
+                                ));
                             }
                         }
-                        if key.generate.is_some() {
-                            generated.insert(key.name.clone());
-                        }
-                        required.extend(key.requirement(&object)?);
-                        let identity = serde_json::to_string(&key).map_err(|_| failure())?;
-                        if keys.insert(key.name, identity).is_some() {
-                            return Err(conflict(
-                                "A chart declares multiple sources for one Secret key.",
-                            ));
-                        }
+                        Declared::Keys(declaration.keys)
                     }
-                }
-                SecretKind::Registry
-                    if declaration.keys.is_empty() && !declaration.registries.is_empty() =>
-                {
-                    if declaration
-                        .registries
-                        .iter()
-                        .any(|registry| registry.host.is_empty() || !registry.password_env.valid())
+                    SecretKind::Registry
+                        if declaration.keys.is_empty() && !declaration.registries.is_empty() =>
                     {
-                        return Err(failure());
+                        if declaration.registries.iter().any(|registry| {
+                            registry.host.is_empty() || !registry.password_env.valid()
+                        }) {
+                            return Err(failure());
+                        }
+                        required.extend(
+                            declaration
+                                .registries
+                                .iter()
+                                .filter(|registry| registry.required != Some(false))
+                                .map(|registry| CredentialRequirement {
+                                    secret: object.clone(),
+                                    key: ".dockerconfigjson".to_owned(),
+                                    environment: registry.password_env.names().to_vec(),
+                                    source: None,
+                                    prompt: None,
+                                }),
+                        );
+                        let identity = serde_json::to_string(&declaration.registries)
+                            .map_err(|_| failure())?;
+                        keys.insert(".dockerconfigjson".to_owned(), identity);
+                        Declared::Registries(declaration.registries)
                     }
-                    required.extend(
-                        declaration
-                            .registries
-                            .iter()
-                            .filter(|registry| registry.required != Some(false))
-                            .map(|registry| CredentialRequirement {
-                                secret: object.clone(),
-                                key: ".dockerconfigjson".to_owned(),
-                                environment: registry.password_env.names().to_vec(),
-                                source: None,
-                            }),
-                    );
-                    let identity =
-                        serde_json::to_string(&declaration.registries).map_err(|_| failure())?;
-                    keys.insert(".dockerconfigjson".to_owned(), identity);
-                }
-                _ => return Err(failure()),
-            }
+                    _ => return Err(failure()),
+                };
             Ok(SecretContract {
+                declared,
                 destination: SecretDestination {
                     key: object,
                     owner: EffectOwner::Release(owner.clone()),

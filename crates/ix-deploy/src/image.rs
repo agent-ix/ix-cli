@@ -123,14 +123,28 @@ pub(crate) struct PendingImage {
 
 impl PendingImage {
     /// Keep only the child rows and credential contracts of rendered children.
-    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2", "FR-181-AC-7")]
+    #[implements(
+        "FR-107-AC-1",
+        "FR-107-AC-3",
+        "FR-113-AC-2",
+        "FR-181-AC-7",
+        "FR-181-AC-8"
+    )]
     pub(crate) fn bind(
         self,
         release: &mut DesiredRelease,
         rendered: &RenderScope,
     ) -> Result<(), DeployError> {
-        if release.authority.is_some() && rendered.registry_named() {
-            return Err(ungranted(&release.key));
+        if release.authority.is_some() {
+            if rendered.registry_named() {
+                return Err(ungranted(&release.key));
+            }
+            if let Some((namespace, name)) = rendered.foreign_secret() {
+                return Err(unavailable(format!(
+                    "The module chart of {} names Secret {namespace}/{name}, which its release does not create, and no operator grant covers it.",
+                    release.key.name().as_str()
+                )));
+            }
         }
         let children = rendered.children();
         if children
@@ -373,6 +387,7 @@ fn release(
     );
     Ok(DesiredRelease {
         key: ReleaseKey::new(name, namespace),
+        chart_name: metadata.name,
         chart,
         staging,
         layers,
@@ -380,6 +395,7 @@ fn release(
         prerequisites: Vec::new(),
         site_path,
         source_build: SourceBuild::None,
+        local_build: None,
         refresh_dependencies: false,
         source: false,
         provenance: artifact.provenance,
@@ -495,6 +511,17 @@ pub(crate) fn declared_metadata(bytes: &[u8]) -> Result<DeploymentMetadata, Depl
         .ok_or_else(|| {
             invalid("The packaged chart declares no valid deployable role and namespace.")
         })
+}
+
+/// Release name and chart name of each dependency that a verified chart package bundles.
+///
+/// # Errors
+/// Refuses an unreadable or malformed archive and an invalid dependency name.
+#[implements("FR-161-AC-1")]
+pub fn bundled_releases(archive: &Path) -> Result<BTreeMap<ReleaseName, ReleaseName>, DeployError> {
+    let bytes = read_bounded(archive)?;
+    let metadata = inspect(&bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?.metadata;
+    declared_children(&metadata)
 }
 
 /// Name and version that a packaged chart declares for itself.

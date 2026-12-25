@@ -9,6 +9,8 @@
 mod installed;
 #[path = "../tests/support/package.rs"]
 pub(crate) mod package;
+#[path = "../tests/support/stack.rs"]
+pub(crate) mod stack;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;

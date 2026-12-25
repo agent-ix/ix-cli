@@ -10,11 +10,12 @@ installed module and are deployed only when you ask for them.
 ix install example/stack
 ix local up --profile example/stack:development --plan
 ix local up --profile example/stack:development --diff
+ix local up --profile example/stack:development
 ```
 
 `ix install` changes no cluster and none of your files. `--plan` lists the
 servers of the profile, and `--diff` compares them with the selected cluster.
-Neither one deploys anything.
+Neither one deploys anything. Without them, `ix local up` deploys the servers.
 
 | Option | Effect |
 |---|---|
@@ -57,6 +58,7 @@ credential in them.
 A module chart cannot use the credentials of your host or cluster. IX refuses to
 plan a chart that declares one in `ix-local.secrets.yaml`, or that names the
 `ghcr-creds` Secret anywhere in a rendered object, for example to pull an image,
-mount a volume or set an environment variable.
+mount a volume or set an environment variable. A pod or service account of the
+chart may name another Secret only when the chart itself creates it.
 
 `ix module validate` checks the definition.

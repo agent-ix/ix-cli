@@ -11,9 +11,7 @@ use std::io::{self, IsTerminal as _, Write};
 
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
-#[cfg(test)]
-use ix_ui::{Capabilities, Theme};
-use ix_ui::{Renderer, TerminalSession};
+use ix_ui::{Capabilities, Renderer, TerminalSession, Theme};
 
 pub(crate) struct Terminal {
     pub(crate) stdout: Renderer,
@@ -40,7 +38,7 @@ impl Terminal {
         TerminalSession::new(writer, self.stderr, format, self.stdin_is_tty)
     }
 
-    #[cfg(test)]
+    /// Plain streams without a terminal, where nobody answers a question.
     pub(crate) fn piped() -> Self {
         let renderer = Renderer::new(
             Capabilities::new(80, false, false, false),

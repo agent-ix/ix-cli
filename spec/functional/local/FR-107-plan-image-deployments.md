@@ -38,6 +38,11 @@ without stored bytes returns the registry's typed access refusal. Send the
 anonymous pull token only to the registry. A chart blob redirect is followed
 once, without that token, and only to the registry's fixed blob origin.
 
+A live deployment reads the exact pinned bytes of a cataloged chart anonymously
+first. When the registry refuses that read, look up the host credential and read
+the same pin with a repository-scoped token. Another failure looks up no
+credential. An explicit `oci://` selection stays anonymous.
+
 An image service uses one Helm release and accepts a namespace override. An
 image umbrella uses one Helm release in the chart-declared namespace or its
 discovery fallback. Preserve its bundled dependencies and let Helm handle
@@ -57,8 +62,7 @@ Without an override, use the chart-declared namespace for both scopes. Derive
 each observation from verified chart identity and rendered workload bindings.
 Observe workloads concurrently and limit active watchers to the bound that the
 host reads from `concurrency.kubectlWatch`. A slow workload does not delay its
-siblings while a watcher is free. The live provider passes that configured value
-([AGE-2352](https://linear.app/agent-ix/issue/AGE-2352)).
+siblings while a watcher is free. The live provider passes that configured value.
 
 ## Acceptance Criteria
 
@@ -69,6 +73,7 @@ siblings while a watcher is free. The live provider passes that configured value
 | FR-107-AC-3 | An umbrella with `--latest` and a tag filter retains the selected umbrella bytes and installed children, while the report shows the selected child and distinguishes the advertised version from the bundled version. Hiding an enabled child cannot remove that child's required prerequisites. | Test |
 | FR-107-AC-4 | With release namespace `apps` and explicit child namespace `preview`, an umbrella whose affected workloads render in `preview` keeps the Helm release in `apps` and binds observation and credentials to `preview`. When those workloads render in `apps`, the same request fails with a namespace conflict before credential materialization or Helm mutation. | Test |
 | FR-107-AC-5 | An anonymous selection makes zero credential lookups. The pull token reaches only the registry. A blob redirect to the registry's fixed blob origin is followed once without the token, and any other or second redirect is refused. | Test |
+| FR-107-AC-6 | A live read of a public pinned chart makes zero credential lookups. After an anonymous refusal the same pin is read with one lookup, the credential reaches only the registry token endpoint, and the scoped token reaches only the registry. A transport failure makes zero lookups. | Test |
 
 ## Dependencies
 

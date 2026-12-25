@@ -11,7 +11,7 @@ use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use crate::error::{conflict, invalid};
-use crate::{DeployError, DesiredRelease, ObjectKey, ReleaseName};
+use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
 
 const MAX_RESOURCES: usize = 2048;
 /// Name of the registry Secret that IX manages in each image namespace.
@@ -24,6 +24,8 @@ pub enum RenderMode {
     Install,
     /// Upgrade of an existing release.
     Upgrade,
+    /// Removal of an existing release.
+    Uninstall,
 }
 
 /// Declared deletion points for a Helm hook.
@@ -54,11 +56,8 @@ impl Content {
         Self::bind(body, namespace)
     }
 
-    fn bind(mut body: serde_json::Value, namespace: &Namespace) -> Result<Self, DeployError> {
-        body.get_mut("metadata")
-            .and_then(serde_json::Value::as_object_mut)
-            .ok_or_else(malformed)?
-            .insert("namespace".to_owned(), namespace.as_str().into());
+    fn bind(body: serde_json::Value, namespace: &Namespace) -> Result<Self, DeployError> {
+        let mut body = bound(body, namespace)?;
         body.sort_all_objects();
         let bytes = serde_json::to_vec(&body).map_err(|_| malformed())?;
         let mut content = [0; 32];
@@ -67,27 +66,55 @@ impl Content {
     }
 }
 
-#[derive(Eq, PartialEq)]
+/// Write the effective namespace into an object that may omit it.
+fn bound(
+    mut body: serde_json::Value,
+    namespace: &Namespace,
+) -> Result<serde_json::Value, DeployError> {
+    body.get_mut("metadata")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(malformed)?
+        .insert("namespace".to_owned(), namespace.as_str().into());
+    Ok(body)
+}
+
 struct Rendered {
     content: Content,
+    body: serde_json::Value,
     hook: Option<BTreeSet<HookDeletion>>,
     child: Option<ReleaseName>,
 }
 
+/// Release authority under which rendered documents are classified.
+#[derive(Clone)]
+pub(crate) struct Binding {
+    /// Release that renders or recorded the documents.
+    pub(crate) release: ReleaseKey,
+    /// Only admitted namespace, or any namespace for a recorded release.
+    pub(crate) workload: Option<Namespace>,
+    /// Whether each document names the bundled child that renders it.
+    pub(crate) bundled: bool,
+}
+
 /// Redacted scope of a rendered chart in a specific Helm operation mode.
 pub struct RenderScope {
+    binding: Binding,
     mode: RenderMode,
     objects: BTreeMap<ObjectKey, Rendered>,
     registry_pull: bool,
+    /// Namespace and name of each Secret that a pod or a service account names.
+    secret_references: BTreeSet<(String, String)>,
     registry_named: bool,
 }
 
 impl RenderScope {
-    pub(crate) const fn new(mode: RenderMode) -> Self {
+    pub(crate) const fn new(binding: Binding, mode: RenderMode) -> Self {
         Self {
+            binding,
             mode,
             objects: BTreeMap::new(),
             registry_pull: false,
+            secret_references: BTreeSet::new(),
             registry_named: false,
         }
     }
@@ -115,6 +142,11 @@ impl RenderScope {
         self.objects.get(key).map(|object| object.content)
     }
 
+    /// Rendered payload, which may contain protected values.
+    pub(crate) fn body(&self, key: &ObjectKey) -> Option<&serde_json::Value> {
+        self.objects.get(key).map(|object| &object.body)
+    }
+
     /// Deletion points for the applicable hook on this object.
     #[must_use]
     pub fn hook(&self, key: &ObjectKey) -> Option<&BTreeSet<HookDeletion>> {
@@ -132,6 +164,30 @@ impl RenderScope {
             .map(|(key, object)| (key, object.child.as_ref()))
     }
 
+    /// Address of each concrete host that a rendered Ingress declares, once.
+    #[must_use]
+    #[implements("FR-162-AC-3")]
+    pub fn addresses(&self) -> Vec<String> {
+        let mut addresses = Vec::new();
+        for (key, object) in &self.objects {
+            if key.kind() != "Ingress" || object.hook.is_some() {
+                continue;
+            }
+            for host in ingress_hosts(&object.body) {
+                let scheme = if is_encrypted(&object.body, host) {
+                    "https"
+                } else {
+                    "http"
+                };
+                let address = format!("{scheme}://{host}");
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+        }
+        addresses
+    }
+
     pub(crate) fn children(&self) -> BTreeSet<&ReleaseName> {
         self.objects
             .values()
@@ -143,20 +199,44 @@ impl RenderScope {
         self.registry_pull
     }
 
+    /// First Secret that a pod can read and that the release does not create.
+    #[implements("FR-181-AC-8")]
+    pub(crate) fn foreign_secret(&self) -> Option<(&str, &str)> {
+        let created = self
+            .objects()
+            .filter(|key| key.kind() == "Secret")
+            .map(|key| (key.namespace().as_str(), key.name()))
+            .collect::<BTreeSet<_>>();
+        self.secret_references
+            .iter()
+            .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
+            .find(|reference| !created.contains(reference))
+    }
+
     /// Whether any object, an inactive hook included, names the managed registry Secret.
     pub(crate) const fn registry_named(&self) -> bool {
         self.registry_named
     }
 
     pub(crate) fn same_effective_content(&self, observed: &Self) -> bool {
-        self.mode == observed.mode && self.objects == observed.objects
+        self.mode == observed.mode
+            && self.objects.len() == observed.objects.len()
+            && self.objects.iter().all(|(key, object)| {
+                observed.objects.get(key).is_some_and(|other| {
+                    object.content == other.content
+                        && object.hook == other.hook
+                        && object.child == other.child
+                })
+            })
     }
 
-    pub(crate) fn collect(
-        &mut self,
-        release: &DesiredRelease,
-        rendered: &[u8],
-    ) -> Result<(), DeployError> {
+    /// Whether documents of the same release and operation have exactly this content.
+    pub(crate) fn matches_documents(&self, documents: &str) -> bool {
+        let mut other = Self::new(self.binding.clone(), self.mode);
+        other.collect(documents.as_bytes()).is_ok() && self.same_effective_content(&other)
+    }
+
+    pub(crate) fn collect(&mut self, rendered: &[u8]) -> Result<(), DeployError> {
         let text =
             std::str::from_utf8(rendered).map_err(|_| invalid("Helm rendered invalid UTF-8."))?;
         let mut offset = 0;
@@ -164,20 +244,15 @@ impl RenderScope {
         let mut count = 0;
         for line in text.split_inclusive('\n') {
             if line.trim_end_matches(['\n', '\r', ' ']) == "---" {
-                self.collect_document(release, &text[start..offset], &mut count)?;
+                self.collect_document(&text[start..offset], &mut count)?;
                 start = offset + line.len();
             }
             offset += line.len();
         }
-        self.collect_document(release, &text[start..], &mut count)
+        self.collect_document(&text[start..], &mut count)
     }
 
-    fn collect_document(
-        &mut self,
-        release: &DesiredRelease,
-        document: &str,
-        count: &mut usize,
-    ) -> Result<(), DeployError> {
+    fn collect_document(&mut self, document: &str, count: &mut usize) -> Result<(), DeployError> {
         *count += 1;
         if *count > MAX_RESOURCES + 1 {
             return Err(invalid("A Helm chart exceeds the rendered resource limit."));
@@ -194,6 +269,15 @@ impl RenderScope {
         // A later operation can run a hook that is inactive in this mode.
         self.registry_named |= names_registry_secret(&body);
         let object = ManifestObject::deserialize(&body).map_err(|_| malformed())?;
+        let mut names = BTreeSet::new();
+        secret_names(readers(&body), &mut names);
+        let namespace = object
+            .metadata
+            .namespace
+            .as_deref()
+            .unwrap_or_else(|| self.binding.release.namespace().as_str());
+        self.secret_references
+            .extend(names.into_iter().map(|name| (namespace.to_owned(), name)));
         let hook = match hook_for(&object.metadata.annotations, self.mode)? {
             Hook::Inactive => return Ok(()),
             Hook::Regular => None,
@@ -202,9 +286,14 @@ impl RenderScope {
         let namespace = match object.metadata.namespace {
             Some(namespace) => Namespace::try_new(&namespace)
                 .map_err(|_| invalid("Invalid rendered Kubernetes namespace."))?,
-            None => release.key.namespace().clone(),
+            None => self.binding.release.namespace().clone(),
         };
-        if namespace != release.workload_namespace {
+        if self
+            .binding
+            .workload
+            .as_ref()
+            .is_some_and(|admitted| *admitted != namespace)
+        {
             return Err(conflict(
                 "A rendered object is outside the admitted workload namespace.",
             ));
@@ -215,14 +304,15 @@ impl RenderScope {
             namespace,
             &object.metadata.name,
         )?;
-        let child = if release.source {
-            None
+        let child = if self.binding.bundled {
+            bundled_child(&self.binding.release, document)?
         } else {
-            bundled_child(release, document)?
+            None
         };
         self.registry_pull |= references_registry_secret(&body);
         let rendered = Rendered {
-            content: Content::bind(body, key.namespace())?,
+            content: Content::bind(body.clone(), key.namespace())?,
+            body: bound(body, key.namespace())?,
             hook,
             child,
         };
@@ -240,17 +330,14 @@ fn malformed() -> DeployError {
 }
 
 /// Read the subchart named by Helm's own source comment.
-fn bundled_child(
-    release: &DesiredRelease,
-    document: &str,
-) -> Result<Option<ReleaseName>, DeployError> {
+fn bundled_child(release: &ReleaseKey, document: &str) -> Result<Option<ReleaseName>, DeployError> {
     let origin = document
         .lines()
         .find(|line| !line.trim().is_empty())
         .and_then(|line| line.strip_prefix("# Source: "))
         .ok_or_else(|| invalid("A rendered object lacks Helm chart provenance."))?;
     let mut segments = origin.split('/');
-    if segments.next() != Some(release.key.name().as_str()) {
+    if segments.next() != Some(release.name().as_str()) {
         return Err(conflict("A rendered object identifies another chart."));
     }
     if segments.next() != Some("charts") {
@@ -295,8 +382,8 @@ fn hook_for(annotations: &BTreeMap<String, String>, mode: RenderMode) -> Result<
         applicable |= match phase {
             "pre-install" | "post-install" => mode == RenderMode::Install,
             "pre-upgrade" | "post-upgrade" => mode == RenderMode::Upgrade,
-            "pre-delete" | "post-delete" | "pre-rollback" | "post-rollback" | "test"
-            | "test-success" | "test-failure" => false,
+            "pre-delete" | "post-delete" => mode == RenderMode::Uninstall,
+            "pre-rollback" | "post-rollback" | "test" | "test-success" | "test-failure" => false,
             _ => return Err(invalid("Helm rendered an unclassified hook phase.")),
         };
     }
@@ -320,6 +407,95 @@ fn hook_for(annotations: &BTreeMap<String, String>, mode: RenderMode) -> Result<
         .collect::<Result<_, _>>()?;
     Ok(Hook::Active(deletion))
 }
+
+fn ingress_hosts(ingress: &serde_json::Value) -> impl Iterator<Item = &str> {
+    ingress
+        .pointer("/spec/rules")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| rule.get("host")?.as_str())
+        .filter(|host| !host.is_empty() && !host.contains('*'))
+}
+
+/// Whether a TLS entry of this Ingress covers a host, directly or with a wildcard.
+fn is_encrypted(ingress: &serde_json::Value, host: &str) -> bool {
+    ingress
+        .pointer("/spec/tls")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("hosts")?.as_array())
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .any(|covered| {
+            covered == host
+                || covered.strip_prefix("*.").is_some_and(|domain| {
+                    host.split_once('.')
+                        .is_some_and(|(_, parent)| parent == domain)
+                })
+        })
+}
+
+/// Part of an object that gives a pod access to Secrets.
+fn readers(body: &serde_json::Value) -> Option<&serde_json::Value> {
+    match body.get("kind").and_then(serde_json::Value::as_str) {
+        Some("ServiceAccount") => Some(body),
+        // Only a hook that the present operation does not run may be a bare pod.
+        Some("Pod") => body.get("spec"),
+        _ => POD_SPECS.iter().find_map(|pointer| body.pointer(pointer)),
+    }
+}
+
+/// Collect every Secret name below one value. A reference without a name is empty.
+fn secret_names(value: Option<&serde_json::Value>, names: &mut BTreeSet<String>) {
+    use serde_json::Value;
+    let name = |reference: &Value| {
+        reference
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match value {
+        Some(Value::Array(entries)) => {
+            for entry in entries {
+                secret_names(Some(entry), names);
+            }
+        }
+        Some(Value::Object(fields)) => {
+            for (field, child) in fields {
+                match field.as_str() {
+                    "imagePullSecrets" | "secrets" => {
+                        names.extend(child.as_array().into_iter().flatten().map(name));
+                    }
+                    "secretName" => {
+                        names.insert(child.as_str().unwrap_or_default().to_owned());
+                    }
+                    // A volume names its Secret as `secretName`, a projected source as `name`.
+                    "secret" if child.get("secretName").is_none() => {
+                        names.insert(name(child));
+                    }
+                    "secretKeyRef" => {
+                        names.insert(name(child));
+                    }
+                    reference if reference.ends_with("ecretRef") => {
+                        names.insert(name(child));
+                    }
+                    _ => {}
+                }
+                secret_names(Some(child), names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Places of a pod specification in the admitted workload kinds.
+const POD_SPECS: [&str; 2] = [
+    "/spec/template/spec",
+    "/spec/jobTemplate/spec/template/spec",
+];
 
 /// Whether any value of an object is the name of the managed registry Secret.
 ///
@@ -351,20 +527,17 @@ fn references_registry_secret(body: &serde_json::Value) -> bool {
     if body.get("kind").and_then(serde_json::Value::as_str) == Some("ServiceAccount") {
         return names_secret(body);
     }
-    [
-        "/spec/template/spec",
-        "/spec/jobTemplate/spec/template/spec",
-    ]
-    .iter()
-    .filter_map(|pointer| body.pointer(pointer))
-    .any(|pod| {
-        names_secret(pod)
-            && ["containers", "initContainers"]
-                .iter()
-                .filter_map(|field| pod.get(field).and_then(serde_json::Value::as_array))
-                .flatten()
-                .filter_map(|container| container.get("image"))
-                .filter_map(serde_json::Value::as_str)
-                .any(|image| image.starts_with("ghcr.io/"))
-    })
+    POD_SPECS
+        .iter()
+        .filter_map(|pointer| body.pointer(pointer))
+        .any(|pod| {
+            names_secret(pod)
+                && ["containers", "initContainers"]
+                    .iter()
+                    .filter_map(|field| pod.get(field).and_then(serde_json::Value::as_array))
+                    .flatten()
+                    .filter_map(|container| container.get("image"))
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|image| image.starts_with("ghcr.io/"))
+        })
 }

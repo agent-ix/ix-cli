@@ -195,27 +195,26 @@ pub(crate) fn snapshot(args: &ArgMatches) -> Result<ConfigSnapshot, HostError> {
     Ok(store.snapshot("local", &process_env, &[])?)
 }
 
-fn certificate_timeout() -> Result<Duration, Error> {
-    match env::var("IX_CERT_WAIT_TIMEOUT_SECONDS") {
-        Ok(text) if !text.is_empty() => {
-            let secs: u32 = text
-                .parse()
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "IX_CERT_WAIT_TIMEOUT_SECONDS must be a positive integer.",
-                    )
-                })?;
-            Ok(Duration::from_secs(u64::from(secs)))
-        }
-        Ok(_) | Err(env::VarError::NotPresent) => Ok(Duration::from_secs(120)),
-        Err(env::VarError::NotUnicode(_)) => Err(Error::new(
-            ErrorCode::Invalid,
-            "IX_CERT_WAIT_TIMEOUT_SECONDS must be a positive integer.",
-        )),
-    }
+pub(crate) fn certificate_timeout() -> Result<Duration, Error> {
+    positive_seconds("IX_CERT_WAIT_TIMEOUT_SECONDS", 120)
+}
+
+/// Read a limit from the environment. An empty value selects the default.
+pub(crate) fn positive_seconds(name: &str, default: u32) -> Result<Duration, Error> {
+    let seconds = match env::var(name) {
+        Ok(text) if text.is_empty() => Some(default),
+        Ok(text) => text.parse().ok().filter(|value| *value > 0),
+        Err(env::VarError::NotPresent) => Some(default),
+        Err(env::VarError::NotUnicode(_)) => None,
+    };
+    seconds
+        .map(|seconds| Duration::from_secs(u64::from(seconds)))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                format!("{name} must be a positive integer."),
+            )
+        })
 }
 
 pub(crate) fn has_prompt(args: &ArgMatches) -> bool {

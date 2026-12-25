@@ -30,8 +30,8 @@ the [ix-agent-skills README](../ix-agent-skills/README.md).
 
 ## Profiles and bundles
 
-`ix local up --profile <publisher>/<module>:<name>` plans the servers of an
-installed module. See [docs/local-profiles.md](docs/local-profiles.md).
+`ix local up --profile <publisher>/<module>:<name>` deploys the servers of
+an installed module, and `--plan` previews them. See [docs/local-profiles.md](docs/local-profiles.md).
 
 ## Updates
 

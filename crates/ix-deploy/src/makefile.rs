@@ -3,6 +3,8 @@
 
 //! Prove that a captured Makefile loads images only into the bound cluster (FR-106).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use ix_trace_rs::implements;
 
 use crate::plan::SourceBuild;
@@ -15,6 +17,8 @@ const DYNAMIC: [&str; 3] = ["$(eval", "${eval", ".RECIPEPREFIX"];
 const DIRECTIVES: [&str; 7] = [
     "include", "-include", "sinclude", "define", "override", "load", "-load",
 ];
+/// Directives that cannot add a rule but can contain a colon.
+const LISTS: [&str; 4] = ["vpath", "export", "unexport", "undefine"];
 const MAX_REFERENCES: usize = 8;
 
 /// One logical line, as Make reads it.
@@ -123,8 +127,12 @@ fn uncommented(rest: &str) -> &str {
 /// Targets and the rest of a rule line, or none for another kind of syntax.
 fn rule(line: &str) -> Option<(&str, &str)> {
     let (targets, rest) = line.split_once(':')?;
+    let directive = targets
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| DIRECTIVES.contains(&word) || LISTS.contains(&word));
     let assignment = targets.contains('=') || rest.trim_start_matches(':').starts_with('=');
-    (!assignment).then_some((targets, rest))
+    (!directive && !assignment).then_some((targets, rest))
 }
 
 /// Whether a line can add a rule or a variable that its own text does not show.
@@ -281,4 +289,76 @@ fn assignments<'a>(makefile: &'a [Line], name: &str) -> Option<Vec<(&'a str, &'a
         }
     }
     Some(found)
+}
+
+/// Images that a proven load recipe names, with the variables that name them.
+pub(crate) struct LoadedImages {
+    /// Exact references, once each.
+    pub(crate) references: BTreeSet<String>,
+    /// Single value of each referenced variable.
+    pub(crate) variables: BTreeMap<String, String>,
+}
+
+/// Resolve the images of a load recipe that [`source_build`] proved.
+///
+/// Returns nothing when a variable has more than one assignment or when the recipe
+/// loads an archive, because no single image identity follows from either.
+#[implements("FR-106-AC-3")]
+pub(crate) fn loaded_images(bytes: &[u8]) -> Option<LoadedImages> {
+    let lines = logical_lines(std::str::from_utf8(bytes).ok()?);
+    let recipe = lines
+        .iter()
+        .skip_while(|line| {
+            line.syntax()
+                .and_then(rule)
+                .is_none_or(|(targets, _)| !names_load(targets))
+        })
+        .skip(1)
+        .map_while(|line| match line {
+            Line::Recipe(command) => Some(command),
+            Line::Syntax(_) => None,
+        });
+    let mut loaded = LoadedImages {
+        references: BTreeSet::new(),
+        variables: BTreeMap::new(),
+    };
+    for command in recipe {
+        let command = command.trim();
+        let command = command.strip_prefix('@').unwrap_or(command);
+        let mut words = command
+            .strip_prefix("kind load docker-image ")?
+            .split_whitespace();
+        while let Some(word) = words.next() {
+            if word == "--name" {
+                words.next()?;
+            } else {
+                let image = expand(word, &lines, &mut loaded.variables, MAX_REFERENCES)?;
+                loaded.references.insert(image);
+            }
+        }
+    }
+    (!loaded.references.is_empty()).then_some(loaded)
+}
+
+fn expand(
+    word: &str,
+    makefile: &[Line],
+    variables: &mut BTreeMap<String, String>,
+    depth: usize,
+) -> Option<String> {
+    let depth = depth.checked_sub(1)?;
+    let mut parts = word.split("$(");
+    let mut text = parts.next()?.to_owned();
+    for part in parts {
+        let (name, rest) = part.split_once(')')?;
+        let found = assignments(makefile, name)?;
+        let [(_, value)] = found.as_slice() else {
+            return None;
+        };
+        let value = expand(value, makefile, variables, depth)?;
+        text.push_str(&value);
+        text.push_str(rest);
+        variables.insert(name.to_owned(), value);
+    }
+    Some(text)
 }

@@ -9,14 +9,22 @@ mod constraint;
 mod credentials;
 mod effects;
 mod error;
+mod gate;
 mod helm;
 mod image;
+mod kube;
+mod live;
 mod local_image;
 mod makefile;
+mod materialize;
 mod module;
+mod patch;
 mod plan;
 mod render;
+mod revision;
+mod rollout;
 mod source;
+mod source_image;
 mod values;
 mod workload;
 
@@ -29,17 +37,24 @@ pub use effects::{
 pub use error::{DeployError, DeployErrorCode};
 pub use helm::{Helm, HelmUpgrade, PreviewMode};
 pub use image::{
-    AdmittedChart, ImageOptions, ImagePackage, ServerPackage, plan_image, plan_server,
+    AdmittedChart, ImageOptions, ImagePackage, ServerPackage, bundled_releases, plan_image,
+    plan_server,
+};
+pub use live::{
+    DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, HaltTarget,
+    LiveOptions, LiveParts, LiveSession,
 };
 pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
+pub use materialize::CredentialSource;
 pub use module::{ModuleAuthority, ModulePlanError, ModuleReceipts, ModuleServers};
 pub use plan::{
     ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
     Plan, PreparedImage, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,
 };
 pub use render::{Content, HookDeletion, RenderMode, RenderScope};
+pub use rollout::{Rollout, RolloutDetail};
 pub use source::{SourceOptions, SourceRequest, plan_source};
 pub use values::{Values, read_values};
 pub use workload::{
@@ -47,5 +62,8 @@ pub use workload::{
     WorkloadState, reconcile_workloads,
 };
 
+#[cfg(any(test, feature = "synthetic"))]
+#[doc(hidden)]
+pub mod synthetic;
 #[cfg(test)]
 mod tests;

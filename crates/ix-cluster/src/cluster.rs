@@ -206,6 +206,12 @@ pub struct DeploymentGuard<'a> {
 }
 
 impl DeploymentGuard<'_> {
+    /// Verified deployment instance of this scope.
+    #[must_use]
+    pub const fn deployment(&self) -> &DeploymentContext {
+        self.context
+    }
+
     /// Original immutable invocation context while mutation exclusion is held.
     #[must_use]
     pub const fn context(&self) -> &Context {
@@ -516,6 +522,33 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(id)
     }
 
+    /// Run one Docker, kind or Make command against the bound Docker endpoint.
+    ///
+    /// # Errors
+    /// Returns a typed transport, timeout or interruption failure. A nonzero exit is a result.
+    #[implements("FR-109-AC-2")]
+    pub fn command(
+        &self,
+        program: Program,
+        args: &[OsString],
+        timeout: Duration,
+    ) -> Result<CommandResult, Error> {
+        self.execute_provider(program, args, &[], timeout)
+    }
+
+    /// Observe the node names again and confirm that no node was replaced.
+    ///
+    /// # Errors
+    /// Refuses a changed or unobservable membership.
+    #[implements("FR-110-AC-4")]
+    pub fn deployment_nodes(&self, bound: &DeploymentContext) -> Result<BTreeSet<String>, Error> {
+        let current = self.existing()?;
+        if !current.same_members(&bound.instance) {
+            return Err(changed());
+        }
+        Ok(current.members.into_keys().collect())
+    }
+
     /// Hold the selected cluster's mutation lock for the lifetime of the file.
     ///
     /// # Errors
@@ -564,6 +597,7 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Kind => "kind request",
                 Program::Kubectl => "Kubernetes request",
                 Program::Helm => "Helm request",
+                Program::Make => "source build",
             },
         )
     }

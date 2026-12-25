@@ -81,6 +81,7 @@ impl Call {
             Program::Kubectl => !matches!(verb, Some("get" | "config")),
             Program::Docker => matches!(verb, Some("start" | "stop")),
             Program::Kind => !matches!(verb, Some("get")),
+            Program::Make => true,
         }
     }
 }
@@ -1012,6 +1013,7 @@ impl Executor for Fixture {
             Program::Kind => self.kind(&parts),
             Program::Helm => self.helm(&parts, values.as_ref())?,
             Program::Kubectl => self.kubectl(&parts, &input),
+            Program::Make => None,
         };
         Ok(result.unwrap_or_else(|| panic!("unexpected provider call: {}", args.join(" "))))
     }

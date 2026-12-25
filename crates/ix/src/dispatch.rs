@@ -8,6 +8,7 @@ use std::cell::OnceCell;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{ArgMatches, Command};
 use clap_complete::Shell;
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::LONG_VERSION;
 use crate::cluster::{self, Route as ClusterRoute};
+use crate::deployment::{LocalOperation, Process, local_operations};
 use crate::diagnostics::HostError;
 use crate::marketplace;
 use crate::modules::{self, ModuleError, ModuleInvocation, ModuleSelection};
@@ -68,6 +70,7 @@ pub(crate) trait Providers {
 pub(crate) struct BaseDistribution<'a> {
     args: &'a [OsString],
     installed: OnceCell<InstalledModules>,
+    operations: OnceCell<Vec<LocalOperation<Process>>>,
     catalog_fetcher: fn() -> NativeFetcher<'static>,
 }
 
@@ -76,6 +79,7 @@ impl<'a> BaseDistribution<'a> {
         Self {
             args,
             installed: OnceCell::new(),
+            operations: OnceCell::new(),
             catalog_fetcher: NativeFetcher::new,
         }
     }
@@ -88,13 +92,14 @@ impl<'a> BaseDistribution<'a> {
         Self {
             args,
             installed: OnceCell::new(),
+            operations: OnceCell::new(),
             catalog_fetcher,
         }
     }
 }
 
 impl Providers for BaseDistribution<'_> {
-    #[implements("FR-131-AC-1", "FR-131-AC-4")]
+    #[implements("FR-131-AC-1", "FR-131-AC-4", "FR-163-AC-1")]
     fn modules(&self) -> ModuleRegistry<'_> {
         let installed = self
             .installed
@@ -104,6 +109,12 @@ impl Providers for BaseDistribution<'_> {
             // Publication admits no conflicting owners, so the records disagree.
             registry = ModuleRegistry::new(routes::reserved_roots());
             registry.mark_unavailable(BrokerFailure::StateInvalid);
+        }
+        for operation in self
+            .operations
+            .get_or_init(|| local_operations(&Arc::new(Process), self.args))
+        {
+            registry.register_operation(operation);
         }
         registry
     }
@@ -127,7 +138,10 @@ impl Providers for BaseDistribution<'_> {
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
             ["local", "init"] => cluster::init(args),
-            ["local", "up"] => crate::deployment::run(args, output),
+            ["local", "up"] => crate::deployment::run(&Process, args, output),
+            ["local", "halt"] => crate::deployment::halt(&Process, args, output),
+            ["local", "list"] => crate::deployment::list(&Process, args, output),
+            ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
             ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
             ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
             ["local", "status"] | ["local", "cluster", "status"] => {

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
+use crate::makefile::LoadedImages;
+use crate::render::Binding;
 use crate::{
     CredentialRequirement, DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad,
     NodeLoadReport, ObjectKey, RenderMode, RenderScope, SecretContract, SecretDestination, Values,
@@ -91,9 +93,17 @@ pub(crate) enum SourceBuild {
     Unbound,
 }
 
+/// Checkout inputs of a source build that IX runs itself.
+pub(crate) struct LocalBuild {
+    pub(crate) checkout: PathBuf,
+    pub(crate) makefile: Vec<u8>,
+    pub(crate) images: LoadedImages,
+}
+
 /// Exact staged chart inputs, validated values, and inter-release prerequisites.
 pub struct DesiredRelease {
     pub(crate) key: ReleaseKey,
+    pub(crate) chart_name: String,
     pub(crate) chart: PathBuf,
     pub(crate) staging: TempDir,
     pub(crate) layers: Vec<Values>,
@@ -101,6 +111,7 @@ pub struct DesiredRelease {
     pub(crate) prerequisites: Vec<ReleaseKey>,
     pub(crate) site_path: Option<PathBuf>,
     pub(crate) source_build: SourceBuild,
+    pub(crate) local_build: Option<LocalBuild>,
     pub(crate) refresh_dependencies: bool,
     pub(crate) source: bool,
     pub(crate) provenance: String,
@@ -119,6 +130,12 @@ impl DesiredRelease {
     #[must_use]
     pub const fn key(&self) -> &ReleaseKey {
         &self.key
+    }
+
+    /// Name that the selected chart declares for itself.
+    #[must_use]
+    pub fn chart_name(&self) -> &str {
+        &self.chart_name
     }
 
     /// Private, invocation-owned chart path for the provider.
@@ -151,6 +168,15 @@ impl DesiredRelease {
         self.authority.as_deref()?.downcast_ref()
     }
 
+    /// Authority for the documents that this release renders or recorded.
+    pub(crate) fn binding(&self) -> Binding {
+        Binding {
+            release: self.key.clone(),
+            workload: Some(self.workload_namespace.clone()),
+            bundled: !self.source,
+        }
+    }
+
     /// Whether selected source dependencies require resolution before rendering.
     #[must_use]
     pub const fn requires_dependency_resolution(&self) -> bool {
@@ -161,6 +187,23 @@ impl DesiredRelease {
     #[must_use]
     pub fn secret_contracts(&self) -> &[SecretContract] {
         &self.secrets
+    }
+
+    /// Shared pull Secret of the workload namespace, when a rendered pod uses it.
+    pub(crate) fn pull_destination(&self) -> Result<Option<SecretDestination>, DeployError> {
+        if !self.pull_secret {
+            return Ok(None);
+        }
+        Ok(Some(SecretDestination {
+            key: ObjectKey::try_new(
+                "v1",
+                "Secret",
+                self.workload_namespace.clone(),
+                "ghcr-creds",
+            )?,
+            owner: EffectOwner::Registry,
+            keys: BTreeMap::from([(".dockerconfigjson".to_owned(), "ghcr".to_owned())]),
+        }))
     }
 
     /// Associate an observed release with this complete, private intent.
@@ -205,6 +248,26 @@ pub(crate) fn add_part(digest: &mut Context, bytes: &[u8]) {
 /// Opaque equality evidence for desired intent. Reports never serialize it.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Intent([u8; 32]);
+
+impl Intent {
+    pub(crate) const fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Intent of a record that names none. It never equals a selected intent.
+    pub(crate) fn of_record(record: &[u8]) -> Self {
+        let mut digest = Context::new(&SHA256);
+        add_part(&mut digest, b"recorded release");
+        add_part(&mut digest, record);
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(digest.finish().as_ref());
+        Self(bytes)
+    }
+}
 
 /// Provider-confirmed release state. A present release without matching intent is indeterminate.
 #[derive(Clone, Copy)]
@@ -408,6 +471,7 @@ impl Plan {
                     key: key.clone(),
                     environment: Vec::new(),
                     source: None,
+                    prompt: None,
                 }));
             }
         }
@@ -482,6 +546,27 @@ impl Plan {
         }
         self.secret_destinations(&reserved)?;
         Self::new(self.cluster, self.releases)
+    }
+
+    /// Add the last value layer of one release, before the plan is rendered.
+    ///
+    /// # Errors
+    /// Refuses a release outside the plan, a rendered plan and a value that is not a mapping.
+    #[implements("FR-129-AC-3")]
+    pub fn add_values(
+        &mut self,
+        key: &ReleaseKey,
+        values: &serde_json::Value,
+    ) -> Result<(), DeployError> {
+        let release = self
+            .releases
+            .iter_mut()
+            .find(|release| release.key == *key && release.scope.is_none())
+            .ok_or_else(|| invalid("The values name no release that can still change."))?;
+        release
+            .layers
+            .push(Values::parse(values.to_string().as_bytes())?);
+        Ok(())
     }
 
     pub(crate) fn map_releases(
@@ -576,6 +661,7 @@ impl Plan {
             stopped |= report.diagnostic == Some(DeployErrorCode::Interrupted.as_str())
                 || !continue_on_error && !report.outcome.succeeded();
             outcomes.insert(release.key.clone(), report.outcome);
+            provider.finished(&report);
             reports.push(report);
         }
         Ok(reports)
@@ -594,18 +680,7 @@ fn collect_destinations(
                 .iter()
                 .map(|secret| secret.destination().clone()),
         );
-        if release.pull_secret {
-            destinations.push(SecretDestination {
-                key: ObjectKey::try_new(
-                    "v1",
-                    "Secret",
-                    release.workload_namespace.clone(),
-                    "ghcr-creds",
-                )?,
-                owner: EffectOwner::Registry,
-                keys: BTreeMap::from([(".dockerconfigjson".to_owned(), "ghcr".to_owned())]),
-            });
-        }
+        destinations.extend(release.pull_destination()?);
     }
     admit_secrets(destinations, reserved)
 }
@@ -756,6 +831,11 @@ fn settle(
                     ..ApplyReport::diagnostic(release, Stage::Helm, &error, outcome)
                 }
             }
+            // A refused write leaves an object behind that the revision records.
+            Err(error) if error.code() == DeployErrorCode::Conflict => ApplyReport {
+                revision: Some(revision),
+                ..ApplyReport::diagnostic(release, Stage::Helm, &error, Outcome::Failed)
+            },
             _ => finish(provider, release, deployed, images),
         };
     }
@@ -903,6 +983,9 @@ pub trait ApplySession {
         expected: ReleaseObservation,
         command: &HelmUpgrade,
     ) -> Result<(), DeployError>;
+
+    /// Receive the final report of each planned release in order.
+    fn finished(&mut self, _report: &ApplyReport) {}
 
     /// Verify remaining workload effects for one confirmed Helm revision.
     ///
