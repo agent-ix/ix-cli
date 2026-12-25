@@ -7,7 +7,9 @@
 
 mod diagnostics;
 mod dispatch;
+mod help;
 mod routes;
+mod terminal;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -15,10 +17,12 @@ use std::process::ExitCode;
 
 use clap::error::ErrorKind;
 use ix_cli_kit::Outcome;
-use ix_cli_kit::streams::{ColorChoice, ColorDecision, Diagnostics, DiagnosticsFormat};
+use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
 
 use diagnostics::HostError;
+use dispatch::{InvocationOutput, Selection};
+use terminal::Terminal;
 
 const LONG_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -29,20 +33,31 @@ const LONG_VERSION: &str = concat!(
     ")",
 );
 
+enum Plan<'a> {
+    Dispatch(Selection<'a>),
+    Parser(&'a clap::Error),
+    Rejected(HostError),
+}
+
 fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let terminal = Terminal::process(&stdout, &stderr);
     execute(
         &args,
         &dispatch::BaseDistribution,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-        ColorChoice::Auto.resolve(),
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+        &terminal,
     )
 }
 
 #[implements(
     "FR-047-AC-2",
     "FR-047-AC-5",
+    "FR-048-AC-5",
+    "FR-048-AC-12",
     "FR-049-AC-1",
     "FR-049-AC-2",
     "FR-049-AC-6"
@@ -52,24 +67,58 @@ fn execute(
     providers: &impl dispatch::Providers,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
-    color: ColorDecision,
+    terminal: &Terminal,
 ) -> ExitCode {
     let mut command = routes::command();
     let parsed = command.try_get_matches_from_mut(args);
+    let plan = match &parsed {
+        Ok(matches) => match dispatch::select(&command, matches) {
+            Ok(selected) => Plan::Dispatch(selected),
+            Err(error) => Plan::Rejected(error),
+        },
+        Err(error) => Plan::Parser(error),
+    };
     let format = match &parsed {
         Ok(matches) => matches
             .get_one::<DiagnosticsFormat>(routes::DIAGNOSTICS_FORMAT)
-            .copied()
-            .unwrap_or_default(),
-        Err(_) => diagnostics::format_for_parse_error(args),
+            .copied(),
+        Err(_) => Some(diagnostics::format_for_parse_error(args)),
     };
-    let result = match parsed {
-        Ok(matches) => dispatch::run(&command, &matches, providers, stdout),
-        Err(error) => match error.kind() {
-            ErrorKind::DisplayHelp
-            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-            | ErrorKind::DisplayVersion => {
-                dispatch::write_output(stdout, error.to_string().as_bytes())
+    let format = format.unwrap_or_else(|| {
+        if matches!(
+            plan,
+            Plan::Rejected(HostError::UnknownCommand | HostError::RemovedClusterUp)
+        ) {
+            // These names have no provider that owns the remaining arguments.
+            diagnostics::format_for_parse_error(args)
+        } else {
+            DiagnosticsFormat::default()
+        }
+    });
+    let machine_result = match &plan {
+        Plan::Dispatch(selected) => selected.machine_result(),
+        Plan::Parser(_) => dispatch::machine_result_on_parse_error(args),
+        Plan::Rejected(_) => false,
+    };
+    let mut diagnostics = terminal.diagnostic_session(stderr, format);
+    if machine_result {
+        diagnostics = diagnostics.with_machine_result();
+    }
+    let mut output = InvocationOutput {
+        stdout,
+        renderer: terminal.stdout,
+        terminal: &mut diagnostics,
+    };
+    let result = match plan {
+        Plan::Dispatch(selected) => dispatch::run(selected, providers, &mut output),
+        Plan::Rejected(error) => Err(error),
+        Plan::Parser(error) => match error.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                help::requested(args, output.renderer)
+                    .and_then(|help| dispatch::write_output(output.stdout, help.as_bytes()))
+            }
+            ErrorKind::DisplayVersion => {
+                dispatch::write_output(output.stdout, error.to_string().as_bytes())
             }
             ErrorKind::InvalidSubcommand => Err(HostError::UnknownCommand),
             kind => Err(HostError::invalid_invocation(kind)),
@@ -78,10 +127,7 @@ fn execute(
     match result {
         Ok(exit) => exit,
         Err(error) => {
-            if error
-                .write(Diagnostics::new(format, color), stderr)
-                .is_err()
-            {
+            if error.write(output.terminal).is_err() {
                 return Outcome::Internal.into();
             }
             error.exit_code()
@@ -101,7 +147,7 @@ mod tests {
     use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
     use ix_trace_rs::trace;
 
-    use super::{ColorDecision, execute};
+    use super::{Terminal, execute};
     use crate::dispatch::{OptionalRoute, Providers};
 
     #[derive(Default)]
@@ -130,13 +176,7 @@ mod tests {
             .map(OsString::from)
             .collect::<Vec<_>>();
         let mut stderr = Vec::new();
-        let status = execute(
-            &args,
-            resolver,
-            stdout,
-            &mut stderr,
-            ColorDecision::default(),
-        );
+        let status = execute(&args, resolver, stdout, &mut stderr, &Terminal::piped());
         (status, stderr)
     }
 
@@ -165,6 +205,59 @@ mod tests {
             assert!(!diagnostics.is_empty(), "{args:?}");
         }
         assert_eq!(resolver.calls.get(), 0);
+    }
+
+    #[trace("FR-048-AC-5")]
+    #[test]
+    fn help_ignores_an_invalid_optional_provider_at_both_widths() {
+        use ix_ui::{Capabilities, Renderer, Theme};
+
+        for width in [40, 80] {
+            let mut terminal = Terminal::piped();
+            terminal.stdout = Renderer::new(
+                Capabilities::new(width, false, false, false),
+                Theme::Dark,
+                None,
+            );
+            for route in [
+                &["--help"][..],
+                &["local", "cluster", "--help"],
+                &["local", "init", "--help"],
+            ] {
+                let args = std::iter::once("ix")
+                    .chain(route.iter().copied())
+                    .map(OsString::from)
+                    .collect::<Vec<_>>();
+                let mut baseline = Vec::new();
+                let mut present = Vec::new();
+                let mut stderr = Vec::new();
+                let absent = Resolver::default();
+                let invalid = Resolver {
+                    path: Some(Path::new("invalid-relative-provider")),
+                    ..Resolver::default()
+                };
+                assert_eq!(
+                    execute(&args, &absent, &mut baseline, &mut stderr, &terminal),
+                    ExitCode::SUCCESS
+                );
+                assert_eq!(
+                    execute(&args, &invalid, &mut present, &mut stderr, &terminal),
+                    ExitCode::SUCCESS
+                );
+                assert!(!baseline.is_empty());
+                assert_eq!(baseline, present);
+                assert_eq!(
+                    crate::help::requested(&args, terminal.stdout)
+                        .ok()
+                        .as_deref()
+                        .map(str::as_bytes),
+                    Some(baseline.as_slice()),
+                );
+                assert!(stderr.is_empty());
+                assert_eq!(absent.calls.get(), 0);
+                assert_eq!(invalid.calls.get(), 0);
+            }
+        }
     }
 
     #[trace("FR-049-AC-3", "FR-049-AC-4")]

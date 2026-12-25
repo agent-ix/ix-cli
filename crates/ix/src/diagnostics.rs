@@ -10,8 +10,9 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
-use ix_cli_kit::streams::{DiagnosticFields, Diagnostics, DiagnosticsFormat, Record};
+use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
 use ix_trace_rs::implements;
+use ix_ui::TerminalSession;
 
 #[derive(Clone, Copy)]
 enum ErrorCode {
@@ -36,15 +37,15 @@ impl ErrorCode {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HostError {
-    #[error("Unknown command. Run `ix --help` for available commands.")]
+    #[error("Unknown command.")]
     UnknownCommand,
-    #[error("`ix local cluster up` is unavailable. Use `ix local init` to bootstrap the cluster.")]
+    #[error("`ix local cluster up` is unavailable.")]
     RemovedClusterUp,
-    #[error("{0} Run the command with `--help` for usage.")]
+    #[error("{0}")]
     InvalidInvocation(&'static str),
     #[error("`ix update --registry` requires an npm distribution of Rust IX.")]
     UnsupportedRegistry,
-    #[error("`ix {route}` is unavailable. {activation}")]
+    #[error("`ix {route}` is unavailable.")]
     OptionalUnavailable {
         route: &'static str,
         activation: &'static str,
@@ -114,12 +115,12 @@ impl HostError {
         }
     }
 
-    #[implements("FR-047-AC-5")]
-    pub(crate) fn write(
-        &self,
-        diagnostics: Diagnostics,
-        stderr: &mut impl Write,
-    ) -> io::Result<()> {
+    #[implements("FR-047-AC-5", "FR-048-AC-6")]
+    pub(crate) fn write(&self, terminal: &mut TerminalSession<'_, impl Write>) -> io::Result<()> {
+        self.with_record(|record| terminal.final_diagnostic(record))
+    }
+
+    pub(crate) fn with_record<T>(&self, write: impl FnOnce(Record<'_>) -> T) -> T {
         let fields = match self {
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),
@@ -142,14 +143,20 @@ impl HostError {
             },
             Self::RemovedClusterUp => DiagnosticFields {
                 subject: Some("local cluster up"),
-                remedy: Some("Use `ix local init`."),
+                remedy: Some("ix local init"),
+                ..DiagnosticFields::default()
+            },
+            Self::UnknownCommand => DiagnosticFields {
+                remedy: Some("ix --help"),
+                ..DiagnosticFields::default()
+            },
+            Self::InvalidInvocation(_) => DiagnosticFields {
+                remedy: Some("Run the command with `--help` for usage."),
                 ..DiagnosticFields::default()
             },
             _ => DiagnosticFields::default(),
         };
-        Record::error(self.code().as_str(), &self.to_string())
-            .with_fields(fields)
-            .write(diagnostics, stderr)
+        write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
     }
 }
 

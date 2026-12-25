@@ -14,15 +14,27 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::caller_exit_code;
 use ix_cli_kit::streams::write_result;
 use ix_trace_rs::implements;
+use ix_ui::{Renderer, TerminalSession};
 use serde::Serialize;
 
 use crate::LONG_VERSION;
 use crate::diagnostics::HostError;
 use crate::routes::{self, ALIASES};
 
+pub(crate) struct InvocationOutput<'a, 'writer, W: Write, E: Write> {
+    pub(crate) stdout: &'a mut W,
+    pub(crate) renderer: Renderer,
+    pub(crate) terminal: &'a mut TerminalSession<'writer, E>,
+}
+
 pub(crate) trait Providers {
     /// Run the selected built-in handler with its validated arguments.
-    fn builtin(&self, route: BuiltinRoute<'_>, _args: &ArgMatches) -> Result<ExitCode, HostError> {
+    fn builtin(
+        &self,
+        route: BuiltinRoute<'_>,
+        _args: &ArgMatches,
+        _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) -> Result<ExitCode, HostError> {
         Err(HostError::BuiltinUnavailable(route.0.join(" ")))
     }
 
@@ -89,6 +101,45 @@ enum VersionFormat {
     Json,
 }
 
+impl VersionFormat {
+    fn selected(args: &ArgMatches) -> Self {
+        if args.get_flag("json") {
+            Self::Json
+        } else {
+            Self::Text
+        }
+    }
+}
+
+pub(crate) struct Selection<'a>(Operation<'a>);
+
+impl Selection<'_> {
+    pub(crate) fn machine_result(&self) -> bool {
+        matches!(self.0, Operation::Version(VersionFormat::Json))
+    }
+}
+
+#[implements("FR-048-AC-7")]
+pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--") | None => return false,
+            Some("--config-root" | "--diagnostics-format") => {
+                args.next();
+            }
+            Some(value) if value.starts_with('-') => {}
+            Some("version") => {
+                return args
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "--json");
+            }
+            Some(_) => return false,
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy)]
 enum UpdateMode {
     Check,
@@ -110,26 +161,29 @@ struct ExecutableInvocation<'a> {
     config_root: Option<&'a OsStr>,
 }
 
-#[implements("FR-049-AC-1", "FR-049-AC-2", "FR-049-AC-6", "FR-049-AC-7")]
+#[implements(
+    "FR-048-AC-12",
+    "FR-049-AC-1",
+    "FR-049-AC-2",
+    "FR-049-AC-6",
+    "FR-049-AC-7"
+)]
 pub(crate) fn run(
-    command: &Command,
-    matches: &ArgMatches,
+    selected: Selection<'_>,
     providers: &impl Providers,
-    stdout: &mut impl Write,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    match select(command, matches)? {
+    match selected.0 {
         Operation::Help(definition) => {
-            definition
-                .clone()
-                .write_long_help(stdout)
-                .map_err(HostError::OutputWrite)?;
-            stdout.flush().map_err(HostError::OutputWrite)?;
-            Ok(Outcome::Ok.into())
+            let help = crate::help::render(&mut definition.clone(), output.renderer);
+            write_output(output.stdout, help.as_bytes())
         }
-        Operation::Version(format) => version(format, stdout),
-        Operation::Completion(shell) => completion(shell, stdout),
-        Operation::Update(mode) => update(mode, stdout),
-        Operation::Builtin(invocation) => providers.builtin(invocation.route, invocation.args),
+        Operation::Version(format) => version(format, output.stdout),
+        Operation::Completion(shell) => completion(shell, output.stdout),
+        Operation::Update(mode) => update(mode, output.stdout),
+        Operation::Builtin(invocation) => {
+            providers.builtin(invocation.route, invocation.args, output)
+        }
         Operation::Executable(invocation) => passthrough(invocation, providers),
     }
 }
@@ -141,7 +195,10 @@ pub(crate) fn run(
     "FR-049-AC-2",
     "FR-049-AC-7"
 )]
-fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation<'a>, HostError> {
+pub(crate) fn select<'a>(
+    command: &'a Command,
+    matches: &'a ArgMatches,
+) -> Result<Selection<'a>, HostError> {
     let mut path = Vec::new();
     let mut definition = command;
     let mut parsed = matches;
@@ -149,13 +206,13 @@ fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation
         let Some(subcommand) = definition.find_subcommand(name) else {
             return match path.as_slice() {
                 [] => match OptionalRoute::from_name(name) {
-                    Some(route) => Ok(Operation::Executable(ExecutableInvocation {
+                    Some(route) => Ok(Selection(Operation::Executable(ExecutableInvocation {
                         route,
                         args: child.get_raw("").into_iter().flatten().collect(),
                         config_root: matches
                             .get_one::<OsString>("config-root")
                             .map(OsString::as_os_str),
-                    })),
+                    }))),
                     None => Err(HostError::UnknownCommand),
                 },
                 ["local", "cluster"] if name == "up" => Err(HostError::RemovedClusterUp),
@@ -168,11 +225,7 @@ fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation
     }
 
     let operation = match path.as_slice() {
-        ["version"] => Operation::Version(if parsed.get_flag("json") {
-            VersionFormat::Json
-        } else {
-            VersionFormat::Text
-        }),
+        ["version"] => Operation::Version(VersionFormat::selected(parsed)),
         ["completion"] => Operation::Completion(parsed.get_one::<Shell>("shell").copied().ok_or(
             HostError::InvalidInvocation("A completion shell is required."),
         )?),
@@ -188,7 +241,7 @@ fn select<'a>(command: &'a Command, matches: &'a ArgMatches) -> Result<Operation
             args: parsed,
         }),
     };
-    Ok(operation)
+    Ok(Selection(operation))
 }
 
 fn canonical_route(path: Vec<&str>) -> BuiltinRoute<'_> {
@@ -311,6 +364,7 @@ fn provider_status(route: &'static str, status: ExitStatus) -> Result<ExitCode, 
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
+    use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
@@ -319,10 +373,10 @@ mod tests {
     use clap::ArgMatches;
     use ix_cli_kit::Outcome;
     use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
-    use ix_cli_kit::streams::ColorDecision;
     use ix_trace_rs::trace;
 
-    use super::{BuiltinRoute, HostError, OptionalRoute, Providers, routes, run};
+    use super::{BuiltinRoute, HostError, InvocationOutput, OptionalRoute, Providers};
+    use crate::terminal::Terminal;
 
     struct Fixture<'a>(&'a Path);
 
@@ -339,6 +393,7 @@ mod tests {
             &self,
             route: BuiltinRoute<'_>,
             args: &ArgMatches,
+            _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
         ) -> Result<ExitCode, HostError> {
             assert_eq!(route, BuiltinRoute(vec!["local", "halt"]));
             assert!(args.get_flag("yes"));
@@ -365,25 +420,29 @@ mod tests {
 
     #[trace("FR-047-AC-1", "FR-049-AC-7")]
     #[test]
-    fn aliases_dispatch_the_canonical_route_with_identical_validated_arguments()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let command = routes::command();
+    fn aliases_dispatch_the_canonical_route_with_identical_validated_arguments() {
         for spelling in [&["down"][..], &["local", "halt"]] {
             let args = ["ix", "--config-root=fixture-root"]
                 .into_iter()
                 .chain(spelling.iter().copied())
-                .chain(["--yes", "svc"]);
-            let parsed = command.clone().try_get_matches_from(args)?;
-            let exit = run(&command, &parsed, &HaltFixture, &mut Vec::new())?;
+                .chain(["--yes", "svc"])
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            let exit = crate::execute(
+                &args,
+                &HaltFixture,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &Terminal::piped(),
+            );
             assert_eq!(exit, ExitCode::SUCCESS);
         }
-        Ok(())
     }
 
     #[cfg(unix)]
     #[trace("FR-047-AC-8", "FR-049-AC-5")]
     #[test]
-    fn passes_native_arguments_directly_to_a_provider() -> Result<(), Box<dyn std::error::Error>> {
+    fn passes_native_arguments_directly_to_a_provider() {
         let first = OsString::from_vec(vec![b' ', b'-', 0xff]);
         let second = OsString::from_vec(vec![b' ', b'-', 0xfe]);
         let args = [
@@ -393,16 +452,14 @@ mod tests {
             OsString::from("!="),
             second,
         ];
-        let command = routes::command();
-        let parsed = command.clone().try_get_matches_from(args)?;
-        let exit = run(
-            &command,
-            &parsed,
+        let exit = crate::execute(
+            &args,
             &Fixture(Path::new("/bin/test")),
             &mut Vec::new(),
-        )?;
+            &mut Vec::new(),
+            &Terminal::piped(),
+        );
         assert_eq!(exit, ExitCode::SUCCESS);
-        Ok(())
     }
 
     fn run_child(executable: &Path, args: &[&str]) -> (ExitCode, Vec<u8>) {
@@ -417,7 +474,7 @@ mod tests {
             &Fixture(executable),
             &mut Vec::new(),
             &mut stderr,
-            ColorDecision::default(),
+            &Terminal::piped(),
         );
         (exit, stderr)
     }
