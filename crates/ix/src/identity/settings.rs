@@ -334,6 +334,7 @@ impl Object {
 
 trait Store {
     fn preflight(&self, mutation: bool, uses_credentials: bool) -> Result<(), Failure>;
+    fn admit_write(&self, object: Object, existing: bool) -> Result<(), Failure>;
     fn read(&self, object: Object) -> Result<Versioned, Failure>;
     fn write(&self, object: Object, before: &Versioned, after: &Values) -> Result<(), Failure>;
     fn rollout(&self, versions: &str, timeout: Duration) -> Result<(), Failure>;
@@ -346,20 +347,24 @@ impl<E: Executor> Store for Client<'_, E> {
             self.allow("get", "secrets/identity-secrets", AUTH)?;
         }
         if mutation {
-            self.allow("patch", "configmaps/identity-config", AUTH)?;
-            self.allow("create", "configmaps", AUTH)?;
             self.allow("get", "deployments/identity", AUTH)?;
             self.allow("patch", "deployments/identity", AUTH)?;
             self.allow("list", "deployments", AUTH)?;
             self.allow("watch", "deployments", AUTH)?;
-            if uses_credentials {
-                self.allow("patch", "secrets/identity-secrets", AUTH)?;
-                self.allow("create", "secrets", AUTH)?;
-            }
             let deployment = deployment(self)?;
             require_settings_bindings(&deployment)?;
         }
         Ok(())
+    }
+
+    fn admit_write(&self, object: Object, existing: bool) -> Result<(), Failure> {
+        let (verb, resource) = match (object, existing) {
+            (Object::Config, true) => ("patch", "configmaps/identity-config"),
+            (Object::Config, false) => ("create", "configmaps"),
+            (Object::Secret, true) => ("patch", "secrets/identity-secrets"),
+            (Object::Secret, false) => ("create", "secrets"),
+        };
+        self.allow(verb, resource, AUTH)
     }
 
     fn read(&self, object: Object) -> Result<Versioned, Failure> {
@@ -624,6 +629,18 @@ fn run_with(
     } else {
         Versioned::default()
     };
+    if mutates {
+        store.admit_write(Object::Config, before.version.is_some())?;
+    }
+    if matches!(
+        request.command,
+        Command::EmailEnable(Smtp {
+            password_input: true,
+            ..
+        }) | Command::SocialAdd(_, true)
+    ) {
+        store.admit_write(Object::Secret, before_secrets.version.is_some())?;
+    }
     let mut settings = before.data.clone();
     let mut secrets = before_secrets.data.clone();
     let report = match request.command {
@@ -921,6 +938,10 @@ mod tests {
 
     impl Store for Recorded {
         fn preflight(&self, _: bool, _: bool) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn admit_write(&self, _: Object, _: bool) -> Result<(), Failure> {
             Ok(())
         }
 

@@ -303,7 +303,9 @@ fn preflight(client: &Client<'_, impl Executor>) -> Result<(), Failure> {
     client.allow_exec()?;
     client.allow("get", "secrets/admin-bootstrap", SYSTEM)?;
     client.allow("patch", "secrets/admin-bootstrap", SYSTEM)?;
-    client.allow("create", "secrets", SYSTEM)?;
+    if client.get(SYSTEM, SECRET)?.is_none() {
+        client.allow("create", "secrets", SYSTEM)?;
+    }
     if client.get(AUTH, DEPLOYMENT)?.is_none() {
         return Err(Failure::new(
             Code::Missing,
@@ -460,6 +462,7 @@ mod tests {
         writes: RefCell<usize>,
         deny: bool,
         publish_fails: bool,
+        has_bootstrap_secret: bool,
     }
 
     impl ExecutorFixture {
@@ -518,7 +521,13 @@ mod tests {
                         "secret/admin-bootstrap",
                         ..,
                     ],
-                ) => Vec::new(),
+                ) => {
+                    if self.has_bootstrap_secret {
+                        b"{}".to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                }
                 (Program::Kubectl, ["--context", "kind-platform", "apply", ..]) => {
                     *self.writes.borrow_mut() += 1;
                     let manifest: serde_json::Value = serde_json::from_slice(request.input)
@@ -628,7 +637,10 @@ mod tests {
     fn recovery_binds_selector_and_refuses_seed_for_named_missing_admin()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let fixture = ExecutorFixture::default();
+        let fixture = ExecutorFixture {
+            has_bootstrap_secret: true,
+            ..ExecutorFixture::default()
+        };
         let context = fixture.context(dir.path())?;
         let client = Client::new(&fixture, &context);
         fixture
@@ -661,6 +673,13 @@ mod tests {
             "example.test",
         )?;
         assert_eq!(*fixture.writes.borrow(), 1);
+        assert!(
+            !fixture
+                .log
+                .borrow()
+                .iter()
+                .any(|line| line.contains("can-i create secrets"))
+        );
         assert!(
             fixture
                 .log
