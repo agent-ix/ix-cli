@@ -631,8 +631,14 @@ impl<E: Executor> Cluster<'_, E> {
         report.api_ready = Some(ready);
         if ready && let Some(hook) = optional_hook {
             self.executor.check_cancelled()?;
-            if !self.existing()?.same_members(initial) {
-                return Err(changed());
+            match self.existing() {
+                Ok(current) if current.same_members(initial) => {}
+                Ok(_) => return Err(changed()),
+                Err(error) if observation_unavailable(&error) => {
+                    report.tunnel_warning = Some(error.to_string());
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
             match hook.reconcile(&self.target, &context) {
                 Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),

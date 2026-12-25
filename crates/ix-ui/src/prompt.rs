@@ -170,7 +170,7 @@ impl Renderer {
         }
         let mut mode = RawMode::enter()?;
         let answer = self.prompt(writer, input_terminal, prompt, || {
-            terminal_key(cancelled.as_deref_mut())
+            terminal_key(&mut cancelled)
         });
         let restored = mode.restore();
         answer.and_then(|answer| restored.map(|()| answer))
@@ -439,9 +439,9 @@ fn frozen(kind: PromptKind<'_>, answer: &PromptAnswer) -> String {
     }
 }
 
-fn terminal_key(mut cancelled: Option<&mut dyn FnMut() -> bool>) -> io::Result<Key> {
+fn terminal_key(cancelled: &mut Option<&mut dyn FnMut() -> bool>) -> io::Result<Key> {
     loop {
-        if let Some(cancelled) = cancelled.as_deref_mut() {
+        if let Some(cancelled) = cancelled.as_mut() {
             if cancelled() {
                 return Ok(Key::Cancel);
             }
