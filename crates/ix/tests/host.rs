@@ -73,6 +73,25 @@ fn unavailable_init_and_unconfirmed_down_refuse_before_provider_dispatch()
     Ok(())
 }
 
+#[trace("FR-065-AC-1", "FR-071-AC-1")]
+#[test]
+fn cluster_status_aliases_apply_the_same_target_validation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    for route in [&["local", "cluster", "status"][..], &["local", "status"]] {
+        let output = Command::new(BIN)
+            .arg("--diagnostics-format=json")
+            .args(route)
+            .env("HOME", root.path())
+            .env("PATH", root.path().join("no-provider-in-this-path"))
+            .env("IX_KIND_CLUSTER_NAME", "--unsafe")
+            .output()?;
+        diagnostic(&output, 1, "cluster_invalid");
+        assert!(!root.path().join(".cache/ix/cluster-locks").exists());
+    }
+    Ok(())
+}
+
 #[trace("FR-047-AC-1", "FR-047-AC-14")]
 #[test]
 fn registers_all_baseline_builtin_routes_and_flags() {

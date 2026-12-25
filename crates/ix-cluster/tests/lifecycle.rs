@@ -32,6 +32,10 @@ struct Fixture {
     state: RefCell<State>,
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent provider faults and simulated external state"
+)]
 struct State {
     present: bool,
     owned: bool,
@@ -40,6 +44,7 @@ struct State {
     mount: Option<String>,
     refused_node: Option<&'static str>,
     fail_list: bool,
+    malformed_list: bool,
     forged: bool,
     use_scoped: bool,
     cancel_on_start: bool,
@@ -65,6 +70,7 @@ impl Fixture {
                 mount: None,
                 refused_node: None,
                 fail_list: false,
+                malformed_list: false,
                 forged: false,
                 use_scoped: false,
                 cancel_on_start: false,
@@ -163,6 +169,10 @@ impl Executor for Fixture {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the fixture enumerates the exact provider argv surface"
+    )]
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
         self.check_cancelled()?;
         let args: Vec<_> = request
@@ -190,11 +200,10 @@ impl Executor for Fixture {
                         .powers
                         .get(name)
                         .ok_or_else(|| unavailable("unknown fixture power"))?;
-                    let mounts = state
-                        .mount
-                        .as_ref()
-                        .map(|path| json!([{"Type":"bind","Source":path,"Destination":path}]))
-                        .unwrap_or_else(|| json!([]));
+                    let mounts = state.mount.as_ref().map_or_else(
+                        || json!([]),
+                        |path| json!([{"Type":"bind","Source":path,"Destination":path}]),
+                    );
                     containers.push(json!({
                         "Id":id,"Name":format!("/{name}"),"Config":{"Labels":{"io.x-k8s.kind.cluster": if state.owned {TARGET} else {"neighbor"}}},
                         "State":{"Running":running}, "Mounts":mounts
@@ -225,6 +234,8 @@ impl Executor for Fixture {
             }
             (Program::Kind, ["get", "clusters"]) => Ok(if state.fail_list {
                 failed()
+            } else if state.malformed_list {
+                ok("could not read cluster inventory")
             } else if state.present {
                 ok("example\nneighbor\n")
             } else {
@@ -303,9 +314,17 @@ impl Executor for Fixture {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the fixture enumerates the exact Kubernetes argv surface"
+)]
 fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult, Error> {
     match args {
-        ["get", "--raw=/readyz", ..] | ["rollout", ..] => Ok(ok("")),
+        ["get", "--raw=/readyz", ..]
+        | ["rollout", ..]
+        | ["get", "job" | "clusterissuer", ..]
+        | ["get", "certificate", "ix-ca", ..]
+        | ["apply", "--dry-run=server", ..] => Ok(ok("")),
         ["get", "nodes", "-o", "json"] => json_result(&json!({"items":[{
             "metadata":{"name":CONTROL,"creationTimestamp":"2026-01-01T00:00:00Z"},
             "spec":{"taints":[{"effect":"NoSchedule"}]},
@@ -364,8 +383,6 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             "spec":{"template":{"spec":{"containers":[{"args":["/nginx-ingress-controller"]}]}}},
             "data":{"ssl-redirect":"false","hsts":"false"}
         })),
-        ["get", "job" | "clusterissuer", ..] | ["get", "certificate", "ix-ca", ..] => Ok(ok("")),
-        ["apply", "--dry-run=server", ..] => Ok(ok("")),
         ["apply", "-f", "-"] => {
             if let Ok(value) = serde_json::from_slice::<Value>(input) {
                 let name = value
@@ -469,7 +486,7 @@ fn status_uses_the_verified_target_and_preserves_scoped_authority()
         cluster.health().err().map(|error| error.code()),
         Some(ErrorCode::Target)
     );
-    assert!(fixture.writes().is_empty());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     Ok(())
 }
 
@@ -555,7 +572,7 @@ fn one_cluster_mutation_lease_spans_nested_provider_effects()
     let competing = fixture.cluster(tmp.path())?;
     let mut hook = ContendingHook(&competing);
     first.power(Power::Start, Some(&mut hook))?;
-    assert!(fixture.writes().is_empty());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     competing.power(Power::Stop, None)?;
     assert_eq!(fixture.writes().len(), 2);
     Ok(())
@@ -645,8 +662,18 @@ fn teardown_refuses_changed_or_unavailable_evidence_before_delete()
             .map(|error| error.code()),
         Some(ErrorCode::Provider)
     );
-    assert!(fixture.writes().is_empty());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     fixture.state.borrow_mut().fail_list = false;
+    fixture.state.borrow_mut().malformed_list = true;
+    assert_eq!(
+        cluster
+            .down(true, |_| Err(unavailable("should not prompt")))
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::Provider)
+    );
+    assert_eq!(fixture.writes(), [] as [String; 0]);
+    fixture.state.borrow_mut().malformed_list = false;
     assert_eq!(
         cluster.down(true, |_| Err(unavailable("should not prompt")))?,
         DownReport::Deleted
@@ -760,8 +787,8 @@ fn bootstrap_config(root: &Path) -> Result<BootstrapConfig, Error> {
     Ok(BootstrapConfig {
         mounts: vec![Mount::try_new(root.join("mounted"), true)?],
         hosts: vec!["dev.ix".into()],
-        cert_manager: ManifestSource::cert_manager("v1.14.5".into())?,
-        ingress: ManifestSource::ingress_nginx("v1.15.1".into())?,
+        cert_manager: ManifestSource::cert_manager("v1.14.5")?,
+        ingress: ManifestSource::ingress_nginx("v1.15.1")?,
         cert_manager_timeout: TIMEOUT,
         ingress_timeout: TIMEOUT,
         certificate_timeout: TIMEOUT,
@@ -838,6 +865,23 @@ fn init_resumes_existing_nodes_after_post_create_failure() -> Result<(), Box<dyn
     assert!(fixture.writes().contains(&format!("start {WORKER}")));
     assert_eq!(services.0, ["preflight", "preflight", "deploy"]);
     assert_eq!(broker.forced, [true, true]);
+    let before = fixture.writes();
+    let mut mismatched = config;
+    mismatched.mounts = vec![Mount::try_new(tmp.path().join("different-mount"), false)?];
+    let result = cluster.init(
+        &request,
+        &mismatched,
+        BootstrapCapabilities {
+            credentials: &mut broker,
+            services: &mut services,
+        },
+        |_| {},
+    );
+    assert_eq!(
+        result.err().map(|error| error.code()),
+        Some(ErrorCode::Target)
+    );
+    assert_eq!(fixture.writes(), before);
     Ok(())
 }
 
@@ -873,7 +917,7 @@ fn init_refusal_leaves_cluster_and_mounts_untouched() -> Result<(), Box<dyn std:
             result.err().map(|error| error.code()),
             Some(ErrorCode::Unavailable)
         );
-        assert!(fixture.writes().is_empty());
+        assert_eq!(fixture.writes(), [] as [String; 0]);
         assert!(!tmp.path().join("mounted").exists());
     }
     assert_eq!(broker.forced, [true]);

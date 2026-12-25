@@ -40,6 +40,8 @@ pub trait BootstrapServices<C: CredentialBroker> {
     type Plan;
 
     /// Check all prerequisites before cluster effects and resolve exact releases.
+    /// For offline plans, confirm the images are present in the target and
+    /// resolve charts and other required artifacts from admitted local sources.
     ///
     /// # Errors
     /// Returns a failure when a provider, required artifact, credential or selected release is unusable.
@@ -194,7 +196,7 @@ impl ManifestSource {
     ///
     /// # Errors
     /// Returns invalid for a version outside the shipped release tag format.
-    pub fn cert_manager(version: String) -> Result<Self, Error> {
+    pub fn cert_manager(version: &str) -> Result<Self, Error> {
         version_source(
             "https://github.com/jetstack/cert-manager/releases/download/",
             version,
@@ -206,7 +208,7 @@ impl ManifestSource {
     ///
     /// # Errors
     /// Returns invalid for a version outside the shipped release tag format.
-    pub fn ingress_nginx(version: String) -> Result<Self, Error> {
+    pub fn ingress_nginx(version: &str) -> Result<Self, Error> {
         version_source(
             "https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-",
             version,
@@ -234,7 +236,7 @@ impl ManifestSource {
     }
 }
 
-fn version_source(base: &str, version: String, suffix: &str) -> Result<ManifestSource, Error> {
+fn version_source(base: &str, version: &str, suffix: &str) -> Result<ManifestSource, Error> {
     let valid = version.strip_prefix('v').is_some_and(|plain| {
         let parts = plain.split('.').collect::<Vec<_>>();
         parts.len() == 3
@@ -373,6 +375,10 @@ impl<E: Executor> Cluster<'_, E> {
         mut observer: impl FnMut(InitProgress),
     ) -> Result<InitReport, Error> {
         let sans = desired_sans(&config.hosts)?;
+        let BootstrapCapabilities {
+            credentials,
+            services,
+        } = capabilities;
         let _lease = self.lease()?;
         let mut progress = Progress(&mut observer);
         let (manager, ingress, plan) = progress.run(Phase::Preflight, || {
@@ -384,7 +390,7 @@ impl<E: Executor> Cluster<'_, E> {
                 config.certificate_timeout,
             ]
             .iter()
-            .any(Duration::is_zero)
+            .any(|timeout| timeout.is_zero() || Instant::now().checked_add(*timeout).is_none())
             {
                 return Err(Error::new(
                     ErrorCode::Invalid,
@@ -392,18 +398,18 @@ impl<E: Executor> Cluster<'_, E> {
                 ));
             }
             self.executor.check_cancelled()?;
+            if request.offline && self.observe()?.is_none() {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "Offline init requires an existing kind cluster with its bootstrap images available.",
+                ));
+            }
             let credential = if request.offline && !request.reconfigure_credentials {
                 None
             } else {
-                Some(
-                    capabilities
-                        .credentials
-                        .resolve(request.reconfigure_credentials)?,
-                )
+                Some(credentials.resolve(request.reconfigure_credentials)?)
             };
-            let plan = capabilities
-                .services
-                .preflight(&self.target, request, credential)?;
+            let plan = services.preflight(&self.target, request, credential)?;
             Ok((manager, ingress, plan))
         })?;
         let context = progress.run(Phase::Kind, || self.init_kind(&config.mounts))?;
@@ -436,7 +442,7 @@ impl<E: Executor> Cluster<'_, E> {
         })?;
         progress.run(Phase::Releases, || {
             self.executor.check_cancelled()?;
-            capabilities.services.deploy_defaults(&plan, &context)
+            services.deploy_defaults(&plan, &context)
         })?;
         if request.skip_auth {
             progress.emit(Phase::Identity, PhaseResult::Skipped);
@@ -444,11 +450,11 @@ impl<E: Executor> Cluster<'_, E> {
         } else {
             progress.run(Phase::Identity, || {
                 self.executor.check_cancelled()?;
-                capabilities.services.deploy_identity(&plan, &context)
+                services.deploy_identity(&plan, &context)
             })?;
             progress.run(Phase::Administrator, || {
                 self.executor.check_cancelled()?;
-                capabilities.services.seed_admin(&plan, &context)
+                services.seed_admin(&plan, &context)
             })?;
         }
         Ok(InitReport {

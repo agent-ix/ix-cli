@@ -24,7 +24,7 @@ pub struct Health {
 pub struct NodeHealth {
     /// Kubernetes node name.
     pub name: String,
-    /// Display role inferred using the shipped NoSchedule convention.
+    /// Display role inferred using the shipped `NoSchedule` convention.
     pub control_plane: bool,
     /// Whether the Ready condition is True.
     pub ready: bool,

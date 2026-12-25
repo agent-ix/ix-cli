@@ -65,12 +65,7 @@ impl<E: Executor> Cluster<'_, E> {
         timeout: Duration,
     ) -> Result<CertificateReport, Error> {
         let sans = desired_sans(hosts)?;
-        if timeout.is_zero() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "Certificate deadline must be positive.",
-            ));
-        }
+        certificate_deadline(timeout)?;
         let _lease = self.lease()?;
         self.existing()?;
         let context = self.context()?;
@@ -126,7 +121,7 @@ impl<E: Executor> Cluster<'_, E> {
         sans: &BTreeSet<String>,
         timeout: Duration,
     ) -> Result<BTreeSet<String>, Error> {
-        let deadline = Instant::now() + timeout;
+        let deadline = certificate_deadline(timeout)?;
         let mut pending = LEAVES.iter().map(|leaf| leaf.name).collect::<Vec<_>>();
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             let mut current_pending = Vec::new();
@@ -143,7 +138,7 @@ impl<E: Executor> Cluster<'_, E> {
                     }
                     Ok(None) => current_pending.push(leaf.name),
                     Err(error) if error.code() == ErrorCode::Timeout => {
-                        current_pending.push(leaf.name)
+                        current_pending.push(leaf.name);
                     }
                     Err(error) => return Err(error),
                 }
@@ -247,6 +242,18 @@ impl<E: Executor> Cluster<'_, E> {
         let sans = public_sans(&result)?;
         Ok(desired.is_subset(&sans).then_some(sans))
     }
+}
+
+fn certificate_deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::now()
+        .checked_add(timeout)
+        .filter(|_| !timeout.is_zero())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Certificate deadline is outside the supported range.",
+            )
+        })
 }
 
 pub(crate) fn desired_sans(hosts: &[String]) -> Result<BTreeSet<String>, Error> {

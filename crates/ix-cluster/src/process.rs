@@ -36,6 +36,7 @@ impl Program {
 }
 
 /// Structured arguments and input for one provider call.
+#[derive(Clone, Copy)]
 pub struct CommandRequest<'a> {
     /// Which provider is being invoked.
     pub program: Program,

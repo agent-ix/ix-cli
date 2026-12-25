@@ -55,7 +55,7 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
-            ["local", "init"] => cluster::run(ClusterRoute::Init, args, output),
+            ["local", "init"] => cluster::init_unavailable(),
             ["local", "status"] | ["local", "cluster", "status"] => {
                 cluster::run(ClusterRoute::Status, args, output)
             }

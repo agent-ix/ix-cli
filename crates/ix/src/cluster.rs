@@ -26,7 +26,6 @@ use crate::dispatch::{InvocationOutput, write_output};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
-    Init,
     Start,
     Stop,
     Status,
@@ -37,7 +36,6 @@ pub(crate) enum Route {
 impl Route {
     const fn title(self) -> &'static str {
         match self {
-            Self::Init => "ix local init",
             Self::Start => "ix local cluster start",
             Self::Stop => "ix local cluster stop",
             Self::Status => "ix local cluster status",
@@ -47,17 +45,21 @@ impl Route {
     }
 }
 
+#[implements("FR-066-AC-7")]
+pub(crate) fn init_unavailable() -> Result<ExitCode, HostError> {
+    Err(Error::new(
+        ErrorCode::Unavailable,
+        "Local init requires native deployment, identity and credential capabilities.",
+    )
+    .into())
+}
+
 #[implements("FR-047-AC-14", "FR-071-AC-1", "FR-069-AC-1")]
 pub(crate) fn run(
     route: Route,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    if matches!(route, Route::Init) {
-        return Err(Error::new(ErrorCode::Unavailable,
-            "Local init requires native deployment, identity and credential capabilities. No cluster changes were made.",
-        ).into());
-    }
     if matches!(route, Route::Down) && !args.get_flag("yes") && !has_prompt(args) {
         return Err(Error::new(
             ErrorCode::Unavailable,
@@ -89,11 +91,6 @@ pub(crate) fn run(
         },
     )?;
     match route {
-        Route::Init => Err(Error::new(
-            ErrorCode::Unavailable,
-            "Local init capabilities are unavailable.",
-        )
-        .into()),
         Route::Status => render_health(output, &bound.health()?),
         Route::Start => {
             let local = snapshot(args)?;

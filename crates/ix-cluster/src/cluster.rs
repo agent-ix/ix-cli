@@ -63,6 +63,7 @@ pub(crate) fn dns_label(text: &str) -> bool {
 }
 
 /// Input captured by the host before binding a cluster invocation.
+#[derive(Clone, Copy)]
 pub struct Environment<'a> {
     /// Explicit Docker context, when selected.
     pub docker_context: Option<&'a OsStr>,
@@ -478,11 +479,11 @@ impl<E: Executor> Cluster<'_, E> {
         input: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>, Error> {
-        let mut argv = vec![OsString::from("--context"), OsString::from(context.name())];
-        argv.extend_from_slice(args);
+        let mut bound_args = vec![OsString::from("--context"), OsString::from(context.name())];
+        bound_args.extend_from_slice(args);
         let response = self.executor.execute(CommandRequest {
             program: Program::Kubectl,
-            args: &argv,
+            args: &bound_args,
             input,
             docker_host: Some(&self.endpoint),
             kubeconfig: Some(context.kubeconfig().as_os_str()),
@@ -491,6 +492,10 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(require(response, "Kubernetes request")?.stdout)
     }
 
+    /// Start or stop only the selected cluster's verified member containers.
+    ///
+    /// # Errors
+    /// Returns an error for unavailable authority, conflicting mutation or interruption.
     #[implements(
         "FR-068-AC-1",
         "FR-068-AC-2",
@@ -887,7 +892,7 @@ impl KubeConfig {
         if self.clusters.len() != 1 || self.users.len() != 1 {
             return Err(context_error());
         }
-        self.current = name.to_owned();
+        name.clone_into(&mut self.current);
         Ok(())
     }
 }
