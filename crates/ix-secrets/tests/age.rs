@@ -39,6 +39,13 @@ fn root(tmp: &tempfile::TempDir) -> PathBuf {
     tmp.path().canonicalize().expect("canonical test root")
 }
 
+fn private_tempdir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("private fixture root")
+}
+
 fn protected(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("fixture protection");
 }
@@ -73,7 +80,7 @@ fn encrypt_fixture(identity: &Identity, yaml: &[u8]) -> Vec<u8> {
 #[test]
 #[trace("FR-080-AC-1", "FR-080-AC-3")]
 fn npm_format_is_readable_but_shared_age_rejects_mutations() {
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     let secret = declaration("core.github-token");
     for subdir in ["selected", "override"] {
@@ -120,7 +127,7 @@ fn npm_format_is_readable_but_shared_age_rejects_mutations() {
 #[test]
 #[trace("FR-080-AC-2")]
 fn invalid_identity_ciphertext_yaml_and_aliases_remain_typed() {
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     seed_npm(&root);
     let secret = declaration("core.github-token");
@@ -198,7 +205,7 @@ fn invalid_identity_ciphertext_yaml_and_aliases_remain_typed() {
 #[test]
 #[trace("FR-081-AC-1", "FR-081-AC-3", "FR-081-AC-4")]
 fn import_keeps_all_namespaces_but_creates_separate_owner_only_state() {
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     seed_npm(&root);
     let identity: Identity = std::str::from_utf8(NPM_IDENTITY)
@@ -289,7 +296,7 @@ fn import_keeps_all_namespaces_but_creates_separate_owner_only_state() {
 #[test]
 #[trace("FR-083-AC-2")]
 fn legacy_import_cannot_populate_the_isolated_catalog_store() {
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     seed_npm(&root);
     let isolated = age(&root, true);
@@ -328,7 +335,7 @@ fn legacy_import_cannot_populate_the_isolated_catalog_store() {
 #[test]
 #[trace("FR-081-AC-1", "FR-081-AC-2", "FR-081-AC-3")]
 fn refused_initial_publication_leaves_recoverable_private_staging() {
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     seed_npm(&root);
     let session = age(&root, true);
@@ -388,7 +395,7 @@ fn refused_initial_publication_leaves_recoverable_private_staging() {
 fn an_observed_legacy_write_refuses_import_before_publication() {
     use std::cell::Cell;
 
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     seed_npm(&root);
     let identity: Identity = std::str::from_utf8(NPM_IDENTITY)
@@ -434,7 +441,7 @@ fn an_observed_legacy_write_refuses_import_before_publication() {
 fn a_busy_store_refuses_then_recovers_when_the_writer_releases() {
     use rustix::fs::{self as sys, FlockOperation, Mode, OFlags};
 
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     let parent = root.join("rust-state/age");
     fs::create_dir_all(&parent).expect("fixture state parent");
@@ -474,7 +481,7 @@ fn a_busy_store_refuses_then_recovers_when_the_writer_releases() {
 #[test]
 #[trace("FR-081-AC-2")]
 fn a_new_namespace_cannot_exceed_the_persisted_inventory_limit() {
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     let session = age(&root, true);
     let existing = declaration("core.token");
@@ -505,7 +512,7 @@ fn a_new_namespace_cannot_exceed_the_persisted_inventory_limit() {
 #[test]
 #[trace("FR-081-AC-2", "FR-081-AC-4")]
 fn simultaneous_first_writes_and_edits_preserve_all_entries() {
-    let tmp = tempfile::tempdir().expect("temporary area");
+    let tmp = private_tempdir();
     let root = root(&tmp);
     for ids in [["core.first", "core.second"], ["core.third", "core.fourth"]] {
         let barrier = Arc::new(Barrier::new(2));

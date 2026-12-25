@@ -398,6 +398,9 @@ fn publish_store(
 mod tests {
     #![allow(clippy::expect_used)]
 
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use ix_trace_rs::trace;
 
     use super::{Code, Identity, LEGACY, fs, prepare_stage, publish_store, state_parent};
@@ -405,7 +408,10 @@ mod tests {
     #[test]
     #[trace("FR-081-AC-4")]
     fn a_post_publication_sync_failure_reports_the_visible_commit() {
-        let root = tempfile::tempdir().expect("fixture root");
+        let root = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private fixture root");
         let root_path = root.path().canonicalize().expect("canonical fixture root");
         let parent = state_parent(&root_path, true)
             .expect("private age parent")
