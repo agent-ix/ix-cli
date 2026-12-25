@@ -12,6 +12,7 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_config::{
     CORE, ConfigError, ConfigRoots, ConfigSnapshot, ConfigStore, FileState, LOCAL, Namespace,
+    Origin,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow};
@@ -202,17 +203,16 @@ fn doctor(
         }
         if let Some(incident) = snapshot.incident()
             && (!file_has_issue
-                || incident.origins.iter().any(|origin| {
-                    matches!(
-                        origin,
-                        ix_config::Origin::Environment(_) | ix_config::Origin::Flag
-                    )
-                }))
+                || incident
+                    .origins
+                    .iter()
+                    .any(|origin| matches!(origin, Origin::Environment(_) | Origin::Flag)))
         {
             let origins = incident
                 .origins
                 .iter()
-                .map(|origin| origin.label())
+                .copied()
+                .map(Origin::label)
                 .collect::<Vec<_>>();
             let label = format!("{name} resolved ({})", origins.join(", "));
             failures += 1;
@@ -266,7 +266,7 @@ fn origin_text(snapshot: &ConfigSnapshot, key: &str) -> String {
     snapshot
         .origins(key)
         .into_iter()
-        .map(|origin| origin.label())
+        .map(Origin::label)
         .collect::<Vec<_>>()
         .join(", ")
 }

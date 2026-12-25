@@ -79,7 +79,7 @@ fn text(bytes: &[u8]) -> &str {
 
 fn success(output: &Output) -> &str {
     assert!(output.status.success(), "{}", text(&output.stderr));
-    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    assert_eq!(output.stderr.as_slice(), b"", "{}", text(&output.stderr));
     assert!(!output.stdout.contains(&0x1b));
     text(&output.stdout)
 }
@@ -91,7 +91,7 @@ fn assert_error(output: &Output, outcome: Outcome, kind: &str, reason: &str) {
         "{}",
         text(&output.stderr)
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout.as_slice(), b"");
     let diagnostic: Value = serde_json::from_slice(&output.stderr).expect("one machine diagnostic");
     assert_eq!(diagnostic.get("kind").and_then(Value::as_str), Some(kind));
     assert_eq!(
@@ -114,7 +114,7 @@ fn config_get_and_set_keep_native_value_and_failure_semantics() -> Result<(), Bo
         missing.status.code(),
         Some(i32::from(Outcome::Invalid.code()))
     );
-    assert!(missing.stdout.is_empty());
+    assert_eq!(missing.stdout.as_slice(), b"");
     assert!(text(&missing.stderr).contains("invalid_invocation"));
     let absent = fixture.ix(&["config", "get", "auth.expiresAt"])?;
     assert!(success(&absent).contains("core.auth.expiresAt is unset"));
