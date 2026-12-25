@@ -137,6 +137,7 @@ pub struct LifecycleError {
     code: LifecycleCode,
     message: &'static str,
     cause: Option<LifecycleCause>,
+    module: Option<Box<ModuleId>>,
     committed: Option<Publication>,
 }
 
@@ -148,6 +149,7 @@ impl LifecycleError {
             code,
             message,
             cause: None,
+            module: None,
             committed: None,
         }
     }
@@ -157,6 +159,19 @@ impl LifecycleError {
     pub const fn with_cause(mut self, cause: LifecycleCause) -> Self {
         self.cause = Some(cause);
         self
+    }
+
+    /// Names the module that the refusal is about.
+    #[must_use]
+    pub fn with_module(mut self, module: &ModuleId) -> Self {
+        self.module = Some(Box::new(module.clone()));
+        self
+    }
+
+    /// Returns the refused module, when the refusal is about one module.
+    #[must_use]
+    pub fn module(&self) -> Option<&ModuleId> {
+        self.module.as_deref()
     }
 
     /// Returns the stable lifecycle condition.

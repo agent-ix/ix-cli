@@ -3,38 +3,45 @@
 
 //! Listing, pinning and updating of installed modules (FR-188).
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
-use ix_cli_kit::streams::Record;
+use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
-    Installer, LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, ModulePins,
-    ModuleStanding, ModuleStatus, ModuleUpdate, ReceiptId, Uninterrupted, UpdatePlanning,
-    UpdateSelection, plan_update, standings,
+    InstallPlan, Installer, LifecycleCause, LifecycleCode, LifecycleError, LocalArtifacts,
+    ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, ReceiptId, Resolve,
+    Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogCache, CatalogError, InstallScope, Marketplace, ModuleId,
     ModuleRequest, NativeFetcher, Resolution, ResolutionLock, ResolutionRequest, SearchMode,
     SearchRequest, TargetPlatform,
 };
+use ix_module::manifest::ManifestErrorCode;
 use ix_trace_rs::implements;
 
-use crate::diagnostics::HostError;
+use crate::diagnostics::{HostError, NEWER_HOST};
 use crate::dispatch::{InvocationOutput, write_output};
 use crate::lifecycle::{confirm_install, project_directory, write_json};
-use crate::secrets::catalog::{CatalogCredentials, registry};
+use crate::marketplace::note_skipped;
+use crate::secrets::catalog::{CatalogCredentials, configured_sources};
 
 type Fetcher = fn() -> NativeFetcher<'static>;
 
 /// What an update or pin request did.
 enum UpdateEvent<'a> {
     NothingToMove,
-    Updated { rollback: &'a [ReceiptId] },
+    /// Every newer version needs a newer host.
+    AllHeld,
+    Updated {
+        rollback: &'a [ReceiptId],
+    },
     Pinned(&'a ModuleId),
     Unpinned(&'a ModuleId),
 }
@@ -43,6 +50,7 @@ impl fmt::Display for UpdateEvent<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NothingToMove => f.write_str("No selected module has a newer version."),
+            Self::AllHeld => f.write_str("No module was updated."),
             Self::Updated { rollback: [] } => f.write_str("Modules are updated."),
             Self::Updated { rollback } => {
                 f.write_str("Modules are updated. Return to the earlier versions:\n  ix rollback")?;
@@ -105,16 +113,25 @@ fn refresh(
         mode: SearchMode::Refresh,
         now: now(),
     })?;
-    if !found.failures.is_empty() {
+    note_skipped(output, &found.skipped)?;
+    for failure in &found.failures {
         output
             .terminal
-            .diagnostic(Record::warning(
-                "module_catalog_stale",
-                "A catalog source could not be read. Its cached versions are used.",
-            ))
+            .diagnostic(
+                Record::warning(
+                    "module_catalog_stale",
+                    "A catalog source could not be read. Its cached versions are used.",
+                )
+                .with_fields(DiagnosticFields {
+                    subject: Some(failure.source.as_str()),
+                    reason: Some(failure.error.code().as_str()),
+                    ..DiagnosticFields::default()
+                }),
+            )
             .map_err(HostError::OutputWrite)?;
     }
-    Ok(SearchMode::CacheFirst)
+    // The snapshots are now in the cache, and a second request could answer differently.
+    Ok(SearchMode::Offline)
 }
 
 fn resolve(
@@ -157,7 +174,7 @@ pub(crate) fn outdated(
     if !rows.is_empty() {
         let credentials = CatalogCredentials::new(&roots);
         let marketplace = Marketplace::try_new(
-            registry(roots.user()).list()?,
+            configured_sources(roots.user())?,
             CatalogCache::new(roots.cache().join("marketplace")),
             fetcher().with_credentials(&credentials),
         )?;
@@ -271,7 +288,7 @@ pub(crate) fn update(
         ArtifactAccess::Online
     };
     let authority = AuthorityStore::new(&scope);
-    let sources = registry(roots.user()).list()?;
+    let sources = configured_sources(roots.user())?;
     let cache = CatalogCache::new(roots.cache().join("marketplace"));
     let credentials = CatalogCredentials::new(&roots);
     let packages = fetcher().with_credentials(&credentials);
@@ -315,14 +332,17 @@ pub(crate) fn update(
         )
     };
     let statuses = standings(&before, &pins, &resolver)?;
-    let update = match plan_update(&statuses, &selection, &resolver)? {
-        UpdatePlanning::NothingToMove => return report(&UpdateEvent::NothingToMove, output),
-        UpdatePlanning::Ready(update) => update,
+    let change = Change {
+        installer: &installer,
+        authority: &authority,
+        before: &before,
+        statuses: &statuses,
+        selection: &selection,
+        access,
     };
-    let heading = heading(&update);
-    let plan = installer.plan(update.lock, true, None)?;
-    let approval = confirm_install(output, &plan, &authority, &heading, None)?;
-    installer.install(&plan, &approval, None, access, &Uninterrupted)?;
+    if let Some(event) = change.publish(&resolver, output)? {
+        return report(&event, output);
+    }
     // A dependant gets a new receipt without a new version, so compare receipts.
     let after = installer.list()?;
     let rollback: Vec<_> = before
@@ -341,6 +361,131 @@ pub(crate) fn update(
         },
         output,
     )
+}
+
+/// One update of the selected modules, up to its publication.
+struct Change<'a> {
+    installer: &'a Installer<'a, CanonicalAdmission>,
+    authority: &'a AuthorityStore,
+    before: &'a [ModuleListing],
+    statuses: &'a [ModuleStatus],
+    selection: &'a UpdateSelection,
+    access: ArtifactAccess,
+}
+
+impl Change<'_> {
+    /// Install the newest closure that this host admits. Returns the event if nothing changed.
+    #[implements("FR-188-AC-5")]
+    fn publish(
+        &self,
+        resolver: &Resolve<'_>,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) -> Result<Option<UpdateEvent<'static>>, HostError> {
+        let mut held = BTreeSet::new();
+        let mut refused: Vec<ModuleUpdate> = Vec::new();
+        let mut approved: Vec<InstallPlan> = Vec::new();
+        loop {
+            let update = match plan_update(self.statuses, &held, self.selection, resolver)? {
+                UpdatePlanning::NothingToMove if refused.is_empty() => {
+                    return Ok(Some(UpdateEvent::NothingToMove));
+                }
+                UpdatePlanning::NothingToMove => {
+                    report_held(&refused, None, output)?;
+                    return Ok(Some(UpdateEvent::AllHeld));
+                }
+                UpdatePlanning::Ready(update) => *update,
+            };
+            let plan = self.installer.plan(update.lock.clone(), true, None)?;
+            let approval = if !approved.is_empty() && covered(&plan, &approved, self.before) {
+                plan.authorize(|_| true)?
+            } else {
+                confirm_install(output, &plan, self.authority, &heading(&update), None)?
+            };
+            let Err(error) =
+                self.installer
+                    .install(&plan, &approval, None, self.access, &Uninterrupted)
+            else {
+                report_held(&refused, Some(&update), output)?;
+                return Ok(None);
+            };
+            let needs_host = error.cause()
+                == Some(LifecycleCause::Manifest(
+                    ManifestErrorCode::IncompatibleHost,
+                ));
+            let count = held.len();
+            if needs_host
+                && *self.selection == UpdateSelection::All
+                && let Some(module) = error.module()
+            {
+                held.extend(held_for(module, &update.lock, self.statuses));
+            }
+            if held.len() == count {
+                return Err(error.into());
+            }
+            approved.push(plan);
+            refused.push(update);
+        }
+    }
+}
+
+/// Whether the approved plans, with what is already active, cover every artifact of `plan`.
+#[implements("FR-188-AC-5")]
+fn covered(plan: &InstallPlan, approved: &[InstallPlan], active: &[ModuleListing]) -> bool {
+    approved
+        .iter()
+        .all(|earlier| earlier.scope() == plan.scope())
+        && plan.lock().artifacts().iter().all(|node| {
+            approved
+                .iter()
+                .flat_map(|earlier| earlier.lock().artifacts())
+                .any(|known| known.identity() == node.identity())
+                || active
+                    .iter()
+                    .any(|row| row.activation.is_some() && row.artifact == *node.identity())
+        })
+}
+
+/// Name each refused move that the final update does not make.
+#[implements("FR-188-AC-5")]
+fn report_held(
+    refused: &[ModuleUpdate],
+    installed: Option<&ModuleUpdate>,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<(), HostError> {
+    let mut reported = BTreeSet::new();
+    for change in refused.iter().flat_map(|update| &update.moves) {
+        let Some(from) = &change.from else {
+            continue;
+        };
+        let current = installed
+            .and_then(|update| {
+                update
+                    .moves
+                    .iter()
+                    .find(|moved| moved.module == change.module)
+            })
+            .map_or(&from.version, |moved| &moved.to);
+        if *current == change.to || !reported.insert((&change.module, &change.to)) {
+            continue;
+        }
+        let module = change.module.to_string();
+        let message = format!(
+            "{module} {} needs a newer ix. {module} is at {current}.",
+            change.to
+        );
+        output
+            .terminal
+            .diagnostic(Record::warning("module_update_held", &message).with_fields(
+                DiagnosticFields {
+                    subject: Some(&module),
+                    reason: Some(ManifestErrorCode::IncompatibleHost.as_str()),
+                    remedy: Some(NEWER_HOST),
+                    ..DiagnosticFields::default()
+                },
+            ))
+            .map_err(HostError::OutputWrite)?;
+    }
+    Ok(())
 }
 
 /// Every move and pin, ahead of the trust statements of the install plan.
@@ -371,7 +516,7 @@ pub(crate) fn cached_behind(roots: &ConfigRoots, fetcher: Fetcher) -> Option<usi
     let scope = InstallScope::user(roots.user()).ok()?;
     let rows = installed(&scope).ok()?;
     let marketplace = Marketplace::try_new(
-        registry(roots.user()).list().ok()?,
+        configured_sources(roots.user()).ok()?,
         CatalogCache::new(roots.cache().join("marketplace")),
         fetcher(),
     )

@@ -546,6 +546,7 @@ fn assembled_command(root: &Path, action: &str, id: &CatalogSourceId) -> io::Res
         .env_clear()
         .env(DRIVER, action)
         .env("IX_CONFIG_ROOT", root)
+        .env("IX_OFFICIAL_CATALOG", "off")
         .env("IX_SECRETS_BACKEND", "age-file")
         .env("IX_AGE_STORE", "isolated")
         .env("IX_CATALOG_TEST_SOURCE", id.as_str())

@@ -87,6 +87,11 @@ identifier!(
     ContributionName, IndexInvalid, "invalid contribution name"
 );
 
+identifier!(
+    /// Command root that an index assigns to one of its modules.
+    RootName, IndexInvalid, "invalid assigned command root"
+);
+
 /// Configured HTTPS locator with no user credentials, query or fragment.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(try_from = "String")]

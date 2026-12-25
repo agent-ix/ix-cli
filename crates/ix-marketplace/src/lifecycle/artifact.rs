@@ -83,9 +83,7 @@ impl<'a> LocalArtifacts<'a> {
         let bytes =
             crate::storage::read_bounded(file, crate::MAX_INDEX_BYTES).map_err(|_| missing())?;
         let index = CatalogIndex::decode(&bytes).map_err(|_| missing())?;
-        if index.publisher() != source.publisher() {
-            return Err(missing());
-        }
+        index.permitted_by(source).map_err(|_| missing())?;
         Ok((directory, release_for(&index, identity)?))
     }
 }
@@ -135,8 +133,7 @@ pub(super) fn release_for(
     identity: &ArtifactIdentity,
 ) -> Result<CatalogRelease> {
     index
-        .entries()
-        .iter()
+        .own_entries()
         .find(|entry| {
             entry.name().as_str() == identity.module.name() && entry.version() == &identity.version
         })

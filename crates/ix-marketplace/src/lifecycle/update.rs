@@ -4,15 +4,14 @@
 //! Which installed modules are behind their catalog, and the one lock that moves them (FR-188).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
 use std::path::PathBuf;
 
 use ix_trace_rs::implements;
 use semver::{Version, VersionReq};
 use serde::Serialize;
-use tempfile::NamedTempFile;
 
-use super::model::{LifecycleCode, LifecycleError, ModuleListing, ReceiptId};
+use super::model::{LifecycleError, ModuleListing, ReceiptId};
+use super::store::{exclusive, read, write};
 use crate::{
     ArtifactIdentity, CatalogError, CatalogErrorCode, InstallScope, ModuleId, ModuleName,
     ModuleRequest, PublisherId, ResolutionLock,
@@ -174,20 +173,68 @@ fn request(installed: &ArtifactIdentity, operator: &str) -> Result<ModuleRequest
     })
 }
 
+/// The installed modules to hold because `refused` needs a newer host than this one.
+///
+/// An installed module holds itself. A new dependency holds each installed module of `lock` that
+/// needs it.
+#[implements("FR-188-AC-5")]
+#[must_use]
+pub fn held_for(
+    refused: &ModuleId,
+    lock: &ResolutionLock,
+    statuses: &[ModuleStatus],
+) -> BTreeSet<ModuleId> {
+    let installed = |module: &ModuleId| {
+        statuses
+            .iter()
+            .any(|status| status.installed.module == *module)
+    };
+    if installed(refused) {
+        return BTreeSet::from([refused.clone()]);
+    }
+    let mut needing = BTreeSet::from([refused.clone()]);
+    loop {
+        let found: Vec<_> = lock
+            .artifacts()
+            .iter()
+            .filter(|node| {
+                !needing.contains(&node.identity().module)
+                    && node
+                        .dependencies()
+                        .iter()
+                        .any(|dependency| needing.contains(dependency))
+            })
+            .map(|node| node.identity().module.clone())
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        needing.extend(found);
+    }
+    needing.retain(installed);
+    needing
+}
+
 /// Plan one lock that moves the selection.
 ///
-/// A named module moves only when its standing in `statuses` is `behind`.
+/// A named module moves only when its standing in `statuses` is `behind`. A module in `held`
+/// stays at its installed artifact, as a pinned one does.
 ///
 /// # Errors
 /// Returns a resolution failure, which leaves every module in place.
 #[implements("FR-188-AC-2", "FR-188-AC-4")]
 pub fn plan_update(
     statuses: &[ModuleStatus],
+    held: &BTreeSet<ModuleId>,
     selection: &UpdateSelection,
     resolve: &Resolve<'_>,
 ) -> Result<UpdatePlanning, CatalogError> {
+    let kept = |status: &ModuleStatus| {
+        status.standing == ModuleStanding::Pinned || held.contains(&status.installed.module)
+    };
     let selected = |status: &ModuleStatus| {
         matches!(status.standing, ModuleStanding::Behind { .. })
+            && !kept(status)
             && match selection {
                 UpdateSelection::All => true,
                 UpdateSelection::One(module) => status.installed.module == *module,
@@ -201,6 +248,11 @@ pub fn plan_update(
         .filter(|status| status.standing == ModuleStanding::Pinned)
         .map(|status| status.installed.clone())
         .collect();
+    let kept_artifacts: Vec<_> = statuses
+        .iter()
+        .filter(|status| kept(status))
+        .map(|status| status.installed.clone())
+        .collect();
     // A named update moves its own closure; every other module keeps its version.
     let closure: BTreeSet<ModuleId> = match selection {
         UpdateSelection::All => BTreeSet::new(),
@@ -210,7 +262,7 @@ pub fn plan_update(
                 .filter(|status| selected(status))
                 .map(|status| request(&status.installed, ">"))
                 .collect::<Result<Vec<_>, _>>()?;
-            resolve(&roots, &pinned)?
+            resolve(&roots, &kept_artifacts)?
                 .artifacts()
                 .iter()
                 .map(|node| node.identity().module.clone())
@@ -223,6 +275,7 @@ pub fn plan_update(
         .filter_map(|status| {
             let operator = match (&status.standing, selection) {
                 (ModuleStanding::Unlisted, _) => return None,
+                _ if kept(status) => "=",
                 (ModuleStanding::Pinned, _) => "=",
                 (ModuleStanding::Current | ModuleStanding::Behind { .. }, UpdateSelection::All) => {
                     ">="
@@ -243,7 +296,7 @@ pub fn plan_update(
             Some(request(&status.installed, operator))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let lock = resolve(&roots, &pinned)?;
+    let lock = resolve(&roots, &kept_artifacts)?;
     let moves: Vec<_> = lock
         .artifacts()
         .iter()
@@ -307,8 +360,10 @@ impl ModulePins {
     ///
     /// # Errors
     /// Returns a state or storage error and leaves the earlier file.
-    #[implements("FR-188-AC-4")]
+    #[implements("FR-188-AC-4", "FR-188-AC-7")]
     pub fn set(&self, module: ModuleId, pinned: bool) -> Result<(), LifecycleError> {
+        // The lock covers the read, so that a concurrent change is not lost.
+        let _guard = exclusive(&self.path.with_extension("lock"))?;
         let mut all = self.all()?;
         let pins = all.entry(self.scope.clone()).or_default();
         if pinned {
@@ -316,38 +371,10 @@ impl ModulePins {
         } else {
             pins.remove(&module);
         }
-        self.publish(&all).map_err(|_| {
-            LifecycleError::new(
-                LifecycleCode::StorageUnavailable,
-                "Could not write the module pins.",
-            )
-        })
+        write(&self.path, &all)
     }
 
     fn all(&self) -> Result<BTreeMap<PathBuf, BTreeSet<ModuleId>>, LifecycleError> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(_) => {
-                return Err(LifecycleError::new(
-                    LifecycleCode::StorageUnavailable,
-                    "Could not read the module pins.",
-                ));
-            }
-        };
-        serde_json::from_slice(&bytes).map_err(|_| {
-            LifecycleError::new(LifecycleCode::StateInvalid, "The module pins are invalid.")
-        })
-    }
-
-    fn publish(&self, all: &BTreeMap<PathBuf, BTreeSet<ModuleId>>) -> io::Result<()> {
-        let directory = self
-            .path
-            .parent()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let mut file = NamedTempFile::new_in(directory)?;
-        file.write_all(&serde_json::to_vec(all)?)?;
-        file.persist(&self.path)?;
-        Ok(())
+        Ok(read(&self.path)?.unwrap_or_default())
     }
 }

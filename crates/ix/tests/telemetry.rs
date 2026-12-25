@@ -60,6 +60,7 @@ impl Fixture {
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", &self.xdg)
             .env("IX_CONFIG_ROOT", &self.command_root)
+            .env("IX_OFFICIAL_CATALOG", "off")
             .current_dir(&self.project)
             .args(route);
         command

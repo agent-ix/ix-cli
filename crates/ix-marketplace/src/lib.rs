@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod approval;
+mod declarations;
 mod error;
 pub mod execution;
 mod fetch;
@@ -27,6 +28,10 @@ pub use ix_module::manifest::{ContributionRef, ModuleId};
 
 pub use approval::ApprovedRelease;
 
+pub use declarations::{
+    CatalogDeclarations, CatalogPublisher, ReviewRecord, RootAssignment, VariablePattern,
+    Withdrawal, WithdrawalStatus,
+};
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
     CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MINIMUM_GIT, NativeFetcher,
@@ -48,6 +53,6 @@ pub use search::{
 };
 pub use source::{
     CatalogCredentialRef, CatalogSource, CatalogSourceId, ContributionName, GitRevision,
-    HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, SourceLocation,
+    HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, RootName, SourceLocation,
 };
 pub use storage::{CatalogCache, StagedIndex, write_index};

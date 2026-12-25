@@ -20,7 +20,17 @@ const HOST: &str = env!("CARGO_BIN_EXE_ix");
 const INDEX: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/alpha.json");
 
 fn ix(root: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Output {
+    ix_with(root, "off", args)
+}
+
+/// Run the host with one setting for the official catalog.
+fn ix_with(
+    root: &Path,
+    official: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Output {
     Command::new(HOST)
+        .env("IX_OFFICIAL_CATALOG", official)
         .args(["--diagnostics-format=json", "--config-root"])
         .arg(root)
         .args(args)
@@ -235,5 +245,48 @@ fn marketplace_search_routes_use_generated_indexes_and_respect_offline_mode() {
     assert_eq!(
         result(&ix(root, ["search", "--offline", "--json"])),
         serde_json::json!([])
+    );
+}
+
+#[trace("FR-186-AC-1", "FR-186-AC-3", "FR-186-AC-4")]
+#[test]
+fn an_unpublished_official_catalog_is_skipped_with_one_note() {
+    let directory = tempdir().expect("publisher directory");
+    let config = tempdir().expect("user root");
+    let root = config.path();
+    let index = directory.path().join(INDEX_FILENAME);
+    fs::write(&index, INDEX).expect("fixture index");
+    let ids = |setting| {
+        let listed = result(&ix_with(root, setting, ["marketplace", "list", "--json"]));
+        let sources = listed.as_array().expect("source list").clone();
+        sources
+            .iter()
+            .map(|source| source["id"].as_str().expect("source ID").to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("on"), ["official"]);
+    assert_eq!(ids("off"), [] as [&str; 0]);
+    add_local(root, &index);
+    assert_eq!(ids("on"), ["official", "fixture"]);
+    success(&ix(root, ["marketplace", "refresh"]));
+
+    let search = ["search", "meter", "--offline", "--json"];
+    let found = ix_with(root, "on", search);
+    assert!(found.status.success(), "{found:?}");
+    let rows: Value = serde_json::from_slice(&found.stdout).expect("JSON rows");
+    assert_eq!(rows, result(&ix(root, search)));
+    let note: Value = serde_json::from_slice(&found.stderr).expect("one note");
+    assert_eq!(note["kind"], "catalog_source_skipped");
+    assert_eq!(note["subject"], "official");
+
+    failure(
+        &ix_with(root, "on", ["search", "--source", "official", "--offline"]),
+        Outcome::Refused,
+        "offline_catalog_cache_miss",
+    );
+    failure(
+        &ix_with(root, "no", ["marketplace", "list"]),
+        Outcome::Invalid,
+        "catalog_source_invalid",
     );
 }

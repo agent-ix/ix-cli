@@ -617,14 +617,16 @@ impl<'a, A: Admission> Installer<'a, A> {
             control
                 .checkpoint(FailurePoint::Staged)
                 .map_err(|_| storage())?;
-            let mut admitted = admission.admit(
-                AdmissionContext {
-                    scope: self.store.scope(),
-                    reserved_roots: self.reservations,
-                },
-                node.identity(),
-                &stage.content(),
-            )?;
+            let mut admitted = admission
+                .admit(
+                    AdmissionContext {
+                        scope: self.store.scope(),
+                        reserved_roots: self.reservations,
+                    },
+                    node.identity(),
+                    &stage.content(),
+                )
+                .map_err(|error| error.with_module(&node.identity().module))?;
             if !canonicalize_contributions(&mut admitted.contributions)
                 || admitted.contributions != node.contributions()
             {

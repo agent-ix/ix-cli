@@ -81,9 +81,7 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
                 }
                 let bytes = self.fetcher.fetch(source).map_err(|_| metadata_missing())?;
                 let index = CatalogIndex::decode(&bytes).map_err(|_| metadata_missing())?;
-                if index.publisher() != source.publisher() {
-                    return Err(metadata_missing());
-                }
+                index.permitted_by(source).map_err(|_| metadata_missing())?;
                 self.fetched
                     .borrow_mut()
                     .insert(source.id().clone(), index.clone());

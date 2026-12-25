@@ -10,12 +10,15 @@ use std::path::Path;
 use ix_trace_rs::implements;
 use semver::Version;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use crate::index::{index_invalid, index_too_large};
+use crate::release::present;
 use crate::storage::{open_regular, read_bounded};
 use crate::{
-    CatalogEntry, CatalogError, CatalogErrorCode, CatalogIndex, CatalogRelease, MAX_INDEX_BYTES,
-    ModuleName, PublisherId,
+    CatalogDeclarations, CatalogEntry, CatalogError, CatalogErrorCode, CatalogIndex,
+    CatalogPublisher, CatalogRelease, MAX_INDEX_BYTES, ModuleName, PublisherId, ReviewRecord,
+    Withdrawal,
 };
 
 #[derive(Deserialize)]
@@ -24,6 +27,14 @@ struct SourceList {
     /// Modules that are not agent plugins, such as bundles.
     #[serde(default)]
     modules: Vec<SourceEntry>,
+    /// Publishers other than the catalog's own.
+    #[serde(default)]
+    publishers: Vec<CatalogPublisher>,
+    #[serde(default)]
+    withdrawals: Vec<Withdrawal>,
+    /// Read only to refuse it, because other unknown keys are ignored.
+    #[serde(default, deserialize_with = "present")]
+    assignments: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +49,9 @@ struct SourceEntry {
 #[serde(deny_unknown_fields)]
 struct IxModule {
     module: ModuleName,
+    /// Publisher of a module that is not the catalog's own.
+    #[serde(default)]
+    publisher: Option<PublisherId>,
     #[serde(default)]
     published: Option<Published>,
 }
@@ -47,6 +61,8 @@ struct IxModule {
 struct Published {
     version: Version,
     release: CatalogRelease,
+    #[serde(default)]
+    review: Option<ReviewRecord>,
 }
 
 impl CatalogIndex {
@@ -54,7 +70,7 @@ impl CatalogIndex {
     ///
     /// # Errors
     /// Returns `catalog_index_too_large` or `catalog_index_invalid` for the list or its projection.
-    #[implements("FR-186-AC-2")]
+    #[implements("FR-186-AC-2", "FR-186-AC-5")]
     pub fn from_source_list(publisher: PublisherId, bytes: &[u8]) -> Result<Self, CatalogError> {
         if bytes.len() > MAX_INDEX_BYTES {
             return Err(index_too_large());
@@ -63,13 +79,24 @@ impl CatalogIndex {
             let location = format!("line {} column {}", error.line(), error.column());
             index_invalid("invalid marketplace source list").with_context("location", location)
         })?;
+        if list.assignments.is_some() {
+            return Err(index_invalid("a source list cannot assign command roots"));
+        }
         let entries = list
             .plugins
             .into_iter()
             .chain(list.modules)
             .filter_map(|entry| {
-                let IxModule { module, published } = entry.ix?;
-                let Published { version, release } = published?;
+                let IxModule {
+                    module,
+                    publisher,
+                    published,
+                } = entry.ix?;
+                let Published {
+                    version,
+                    release,
+                    review,
+                } = published?;
                 let mut kinds: Vec<_> = release
                     .contributions
                     .iter()
@@ -77,14 +104,24 @@ impl CatalogIndex {
                     .collect();
                 kinds.sort_unstable();
                 kinds.dedup();
-                Some(
-                    CatalogEntry::new(module, version, kinds)
-                        .with_listing(entry.group, entry.description)
-                        .with_release(release),
-                )
+                let mut listed = CatalogEntry::new(module, version, kinds)
+                    .with_listing(entry.group, entry.description)
+                    .with_release(release);
+                if let Some(publisher) = publisher {
+                    listed = listed.with_publisher(publisher);
+                }
+                if let Some(review) = review {
+                    listed = listed.with_review(review);
+                }
+                Some(listed)
             })
             .collect();
-        Self::try_new(publisher, entries)
+        let declarations = CatalogDeclarations {
+            publishers: list.publishers,
+            withdrawals: list.withdrawals,
+            assignments: Vec::new(),
+        };
+        Self::try_with_declarations(publisher, entries, declarations)
     }
 
     /// Reads a bounded source list from a local regular file and projects it.

@@ -155,6 +155,7 @@ impl Site {
             .env("NO_COLOR", "1")
             .env("IX_SECRETS_BACKEND", "age-file")
             .env("IX_AGE_STORE", "isolated")
+            .env("IX_OFFICIAL_CATALOG", "off")
             .current_dir(self.path("work"))
             .stdin(Stdio::null())
             .arg("--config-root")

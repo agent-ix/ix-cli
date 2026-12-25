@@ -10,7 +10,7 @@ use std::fs;
 
 use ix_marketplace::lifecycle::{
     ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, UpdatePlanning,
-    UpdateSelection, plan_update, standings,
+    UpdateSelection, held_for, plan_update, standings,
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogEntry, CatalogError, CatalogIndex,
@@ -160,14 +160,22 @@ impl Fixture {
     }
 
     fn plan(&self, statuses: &[ModuleStatus], selection: &UpdateSelection) -> ModuleUpdate {
-        match plan_update(statuses, selection, &|roots, held| {
-            self.resolve(roots, held)
-        })
-        .unwrap()
-        {
+        match self.plan_holding(statuses, &BTreeSet::new(), selection) {
             UpdatePlanning::Ready(update) => *update,
             UpdatePlanning::NothingToMove => panic!("expected a move"),
         }
+    }
+
+    fn plan_holding(
+        &self,
+        statuses: &[ModuleStatus],
+        held: &BTreeSet<ModuleId>,
+        selection: &UpdateSelection,
+    ) -> UpdatePlanning {
+        plan_update(statuses, held, selection, &|roots, pins| {
+            self.resolve(roots, pins)
+        })
+        .unwrap()
     }
 }
 
@@ -246,4 +254,67 @@ fn pins_belong_to_one_scope_and_can_be_removed() {
     assert_eq!(other.read().unwrap(), BTreeSet::new());
     user.set(id("alpha"), false).unwrap();
     assert_eq!(user.read().unwrap(), BTreeSet::new());
+}
+
+#[trace("FR-188-AC-5")]
+#[test]
+fn a_refused_version_holds_its_module_and_what_needs_it() {
+    let fixture = Fixture::new();
+    let statuses = fixture.statuses(&[]);
+    let first = fixture.plan(&statuses, &UpdateSelection::All);
+    let held = held_for(&id("member"), &first.lock, &statuses);
+    assert_eq!(held, BTreeSet::from([id("member")]));
+    let UpdatePlanning::Ready(second) =
+        fixture.plan_holding(&statuses, &held, &UpdateSelection::All)
+    else {
+        panic!("the other modules move");
+    };
+    // The newer bundle needs the held member, so the resolver keeps the installed bundle.
+    assert_eq!(
+        moves(&second),
+        expected(&[("alpha", "1.1.0"), ("beta", "1.1.0")])
+    );
+    assert!(second.pinned.is_empty());
+
+    let all: BTreeSet<_> = statuses
+        .iter()
+        .map(|status| status.installed.module.clone())
+        .collect();
+    assert_eq!(
+        fixture.plan_holding(&statuses, &all, &UpdateSelection::All),
+        UpdatePlanning::NothingToMove
+    );
+
+    // A refused dependency that is not installed holds the modules that need it.
+    let without_member: Vec<_> = statuses
+        .iter()
+        .filter(|status| status.installed.module != id("member"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        held_for(&id("member"), &first.lock, &without_member),
+        BTreeSet::from([id("bundle")])
+    );
+}
+
+#[trace("FR-188-AC-7")]
+#[test]
+fn concurrent_pins_are_both_kept() {
+    let fixture = Fixture::new();
+    let names = ["alpha", "beta", "bundle", "member"];
+    let start = std::sync::Barrier::new(names.len());
+    std::thread::scope(|scope| {
+        for name in names {
+            let (fixture, start) = (&fixture, &start);
+            scope.spawn(move || {
+                let pins = ModulePins::new(&fixture.scope);
+                start.wait();
+                pins.set(id(name), true).unwrap();
+            });
+        }
+    });
+    assert_eq!(
+        ModulePins::new(&fixture.scope).read().unwrap(),
+        names.into_iter().map(id).collect()
+    );
 }

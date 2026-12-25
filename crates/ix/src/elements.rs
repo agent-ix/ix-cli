@@ -207,6 +207,9 @@ impl<'a> Elements<'a> {
                 .diagnostic(record(error, &error.to_string()))
                 .map_err(HostError::OutputWrite)?;
         }
+        if let Ok(report) = &catalog {
+            marketplace::note_skipped(output, report.skipped())?;
+        }
         for error in &unavailable {
             output
                 .terminal

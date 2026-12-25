@@ -31,6 +31,7 @@ use semver::VersionReq;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::marketplace::note_skipped;
 use crate::secrets::catalog::{CatalogCredentials, configured_sources};
 
 const APPROVED_RELEASE_VARIABLE: &str = "IX_APPROVED_RELEASE";
@@ -227,16 +228,18 @@ fn change(
                     cache.clone(),
                     fetcher().with_credentials(&credentials),
                 )?;
-                resolve(args, scope, admission.platform(), &marketplace, access)?
+                resolve(
+                    args,
+                    scope,
+                    admission.platform(),
+                    &marketplace,
+                    access,
+                    output,
+                )?
             };
             let plan = installer.plan(lock, activate(), None)?;
-            let approval = confirm_install(
-                output,
-                &plan,
-                &authority,
-                "",
-                approved_release()?.as_ref(),
-            )?;
+            let approval =
+                confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
             installer.install(&plan, &approval, None, access, &Uninterrupted)?
         }
         ["link"] => {
@@ -250,13 +253,8 @@ fn change(
             let link = installer.capture_link(directory, &Uninterrupted)?;
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
-            let approval = confirm_install(
-                output,
-                &plan,
-                &authority,
-                "",
-                approved_release()?.as_ref(),
-            )?;
+            let approval =
+                confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
             installer.install(
                 &plan,
                 &approval,
@@ -289,6 +287,7 @@ fn resolve(
     platform: &TargetPlatform,
     marketplace: &Marketplace<NativeFetcher<'_>>,
     access: ArtifactAccess,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ResolutionLock, HostError> {
     let request = args
         .get_one::<String>("module")
@@ -303,18 +302,18 @@ fn resolve(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
-    Ok(marketplace
-        .resolve(
-            ResolutionRequest {
-                scope,
-                platform,
-                roots: &[request],
-                pins: &[],
-            },
-            mode,
-            now,
-        )?
-        .into_lock())
+    let resolution = marketplace.resolve(
+        ResolutionRequest {
+            scope,
+            platform,
+            roots: &[request],
+            pins: &[],
+        },
+        mode,
+        now,
+    )?;
+    note_skipped(output, resolution.skipped())?;
+    Ok(resolution.into_lock())
 }
 
 fn module_request(value: &str) -> Option<ModuleRequest> {

@@ -52,6 +52,10 @@ impl CatalogCache {
         if snapshot.source != SnapshotSource::bind(source) {
             return Ok(None);
         }
+        snapshot
+            .index
+            .permitted_by(source)
+            .map_err(|_| cache_invalid())?;
         Ok(Some(snapshot))
     }
 

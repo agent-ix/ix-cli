@@ -41,5 +41,5 @@ pub use model::{
 };
 pub use update::{
     ModuleMove, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, Replaced, Resolve,
-    UpdatePlanning, UpdateSelection, plan_update, standings,
+    UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };

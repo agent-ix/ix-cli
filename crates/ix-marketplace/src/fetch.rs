@@ -10,7 +10,7 @@ pub use git::{MINIMUM_GIT, read_repository_head};
 use std::time::Duration;
 
 use ix_trace_rs::implements;
-use ureq::http::HeaderValue;
+use ureq::http::{HeaderValue, StatusCode};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use url::Url;
 
@@ -104,6 +104,7 @@ impl NativeFetcher<'_> {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
             .https_only(true)
+            .http_status_as_error(false)
             .proxy(None)
             .max_redirects(0)
             .max_redirects_will_error(true)
@@ -143,7 +144,7 @@ impl NativeFetcher<'_> {
         url: &str,
         limit: usize,
         timeout: Duration,
-    ) -> Result<Vec<u8>, CatalogError> {
+    ) -> Result<Vec<u8>, HttpsFailure> {
         let mut request = self
             .https
             .get(url)
@@ -155,8 +156,7 @@ impl NativeFetcher<'_> {
         }
         let response = request.call().map_err(|error| https_error(&error))?;
         if !response.status().is_success() {
-            return Err(fetch_failed("HTTPS catalog returned a non-success status")
-                .with_context("status", response.status().as_u16().to_string()));
+            return Err(HttpsFailure::Status(response.status()));
         }
         let limit = u64::try_from(limit).map_err(|_| index_too_large())?;
         response
@@ -164,7 +164,32 @@ impl NativeFetcher<'_> {
             .into_with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(|error| https_error(&error))
+            .map_err(|error| https_error(&error).into())
+    }
+}
+
+/// Why an HTTPS read returned no bytes.
+enum HttpsFailure {
+    /// The endpoint answered with a non-success status.
+    Status(StatusCode),
+    Catalog(CatalogError),
+}
+
+impl From<CatalogError> for HttpsFailure {
+    fn from(error: CatalogError) -> Self {
+        Self::Catalog(error)
+    }
+}
+
+impl From<HttpsFailure> for CatalogError {
+    fn from(failure: HttpsFailure) -> Self {
+        match failure {
+            HttpsFailure::Status(status) => {
+                fetch_failed("HTTPS catalog returned a non-success status")
+                    .with_context("status", status.as_u16().to_string())
+            }
+            HttpsFailure::Catalog(error) => error,
+        }
     }
 }
 
@@ -178,10 +203,17 @@ impl CatalogFetcher for NativeFetcher<'_> {
     #[implements("FR-072-AC-3")]
     fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
         match source.location() {
-            SourceLocation::Official { endpoint }
-            | SourceLocation::Private { endpoint, .. }
-            | SourceLocation::Https { endpoint } => {
-                self.fetch_https(source, endpoint.as_str(), MAX_INDEX_BYTES, FETCH_TIMEOUT)
+            SourceLocation::Official { endpoint } => self
+                .fetch_https(source, endpoint.as_str(), MAX_INDEX_BYTES, FETCH_TIMEOUT)
+                .map_err(|failure| match failure {
+                    HttpsFailure::Status(StatusCode::NOT_FOUND) => CatalogError::new(
+                        CatalogErrorCode::SourceUnpublished,
+                        "the official catalog has no published index",
+                    ),
+                    failure => failure.into(),
+                }),
+            SourceLocation::Private { endpoint, .. } | SourceLocation::Https { endpoint } => {
+                Ok(self.fetch_https(source, endpoint.as_str(), MAX_INDEX_BYTES, FETCH_TIMEOUT)?)
             }
             SourceLocation::Git {
                 repository,
@@ -217,7 +249,7 @@ impl PackageFetcher for NativeFetcher<'_> {
             | SourceLocation::Private { endpoint, .. }
             | SourceLocation::Https { endpoint } => {
                 let url = package_url(endpoint, location)?;
-                self.fetch_https(source, url.as_str(), limit, PACKAGE_TIMEOUT)
+                Ok(self.fetch_https(source, url.as_str(), limit, PACKAGE_TIMEOUT)?)
             }
             SourceLocation::Git {
                 repository,
@@ -402,6 +434,46 @@ mod tests {
         });
         assert!(request.starts_with("GET /registered HTTP/1.1\r\n"));
         assert_eq!(result.unwrap_err().code(), CatalogErrorCode::IndexTooLarge);
+    }
+
+    #[trace("FR-186-AC-3")]
+    #[test]
+    fn a_missing_index_is_unpublished_only_at_the_official_source() {
+        let listener = loopback();
+        let registered = source(&listener, "/ix-index.json");
+        let official = CatalogSource::new(
+            registered.id().clone(),
+            registered.publisher().clone(),
+            SourceLocation::Official {
+                endpoint: endpoint(&listener, "/ix-index.json"),
+            },
+        );
+        let native = native();
+        for (source, status, code, context) in [
+            (
+                &official,
+                "404 Not Found",
+                CatalogErrorCode::SourceUnpublished,
+                None,
+            ),
+            (
+                &official,
+                "503 Service Unavailable",
+                CatalogErrorCode::FetchFailed,
+                Some("503"),
+            ),
+            (
+                &registered,
+                "404 Not Found",
+                CatalogErrorCode::FetchFailed,
+                Some("404"),
+            ),
+        ] {
+            let (result, _) = exchange(&listener, status, "", b"", || native.fetch(source));
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), code);
+            assert_eq!(error.context().get("status").map(String::as_str), context);
+        }
     }
 
     #[trace("FR-116-AC-3")]

@@ -72,6 +72,7 @@ impl Fixture {
             .env("IX_SECRETS_BACKEND", "age-file")
             .env("TERM", "xterm-256color")
             .env("NO_COLOR", "1")
+            .env("IX_OFFICIAL_CATALOG", "off")
             .args(["--config-root"])
             .arg(root)
             .args(args);

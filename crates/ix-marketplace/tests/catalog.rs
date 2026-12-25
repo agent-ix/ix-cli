@@ -19,6 +19,7 @@ use ix_marketplace::{
     write_index,
 };
 use ix_trace_rs::trace;
+use serde_json::json;
 use tempfile::tempdir;
 
 const ALPHA: &[u8] = include_bytes!("fixtures/alpha.json");
@@ -118,6 +119,8 @@ enum FixtureAnswer {
     PublisherIndex,
     Invalid,
     Refused,
+    TimedOut,
+    Unpublished,
     BetaIndex,
 }
 
@@ -146,6 +149,15 @@ impl CatalogFetcher for FixtureFetcher {
             FixtureAnswer::Refused => Err(CatalogError::new(
                 CatalogErrorCode::FetchFailed,
                 "fixture fetch failure",
+            )),
+            FixtureAnswer::TimedOut => Err(CatalogError::new(
+                CatalogErrorCode::FetchTimedOut,
+                "fixture deadline",
+            )),
+            FixtureAnswer::Unpublished if source.id().as_str() != "official" => Ok(ALPHA.to_vec()),
+            FixtureAnswer::Unpublished => Err(CatalogError::new(
+                CatalogErrorCode::SourceUnpublished,
+                "fixture without an index",
             )),
         }
     }
@@ -615,4 +627,331 @@ fn an_index_at_the_inclusive_limit_can_be_published_and_reopened() {
     assert_eq!(output.len(), MAX_INDEX_BYTES);
     assert_eq!(output, input.as_bytes());
     assert_eq!(CatalogIndex::decode(&output).unwrap(), index);
+}
+
+fn official() -> CatalogSource {
+    CatalogSource::new(
+        id("official"),
+        publisher("alpha"),
+        SourceLocation::Official {
+            endpoint: endpoint("https://official.example.test/"),
+        },
+    )
+}
+
+#[trace("FR-186-AC-3")]
+#[test]
+fn only_an_unpublished_official_source_without_a_snapshot_is_skipped() {
+    let root = tempdir().unwrap();
+    let fetcher = FixtureFetcher::new();
+    let marketplace = Marketplace::try_new(
+        [
+            official(),
+            https("alpha", "alpha", "https://alpha.example.test/"),
+        ],
+        CatalogCache::new(root.path()),
+        fetcher.clone(),
+    )
+    .unwrap();
+    fetcher.answer(FixtureAnswer::Unpublished);
+    for mode in [
+        SearchMode::Refresh,
+        SearchMode::CacheFirst,
+        SearchMode::Offline,
+    ] {
+        let report = search(&marketplace, None, None, mode, 1);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.skipped, [id("official")]);
+        assert!(!report.rows.is_empty());
+        assert!(report.rows.iter().all(|row| row.source == id("alpha")));
+    }
+    let named = |mode| {
+        let report = search(&marketplace, None, Some(&id("official")), mode, 1);
+        assert!(report.skipped.is_empty());
+        report.failures[0].error.code()
+    };
+    assert_eq!(
+        named(SearchMode::Refresh),
+        CatalogErrorCode::SourceUnpublished
+    );
+    assert_eq!(
+        named(SearchMode::Offline),
+        CatalogErrorCode::OfflineCacheMiss
+    );
+
+    let elements = marketplace
+        .search_elements(SearchRequest {
+            query: None,
+            source: None,
+            mode: SearchMode::Offline,
+            now: 1,
+        })
+        .unwrap();
+    assert_eq!(elements.skipped(), [id("official")]);
+    assert!(elements.covers(None));
+    assert!(!elements.covers(Some(&id("official"))));
+
+    for (answer, code) in [
+        (FixtureAnswer::TimedOut, CatalogErrorCode::FetchTimedOut),
+        (FixtureAnswer::Invalid, CatalogErrorCode::IndexInvalid),
+        (FixtureAnswer::Refused, CatalogErrorCode::FetchFailed),
+    ] {
+        fetcher.answer(answer);
+        let report = search(&marketplace, None, None, SearchMode::Refresh, 2);
+        assert!(report.skipped.is_empty());
+        assert_eq!(report.failures[1].source, id("official"));
+        assert_eq!(report.failures[1].error.code(), code);
+    }
+
+    // With a snapshot, an index that has gone away is a failure.
+    fetcher.answer(FixtureAnswer::PublisherIndex);
+    search(&marketplace, None, None, SearchMode::Refresh, 3);
+    fetcher.answer(FixtureAnswer::Unpublished);
+    let report = search(&marketplace, None, None, SearchMode::Refresh, 4);
+    assert!(report.skipped.is_empty());
+    assert_eq!(
+        report.failures[0].error.code(),
+        CatalogErrorCode::SourceUnpublished
+    );
+}
+
+/// An index of `alpha` that uses every optional member.
+fn declared() -> serde_json::Value {
+    let digest = |fill: &str| format!("sha256:{}", fill.repeat(64));
+    json!({
+        "schema_version": 1, "publisher": "alpha",
+        "entries": [
+            {"name": "meter", "version": "1.0.0", "contributions": ["command"],
+             "review": {"reviewer": "A. Reviewer", "date": "2026-12-01"}},
+            {"name": "meter", "version": "1.0.0", "contributions": ["command"],
+             "publisher": "beta", "review": {"reviewer": "A. Reviewer", "date": "2026-12-02"}},
+        ],
+        "publishers": [{"name": "beta", "repository": "https://beta.example.test/modules"}],
+        "withdrawals": [
+            {"module": "alpha/meter", "version": "0.9.0", "digests": [digest("a")],
+             "status": "lifted", "reason": "The report was wrong.", "revision": 2},
+            {"module": "beta/meter", "version": "1.0.0", "digests": [digest("a"), digest("b")],
+             "status": "blocked", "reason": "It deletes files.", "replacement": "1.0.1",
+             "revision": 1},
+        ],
+    })
+}
+
+fn decode(index: &serde_json::Value) -> Result<CatalogIndex, CatalogError> {
+    CatalogIndex::decode(index.to_string().as_bytes())
+}
+
+#[trace("FR-072-AC-7")]
+#[test]
+fn optional_index_members_round_trip_and_bind_to_the_kind_of_source() {
+    let directory = tempdir().unwrap();
+    let written = |index: &CatalogIndex| -> serde_json::Value {
+        write_index(directory.path(), index).unwrap();
+        serde_json::from_slice(&fs::read(directory.path().join(INDEX_FILENAME)).unwrap()).unwrap()
+    };
+    let outside = decode(&declared()).unwrap();
+    assert_eq!(written(&outside), declared());
+    let own: Vec<_> = outside.own_entries().collect();
+    assert_eq!(own.len(), 1);
+    assert!(own[0].publisher().is_none());
+
+    let assigned = json!({
+        "schema_version": 1, "publisher": "agent-ix",
+        "entries": [{"name": "meter", "version": "1.0.0", "contributions": ["command"]}],
+        "assignments": [{"root": "meter", "module": "agent-ix/meter",
+                         "environment": ["METER_*", "METER_HOME"]}],
+    });
+    let private = decode(&assigned).unwrap();
+    assert_eq!(written(&private), assigned);
+
+    let at = |publisher_name: &str, location: SourceLocation| {
+        CatalogSource::new(id("source"), publisher(publisher_name), location)
+    };
+    let locator = endpoint("https://catalog.example.test/index.json");
+    let code = |result: Result<(), CatalogError>| result.map_err(|error| error.code());
+    let official = |name| {
+        at(
+            name,
+            SourceLocation::Official {
+                endpoint: locator.clone(),
+            },
+        )
+    };
+    let registered = |name| {
+        at(
+            name,
+            SourceLocation::Https {
+                endpoint: locator.clone(),
+            },
+        )
+    };
+    let secret = |name| {
+        at(
+            name,
+            SourceLocation::Private {
+                endpoint: locator.clone(),
+                credential: None,
+            },
+        )
+    };
+    let invalid = Err(CatalogErrorCode::IndexInvalid);
+    assert_eq!(code(outside.permitted_by(&official("alpha"))), Ok(()));
+    assert_eq!(code(outside.permitted_by(&registered("alpha"))), invalid);
+    assert_eq!(code(outside.permitted_by(&secret("alpha"))), invalid);
+    assert_eq!(code(private.permitted_by(&secret("agent-ix"))), Ok(()));
+    assert_eq!(code(private.permitted_by(&official("agent-ix"))), invalid);
+    assert_eq!(code(private.permitted_by(&registered("agent-ix"))), invalid);
+    assert_eq!(
+        code(outside.permitted_by(&official("beta"))),
+        Err(CatalogErrorCode::PublisherMismatch)
+    );
+}
+
+#[trace("FR-072-AC-7")]
+#[test]
+fn broken_rules_for_optional_index_members_are_refused() {
+    let assignment = json!({"root": "meter", "module": "agent-ix/meter", "environment": []});
+    let assigned = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut assignment = assignment.clone();
+        change(&mut assignment);
+        json!({
+            "schema_version": 1, "publisher": "agent-ix",
+            "entries": [{"name": "meter", "version": "1.0.0", "contributions": ["command"]}],
+            "assignments": [assignment],
+        })
+    };
+    decode(&assigned(&|_| ())).unwrap();
+    for environment in ["*", "A*B", "AB*", "", "1A", "A-B"] {
+        let index = assigned(&|item| item["environment"] = json!([environment]));
+        assert_eq!(
+            decode(&index).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid,
+            "{environment}"
+        );
+    }
+    for module in ["agent-ix/other", "alpha/meter"] {
+        assert!(decode(&assigned(&|item| item["module"] = json!(module))).is_err());
+    }
+    let mut repeated = assigned(&|_| ());
+    repeated["assignments"] = json!([assignment, assignment]);
+    assert!(decode(&repeated).is_err());
+
+    let changes: [(&str, serde_json::Value); 16] = [
+        ("/publishers/0/name", json!("alpha")),
+        (
+            "/publishers/0/repository",
+            json!("http://beta.example.test/"),
+        ),
+        ("/publishers", json!([])),
+        (
+            "/publishers",
+            json!([
+                {"name": "beta", "repository": "https://beta.example.test/"},
+                {"name": "beta", "repository": "https://other.example.test/"},
+            ]),
+        ),
+        ("/entries/1/publisher", json!("gamma")),
+        ("/entries/1/publisher", json!("alpha")),
+        ("/entries/0/review/reviewer", json!(" ")),
+        ("/entries/0/review/date", json!("2026-13-01")),
+        ("/withdrawals/0/version", json!("1")),
+        ("/withdrawals/0/module", json!("gamma/meter")),
+        ("/withdrawals/0/digests", json!([])),
+        ("/withdrawals/0/status", json!("retired")),
+        ("/withdrawals/0/reason", json!("two\nlines")),
+        ("/withdrawals/0/revision", json!(0)),
+        ("/withdrawals/1/replacement", json!("1.0.0")),
+        ("/withdrawals/1/replacement", json!(null)),
+    ];
+    for (pointer, value) in changes {
+        let mut index = declared();
+        *index.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            decode(&index).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid,
+            "{pointer}: {index}"
+        );
+    }
+    let mut twice = declared();
+    let withdrawal = twice["withdrawals"][0].clone();
+    twice["withdrawals"]
+        .as_array_mut()
+        .unwrap()
+        .push(withdrawal);
+    assert!(decode(&twice).is_err());
+}
+
+#[trace("FR-072-AC-7")]
+#[test]
+fn an_entry_of_another_publisher_is_neither_found_nor_resolved() {
+    let root = tempdir().unwrap();
+    let mut index = declared();
+    index["entries"][0]["name"] = json!("gauge");
+    let marketplace = Marketplace::try_new(
+        [official()],
+        CatalogCache::new(root.path()),
+        FixedFetcher(index.to_string().into_bytes()),
+    )
+    .unwrap();
+    let report = search(&marketplace, None, None, SearchMode::Refresh, 1);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let names: Vec<_> = report.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["gauge"]);
+    for selector in ["meter", "alpha/meter", "beta/meter"] {
+        assert_eq!(
+            marketplace
+                .select(selector, None, SearchMode::Offline, 1)
+                .unwrap_err()
+                .code(),
+            CatalogErrorCode::ModuleMissing
+        );
+    }
+}
+
+struct FixedFetcher(Vec<u8>);
+
+impl CatalogFetcher for FixedFetcher {
+    fn fetch(&self, _: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[trace("FR-186-AC-5")]
+#[test]
+fn a_source_list_carries_publishers_reviews_and_withdrawals_into_the_index() {
+    let mut list = json!({
+        "plugins": [],
+        "modules": [{
+            "name": "meter", "group": "tools", "description": "Reads a meter.",
+            "ix": {"module": "meter", "publisher": "beta", "published": {
+                "version": "1.0.0",
+                "release": {
+                    "artifacts": [{"platform": "linux/x86_64",
+                                   "digest": format!("sha256:{}", "a".repeat(64))}],
+                    "dependencies": [],
+                    "contributions": [{"key": {"kind": "command", "name": "meter"}, "members": []}],
+                },
+                "review": {"reviewer": "A. Reviewer", "date": "2026-12-02"},
+            }},
+        }],
+    });
+    list["publishers"] = declared()["publishers"].clone();
+    list["withdrawals"] = declared()["withdrawals"].clone();
+    let read = |list: &serde_json::Value| {
+        CatalogIndex::from_source_list(publisher("alpha"), list.to_string().as_bytes())
+    };
+    let index = read(&list).unwrap();
+    let expected = decode(&declared()).unwrap();
+    assert_eq!(index.declarations(), expected.declarations());
+    assert_eq!(index.entries().len(), 1);
+    assert_eq!(index.entries()[0].publisher(), Some(&publisher("beta")));
+    assert_eq!(index.entries()[0].review(), expected.entries()[1].review());
+
+    for assignments in [json!([]), json!(null)] {
+        list["assignments"] = assignments;
+        assert_eq!(
+            read(&list).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid
+        );
+    }
 }

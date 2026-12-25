@@ -228,6 +228,7 @@ impl RegistryAction<'_> {
                     mode,
                     now,
                 })?;
+                note_skipped(output, &result.skipped)?;
                 let has_results = !result.rows.is_empty();
                 if has_results || result.failures.is_empty() {
                     if json {
@@ -251,6 +252,30 @@ impl RegistryAction<'_> {
             }
         }
     }
+}
+
+/// Tell the operator which sources have no published index. This is not a failure.
+#[implements("FR-186-AC-3")]
+pub(crate) fn note_skipped(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    skipped: &[CatalogSourceId],
+) -> Result<(), HostError> {
+    for source in skipped {
+        output
+            .terminal
+            .diagnostic(
+                Record::warning(
+                    "catalog_source_skipped",
+                    "The catalog has no published index here yet. It was skipped.",
+                )
+                .with_fields(DiagnosticFields {
+                    subject: Some(source.as_str()),
+                    ..DiagnosticFields::default()
+                }),
+            )
+            .map_err(HostError::OutputWrite)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn outcome(code: CatalogErrorCode) -> Outcome {

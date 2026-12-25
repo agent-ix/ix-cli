@@ -3,6 +3,7 @@
 
 //! Bind catalog authorization to a current registration in the selected user registry.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -29,10 +30,27 @@ pub(crate) fn registry(root: &Path) -> CatalogSources {
     CatalogSources::new(root.join("marketplace"))
 }
 
+/// Setting that keeps or removes the official catalog for one environment.
+const OFFICIAL_CATALOG: &str = "IX_OFFICIAL_CATALOG";
+
+fn official_enabled(setting: Option<&OsStr>) -> Result<bool, CatalogError> {
+    match setting.map(OsStr::to_str) {
+        None | Some(Some("on")) => Ok(true),
+        Some(Some("off")) => Ok(false),
+        Some(_) => Err(CatalogError::new(
+            CatalogErrorCode::SourceInvalid,
+            "IX_OFFICIAL_CATALOG accepts `on` or `off`",
+        )),
+    }
+}
+
 /// The official registration followed by the operator's own, as discovery and install read them.
-#[implements("FR-186-AC-1")]
+#[implements("FR-186-AC-1", "FR-186-AC-4")]
 pub(crate) fn configured_sources(root: &Path) -> Result<Vec<CatalogSource>, CatalogError> {
-    let mut sources = vec![CatalogSource::official()?];
+    let mut sources = Vec::new();
+    if official_enabled(std::env::var_os(OFFICIAL_CATALOG).as_deref())? {
+        sources.push(CatalogSource::official()?);
+    }
     sources.extend(registry(root).list()?);
     Ok(sources)
 }

@@ -51,6 +51,8 @@ error_catalog! {
     IndexTooLarge => "catalog_index_too_large",
     /// A catalog locator could not be read.
     FetchFailed => "catalog_fetch_failed",
+    /// The official catalog has no published index.
+    SourceUnpublished => "catalog_source_unpublished",
     /// A catalog provider exceeded its deadline.
     FetchTimedOut => "catalog_fetch_timed_out",
     /// A supported Git executable or repository object format is unavailable.

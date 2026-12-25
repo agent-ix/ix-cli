@@ -117,6 +117,7 @@ impl Site {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
         command
             .env_remove("IX_CONFIG_ROOT")
+            .env("IX_OFFICIAL_CATALOG", "off")
             .current_dir(self.path("work"))
             .arg("--config-root")
             .arg(self.state())
