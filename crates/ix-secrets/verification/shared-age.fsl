@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+// FR-080-AC-5: model of age write authority at the policy boundary.
+language "ix:native" edition "1-draft";
+profile values = "filament.value.complete/v1";
+
+union Selection { Shared, Isolated }
+union Mutation { Entry, Import }
+union Decision { Permit, ReadOnly, IsolatedRequired }
+
+function decide using values(selection: Selection, mutation: Mutation): Decision pure {
+  if selection = Selection::Isolated then Decision::Permit
+  else if mutation = Mutation::Entry then Decision::ReadOnly
+  else Decision::IsolatedRequired
+}
+
+function checkAllCases using values(): Boolean pure {
+  decide(Selection::Shared, Mutation::Entry) = Decision::ReadOnly and
+  decide(Selection::Shared, Mutation::Import) = Decision::IsolatedRequired and
+  decide(Selection::Isolated, Mutation::Entry) = Decision::Permit and
+  decide(Selection::Isolated, Mutation::Import) = Decision::Permit
+}

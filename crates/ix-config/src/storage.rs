@@ -17,7 +17,8 @@ use crate::{
     ConfigError, ConfigRoots, ConfigSnapshot, Environment, FlagOverride, Namespace, Origin,
 };
 
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum number of bytes read from one namespace file.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 const LOCK_DEADLINE: Duration = Duration::from_secs(5);
 const LOCK_RETRY: Duration = Duration::from_millis(50);
 const STALE_AGE: Duration = Duration::from_secs(30);
@@ -224,7 +225,7 @@ fn encode(path: &Path, document: &Document) -> Result<Vec<u8>, ConfigError> {
     let yaml = yaml_serde::to_string(document)
         .map_err(|_| ConfigError::InvalidDeclaration("YAML serialization"))?;
     let contents = format!("{MANAGED}{yaml}").into_bytes();
-    if u64::try_from(contents.len()).map_or(true, |length| length > MAX_FILE_BYTES) {
+    if u64::try_from(contents.len()).map_or(true, |length| length > MAX_CONFIG_FILE_BYTES) {
         return Err(ConfigError::FileTooLarge(path.into()));
     }
     Ok(contents)
@@ -248,10 +249,10 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
         }
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| ConfigError::io("read", path, error))?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_FILE_BYTES) {
+    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_CONFIG_FILE_BYTES) {
         return Err(ConfigError::FileTooLarge(path.into()));
     }
     Ok(Some(bytes))

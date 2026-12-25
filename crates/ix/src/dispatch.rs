@@ -228,6 +228,18 @@ impl VersionFormat {
 pub(crate) struct Selection<'a>(Operation<'a>);
 
 impl Selection<'_> {
+    #[implements("FR-088-AC-1", "FR-089-AC-1")]
+    pub(crate) fn telemetry_operation(&self) -> Option<ix_telemetry::Operation> {
+        let Operation::Builtin(invocation) = &self.0 else {
+            return None;
+        };
+        match invocation.route.0.as_slice() {
+            ["config", _] => Some(ix_telemetry::Operation::Config),
+            ["secrets", _] | ["secrets", "age", "import"] => Some(ix_telemetry::Operation::Secrets),
+            route => marketplace::Route::from_path(route)?.telemetry_operation(invocation.args),
+        }
+    }
+
     pub(crate) fn machine_result(&self) -> bool {
         match &self.0 {
             Operation::Version(VersionFormat::Json) => true,

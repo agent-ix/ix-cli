@@ -25,6 +25,7 @@ ix-elements = { path = "../ix-elements" }
 ix-marketplace = { path = "../ix-marketplace" }
 ix-module.workspace = true
 ix-secrets = { path = "../ix-secrets" }
+ix-telemetry = { path = "../ix-telemetry" }
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 ix-ui = { path = "../ix-ui" }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
@@ -57,7 +58,12 @@ nix = { version = "0.31", default-features = false, features = ["fs", "poll", "p
 signal-hook = { version = "0.3.18", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+dbus = { version = "0.9.11", features = ["vendored"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.7", features = ["fs", "process"] }
+serde_json = "1.0.151"
 
 [[example]]
 name = "host-element-tools"
