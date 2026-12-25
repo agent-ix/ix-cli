@@ -9,6 +9,7 @@
 mod installed;
 #[path = "../tests/support/package.rs"]
 pub(crate) mod package;
+#[cfg(target_os = "linux")]
 #[path = "../tests/support/stack.rs"]
 pub(crate) mod stack;
 

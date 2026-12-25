@@ -594,6 +594,14 @@ fn the_rust_host_accepts_every_baseline_route_and_flag() {
         let mut args: Vec<_> = route.split_whitespace().collect();
         args.push("--help");
         let output = sandbox.rust(&args);
+        if ["login", "logout", "whoami"].contains(&route) {
+            // The optional `agent-ix/auth` module supplies these routes.
+            let refusal = String::from_utf8_lossy(&output.stderr);
+            if output.status.code() != Some(2) || !refusal.contains("ix install agent-ix/auth") {
+                mismatches.push(format!("{route}: {:?}: {refusal}", output.status.code()));
+            }
+            continue;
+        }
         if output.status.code() != Some(0) {
             mismatches.push(format!("{route}: help exits {:?}", output.status.code()));
             continue;
@@ -717,8 +725,9 @@ fn each_host_reads_the_state_that_the_other_one_wrote() {
     sandbox.write(&identity, include_str!("age-fixture/secrets.key"));
     fs::create_dir_all(blob.parent().expect("secrets directory")).expect("secrets directory");
     fs::write(&blob, include_bytes!("age-fixture/core.age")).expect("seed legacy age blob");
-    for file in [&identity, &blob] {
-        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).expect("protect fixture");
+    let directory = blob.parent().expect("secrets directory").to_owned();
+    for (path, mode) in [(&directory, 0o700), (&identity, 0o600), (&blob, 0o600)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("protect fixture");
     }
     // The age store needs TMPDIR on ext4, Btrfs or tmpfs.
     rust(&["secrets", "which", "core.github-token"], "age-file");
