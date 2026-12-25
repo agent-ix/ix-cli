@@ -298,7 +298,8 @@ fn local() -> Command {
             leaf("down", "Delete the local cluster").arg(flag("yes").short('y')),
             leaf("refresh-cert", "Refresh local cluster certificates").arg(flag("if-needed")),
             leaf("start", "Start the local cluster"),
-            leaf("status", "Show local cluster status"),
+            leaf("status", "Show local cluster status")
+                .arg(flag("json").help("Write what runs in the cluster as JSON")),
             leaf("stop", "Stop the local cluster"),
         ]),
         ephemeral(),

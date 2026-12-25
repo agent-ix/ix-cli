@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use ix_cluster::Executor;
+use ix_cluster::workload::current_pods;
 use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
@@ -65,10 +66,7 @@ impl<E: Executor> Watcher<'_, E> {
         };
         let path = format!("/api/v1/namespaces/{namespace}/pods");
         let pods = self.kube.list(&path, Some(&selector))?;
-        Ok(rollout::rollout(
-            live,
-            &rollout::current_pods(live, &sets, &pods),
-        ))
+        Ok(rollout::rollout(live, &current_pods(live, &sets, &pods)))
     }
 
     fn report(&self, workload: &ObjectKey, rollout: Rollout) {

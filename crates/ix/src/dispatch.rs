@@ -145,7 +145,9 @@ impl Providers for BaseDistribution<'_> {
             ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),
             ["local", "halt"] => crate::deployment::halt(&Process, args, output),
-            ["local", "status" | "list"] if args.get_flag("json") => cluster::inventory(output),
+            ["local", "list"] if args.get_flag("json") => {
+                cluster::run(ClusterRoute::Status, args, output)
+            }
             ["local", "list"] => crate::deployment::list(&Process, args, output),
             ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
             ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
@@ -261,6 +263,7 @@ impl Selection<'_> {
                             *invocation.route.0,
                             ["module", "validate" | "package"]
                                 | ["local", "up" | "status" | "list"]
+                                | ["local", "cluster", "status"]
                         ))
                         && invocation.args.get_flag("json")
             }
@@ -277,7 +280,10 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
             "version" | "search" | "up" | "list" | "modules" | "install" | "link" | "rollback"
             | "uninstall",
         ) => true,
-        Some("local") => matches!(route_token(&mut args), Some("up" | "status" | "list")),
+        Some("local") => match route_token(&mut args) {
+            Some("cluster") => matches!(route_token(&mut args), Some("status")),
+            route => matches!(route, Some("up" | "status" | "list")),
+        },
         Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
@@ -603,6 +609,25 @@ mod tests {
                 BuiltinRoute(route.clone()).allows_automatic_work(),
                 allowed,
                 "{route:?}"
+            );
+        }
+    }
+
+    #[trace("FR-048-AC-7", "FR-209-AC-5")]
+    #[test]
+    fn every_status_route_keeps_its_machine_form_after_a_parse_error() {
+        for (line, machine) in [
+            ("ix local status --json --unknown", true),
+            ("ix local cluster status --json --unknown", true),
+            ("ix local list --json --unknown", true),
+            ("ix local cluster stop --json", false),
+            ("ix local cluster status --unknown", false),
+        ] {
+            let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+            assert_eq!(
+                super::machine_result_on_parse_error(&args),
+                machine,
+                "{line}"
             );
         }
     }

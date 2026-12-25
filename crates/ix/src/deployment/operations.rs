@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::DiagnosticsFormat;
-use ix_cluster::{NodeHealth, PodHealth};
+use ix_cluster::{ClusterState, Error, ErrorCode, NodeStatus, Observed, UnhealthyPod};
 use ix_deploy::{HaltOutcome, Outcome, ReleaseKey, ReleaseName};
 use ix_discovery::{Chart, ChartChange, DiscoveryMode, Namespace};
 use ix_marketplace::execution::{
@@ -208,7 +208,7 @@ fn parse(args: Vec<OsString>) -> Option<ArgMatches> {
 }
 
 /// Run the canonical handler with captured streams and project its result.
-#[implements("FR-163-AC-3", "FR-163-AC-4")]
+#[implements("FR-163-AC-3", "FR-163-AC-4", "FR-209-AC-6")]
 fn perform<S: Systems>(
     kind: Kind,
     systems: &S,
@@ -237,10 +237,22 @@ fn perform<S: Systems>(
             }
         }
         Kind::Status => {
-            let health = systems.on_cluster(|_, cluster| Ok(cluster.health()?))?;
+            let status = systems.on_cluster(|_, cluster| Ok(cluster.status()?))?;
+            let (
+                ClusterState::Ready | ClusterState::Degraded,
+                Observed::Read { value: nodes },
+                Observed::Read { value: pods },
+            ) = (status.state, status.nodes, status.unhealthy_pods)
+            else {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "The selected cluster has no proved status.",
+                )
+                .into());
+            };
             Projection::Status {
-                nodes: health.nodes.into_iter().map(Node::from).collect(),
-                unhealthy_pods: health.unhealthy_pods.into_iter().map(Pod::from).collect(),
+                nodes: nodes.into_iter().map(Node::from).collect(),
+                unhealthy_pods: pods.into_iter().map(Pod::from).collect(),
             }
         }
         Kind::Up => {
@@ -360,8 +372,8 @@ struct Node {
     ready: bool,
 }
 
-impl From<NodeHealth> for Node {
-    fn from(node: NodeHealth) -> Self {
+impl From<NodeStatus> for Node {
+    fn from(node: NodeStatus) -> Self {
         Self {
             name: node.name,
             control_plane: node.control_plane,
@@ -374,16 +386,16 @@ impl From<NodeHealth> for Node {
 struct Pod {
     namespace: String,
     name: String,
-    phase: String,
+    phase: &'static str,
     restarts: u64,
 }
 
-impl From<PodHealth> for Pod {
-    fn from(pod: PodHealth) -> Self {
+impl From<UnhealthyPod> for Pod {
+    fn from(pod: UnhealthyPod) -> Self {
         Self {
             namespace: pod.namespace,
             name: pod.name,
-            phase: pod.phase,
+            phase: pod.phase.as_str(),
             restarts: pod.restarts,
         }
     }

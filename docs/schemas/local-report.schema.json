@@ -1,23 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "ix local status / list --json",
+  "title": "ix local status / cluster status / list --json",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "cluster", "apps"],
   "properties": {
     "schema_version": { "const": 1 },
-    "cluster": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["name", "state"],
-      "properties": {
-        "name": { "type": "string" },
-        "state": { "enum": ["reachable", "absent", "unreachable"] }
-      }
-    },
+    "cluster": { "$ref": "#/$defs/cluster" },
     "apps": {
       "oneOf": [
-        { "$ref": "#/$defs/unreadable" },
+        { "$ref": "#/$defs/missing" },
         {
           "type": "object",
           "additionalProperties": false,
@@ -31,20 +23,40 @@
     }
   },
   "$defs": {
-    "unreadable": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["state", "reason"],
-      "properties": {
-        "state": { "const": "unreadable" },
-        "reason": {
-          "enum": ["cluster_absent", "cluster_unreachable", "query_failed", "malformed", "not_reported", "ambiguous"]
+    "missing": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": { "const": "not_read" },
+            "reason": { "enum": ["cluster_absent", "cluster_halted"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": { "const": "not_stated" },
+            "reason": { "enum": ["not_reported", "ambiguous"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": { "const": "unreadable" },
+            "reason": { "enum": ["cluster_unreadable", "query_failed", "malformed"] }
+          }
         }
-      }
+      ]
     },
     "text": {
       "oneOf": [
-        { "$ref": "#/$defs/unreadable" },
+        { "$ref": "#/$defs/missing" },
         {
           "type": "object",
           "additionalProperties": false,
@@ -52,6 +64,143 @@
           "properties": { "state": { "const": "read" }, "value": { "type": "string" } }
         }
       ]
+    },
+    "cluster": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "state", "holder", "reasons", "nodes", "unhealthy_pods"],
+      "properties": {
+        "name": { "type": "string" },
+        "state": { "enum": ["absent", "halted", "ready", "degraded", "unknown"] },
+        "holder": { "enum": ["idle", "held", "unknown"] },
+        "reasons": { "type": "array", "items": { "$ref": "#/$defs/cluster_reason" } },
+        "nodes": {
+          "oneOf": [
+            { "$ref": "#/$defs/missing" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "value"],
+              "properties": {
+                "state": { "const": "read" },
+                "value": { "type": "array", "items": { "$ref": "#/$defs/node" } }
+              }
+            }
+          ]
+        },
+        "unhealthy_pods": {
+          "oneOf": [
+            { "$ref": "#/$defs/missing" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["state", "value"],
+              "properties": {
+                "state": { "const": "read" },
+                "value": { "type": "array", "items": { "$ref": "#/$defs/pod" } }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "code": {
+      "enum": [
+        "cluster_invalid",
+        "cluster_absent",
+        "cluster_provider_failed",
+        "cluster_target_unverified",
+        "cluster_api_denied",
+        "cluster_api_auth_unsupported",
+        "cluster_busy",
+        "cluster_interrupted",
+        "cluster_timeout",
+        "cluster_name_mismatch",
+        "cluster_unavailable",
+        "cluster_failed"
+      ]
+    },
+    "cluster_reason": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "code"],
+          "properties": {
+            "reason": { "enum": ["membership_unreadable", "api_unreadable"] },
+            "code": { "$ref": "#/$defs/code" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason", "node"],
+          "properties": {
+            "reason": { "enum": ["member_stopped", "node_not_ready"] },
+            "node": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["reason"],
+          "properties": { "reason": { "enum": ["api_not_ready", "pods_unhealthy"] } }
+        }
+      ]
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "control_plane", "ready", "created_at"],
+      "properties": {
+        "name": { "type": "string" },
+        "control_plane": { "type": "boolean" },
+        "ready": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "pod": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["namespace", "name", "phase", "reason", "restarts"],
+      "properties": {
+        "namespace": { "type": "string" },
+        "name": { "type": "string" },
+        "phase": { "enum": ["Pending", "Running", "Succeeded", "Failed", "Unknown"] },
+        "reason": { "enum": ["not_running", "not_ready", "unreported", "terminating"] },
+        "restarts": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "release_state": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state"],
+          "properties": { "state": { "const": "ready" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": { "const": "degraded" },
+            "reason": { "enum": ["workload_failed", "workload_pending", "scaled_to_zero"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": { "state": { "const": "unknown" }, "reason": { "enum": ["unreadable"] } }
+        }
+      ]
+    },
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference", "digest"],
+      "properties": { "reference": { "type": "string" }, "digest": { "$ref": "#/$defs/text" } }
     },
     "volume": {
       "type": "object",
@@ -86,24 +235,16 @@
     "app": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "namespace", "version", "images", "health", "volumes", "addresses"],
+      "required": ["name", "namespace", "state", "version", "images", "volumes", "addresses"],
       "properties": {
         "name": { "type": "string" },
         "namespace": { "type": "string" },
+        "state": { "$ref": "#/$defs/release_state" },
         "version": { "$ref": "#/$defs/text" },
-        "images": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["reference", "digest"],
-            "properties": { "reference": { "type": "string" }, "digest": { "$ref": "#/$defs/text" } }
-          }
-        },
-        "health": { "enum": ["healthy", "degraded", "stopped", "unknown"] },
+        "images": { "type": "array", "items": { "$ref": "#/$defs/image" } },
         "volumes": {
           "oneOf": [
-            { "$ref": "#/$defs/unreadable" },
+            { "$ref": "#/$defs/missing" },
             {
               "type": "object",
               "additionalProperties": false,
@@ -117,7 +258,7 @@
         },
         "addresses": {
           "oneOf": [
-            { "$ref": "#/$defs/unreadable" },
+            { "$ref": "#/$defs/missing" },
             {
               "type": "object",
               "additionalProperties": false,

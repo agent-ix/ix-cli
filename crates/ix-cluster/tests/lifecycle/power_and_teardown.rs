@@ -143,7 +143,7 @@ fn power_status_and_certificate_refresh_share_one_target_under_an_unrelated_cont
     let started = cluster.power(Power::Start, Some(&mut WarningHook))?;
     assert_eq!(started.api_ready, Some(true));
     assert!(started.tunnel_warning.is_some());
-    assert_eq!(cluster.health()?.nodes.len(), 1);
+    assert!(!cluster.status()?.nodes.failed());
     cluster.refresh(RefreshMode::Apply, &["dev.ix".into()], TIMEOUT)?;
     assert_eq!(
         fixture.writes(),

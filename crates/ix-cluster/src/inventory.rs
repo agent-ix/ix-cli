@@ -8,95 +8,20 @@
 
 mod assemble;
 
-use std::ffi::OsString;
-
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
-use crate::cluster::{PROVIDER_LIMIT, argv};
-use crate::{Cluster, Context, Error, ErrorCode, Executor};
+use crate::status::Probe;
+use crate::{
+    Cluster, ClusterStatus, Error, ErrorCode, Executor, Holder, Observed, ReleaseState,
+    UnreadableReason,
+};
 
 /// Version of the report contract.
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
-/// Why a part of the report could not be read.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnreadableReason {
-    /// The selected cluster does not exist.
-    ClusterAbsent,
-    /// The provider or the Kubernetes API could not be reached or verified.
-    ClusterUnreachable,
-    /// The read request failed.
-    QueryFailed,
-    /// The response could not be decoded.
-    Malformed,
-    /// The observed objects do not state the value.
-    NotReported,
-    /// The observed objects state more than one value.
-    Ambiguous,
-}
-
-/// A value that was read, or the reason that it was not.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Observed<T> {
-    /// The observation succeeded.
-    Read {
-        /// Observed value.
-        value: T,
-    },
-    /// The observation did not succeed.
-    Unreadable {
-        /// Stable failure category.
-        reason: UnreadableReason,
-    },
-}
-
-impl<T> Observed<T> {
-    const fn is_read(&self) -> bool {
-        matches!(self, Self::Read { .. })
-    }
-}
-
-/// Whether the selected cluster could be observed.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClusterState {
-    /// The cluster exists and its context was verified.
-    Reachable,
-    /// No cluster of that name exists.
-    Absent,
-    /// The cluster could not be reached or verified.
-    Unreachable,
-}
-
-/// The selected cluster.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClusterReport {
-    /// Kind cluster name.
-    pub name: String,
-    /// Observation state.
-    pub state: ClusterState,
-}
-
-/// Aggregate workload health of one app.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppHealth {
-    /// Every wanted replica is ready.
-    Healthy,
-    /// A wanted replica is not ready.
-    Degraded,
-    /// No replica is wanted.
-    Stopped,
-    /// A workload did not state its status.
-    Unknown,
-}
-
 /// One container image of an app.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     /// Image reference of the workload template.
@@ -143,120 +68,112 @@ pub struct App {
     pub name: String,
     /// Kubernetes namespace.
     pub namespace: String,
+    /// Release state.
+    pub state: ReleaseState,
     /// Chart version.
     pub version: Observed<String>,
     /// Container images.
     pub images: Vec<Image>,
-    /// Workload health.
-    pub health: AppHealth,
     /// Mounted storage claims.
     pub volumes: Observed<Vec<Volume>>,
     /// Ingress hosts and Service ports.
     pub addresses: Observed<Vec<Address>>,
 }
 
-/// The whole report.
+/// The one document of the local status commands.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalReport {
     /// Contract version.
     pub schema_version: u32,
     /// Selected cluster.
-    pub cluster: ClusterReport,
+    pub cluster: ClusterStatus,
     /// Running apps.
     pub apps: Observed<Vec<App>>,
 }
 
-impl LocalReport {
-    /// Report a cluster from which no app could be read.
-    #[must_use]
-    #[implements("FR-190-AC-3")]
-    pub fn unobserved(name: impl Into<String>, state: ClusterState) -> Self {
-        let reason = match state {
-            ClusterState::Absent => UnreadableReason::ClusterAbsent,
-            ClusterState::Reachable | ClusterState::Unreachable => {
-                UnreadableReason::ClusterUnreachable
+impl App {
+    fn complete(&self) -> bool {
+        !matches!(self.state, ReleaseState::Unknown { .. })
+            && !self.version.failed()
+            && !self.images.iter().any(|image| image.digest.failed())
+            && !self.addresses.failed()
+            && match &self.volumes {
+                Observed::Read { value } => !value
+                    .iter()
+                    .any(|volume| volume.phase.failed() || volume.capacity.failed()),
+                volumes => !volumes.failed(),
             }
-        };
+    }
+}
+
+impl LocalReport {
+    /// Report a target whose provider could not be verified.
+    #[must_use]
+    pub fn unverified(name: impl Into<String>, code: ErrorCode) -> Self {
+        Self::of(
+            ClusterStatus::unverified(name, Holder::Unknown, code),
+            Observed::Unreadable {
+                reason: UnreadableReason::ClusterUnreadable,
+            },
+        )
+    }
+
+    fn of(cluster: ClusterStatus, apps: Observed<Vec<App>>) -> Self {
         Self {
             schema_version: REPORT_SCHEMA_VERSION,
-            cluster: ClusterReport {
-                name: name.into(),
-                state,
-            },
-            apps: Observed::Unreadable { reason },
+            cluster,
+            apps,
         }
     }
 
-    /// Whether every part of the report was read.
+    /// Whether every read of the report succeeded.
     #[must_use]
+    #[implements("FR-190-AC-3")]
     pub fn complete(&self) -> bool {
-        let Observed::Read { value } = &self.apps else {
-            return false;
-        };
-        value.iter().all(|app| {
-            app.version.is_read()
-                && app.health != AppHealth::Unknown
-                && app.images.iter().all(|image| image.digest.is_read())
-                && app.addresses.is_read()
-                && match &app.volumes {
-                    Observed::Read { value } => value
-                        .iter()
-                        .all(|volume| volume.phase.is_read() && volume.capacity.is_read()),
-                    Observed::Unreadable { .. } => false,
-                }
-        })
+        self.cluster.complete()
+            && match &self.apps {
+                Observed::Read { value } => value.iter().all(App::complete),
+                apps => !apps.failed(),
+            }
     }
 }
 
 impl<E: Executor> Cluster<'_, E> {
-    /// Observe the running apps. A failed read is part of the report, not an error.
+    /// Observe the cluster and its apps. A failed read is part of the report, not an error.
     ///
     /// # Errors
     /// Returns only an interruption.
-    #[implements("FR-190-AC-2", "FR-190-AC-3", "FR-190-AC-4", "FR-190-AC-5")]
+    #[implements(
+        "FR-190-AC-2",
+        "FR-190-AC-4",
+        "FR-190-AC-5",
+        "FR-209-AC-3",
+        "FR-209-AC-5"
+    )]
     pub fn inventory(&self) -> Result<LocalReport, Error> {
-        let name = self.target().name();
-        let context = match self.existing().and_then(|_| self.context()) {
-            Ok(context) => context,
-            Err(error) => {
-                let state = match error.code() {
-                    ErrorCode::Interrupted => return Err(error),
-                    ErrorCode::Absent => ClusterState::Absent,
-                    _ => ClusterState::Unreachable,
-                };
-                return Ok(LocalReport::unobserved(name, state));
-            }
+        let Probe { status, api } = self.probe()?;
+        let Some((context, pods)) = api else {
+            let apps = match &status.nodes {
+                Observed::NotRead { reason } => Observed::NotRead { reason: *reason },
+                _ => Observed::Unreadable {
+                    reason: UnreadableReason::ClusterUnreadable,
+                },
+            };
+            return Ok(LocalReport::of(status, apps));
+        };
+        let read = |kind| {
+            self.read_list(&context, ["get", kind, "-A", "-o", "json"])
+                .map(assemble::decoded)
         };
         let responses = assemble::Responses {
-            workloads: self.observe_kind(&context, "deployments,statefulsets,daemonsets")?,
-            pods: self.observe_kind(&context, "pods")?,
-            claims: self.observe_kind(&context, "persistentvolumeclaims")?,
-            services: self.observe_kind(&context, "services")?,
-            ingresses: self.observe_kind(&context, "ingresses")?,
+            workloads: read("deployments,statefulsets,daemonsets")?,
+            replica_sets: read("replicasets")?,
+            pods: assemble::decoded(pods),
+            claims: read("persistentvolumeclaims")?,
+            services: read("services")?,
+            ingresses: read("ingresses")?,
         };
-        Ok(LocalReport {
-            schema_version: REPORT_SCHEMA_VERSION,
-            cluster: ClusterReport {
-                name: name.to_owned(),
-                state: ClusterState::Reachable,
-            },
-            apps: assemble::apps(&responses),
-        })
-    }
-
-    fn observe_kind(
-        &self,
-        context: &Context,
-        kind: &str,
-    ) -> Result<Result<Vec<u8>, UnreadableReason>, Error> {
-        let mut args = argv(["get"]);
-        args.push(OsString::from(kind));
-        args.extend(argv(["-A", "-o", "json"]));
-        match self.kube(context, &args, &[], PROVIDER_LIMIT) {
-            Ok(bytes) => Ok(Ok(bytes)),
-            Err(error) if error.code() == ErrorCode::Interrupted => Err(error),
-            Err(_) => Ok(Err(UnreadableReason::QueryFailed)),
-        }
+        Ok(LocalReport::of(status, assemble::apps(&responses)))
     }
 }

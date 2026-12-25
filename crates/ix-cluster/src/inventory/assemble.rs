@@ -8,74 +8,189 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ix_trace_rs::implements;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
-use super::{Address, App, AppHealth, Image, Observed, UnreadableReason, Volume};
+use super::{Address, App, Image, Observed, UnreadableReason, Volume};
+use crate::status::Response;
+use crate::workload::{current_pods, progress, terminal_reason};
+use crate::{NotStatedReason, ReleaseDegraded, ReleaseState, ReleaseUnknown};
 
 const RELEASE: &str = "meta.helm.sh/release-name";
 const INSTANCE: &str = "app.kubernetes.io/instance";
 const CHART: &str = "helm.sh/chart";
 
-pub(super) type Response = Result<Vec<u8>, UnreadableReason>;
-
-pub(super) struct Responses {
-    pub(super) workloads: Response,
-    pub(super) pods: Response,
-    pub(super) claims: Response,
-    pub(super) services: Response,
-    pub(super) ingresses: Response,
-}
-
+/// The objects of one list, or why they were not read.
 type Listed<T> = Result<Vec<T>, UnreadableReason>;
 
-fn list<T: DeserializeOwned>(response: &Response) -> Listed<T> {
-    let bytes = response.as_ref().map_err(|reason| *reason)?;
-    serde_json::from_slice::<List<T>>(bytes)
+pub(super) struct Responses {
+    pub(super) workloads: Listed<Value>,
+    pub(super) replica_sets: Listed<Value>,
+    pub(super) pods: Listed<Value>,
+    pub(super) claims: Listed<Value>,
+    pub(super) services: Listed<Value>,
+    pub(super) ingresses: Listed<Value>,
+}
+
+pub(super) fn decoded(response: Response) -> Listed<Value> {
+    let bytes = response.map_err(|_| UnreadableReason::QueryFailed)?;
+    serde_json::from_slice::<List>(&bytes)
         .map(|list| list.items)
         .map_err(|_| UnreadableReason::Malformed)
 }
 
+/// One object with the members that the report uses.
+///
+/// The rollout rules read `value`, which the report never contains.
+struct Object<'a, T> {
+    value: &'a Value,
+    typed: T,
+}
+
+fn typed<T: DeserializeOwned>(listed: &Listed<Value>) -> Listed<Object<'_, T>> {
+    listed
+        .as_ref()
+        .map_err(|reason| *reason)?
+        .iter()
+        .map(|value| T::deserialize(value).map(|typed| Object { value, typed }))
+        .collect::<Result<_, _>>()
+        .map_err(|_| UnreadableReason::Malformed)
+}
+
 pub(super) fn apps(responses: &Responses) -> Observed<Vec<App>> {
-    let workloads: Listed<Workload> = list(&responses.workloads);
-    let workloads = match workloads {
+    let workloads: Vec<Object<'_, Workload>> = match typed(&responses.workloads) {
         Ok(workloads) => workloads,
         Err(reason) => return Observed::Unreadable { reason },
     };
-    let pods: Listed<Pod> = list(&responses.pods);
-    let claims: Listed<Claim> = list(&responses.claims);
-    let services: Listed<Service> = list(&responses.services);
-    let ingresses: Listed<Ingress> = list(&responses.ingresses);
-    let mut grouped = BTreeMap::<(&str, &str), Vec<&Workload>>::new();
+    let replica_sets: Listed<Object<'_, ReplicaSet>> = typed(&responses.replica_sets);
+    let pods: Listed<Object<'_, Pod>> = typed(&responses.pods);
+    let claims: Listed<Object<'_, Claim>> = typed(&responses.claims);
+    let services: Listed<Object<'_, Service>> = typed(&responses.services);
+    let ingresses: Listed<Object<'_, Ingress>> = typed(&responses.ingresses);
+    let mut grouped = BTreeMap::<(&str, &str), Vec<&Object<'_, Workload>>>::new();
     for workload in &workloads {
+        let metadata = &workload.typed.metadata;
         grouped
-            .entry((&workload.metadata.namespace, app_name(&workload.metadata)))
+            .entry((&metadata.namespace, app_name(metadata)))
             .or_default()
             .push(workload);
     }
     let value = grouped
         .into_iter()
-        .map(|((namespace, name), members)| {
+        .map(|((namespace, name), objects)| {
+            let members: Vec<_> = objects.iter().map(|object| &object.typed).collect();
             let own = pods.as_ref().map_err(|reason| *reason).map(|pods| {
                 pods.iter()
-                    .filter(|pod| {
-                        pod.metadata.namespace == namespace
-                            && members.iter().any(|member| member.selects(&pod.metadata))
-                    })
+                    .map(|pod| &pod.typed)
+                    .filter(|pod| members.iter().any(|member| member.selects(&pod.metadata)))
                     .collect::<Vec<_>>()
             });
             App {
                 name: name.to_owned(),
                 namespace: namespace.to_owned(),
+                state: combined(
+                    objects
+                        .iter()
+                        .map(|workload| state(workload, &replica_sets, &pods)),
+                ),
                 version: version(name, &members),
                 images: images(&members, &own),
-                health: health(&members),
                 volumes: volumes(namespace, &members, &own, &claims),
                 addresses: addresses(namespace, &members, &services, &ingresses),
             }
         })
         .collect();
     Observed::Read { value }
+}
+
+const fn degraded(reason: ReleaseDegraded) -> ReleaseState {
+    ReleaseState::Degraded { reason }
+}
+
+const UNREADABLE: ReleaseState = ReleaseState::Unknown {
+    reason: ReleaseUnknown::Unreadable,
+};
+
+/// The state that one workload proves, by the rules of the rollout wait.
+#[implements("FR-210-AC-6")]
+fn state(
+    workload: &Object<'_, Workload>,
+    replica_sets: &Listed<Object<'_, ReplicaSet>>,
+    pods: &Listed<Object<'_, Pod>>,
+) -> ReleaseState {
+    let (value, workload) = (workload.value, &workload.typed);
+    if value.get("status").is_none() {
+        return UNREADABLE;
+    }
+    let progress = progress(value);
+    if progress.finished {
+        return if progress.total == 0 {
+            degraded(ReleaseDegraded::ScaledToZero)
+        } else {
+            ReleaseState::Ready {}
+        };
+    }
+    // The controller can name a failure itself, without its pods.
+    if terminal_reason(value, &[]).is_some() {
+        return degraded(ReleaseDegraded::WorkloadFailed);
+    }
+    let sets: &[_] = match (workload.kind, replica_sets) {
+        (Kind::Deployment, Err(_)) => return UNREADABLE,
+        (Kind::Deployment, Ok(sets)) => sets,
+        (Kind::StatefulSet | Kind::DaemonSet, _) => &[],
+    };
+    let Ok(pods) = pods else {
+        return UNREADABLE;
+    };
+    let current = current_pods(
+        value,
+        sets.iter()
+            .filter(|set| workload.selects(&set.typed.metadata))
+            .map(|set| set.value),
+        pods.iter()
+            .filter(|pod| workload.selects(&pod.typed.metadata))
+            .map(|pod| pod.value),
+    );
+    degraded(if terminal_reason(value, &current).is_some() {
+        ReleaseDegraded::WorkloadFailed
+    } else {
+        ReleaseDegraded::WorkloadPending
+    })
+}
+
+/// The state of an app is its worst workload. Only an app without a wanted replica is at zero.
+fn combined(states: impl Iterator<Item = ReleaseState>) -> ReleaseState {
+    let rank = |state: &ReleaseState| match state {
+        ReleaseState::Degraded {
+            reason: ReleaseDegraded::WorkloadFailed,
+        } => 4,
+        ReleaseState::Unknown { .. } => 3,
+        ReleaseState::Degraded {
+            reason: ReleaseDegraded::WorkloadPending,
+        } => 2,
+        ReleaseState::Ready {} => 1,
+        ReleaseState::Degraded {
+            reason: ReleaseDegraded::ScaledToZero,
+        } => 0,
+    };
+    states.max_by_key(rank).unwrap_or(UNREADABLE)
+}
+
+/// The one value that the objects state.
+fn single<'a>(values: impl IntoIterator<Item = &'a str>) -> Observed<String> {
+    let mut values = values.into_iter().collect::<BTreeSet<_>>().into_iter();
+    let reason = match (values.next(), values.next()) {
+        (Some(value), None) => {
+            return Observed::Read {
+                value: value.to_owned(),
+            };
+        }
+        (None, _) => NotStatedReason::NotReported,
+        (Some(_), Some(_)) => NotStatedReason::Ambiguous,
+    };
+    Observed::NotStated { reason }
 }
 
 fn app_name(metadata: &Metadata) -> &str {
@@ -94,23 +209,12 @@ fn version(name: &str, members: &[&Workload]) -> Observed<String> {
         .filter_map(|label| split_chart(label))
         .collect();
     let own = charts.iter().any(|(chart, _)| *chart == name);
-    let versions: BTreeSet<&str> = charts
-        .iter()
-        .filter(|(chart, _)| !own || *chart == name)
-        .map(|(_, version)| *version)
-        .collect();
-    let mut versions = versions.into_iter();
-    match (versions.next(), versions.next()) {
-        (Some(version), None) => Observed::Read {
-            value: version.to_owned(),
-        },
-        (None, _) => Observed::Unreadable {
-            reason: UnreadableReason::NotReported,
-        },
-        (Some(_), Some(_)) => Observed::Unreadable {
-            reason: UnreadableReason::Ambiguous,
-        },
-    }
+    single(
+        charts
+            .iter()
+            .filter(|(chart, _)| !own || *chart == name)
+            .map(|(_, version)| *version),
+    )
 }
 
 /// Split a `name-version` chart label. Helm writes `+` of a version as `_`.
@@ -151,50 +255,25 @@ fn digest(
         Err(reason) => return Observed::Unreadable { reason: *reason },
     };
     // Only a pod that runs the template reference states its digest.
-    let digests: BTreeSet<&str> = pods
-        .iter()
-        .filter(|pod| {
-            pod.spec
-                .containers
-                .iter()
-                .any(|own| own.name == container && own.image == reference)
-        })
-        .flat_map(|pod| &pod.status.container_statuses)
-        .filter(|status| status.name == container)
-        .filter_map(|status| status.image_id.split_once('@').map(|(_, digest)| digest))
-        .collect();
-    let mut digests = digests.into_iter();
-    match (digests.next(), digests.next()) {
-        (Some(digest), None) => Observed::Read {
-            value: digest.to_owned(),
-        },
-        (None, _) => Observed::Unreadable {
-            reason: UnreadableReason::NotReported,
-        },
-        (Some(_), Some(_)) => Observed::Unreadable {
-            reason: UnreadableReason::Ambiguous,
-        },
-    }
-}
-
-fn health(members: &[&Workload]) -> AppHealth {
-    let states: Vec<_> = members.iter().map(|member| member.health()).collect();
-    if states.contains(&AppHealth::Degraded) {
-        AppHealth::Degraded
-    } else if states.contains(&AppHealth::Unknown) {
-        AppHealth::Unknown
-    } else if states.contains(&AppHealth::Healthy) {
-        AppHealth::Healthy
-    } else {
-        AppHealth::Stopped
-    }
+    single(
+        pods.iter()
+            .filter(|pod| {
+                pod.spec
+                    .containers
+                    .iter()
+                    .any(|own| own.name == container && own.image == reference)
+            })
+            .flat_map(|pod| &pod.status.container_statuses)
+            .filter(|status| status.name == container)
+            .filter_map(|status| status.image_id.split_once('@').map(|(_, digest)| digest)),
+    )
 }
 
 fn volumes(
     namespace: &str,
     members: &[&Workload],
     pods: &Result<Vec<&Pod>, UnreadableReason>,
-    claims: &Listed<Claim>,
+    claims: &Listed<Object<'_, Claim>>,
 ) -> Observed<Vec<Volume>> {
     // Stateful sets name their claims only on the pods.
     let pods = match pods {
@@ -211,21 +290,15 @@ fn volumes(
     let value = names
         .into_iter()
         .map(|name| {
-            let found = claims
-                .as_ref()
-                .map_err(|reason| *reason)
-                .and_then(|claims| {
-                    claims
-                        .iter()
-                        .find(|claim| {
-                            claim.metadata.namespace == namespace && claim.metadata.name == name
-                        })
-                        .ok_or(UnreadableReason::NotReported)
-                });
+            let found = claims.as_ref().map_err(|reason| *reason).map(|claims| {
+                claims.iter().map(|claim| &claim.typed).find(|claim| {
+                    claim.metadata.namespace == namespace && claim.metadata.name == name
+                })
+            });
             Volume {
                 claim: name.to_owned(),
-                phase: stated(found.map(|claim| claim.status.phase.as_ref())),
-                capacity: stated(found.map(|claim| claim.status.capacity.get("storage"))),
+                phase: stated(found.map(|claim| claim?.status.phase.as_ref())),
+                capacity: stated(found.map(|claim| claim?.status.capacity.get("storage"))),
             }
         })
         .collect();
@@ -237,8 +310,8 @@ fn stated(found: Result<Option<&String>, UnreadableReason>) -> Observed<String> 
         Ok(Some(value)) => Observed::Read {
             value: value.clone(),
         },
-        Ok(None) => Observed::Unreadable {
-            reason: UnreadableReason::NotReported,
+        Ok(None) => Observed::NotStated {
+            reason: NotStatedReason::NotReported,
         },
         Err(reason) => Observed::Unreadable { reason },
     }
@@ -247,8 +320,8 @@ fn stated(found: Result<Option<&String>, UnreadableReason>) -> Observed<String> 
 fn addresses(
     namespace: &str,
     members: &[&Workload],
-    services: &Listed<Service>,
-    ingresses: &Listed<Ingress>,
+    services: &Listed<Object<'_, Service>>,
+    ingresses: &Listed<Object<'_, Ingress>>,
 ) -> Observed<Vec<Address>> {
     let (services, ingresses) = match (services, ingresses) {
         (Ok(services), Ok(ingresses)) => (services, ingresses),
@@ -258,6 +331,7 @@ fn addresses(
     };
     let own: Vec<&Service> = services
         .iter()
+        .map(|service| &service.typed)
         .filter(|service| {
             service.metadata.namespace == namespace
                 && !service.spec.selector.is_empty()
@@ -278,6 +352,7 @@ fn addresses(
     }
     for rule in ingresses
         .iter()
+        .map(|ingress| &ingress.typed)
         .filter(|ingress| ingress.metadata.namespace == namespace)
         .flat_map(|ingress| &ingress.spec.rules)
     {
@@ -303,8 +378,8 @@ fn contains(labels: &BTreeMap<String, String>, selector: &BTreeMap<String, Strin
 }
 
 #[derive(Deserialize)]
-struct List<T> {
-    items: Vec<T>,
+struct List {
+    items: Vec<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -314,7 +389,6 @@ struct Metadata {
     namespace: String,
     labels: BTreeMap<String, String>,
     annotations: BTreeMap<String, String>,
-    generation: u64,
 }
 
 #[derive(Deserialize)]
@@ -322,7 +396,11 @@ struct Workload {
     kind: Kind,
     metadata: Metadata,
     spec: WorkloadSpec,
-    status: Option<WorkloadStatus>,
+}
+
+#[derive(Deserialize)]
+struct ReplicaSet {
+    metadata: Metadata,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -333,38 +411,18 @@ enum Kind {
 }
 
 impl Workload {
-    fn selects(&self, pod: &Metadata) -> bool {
+    /// Whether `object` is a pod or replica set of this workload.
+    fn selects(&self, object: &Metadata) -> bool {
         let selector = &self.spec.selector.match_labels;
-        !selector.is_empty() && contains(&pod.labels, selector)
-    }
-
-    fn health(&self) -> AppHealth {
-        let Some(status) = &self.status else {
-            return AppHealth::Unknown;
-        };
-        let (wanted, ready) = match self.kind {
-            Kind::DaemonSet => (status.desired_number_scheduled, Some(status.number_ready)),
-            Kind::Deployment | Kind::StatefulSet => (
-                Some(self.spec.replicas.unwrap_or(1)),
-                Some(status.ready_replicas),
-            ),
-        };
-        match (wanted, ready) {
-            (Some(_), _) if status.observed_generation < self.metadata.generation => {
-                AppHealth::Degraded
-            }
-            (Some(0), _) => AppHealth::Stopped,
-            (Some(wanted), Some(ready)) if ready >= wanted => AppHealth::Healthy,
-            (Some(_), Some(_)) => AppHealth::Degraded,
-            (None, _) | (_, None) => AppHealth::Unknown,
-        }
+        object.namespace == self.metadata.namespace
+            && !selector.is_empty()
+            && contains(&object.labels, selector)
     }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkloadSpec {
-    replicas: Option<u64>,
     #[serde(default)]
     selector: Selector,
     template: Template,
@@ -381,15 +439,6 @@ struct Template {
     #[serde(default)]
     metadata: Metadata,
     spec: PodSpec,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct WorkloadStatus {
-    observed_generation: u64,
-    ready_replicas: u64,
-    desired_number_scheduled: Option<u64>,
-    number_ready: u64,
 }
 
 #[derive(Deserialize)]
