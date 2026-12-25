@@ -38,7 +38,7 @@ pub enum UnreadableReason {
 }
 
 /// A value that was read, or the reason that it was not.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Observed<T> {
     /// The observation succeeded.
@@ -102,23 +102,7 @@ pub struct Image {
     /// Image reference of the workload template.
     pub reference: String,
     /// Digest that the running pods report.
-    pub digest: ImageDigest,
-}
-
-/// The digest of an image.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ImageDigest {
-    /// The pods report one digest.
-    Read {
-        /// `sha256:` digest.
-        value: String,
-    },
-    /// No single digest was observed.
-    Unreadable {
-        /// Stable failure category.
-        reason: UnreadableReason,
-    },
+    pub digest: Observed<String>,
 }
 
 /// One storage claim that an app mounts.
@@ -213,10 +197,7 @@ impl LocalReport {
         value.iter().all(|app| {
             app.version.is_read()
                 && app.health != AppHealth::Unknown
-                && app
-                    .images
-                    .iter()
-                    .all(|image| matches!(image.digest, ImageDigest::Read { .. }))
+                && app.images.iter().all(|image| image.digest.is_read())
                 && app.addresses.is_read()
                 && match &app.volumes {
                     Observed::Read { value } => value

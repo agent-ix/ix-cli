@@ -29,8 +29,8 @@ pub use cluster::{
 };
 pub use health::{Health, NodeHealth, PodHealth};
 pub use inventory::{
-    Address, App, AppHealth, ClusterReport, ClusterState, Image, ImageDigest, LocalReport,
-    Observed, REPORT_SCHEMA_VERSION, UnreadableReason, Volume,
+    Address, App, AppHealth, ClusterReport, ClusterState, Image, LocalReport, Observed,
+    REPORT_SCHEMA_VERSION, UnreadableReason, Volume,
 };
 pub use process::{
     ApiConnection, ApiReadiness, Cancellation, CommandRequest, CommandResult, Executor, Program,

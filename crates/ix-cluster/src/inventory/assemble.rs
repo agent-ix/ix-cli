@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::{Address, App, AppHealth, Image, ImageDigest, Observed, UnreadableReason, Volume};
+use super::{Address, App, AppHealth, Image, Observed, UnreadableReason, Volume};
 
 const RELEASE: &str = "meta.helm.sh/release-name";
 const INSTANCE: &str = "app.kubernetes.io/instance";
@@ -145,10 +145,10 @@ fn digest(
     reference: &str,
     container: &str,
     pods: &Result<Vec<&Pod>, UnreadableReason>,
-) -> ImageDigest {
+) -> Observed<String> {
     let pods = match pods {
         Ok(pods) => pods,
-        Err(reason) => return ImageDigest::Unreadable { reason: *reason },
+        Err(reason) => return Observed::Unreadable { reason: *reason },
     };
     // Only a pod that runs the template reference states its digest.
     let digests: BTreeSet<&str> = pods
@@ -165,13 +165,13 @@ fn digest(
         .collect();
     let mut digests = digests.into_iter();
     match (digests.next(), digests.next()) {
-        (Some(digest), None) => ImageDigest::Read {
+        (Some(digest), None) => Observed::Read {
             value: digest.to_owned(),
         },
-        (None, _) => ImageDigest::Unreadable {
+        (None, _) => Observed::Unreadable {
             reason: UnreadableReason::NotReported,
         },
-        (Some(_), Some(_)) => ImageDigest::Unreadable {
+        (Some(_), Some(_)) => Observed::Unreadable {
             reason: UnreadableReason::Ambiguous,
         },
     }
@@ -211,14 +211,17 @@ fn volumes(
     let value = names
         .into_iter()
         .map(|name| {
-            let found = claims.as_ref().map_err(|reason| *reason).and_then(|claims| {
-                claims
-                    .iter()
-                    .find(|claim| {
-                        claim.metadata.namespace == namespace && claim.metadata.name == name
-                    })
-                    .ok_or(UnreadableReason::NotReported)
-            });
+            let found = claims
+                .as_ref()
+                .map_err(|reason| *reason)
+                .and_then(|claims| {
+                    claims
+                        .iter()
+                        .find(|claim| {
+                            claim.metadata.namespace == namespace && claim.metadata.name == name
+                        })
+                        .ok_or(UnreadableReason::NotReported)
+                });
             Volume {
                 claim: name.to_owned(),
                 phase: stated(found.map(|claim| claim.status.phase.as_ref())),

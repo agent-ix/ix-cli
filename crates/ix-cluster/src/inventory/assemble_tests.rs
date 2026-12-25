@@ -5,6 +5,7 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::{ClusterState, LocalReport};
 
 fn items(items: Value) -> Response {
     Ok(json!({ "items": items }).to_string().into_bytes())
@@ -90,5 +91,29 @@ fn a_failed_read_marks_its_parts_unreadable() -> Result<(), serde_json::Error> {
 
     responses.workloads = Err(UnreadableReason::QueryFailed);
     assert_eq!(serde_json::to_value(apps(&responses))?, failed);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-190-AC-1", "FR-190-AC-3")]
+fn an_unobserved_cluster_is_unreadable_in_the_published_shape() -> Result<(), serde_json::Error> {
+    let report = LocalReport::unobserved("ix", ClusterState::Absent);
+    assert!(!report.complete());
+    let written = serde_json::to_value(&report)?;
+    assert_eq!(
+        written["apps"],
+        json!({"state": "unreadable", "reason": "cluster_absent"})
+    );
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../docs/schemas/local-report.schema.json"
+    ))?;
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(required.len(), 3);
+    assert!(required.iter().all(|key| written.get(key).is_some()));
     Ok(())
 }
