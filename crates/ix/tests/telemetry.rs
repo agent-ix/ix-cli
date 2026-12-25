@@ -166,48 +166,7 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
         &baseline,
     );
     assert!(!fixture.record().exists());
-    same_output(
-        fixture.command(&route).env_remove("HOME").output()?,
-        &baseline,
-    );
-    let _ = event(&fixture.record(), "config", "ok")?;
-    fs::remove_file(fixture.record())?;
-    private_file(&fixture.home.join(".config/ix/config.yaml"), YES)?;
-    same_output(
-        fixture
-            .command(&route)
-            .env("XDG_CONFIG_HOME", "")
-            .output()?,
-        &baseline,
-    );
-    let home_record = fixture.home.join(".config/ix/telemetry/operation.json");
-    let _ = event(&home_record, "config", "ok")?;
-    fs::remove_file(&home_record)?;
-    same_output(
-        fixture
-            .command(&route)
-            .env("XDG_CONFIG_HOME", ".")
-            .output()?,
-        &baseline,
-    );
-    same_output(
-        fixture
-            .command(&route)
-            .env_remove("XDG_CONFIG_HOME")
-            .env("HOME", ".")
-            .output()?,
-        &baseline,
-    );
-    same_output(
-        fixture
-            .command(&route)
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("HOME")
-            .env("IX_TELEMETRY", "true")
-            .output()?,
-        &baseline,
-    );
-    assert!(!fixture.record().exists() && !home_record.exists());
+    check_default_root_precedence(&fixture, &route, &baseline)?;
     private_file(&fixture.consent(), NO)?;
     same_output(
         fixture
@@ -227,6 +186,53 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
         &baseline,
     );
     let _ = event(&fixture.record(), "config", "ok")?;
+    Ok(())
+}
+
+fn check_default_root_precedence(
+    fixture: &Fixture,
+    route: &[&str],
+    baseline: &Output,
+) -> io::Result<()> {
+    same_output(
+        fixture.command(route).env_remove("HOME").output()?,
+        baseline,
+    );
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+    private_file(&fixture.home.join(".config/ix/config.yaml"), YES)?;
+    same_output(
+        fixture.command(route).env("XDG_CONFIG_HOME", "").output()?,
+        baseline,
+    );
+    let home_record = fixture.home.join(".config/ix/telemetry/operation.json");
+    let _ = event(&home_record, "config", "ok")?;
+    fs::remove_file(&home_record)?;
+    same_output(
+        fixture
+            .command(route)
+            .env("XDG_CONFIG_HOME", ".")
+            .output()?,
+        baseline,
+    );
+    same_output(
+        fixture
+            .command(route)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", ".")
+            .output()?,
+        baseline,
+    );
+    same_output(
+        fixture
+            .command(route)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .env("IX_TELEMETRY", "true")
+            .output()?,
+        baseline,
+    );
+    assert!(!fixture.record().exists() && !home_record.exists());
     Ok(())
 }
 

@@ -224,7 +224,7 @@ fn native_credential_failure_redacts_before_reporting_and_export()
                 assert_eq!(events.len(), 1);
                 assert_failure_event(events.first().expect("one typed event"));
             } else {
-                assert_eq!(events.as_slice(), []);
+                assert_eq!(events.as_slice(), &[] as &[Value]);
             }
             if mode == "local" {
                 let event = fs::read_to_string(&local)?;
