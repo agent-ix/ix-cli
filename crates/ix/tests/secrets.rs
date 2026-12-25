@@ -408,9 +408,10 @@ fn catalog_commands_bind_storage_and_refuse_missing_or_changed_authority() -> io
         listener.accept().expect_err("no network call").kind(),
         io::ErrorKind::WouldBlock
     );
-    assert_eq!(
-        ok(&mut fixture.command(&["search", "--source", "fixture", "--offline", "--json"])).trim(),
-        "[]"
+    failure(
+        &mut fixture.json(&["search", "--source", "fixture", "--offline", "--json"]),
+        Outcome::Refused,
+        "offline_catalog_cache_miss",
     );
     let set = ["secrets", "set", reference];
     assert!(

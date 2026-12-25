@@ -414,6 +414,7 @@ mod tests {
                 "marketplace refresh",
                 "marketplace index",
                 "search",
+                "secrets age import",
             ])
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
