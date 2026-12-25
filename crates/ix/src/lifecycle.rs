@@ -39,7 +39,13 @@ pub(crate) fn selected(path: &[&str]) -> bool {
     )
 }
 
-#[implements("FR-115-AC-1", "FR-119-AC-1", "FR-119-AC-3", "FR-063-AC-8")]
+#[implements(
+    "FR-115-AC-1",
+    "FR-119-AC-1",
+    "FR-119-AC-3",
+    "FR-063-AC-8",
+    "FR-133-AC-6"
+)]
 pub(crate) fn run(
     path: &[&str],
     args: &ArgMatches,
@@ -87,7 +93,18 @@ pub(crate) fn run(
     match path {
         ["modules"] => listings(&installer.list()?, json, output.stdout),
         ["modules", "repair"] => {
-            publication(&installer.repair(&Uninterrupted)?, json, output.stdout)
+            let restored = authority.repair();
+            let recovered = installer.repair(&Uninterrupted);
+            if restored? {
+                output
+                    .terminal
+                    .diagnostic(Record::warning(
+                        "module_authority_repaired",
+                        "Restored the missing lock of the module authority record. Its decisions apply again.",
+                    ))
+                    .map_err(HostError::OutputWrite)?;
+            }
+            publication(&recovered?, json, output.stdout)
         }
         ["modules", "authority"] => crate::authority::list(&authority, json, output.stdout),
         ["modules", "revoke"] => crate::authority::revoke(&authority, args, output),

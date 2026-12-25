@@ -101,6 +101,8 @@ pub enum LifecycleCause {
     DependencyInactive,
     /// Admitted declarations differ from the exact lock or retained manifest.
     LockMismatch,
+    /// The authority record has no lock file, so no change can exclude a lease.
+    AuthorityLockMissing,
     /// The manifest declares another version than the resolved identity.
     VersionMismatch,
     /// The artifact's deployment definition is invalid.
@@ -119,6 +121,7 @@ impl LifecycleCause {
             Self::ModuleConflict => "module_conflict",
             Self::DependencyInactive => "dependency_inactive",
             Self::LockMismatch => "lock_mismatch",
+            Self::AuthorityLockMissing => "authority_lock_missing",
             Self::VersionMismatch => "version_mismatch",
             Self::DeploymentDefinition => "invalid_deployment_definition",
             Self::Manifest(code) => code.as_str(),
@@ -254,7 +257,9 @@ impl std::str::FromStr for ReceiptId {
     }
 }
 
-/// Operator-issued authorization serial. Providers never reuse a revoked serial.
+/// Operator-issued authorization serial.
+///
+/// A provider never issues a serial again that a retained activation references.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct TrustId(pub u64);

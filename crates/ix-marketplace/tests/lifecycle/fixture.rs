@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const CHILD_ROOT: &str = "IX_INSTALLER_TEST_ROOT";
+pub(super) const CHILD_ROOT: &str = "IX_INSTALLER_TEST_ROOT";
 
 /// Packaged script that records its own execution beside itself.
 pub(super) const ENTRYPOINT: &str = "bin/run";
@@ -58,19 +58,11 @@ impl Fixture {
             json!({"schema_version":1,"publisher":"fixture","entries":[]}).to_string(),
         )
         .unwrap();
-        let source = serde_json::from_value(json!({
-            "id":"fixture", "publisher":"fixture", "location":{"kind":"local","path":index},
-        }))
-        .unwrap();
-        let scope = InstallScope::user(&root).unwrap();
+        let catalog = Catalog::beside(&root);
         Self {
             temporary,
             root,
-            catalog: Catalog {
-                index,
-                source,
-                scope,
-            },
+            catalog,
             trust: Trust::default(),
             admission: FixtureAdmission::default(),
             reservations: BTreeSet::new(),
@@ -189,6 +181,20 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    /// Reopens the catalog that [`Fixture::new`] created for a state root.
+    pub(super) fn beside(root: &Path) -> Self {
+        let index = root.with_file_name("catalog").join("ix-index.json");
+        let source = serde_json::from_value(json!({
+            "id":"fixture", "publisher":"fixture", "location":{"kind":"local","path":index},
+        }))
+        .unwrap();
+        Self {
+            index,
+            source,
+            scope: InstallScope::user(root).unwrap(),
+        }
+    }
+
     pub(super) fn resolve(&self, root: &str) -> ResolutionLock {
         let cache = CatalogCache::new(self.index.with_extension("cache"));
         let fetcher = NativeFetcher::new();

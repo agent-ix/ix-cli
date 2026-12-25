@@ -15,7 +15,7 @@ pub mod policy;
 mod session;
 
 pub use address::{CatalogAddress, CredentialAddress, Declaration, LegacyId};
-pub use age_store::AgeStores;
+pub use age_store::{AgeStores, admitted_root};
 pub use error::{SecretsError, SecretsErrorCode};
 pub use ix_cli_kit::secrets::{DeleteStatus, Presence, SecretValue};
 pub use keyring::{Keyring, SystemKeyring};

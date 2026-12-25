@@ -23,7 +23,7 @@ A profile and bundle resolve pinned contributions and defaults with no cluster m
 
 A service login operation validates the discovered endpoint and audience before polling. On success publish credentials and matching per-host metadata in an order that leaves incomplete state visibly unauthenticated. Failed or interrupted writes leave either the previous usable session or a recoverable incomplete record. `whoami` reads metadata and reports absence and expiry without exposing tokens. `logout` clears the selected host or all hosts deterministically and distinguishes a failed clear from successful logout. Local identity operations remain standard installed commands independently of optional service login.
 
-An enabled flow route resolves an admitted adapter and pinned executable. It forwards native arguments, working directory and declared runtime settings, reports the child status through the passthrough rules and never installs a missing executable implicitly.
+An enabled flow route resolves an admitted adapter that its receipt pins. The adapter runs the `ix-flow` executable that the operator installed. It forwards native arguments, working directory and declared runtime settings, reports the child status through the passthrough rules and never installs a missing executable implicitly.
 
 ## Acceptance Criteria
 
@@ -40,4 +40,5 @@ An enabled flow route resolves an admitted adapter and pinned executable. It for
 - [Tap sources](./FR-144-element-tap-sources.md), [listing](./FR-145-element-listing.md), [template pinning](./FR-146-pinned-element-templates.md), [scaffolding](./FR-147-scaffold-element-repositories.md) and [built-in templates](./FR-148-built-in-repository-templates.md) refine FR-056-AC-1
 - [Module deployment definitions](../modules/FR-170-module-deployment-definitions.md) and [profile plans](../local/FR-171-plan-installed-profiles.md) refine FR-056-AC-2
 - [Device login](../core/FR-021-ix-login.md), [whoami](../core/FR-022-ix-whoami.md), [logout](../core/FR-023-ix-logout.md)
+- [Optional modules](../optional/index.md) refine FR-056-AC-3 and FR-056-AC-4
 - [Verified marketplace contribution handoff](../host/FR-052-module-contribution-integration.md)

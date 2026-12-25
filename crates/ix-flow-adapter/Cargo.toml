@@ -1,0 +1,20 @@
+# The module executable is an example, because `cargo install` from this repository
+# must find only the `ix` package (FR-140).
+[package]
+name = "ix-flow-adapter"
+version = "0.1.0"
+description = "Optional module that runs an installed ix-flow for the IX command-line host"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ix-cli-kit.workspace = true
+ix-programs = { path = "../ix-programs" }
+ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
+ix-ui = { path = "../ix-ui" }
+
+[lints]
+workspace = true

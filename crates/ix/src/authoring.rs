@@ -16,9 +16,7 @@ use ix_authoring::{
 };
 use ix_cli_kit::Outcome;
 use ix_marketplace::TargetPlatform;
-use ix_marketplace::execution::{
-    Interruption, ModuleRegistry, StructuredOutcome, Supervision, child_environment,
-};
+use ix_marketplace::execution::{Interruption, ModuleRegistry, StructuredOutcome, Supervision};
 use ix_module::protocol::{PROTOCOL_VERSION, TerminalReport};
 use ix_trace_rs::implements;
 use semver::Version;
@@ -28,6 +26,7 @@ use crate::dispatch::{InvocationOutput, Providers, result_line, write_output};
 use crate::lifecycle::write_json;
 use crate::marketplace;
 use crate::modules::{self, ModuleError, ModuleInvocation, ModuleSelection};
+use crate::optional;
 use crate::routes;
 
 pub(crate) fn run(
@@ -41,6 +40,7 @@ pub(crate) fn run(
             .map_err(|_| HostError::InvalidInvocation("This IX build has no semantic version."))?,
         protocols: vec![PROTOCOL_VERSION],
         reserved_roots: routes::reserved_roots(),
+        reserved_routes: optional::reserved_routes(),
     };
     match action {
         "new" => create(args, &host, output.stdout),
@@ -229,7 +229,9 @@ fn execute(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<(), HostError> {
     let config = tempfile::tempdir().map_err(AuthoringError::Output)?;
-    let environment = child_environment(std::env::vars_os(), Some(config.path().as_os_str()));
+    let (ModuleInvocation::Passthrough { route, .. } | ModuleInvocation::Structured { route, .. }) =
+        &invocation;
+    let environment = optional::environment(route, Some(config.path().as_os_str()));
     let name = case.command.join(" ");
     supervision.interrupts.limit(case.timeout());
     let outcome = match invocation {

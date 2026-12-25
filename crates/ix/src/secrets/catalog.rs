@@ -14,10 +14,11 @@ use ix_marketplace::{
 use ix_secrets::policy::authorizes_catalog;
 use ix_secrets::{
     CatalogAddress, Declaration, Keyring, SecretsError, SecretsErrorCode, SystemKeyring,
+    admitted_root,
 };
 use ix_trace_rs::implements;
 
-use super::{InvocationSecrets, admitted_root, session_for};
+use super::{InvocationSecrets, session_for};
 use crate::diagnostics::HostError;
 
 #[cfg(all(test, target_os = "linux"))]

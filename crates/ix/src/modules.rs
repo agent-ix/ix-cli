@@ -16,7 +16,7 @@ use ix_cli_kit::exit::caller_exit_code;
 use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_marketplace::execution::{
     ExecutionError, ExecutionErrorCode, ModuleCommand, ModuleEvent, ModuleRegistry, ModuleRoute,
-    StructuredOutcome, Supervision, child_environment, denial_reason,
+    StructuredOutcome, Supervision, denial_reason,
 };
 use ix_module::manifest::{Argument, ArgumentKind, CommandRoute, Completion, DispatchMode};
 use ix_module::protocol::{BrokerFailure, DiagnosticSeverity, TerminalReport};
@@ -25,6 +25,7 @@ use ix_ui::{FrameStatus, PhaseRow, PhaseSnapshot, PhaseState, ProgressSession};
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, result_line};
+use crate::optional;
 
 /// A failure of one selected module route.
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +110,7 @@ impl ModuleError {
         outcome.into()
     }
 
+    #[implements("FR-133-AC-6")]
     pub(crate) fn with_record<T>(&self, write: impl FnOnce(Record<'_>) -> T) -> T {
         let reason = match &self.failure {
             Failure::Execution(ExecutionError::Protocol { source, .. }) => {
@@ -118,10 +120,19 @@ impl ModuleError {
             Failure::Execution(ExecutionError::Wait(_)) => Some("wait"),
             _ => None,
         };
+        // Repair recovers this state or reports its exact cause.
+        let remedy = matches!(
+            &self.failure,
+            Failure::Execution(ExecutionError::Denied(
+                BrokerFailure::PublicationUncertain | BrokerFailure::StateInvalid
+            ))
+        )
+        .then_some("Run ix modules repair for the affected scope.");
         write(
             Record::error(self.kind(), &self.to_string()).with_fields(DiagnosticFields {
                 subject: Some(&self.route),
                 reason,
+                remedy,
                 ..DiagnosticFields::default()
             }),
         )
@@ -403,7 +414,7 @@ pub(crate) fn run(
     let name = route.command_path().join(" ");
     let fail = |failure: Failure| HostError::from(ModuleError::from_failure(&name, failure));
     let supervision = supervision.map_err(|error| fail(Failure::Supervision(error)))?;
-    let environment = child_environment(std::env::vars_os(), config_root);
+    let environment = optional::environment(route, config_root);
     match invocation {
         ModuleInvocation::Passthrough { route, args } => {
             let status = route
