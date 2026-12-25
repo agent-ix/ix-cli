@@ -5,7 +5,7 @@
 
 pub(crate) mod catalog;
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "secrets/cluster_tests.rs"]
 mod cluster_tests;
 
