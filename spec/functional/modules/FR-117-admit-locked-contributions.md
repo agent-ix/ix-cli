@@ -7,6 +7,8 @@ relationships:
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-086"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-085"
+    type: requires
 ---
 
 # Bind admitted contributions to the exact lock
@@ -23,11 +25,15 @@ When preparing an install from a supplied lock, the marketplace shall
 validate each catalog node against the authoritative release requirements
 for its complete locked identity. Use validated release metadata from the
 configured source or its validated cached snapshot, subject to current
-source and publisher trust. Compare the declared and selected direct
-dependency IDs for equality, including dependencies unused by contributions.
-Each selected direct dependency must satisfy its declared version and any
-declared source constraint. Check the whole lock, including nodes selected
-from retained receipts. If pins or edges disagree, then the marketplace shall return
+source and publisher trust. The expected direct dependency IDs are the union
+of the ordinary dependency targets and the owners of external contribution
+members, using the same rule as [resolution](../catalog/FR-085-resolve-marketplace-dependencies.md).
+Local contribution members add no edge. Compare the selected direct dependency
+IDs with that union. For each declared ordinary dependency requirement, check
+the version constraint and any declared source constraint. An edge induced
+solely by a contribution member carries its contribution requirement.
+Check the whole lock, including nodes selected from retained receipts.
+If pins or edges disagree, then the marketplace shall return
 `resolution_conflict`.
 If release metadata is unavailable, then the marketplace shall return
 `release_metadata_unavailable`.
@@ -59,9 +65,11 @@ admission or authority to start work.
 | FR-117-AC-3 | Without the canonical admission adapter, an otherwise valid candidate returns `admission_unavailable` and publishes neither a receipt nor a binding. Built-in commands remain available. | Test |
 | FR-117-AC-4 | Supply shape-valid locks that omit an ordinary dependency, add an undeclared dependency, or select a disallowed dependency version or source. Each returns `resolution_conflict` and publishes zero receipts. | Test |
 | FR-117-AC-5 | A supplied lock with a complete valid dependency graph installs using trusted local release metadata while offline. With the packages available but exact release metadata missing, the same request returns `release_metadata_unavailable` with zero remote reads or receipt publication. | Test |
+| FR-117-AC-6 | Resolve a profile with a member owned by a second module and no ordinary dependency on that module. Install from the resulting supplied lock and verify that the member-only dependency binds to the selected receipt. | Test |
 
 ## Dependencies
 
 - [Module admission](./FR-061-verify-and-admit-module-candidates.md)
 - [Catalog release requirements](../catalog/FR-084-catalog-release-metadata.md)
+- [Dependency and contribution resolution](../catalog/FR-085-resolve-marketplace-dependencies.md)
 - [Exact lock validation](../catalog/FR-086-scoped-resolution-lockfiles.md)
