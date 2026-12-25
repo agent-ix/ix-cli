@@ -13,6 +13,7 @@ mod diagnostics;
 mod dispatch;
 mod elements;
 mod help;
+mod identity;
 mod installed;
 mod lifecycle;
 mod marketplace;

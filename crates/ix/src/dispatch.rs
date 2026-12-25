@@ -115,6 +115,8 @@ impl Providers for BaseDistribution<'_> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
             ["local", "init"] => cluster::init(args),
+            ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
+            ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
             ["local", "status"] | ["local", "cluster", "status"] => {
                 cluster::run(ClusterRoute::Status, args, output)
             }

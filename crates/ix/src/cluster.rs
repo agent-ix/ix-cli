@@ -179,7 +179,7 @@ fn process_env(name: &str) -> Option<OsString> {
     env::var_os(name)
 }
 
-fn snapshot(args: &ArgMatches) -> Result<ConfigSnapshot, HostError> {
+pub(crate) fn snapshot(args: &ArgMatches) -> Result<ConfigSnapshot, HostError> {
     let namespaces = [LOCAL];
     let store = ConfigStore::new(crate::config::invocation_roots(args)?, &namespaces)?;
     Ok(store.snapshot("local", &process_env, &[])?)
