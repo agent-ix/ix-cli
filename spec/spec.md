@@ -95,8 +95,8 @@ framework's plugin contract.
 
 ### 1.2 Relationship to ix-module (the Rust plugin contract)
 
-The Rust host designates `agent-ix/ix-module` as the provider of its future
-public contract for manifest admission and structured executable dispatch.
+The Rust host designates `agent-ix/ix-module` as the provider of its public
+contract for manifest admission and structured executable dispatch.
 [ADR-001](./architecture/ADR-001-rust-ix-host.md) defines the host boundary.
 [FR-050](./functional/host/FR-050-composition-and-build.md) defines public
 resolution and conformance. SDK availability is separate from the contract.
