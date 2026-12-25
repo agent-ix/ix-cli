@@ -82,6 +82,15 @@ values out of plans, reports, protocol identifiers, subprocess arguments and
 durable deployment records. Provider login, if needed, uses an isolated
 invocation-owned store and a protected input channel.
 
+A module chart is written by the module's publisher, not by the operator. Its
+declarations SHALL NOT read the operator's environment, a cluster Secret or the
+registry token without an explicit operator grant. No grant exists, so IX
+refuses a plan in which a marketplace release declares an environment name, a
+cluster reference or a registry login, or renders a pod that needs the managed
+`ghcr-creds`. The refusal names the destination Secret and comes before any
+credential lookup or write of the plan. It also applies to an optional key.
+Generated keys and values that the operator enters at the prompt stay allowed.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -91,6 +100,7 @@ invocation-owned store and a protected input channel.
 | FR-113-AC-3 | With two consumers in one image namespace, one in a second, and a source release that needs only registry dependency authentication, materialization creates one `ghcr-creds` per required image namespace and none for the source release. A fixture token and chart Secret bytes are absent from argv, plan output, diagnostics and durable records. | Test |
 | FR-113-AC-4 | Two planned releases with incompatible owners or credential sources for one Secret key fail before any deployment write. The same refusal applies to a conflict with a chart, a hook, Helm release storage, or an existing external Secret. Identical authorized `ghcr-creds` declarations coalesce by namespace. | Test |
 | FR-113-AC-5 | Replacing an owned Secret or changing its resource version after observation refuses the conditional write with all replacement values intact. Creating a competing object in a name observed absent causes the conditional create to refuse. An unchanged owned Secret may update only its admitted keys. | Test |
+| FR-113-AC-6 | A plan whose marketplace release declares an environment name, a cluster Secret reference or a registry login, required or optional, or needs `ghcr-creds`, is refused with zero credential lookups, zero cluster Secret reads and zero writes, also for a second release that is not from a module. A marketplace release with only generated and prompted keys passes this check. | Test |
 
 ## Dependencies
 

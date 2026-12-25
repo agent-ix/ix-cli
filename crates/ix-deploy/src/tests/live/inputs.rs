@@ -205,6 +205,78 @@ fn credentials_reach_only_their_admitted_secret_keys() -> Test {
 }
 
 #[test]
+#[trace("FR-113-AC-6")]
+fn a_module_chart_reads_no_operator_credential() -> Test {
+    let key = |source: &str| {
+        format!("secrets:\n  - name: demo\n    keys:\n      - secretKey: password\n{source}")
+    };
+    let reference =
+        "        valueFrom:\n          secretKeyRef: {namespace: apps, name: other, key: token}\n";
+    let registry = "secrets:\n  - name: demo\n    type: dockerconfigjson\n    registries:\n      - host: ghcr.io\n        passwordEnv: DEMO_PASSWORD\n        required: false\n";
+    let pull = "secrets:\n  - name: ghcr-creds\n    keys:\n      - secretKey: .dockerconfigjson\n";
+    let own = "secrets:\n  - name: demo\n    keys:\n      - secretKey: id\n        generate: uuidV4\n      - secretKey: password\n        prompt: Password\n";
+    for (contract, pulls, refused) in [
+        (
+            key("        env: DEMO_PASSWORD\n"),
+            false,
+            Some("apps/demo"),
+        ),
+        (
+            key("        env: [DEMO_PASSWORD]\n        required: false\n"),
+            false,
+            Some("apps/demo"),
+        ),
+        (key(reference), false, Some("apps/demo")),
+        (registry.to_owned(), false, Some("apps/demo")),
+        (pull.to_owned(), false, Some("apps/ghcr-creds")),
+        (own.to_owned(), true, Some("apps/ghcr-creds")),
+        (own.to_owned(), false, None),
+    ] {
+        let mut fixture = Fixture::new(None)?;
+        for service in ["first", "demo"] {
+            fixture.chart(service, &[("config", &CONFIG.replace("settings", service))])?;
+        }
+        write(
+            &fixture.root.path().join("dev/demo/ix-local.secrets.yaml"),
+            &contract,
+        )?;
+        fixture.sources.token = Some(TOKEN.to_owned());
+        fixture
+            .sources
+            .environment
+            .insert("DEMO_PASSWORD".to_owned(), "sentinel".to_owned());
+        let (root, api) = (fixture.root.path().to_owned(), fixture.api.clone());
+        let error = fixture
+            .session(|session, host, cluster| {
+                let mut plan = planned_for(cluster, &root, &["first", "demo"], |_| {})?;
+                for release in &mut plan.releases {
+                    if release.key.name().as_str() == "demo" {
+                        release.authority = Some(Box::new(()));
+                        release.pull_secret = pulls;
+                    }
+                }
+                Helm::new(host)
+                    .prepare_apply(&api, plan)?
+                    .apply(session, true)
+            })
+            .err()
+            .ok_or("the module release was applied")?
+            .to_string();
+        match refused {
+            Some(secret) => assert!(
+                error.contains(secret) && error.contains("without a grant"),
+                "{error}"
+            ),
+            // The receipt is the next check, and it is outside this rule.
+            None => assert!(error.contains("receipt"), "{error}"),
+        }
+        assert_eq!(fixture.sources.lookups, [] as [String; 0]);
+        assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-113-AC-3", "FR-162-AC-7")]
 fn the_pull_secret_holds_the_registry_token_and_nothing_else_does() -> Test {
     let mut fixture = Fixture::new(None)?;

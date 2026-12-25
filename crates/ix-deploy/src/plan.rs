@@ -200,6 +200,33 @@ impl DesiredRelease {
         }))
     }
 
+    /// Refuse a module chart that reads credentials of the operator.
+    ///
+    /// The publisher of a module writes its declarations, so they are no grant.
+    #[implements("FR-113-AC-6")]
+    fn check_module_sources(&self) -> Result<(), DeployError> {
+        if self.authority.is_none() {
+            return Ok(());
+        }
+        let declared = self
+            .secrets
+            .iter()
+            .find(|contract| contract.reads_operator_sources())
+            .map(|contract| contract.destination().key.clone());
+        let secret = match declared {
+            Some(key) => Some(key),
+            None => self.pull_destination()?.map(|destination| destination.key),
+        };
+        secret.map_or(Ok(()), |key| {
+            Err(unavailable(format!(
+                "The module chart of {} reads an operator credential for Secret {}/{} without a grant.",
+                self.key.name.as_str(),
+                key.namespace(),
+                key.name()
+            )))
+        })
+    }
+
     /// Associate an observed release with this complete, private intent.
     ///
     /// # Errors
@@ -610,6 +637,9 @@ impl Plan {
             return Err(unavailable(
                 "A source image load does not select the bound cluster.",
             ));
+        }
+        for release in &self.releases {
+            release.check_module_sources()?;
         }
         let prepared = self
             .releases
