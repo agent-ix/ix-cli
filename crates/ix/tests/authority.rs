@@ -331,7 +331,9 @@ fn grants_need_approval_and_a_declared_active_command() {
             .collect();
         site.refused(&args)
     };
-    assert_eq!(last_kind(&altered(DEMO, EXTRA)), Some("module_inactive"));
+    let mut inactive = GRANT.to_vec();
+    inactive.splice(2..4, [EXTRA, "extra"]);
+    assert_eq!(last_kind(&site.refused(&inactive)), Some("module_inactive"));
     for (from, to) in [
         ("inspect", "absent"),
         ("service-token", "absent"),
