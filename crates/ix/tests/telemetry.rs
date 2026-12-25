@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
+//! Consent, protection and route evidence from the assembled CLI.
+
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)]
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -27,16 +29,20 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> io::Result<Self> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
         let root = temporary.path().canonicalize()?;
         let home = root.join("home");
         let xdg = root.join("xdg");
         let project = root.join("project");
         let command_root = root.join("selected-command-root");
-        fs::create_dir_all(home.join(".config/ix"))?;
-        fs::create_dir_all(xdg.join("ix"))?;
-        fs::create_dir_all(project.join(".ix"))?;
-        fs::create_dir_all(&command_root)?;
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true).mode(0o700);
+        directory.create(home.join(".config/ix"))?;
+        directory.create(xdg.join("ix"))?;
+        directory.create(project.join(".ix"))?;
+        directory.create(&command_root)?;
         Ok(Self {
             _temporary: temporary,
             home,

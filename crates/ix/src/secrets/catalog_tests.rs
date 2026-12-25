@@ -431,7 +431,7 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
             let mut seed = assembled_command(&root, "refresh", source.id())?;
             let (output, request) = fixture.exchange("200 OK\r\n", INDEX, || seed.output())?;
             assert!(output?.status.success());
-            assert_authentication(&request);
+            assert_authentication_at(&request, "/synthetic-private-locator");
         }
         let previous = warm.then(|| std::fs::read(&snapshot)).transpose()?;
         let mut command = assembled_command(&root, mode, source.id())?;
@@ -446,11 +446,7 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
             Some(i32::from(Outcome::Refused.code())),
             "{output:?}"
         );
-        assert!(
-            request.starts_with("GET /synthetic-private-locator HTTP/1.1\r\n"),
-            "{request}"
-        );
-        assert_authentication(&request);
+        assert_authentication_at(&request, "/synthetic-private-locator");
         fixture.assert_no_request();
         let stderr = String::from_utf8_lossy(&output.stderr);
         if mode == "refresh" {
@@ -616,7 +612,14 @@ fn verify_offline_cache(
 }
 
 fn assert_authentication(request: &str) {
-    assert!(request.starts_with("GET /index HTTP/1.1\r\n"));
+    assert_authentication_at(request, "/index");
+}
+
+fn assert_authentication_at(request: &str, endpoint_path: &str) {
+    assert!(
+        request.starts_with(&format!("GET {endpoint_path} HTTP/1.1\r\n")),
+        "fixture endpoint path"
+    );
     let headers = request.lines().filter_map(|line| line.split_once(':'));
     let authorization: Vec<_> = headers
         .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))

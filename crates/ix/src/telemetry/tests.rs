@@ -8,7 +8,7 @@ mod credential_fault;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -27,6 +27,16 @@ use crate::{Terminal, execute_with_telemetry};
 
 const YES: &str = "telemetry: { enabled: true }\n";
 const NO: &str = "telemetry: { enabled: false }\n";
+
+fn protected_tempdir() -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
 
 fn seed(path: &Path, value: &str) -> io::Result<()> {
     OpenOptions::new()
@@ -79,10 +89,10 @@ fn native(
 #[test]
 #[trace("FR-087-AC-1", "FR-087-AC-5", "FR-089-AC-1")]
 fn withdrawal_before_admission_discards_the_event() -> io::Result<()> {
-    let temporary = tempfile::tempdir()?;
+    let temporary = protected_tempdir()?;
     let xdg = temporary.path().canonicalize()?;
     let file = xdg.join("ix/config.yaml");
-    fs::create_dir_all(xdg.join("ix"))?;
+    create_private_dir(&xdg.join("ix"))?;
     let environment =
         |name: &str| (name == "XDG_CONFIG_HOME").then(|| xdg.clone().into_os_string());
     let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -326,7 +336,7 @@ fn await_barrier(socket: &UnixDatagram) -> io::Result<()> {
 #[test]
 #[trace("FR-089-AC-5", "FR-047-AC-6", "FR-051-AC-5")]
 fn process_exits_while_export_initialization_or_publication_is_stalled() -> io::Result<()> {
-    let directory = tempfile::tempdir()?;
+    let directory = protected_tempdir()?;
     let parent = directory.path().canonicalize()?;
     let root = parent.join("ix");
     let marker = parent.join("worker.sock");
@@ -355,7 +365,7 @@ fn process_exits_while_export_initialization_or_publication_is_stalled() -> io::
 #[test]
 #[trace("FR-089-AC-3", "FR-089-AC-6")]
 fn interrupted_stage_is_private_bounded_and_never_replayed() -> io::Result<()> {
-    let directory = tempfile::tempdir()?;
+    let directory = protected_tempdir()?;
     let parent = directory.path().canonicalize()?;
     let root = parent.join("ix");
     let marker = parent.join("worker.sock");

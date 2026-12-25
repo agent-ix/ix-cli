@@ -144,12 +144,12 @@ fn credential_driver() {
 fn native_credential_failure_redacts_before_reporting_and_export()
 -> Result<(), Box<dyn std::error::Error>> {
     let (_bus, address, service) = new_bus()?;
-    let temporary = tempfile::tempdir()?;
+    let temporary = protected_tempdir()?;
     let root = temporary.path().canonicalize()?;
     let consent = root.join("ix/config.yaml");
     let local = root.join("ix/telemetry/operation.json");
     let capture = root.join("capture.json");
-    fs::create_dir(root.join("ix"))?;
+    create_private_dir(&root.join("ix"))?;
     let calls = Rc::new(Cell::new(0));
     let observed = calls.clone();
     let revoke = Rc::new(Cell::new(false));

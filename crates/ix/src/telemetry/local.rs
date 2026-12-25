@@ -248,6 +248,7 @@ fn lock(parent: &OwnedFd) -> Result<OwnedFd, ExportError> {
 mod tests {
     #![allow(clippy::expect_used)]
 
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -269,8 +270,8 @@ mod tests {
     #[test]
     #[trace("FR-087-AC-4")]
     fn alternate_owner_fails_metadata_admission() -> std::io::Result<()> {
-        let file = tempfile::tempfile()?;
-        let mut metadata = fs::fstat(&file)?;
+        let file = tempfile::NamedTempFile::new_in("/tmp")?;
+        let mut metadata = fs::fstat(file.as_file())?;
         assert_eq!(verify_file(&metadata, false), Ok(()));
         metadata.st_uid = u32::from(geteuid().as_raw() == 0);
         assert_eq!(verify_file(&metadata, false), Err(Errno::ACCESS));
@@ -280,7 +281,9 @@ mod tests {
     #[test]
     #[trace("FR-089-AC-3")]
     fn contending_and_failed_writers_preserve_the_published_snapshot() -> std::io::Result<()> {
-        let temporary = tempfile::tempdir()?;
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
         let root = temporary.path().canonicalize()?.join("ix");
         let sink = LocalExporter::new(
             root.clone(),

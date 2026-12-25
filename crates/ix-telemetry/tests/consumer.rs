@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
+//! Contract tests for a standalone telemetry consumer.
+
 #![allow(clippy::expect_used)]
 
 use std::cell::RefCell;
