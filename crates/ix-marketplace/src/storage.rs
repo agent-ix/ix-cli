@@ -182,8 +182,40 @@ impl Snapshot {
 /// Returns an encoding, size or write error if the index cannot be published.
 #[implements("FR-074-AC-1", "FR-074-AC-2")]
 pub fn write_index(directory: &Path, index: &CatalogIndex) -> Result<(), CatalogError> {
-    let bytes = encode(index, MAX_INDEX_BYTES)?;
-    publish_bytes(directory, &directory.join(INDEX_FILENAME), &bytes)
+    StagedIndex::new(directory, index)?.publish()
+}
+
+/// Complete index bytes that wait beside the index they replace.
+///
+/// Stage the index before publishing the files that it names. An index that cannot
+/// be encoded or stored is then refused while those files are still unpublished.
+/// Dropping the value removes the staged bytes.
+pub struct StagedIndex {
+    temporary: NamedTempFile,
+    destination: PathBuf,
+}
+
+impl StagedIndex {
+    /// Encodes `index` and stores its bytes in `directory` under a temporary name.
+    ///
+    /// # Errors
+    /// Returns an encoding, size or write error. The current index is unchanged.
+    #[implements("FR-138-AC-3")]
+    pub fn new(directory: &Path, index: &CatalogIndex) -> Result<Self, CatalogError> {
+        let bytes = encode(index, MAX_INDEX_BYTES)?;
+        Ok(Self {
+            temporary: stage_bytes(directory, &bytes)?,
+            destination: directory.join(INDEX_FILENAME),
+        })
+    }
+
+    /// Replaces the directory's `ix-index.json` in one step.
+    ///
+    /// # Errors
+    /// Returns a write error. The current index is unchanged.
+    pub fn publish(self) -> Result<(), CatalogError> {
+        persist(self.temporary, &self.destination)
+    }
 }
 
 pub(crate) fn publish_bytes(
@@ -191,6 +223,10 @@ pub(crate) fn publish_bytes(
     destination: &Path,
     bytes: &[u8],
 ) -> Result<(), CatalogError> {
+    persist(stage_bytes(directory, bytes)?, destination)
+}
+
+fn stage_bytes(directory: &Path, bytes: &[u8]) -> Result<NamedTempFile, CatalogError> {
     let mut temporary = NamedTempFile::new_in(directory).map_err(|error| write_failed(&error))?;
     temporary
         .write_all(bytes)
@@ -199,6 +235,10 @@ pub(crate) fn publish_bytes(
         .as_file()
         .sync_all()
         .map_err(|error| write_failed(&error))?;
+    Ok(temporary)
+}
+
+fn persist(temporary: NamedTempFile, destination: &Path) -> Result<(), CatalogError> {
     temporary
         .persist(destination)
         .map_err(|error| write_failed(&error.error))?;

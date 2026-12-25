@@ -1316,6 +1316,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "hex",
+ "ix-authoring",
  "ix-cli-kit",
  "ix-config",
  "ix-marketplace",
@@ -1334,6 +1335,20 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "ix-authoring"
+version = "0.1.0"
+dependencies = [
+ "ix-marketplace",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
+ "semver",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
