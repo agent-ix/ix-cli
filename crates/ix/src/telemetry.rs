@@ -25,16 +25,48 @@ use ix_trace_rs::implements;
 
 const DELIVERY_BUDGET: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Copy)]
-struct Window(Instant);
+/// The time in which one telemetry step may begin.
+#[derive(Clone)]
+struct Window {
+    deadline: Instant,
+    /// The number of further checks that pass before the window expires.
+    #[cfg(all(test, target_os = "linux"))]
+    checks: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+}
 
 impl Window {
-    fn remaining_at(self, now: Instant) -> Duration {
-        DELIVERY_BUDGET.saturating_sub(now.saturating_duration_since(self.0))
+    const fn until(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            #[cfg(all(test, target_os = "linux"))]
+            checks: None,
+        }
     }
 
-    fn check(self) -> Result<(), ExportError> {
-        if self.remaining_at(Instant::now()).is_zero() {
+    fn opening_at(started: Instant) -> Self {
+        Self::until(started + DELIVERY_BUDGET)
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
+        self.deadline.saturating_duration_since(now)
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(checks) = &self.checks {
+            use std::sync::atomic::Ordering::SeqCst;
+            let live = checks.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1));
+            return if live.is_ok() {
+                Instant::now()
+            } else {
+                self.deadline
+            };
+        }
+        Instant::now()
+    }
+
+    fn check(&self) -> Result<(), ExportError> {
+        if self.remaining_at(self.now()).is_zero() {
             return Err(ExportError::Expired);
         }
         Ok(())
@@ -149,31 +181,33 @@ impl Invocation {
         "FR-051-AC-5"
     )]
     pub(super) fn finish(self, exit: ExitCode) {
-        let window = Window(Instant::now());
-        let Some(outcome) = Outcome::ALL
+        let _ = self.finish_within(&Window::opening_at(Instant::now()), exit);
+    }
+
+    /// Returns the worker's disposition if it arrives before the window expires.
+    fn finish_within(self, window: &Window, exit: ExitCode) -> Option<Result<(), ExportError>> {
+        let outcome = Outcome::ALL
             .iter()
             .copied()
-            .find(|value| ExitCode::from(*value) == exit)
-        else {
-            return;
-        };
+            .find(|value| ExitCode::from(*value) == exit)?;
         let observation = self.measurement.finish(outcome);
-        let _ = wait_within(window, move || {
-            window.check()?;
+        let worker = window.clone();
+        wait_within(window, move || {
+            worker.check()?;
             let Some(event) = observation.admit(self.authority.current()) else {
                 return Ok(());
             };
-            window.check()?;
-            let exporter = self.factory.initialize(self.root, window)?;
-            window.check()?;
+            worker.check()?;
+            let exporter = self.factory.initialize(self.root, worker.clone())?;
+            worker.check()?;
             exporter.export(&event)
-        });
+        })
     }
 }
 
 #[implements("FR-087-AC-6", "FR-089-AC-5")]
 fn wait_within<T: Send + 'static>(
-    window: Window,
+    window: &Window,
     operation: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     let (complete, finished) = mpsc::channel();
@@ -192,8 +226,7 @@ fn wait_within<T: Send + 'static>(
 
 #[implements("FR-087-AC-6")]
 fn discover_consent(read: impl FnOnce() -> bool + Send + 'static) -> Consent {
-    let window = Window(Instant::now());
-    match wait_within(window, read) {
+    match wait_within(&Window::opening_at(Instant::now()), read) {
         Some(true) => Consent::Enabled,
         _ => Consent::Disabled,
     }

@@ -224,7 +224,20 @@ fn create_file(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn lock(parent: &OwnedFd) -> Result<OwnedFd, ExportError> {
+/// Writer authority over the telemetry directory.
+///
+/// A child process copies the descriptor until it starts its own program. Unlocking
+/// releases every copy, so a finished writer never blocks the next one.
+struct WriterLock(OwnedFd);
+
+impl Drop for WriterLock {
+    #[implements("FR-089-AC-3")]
+    fn drop(&mut self) {
+        let _ = fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+fn lock(parent: &OwnedFd) -> Result<WriterLock, ExportError> {
     let fd = match existing_file(parent, LOCK, OFlags::RDWR, true) {
         Ok(Some(fd)) => fd,
         Ok(None) => match create_file(parent, LOCK) {
@@ -241,7 +254,7 @@ fn lock(parent: &OwnedFd) -> Result<OwnedFd, ExportError> {
             ExportError::Unavailable
         }
     })?;
-    Ok(fd)
+    Ok(WriterLock(fd))
 }
 
 #[cfg(test)]
@@ -280,6 +293,22 @@ mod tests {
 
     #[test]
     #[trace("FR-089-AC-3")]
+    fn a_finished_writer_releases_copies_of_its_lock() -> std::io::Result<()> {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let directory = root(&temporary.path().canonicalize()?, false)?;
+        let first = lock(&directory).expect("first writer");
+        let inherited = first.0.try_clone()?;
+        assert!(matches!(lock(&directory), Err(ExportError::Busy)));
+        drop(first);
+        assert!(lock(&directory).is_ok());
+        drop(inherited);
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-089-AC-3")]
     fn contending_and_failed_writers_preserve_the_published_snapshot() -> std::io::Result<()> {
         let temporary = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
@@ -287,7 +316,7 @@ mod tests {
         let root = temporary.path().canonicalize()?.join("ix");
         let sink = LocalExporter::new(
             root.clone(),
-            Window(Instant::now() + Duration::from_secs(5)),
+            Window::until(Instant::now() + Duration::from_secs(5)),
         );
         sink.export(&observation(Operation::Config))
             .expect("initial event");

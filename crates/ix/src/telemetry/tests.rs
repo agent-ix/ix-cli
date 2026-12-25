@@ -12,6 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -155,6 +156,44 @@ fn withdrawal_before_admission_discards_the_event() -> io::Result<()> {
 }
 
 #[test]
+#[trace("FR-088-AC-1", "FR-089-AC-1")]
+fn routes_map_to_their_registered_operations() {
+    let command = crate::routes::command();
+    let index = ["marketplace", "index", "in", "--output-dir", "out"];
+    for (words, operation) in [
+        (&["secrets", "age", "import"][..], Some(Operation::Secrets)),
+        (
+            &["marketplace", "add", "owner/repo"],
+            Some(Operation::MarketplaceSources),
+        ),
+        (
+            &["marketplace", "remove", "source"],
+            Some(Operation::MarketplaceSources),
+        ),
+        (&index, Some(Operation::MarketplaceIndex)),
+        (
+            &["search", "--refresh"],
+            Some(Operation::MarketplaceRefresh),
+        ),
+        (&["marketplace", "refresh", "--offline"], None),
+        (&["update"], None),
+        (&["doctor"], None),
+        (&["local", "status"], None),
+    ] {
+        let matches = command
+            .clone()
+            .try_get_matches_from(["ix"].iter().chain(words))
+            .expect("built-in route");
+        let selected = crate::dispatch::select(&command, &matches, || {
+            unreachable!("a built-in route reads no module registry")
+        })
+        .ok()
+        .expect("selected route");
+        assert_eq!(selected.telemetry_operation(), operation, "{words:?}");
+    }
+}
+
+#[test]
 #[trace("FR-089-AC-2", "FR-047-AC-6", "FR-051-AC-5")]
 fn failed_export_preserves_the_final_diagnostic_and_command_streams() {
     let none = |_: &str| None;
@@ -191,7 +230,7 @@ fn failed_export_preserves_the_final_diagnostic_and_command_streams() {
 #[trace("FR-089-AC-5")]
 fn deadline_is_one_monotonic_budget() {
     let started = Instant::now();
-    let window = Window(started);
+    let window = Window::opening_at(started);
     assert_eq!(window.remaining_at(started), DELIVERY_BUDGET);
     assert_eq!(
         window.remaining_at(started + Duration::from_millis(49)),
@@ -208,7 +247,121 @@ fn deadline_is_one_monotonic_budget() {
     let past = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .expect("monotonic instant");
-    assert_eq!(Window(past).check(), Err(ExportError::Expired));
+    assert_eq!(Window::opening_at(past).check(), Err(ExportError::Expired));
+}
+
+/// A window with ample time that expires after `checks` more steps begin.
+fn expiring_after(checks: usize) -> Window {
+    Window {
+        checks: Some(Arc::new(AtomicUsize::new(checks))),
+        ..ample_window()
+    }
+}
+
+fn ample_window() -> Window {
+    Window::until(Instant::now() + Duration::from_secs(10))
+}
+
+fn inherited_consent(name: &str) -> Option<OsString> {
+    (name == "IX_TELEMETRY").then(|| "true".into())
+}
+
+#[test]
+#[trace("FR-089-AC-5")]
+fn expiry_before_export_admission_prevents_initialization_and_delivery() {
+    // The window is checked before the consent read, the initialization and the export.
+    for (checks, initialized, delivered) in [(0, 0, 0), (1, 0, 0), (2, 1, 0), (3, 1, 1)] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (attempted, recorded) = (attempts.clone(), events.clone());
+        let telemetry = Telemetry {
+            environment: &inherited_consent,
+            factory: Factory::Injected(Arc::new(move |_| {
+                attempted.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Record(recorded.clone(), Ok(()))))
+            })),
+        };
+        let disposition = telemetry
+            .start(Operation::Config)
+            .expect("authorized")
+            .finish_within(&expiring_after(checks), ExitCode::SUCCESS);
+        assert_eq!(
+            disposition, None,
+            "the window expired after {checks} checks"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), initialized, "{checks}");
+        assert_eq!(
+            events.lock().expect("record lock").len(),
+            delivered,
+            "{checks}"
+        );
+    }
+}
+
+#[test]
+#[trace("FR-089-AC-3", "FR-089-AC-5")]
+fn expiry_before_publication_preserves_the_record() -> io::Result<()> {
+    let directory = protected_tempdir()?;
+    let root = directory.path().canonicalize()?.join("ix");
+    let record = root.join("telemetry/operation.json");
+    let event = |operation| {
+        ix_telemetry::Measurement::start(operation, ix_telemetry::Consent::Enabled)
+            .expect("consent")
+            .finish(ix_cli_kit::Outcome::Ok)
+            .admit(ix_telemetry::Consent::Enabled)
+            .expect("admitted fixture")
+    };
+    let publish = |operation, window| {
+        local::LocalExporter::new(root.clone(), window).export(&event(operation))
+    };
+    assert_eq!(
+        publish(Operation::Config, expiring_after(0)),
+        Err(ExportError::Expired)
+    );
+    assert!(!root.exists(), "an expired export opens no destination");
+
+    publish(Operation::Config, ample_window()).expect("initial event");
+    let previous = fs::read(&record)?;
+    // The window is checked before the destination, the stage and the rename.
+    for checks in 0..3 {
+        assert_eq!(
+            publish(Operation::Secrets, expiring_after(checks)),
+            Err(ExportError::Expired)
+        );
+        assert_eq!(fs::read(&record)?, previous, "{checks}");
+        assert!(!root.join("telemetry/operation.pending").exists());
+    }
+    publish(Operation::Secrets, expiring_after(3)).expect("live through publication");
+    assert_ne!(fs::read(&record)?, previous);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-089-AC-5", "FR-051-AC-5")]
+fn reported_failure_returns_before_the_budget_is_spent() {
+    let initialization: InjectedExporter = Arc::new(|_| Err(ExportError::Unavailable));
+    let delivery: InjectedExporter = Arc::new(|_| {
+        Ok(Box::new(Record(
+            Arc::default(),
+            Err(ExportError::WriteFailed),
+        )))
+    });
+    for (factory, failure) in [
+        (initialization, ExportError::Unavailable),
+        (delivery, ExportError::WriteFailed),
+    ] {
+        let telemetry = Telemetry {
+            environment: &inherited_consent,
+            factory: Factory::Injected(factory),
+        };
+        let window = ample_window();
+        let disposition = telemetry
+            .start(Operation::Config)
+            .expect("authorized")
+            .finish_within(&window, ExitCode::SUCCESS);
+        assert_eq!(disposition, Some(Err(failure)));
+        assert!(!window.remaining_at(Instant::now()).is_zero());
+    }
 }
 
 #[test]
@@ -276,7 +429,8 @@ fn worker_driver() {
         .finish(ix_cli_kit::Outcome::Ok)
         .admit(ix_telemetry::Consent::Enabled)
         .expect("admitted fixture");
-        let sink = local::LocalExporter::new(root, Window(Instant::now() + Duration::from_secs(5)));
+        let sink =
+            local::LocalExporter::new(root, Window::until(Instant::now() + Duration::from_secs(5)));
         let _ = sink.publish(&event, || {
             pause(&mark);
             Ok(())

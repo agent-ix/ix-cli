@@ -289,11 +289,14 @@ fn require_local_permissions(fd: impl AsFd, path: &Path) -> Result<(), SecretsEr
 /// Refuses a filesystem that hides how it resolves names, where flags cannot be read.
 #[implements("FR-080-AC-7", "FR-080-AC-10")]
 fn require_transparent_filesystem(directory: &Directory) -> Result<(), SecretsError> {
-    let filesystem = filesystem(directory, &directory.path)?;
+    transparent_admission(filesystem(directory, &directory.path)?, &directory.path)
+}
+
+fn transparent_admission(filesystem: Filesystem, path: &Path) -> Result<(), SecretsError> {
     if filesystem.reports_name_resolution() {
         Ok(())
     } else {
-        Err(unavailable(filesystem, &directory.path))
+        Err(unavailable(filesystem, path))
     }
 }
 
@@ -467,7 +470,7 @@ mod tests {
 
     use ix_trace_rs::trace;
 
-    use super::{Code, Errno, Filesystem, case_admission, case_variant};
+    use super::{Code, Errno, Filesystem, case_admission, case_variant, transparent_admission};
 
     #[test]
     #[trace("FR-080-AC-7", "FR-080-AC-8", "FR-080-AC-10")]
@@ -489,6 +492,24 @@ mod tests {
         assert_eq!(folded.code(), Code::AgeAlias);
         assert_eq!(folded.path(), Some(path));
         assert!(case_admission(Filesystem::TMPFS, path, Ok(true)).is_ok());
+    }
+
+    #[test]
+    #[trace("FR-080-AC-7", "FR-080-AC-10")]
+    fn search_only_directories_refuse_opaque_filesystems() {
+        let path = Path::new("/synthetic/search-only");
+        for (filesystem, name) in [
+            (Filesystem::XFS, "xfs"),
+            (Filesystem::OVERLAYFS, "overlayfs"),
+        ] {
+            let error = transparent_admission(filesystem, path).expect_err("opaque filesystem");
+            assert_eq!(error.code(), Code::AgeUnavailable);
+            assert_eq!(error.path(), Some(path));
+            assert_eq!(error.filesystem(), Some(name));
+        }
+        for filesystem in [Filesystem::EXT, Filesystem::TMPFS] {
+            assert!(transparent_admission(filesystem, path).is_ok());
+        }
     }
 
     #[test]
