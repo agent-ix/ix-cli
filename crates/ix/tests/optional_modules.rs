@@ -542,7 +542,7 @@ fn only_login_routes_receive_the_login_settings() {
         ("other", "other"),
     ];
     for name in ["auth", "flow", "other"] {
-        let commands: String = routes
+        let commands: Vec<_> = routes
             .iter()
             .filter(|(_, module)| *module == name)
             .map(|(root, _)| {
@@ -558,6 +558,7 @@ fn only_login_routes_receive_the_login_settings() {
                 )
             })
             .collect();
+        let commands = commands.concat();
         let manifest = format!(
             r#"
             manifest_version = 1

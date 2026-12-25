@@ -38,6 +38,11 @@ external tools. See [docs/update.md](docs/update.md).
 `ix login`, `ix logout`, `ix whoami` and `ix flow` are optional modules. See
 [docs/optional-modules.md](docs/optional-modules.md).
 
+## Module recovery
+
+`ix modules repair` recovers an interrupted module operation and a lost trust lock.
+See [docs/module-recovery.md](docs/module-recovery.md).
+
 ## Telemetry
 
 `ix` records nothing about your commands unless you turn telemetry on. The
