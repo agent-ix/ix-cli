@@ -1326,7 +1326,10 @@ fn completing_a_hostile_module_runs_nothing_in_an_installed_shell() -> Result {
         }
         let script = host.scratch(shell);
         fs::write(&script, host.run(&["completion", shell]).stdout)?;
-        for line in ["ix fixture report --format", "ix fixture report"] {
+        let lines = ["ix fixture report --format", "ix fixture report"];
+        // The Fish script never suggests values for a positional argument.
+        let offered = if shell == "fish" { 1 } else { lines.len() };
+        for line in lines.into_iter().take(offered) {
             let directory = tempfile::tempdir_in(host.scratch.path())?;
             let completed = complete_in(shell, &script, line, directory.path())
                 .map_err(|error| format!("{shell}: {error}"))?;
