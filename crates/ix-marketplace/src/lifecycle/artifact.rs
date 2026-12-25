@@ -16,7 +16,10 @@ use super::model::{
     ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, LifecycleCode,
     LifecycleError, Result, storage,
 };
-use crate::{ArtifactDigest, CatalogIndex, CatalogRelease, CatalogSource, SourceLocation};
+use crate::{
+    ArtifactDigest, ArtifactIdentity, CatalogIndex, CatalogRelease, CatalogSource, PackageLocation,
+    SourceLocation,
+};
 
 /// Materialization and package limits enforced before accepting a candidate.
 #[derive(Clone, Copy, Debug)]
@@ -53,12 +56,7 @@ impl<'a> LocalArtifacts<'a> {
 
     #[implements("FR-116-AC-2")]
     fn entry(&self, request: ArtifactRequest<'_>) -> Result<(PathBuf, CatalogRelease)> {
-        let missing = || {
-            LifecycleError::new(
-                LifecycleCode::ReleaseMetadataUnavailable,
-                "Exact release metadata is unavailable.",
-            )
-        };
+        let missing = metadata_missing;
         if *request.origin != ArtifactOrigin::Catalog {
             return Err(missing());
         }
@@ -67,7 +65,8 @@ impl<'a> LocalArtifacts<'a> {
             .sources
             .iter()
             .find(|item| {
-                item.id() == &identity.source && item.publisher() == &identity.module.publisher
+                item.id() == &identity.source
+                    && item.publisher().as_str() == identity.module.publisher()
             })
             .ok_or_else(missing)?;
         let SourceLocation::Local { path } = source.location() else {
@@ -87,20 +86,7 @@ impl<'a> LocalArtifacts<'a> {
         if index.publisher() != source.publisher() {
             return Err(missing());
         }
-        let release = index
-            .entries()
-            .iter()
-            .find(|entry| {
-                entry.name() == &identity.module.name && entry.version() == &identity.version
-            })
-            .and_then(crate::CatalogEntry::release)
-            .filter(|release| {
-                release.artifacts.iter().any(|artifact| {
-                    artifact.platform == identity.platform && artifact.digest == identity.digest
-                })
-            })
-            .ok_or_else(missing)?;
-        Ok((directory, release.clone()))
+        Ok((directory, release_for(&index, identity)?))
     }
 }
 
@@ -115,26 +101,64 @@ impl ArtifactProvider for LocalArtifacts<'_> {
 
     #[implements("FR-116-AC-2", "FR-116-AC-3")]
     fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
-        let missing = || match access {
-            ArtifactAccess::Offline => LifecycleError::new(
-                LifecycleCode::OfflineArtifactMissing,
-                "The locked package is unavailable offline.",
-            ),
-            ArtifactAccess::Online => LifecycleError::new(
-                LifecycleCode::ArtifactUnavailable,
-                "The locked package is unavailable.",
-            ),
-        };
+        let missing = || artifact_missing(access);
         let (directory, release) = self.entry(request).map_err(|_| missing())?;
-        let locator = release
-            .artifacts
-            .iter()
-            .find(|artifact| artifact.platform == request.identity.platform)
-            .and_then(|artifact| artifact.location.as_ref())
-            .ok_or_else(missing)?;
+        let locator = package_locator(&release, request.identity).ok_or_else(missing)?;
         let file = contained_file(&directory, locator.as_str()).map_err(|_| missing())?;
         Ok(Box::new(file))
     }
+}
+
+pub(super) fn metadata_missing() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::ReleaseMetadataUnavailable,
+        "Exact release metadata is unavailable.",
+    )
+}
+
+pub(super) fn artifact_missing(access: ArtifactAccess) -> LifecycleError {
+    match access {
+        ArtifactAccess::Offline => LifecycleError::new(
+            LifecycleCode::OfflineArtifactMissing,
+            "The locked package is unavailable offline.",
+        ),
+        ArtifactAccess::Online => LifecycleError::new(
+            LifecycleCode::ArtifactUnavailable,
+            "The locked package is unavailable.",
+        ),
+    }
+}
+
+/// Finds the release that declares every field of the locked identity.
+pub(super) fn release_for(
+    index: &CatalogIndex,
+    identity: &ArtifactIdentity,
+) -> Result<CatalogRelease> {
+    index
+        .entries()
+        .iter()
+        .find(|entry| {
+            entry.name().as_str() == identity.module.name() && entry.version() == &identity.version
+        })
+        .and_then(crate::CatalogEntry::release)
+        .filter(|release| {
+            release.artifacts.iter().any(|artifact| {
+                artifact.platform == identity.platform && artifact.digest == identity.digest
+            })
+        })
+        .cloned()
+        .ok_or_else(metadata_missing)
+}
+
+pub(super) fn package_locator<'a>(
+    release: &'a CatalogRelease,
+    identity: &ArtifactIdentity,
+) -> Option<&'a PackageLocation> {
+    release
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.platform == identity.platform)
+        .and_then(|artifact| artifact.location.as_ref())
 }
 
 #[cfg(unix)]

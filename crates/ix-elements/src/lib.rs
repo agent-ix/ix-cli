@@ -25,7 +25,7 @@ pub use builtin::{
     BuiltinRepository, ELEMENT_TOPIC, ElementType, IX_MODULE, IX_MODULE_DESCRIPTION,
     element_repository, module_repository,
 };
-pub use contribution::{SelectedContribution, element_selector};
+pub use contribution::{ElementSelector, SelectedContribution, element_selector};
 pub use discovery::{ElementCache, ElementDiscovery, ElementEntry, RepositoryListing, TapElements};
 pub use error::{ContributionError, ElementError, ElementErrorCode};
 pub use github::{GitHub, GitHubToken};

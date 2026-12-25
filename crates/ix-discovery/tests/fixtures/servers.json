@@ -20,13 +20,14 @@
     {
       "name": "toolkit",
       "version": "2.0.0+build",
-      "contributions": ["command", "server"],
+      "contributions": ["command", "server", "element"],
       "release": {
         "artifacts": [{"platform": "linux/x86_64", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}],
         "dependencies": [],
         "contributions": [
           {"key": {"kind": "server", "name": "server"}, "members": []},
-          {"key": {"kind": "command", "name": "server-command"}, "members": []}
+          {"key": {"kind": "command", "name": "server-command"}, "members": []},
+          {"key": {"kind": "element", "name": "starter"}, "members": []}
         ]
       }
     }

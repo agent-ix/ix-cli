@@ -3,7 +3,7 @@
 
 //! Native config handlers using the shared namespace store (FR-077).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,19 +25,24 @@ const NAMESPACES: [Namespace; 3] = [CORE, LOCAL, UPDATE];
 
 /// Resolve shared IX roots only for routes that consume them.
 pub(crate) fn invocation_roots(args: &ArgMatches) -> Result<ConfigRoots, HostError> {
+    resolve_roots(
+        args.get_one::<OsString>("config-root")
+            .map(OsString::as_os_str),
+        args.get_flag("no-project-config"),
+    )
+}
+
+/// Resolve shared IX roots from the options that select them.
+pub(crate) fn resolve_roots(
+    config_root: Option<&OsStr>,
+    no_project: bool,
+) -> Result<ConfigRoots, HostError> {
     let cwd = std::env::current_dir().map_err(|source| ConfigError::Io {
         operation: "resolve the working directory for",
         path: PathBuf::from("."),
         source,
     })?;
-    ConfigRoots::resolve(
-        &cwd,
-        args.get_one::<OsString>("config-root")
-            .map(OsString::as_os_str),
-        args.get_flag("no-project-config"),
-        &process_env,
-    )
-    .map_err(HostError::from)
+    ConfigRoots::resolve(&cwd, config_root, no_project, &process_env).map_err(HostError::from)
 }
 
 pub(crate) fn process_env(name: &str) -> Option<OsString> {

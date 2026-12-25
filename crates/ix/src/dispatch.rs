@@ -13,7 +13,10 @@ use clap::{ArgMatches, Command};
 use clap_complete::Shell;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::write_result;
+use ix_marketplace::NativeFetcher;
 use ix_marketplace::execution::{ModuleRegistry, Supervision};
+use ix_marketplace::lifecycle::InstalledModules;
+use ix_module::protocol::BrokerFailure;
 use ix_trace_rs::implements;
 use ix_ui::{Renderer, TerminalSession};
 use serde::{Deserialize, Serialize};
@@ -61,26 +64,49 @@ pub(crate) trait Providers {
     }
 }
 
-pub(crate) struct BaseDistribution {
-    catalog_fetcher: fn() -> ix_marketplace::NativeFetcher<'static>,
+pub(crate) struct BaseDistribution<'a> {
+    args: &'a [OsString],
+    installed: OnceCell<InstalledModules>,
+    catalog_fetcher: fn() -> NativeFetcher<'static>,
 }
 
-impl BaseDistribution {
-    pub(crate) const fn new() -> Self {
+impl<'a> BaseDistribution<'a> {
+    pub(crate) const fn new(args: &'a [OsString]) -> Self {
         Self {
-            catalog_fetcher: ix_marketplace::NativeFetcher::new,
+            args,
+            installed: OnceCell::new(),
+            catalog_fetcher: NativeFetcher::new,
         }
     }
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) const fn with_catalog_fixture(
-        catalog_fetcher: fn() -> ix_marketplace::NativeFetcher<'static>,
+        args: &'a [OsString],
+        catalog_fetcher: fn() -> NativeFetcher<'static>,
     ) -> Self {
-        Self { catalog_fetcher }
+        Self {
+            args,
+            installed: OnceCell::new(),
+            catalog_fetcher,
+        }
     }
 }
 
-impl Providers for BaseDistribution {
+impl Providers for BaseDistribution<'_> {
+    #[implements("FR-131-AC-1", "FR-131-AC-4")]
+    fn modules(&self) -> ModuleRegistry<'_> {
+        let installed = self
+            .installed
+            .get_or_init(|| crate::installed::compose(self.args));
+        let mut registry = ModuleRegistry::new(routes::reserved_roots());
+        if installed.register(&mut registry).is_err() {
+            // Publication admits no conflicting owners, so the records disagree.
+            registry = ModuleRegistry::new(routes::reserved_roots());
+            registry.mark_unavailable(BrokerFailure::StateInvalid);
+        }
+        registry
+    }
+
     #[implements(
         "FR-072-AC-4",
         "FR-073-AC-5",
@@ -116,8 +142,8 @@ impl Providers for BaseDistribution {
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
             ["module", action] => crate::authoring::run(action, args, self, output),
-            ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
-                crate::lifecycle::run(&route.0, args, output)
+            path if crate::lifecycle::selected(path) => {
+                crate::lifecycle::run(path, args, self.catalog_fetcher, output)
             }
             path => {
                 let selected = marketplace::Route::from_path(path)

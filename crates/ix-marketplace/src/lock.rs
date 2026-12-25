@@ -10,7 +10,7 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::index::encode;
-use crate::release::canonicalize_contributions;
+use crate::release::{canonicalize_contributions, declares};
 use crate::storage::{open_regular, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogError, CatalogErrorCode, ContributionDeclaration, ModuleId,
@@ -299,8 +299,7 @@ impl LockDocument {
         }
         for artifact in &mut self.artifacts {
             artifact.dependencies.sort_unstable();
-            if !artifact.artifact.module.fits_storage_namespace()
-                || artifact.artifact.platform != self.platform
+            if artifact.artifact.platform != self.platform
                 || duplicates(&artifact.dependencies)
                 || !canonicalize_contributions(&mut artifact.contributions)
             {
@@ -353,17 +352,14 @@ fn validate_members(
     {
         let local = member.module == entry.artifact.module;
         let included = local || entry.dependencies.binary_search(&member.module).is_ok();
-        let declared = artifacts.get(&member.module).is_some_and(|target| {
-            target
-                .contributions
-                .binary_search_by(|item| item.key.cmp(&member.key))
-                .is_ok()
-        });
+        let declared = artifacts
+            .get(&member.module)
+            .is_some_and(|target| declares(&target.contributions, member));
         if !included || !declared {
             return Err(
                 lock_invalid("resolution lock contribution member does not resolve")
                     .with_context("module", member.module.to_string())
-                    .with_context("contribution", member.key.name.as_str()),
+                    .with_context("contribution", member.name.as_str()),
             );
         }
     }

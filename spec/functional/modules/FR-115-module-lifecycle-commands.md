@@ -47,6 +47,11 @@ request without matching host-issued approval returns `approval_required`.
 If the selected generation changes before publication, then the host shall
 return `scope_changed` without accepting an approval for the stale plan.
 
+The plan also marks each artifact that approval would newly trust under
+[operator authority](./FR-133-manage-operator-authority.md). A supplied lock
+is read from a file in the lock contract of the selected scope. A module
+request is resolved from configured catalogs.
+
 The commands shall report the committed phase using the host's result and
 diagnostic contract. Durable receipt publication followed by a failed
 activation identifies the installed receipts and the activation failure.

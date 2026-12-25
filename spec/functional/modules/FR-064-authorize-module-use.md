@@ -52,6 +52,10 @@ persisted trust authorization set against the current persisted trust
 policy. A missing or revoked authorization makes that activation
 ineligible, including when it belongs to a dependency.
 
+The [authority record](./FR-130-persist-operator-authority.md) persists trust
+decisions and grants. [Installed dispatch](./FR-131-dispatch-installed-modules.md)
+applies the lease to every module command.
+
 When the operator restores artifact trust, the trust store shall issue
 a new authorization ID and preserve the invalidation of the old ID.
 Previously committed activations keep their

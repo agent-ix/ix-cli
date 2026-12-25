@@ -22,6 +22,10 @@ from static discovery to receipt verification, activation, recovery and use.
 - [FR-117 Bind admitted contributions to the exact lock](./FR-117-admit-locked-contributions.md)
 - [FR-118 Freeze local module links before approval](./FR-118-freeze-linked-artifacts.md)
 - [FR-119 List scoped module receipts](./FR-119-list-scoped-module-receipts.md)
+- [FR-130 Persist operator trust and operation grants](./FR-130-persist-operator-authority.md)
+- [FR-131 Dispatch commands from installed receipts](./FR-131-dispatch-installed-modules.md)
+- [FR-132 Require declared module configuration and secrets](./FR-132-require-declared-module-inputs.md)
+- [FR-133 Manage module trust and operation grants](./FR-133-manage-operator-authority.md)
 
 ## Verification
 

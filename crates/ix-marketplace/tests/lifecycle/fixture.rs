@@ -6,11 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 
+use ix_marketplace::execution::OperationGrant;
 use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, ContributionBinding, FailurePoint,
@@ -19,9 +21,10 @@ use ix_marketplace::lifecycle::{
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogRelease, CatalogSource,
-    ContributionDeclaration, ContributionName, InstallScope, Marketplace, ModuleName,
-    ModuleRequest, NativeFetcher, ResolutionLock, ResolutionRequest, SearchMode, TargetPlatform,
+    ContributionDeclaration, InstallScope, Marketplace, ModuleName, ModuleRequest, NativeFetcher,
+    ResolutionLock, ResolutionRequest, SearchMode, TargetPlatform,
 };
+use ix_module::protocol::{Operation, OperationName};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,7 +42,7 @@ pub(super) struct Fixture {
     pub(super) catalog: Catalog,
     pub(super) trust: Trust,
     pub(super) admission: FixtureAdmission,
-    pub(super) reservations: BTreeSet<ContributionName>,
+    pub(super) reservations: BTreeSet<String>,
 }
 
 impl Fixture {
@@ -222,7 +225,7 @@ impl Catalog {
         &'a self,
         trust: &'a Trust,
         admission: &'a FixtureAdmission,
-        reservations: &'a BTreeSet<ContributionName>,
+        reservations: &'a BTreeSet<String>,
     ) -> Installer<'a, FixtureAdmission> {
         Installer::new(
             self.scope.clone(),
@@ -247,19 +250,19 @@ impl Catalog {
                 let dependencies: Vec<_> = if &package.name == root {
                     edges
                         .iter()
-                        .map(|name| json!({"publisher":"fixture","name":name}))
+                        .map(|name| json!(format!("fixture/{name}")))
                         .collect()
                 } else {
                     Vec::new()
                 };
                 json!({"artifact":{
-                "source":"fixture", "module":{"publisher":"fixture","name":package.name},
+                "source":"fixture", "module":format!("fixture/{}", package.name),
                 "version":package.version,"platform":"linux/x86_64","digest":package.digest,
             }, "dependencies":dependencies,"contributions":package.manifest.contributions})
             })
             .collect();
         let document = json!({"schema_version":1,"scope":self.scope,"platform":"linux/x86_64",
-            "roots":[{"publisher":"fixture","name":root}],"artifacts":artifacts});
+            "roots":[format!("fixture/{root}")],"artifacts":artifacts});
         ResolutionLock::decode(document.to_string().as_bytes(), &self.scope).unwrap()
     }
 }
@@ -363,8 +366,11 @@ impl Manifest {
     }
 
     pub(super) fn profile(owner: &str) -> Self {
-        serde_json::from_value(json!({"contributions":[{"key":{"kind":"profile","name":"development"},
-            "members":[{"module":{"publisher":"fixture","name":owner},"key":{"kind":"command","name":owner}}]}]})).unwrap()
+        serde_json::from_value(
+            json!({"contributions":[{"key":{"kind":"profile","name":"development"},
+            "members":[{"module":format!("fixture/{owner}"),"kind":"command","name":owner}]}]}),
+        )
+        .unwrap()
     }
 }
 
@@ -416,7 +422,7 @@ struct TrustState {
     denied_directories: BTreeSet<PathBuf>,
     catalog: BTreeMap<String, Option<TrustId>>,
     provenance: Option<(String, String)>,
-    grants: Vec<(String, ContributionBinding, String)>,
+    grants: Vec<(String, ContributionBinding, Operation)>,
 }
 
 impl Trust {
@@ -446,7 +452,7 @@ impl Trust {
         self.0.write().unwrap().grants.push((
             grant.to_owned(),
             binding.clone(),
-            operation.to_owned(),
+            self::operation(operation),
         ));
     }
 
@@ -468,21 +474,27 @@ impl Authority for Trust {
 struct TrustRead<'a>(RwLockReadGuard<'a, TrustState>);
 
 impl AuthorityRead for TrustRead<'_> {
-    fn broker(
+    fn grant(
         &self,
         binding: &ContributionBinding,
-        grant: &str,
-        operation: &str,
-    ) -> Result<(), LifecycleError> {
-        let granted = self.0.grants.iter().any(|(name, bound, allowed)| {
-            name == grant && bound == binding && allowed == operation
-        });
-        granted.then_some(()).ok_or_else(|| {
-            LifecycleError::new(
-                LifecycleCode::CapabilityDenied,
-                "Synthetic grant does not match.",
-            )
-        })
+        _command: &[String],
+        operation: &Operation,
+    ) -> Result<OperationGrant, LifecycleError> {
+        self.0
+            .grants
+            .iter()
+            .find(|(_, bound, allowed)| bound == binding && allowed == operation)
+            .map(|(_, _, allowed)| OperationGrant {
+                operation: allowed.clone(),
+                audience: "https://catalog.example".to_owned(),
+                secret: None,
+            })
+            .ok_or_else(|| {
+                LifecycleError::new(
+                    LifecycleCode::CapabilityDenied,
+                    "Synthetic grant does not match.",
+                )
+            })
     }
 
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId, LifecycleError> {
@@ -495,7 +507,7 @@ impl AuthorityRead for TrustRead<'_> {
                     .as_ref()
                     .is_some_and(|(source, publisher)| {
                         identity.source.as_str() != source
-                            || identity.module.publisher.as_str() != publisher
+                            || identity.module.publisher() != publisher
                     }) =>
             {
                 Err(LifecycleError::new(
@@ -506,7 +518,7 @@ impl AuthorityRead for TrustRead<'_> {
             ArtifactOrigin::Catalog => self
                 .0
                 .catalog
-                .get(request.identity.module.name.as_str())
+                .get(request.identity.module.name())
                 .copied()
                 .unwrap_or(Some(TrustId(1)))
                 .ok_or_else(|| {
@@ -525,6 +537,14 @@ impl AuthorityRead for TrustRead<'_> {
     }
 }
 
+/// Version 1 of a synthetic operation.
+pub(super) fn operation(name: &str) -> Operation {
+    Operation {
+        name: OperationName::try_new(name).unwrap(),
+        version: NonZeroU32::MIN,
+    }
+}
+
 pub(super) struct Fault(pub(super) FailurePoint);
 
 impl LifecycleControl for Fault {
@@ -537,8 +557,8 @@ impl LifecycleControl for Fault {
     }
 }
 
-pub(super) fn add(
-    installer: &Installer<'_, FixtureAdmission>,
+pub(super) fn add<A: Admission>(
+    installer: &Installer<'_, A>,
     lock: ResolutionLock,
     activate: bool,
     control: &dyn LifecycleControl,
@@ -615,13 +635,20 @@ pub(super) fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 fn archive(manifest: &Manifest, symlink: bool) -> Vec<u8> {
+    archive_of(
+        "manifest.json",
+        &serde_json::to_vec(manifest).unwrap(),
+        symlink,
+    )
+}
+
+/// A package that holds one manifest file and the recording entrypoint.
+pub(super) fn archive_of(file: &str, bytes: &[u8], symlink: bool) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
-    let bytes = serde_json::to_vec(manifest).unwrap();
     let mut header = tar::Header::new_ustar();
     header.set_size(u64::try_from(bytes.len()).unwrap());
     header.set_mode(0o400);
-    tar.append_data(&mut header, "manifest.json", bytes.as_slice())
-        .unwrap();
+    tar.append_data(&mut header, file, bytes).unwrap();
     let script = entrypoint();
     let mut header = tar::Header::new_ustar();
     header.set_size(u64::try_from(script.len()).unwrap());
@@ -637,8 +664,8 @@ fn archive(manifest: &Manifest, symlink: bool) -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
-pub(super) fn receipt_action(
-    installer: &Installer<'_, FixtureAdmission>,
+pub(super) fn receipt_action<A: Admission>(
+    installer: &Installer<'_, A>,
     action: ReceiptAction,
     ids: &[ReceiptId],
 ) -> Result<Publication, LifecycleError> {

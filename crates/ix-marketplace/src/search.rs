@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use ix_module::manifest::ContributionKind as Offered;
 use ix_trace_rs::implements;
 use semver::Version;
 use serde::Serialize;
@@ -267,7 +268,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
         &self,
         request: SearchRequest<'_>,
     ) -> Result<ContributionSearchReport, CatalogError> {
-        self.search_offers(ContributionKind::Server, request)
+        self.search_offers(Offered::Server, request)
     }
 
     /// Lists named element offers without reading any artifact or activation state.
@@ -282,15 +283,16 @@ impl<F: CatalogFetcher> Marketplace<F> {
         &self,
         request: SearchRequest<'_>,
     ) -> Result<ContributionSearchReport, CatalogError> {
-        self.search_offers(ContributionKind::Element, request)
+        self.search_offers(Offered::Element, request)
     }
 
     /// Lists the named offers of one contribution kind.
     fn search_offers(
         &self,
-        kind: ContributionKind,
+        offered: Offered,
         request: SearchRequest<'_>,
     ) -> Result<ContributionSearchReport, CatalogError> {
+        let kind = ContributionKind::from(offered);
         let mut offers = Vec::new();
         let query = request.query.map(str::to_ascii_lowercase);
         let failures = self.visit_sources(request, |source, snapshot, origin| {
@@ -299,9 +301,9 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 let Some(release) = entry.release() else {
                     continue;
                 };
-                let module = ModuleId {
-                    publisher: publisher.clone(),
-                    name: entry.name().clone(),
+                let Ok(module) = ModuleId::try_new(publisher.as_str(), entry.name().as_str())
+                else {
+                    continue;
                 };
                 for declaration in &release.contributions {
                     if declaration.key.kind != kind
@@ -316,7 +318,8 @@ impl<F: CatalogFetcher> Marketplace<F> {
                         source: source.id().clone(),
                         contribution: ContributionRef {
                             module: module.clone(),
-                            key: declaration.key.clone(),
+                            kind: offered,
+                            name: declaration.key.name.as_str().to_owned(),
                         },
                         version: entry.version().clone(),
                         origin,
