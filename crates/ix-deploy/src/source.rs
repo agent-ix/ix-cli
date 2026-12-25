@@ -12,7 +12,9 @@ use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
+use crate::constraint::satisfies;
 use crate::error::{conflict, invalid, unavailable};
+use crate::makefile::source_build;
 use crate::plan::{SourceBuild, add_part};
 use crate::values::{MAX_INPUT, read_bounded};
 use crate::{DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, Values, read_values};
@@ -321,6 +323,7 @@ fn optional(path: &Path) -> Result<Option<Vec<u8>>, DeployError> {
 }
 
 /// Refuse a dependency set that Helm could read from outside the admitted remotes.
+#[implements("FR-106-AC-5")]
 pub(crate) fn check_repositories(chart: &Path) -> Result<(), DeployError> {
     for dependency in chart_metadata(chart)?.dependencies {
         let host = ["https://", "oci://"]
@@ -376,31 +379,48 @@ fn effective_namespace(
     Namespace::try_new(declared).map_err(|_| invalid("Invalid chart namespace."))
 }
 
+/// Whether a declared dependency has neither a vendored directory nor a matching package.
 fn needs_dependencies(chart: &Path, metadata: &ChartMetadata) -> Result<bool, DeployError> {
-    for dep in &metadata.dependencies {
-        ReleaseName::try_new(&dep.name)?;
-        let charts = checked(chart, Path::new("charts"))?;
-        let directory = checked(&charts, Path::new(&dep.name))?;
-        if directory.is_dir() {
-            continue;
-        }
-        if dep.version.is_empty()
-            || !dep
-                .version
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b".+-_".contains(&byte))
-        {
-            return Ok(true);
-        }
-        let package = checked(
-            &charts,
-            Path::new(&format!("{}-{}.tgz", dep.name, dep.version)),
-        )?;
-        if !package.is_file() {
+    if metadata.dependencies.is_empty() {
+        return Ok(false);
+    }
+    let charts = checked(chart, Path::new("charts"))?;
+    let bundled = packaged_charts(&charts)?;
+    for dependency in &metadata.dependencies {
+        ReleaseName::try_new(&dependency.name)?;
+        let packaged = bundled.iter().any(|(name, version)| {
+            *name == dependency.name && satisfies(&dependency.version, version)
+        });
+        if !packaged && !checked(&charts, Path::new(&dependency.name))?.is_dir() {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Name and version that each packaged dependency declares for itself.
+fn packaged_charts(charts: &Path) -> Result<Vec<(String, String)>, DeployError> {
+    let failure = || invalid("The packaged chart dependencies are unreadable.");
+    let mut packages = Vec::new();
+    if !charts.is_dir() {
+        return Ok(packages);
+    }
+    for entry in fs::read_dir(charts).map_err(|_| failure())? {
+        let path = entry.map_err(|_| failure())?.path();
+        if path.extension().is_some_and(|kind| kind == "tgz") {
+            packages.push(crate::image::packaged_chart(&read_bounded(&path)?)?);
+        }
+    }
+    Ok(packages)
+}
+
+/// Lock content without the time at which Helm generated it.
+fn lock_identity(bytes: &[u8]) -> Result<Vec<u8>, DeployError> {
+    let failure = || invalid("Malformed source Chart.lock.");
+    let mut lock: BTreeMap<String, serde_json::Value> =
+        yaml_serde::from_slice(bytes).map_err(|_| failure())?;
+    lock.remove("generated");
+    serde_json::to_vec(&lock).map_err(|_| failure())
 }
 
 fn required_values(path: &Path) -> Result<Values, DeployError> {
@@ -423,57 +443,6 @@ fn app_overlay(app: &Path, profile: &str) -> Result<Values, DeployError> {
         }
     }
     required_values(&checked(app, Path::new("values.yaml"))?)
-}
-
-/// Classify the build and load pair of one captured Makefile.
-#[implements("FR-106-AC-3")]
-fn source_build(bytes: &[u8]) -> SourceBuild {
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return SourceBuild::None;
-    };
-    let declares = |target: &str| {
-        text.lines().any(|line| {
-            line.split_once(':')
-                .is_some_and(|(name, _)| name.trim_end() == target)
-        })
-    };
-    if !declares("build") || !declares("kind-load") {
-        return SourceBuild::None;
-    }
-    let mut commands = text
-        .lines()
-        .skip_while(|line| {
-            line.split_once(':')
-                .is_none_or(|(name, _)| name.trim_end() != "kind-load")
-        })
-        .skip(1)
-        .take_while(|line| line.starts_with('\t'))
-        .peekable();
-    if commands.peek().is_some() && commands.all(selects_bound_target) {
-        SourceBuild::Bound
-    } else {
-        SourceBuild::Unbound
-    }
-}
-
-/// Whether a recipe line is one `kind load` whose only cluster is the bound target.
-fn selects_bound_target(line: &str) -> bool {
-    const TARGET: &str = "$(IX_KIND_CLUSTER_NAME)";
-    let command = line.trim().trim_start_matches('@');
-    let words = command.split_whitespace().collect::<Vec<_>>();
-    matches!(
-        words.as_slice(),
-        ["kind", "load", "docker-image" | "image-archive", ..]
-    ) && !command.contains("$$")
-        && !command.contains(|c: char| ";|&<>`\\\"'#".contains(c))
-        && words
-            .iter()
-            .filter(|word| word.starts_with("--name") || word.starts_with("-n"))
-            .count()
-            == 1
-        && words
-            .windows(2)
-            .any(|pair| matches!(pair, ["--name", TARGET]))
 }
 
 fn checked(base: &Path, relative: &Path) -> Result<PathBuf, DeployError> {
@@ -551,7 +520,11 @@ impl Capture {
                     .ok_or_else(|| invalid("Source chart exceeds the staging byte limit."))?;
                 add_part(&mut self.digest, b"file");
                 add_part(&mut self.digest, text.as_bytes());
-                add_part(&mut self.digest, &bytes);
+                if text == "Chart.lock" {
+                    add_part(&mut self.digest, &lock_identity(&bytes)?);
+                } else {
+                    add_part(&mut self.digest, &bytes);
+                }
                 fs::write(&output_path, bytes)
                     .map_err(|_| unavailable("Cannot stage the source chart."))?;
             } else {

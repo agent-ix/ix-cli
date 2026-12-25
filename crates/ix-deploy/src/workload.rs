@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Observation-led workload restart and readiness (FR-106, FR-110 and FR-111).
+//! Observation-led workload restart and readiness (FR-106, FR-107, FR-110 and FR-111).
+
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use ix_trace_rs::implements;
 use serde::Serialize;
@@ -40,18 +45,20 @@ pub struct WorkloadObservation {
 }
 
 /// Exact target-bound workload operations for one committed revision.
-pub trait WorkloadRuntime {
+///
+/// Several watchers call this at once, each for a different workload.
+pub trait WorkloadRuntime: Sync {
     /// Observe one rendered workload.
     ///
     /// # Errors
     /// Fails when the exact workload cannot be read.
-    fn observe(&mut self, workload: &ObjectKey) -> Result<WorkloadObservation, DeployError>;
+    fn observe(&self, workload: &ObjectKey) -> Result<WorkloadObservation, DeployError>;
 
     /// Restart one rendered workload for the selected revision and image.
     ///
     /// # Errors
     /// Fails when the workload changed or completion was not confirmed.
-    fn restart(&mut self, workload: &ObjectKey) -> Result<(), DeployError>;
+    fn restart(&self, workload: &ObjectKey) -> Result<(), DeployError>;
 }
 
 /// Final state of one workload under a committed release.
@@ -80,25 +87,60 @@ pub struct WorkloadReport {
 /// Apply missing restarts, then observe every rendered workload.
 ///
 /// A completed restart is kept and an ambiguous one is never repeated. One
-/// workload's failure does not stop its siblings.
-#[implements("FR-106-AC-3", "FR-110-AC-3", "FR-110-AC-5", "FR-111-AC-2")]
+/// workload's failure does not stop its siblings. At most `watchers` workloads are
+/// observed at once.
+#[implements(
+    "FR-106-AC-3",
+    "FR-107-AC-1",
+    "FR-110-AC-3",
+    "FR-110-AC-5",
+    "FR-111-AC-2"
+)]
 pub fn reconcile_workloads(
-    runtime: &mut impl WorkloadRuntime,
+    runtime: &impl WorkloadRuntime,
     scope: &RenderScope,
     restart: bool,
+    watchers: NonZeroUsize,
 ) -> Vec<WorkloadReport> {
-    scope
-        .workloads()
-        .map(|(workload, child)| WorkloadReport {
-            workload: workload.clone(),
+    let workloads = scope.workloads().collect::<Vec<_>>();
+    let next = AtomicUsize::new(0);
+    let watch = || {
+        let mut states = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some((workload, _)) = workloads.get(index) else {
+                return states;
+            };
+            let state = reconcile(runtime, workload, restart);
+            states.push((index, state.unwrap_or(WorkloadState::Indeterminate)));
+        }
+    };
+    let states = thread::scope(|threads| {
+        let started = (0..watchers.get().min(workloads.len()))
+            .map(|_| threads.spawn(watch))
+            .collect::<Vec<_>>();
+        started
+            .into_iter()
+            .flat_map(|watcher| watcher.join().unwrap_or_default())
+            .collect::<BTreeMap<_, _>>()
+    });
+    workloads
+        .iter()
+        .enumerate()
+        .map(|(index, (workload, child))| WorkloadReport {
+            workload: (*workload).clone(),
             child: child.cloned(),
-            state: reconcile(runtime, workload, restart).unwrap_or(WorkloadState::Indeterminate),
+            // A watcher that ended early leaves its workload without evidence.
+            state: states
+                .get(&index)
+                .copied()
+                .unwrap_or(WorkloadState::Indeterminate),
         })
         .collect()
 }
 
 fn reconcile(
-    runtime: &mut impl WorkloadRuntime,
+    runtime: &impl WorkloadRuntime,
     workload: &ObjectKey,
     restart: bool,
 ) -> Result<WorkloadState, DeployError> {

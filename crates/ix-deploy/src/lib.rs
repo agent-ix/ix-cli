@@ -5,23 +5,25 @@
 
 #![forbid(unsafe_code)]
 
+mod constraint;
 mod credentials;
 mod effects;
 mod error;
 mod helm;
 mod image;
 mod local_image;
+mod makefile;
 mod plan;
 mod render;
 mod source;
 mod values;
 mod workload;
 
-pub use credentials::SecretContract;
+pub use credentials::{CredentialRequirement, SecretContract};
 pub use effects::{
     ConditionalApi, Effect, EffectKind, EffectOwner, EffectSet, ObjectKey, ObjectObservation,
-    ObjectVersion, SecretDestination, WritePrecondition, admit_effects, admit_secrets,
-    plan_helm_effects,
+    ObjectVersion, SecretDestination, SecretWrites, WritePrecondition, admit_effects,
+    admit_secrets, plan_helm_effects, plan_secret_writes,
 };
 pub use error::{DeployError, DeployErrorCode};
 pub use helm::{Helm, HelmUpgrade, PreviewMode};

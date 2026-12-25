@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ix_discovery::Namespace;
+use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use serde::Serialize;
 
@@ -200,14 +201,7 @@ pub fn plan_helm_effects(
     observed: &BTreeMap<ObjectKey, ObjectObservation>,
 ) -> Result<EffectSet, DeployError> {
     let owner = EffectOwner::Release(release.clone());
-    let current = |key: &ObjectKey| {
-        observed.get(key).ok_or_else(|| {
-            DeployError::new(
-                crate::DeployErrorCode::Indeterminate,
-                "A Helm object is missing its current observation.",
-            )
-        })
-    };
+    let current = |key: &ObjectKey| observation(observed, key);
     let create = |key: &ObjectKey| Effect {
         key: key.clone(),
         kind: EffectKind::Create,
@@ -279,6 +273,18 @@ pub fn plan_helm_effects(
     admit_effects(effects)
 }
 
+fn observation<'a>(
+    observed: &'a BTreeMap<ObjectKey, ObjectObservation>,
+    key: &ObjectKey,
+) -> Result<&'a ObjectObservation, DeployError> {
+    observed.get(key).ok_or_else(|| {
+        DeployError::new(
+            crate::DeployErrorCode::Indeterminate,
+            "A planned object is missing its current observation.",
+        )
+    })
+}
+
 /// API writes that the server applies only under the given precondition.
 pub trait ConditionalApi {
     /// Issue one admitted write.
@@ -291,6 +297,18 @@ pub trait ConditionalApi {
         kind: EffectKind,
         expected: &WritePrecondition,
         body: Option<&[u8]>,
+    ) -> Result<(), DeployError>;
+
+    /// Write only `values` into one managed Secret. The server keeps every other key.
+    ///
+    /// # Errors
+    /// Returns a conflict when the live object no longer satisfies the precondition.
+    fn write_secret(
+        &mut self,
+        key: &ObjectKey,
+        kind: EffectKind,
+        expected: &WritePrecondition,
+        values: &BTreeMap<String, SecretValue>,
     ) -> Result<(), DeployError>;
 }
 
@@ -429,6 +447,91 @@ pub struct SecretDestination {
     pub owner: EffectOwner,
     /// Declared key to non-secret source identity.
     pub keys: BTreeMap<String, String>,
+}
+
+/// Admitted conditional writes for managed Secrets, limited to their declared keys.
+pub struct SecretWrites {
+    effects: EffectSet,
+    keys: BTreeMap<ObjectKey, BTreeSet<String>>,
+}
+
+/// Turn admitted destinations into one conditional write for each Secret.
+///
+/// # Errors
+/// Refuses missing live evidence and an existing Secret with another or unknown owner.
+#[implements("FR-113-AC-4", "FR-113-AC-5")]
+pub fn plan_secret_writes(
+    destinations: Vec<SecretDestination>,
+    observed: &BTreeMap<ObjectKey, ObjectObservation>,
+) -> Result<SecretWrites, DeployError> {
+    let mut effects = Vec::new();
+    let mut keys = BTreeMap::new();
+    for destination in destinations {
+        let (kind, live_owner, precondition) = match observation(observed, &destination.key)? {
+            ObjectObservation::Absent => (EffectKind::Create, None, WritePrecondition::Absent),
+            ObjectObservation::Present { owner, version, .. } => (
+                EffectKind::Update,
+                owner.clone(),
+                WritePrecondition::Exact(version.clone()),
+            ),
+        };
+        effects.push(Effect {
+            key: destination.key.clone(),
+            kind,
+            owner: destination.owner,
+            live_owner,
+            precondition,
+            failed_hook: false,
+            content: None,
+        });
+        keys.insert(
+            destination.key,
+            destination.keys.into_keys().collect::<BTreeSet<_>>(),
+        );
+    }
+    Ok(SecretWrites {
+        effects: admit_effects(effects)?,
+        keys,
+    })
+}
+
+impl SecretWrites {
+    /// Write the changed keys of one admitted Secret under its observed precondition.
+    ///
+    /// Without a changed key this completes the Secret without a write.
+    ///
+    /// # Errors
+    /// Refuses another Secret or key without calling the API, or returns its conflict.
+    #[implements("FR-113-AC-5")]
+    pub fn dispatch(
+        &mut self,
+        api: &mut impl ConditionalApi,
+        key: &ObjectKey,
+        values: &BTreeMap<String, SecretValue>,
+    ) -> Result<(), DeployError> {
+        let refused = || conflict("The Secret write is outside its admitted keys.");
+        let admitted = self.keys.get(key).ok_or_else(refused)?;
+        if !values.keys().all(|name| admitted.contains(name)) {
+            return Err(refused());
+        }
+        let step = self
+            .effects
+            .0
+            .get(key)
+            .and_then(|permit| permit.steps.front())
+            .ok_or_else(refused)?;
+        let kind = step.kind;
+        if !values.is_empty() {
+            api.write_secret(key, kind, &step.expected, values)?;
+        }
+        self.effects.confirm(key, kind)
+    }
+
+    /// Whether every admitted Secret was completed.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.effects.is_complete()
+    }
 }
 
 /// Check planned managed Secret writers and shared registry credentials.

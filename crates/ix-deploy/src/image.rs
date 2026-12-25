@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use aws_lc_rs::digest::{SHA256, digest};
 use flate2::read::GzDecoder;
 use ix_discovery::{
-    Chart, ChartTag, DeployableOrigin, DeployableRole, DeploymentMetadata, Namespace, PinnedServer,
+    Chart, ChartArtifact, ChartTag, DeployableOrigin, DeployableRole, DeploymentMetadata,
+    Namespace, PinnedServer,
 };
 use ix_marketplace::{ArtifactDigest, ArtifactIdentity, ContributionRef};
 use ix_trace_rs::implements;
@@ -24,7 +25,6 @@ use crate::{
     ChildPreview, DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, RenderScope, Values,
 };
 
-const CHART_LAYER: &str = "application/vnd.cncf.helm.chart.content.v1.tar+gzip";
 const MAX_ENTRIES: usize = 2048;
 const MAX_UNPACKED: u64 = 32 * 1024 * 1024;
 
@@ -79,23 +79,9 @@ pub struct ImageOptions<'a> {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    schema_version: u8,
-    layers: Vec<Layer>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Layer {
-    media_type: String,
-    digest: ArtifactDigest,
-    size: u64,
-}
-
-#[derive(Deserialize)]
 struct Metadata {
     name: String,
+    version: Option<String>,
     #[serde(default)]
     dependencies: Vec<Subchart>,
 }
@@ -207,38 +193,20 @@ fn make_release(
     package: ImagePackage<'_>,
     options: &ImageOptions<'_>,
 ) -> Result<DesiredRelease, DeployError> {
-    let manifest_bytes = read_bounded(package.manifest)
-        .map_err(|_| unavailable("The pinned OCI chart manifest is unavailable locally."))?;
-    if !matches_digest(&manifest_bytes, &package.chart.pin.digest) {
-        return Err(conflict(
-            "The local OCI manifest does not match the selected chart pin.",
-        ));
-    }
-    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|_| invalid("The selected OCI manifest is malformed."))?;
-    let mut layers = manifest
-        .layers
-        .iter()
-        .filter(|layer| layer.media_type == CHART_LAYER);
-    let layer = layers
-        .next()
-        .filter(|_| manifest.schema_version == 2 && layers.next().is_none())
-        .ok_or_else(|| invalid("The selected OCI manifest must contain one Helm chart layer."))?;
-    let bytes = read_bounded(package.archive)
-        .map_err(|_| unavailable("The pinned OCI chart package is unavailable locally."))?;
-    if bytes.len() as u64 != layer.size || !matches_digest(&bytes, &layer.digest) {
-        return Err(conflict(
-            "The chart package does not match the pinned OCI content layer.",
-        ));
-    }
-    let mut identity = [0; 32];
-    identity.copy_from_slice(digest(&SHA256, &manifest_bytes).as_ref());
     let pin = &package.chart.pin;
+    let stored = |path| {
+        read_bounded(path)
+            .map_err(|_| unavailable("The pinned OCI chart bytes are unavailable locally."))
+    };
+    let artifact = ChartArtifact::verify(pin, stored(package.manifest)?, stored(package.archive)?)
+        .map_err(|_| conflict("The local OCI chart bytes do not match the selected pin."))?;
+    let mut identity = [0; 32];
+    identity.copy_from_slice(digest(&SHA256, artifact.manifest()).as_ref());
     release(
         Artifact {
             name: pin.repository.name(),
             metadata: &package.chart.metadata,
-            bytes: &bytes,
+            bytes: artifact.package(),
             identity,
             provenance: format!(
                 "oci://ghcr.io/{}/{}@{}",
@@ -477,6 +445,12 @@ fn matches_digest(bytes: &[u8], expected: &ArtifactDigest) -> bool {
         }
     }
     actual == expected.as_str()
+}
+
+/// Name and version that a packaged chart declares for itself.
+pub(crate) fn packaged_chart(bytes: &[u8]) -> Result<(String, String), DeployError> {
+    let metadata = inspect(bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?.metadata;
+    Ok((metadata.name, metadata.version.unwrap_or_default()))
 }
 
 fn inspect(

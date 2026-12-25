@@ -44,12 +44,17 @@ fn config(name: &str, value: &str) -> String {
 }
 
 #[test]
-#[trace("FR-109-AC-2", "FR-114-AC-1", "FR-114-AC-2")]
+#[trace("FR-109-AC-2", "FR-114-AC-1", "FR-114-AC-2", "FR-114-AC-4")]
 fn native_diff_compares_the_mode_specific_render_with_the_exact_revision() -> Test {
     let root = TempDir::new()?;
     project(root.path(), "demo")?;
     let wanted = config("settings", "wanted");
     let live = || Provider::rendering(&*wanted).deployed("apps", &*wanted);
+    let pending = |status: &str| {
+        let mut provider = live();
+        provider.list = provider.list.map(|rows| rows.replace("deployed", status));
+        provider
+    };
     let mut absent = Provider::rendering(&*wanted);
     absent.upgrade = "invalid: [".to_owned();
     let mut upgrade_only = live();
@@ -74,22 +79,35 @@ fn native_diff_compares_the_mode_specific_render_with_the_exact_revision() -> Te
         ("unreadable revision", unreadable, Change::Indeterminate),
         ("unreadable list", unlisted, Change::Indeterminate),
         (
+            "pending install",
+            pending("pending-install"),
+            Change::Indeterminate,
+        ),
+        (
+            "uninstalling",
+            pending("uninstalling"),
+            Change::Indeterminate,
+        ),
+        (
             "foreign namespace",
             live().deployed("elsewhere", &*wanted),
             Change::Indeterminate,
         ),
     ];
-    for (name, provider, expected) in cases {
-        let rows = preview(root.path(), &provider, PreviewMode::Diff)?;
-        assert_eq!(
-            rows.first().and_then(|row| row.change),
-            Some(expected),
-            "{name}"
-        );
+    for (name, mut provider, expected) in cases {
+        for major in [3, 4] {
+            provider.major = major;
+            let rows = preview(root.path(), &provider, PreviewMode::Diff)?;
+            assert_eq!(
+                rows.first().and_then(|row| row.change),
+                Some(expected),
+                "{name} under Helm {major}"
+            );
+        }
         assert!(
             provider.verbs().iter().all(|verb| matches!(
                 verb.as_str(),
-                "list --all" | "get manifest" | "get hooks" | "template demo"
+                "list --max" | "get manifest" | "get hooks" | "template demo"
             )),
             "{name}: {:?}",
             provider.verbs()

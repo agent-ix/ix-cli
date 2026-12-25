@@ -285,7 +285,7 @@ impl ChartSource for Ghcr<'_> {
 }
 
 impl PublicChartSource for Ghcr<'_> {
-    #[implements("FR-107-AC-2", "FR-114-AC-1")]
+    #[implements("FR-107-AC-2", "FR-107-AC-5", "FR-114-AC-1")]
     fn public_chart(
         &self,
         organization: &GhcrOrganization,
@@ -351,7 +351,7 @@ impl PublicChartSource for Ghcr<'_> {
         Err(discovery_limit())
     }
 
-    #[implements("FR-107-AC-2", "FR-114-AC-1")]
+    #[implements("FR-107-AC-2", "FR-107-AC-5", "FR-114-AC-1")]
     fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
         let start = Instant::now();
         let token = self.registry_token(&pin.organization, &pin.repository, None, start)?;

@@ -4,6 +4,7 @@
 //! Synthetic planning, render, admission and interrupted apply evidence.
 
 mod apply;
+mod binary;
 mod images;
 mod preview;
 mod source;
@@ -13,7 +14,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use ix_cluster::{
@@ -126,20 +128,101 @@ fn rendered(plan: Plan, mode: RenderMode) -> Result<Plan, DeployError> {
     plan.bind_renders(scopes)
 }
 
+/// Login store content after which Helm looks for a credential helper on `PATH`.
+fn seeks_helper(store: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(store)
+        .ok()
+        .and_then(|store| {
+            store
+                .get("auths")?
+                .as_object()
+                .map(serde_json::Map::is_empty)
+        })
+        .unwrap_or(true)
+}
+
+/// Whether both supported Helm majors accept every flag of one command.
+fn accepted(args: &[&str]) -> bool {
+    let accepts = |major: &str| {
+        include_str!("tests/helm-flags.txt")
+            .lines()
+            .filter_map(|line| line.strip_prefix(major)?.split_once(": "))
+            .map(|(verb, flags)| (verb.split(' ').collect::<Vec<_>>(), flags))
+            .find(|(verb, _)| args.starts_with(verb))
+            .is_some_and(|(verb, flags)| {
+                let mut rest = args.iter().skip(verb.len());
+                while let Some(arg) = rest.next().copied() {
+                    let known = |flag: &str| flags.split(' ').any(|known| known == flag);
+                    let complete = !arg.starts_with('-')
+                        || known(arg)
+                        || known(&format!("{arg}=")) && rest.next().is_some();
+                    if !complete {
+                        return false;
+                    }
+                }
+                true
+            })
+    };
+    accepts("3 ") && accepts("4 ")
+}
+
+/// Rows that `helm list` shows for the given flags.
+fn listed(major: u8, args: &[&str], rows: &str) -> String {
+    const STATES: [&str; 6] = [
+        "deployed",
+        "failed",
+        "pending",
+        "superseded",
+        "uninstalled",
+        "uninstalling",
+    ];
+    let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(rows) else {
+        return rows.to_owned();
+    };
+    let selected = STATES
+        .into_iter()
+        .filter(|state| args.contains(&&*format!("--{state}")))
+        .collect::<Vec<_>>();
+    let shown = |status: &str| match (selected.as_slice(), major) {
+        ([], 3) => matches!(status, "deployed" | "failed"),
+        ([], _) => true,
+        (selected, _) => selected
+            .iter()
+            .any(|state| status == *state || *state == "pending" && status.starts_with("pending")),
+    };
+    serde_json::Value::Array(
+        rows.into_iter()
+            .filter(|row| {
+                row.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(shown)
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
 struct Call {
     args: Vec<String>,
     values: Vec<String>,
 }
 
 /// Supervised provider fixture for one kind cluster and one Helm release history.
+///
+/// Its Helm refuses every flag that one of the supported majors refuses.
 struct Provider {
+    /// Helm major that decides default release visibility.
+    major: u8,
+    /// Credential helper that Helm would find on `PATH`.
+    helper: Option<PathBuf>,
     install: String,
     upgrade: String,
     list: Option<String>,
     manifest: Option<String>,
     hooks: String,
     refuse_render: bool,
-    supplies: Vec<&'static str>,
+    /// Name and version of each package that a dependency update downloads.
+    supplies: Vec<(&'static str, &'static str)>,
     calls: RefCell<Vec<Call>>,
 }
 
@@ -147,6 +230,8 @@ impl Provider {
     fn rendering(text: impl Into<String>) -> Self {
         let text = text.into();
         Self {
+            major: 4,
+            helper: None,
             install: text.clone(),
             upgrade: text,
             list: Some("[]".to_owned()),
@@ -199,21 +284,53 @@ impl Provider {
             args: args.iter().map(|&arg| arg.to_owned()).collect(),
             values,
         });
+        if !accepted(args) {
+            return None;
+        }
         match args {
             ["template", ..] if self.refuse_render => None,
             ["template", ..] if args.contains(&"--is-upgrade") => Some(self.upgrade.clone()),
             ["template", ..] => Some(self.install.clone()),
-            ["list", ..] => self.list.clone(),
+            ["list", ..] => Some(listed(self.major, args, self.list.as_deref()?)),
             ["get", "manifest", "demo", "--revision", "3", ..] => self.manifest.clone(),
             ["get", "hooks", "demo", "--revision", "3", ..] => Some(self.hooks.clone()),
             ["dependency", "update", chart, ..] => {
-                for package in &self.supplies {
-                    write(&Path::new(chart).join("charts").join(package), "").ok()?;
-                }
+                self.update_dependencies(Path::new(chart), args).ok()?;
                 Some(String::new())
             }
             _ => None,
         }
+    }
+}
+
+impl Provider {
+    /// Download the supplied packages and write a lock with the current time, as Helm does.
+    fn update_dependencies(&self, chart: &Path, args: &[&str]) -> io::Result<()> {
+        let store = args
+            .windows(2)
+            .find_map(|pair| match pair {
+                ["--registry-config", path] => fs::read_to_string(path).ok(),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if let Some(helper) = &self.helper
+            && seeks_helper(&store)
+        {
+            Command::new(helper).arg("get").status()?;
+        }
+        for (name, version) in &self.supplies {
+            write(
+                &chart.join(format!("charts/{name}-{version}.tgz")),
+                images::packaged(name, version)?,
+            )?;
+        }
+        write(
+            &chart.join("Chart.lock"),
+            format!(
+                "dependencies: []\ndigest: sha256:0\ngenerated: \"2026-01-01T00:00:{:02}Z\"\n",
+                self.calls.borrow().len()
+            ),
+        )
     }
 }
 

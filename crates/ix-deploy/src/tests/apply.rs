@@ -6,16 +6,24 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
-use std::rc::Rc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use ix_marketplace::ArtifactDigest;
+use ix_secrets::SecretValue;
 use ix_trace_rs::trace;
 use tempfile::TempDir;
 
 use super::images::sha256;
 use super::*;
 
-type Log = Rc<RefCell<Vec<String>>>;
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn record(log: &Log, entry: String) {
+    log.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(entry);
+}
 
 const BOUND_MAKEFILE: &str =
     "build:\nkind-load:\n\tkind load docker-image x --name $(IX_KIND_CLUSTER_NAME)\n";
@@ -47,7 +55,7 @@ impl LocalImageRuntime for Nodes {
     }
 
     fn import(&mut self, node: &str, image: &ArtifactDigest) -> Result<(), DeployError> {
-        self.log.borrow_mut().push(format!("load {node}"));
+        record(&self.log, format!("load {node}"));
         self.images
             .insert(node.to_owned(), NodeImage::Present(image.clone()));
         Err(failure(DeployErrorCode::Indeterminate))
@@ -56,14 +64,25 @@ impl LocalImageRuntime for Nodes {
 
 /// Workloads that need a restart and become ready, unless a name is overridden.
 struct Workloads {
-    states: BTreeMap<String, WorkloadObservation>,
+    states: Mutex<BTreeMap<String, WorkloadObservation>>,
     log: Log,
 }
 
+impl Workloads {
+    fn set(&self, name: &str, restart: RestartEvidence, readiness: Readiness) {
+        self.states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), WorkloadObservation { restart, readiness });
+    }
+}
+
 impl WorkloadRuntime for Workloads {
-    fn observe(&mut self, workload: &ObjectKey) -> Result<WorkloadObservation, DeployError> {
+    fn observe(&self, workload: &ObjectKey) -> Result<WorkloadObservation, DeployError> {
         Ok(self
             .states
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(workload.name())
             .copied()
             .unwrap_or(WorkloadObservation {
@@ -72,17 +91,9 @@ impl WorkloadRuntime for Workloads {
             }))
     }
 
-    fn restart(&mut self, workload: &ObjectKey) -> Result<(), DeployError> {
-        self.log
-            .borrow_mut()
-            .push(format!("restart {}", workload.name()));
-        self.states.insert(
-            workload.name().to_owned(),
-            WorkloadObservation {
-                restart: RestartEvidence::Complete,
-                readiness: Readiness::Ready,
-            },
-        );
+    fn restart(&self, workload: &ObjectKey) -> Result<(), DeployError> {
+        record(&self.log, format!("restart {}", workload.name()));
+        self.set(workload.name(), RestartEvidence::Complete, Readiness::Ready);
         Err(failure(DeployErrorCode::Indeterminate))
     }
 }
@@ -103,6 +114,8 @@ struct Session {
     change: ImageChange,
     workloads: Workloads,
     watches: usize,
+    /// Secret names that no declared source can supply.
+    unresolved: BTreeSet<String>,
     log: Log,
 }
 
@@ -124,10 +137,11 @@ impl Session {
             image: sha256(b"built image")?,
             change: ImageChange::Changed,
             workloads: Workloads {
-                states: BTreeMap::new(),
+                states: Mutex::default(),
                 log: log.clone(),
             },
             watches: 0,
+            unresolved: BTreeSet::new(),
             log,
         })
     }
@@ -145,7 +159,7 @@ impl Session {
     }
 
     fn take_log(&self) -> Vec<String> {
-        self.log.take()
+        std::mem::take(&mut self.log.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -162,6 +176,15 @@ impl ApplySession for Session {
         }
     }
 
+    fn credential_available(
+        &mut self,
+        requirement: &CredentialRequirement,
+    ) -> Result<bool, DeployError> {
+        let name = requirement.secret.name();
+        record(&self.log, format!("lookup {name} {}", requirement.key));
+        Ok(!self.unresolved.contains(name))
+    }
+
     fn observe(&mut self, release: &DesiredRelease) -> Result<ReleaseObservation, DeployError> {
         Ok(self
             .releases
@@ -171,9 +194,10 @@ impl ApplySession for Session {
     }
 
     fn prepare_image(&mut self, release: &DesiredRelease) -> Result<PreparedImage, DeployError> {
-        self.log
-            .borrow_mut()
-            .push(format!("build {}", release.key().name().as_str()));
+        record(
+            &self.log,
+            format!("build {}", release.key().name().as_str()),
+        );
         let members = self.nodes.nodes()?;
         Ok(PreparedImage {
             change: self.change,
@@ -188,11 +212,17 @@ impl ApplySession for Session {
         _: ReleaseObservation,
         command: &HelmUpgrade,
     ) -> Result<(), DeployError> {
+        let flags = command
+            .args()
+            .iter()
+            .map(|arg| arg.to_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert!(accepted(&flags), "{flags:?}");
         let has = |value: &str| command.args().contains(&OsString::from(value));
         assert!(has("upgrade") && has("--install") && has("--skip-crds"));
         assert!(!has("--atomic") && !has("--wait") && !has("--take-ownership"));
         let name = release.key().name().as_str();
-        self.log.borrow_mut().push(format!("helm {name}"));
+        record(&self.log, format!("helm {name}"));
         let lost = self.reply.as_ref().filter(|reply| reply.release == name);
         if lost.is_none_or(|reply| reply.commits) {
             self.releases.insert(
@@ -217,8 +247,12 @@ impl ApplySession for Session {
         let scope = release
             .scope()
             .ok_or_else(|| failure(DeployErrorCode::Invalid))?;
-        let reports =
-            reconcile_workloads(&mut self.workloads, scope, release.requires_local_build());
+        let reports = reconcile_workloads(
+            &self.workloads,
+            scope,
+            release.requires_local_build(),
+            NonZeroUsize::MIN,
+        );
         self.releases.insert(
             release.key().clone(),
             ReleaseObservation::Deployed {
@@ -260,7 +294,10 @@ fn assert_reports_agree(reports: &[ApplyReport]) -> Test {
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("absent field")
                 };
-                let expected = format!("{}: {}", text(name), text("/state"));
+                let mut expected = format!("{}: {}", text(name), text("/state"));
+                if let Some(child) = row.pointer("/child").and_then(serde_json::Value::as_str) {
+                    expected = format!("{expected} in {child}");
+                }
                 assert!(terminal.contains(&expected), "{expected}: {terminal}");
             }
         }
@@ -537,7 +574,7 @@ fn source_apply_orders_build_load_helm_and_restart_on_the_bound_target() -> Test
 
     // A second image under the same tag and values restarts without a Helm revision.
     session.image = sha256(b"second image")?;
-    session.workloads.states.clear();
+    session.workloads.states = Mutex::default();
     let reports = plan.apply(&mut session, true)?;
     assert_eq!(outcomes(&reports), [Outcome::Converged, Outcome::Unchanged]);
     assert_eq!(
@@ -637,13 +674,7 @@ fn a_partial_restart_resumes_only_missing_work_and_keeps_generated_keys() -> Tes
         ("ambiguous", RestartEvidence::Ambiguous),
         ("done", RestartEvidence::Complete),
     ] {
-        session.workloads.states.insert(
-            name.to_owned(),
-            WorkloadObservation {
-                restart,
-                readiness: Readiness::Ready,
-            },
-        );
+        session.workloads.set(name, restart, Readiness::Ready);
     }
     let reports = plan.apply(&mut session, false)?;
     assert_eq!(outcomes(&reports), [Outcome::Indeterminate]);
@@ -679,13 +710,9 @@ fn umbrella_children_report_under_one_committed_release() -> Test {
     let fixture = images::Umbrella::new()?;
     let plan = fixture.prepared()?;
     let mut session = Session::new()?;
-    session.workloads.states.insert(
-        "hidden".to_owned(),
-        WorkloadObservation {
-            restart: RestartEvidence::Complete,
-            readiness: Readiness::Failed,
-        },
-    );
+    session
+        .workloads
+        .set("hidden", RestartEvidence::Complete, Readiness::Failed);
     let reports = plan.apply(&mut session, true)?;
     assert_eq!(session.take_log(), ["helm demo"]);
     assert_eq!(outcomes(&reports), [Outcome::Failed]);
@@ -719,6 +746,155 @@ fn umbrella_children_report_under_one_committed_release() -> Test {
     Ok(())
 }
 
+#[derive(Default)]
+struct Progress {
+    active: usize,
+    peak: usize,
+    slow_started: bool,
+    siblings: usize,
+}
+
+/// Rollouts in which `slow` becomes ready only after every sibling was read.
+#[derive(Default)]
+struct Rollouts {
+    progress: Mutex<Progress>,
+    changed: Condvar,
+}
+
+impl WorkloadRuntime for Rollouts {
+    fn observe(&self, workload: &ObjectKey) -> Result<WorkloadObservation, DeployError> {
+        const SIBLINGS: usize = 4;
+        let poisoned = || failure(DeployErrorCode::Provider);
+        let slow = workload.name() == "slow";
+        let mut progress = self.progress.lock().map_err(|_| poisoned())?;
+        progress.active += 1;
+        progress.peak = progress.peak.max(progress.active);
+        progress.slow_started |= slow;
+        self.changed.notify_all();
+        let (mut progress, waited) = self
+            .changed
+            .wait_timeout_while(progress, Duration::from_secs(20), |progress| {
+                if slow {
+                    progress.siblings < SIBLINGS
+                } else {
+                    !progress.slow_started
+                }
+            })
+            .map_err(|_| poisoned())?;
+        progress.siblings += usize::from(!slow);
+        progress.active -= 1;
+        self.changed.notify_all();
+        Ok(WorkloadObservation {
+            restart: RestartEvidence::Complete,
+            readiness: if waited.timed_out() {
+                Readiness::Pending
+            } else {
+                Readiness::Ready
+            },
+        })
+    }
+
+    fn restart(&self, _: &ObjectKey) -> Result<(), DeployError> {
+        Err(failure(DeployErrorCode::Invalid))
+    }
+}
+
+#[test]
+#[trace("FR-107-AC-1")]
+fn a_slow_workload_uses_one_watcher_and_never_exceeds_the_bound() -> Test {
+    let root = TempDir::new()?;
+    project(root.path(), "demo")?;
+    let plan = source(root.path(), &["demo"], None)?;
+    let names = ["slow", "one", "three", "two", "zero"];
+    let render = names.map(|name| deployment("demo", name)).concat();
+    let scope =
+        Helm::new(&Provider::rendering(render)).render(first(&plan)?, RenderMode::Install)?;
+    let rollouts = Rollouts::default();
+    let watchers = NonZeroUsize::new(2).ok_or_else(|| io::Error::other("no watchers"))?;
+    let reports = reconcile_workloads(&rollouts, &scope, false, watchers);
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| (report.workload.name(), report.state))
+            .collect::<Vec<_>>(),
+        ["one", "slow", "three", "two", "zero"].map(|name| (name, WorkloadState::Ready))
+    );
+    let progress = rollouts
+        .progress
+        .lock()
+        .map_err(|_| io::Error::other("poisoned"))?;
+    assert_eq!((progress.active, progress.peak), (0, 2));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-113-AC-1")]
+fn every_required_credential_is_checked_after_authority_and_before_any_write() -> Test {
+    let root = TempDir::new()?;
+    for name in ["one", "two"] {
+        project(root.path(), name)?;
+        write(
+            &root
+                .path()
+                .join(format!("dev/{name}/helm/ix-local.secrets.yaml")),
+            format!(
+                "secrets:\n  - name: {name}-login\n    keys:\n      - secretKey: token\n        env: [FIRST, SECOND]\n      - secretKey: made\n        generate: uuidV4\n      - secretKey: optional\n        env: THIRD\n        required: false\n"
+            ),
+        )?;
+    }
+    let mut session = Session::new()?;
+
+    // Invalid local input ends before a session exists. An unusable plan ends before a lookup.
+    let site = root.path().join("config/values.d/two.yaml");
+    write(&site, "[malformed]\n")?;
+    let selected = || source(root.path(), &["one", "two"], None);
+    assert_eq!(code(selected()), Some(DeployErrorCode::Invalid));
+    fs::remove_file(site)?;
+    assert_eq!(
+        code(selected()?.apply(&mut session, true)),
+        Some(DeployErrorCode::Unavailable)
+    );
+    assert!(session.take_log().is_empty());
+
+    // A stale receipt or another authority refusal ends the preflight before a lookup.
+    let plan = rendered(selected()?, RenderMode::Install)?;
+    session.guarded = false;
+    assert_eq!(
+        code(plan.apply(&mut session, true)),
+        Some(DeployErrorCode::Unavailable)
+    );
+    assert!(session.take_log().is_empty());
+
+    session.guarded = true;
+    session.unresolved.insert("two-login".to_owned());
+    let error = plan
+        .apply(&mut session, true)
+        .err()
+        .ok_or_else(|| io::Error::other("expected a refusal"))?;
+    assert_eq!(error.code(), DeployErrorCode::Unavailable);
+    assert!(error.to_string().contains("apps/two-login"));
+    let lookups = ["lookup one-login token", "lookup two-login token"];
+    assert_eq!(session.take_log(), lookups, "neither release is written");
+    assert_eq!(
+        plan.required_credentials()?
+            .iter()
+            .map(|required| required.environment.clone())
+            .collect::<Vec<_>>(),
+        [["FIRST", "SECOND"]; 2]
+    );
+
+    session.unresolved.clear();
+    assert_eq!(
+        outcomes(&plan.apply(&mut session, true)?),
+        [Outcome::Converged; 2]
+    );
+    assert_eq!(
+        session.take_log(),
+        [&lookups[..], &["helm one", "helm two"]].concat()
+    );
+    Ok(())
+}
+
 struct Live {
     owner: Option<EffectOwner>,
     version: u32,
@@ -729,6 +905,8 @@ struct Live {
 #[derive(Default)]
 struct Api {
     objects: BTreeMap<ObjectKey, Live>,
+    /// Stored keys of each Secret.
+    secrets: BTreeMap<ObjectKey, BTreeMap<String, String>>,
     writes: Vec<(ObjectKey, EffectKind)>,
 }
 
@@ -750,14 +928,9 @@ impl Api {
     }
 }
 
-impl ConditionalApi for Api {
-    fn write(
-        &mut self,
-        key: &ObjectKey,
-        kind: EffectKind,
-        expected: &WritePrecondition,
-        _: Option<&[u8]>,
-    ) -> Result<(), DeployError> {
+impl Api {
+    /// Refuse a write whose precondition no longer matches the live object.
+    fn hold(&self, key: &ObjectKey, expected: &WritePrecondition) -> Result<(), DeployError> {
         let live = self.objects.get(key);
         let holds = match expected {
             WritePrecondition::Absent => live.is_none(),
@@ -765,9 +938,64 @@ impl ConditionalApi for Api {
                 live.map(Self::version).transpose()?.as_ref() == Some(version)
             }
         };
-        if !holds {
-            return Err(failure(DeployErrorCode::Conflict));
+        if holds {
+            Ok(())
+        } else {
+            Err(failure(DeployErrorCode::Conflict))
         }
+    }
+
+    /// Store a Secret as another writer or an earlier apply left it.
+    fn store(
+        &mut self,
+        key: &ObjectKey,
+        owner: Option<EffectOwner>,
+        version: u32,
+        values: &[(&str, &str)],
+    ) {
+        self.objects.insert(
+            key.clone(),
+            Live {
+                owner,
+                version,
+                failed_hook: false,
+            },
+        );
+        self.secrets.insert(
+            key.clone(),
+            values
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        );
+    }
+}
+
+impl ConditionalApi for Api {
+    fn write_secret(
+        &mut self,
+        key: &ObjectKey,
+        kind: EffectKind,
+        expected: &WritePrecondition,
+        values: &BTreeMap<String, SecretValue>,
+    ) -> Result<(), DeployError> {
+        self.hold(key, expected)?;
+        let stored = self.secrets.entry(key.clone()).or_default();
+        for (name, value) in values {
+            stored.insert(name.clone(), value.expose_secret().to_owned());
+        }
+        self.writes.push((key.clone(), kind));
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        key: &ObjectKey,
+        kind: EffectKind,
+        expected: &WritePrecondition,
+        _: Option<&[u8]>,
+    ) -> Result<(), DeployError> {
+        self.hold(key, expected)?;
         if matches!(kind, EffectKind::Prune | EffectKind::DeleteFailedHook) {
             self.objects.remove(key);
         } else {
@@ -1056,7 +1284,102 @@ fn whole_upgrade_admits_failed_hook_cleanup_and_prune_only_for_unchanged_owned_o
 }
 
 #[test]
-#[trace("FR-112-AC-3", "FR-112-AC-4", "FR-113-AC-4", "FR-113-AC-5")]
+#[trace("FR-113-AC-5")]
+fn managed_secret_writes_keep_replacements_and_change_only_admitted_keys() -> Test {
+    let owner = EffectOwner::Release(ReleaseKey::new(
+        ReleaseName::try_new("demo")?,
+        Namespace::try_new("apps")?,
+    ));
+    let key = apps("v1", "Secret", "demo-login")?;
+    let destination = || SecretDestination {
+        key: key.clone(),
+        owner: owner.clone(),
+        keys: BTreeMap::from([("token".to_owned(), "source".to_owned())]),
+    };
+    let planned = |api: &Api| {
+        plan_secret_writes(
+            vec![destination()],
+            &BTreeMap::from([(key.clone(), api.observe(&key)?)]),
+        )
+    };
+    let values = |name: &str| BTreeMap::from([(name.to_owned(), SecretValue::new("wanted"))]);
+    let stored = |api: &Api| {
+        api.secrets
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let pairs = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let before = [("other", "kept"), ("token", "former")];
+
+    // An unchanged owned Secret updates its admitted key and keeps the other one.
+    let mut api = Api::default();
+    api.store(&key, Some(owner.clone()), 1, &before);
+    let mut writes = planned(&api)?;
+    assert_eq!(
+        code(writes.dispatch(&mut api, &key, &values("other"))),
+        Some(DeployErrorCode::Conflict),
+        "a key outside the admitted set never reaches the API"
+    );
+    assert!(api.writes.is_empty() && !writes.is_complete());
+    writes.dispatch(&mut api, &key, &values("token"))?;
+    assert!(writes.is_complete());
+    assert_eq!(
+        stored(&api),
+        pairs(&[("other", "kept"), ("token", "wanted")])
+    );
+    assert_eq!(api.writes, [(key.clone(), EffectKind::Update)]);
+    assert_eq!(
+        code(writes.dispatch(&mut api, &key, &values("token"))),
+        Some(DeployErrorCode::Conflict),
+        "one admission allows one write"
+    );
+
+    // Equal values complete the Secret without a write.
+    let mut writes = planned(&api)?;
+    writes.dispatch(&mut api, &key, &BTreeMap::new())?;
+    assert!(writes.is_complete());
+    assert_eq!(api.writes.len(), 1);
+
+    // A replacement after the observation survives, whether or not a Secret was there.
+    for observed in [Some(&before[..]), None] {
+        let mut api = Api::default();
+        if let Some(values) = observed {
+            api.store(&key, Some(owner.clone()), 1, values);
+        }
+        let mut writes = planned(&api)?;
+        let replacement = [("token", "replacement")];
+        api.store(&key, Some(owner.clone()), 2, &replacement);
+        assert_eq!(
+            code(writes.dispatch(&mut api, &key, &values("token"))),
+            Some(DeployErrorCode::Conflict)
+        );
+        assert_eq!(stored(&api), pairs(&replacement));
+        assert!(api.writes.is_empty() && !writes.is_complete());
+    }
+
+    // Create needs absence. An object without the admitted owner admits no write.
+    let mut api = Api::default();
+    planned(&api)?.dispatch(&mut api, &key, &values("token"))?;
+    assert_eq!(api.writes, [(key.clone(), EffectKind::Create)]);
+    api.store(&key, None, 3, &before);
+    assert_eq!(code(planned(&api)), Some(DeployErrorCode::Conflict));
+    assert_eq!(
+        code(plan_secret_writes(vec![destination()], &BTreeMap::new())),
+        Some(DeployErrorCode::Indeterminate)
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-112-AC-3", "FR-112-AC-4", "FR-113-AC-4")]
 fn namespace_secrets_and_failed_hook_permits_require_exact_owner_and_version() -> Test {
     let ns = Namespace::try_new("apps")?;
     let release = ReleaseKey::new(ReleaseName::try_new("demo")?, ns.clone());

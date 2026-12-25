@@ -16,9 +16,9 @@ use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
 use crate::{
-    DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad, NodeLoadReport, ObjectKey,
-    RenderMode, RenderScope, SecretContract, SecretDestination, Values, WorkloadReport,
-    WorkloadState, admit_secrets,
+    CredentialRequirement, DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad,
+    NodeLoadReport, ObjectKey, RenderMode, RenderScope, SecretContract, SecretDestination, Values,
+    WorkloadReport, WorkloadState, admit_secrets,
 };
 
 /// A DNS-compatible Helm release name validated against Helm's length limit.
@@ -368,6 +368,44 @@ impl Plan {
         collect_destinations(&self.releases, reserved)
     }
 
+    /// Required credentials of every release, in apply order.
+    ///
+    /// A key whose only source is a Secret that this plan produces is left out. The
+    /// dependent release waits for its producer instead.
+    ///
+    /// # Errors
+    /// Refuses conflicting Secret destinations.
+    pub fn required_credentials(&self) -> Result<Vec<CredentialRequirement>, DeployError> {
+        let destinations = self.secret_destinations(&BTreeSet::new())?;
+        let produced = |requirement: &CredentialRequirement| {
+            requirement.environment.is_empty()
+                && requirement.source.as_ref().is_some_and(|(object, _)| {
+                    destinations
+                        .iter()
+                        .any(|destination| destination.key == *object)
+                })
+        };
+        let mut required = self
+            .releases
+            .iter()
+            .flat_map(|release| &release.secrets)
+            .flat_map(SecretContract::requirements)
+            .filter(|requirement| !produced(requirement))
+            .cloned()
+            .collect::<Vec<_>>();
+        for destination in &destinations {
+            if destination.owner == EffectOwner::Registry {
+                required.extend(destination.keys.keys().map(|key| CredentialRequirement {
+                    secret: destination.key.clone(),
+                    key: key.clone(),
+                    environment: Vec::new(),
+                    source: None,
+                }));
+            }
+        }
+        Ok(required)
+    }
+
     /// Produce a redacted plan or advisory comparison without invoking apply.
     ///
     /// # Errors
@@ -457,13 +495,15 @@ impl Plan {
     /// The session owns the cluster mutation guard. Every planned release gets an outcome.
     ///
     /// # Errors
-    /// Refuses the entire plan if its read-only preflight cannot establish authority.
+    /// Refuses the entire plan if its read-only preflight cannot establish authority
+    /// or a required credential has no source.
     #[implements(
         "FR-109-AC-2",
         "FR-110-AC-1",
         "FR-110-AC-2",
         "FR-111-AC-1",
-        "FR-111-AC-3"
+        "FR-111-AC-3",
+        "FR-113-AC-1"
     )]
     pub fn apply(
         &self,
@@ -494,7 +534,18 @@ impl Plan {
                 ))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let required = self.required_credentials()?;
         provider.preflight(self)?;
+        for requirement in &required {
+            if !provider.credential_available(requirement)? {
+                return Err(unavailable(format!(
+                    "Required key {} of Secret {}/{} has no available source.",
+                    requirement.key,
+                    requirement.secret.namespace(),
+                    requirement.secret.name()
+                )));
+            }
+        }
         let mut outcomes = BTreeMap::new();
         let mut reports = Vec::with_capacity(self.releases.len());
         let mut stopped = false;
@@ -794,11 +845,28 @@ pub trait ApplySession {
     /// Name of the only context in the provider's guarded client configuration.
     fn context(&self) -> &str;
 
-    /// Reobserve the bound target, verify all admitted effects and resolve determinable credentials.
+    /// Reobserve the bound target, reauthorize each handoff and verify all admitted effects.
+    ///
+    /// This runs before the first credential lookup.
     ///
     /// # Errors
     /// Returns a typed refusal without effects.
     fn preflight(&mut self, plan: &Plan) -> Result<(), DeployError>;
+
+    /// Check that a declared source can supply one required credential.
+    ///
+    /// This runs for every release before the first effect.
+    ///
+    /// # Errors
+    /// Returns a typed failure when a source cannot be read.
+    fn credential_available(
+        &mut self,
+        _requirement: &CredentialRequirement,
+    ) -> Result<bool, DeployError> {
+        Err(unavailable(
+            "The deployment credential provider is unavailable.",
+        ))
+    }
 
     /// Observe one release under the same cluster guard.
     ///
@@ -939,6 +1007,9 @@ impl fmt::Display for ApplyReport {
                 row.workload.name(),
                 label(&row.state)?
             )?;
+            if let Some(child) = &row.child {
+                write!(formatter, " in {}", child.as_str())?;
+            }
         }
         Ok(())
     }

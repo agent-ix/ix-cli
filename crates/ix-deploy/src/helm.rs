@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::Write as _;
 use std::time::Duration;
 
@@ -22,6 +23,18 @@ use crate::{
 
 const HELM_TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
+/// A login store without a credential. Helm looks for a `docker-credential-*`
+/// helper on `PATH` when its store has no entry, so this names one reserved host.
+const LOGIN_STORE: &str = r#"{"auths":{"registry.invalid":{}}}"#;
+/// Every release state. Helm 3 lists only some by default and Helm 4 has no `--all`.
+const EVERY_STATE: [&str; 6] = [
+    "--deployed",
+    "--failed",
+    "--pending",
+    "--superseded",
+    "--uninstalled",
+    "--uninstalling",
+];
 
 /// Read-only deployment command selection.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -57,7 +70,7 @@ pub(crate) fn upgrade(release: &DesiredRelease, context: &str) -> Result<HelmUpg
     check_dependencies(release)?;
     let mut command = args(["upgrade", "--install", release.key.name().as_str()]);
     command.push(release.chart.as_os_str().to_owned());
-    command.extend(options(release));
+    command.extend(options(release)?);
     command.extend(args(["--kube-context", context, "--skip-crds"]));
     let values = stage_values(release, &mut command)?;
     Ok(HelmUpgrade {
@@ -75,11 +88,11 @@ impl<'a, E: Executor> Helm<'a, E> {
 
     /// Resolve missing or refreshed source dependencies in private staging.
     ///
-    /// Helm receives empty, invocation-owned registry and repository configuration.
+    /// Helm receives invocation-owned registry and repository configuration without a credential.
     ///
     /// # Errors
     /// Refuses other repository kinds and an incomplete resolution.
-    #[implements("FR-106-AC-2")]
+    #[implements("FR-106-AC-2", "FR-106-AC-5")]
     pub fn resolve_dependencies(&self, plan: Plan) -> Result<Plan, DeployError> {
         plan.map_releases(|release| {
             if !release.requires_dependency_resolution() {
@@ -88,7 +101,7 @@ impl<'a, E: Executor> Helm<'a, E> {
             crate::source::check_repositories(&release.chart)?;
             let mut command = args(["dependency", "update"]);
             command.push(release.chart.as_os_str().to_owned());
-            command.extend(registry_options(&release));
+            command.extend(registry_options(&release)?);
             let config = client_configuration(&release)?;
             self.run(&command, config.path().as_os_str(), RESOLVE_TIMEOUT)?;
             crate::source::recapture(release)
@@ -194,7 +207,7 @@ impl<'a, E: Executor> Helm<'a, E> {
         let mut args = args(["template", release.key.name().as_str()]);
         args.push(release.chart.as_os_str().to_owned());
         let _values = stage_values(release, &mut args)?;
-        args.extend(options(release));
+        args.extend(options(release)?);
         args.push(OsString::from("--include-crds"));
         if mode == RenderMode::Upgrade {
             args.push(OsString::from("--is-upgrade"));
@@ -206,7 +219,7 @@ impl<'a, E: Executor> Helm<'a, E> {
         Ok(scope)
     }
 
-    #[implements("FR-109-AC-2", "FR-114-AC-1")]
+    #[implements("FR-109-AC-2", "FR-114-AC-1", "FR-114-AC-4")]
     fn observe(
         &self,
         context: &Context,
@@ -214,9 +227,10 @@ impl<'a, E: Executor> Helm<'a, E> {
     ) -> Result<ReleaseState, DeployError> {
         let pattern = format!("^{}$", release.key.name().as_str());
         let mut command = args([
-            "list", "--all", "--max", "2", "--output", "json", "--filter", &pattern,
+            "list", "--max", "2", "--output", "json", "--filter", &pattern,
         ]);
-        command.extend(bound_options(context, release));
+        command.extend(args(EVERY_STATE));
+        command.extend(bound_options(context, release)?);
         let output = self.read(&command, context.kubeconfig().as_os_str())?;
         let rows: Vec<ListRow> = serde_json::from_slice(&output).map_err(|_| {
             DeployError::new(
@@ -258,7 +272,7 @@ impl<'a, E: Executor> Helm<'a, E> {
                 "--revision",
                 &revision,
             ]);
-            command.extend(bound_options(context, release));
+            command.extend(bound_options(context, release)?);
             let output = self.read(&command, context.kubeconfig().as_os_str())?;
             scope.collect(release, &output)?;
         }
@@ -326,10 +340,13 @@ fn check_dependencies(release: &DesiredRelease) -> Result<(), DeployError> {
     }
 }
 
-fn bound_options(context: &Context, release: &DesiredRelease) -> Vec<OsString> {
-    let mut arguments = options(release);
+fn bound_options(
+    context: &Context,
+    release: &DesiredRelease,
+) -> Result<Vec<OsString>, DeployError> {
+    let mut arguments = options(release)?;
     arguments.extend(args(["--kube-context", context.name()]));
-    arguments
+    Ok(arguments)
 }
 
 /// A client configuration that names no cluster.
@@ -342,24 +359,29 @@ fn client_configuration(release: &DesiredRelease) -> Result<NamedTempFile, Deplo
     Ok(config)
 }
 
-fn options(release: &DesiredRelease) -> Vec<OsString> {
+fn options(release: &DesiredRelease) -> Result<Vec<OsString>, DeployError> {
     let mut args = args(["--namespace", release.key.namespace().as_str()]);
-    args.extend(registry_options(release));
-    args
+    args.extend(registry_options(release)?);
+    Ok(args)
 }
 
-fn registry_options(release: &DesiredRelease) -> Vec<OsString> {
+/// Point Helm at invocation-owned registry state that holds no credential.
+#[implements("FR-106-AC-5")]
+fn registry_options(release: &DesiredRelease) -> Result<Vec<OsString>, DeployError> {
+    const STORE: &str = "registry.json";
     let state = release.staging.path();
+    fs::write(state.join(STORE), LOGIN_STORE)
+        .map_err(|_| unavailable("Cannot stage the Helm registry configuration."))?;
     let mut args = Vec::new();
     for (flag, name) in [
-        ("--registry-config", "registry.json"),
+        ("--registry-config", STORE),
         ("--repository-config", "repositories.yaml"),
         ("--repository-cache", "repositories"),
     ] {
         args.push(OsString::from(flag));
         args.push(state.join(name).into_os_string());
     }
-    args
+    Ok(args)
 }
 
 fn stage_values(

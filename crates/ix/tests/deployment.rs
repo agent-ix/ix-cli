@@ -6,6 +6,7 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -68,7 +69,7 @@ impl Host {
             ("kind-get-nodes", "example-control-plane\n"),
             ("kind-get-kubeconfig", &config),
             ("kubectl-config-view", &config),
-            ("helm-list---all", "[]"),
+            ("helm-list---max", "[]"),
             ("helm-template-demo", RENDER),
         ] {
             host.reply(reply, text)?;
@@ -283,8 +284,137 @@ impl PublicChartSource for Published {
     }
 }
 
+/// Flags in one recorded Helm call that a supported Helm major refuses.
+fn refused_flags(call: &str) -> Vec<&str> {
+    let command = call.strip_prefix("helm ").unwrap_or(call);
+    let majors = include_str!("../../ix-deploy/src/tests/helm-flags.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.get(2..)?.split_once(": "))
+        .filter(|(verb, _)| command.starts_with(verb))
+        .map(|(_, flags)| {
+            flags
+                .split(' ')
+                .map(|flag| flag.trim_end_matches('='))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(majors.len(), 2, "{call}");
+    command
+        .split(' ')
+        .filter(|word| word.starts_with("--"))
+        .filter(|word| !majors.iter().all(|flags| flags.contains(word)))
+        .collect()
+}
+
+/// Computed string settings in one recorded Helm call.
+fn settings(call: &str) -> BTreeMap<&str, &str> {
+    call.split(" --set-string ")
+        .skip(1)
+        .filter_map(|setting| setting.split(' ').next()?.split_once('='))
+        .collect()
+}
+
 #[test]
-#[trace("FR-105-AC-3", "FR-114-AC-1", "FR-114-AC-2", "FR-114-AC-3")]
+#[trace("FR-108-AC-3")]
+fn source_settings_hold_only_the_ingress_mount_tag_and_audience_keys() -> Test {
+    let host = Host::new()?;
+    host.write(
+        "dev/auth-service/helm/Chart.yaml",
+        "name: auth-service\nannotations:\n  org.agent-ix.namespace: auth\n",
+    )?;
+    host.write("dev/auth-service/helm/values.yaml", "value: default\n")?;
+    host.reply(
+        "helm-template-auth-service",
+        &RENDER.replace("demo", "auth-service"),
+    )?;
+    let output = host
+        .command(env!("CARGO_BIN_EXE_ix"))
+        .env("IX_IMAGE_REGISTRY", "registry.invalid/images")
+        .env("IX_INTERNAL_BASE_DOMAINS", "one.invalid, two.invalid")
+        .env("IX_ENABLE_EXTERNAL_HOST", "true")
+        .env("IX_EXTERNAL_BASE_DOMAIN", "public.invalid")
+        .env("IX_PUBLIC_BASE_URL", "https://public.invalid")
+        .env("IX_WORKSPACE_ROOT", "/srv/workspace")
+        .args(["local", "up", "demo", "auth-service"])
+        .args(["--from-source", "--offline", "--diff", "--tag", "v2"])
+        .output()?;
+    succeeded(&output)?;
+    let home = |path: &str| host.path("home").join(path).display().to_string();
+    let mounts = [
+        ("workspace", "/srv/workspace".to_owned(), "/srv/workspace"),
+        ("gcpCreds", home(".gcp"), "/var/ix/gcp"),
+        (
+            "dockerSock",
+            "/var/run/docker.sock".to_owned(),
+            "/var/run/docker-host/docker.sock",
+        ),
+        ("vaultKeys", home(".ix/vault-keys"), "/var/ix/vault-keys"),
+        ("paperclipData", home(".ix/paperclip/data"), "/paperclip"),
+        (
+            "paperclipDb",
+            home(".ix/paperclip/db"),
+            "/var/lib/postgresql/data",
+        ),
+        ("ageVault", home(".ix/age-vault/data"), "/vault"),
+    ];
+    let mut expected = BTreeMap::from(
+        [
+            ("global.imageRegistry", "registry.invalid/images"),
+            ("global.imageTag", "v2"),
+            ("global.internalBaseDomain", "one.invalid"),
+            ("global.extraBaseDomains[0]", "two.invalid"),
+            ("global.enableExternalHost", "true"),
+            ("global.externalBaseDomain", "public.invalid"),
+            ("global.publicBaseUrl", "https://public.invalid"),
+            ("global.hostMounts.workspace.envVar", "WORKSPACE_ROOT"),
+            ("global.hostMounts.gcpCreds.readOnly", "true"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    );
+    for (name, path, container) in mounts {
+        let prefix = format!("global.hostMounts.{name}");
+        expected.insert(format!("{prefix}.type"), "hostPath".to_owned());
+        expected.insert(format!("{prefix}.hostPath"), path);
+        expected.insert(format!("{prefix}.containerPath"), container.to_owned());
+        if !matches!(name, "workspace" | "gcpCreds" | "dockerSock") {
+            expected.insert(
+                format!("{prefix}.hostPathType"),
+                "DirectoryOrCreate".to_owned(),
+            );
+        }
+    }
+    let calls = host.calls()?;
+    let sent = |name: &str| {
+        let verb = format!("helm template {name} ");
+        calls
+            .lines()
+            .find(|call| call.starts_with(&verb))
+            .map(settings)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(sent("demo"), expected);
+    // Only auth-service receives the client audience allowlist.
+    expected.insert("ix-service.config.enabled".to_owned(), "true".to_owned());
+    expected.insert(
+        "ix-service.config.data.AUTH_CLIENT_AUDIENCE_ALLOWLIST".to_owned(),
+        r#"\{"filament-ui":["filament"]\,"ix-cli":["filament"]\}"#.to_owned(),
+    );
+    assert_eq!(sent("auth-service"), expected);
+    Ok(())
+}
+
+#[test]
+#[trace(
+    "FR-105-AC-3",
+    "FR-114-AC-1",
+    "FR-114-AC-2",
+    "FR-114-AC-3",
+    "FR-114-AC-4"
+)]
 fn source_previews_compare_the_live_release_and_never_write() -> Test {
     let host = Host::new()?;
     let changed = |options: &[&str]| -> Result<_, Box<dyn std::error::Error>> {
@@ -307,7 +437,7 @@ fn source_previews_compare_the_live_release_and_never_write() -> Test {
         "name": "demo", "namespace": "apps", "revision": "3",
         "status": "deployed", "chart": SENTINEL,
     }]);
-    host.reply("helm-list---all", &row.to_string())?;
+    host.reply("helm-list---max", &row.to_string())?;
     host.reply("helm-get-manifest", RENDER)?;
     host.reply("helm-get-hooks", "")?;
     assert_eq!(changed(&["--diff"])?.0.as_deref(), Some("unchanged"));
@@ -334,7 +464,7 @@ fn source_previews_compare_the_live_release_and_never_write() -> Test {
     for call in helm {
         assert!(
             [
-                "helm list --all",
+                "helm list --max",
                 "helm get manifest",
                 "helm get hooks",
                 "helm template demo"
@@ -343,6 +473,7 @@ fn source_previews_compare_the_live_release_and_never_write() -> Test {
             .any(|read| call.starts_with(read)),
             "{call}"
         );
+        assert!(refused_flags(call).is_empty(), "{call}");
     }
     Ok(())
 }

@@ -334,7 +334,7 @@ fn acquire(replies: &[Reply], blobs: &TcpListener) -> Result<ChartArtifact, Disc
 }
 
 #[test]
-#[trace("FR-107-AC-2", "FR-114-AC-1")]
+#[trace("FR-107-AC-2", "FR-107-AC-5", "FR-114-AC-1")]
 fn explicit_public_chart_is_pinned_and_acquired_without_a_credential_lookup() {
     let api = listener();
     let registry = listener();
@@ -397,7 +397,7 @@ fn explicit_public_chart_is_pinned_and_acquired_without_a_credential_lookup() {
 }
 
 #[test]
-#[trace("FR-107-AC-2", "FR-114-AC-1")]
+#[trace("FR-107-AC-2", "FR-107-AC-5", "FR-114-AC-1")]
 fn private_replaced_and_redirected_packages_are_refused_without_a_credential_lookup() {
     let manifest = public_manifest();
     let elsewhere = listener();
@@ -431,6 +431,26 @@ fn private_replaced_and_redirected_packages_are_refused_without_a_credential_loo
         ];
         assert_eq!(acquire(&replies, &blobs).unwrap_err().code(), expected);
     }
+    // The fixed blob origin may not redirect again, even to itself.
+    let own = format!("https://{}/signed?key=1", blobs.local_addr().unwrap());
+    let replies = [
+        anonymous_token(),
+        self::manifest("charts/demo", PULL, &manifest),
+        blob("307 Temporary Redirect", format!("Location: {own}\r\n"), ""),
+    ];
+    let again = [Reply {
+        authorization: None,
+        status: "307 Temporary Redirect",
+        headers: format!("Location: {own}\r\n"),
+        ..Reply::ok("/signed?key=1", "", "")
+    }];
+    let refused = thread::scope(|scope| {
+        let fixture = scope.spawn(|| serve(&blobs, &again));
+        let refused = acquire(&replies, &blobs);
+        fixture.join().unwrap();
+        refused
+    });
+    assert_eq!(refused.unwrap_err().code(), DiscoveryErrorCode::FetchFailed);
     for unused in [&elsewhere, &blobs] {
         assert_eq!(
             unused.accept().unwrap_err().kind(),

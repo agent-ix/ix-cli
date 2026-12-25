@@ -31,7 +31,7 @@ pub(super) fn sha256(bytes: &[u8]) -> Result<ArtifactDigest, CatalogError> {
     ArtifactDigest::try_new(&value)
 }
 
-fn archive(files: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
+pub(super) fn archive(files: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
     let compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut archive = tar::Builder::new(compressed);
     for (path, bytes) in files {
@@ -42,6 +42,14 @@ fn archive(files: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
         archive.append_data(&mut header, path, *bytes)?;
     }
     archive.into_inner()?.finish()
+}
+
+/// A packaged chart that holds only its own name and version.
+pub(super) fn packaged(name: &str, version: &str) -> io::Result<Vec<u8>> {
+    archive(&[(
+        &format!("{name}/Chart.yaml"),
+        format!("apiVersion: v2\nname: {name}\nversion: {version}\n").as_bytes(),
+    )])
 }
 
 fn metadata(role: DeployableRole) -> Result<DeploymentMetadata, DiscoveryError> {
@@ -72,6 +80,7 @@ impl Package {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let manifest = json!({
             "schemaVersion": 2,
+            "config": {"mediaType": "application/vnd.cncf.helm.config.v1+json"},
             "layers": [{
                 "mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
                 "digest": sha256(bytes)?.as_str(),
@@ -359,6 +368,135 @@ fn one_registry_secret_serves_each_image_namespace_and_none_serves_source() -> T
     );
     project(root.path(), "one")?;
     assert!(scoped(source(root.path(), &["one"], None)?)?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-108-AC-3")]
+fn image_selections_set_exactly_their_tag_policy_domain_and_audience_keys() -> Test {
+    const AUDIENCE: &str = r#"{"ix-cli":["filament"]}"#;
+    let root = TempDir::new()?;
+    let host = [("global.internalBaseDomain", "dev.invalid")];
+    let inputs = host
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .into();
+    let audience = [
+        ("ix-service.config.enabled", "true"),
+        (
+            "ix-service.config.data.AUTH_CLIENT_AUDIENCE_ALLOWLIST",
+            AUDIENCE,
+        ),
+    ];
+    let named = |prefix: &str, pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(key, value)| (format!("{prefix}{key}"), (*value).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let always = [("ix-service.image.pullPolicy", "Always")];
+    let umbrella = archive(&[(
+        "platform/Chart.yaml",
+        b"name: platform\ndependencies:\n  - name: auth-service\n    alias: login\n  - name: worker\n",
+    )])?;
+    for (tag, floating) in [(None, true), (Some("latest"), true), (Some("v2"), false)] {
+        let settings = |name: &str, role, bytes: &[u8]| -> Result<_, Box<dyn std::error::Error>> {
+            let package = Package::new(root.path(), name, role, bytes)?;
+            let plan = plan_image(
+                "fixture".to_owned(),
+                vec![package.image()],
+                &ImageOptions {
+                    namespace: None,
+                    image_tag: tag,
+                    settings: &inputs,
+                    auth_audience: Some(AUDIENCE),
+                    excluded_children: &BTreeSet::new(),
+                    advertised_versions: &BTreeMap::new(),
+                },
+            )?;
+            Ok(first(&plan)?.settings.clone())
+        };
+        let policy = if floating { &always[..] } else { &[] };
+        let service_tag = tag.map(|tag| ("ix-service.image.tag", tag));
+        for (name, scoped) in [("worker", &[][..]), ("auth-service", &audience[..])] {
+            let expected = [
+                named("", &host),
+                named("", policy),
+                named("", service_tag.as_slice()),
+                named("", scoped),
+            ]
+            .concat();
+            assert_eq!(
+                settings(name, DeployableRole::Service, &packaged(name, "1.0.0")?)?,
+                expected.into_iter().collect(),
+                "{name} {tag:?}"
+            );
+        }
+        let umbrella_tag = tag.map(|tag| ("global.imageTag", tag));
+        let expected = [
+            named("", &host),
+            named("", umbrella_tag.as_slice()),
+            named("login.", policy),
+            named("worker.", policy),
+            named("login.", &audience),
+        ]
+        .concat();
+        assert_eq!(
+            settings("platform", DeployableRole::App, &umbrella)?,
+            expected.into_iter().collect(),
+            "umbrella {tag:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-107-AC-1")]
+fn a_service_installs_its_verified_chart_in_the_override_namespace() -> Test {
+    let root = TempDir::new()?;
+    let bytes = packaged("demo", "1.0.0")?;
+    let package = Package::new(root.path(), "demo", DeployableRole::Service, &bytes)?;
+    let plan = plan_image(
+        "fixture".to_owned(),
+        vec![package.image()],
+        &ImageOptions {
+            namespace: Some(Namespace::try_new("preview")?),
+            image_tag: None,
+            settings: &BTreeMap::new(),
+            auth_audience: None,
+            excluded_children: &BTreeSet::new(),
+            advertised_versions: &BTreeMap::new(),
+        },
+    )?;
+    let release = first(&plan)?;
+    assert_eq!(release.key().namespace().as_str(), "preview");
+    assert_eq!(fs::read(release.chart())?, bytes);
+    let command = crate::helm::upgrade(release, "guarded-context")?;
+    assert!(
+        command
+            .args()
+            .windows(2)
+            .any(|pair| pair == ["--namespace", "preview"])
+    );
+    let scope = Helm::new(&Provider::rendering(deployment("demo", "demo")))
+        .render(release, RenderMode::Install)?;
+    assert!(
+        scope
+            .objects()
+            .all(|object| object.namespace().as_str() == "preview")
+    );
+    assert_eq!(
+        code(
+            Helm::new(&Provider::rendering(object(
+                "demo",
+                "apps/v1",
+                "Deployment",
+                "demo",
+                "  namespace: apps\n"
+            )))
+            .render(release, RenderMode::Install)
+        ),
+        Some(DeployErrorCode::Conflict)
+    );
     Ok(())
 }
 
