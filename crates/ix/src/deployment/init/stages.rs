@@ -91,7 +91,7 @@ pub(super) struct Stages<'t, 'n, 'm, 's, W: Write, N: Write> {
     session: Option<ProgressSession<'t, W>>,
     nested: &'n RefCell<&'m mut TerminalSession<'s, N>>,
     interactive: bool,
-    stages: Vec<Stage>,
+    seen: Vec<Stage>,
     began: Instant,
 }
 
@@ -105,7 +105,7 @@ impl<'t, 'n, 'm, 's, W: Write, N: Write> Stages<'t, 'n, 'm, 's, W, N> {
             session: Some(session),
             nested,
             interactive,
-            stages: Vec::new(),
+            seen: Vec::new(),
             began: Instant::now(),
         }
     }
@@ -113,29 +113,29 @@ impl<'t, 'n, 'm, 's, W: Write, N: Write> Stages<'t, 'n, 'm, 's, W, N> {
     /// Record one transition and present it.
     #[implements("FR-067-AC-4")]
     pub(super) fn observe(&mut self, event: &InitProgress) {
-        let state = state(event.result);
+        let result = state(event.result);
         let known = self
-            .stages
+            .seen
             .iter()
             .position(|stage| stage.phase == event.phase);
-        let stage = if let Some(stage) = known.and_then(|index| self.stages.get_mut(index)) {
-            stage.state = state;
+        let row = if let Some(stage) = known.and_then(|index| self.seen.get_mut(index)) {
+            stage.state = result;
             stage.elapsed = Some(stage.began.elapsed());
             stage.row()
         } else {
             let stage = Stage {
                 phase: event.phase,
-                state,
+                state: result,
                 began: Instant::now(),
                 elapsed: None,
             };
             let row = stage.row();
-            self.stages.push(stage);
+            self.seen.push(stage);
             row
         };
         if follows_infrastructure(event.phase) {
             self.close();
-            self.report(event.phase, stage);
+            self.report(event.phase, row);
         } else {
             self.draw();
         }
@@ -176,7 +176,7 @@ impl<'t, 'n, 'm, 's, W: Write, N: Write> Stages<'t, 'n, 'm, 's, W, N> {
     }
 
     fn infrastructure(&self) -> Vec<PhaseRow<'static>> {
-        self.stages
+        self.seen
             .iter()
             .filter(|stage| !follows_infrastructure(stage.phase))
             .map(Stage::row)

@@ -25,6 +25,10 @@ const SCOPED_TOKEN: &str = "sentinel-scoped-token";
 type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Reply = Option<(u16, String)>;
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a reply is absent when the provider loses it"
+)]
 fn ok(body: &Value) -> Reply {
     Some((200, body.to_string()))
 }
@@ -33,6 +37,14 @@ fn field(body: &str, name: &str) -> String {
     url::form_urlencoded::parse(body.as_bytes())
         .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
         .unwrap_or_default()
+}
+
+/// The reply with one field replaced or added.
+fn altered(mut reply: Value, name: &str, value: &Value) -> Value {
+    if let Some(fields) = reply.as_object_mut() {
+        fields.insert(name.to_owned(), value.clone());
+    }
+    reply
 }
 
 fn exchange_reply(scope: &str) -> Value {
@@ -357,11 +369,9 @@ fn a_reply_that_differs_from_the_request_reaches_no_identity_route() -> Outcome 
     ];
     for (name, value) in changes {
         let api = provider(move |call, scope| {
-            call.path.ends_with("/api/v1/token/operator").then(|| {
-                let mut reply = exchange_reply(scope);
-                reply[name] = value.clone();
-                ok(&reply)
-            })
+            call.path
+                .ends_with("/api/v1/token/operator")
+                .then(|| ok(&altered(exchange_reply(scope), name, &value)))
         });
         let argv = ["tenant", "add", EMAIL, "--tenant", TENANT];
         assert!(invoke(&Host::new(), &api, &argv, "")?.is_err(), "{name}");
@@ -411,11 +421,7 @@ fn an_unrecognized_grant_reaches_no_account_route() -> Outcome {
                 .ends_with("/internal/operator/grant")
                 .then(|| match &change {
                     None => Some((404, "{}".to_owned())),
-                    Some((name, value)) => {
-                        let mut reply = grant_reply(scope);
-                        reply[*name] = value.clone();
-                        ok(&reply)
-                    }
+                    Some((name, value)) => ok(&altered(grant_reply(scope), name, value)),
                 })
         });
         assert!(invoke(&Host::new(), &api, &["invite", EMAIL], "")?.is_err());
@@ -441,11 +447,9 @@ fn policy_refuses_before_the_mutation_and_at_commit() -> Outcome {
         ),
     ] {
         let api = provider(move |call, scope| {
-            call.path.ends_with("/internal/operator/grant").then(|| {
-                let mut reply = grant_reply(scope);
-                reply[name] = value.clone();
-                ok(&reply)
-            })
+            call.path
+                .ends_with("/internal/operator/grant")
+                .then(|| ok(&altered(grant_reply(scope), name, &value)))
         });
         let error = invoke(&Host::new(), &api, argv, "")?
             .err()

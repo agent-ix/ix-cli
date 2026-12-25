@@ -207,6 +207,23 @@ fn happy_ttl(args: &ArgMatches, default: u8, max: u8) -> Result<u8, Failure> {
     })
 }
 
+/// The comma-separated `--groups` of an invitation.
+fn invite_groups(args: &ArgMatches) -> Result<Vec<String>, Failure> {
+    let groups = text(args, "groups")
+        .map(|groups| {
+            groups
+                .split(',')
+                .map(|group| label(group.trim()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if groups.len() > 64 {
+        return Err(Failure::invalid("Too many invite groups."));
+    }
+    Ok(groups)
+}
+
 impl Request {
     pub(super) fn parse(path: &[&str], args: &ArgMatches) -> Result<Self, Failure> {
         let target_email = || email(required(args, "email")?);
@@ -222,18 +239,7 @@ impl Request {
         };
         Ok(Self(match path {
             ["invite"] => {
-                let groups = text(args, "groups")
-                    .map(|groups| {
-                        groups
-                            .split(',')
-                            .map(|group| label(group.trim()))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                if groups.len() > 64 {
-                    return Err(Failure::invalid("Too many invite groups."));
-                }
+                let groups = invite_groups(args)?;
                 Command::Invite(invite(target_email()?, groups, happy_ttl(args, 72, 168)?)?)
             }
             ["uninvite"] => Command::Uninvite(target_email()?),

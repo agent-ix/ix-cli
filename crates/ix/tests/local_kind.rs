@@ -254,7 +254,7 @@ impl Lab {
         )
     }
 
-    fn node_id(&self, cluster: &str) -> Test<String> {
+    fn node_id(cluster: &str) -> Test<String> {
         run(Command::new("docker").args([
             "inspect",
             "--format",
@@ -326,7 +326,7 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     assert_eq!((lab.revisions("data")?, lab.revisions("apps")?), (1, 1));
     assert_eq!(lab.login()?, login);
 
-    let node = lab.node_id(&lab.target)?;
+    let node = Lab::node_id(&lab.target)?;
     let status = lab.ix(&["local", "status"])?;
     assert!(
         status.contains(&format!("{}-control-plane", lab.target)),
@@ -336,7 +336,7 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     for action in ["stop", "stop", "start", "start"] {
         lab.ix(&["local", "cluster", action])?;
     }
-    assert_eq!(lab.node_id(&lab.target)?, node);
+    assert_eq!(Lab::node_id(&lab.target)?, node);
     assert_eq!(lab.marker()?.trim(), "from-chart");
     assert_eq!((lab.revisions("data")?, lab.revisions("apps")?), (1, 1));
 

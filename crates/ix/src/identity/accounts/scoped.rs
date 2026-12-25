@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::{
-    AccountObservation, Authority, ClaimResult, Command, Exchange, InviteCondition, InviteResult,
-    Link, Member, Membership, MembershipRow, Reply, ResetAdmission, ResetExpiry, Role, RotateToken,
-    ScopedActor, ScopedOperation, TenantGrant, TenantId, Transport, uuid,
+    AccountObservation, Authority, ClaimResult, Command, Exchange, Invite, InviteCondition,
+    InviteResult, Link, Member, Membership, MembershipRow, Reply, ResetAdmission, ResetExpiry,
+    Role, RotateToken, ScopedActor, ScopedOperation, TenantGrant, TenantId, Transport, uuid,
 };
 use crate::identity::principal::{self, exchange};
 use crate::identity::{Code, Failure, kube};
@@ -863,6 +863,45 @@ impl<'a, E: Executor> Scoped<'a, E> {
             .map(Reply::Memberships)
     }
 
+    /// Issue an invitation in the granted tenant.
+    fn invite(
+        &self,
+        grant: &TenantGrant,
+        request: &Invite,
+        condition: InviteCondition,
+    ) -> Result<Reply, Failure> {
+        let body = encode(&InviteBody {
+            email: &request.email,
+            username: request.username.as_deref(),
+            display_name: request.display_name.as_deref(),
+            groups: &request.groups,
+            tenant_id: &grant.tenant.0,
+            expires_in_hours: request.expires_in_hours,
+            only_if_absent: condition == InviteCondition::AbsentAccount,
+        })?;
+        let reply = self.operator(
+            ApiMethod::Post,
+            "/internal/users/invite",
+            &body,
+            Effect::Write,
+        )?;
+        let issued: InviteReply = decode(&Self::accepted(reply, Effect::Write)?)?;
+        let token = issued
+            .invite_token
+            .or_else(|| {
+                url::Url::parse(&issued.invite_url)
+                    .ok()?
+                    .query_pairs()
+                    .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
+            })
+            .ok_or_else(Failure::protocol)?;
+        Ok(Reply::Invite(InviteResult {
+            token: SecretValue::new(token),
+            result: link(issued.invite_url, &issued.expires_at)?,
+            email_sent: issued.email_sent,
+        }))
+    }
+
     /// Save through the local browser vault. A missing browser leaves the entry unsaved.
     fn save_vault(
         &self,
@@ -914,17 +953,15 @@ impl<E: Executor> Transport for Scoped<'_, E> {
             cluster: self.client.context().server().to_owned(),
             subject,
         });
-        match request.scoped_operation() {
-            Some(operation) => self.scoped_authority(request, operation),
-            None => {
-                self.confirm_contract()?;
-                Ok(if matches!(request, Command::Claim { .. }) {
-                    Authority::Claim
-                } else {
-                    Authority::Rotate
-                })
-            }
+        if let Some(operation) = request.scoped_operation() {
+            return self.scoped_authority(request, operation);
         }
+        self.confirm_contract()?;
+        Ok(if matches!(request, Command::Claim { .. }) {
+            Authority::Claim
+        } else {
+            Authority::Rotate
+        })
     }
 
     #[implements("FR-152-AC-1", "FR-152-AC-5")]
@@ -934,38 +971,7 @@ impl<E: Executor> Transport for Scoped<'_, E> {
                 grant,
                 request,
                 condition,
-            } => {
-                let body = encode(&InviteBody {
-                    email: &request.email,
-                    username: request.username.as_deref(),
-                    display_name: request.display_name.as_deref(),
-                    groups: &request.groups,
-                    tenant_id: &grant.tenant.0,
-                    expires_in_hours: request.expires_in_hours,
-                    only_if_absent: condition == InviteCondition::AbsentAccount,
-                })?;
-                let reply = self.operator(
-                    ApiMethod::Post,
-                    "/internal/users/invite",
-                    &body,
-                    Effect::Write,
-                )?;
-                let issued: InviteReply = decode(&Self::accepted(reply, Effect::Write)?)?;
-                let token = issued
-                    .invite_token
-                    .or_else(|| {
-                        url::Url::parse(&issued.invite_url)
-                            .ok()?
-                            .query_pairs()
-                            .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
-                    })
-                    .ok_or_else(Failure::protocol)?;
-                Ok(Reply::Invite(InviteResult {
-                    token: SecretValue::new(token),
-                    result: link(issued.invite_url, &issued.expires_at)?,
-                    email_sent: issued.email_sent,
-                }))
-            }
+            } => self.invite(grant, request, condition),
             Exchange::ObserveCreation { grant, email } => {
                 let observed = match self.lookup(grant, email)? {
                     None => AccountObservation::Absent,

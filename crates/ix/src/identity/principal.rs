@@ -16,7 +16,7 @@ use super::{Code, Failure};
 pub(super) const OPERATOR: &str = "system:serviceaccount:system:ix-cli-admin";
 const REPLY_LIMIT: u64 = 1024 * 1024;
 
-/// Non-resource paths that Kubernetes lets every authenticated ServiceAccount read.
+/// Non-resource paths that Kubernetes lets every authenticated `ServiceAccount` read.
 const DISCOVERY: [&str; 13] = [
     "/.well-known/openid-configuration",
     "/api",
