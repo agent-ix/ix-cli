@@ -4,6 +4,7 @@
 //! Built-in route names and argument definitions for FR-047.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use clap::builder::{OsStringValueParser, PossibleValuesParser};
 use clap::{Arg, ArgAction, Command, value_parser};
@@ -45,6 +46,8 @@ pub(crate) fn command() -> Command {
         config(),
         elements(),
         local,
+        marketplace(),
+        marketplace_search(),
         secrets(),
         tunnel(),
         leaf("update", "Check or update the Rust IX installation")
@@ -95,6 +98,45 @@ fn elements() -> Command {
             leaf("list", "List element sources"),
             leaf("remove", "Remove an element source").arg(required("url", "URL")),
         ]),
+    ])
+}
+
+#[implements("FR-072-AC-4", "FR-072-AC-5", "FR-073-AC-5", "FR-074-AC-3")]
+fn marketplace() -> Command {
+    group("marketplace", "Manage marketplace catalog sources").subcommands([
+        leaf("add", "Register a catalog source").args([
+            required("source", "OWNER/REPO OR SOURCE"),
+            choice("kind", ["official", "private", "git", "local", "https"]),
+            option("location").value_name("HTTPS_URL_OR_ABSOLUTE_PATH"),
+            option("publisher").value_name("PUBLISHER"),
+            option("revision").value_name("GIT_COMMIT"),
+            option("credential-ref").value_name("NAMESPACE/KEY"),
+        ]),
+        leaf("list", "List registered catalog sources").arg(flag("json")),
+        leaf("remove", "Unregister a catalog source").arg(required("source", "SOURCE")),
+        marketplace_search(),
+        leaf("refresh", "Refresh marketplace catalog snapshots").args([
+            option("source").value_name("SOURCE"),
+            flag("offline"),
+            flag("json"),
+        ]),
+        leaf("index", "Generate an IX catalog index").args([
+            required("input", "INPUT").value_parser(value_parser!(PathBuf)),
+            option("output-dir")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+        ]),
+    ])
+}
+
+#[implements("FR-073-AC-5")]
+fn marketplace_search() -> Command {
+    leaf("search", "Search registered marketplace catalogs").args([
+        positional("query", "QUERY"),
+        option("source").value_name("SOURCE"),
+        flag("offline").help("Read previous snapshots without accessing sources"),
+        flag("refresh").help("Fetch new snapshots before searching"),
+        flag("json"),
     ])
 }
 
@@ -358,7 +400,17 @@ mod tests {
             .lines()
             .filter_map(|line| line.split_once('\t').map(|(path, _)| path))
             .filter(|path| !matches!(*path, "login" | "logout" | "whoami"))
-            .chain(["completion", "version"])
+            .chain([
+                "completion",
+                "version",
+                "marketplace add",
+                "marketplace list",
+                "marketplace remove",
+                "marketplace search",
+                "marketplace refresh",
+                "marketplace index",
+                "search",
+            ])
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
         let mut actual = BTreeSet::new();

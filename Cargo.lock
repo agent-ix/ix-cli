@@ -432,6 +432,7 @@ dependencies = [
  "clap_complete",
  "ix-cli-kit",
  "ix-config",
+ "ix-marketplace",
  "ix-trace-rs",
  "ix-ui",
  "nix",
