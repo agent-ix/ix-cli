@@ -14,15 +14,15 @@ use crate::{
     SecretsErrorCode,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
 mod format;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
 mod fs;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
 mod platform;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "macos-age"))))]
 mod unsupported;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "macos-age"))))]
 use unsupported as platform;
 
 /// The user-root-based age stores and the operator's invocation selector.
@@ -104,7 +104,7 @@ impl AgeStores {
         Ok(Some(match self.selection()? {
             AgeSelection::Shared => match address {
                 CredentialAddress::Legacy(id) => file(Store::Shared, id.parts()),
-                CredentialAddress::Catalog(_) => return Ok(None),
+                CredentialAddress::Catalog(_) | CredentialAddress::Module(_) => return Ok(None),
             },
             AgeSelection::Isolated => isolated(address),
         }))
@@ -164,9 +164,13 @@ enum Store {
     Shared,
     Legacy,
     Catalog,
+    Module,
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", all(target_os = "macos", feature = "macos-age"))),
+    allow(dead_code)
+)]
 struct SecretFile<'a> {
     store: Store,
     namespace: &'a str,
@@ -185,5 +189,8 @@ fn isolated(address: &CredentialAddress) -> SecretFile<'_> {
     match address {
         CredentialAddress::Legacy(id) => file(Store::Legacy, id.parts()),
         CredentialAddress::Catalog(catalog) => file(Store::Catalog, ("catalog", catalog.key())),
+        CredentialAddress::Module(module) => {
+            file(Store::Module, (module.namespace(), module.key()))
+        }
     }
 }

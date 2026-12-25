@@ -40,11 +40,18 @@ const CATALOG: Layout = Layout {
     lock: ".catalog.lock",
 };
 
+const MODULE: Layout = Layout {
+    published: "module",
+    stage: ".module-stage",
+    lock: ".module.lock",
+};
+
 fn layout(store: Store) -> Result<&'static Layout, SecretsError> {
     match store {
         Store::Shared => Err(Code::SharedAgeReadOnly.into()),
         Store::Legacy => Ok(&LEGACY),
         Store::Catalog => Ok(&CATALOG),
+        Store::Module => Ok(&MODULE),
     }
 }
 
@@ -251,7 +258,7 @@ fn scan(
 fn open_store(root: &Path, store: Store) -> Result<Option<Directory>, SecretsError> {
     match store {
         Store::Shared => fs::root(root, false),
-        Store::Legacy | Store::Catalog => {
+        Store::Legacy | Store::Catalog | Store::Module => {
             let Some(parent) = state_parent(root, false)? else {
                 return Ok(None);
             };

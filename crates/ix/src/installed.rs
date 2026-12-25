@@ -12,15 +12,17 @@ use clap_lex::RawArgs;
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     ArtifactLimits, AuthorityStore, CanonicalAdmission, InstalledModules, LifecycleCode,
-    LifecycleError, ModuleHost, NoModuleSecrets,
+    LifecycleError, ModuleHost,
 };
 use ix_marketplace::{InstallScope, TargetPlatform};
 use ix_module::protocol::BrokerFailure;
+use ix_secrets::SystemKeyring;
 use ix_trace_rs::implements;
 use semver::Version;
 
 use crate::optional;
 use crate::routes;
+use crate::secrets::module::ScopedModuleSecrets;
 
 /// Canonical admission for this build of the host.
 pub(crate) fn admission() -> Result<CanonicalAdmission, LifecycleError> {
@@ -43,12 +45,17 @@ pub(crate) fn compose(args: &[OsString]) -> InstalledModules {
     let Ok(roots) = crate::config::resolve_roots(config_root.as_deref(), no_project) else {
         return InstalledModules::unavailable(BrokerFailure::StorageUnavailable);
     };
+    compose_roots(&roots)
+}
+
+/// Read the scopes of already resolved roots.
+pub(crate) fn compose_roots(roots: &ConfigRoots) -> InstalledModules {
     match roots.user().try_exists() {
         Ok(true) => {}
         Ok(false) => return InstalledModules::default(),
         Err(_) => return InstalledModules::unavailable(BrokerFailure::StorageUnavailable),
     }
-    let (Ok(admission), Ok(scopes)) = (admission(), scopes(&roots)) else {
+    let (Ok(admission), Ok(scopes)) = (admission(), scopes(roots)) else {
         return InstalledModules::unavailable(BrokerFailure::StateInvalid);
     };
     let Some(authority) = scopes.first().map(AuthorityStore::new) else {
@@ -60,7 +67,11 @@ pub(crate) fn compose(args: &[OsString]) -> InstalledModules {
             admission,
             reserved_roots: routes::reserved_roots(),
             limits: ArtifactLimits::default(),
-            secrets: Box::new(NoModuleSecrets),
+            secrets: Box::new(ScopedModuleSecrets::new(
+                roots.clone(),
+                SystemKeyring,
+                std::env::var_os("IX_AGE_STORE"),
+            )),
         },
         &scopes,
     )

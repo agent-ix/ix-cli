@@ -165,7 +165,7 @@ impl SecretsError {
     }
 
     /// Names the refused path.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
     pub(crate) fn at(self, path: impl Into<PathBuf>) -> Self {
         self.refuse(path.into(), None)
     }
@@ -176,7 +176,7 @@ impl SecretsError {
         self.refuse(path.into(), Some(filesystem))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
     fn refuse(self, path: PathBuf, filesystem: Option<&'static str>) -> Self {
         Self {
             refused: Some(Box::new(Refused { path, filesystem })),

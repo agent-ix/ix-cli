@@ -60,6 +60,7 @@ fn name(address: &CredentialAddress) -> String {
     match address {
         CredentialAddress::Legacy(id) => id.as_str().to_owned(),
         CredentialAddress::Catalog(_) => "catalog".to_owned(),
+        CredentialAddress::Module(_) => "module".to_owned(),
     }
 }
 

@@ -453,14 +453,18 @@ fn auth_config() -> Command {
 fn secrets() -> Command {
     group("secrets", "Manage IX credentials").subcommands([
         leaf("list", "List registered secret names"),
-        leaf("rm", "Remove a stored secret").args([id(), flag("strict")]),
-        leaf("set", "Store a secret").arg(id()),
-        leaf("which", "Show how a secret is resolved").arg(id()),
+        leaf("rm", "Remove a stored secret").args([id(), flag("strict"), module_scope()]),
+        leaf("set", "Store a secret").args([id(), module_scope()]),
+        leaf("which", "Show how a secret is resolved").args([id(), module_scope()]),
         group("age", "Manage the isolated age store").subcommand(leaf(
             "import",
             "Stop npm age writers, then import with IX_AGE_STORE=isolated",
         )),
     ])
+}
+
+fn module_scope() -> Arg {
+    flag("project").help("Select a module secret of the current project")
 }
 
 fn tunnel() -> Command {
