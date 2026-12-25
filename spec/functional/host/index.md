@@ -29,3 +29,4 @@ description: "Requirements for the Rust IX host."
 * [FR-143 Diagnose the environment for a command surface](./FR-143-environment-doctor.md)
 * [FR-204 Take over shared state](./FR-204-take-over-shared-state.md) - Writer takeover at switch-over.
 * [FR-205 Deliver through npm](./FR-205-deliver-through-npm.md) - The npm package installs the Rust binary.
+* [FR-206 Retire TypeScript packages](./FR-206-retire-typescript-packages.md) - Retirement of the npm packages.
