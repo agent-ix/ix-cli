@@ -753,9 +753,10 @@ fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> 
         "server",
         "imagePullSecrets:\n  - name: ghcr-creds\n",
     );
-    assert_eq!(
-        code(bind(attempt(&[chart])??, &render)),
-        Some(DeployErrorCode::Unavailable)
-    );
+    let refused = bind(attempt(&[chart])??, &render)
+        .err()
+        .and_then(|error| error.downcast::<DeployError>().ok())
+        .map(|error| error.code());
+    assert_eq!(refused, Some(DeployErrorCode::Unavailable));
     Ok(())
 }
