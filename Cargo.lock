@@ -1503,8 +1503,10 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "ix"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "clap_complete",
+ "getrandom 0.4.4",
  "hex",
  "home",
  "ix-authoring",
@@ -1517,6 +1519,7 @@ dependencies = [
  "ix-secrets",
  "ix-trace-rs 0.1.2",
  "ix-ui",
+ "jiff",
  "nix 0.31.4",
  "rustls",
  "semver",
@@ -1528,6 +1531,8 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.24",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

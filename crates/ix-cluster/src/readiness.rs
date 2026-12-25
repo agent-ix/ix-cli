@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::{ApiReadiness, Error, ErrorCode};
+use crate::{ApiReadiness, Context, Error, ErrorCode};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -70,19 +70,7 @@ pub(crate) fn probe(
     timeout: Duration,
 ) -> Result<ApiReadiness, Error> {
     let principal = Principal::read(user)?;
-    let ca_pem = STANDARD.decode(ca_data).map_err(|_| trust_failed())?;
-    let roots = Certificate::from_pem_bundle(&ca_pem)
-        .ok()
-        .filter(|roots| !roots.is_empty())
-        .ok_or_else(trust_failed)?;
-    let mut client = Client::builder()
-        .tls_certs_only(roots)
-        .https_only(true)
-        .no_proxy()
-        .redirect(redirect::Policy::none())
-        .retry(retry::never())
-        .tls_sslkeylogfile(false)
-        .timeout(timeout);
+    let mut client = trusted_client(ca_data, timeout)?;
     if let Principal::Certificate { chain, key } = principal {
         let mut pem = Zeroizing::new(STANDARD.decode(chain).map_err(|_| auth_unsupported())?);
         let key = Zeroizing::new(STANDARD.decode(key).map_err(|_| auth_unsupported())?);
@@ -93,10 +81,7 @@ pub(crate) fn probe(
     let client = client.build().map_err(|_| trust_failed())?;
     let mut request = client.get(format!("https://{endpoint}/readyz"));
     if let Principal::Bearer(token) = principal {
-        let value = Zeroizing::new(format!("Bearer {token}"));
-        let mut header = HeaderValue::from_str(&value).map_err(|_| auth_unsupported())?;
-        header.set_sensitive(true);
-        request = request.header(AUTHORIZATION, header);
+        request = request.header(AUTHORIZATION, bearer(token)?);
     }
     let response = match request.send() {
         Ok(response) => response,
@@ -123,6 +108,115 @@ pub(crate) fn probe(
         )),
         _ => Err(invalid_reply()),
     }
+}
+
+fn trusted_client(
+    ca_data: &str,
+    timeout: Duration,
+) -> Result<reqwest::blocking::ClientBuilder, Error> {
+    let ca_pem = STANDARD.decode(ca_data).map_err(|_| trust_failed())?;
+    let roots = Certificate::from_pem_bundle(&ca_pem)
+        .ok()
+        .filter(|roots| !roots.is_empty())
+        .ok_or_else(trust_failed)?;
+    Ok(Client::builder()
+        .tls_certs_only(roots)
+        .https_only(true)
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .tls_sslkeylogfile(false)
+        .timeout(timeout))
+}
+
+fn bearer(token: &str) -> Result<HeaderValue, Error> {
+    let value = Zeroizing::new(format!("Bearer {token}"));
+    let mut header = HeaderValue::from_str(&value).map_err(|_| auth_unsupported())?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SubjectReview {
+    api_version: String,
+    kind: String,
+    #[serde(default, rename = "metadata")]
+    _metadata: std::collections::BTreeMap<String, Value>,
+    status: SubjectStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SubjectStatus {
+    user_info: SubjectUser,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectUser {
+    username: String,
+    #[serde(default, rename = "uid")]
+    _uid: Option<String>,
+    #[serde(default, rename = "groups")]
+    _groups: Vec<String>,
+    #[serde(default, rename = "extra")]
+    _extra: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+#[implements("FR-102-AC-1", "FR-102-AC-4")]
+pub(crate) fn verify_operator(
+    context: &Context,
+    token: &str,
+    timeout: Duration,
+) -> Result<(), Error> {
+    review_operator(context.server(), context.ca_data(), token, timeout)
+}
+
+fn review_operator(
+    server: &str,
+    ca_data: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<(), Error> {
+    const VERSION: &str = "authentication.k8s.io/v1";
+    const KIND: &str = "SelfSubjectReview";
+    const LIMIT: u64 = 16 * 1024;
+    let denied = || {
+        Error::new(
+            ErrorCode::ApiDenied,
+            "The verified API could not authenticate the operator credential.",
+        )
+    };
+    let client = trusted_client(ca_data, timeout)?
+        .build()
+        .map_err(|_| trust_failed())?;
+    let response = client
+        .post(format!("{server}/apis/{VERSION}/selfsubjectreviews"))
+        .header(AUTHORIZATION, bearer(token)?)
+        .header("content-type", "application/json")
+        .body(r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#)
+        .send()
+        .map_err(|_| denied())?;
+    if !response.status().is_success() {
+        return Err(denied());
+    }
+    let mut body = Vec::new();
+    response
+        .take(LIMIT + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| denied())?;
+    if u64::try_from(body.len()).map_err(|_| denied())? > LIMIT {
+        return Err(denied());
+    }
+    let review: SubjectReview = serde_json::from_slice(&body).map_err(|_| denied())?;
+    if review.api_version != VERSION
+        || review.kind != KIND
+        || review.status.user_info.username != "system:serviceaccount:system:ix-cli-admin"
+    {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 fn request_failed(error: &reqwest::Error) -> Error {
@@ -362,6 +456,63 @@ mod tests {
                     .accept()
                     .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-102-AC-1", "FR-102-AC-4")]
+    fn operator_review_uses_candidate_bearer_on_the_bound_api() -> Result<(), Box<dyn StdError>> {
+        let listener = loopback()?;
+        let server = format!("https://{}", listener.local_addr()?);
+        let config = server_config()?;
+        let ca = ca_data(CA);
+        for (status, principal, allowed) in [
+            (
+                "201 Created",
+                "system:serviceaccount:system:ix-cli-admin",
+                true,
+            ),
+            (
+                "201 Created",
+                "system:serviceaccount:other:ix-cli-admin",
+                false,
+            ),
+            (
+                "401 Unauthorized",
+                "system:serviceaccount:system:ix-cli-admin",
+                false,
+            ),
+            (
+                "302 Found",
+                "system:serviceaccount:system:ix-cli-admin",
+                false,
+            ),
+        ] {
+            let body = json!({
+                "apiVersion":"authentication.k8s.io/v1",
+                "kind":"SelfSubjectReview",
+                "status":{"userInfo":{"username": principal}}
+            })
+            .to_string();
+            let request = thread::scope(|scope| {
+                let fixture =
+                    scope.spawn(|| respond(&listener, Arc::clone(&config), status, "", &body));
+                let result = review_operator(&server, &ca, "fixture-candidate", TIMEOUT);
+                assert_eq!(result.is_ok(), allowed);
+                assert!(
+                    result
+                        .err()
+                        .is_none_or(|error| !error.to_string().contains("fixture-candidate"))
+                );
+                fixture
+                    .join()
+                    .map_err(|_| io::Error::other("TLS fixture panicked"))?
+            })?;
+            assert!(request.starts_with(
+                "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n"
+            ));
+            assert!(request.contains("\r\nauthorization: Bearer fixture-candidate\r\n"));
         }
         Ok(())
     }
