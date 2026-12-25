@@ -11,6 +11,7 @@ use std::path::{Component, Path};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ix_trace_rs::implements;
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
@@ -22,7 +23,15 @@ pub(super) const MAX_NAMESPACES: usize = 1024;
 const DIR_MODE: Mode = Mode::from_bits_truncate(0o700);
 const FILE_MODE: Mode = Mode::from_bits_truncate(0o600);
 const NOFOLLOW: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
+const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+const EXT_SUPER_MAGIC: u32 = 0xef53;
+const F2FS_SUPER_MAGIC: u32 = 0xf2f5_2010;
+const XFS_SUPER_MAGIC: u32 = 0x5846_5342;
+const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
+const TMPFS_MAGIC: u32 = 0x0102_1994;
+const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
 
+#[implements("FR-080-AC-6")]
 pub(super) fn root(path: &Path, create: bool) -> Result<Option<OwnedFd>, SecretsError> {
     let mut parts = path.components();
     if parts.next() != Some(Component::RootDir) || parts.clone().next().is_none() {
@@ -33,10 +42,10 @@ pub(super) fn root(path: &Path, create: bool) -> Result<Option<OwnedFd>, Secrets
         let Component::Normal(name) = part else {
             return Err(Code::AgeAlias.into());
         };
-        if prior_is_state && name == "age" {
+        if prior_is_state && name.as_encoded_bytes().eq_ignore_ascii_case(b"age") {
             return Err(Code::AgeAlias.into());
         }
-        prior_is_state = name == "rust-state";
+        prior_is_state = name.as_encoded_bytes().eq_ignore_ascii_case(b"rust-state");
     }
 
     let mut handle = fs::open(
@@ -45,6 +54,7 @@ pub(super) fn root(path: &Path, create: bool) -> Result<Option<OwnedFd>, Secrets
         Mode::empty(),
     )
     .map_err(|error| read_error(error, Code::AgeReadFailed))?;
+    require_case_sensitive_directory(&handle)?;
     for part in parts {
         let name = part.as_os_str();
         if let Some(child) = directory(&handle, name, false)? {
@@ -52,9 +62,11 @@ pub(super) fn root(path: &Path, create: bool) -> Result<Option<OwnedFd>, Secrets
         } else if create {
             handle = ensure_dir(&handle, name)?;
         } else {
+            require_local_permissions(&handle)?;
             return Ok(None);
         }
     }
+    require_local_permissions(&handle)?;
     let stat = fs::fstat(&handle).map_err(|error| read_error(error, Code::AgeReadFailed))?;
     if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o022 != 0 {
         return Err(Code::PermissionsDenied.into());
@@ -74,7 +86,9 @@ pub(super) fn directory(
         Mode::empty(),
     ) {
         Ok(fd) => {
+            require_case_sensitive_directory(&fd)?;
             if private {
+                require_local_permissions(&fd)?;
                 let stat =
                     fs::fstat(&fd).map_err(|error| read_error(error, Code::AgeReadFailed))?;
                 if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
@@ -92,6 +106,7 @@ pub(super) fn ensure_dir(
     parent: &OwnedFd,
     name: impl AsRef<OsStr>,
 ) -> Result<OwnedFd, SecretsError> {
+    require_local_permissions(parent)?;
     let name = name.as_ref();
     match fs::mkdirat(parent, name, DIR_MODE) {
         Ok(()) => sync_before_publish(parent)?,
@@ -122,6 +137,7 @@ pub(super) fn file(
 }
 
 fn check_file(fd: &OwnedFd, error: Code) -> Result<(), SecretsError> {
+    require_local_permissions(fd)?;
     let stat = fs::fstat(fd).map_err(|source| read_error(source, error))?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
         return Err(Code::AgeAlias.into());
@@ -130,6 +146,38 @@ fn check_file(fd: &OwnedFd, error: Code) -> Result<(), SecretsError> {
         return Err(Code::PermissionsDenied.into());
     }
     Ok(())
+}
+
+fn filesystem_type(fd: &OwnedFd) -> Result<u32, SecretsError> {
+    let stat = fs::fstatfs(fd).map_err(|error| read_error(error, Code::AgeUnavailable))?;
+    let [a, b, c, d, ..] = stat.f_type.to_le_bytes();
+    Ok(u32::from_le_bytes([a, b, c, d]))
+}
+
+#[implements("FR-080-AC-6")]
+fn require_local_permissions(fd: &OwnedFd) -> Result<(), SecretsError> {
+    // Local POSIX ACLs carry their effective mask in the group mode bits.
+    match filesystem_type(fd)? {
+        EXT_SUPER_MAGIC
+        | XFS_SUPER_MAGIC
+        | BTRFS_SUPER_MAGIC
+        | TMPFS_MAGIC
+        | OVERLAYFS_SUPER_MAGIC => Ok(()),
+        _ => Err(Code::AgeUnavailable.into()),
+    }
+}
+
+#[implements("FR-080-AC-6")]
+fn require_case_sensitive_directory(fd: &OwnedFd) -> Result<(), SecretsError> {
+    match fs::ioctl_getflags(fd) {
+        Ok(flags) if flags.bits() & FS_CASEFOLD_FL != 0 => Err(Code::AgeAlias.into()),
+        Ok(_) => Ok(()),
+        Err(Errno::NOTTY | Errno::OPNOTSUPP) => match filesystem_type(fd)? {
+            EXT_SUPER_MAGIC | F2FS_SUPER_MAGIC => Err(Code::AgeUnavailable.into()),
+            _ => Ok(()),
+        },
+        Err(error) => Err(read_error(error, Code::AgeUnavailable)),
+    }
 }
 
 pub(super) fn read(fd: OwnedFd, limit: u64, error: Code) -> Result<Vec<u8>, SecretsError> {
