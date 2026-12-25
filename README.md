@@ -28,6 +28,11 @@ the [ix-agent-skills README](../ix-agent-skills/README.md).
 `values.d/<app>.yaml` in the ix config directory. See
 [docs/site-values.md](docs/site-values.md).
 
+## Profiles and bundles
+
+`ix local up --profile <publisher>/<module>:<name>` plans the servers of an
+installed module. See [docs/local-profiles.md](docs/local-profiles.md).
+
 ## Updates
 
 `ix update` updates the Rust `ix` through Cargo, and `ix doctor` checks its

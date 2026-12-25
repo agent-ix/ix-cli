@@ -53,15 +53,15 @@ impl Site {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = self.0.command(env!("CARGO_BIN_EXE_ix"));
-        command
-            .env("STACK_TOKEN", CREDENTIAL_SENTINEL)
-            .arg("--diagnostics-format=json")
-            .args(args);
+        command.env("STACK_TOKEN", CREDENTIAL_SENTINEL).args(args);
         command
     }
 
     fn run(&self, args: &[&str]) -> io::Result<Output> {
-        self.command(args).stdin(Stdio::null()).output()
+        self.command(args)
+            .arg("--diagnostics-format=json")
+            .stdin(Stdio::null())
+            .output()
     }
 
     fn approve(&self, args: &[&str]) {
