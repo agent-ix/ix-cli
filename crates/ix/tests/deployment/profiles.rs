@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Installed profiles and bundles through the built host (FR-170 and FR-171).
+//! Installed profiles and bundles through the built host (FR-190 and FR-191).
 
 use ix_marketplace::CatalogSources;
 use ix_marketplace::lifecycle::ReceiptId;
@@ -126,7 +126,7 @@ fn names(rows: &[Value]) -> Vec<&str> {
 }
 
 #[test]
-#[trace("FR-171-AC-1", "FR-056-AC-2", "FR-052-AC-5")]
+#[trace("FR-191-AC-1", "FR-056-AC-2", "FR-052-AC-5")]
 fn installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
     let site = Site::new()?;
     let operator = [
@@ -182,9 +182,9 @@ fn assert_only_reads(calls: &str) {
 
 #[test]
 #[trace(
-    "FR-171-AC-3",
-    "FR-171-AC-4",
-    "FR-171-AC-6",
+    "FR-191-AC-3",
+    "FR-191-AC-4",
+    "FR-191-AC-6",
     "FR-108-AC-1",
     "FR-056-AC-2"
 )]
@@ -249,7 +249,7 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
 }
 
 #[test]
-#[trace("FR-171-AC-2", "FR-171-AC-3", "FR-171-AC-4")]
+#[trace("FR-191-AC-2", "FR-191-AC-3", "FR-191-AC-4")]
 fn an_unusable_selection_is_refused_before_helm() -> Test {
     let site = Site::new()?;
     site.publish("1.0.0", API_DEFAULTS)?;
@@ -290,7 +290,7 @@ fn an_unusable_selection_is_refused_before_helm() -> Test {
 }
 
 #[test]
-#[trace("FR-170-AC-4")]
+#[trace("FR-190-AC-4")]
 fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
     let site = Site::new()?;
     let definition = definition(&["api"]);
@@ -335,7 +335,7 @@ fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
 }
 
 #[test]
-#[trace("FR-170-AC-1")]
+#[trace("FR-190-AC-1")]
 fn a_module_with_a_valid_definition_validates_and_packages() -> Test {
     let site = Site::new()?;
     let published = publish_services(&site.0.path("catalog"), "1.0.0")?;
@@ -356,7 +356,7 @@ fn a_module_with_a_valid_definition_validates_and_packages() -> Test {
 }
 
 #[test]
-#[trace("FR-171-AC-7", "FR-171-AC-2")]
+#[trace("FR-191-AC-7", "FR-191-AC-2")]
 fn a_module_chart_gets_no_deployment_credential() -> Test {
     let site = Site::new()?;
     site.publish("1.0.0", API_DEFAULTS)?;

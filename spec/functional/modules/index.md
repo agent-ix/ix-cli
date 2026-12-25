@@ -26,7 +26,7 @@ from static discovery to receipt verification, activation, recovery and use.
 - [FR-131 Dispatch commands from installed receipts](./FR-131-dispatch-installed-modules.md)
 - [FR-132 Require declared module configuration and secrets](./FR-132-require-declared-module-inputs.md)
 - [FR-133 Manage module trust and operation grants](./FR-133-manage-operator-authority.md)
-- [FR-170 Admit a module's deployment definition](./FR-170-module-deployment-definitions.md)
+- [FR-190 Admit a module's deployment definition](./FR-190-module-deployment-definitions.md)
 
 ## Verification
 

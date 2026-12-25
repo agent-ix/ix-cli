@@ -123,7 +123,7 @@ pub(crate) struct PendingImage {
 
 impl PendingImage {
     /// Keep only the child rows and credential contracts of rendered children.
-    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2", "FR-171-AC-7")]
+    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2", "FR-191-AC-7")]
     pub(crate) fn bind(
         self,
         release: &mut DesiredRelease,
@@ -172,7 +172,7 @@ impl PendingImage {
     }
 
     /// Refuse every declared Secret, because a module artifact grants no credential source.
-    #[implements("FR-171-AC-7")]
+    #[implements("FR-191-AC-7")]
     fn refuse_credentials(
         &self,
         key: &ReleaseKey,
@@ -265,7 +265,7 @@ fn ungranted(release: &ReleaseKey) -> DeployError {
 }
 
 /// Prepare one marketplace release that owns its exact handoff.
-#[implements("FR-105-AC-1", "FR-171-AC-3")]
+#[implements("FR-105-AC-1", "FR-191-AC-3")]
 pub(crate) fn server_release<L: 'static>(
     package: ServerPackage<'_, L>,
     options: &ImageOptions<'_>,
@@ -485,7 +485,7 @@ pub(crate) fn chart_digest(bytes: &[u8]) -> Result<ArtifactDigest, DeployError> 
 }
 
 /// Deployment metadata that a packaged chart declares through its annotations.
-#[implements("FR-171-AC-4")]
+#[implements("FR-191-AC-4")]
 pub(crate) fn declared_metadata(bytes: &[u8]) -> Result<DeploymentMetadata, DeployError> {
     inspect(bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?
         .metadata

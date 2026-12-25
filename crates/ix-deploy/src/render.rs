@@ -325,7 +325,7 @@ fn hook_for(annotations: &BTreeMap<String, String>, mode: RenderMode) -> Result<
 ///
 /// This matches the name in every field, so it needs no list of the fields that can hold a
 /// Secret reference.
-#[implements("FR-171-AC-7")]
+#[implements("FR-191-AC-7")]
 fn names_registry_secret(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::String(text) => text == REGISTRY_SECRET,

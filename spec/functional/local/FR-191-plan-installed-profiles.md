@@ -1,5 +1,5 @@
 ---
-id: FR-171
+id: FR-191
 title: "Plan installed profiles and bundles"
 type: FR
 relationships:
@@ -7,7 +7,7 @@ relationships:
     type: derives_from
   - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-064"
     type: requires
-  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-170"
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-190"
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-105"
     type: requires
@@ -50,7 +50,7 @@ refused before IX reads a values file or a chart. They would share one
 Members that are not servers are active after installation and have no
 deployment. A selection without a server is invalid.
 
-The [admitted definition](../modules/FR-170-module-deployment-definitions.md) of
+The [admitted definition](../modules/FR-190-module-deployment-definitions.md) of
 each member's artifact supplies its chart. A member without a chart makes the
 plan unavailable. The role, namespace, tags and entry come from the chart's own
 `org.agent-ix` annotations, with the rules for a
@@ -107,18 +107,18 @@ executable, which a chart deployment does not start.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-171-AC-1 | Installing, listing, upgrading and uninstalling a module with a profile and a bundle records zero container runtime, kind, kubectl and Helm calls. Existing `values.d` files, configuration and secret files keep their exact bytes. | Test |
-| FR-171-AC-2 | A profile with members in its own and another module plans each server once, from the receipts pinned by the closure. A bundle that contains the profile and names one of its servers directly gives the same servers. An unknown name, a selection without a server, a member without a chart, and two servers of different modules with one name are refused with no Helm call. | Test |
-| FR-171-AC-3 | Distinct values in the chart, the profile defaults, the site file and a computed setting reach Helm in that order. A malformed site file of the last member is reported by path before any chart is opened. Defaults that are not a mapping, a small defaults file whose aliases expand past the limit, and two profiles with defaults for one server are refused. | Test |
-| FR-171-AC-4 | Tag filters select servers by chart annotations, and a filter that matches none is refused. `--namespace` and `--tag` apply to the selected servers. Combining a profile with a bundle, a service name or source mode is an invalid invocation. | Test |
-| FR-171-AC-5 | Authorization of a plan returns one lease for each distinct binding while its receipts are current. After the profile's module is replaced or uninstalled, or trust in a member's module is revoked, authorization returns a typed refusal and no lease. A project-scope plan is refused by a user-scope installer. | Test |
-| FR-171-AC-6 | Plan and diff previews of a profile make zero credential lookups and zero writes. The report contains no value from the defaults or the site file. | Test |
-| FR-171-AC-7 | A selected module chart that declares a credential from an environment name, a cluster Secret or a generator, itself or in a bundled chart, is refused with no Helm call and no credential lookup. One that renders `ghcr-creds` as an image pull secret of a service account or a workload, with an image of any registry, in a Secret or projected volume, in `secretKeyRef` or `envFrom`, as an Ingress TLS secret, as the name of an object, or in a Pod that is an inactive hook is refused after the render. One that names only another Secret of its own is planned. The same module installs, and a filter that excludes the server plans the others. | Test |
+| FR-191-AC-1 | Installing, listing, upgrading and uninstalling a module with a profile and a bundle records zero container runtime, kind, kubectl and Helm calls. Existing `values.d` files, configuration and secret files keep their exact bytes. | Test |
+| FR-191-AC-2 | A profile with members in its own and another module plans each server once, from the receipts pinned by the closure. A bundle that contains the profile and names one of its servers directly gives the same servers. An unknown name, a selection without a server, a member without a chart, and two servers of different modules with one name are refused with no Helm call. | Test |
+| FR-191-AC-3 | Distinct values in the chart, the profile defaults, the site file and a computed setting reach Helm in that order. A malformed site file of the last member is reported by path before any chart is opened. Defaults that are not a mapping, a small defaults file whose aliases expand past the limit, and two profiles with defaults for one server are refused. | Test |
+| FR-191-AC-4 | Tag filters select servers by chart annotations, and a filter that matches none is refused. `--namespace` and `--tag` apply to the selected servers. Combining a profile with a bundle, a service name or source mode is an invalid invocation. | Test |
+| FR-191-AC-5 | Authorization of a plan returns one lease for each distinct binding while its receipts are current. After the profile's module is replaced or uninstalled, or trust in a member's module is revoked, authorization returns a typed refusal and no lease. A project-scope plan is refused by a user-scope installer. | Test |
+| FR-191-AC-6 | Plan and diff previews of a profile make zero credential lookups and zero writes. The report contains no value from the defaults or the site file. | Test |
+| FR-191-AC-7 | A selected module chart that declares a credential from an environment name, a cluster Secret or a generator, itself or in a bundled chart, is refused with no Helm call and no credential lookup. One that renders `ghcr-creds` as an image pull secret of a service account or a workload, with an image of any registry, in a Secret or projected volume, in `secretKeyRef` or `envFrom`, as an Ingress TLS secret, as the name of an object, or in a Pod that is an inactive hook is refused after the render. One that names only another Secret of its own is planned. The same module installs, and a filter that excludes the server plans the others. | Test |
 
 ## Dependencies
 
 - [Repository templates, profiles and optional tools](../elements/FR-056-first-party-contributions.md)
 - [Authorize module use](../modules/FR-064-authorize-module-use.md)
-- [Module deployment definition](../modules/FR-170-module-deployment-definitions.md)
+- [Module deployment definition](../modules/FR-190-module-deployment-definitions.md)
 - [Typed deployment plan](./FR-105-typed-deployment-plan.md)
 - [Preview without effects](./FR-114-preview-deployment-without-effects.md)

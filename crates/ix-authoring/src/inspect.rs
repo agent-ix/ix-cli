@@ -48,7 +48,7 @@ impl InspectedModule {
     ///
     /// # Errors
     /// Returns the first failed check.
-    #[implements("FR-136-AC-1", "FR-136-AC-3", "FR-136-AC-4", "FR-170-AC-4")]
+    #[implements("FR-136-AC-1", "FR-136-AC-3", "FR-136-AC-4", "FR-190-AC-4")]
     pub fn open(
         path: &Path,
         platform: &TargetPlatform,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Deployment definitions of module artifacts (FR-170).
+//! Deployment definitions of module artifacts (FR-190).
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -84,7 +84,7 @@ fn refused(root: &Path, case: &str) {
 }
 
 #[test]
-#[trace("FR-170-AC-1")]
+#[trace("FR-190-AC-1")]
 fn a_definition_names_the_charts_and_defaults_of_the_declared_members() {
     let root = artifact();
     let absent = read(root.path()).unwrap();
@@ -113,7 +113,7 @@ fn a_definition_names_the_charts_and_defaults_of_the_declared_members() {
 }
 
 #[test]
-#[trace("FR-170-AC-2")]
+#[trace("FR-190-AC-2")]
 fn a_definition_must_match_its_schema_and_the_manifest() {
     let root = artifact();
     let valid = valid();
@@ -150,7 +150,7 @@ fn a_definition_must_match_its_schema_and_the_manifest() {
 }
 
 #[test]
-#[trace("FR-170-AC-3")]
+#[trace("FR-190-AC-3")]
 fn a_definition_reads_only_bounded_regular_files_of_its_artifact() {
     let outside = TempDir::new().unwrap();
     fs::write(outside.path().join("api.tgz"), CHART).unwrap();

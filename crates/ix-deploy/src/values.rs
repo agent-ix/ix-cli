@@ -149,7 +149,7 @@ pub(crate) fn auth_service(
 ///
 /// The parser copies an anchored node for every alias, so the input size alone does not
 /// bound the decoded size.
-#[implements("FR-171-AC-3")]
+#[implements("FR-191-AC-3")]
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     let mut budget = Budget {
         nodes: MAX_NODES,

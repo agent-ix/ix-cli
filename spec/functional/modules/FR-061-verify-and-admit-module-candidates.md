@@ -59,7 +59,7 @@ If manifest, compatibility or ownership checks fail, then the marketplace shall 
 manifest error code, `version_mismatch` when the manifest version differs from the
 resolved version, `lock_mismatch` when the declarations differ from the lock, or
 `invalid_deployment_definition` for an invalid
-[deployment definition](./FR-170-module-deployment-definitions.md).
+[deployment definition](./FR-190-module-deployment-definitions.md).
 A route owned by another module is a
 [publication conflict](./FR-062-publish-module-activations.md). These failures publish no receipt and start no process.
 

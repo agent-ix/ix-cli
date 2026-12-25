@@ -78,5 +78,5 @@ description: "Index of artifacts in this directory."
 * [FR-127 Apply only the selected entry's tunnel exposure](./FR-127-apply-verified-exposure.md)
 * [FR-128 Durably remove the owned tunnel exposure](./FR-128-remove-tunnel-exposure-durably.md)
 * [FR-129 Reconcile tunnel intent during restart and deployment](./FR-129-reconcile-tunnel-on-restart-and-deploy.md)
-* [FR-171 Plan installed profiles and bundles](./FR-171-plan-installed-profiles.md)
+* [FR-191 Plan installed profiles and bundles](./FR-191-plan-installed-profiles.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

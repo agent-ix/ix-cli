@@ -157,7 +157,7 @@ impl CanonicalAdmission {
 impl Admission for CanonicalAdmission {
     type Manifest = ModuleManifest;
 
-    #[implements("FR-061-AC-5", "FR-170-AC-4")]
+    #[implements("FR-061-AC-5", "FR-190-AC-4")]
     fn admit(
         &self,
         context: AdmissionContext<'_>,
