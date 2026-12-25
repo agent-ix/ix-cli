@@ -264,11 +264,9 @@ mod tests {
             assert!(!error.to_string().contains("fixture-token"));
             assert_eq!(server.join().unwrap().len(), 1);
         }
-        let Err(error) =
-            GitHubToken::from_environment(|_| Some(std::ffi::OsString::from("bad\ntoken")))
-        else {
-            panic!("a token with a line break was accepted");
-        };
+        let error = GitHubToken::from_environment(|_| Some(std::ffi::OsString::from("bad\ntoken")))
+            .err()
+            .unwrap();
         assert!(!error.to_string().contains("bad"));
     }
 }
