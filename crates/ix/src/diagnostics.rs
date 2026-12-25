@@ -33,6 +33,8 @@ enum ErrorCode {
     OutputFailed,
     Configuration(ConfigErrorCode),
     Cluster(ix_cluster::ErrorCode),
+    Deployment(ix_deploy::DeployErrorCode),
+    Discovery(ix_discovery::DiscoveryErrorCode),
     Identity(crate::identity::Code),
     Element(ElementErrorCode),
     Marketplace(CatalogErrorCode),
@@ -52,6 +54,8 @@ impl ErrorCode {
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
             Self::Cluster(reason) => cluster_kind(reason),
+            Self::Deployment(reason) => reason.as_str(),
+            Self::Discovery(reason) => reason.as_str(),
             Self::Identity(reason) => reason.as_str(),
             Self::Element(reason) => reason.as_str(),
             Self::Marketplace(reason) => reason.as_str(),
@@ -88,6 +92,10 @@ pub(crate) enum HostError {
     Configuration(#[from] ConfigError),
     #[error(transparent)]
     Cluster(#[from] ix_cluster::Error),
+    #[error(transparent)]
+    Deployment(#[from] ix_deploy::DeployError),
+    #[error(transparent)]
+    Discovery(#[from] ix_discovery::DiscoveryError),
     #[error(transparent)]
     Identity(#[from] crate::identity::Failure),
     #[error(transparent)]
@@ -141,6 +149,8 @@ impl HostError {
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
             Self::Cluster(error) => ErrorCode::Cluster(error.code()),
+            Self::Deployment(error) => ErrorCode::Deployment(error.code()),
+            Self::Discovery(error) => ErrorCode::Discovery(error.code()),
             Self::Identity(error) => ErrorCode::Identity(error.code),
             Self::Element(error) => ErrorCode::Element(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
@@ -162,14 +172,18 @@ impl HostError {
         }
         match self.code() {
             ErrorCode::CommandNotFound => ExitCode::from(RESERVED_COMMAND_NOT_FOUND),
-            ErrorCode::InvalidInvocation => Outcome::Invalid.into(),
+            ErrorCode::InvalidInvocation
+            | ErrorCode::Deployment(ix_deploy::DeployErrorCode::Invalid) => Outcome::Invalid.into(),
             ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
             ErrorCode::OutputFailed | ErrorCode::Module(_) | ErrorCode::Update(_) => {
                 Outcome::Internal.into()
             }
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
-            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted) => ExitCode::from(130),
-            ErrorCode::Cluster(_) => ExitCode::from(1),
+            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted)
+            | ErrorCode::Deployment(ix_deploy::DeployErrorCode::Interrupted) => ExitCode::from(130),
+            ErrorCode::Cluster(_) | ErrorCode::Deployment(_) | ErrorCode::Discovery(_) => {
+                ExitCode::from(1)
+            }
             ErrorCode::Identity(reason) => reason.exit(),
             ErrorCode::Element(reason) => elements::outcome(reason).into(),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),

@@ -8,6 +8,7 @@
 mod authoring;
 mod cluster;
 mod config;
+mod deployment;
 mod diagnostics;
 mod dispatch;
 mod doctor;

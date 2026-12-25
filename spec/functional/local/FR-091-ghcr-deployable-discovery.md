@@ -60,6 +60,12 @@ repository identity and reports new charts and changed tag or digest.
 Discovery and cache provenance confer no verified-artifact or deployment
 authority.
 
+The cache directory lies under the IX root, which also holds the credential
+stores, and those refuse a root that others can write. Create each missing
+directory with mode `0700` under any umask, for metadata snapshots and for the
+stored chart packages of [FR-107](./FR-107-plan-image-deployments.md). Never
+change the mode of an existing directory.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -68,6 +74,7 @@ authority.
 | FR-091-AC-2 | A live fixture exercises package pagination and package-scoped manifest reads. Credentials reach only the specified endpoints, HTTP failures disclose no credential, and a redirect triggers no next request. | Test |
 | FR-091-AC-3 | A synthetic clock verifies reuse before 3,600 seconds, fresh discovery at the boundary and forced refresh, and zero reads from the source port for offline hits, invalid caches and misses. One organization cannot read another's snapshot, and a failed refresh leaves the last snapshot readable. | Test |
 | FR-091-AC-4 | The refresh diff distinguishes same-named charts from different repositories. A forced cache refresh with the same tag and a different digest returns the old and new exact chart pins. | Test |
+| FR-091-AC-5 | Under umask `0002`, publishing a snapshot and a chart package below an absent root creates the root and every directory below it with mode `0700`. The same calls below an existing `0775` root succeed and leave its mode unchanged. | Test |
 
 ## Dependencies
 

@@ -21,7 +21,10 @@ use serde_json::json;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 use super::{ChartSource, Ghcr, RegistryCredential, RegistryCredentialLookup, latest_tag};
-use crate::{Chart, DeployableRole, DiscoveryError, DiscoveryErrorCode, GhcrOrganization};
+use crate::{
+    Chart, ChartArtifact, ChartRepository, DeployableRole, DiscoveryError, DiscoveryErrorCode,
+    GhcrOrganization, PublicChartSource,
+};
 
 const TLS_CA: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-ca.der");
 const TLS_CERT: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-server.der");
@@ -47,7 +50,7 @@ impl RegistryCredentialLookup for Lookup {
 
 struct Reply {
     target: String,
-    authorization: &'static str,
+    authorization: Option<&'static str>,
     status: &'static str,
     headers: String,
     body: String,
@@ -61,7 +64,7 @@ impl Reply {
     fn ok(target: impl Into<String>, authorization: &'static str, body: impl Into<String>) -> Self {
         Self {
             target: target.into(),
-            authorization,
+            authorization: Some(authorization),
             status: "200 OK",
             headers: String::new(),
             body: body.into(),
@@ -158,7 +161,7 @@ fn native_discovery_rejects_redirects_and_redacts_endpoint_failures() {
     ] {
         let replies = [Reply {
             target: "/orgs/fixture/packages?package_type=container&per_page=100&page=1".into(),
-            authorization: "Bearer fixture-pat",
+            authorization: Some("Bearer fixture-pat"),
             status,
             headers: format!(
                 "Location: https://{}/forbidden\r\n",
@@ -266,6 +269,196 @@ fn invalid_namespace_and_semver_prerelease_order_are_explicit() {
     assert_eq!(hash.as_str(), manifest_digest(APP));
 }
 
+const PACKAGE: &str = "synthetic chart archive bytes";
+const PULL: &str = "Bearer anonymous-pull";
+
+fn public_manifest() -> String {
+    json!({
+        "schemaVersion": 2,
+        "config": {"mediaType": "application/vnd.cncf.helm.config.v1+json"},
+        "layers": [{
+            "mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+            "digest": manifest_digest(PACKAGE),
+            "size": PACKAGE.len(),
+        }],
+        "annotations": {"org.agent-ix.deployable": "service"},
+    })
+    .to_string()
+}
+
+fn anonymous_token() -> Reply {
+    Reply {
+        authorization: None,
+        ..Reply::ok(
+            "/token?service=ghcr.io&scope=repository%3Afixture%2Fcharts%2Fdemo%3Apull",
+            "",
+            json!({ "token": "anonymous-pull" }).to_string(),
+        )
+    }
+}
+
+fn blob(status: &'static str, headers: String, body: &str) -> Reply {
+    Reply {
+        status,
+        headers,
+        ..Reply::ok(
+            format!("/v2/fixture/charts/demo/blobs/{}", manifest_digest(PACKAGE)),
+            PULL,
+            body,
+        )
+    }
+}
+
+fn public_pin(manifest: &str) -> crate::ChartPin {
+    crate::ChartPin {
+        organization: GhcrOrganization::try_new("fixture").unwrap(),
+        repository: ChartRepository::try_new("charts/demo").unwrap(),
+        version: crate::ChartTag::try_new("1.10.0").unwrap(),
+        digest: ix_marketplace::ArtifactDigest::try_new(&manifest_digest(manifest)).unwrap(),
+    }
+}
+
+fn acquire(replies: &[Reply], blobs: &TcpListener) -> Result<ChartArtifact, DiscoveryError> {
+    let api = listener();
+    let registry = listener();
+    let lookup = Lookup::default();
+    let native = with_blobs(&lookup, &api, &registry, blobs);
+    let result = thread::scope(|scope| {
+        let fixture = scope.spawn(|| serve(&registry, replies));
+        let result = native.public_artifact(&public_pin(&public_manifest()));
+        fixture.join().unwrap();
+        result
+    });
+    assert_eq!(lookup.0.get(), 0);
+    result
+}
+
+#[test]
+#[trace("FR-107-AC-2", "FR-107-AC-5", "FR-114-AC-1")]
+fn explicit_public_chart_is_pinned_and_acquired_without_a_credential_lookup() {
+    let api = listener();
+    let registry = listener();
+    let lookup = Lookup::default();
+    let native = native(&lookup, &api, &registry);
+    let manifest = public_manifest();
+    let mut first = Reply::ok(
+        "/v2/fixture/charts/demo/tags/list?n=100",
+        PULL,
+        json!({ "tags": ["1.9.0", "edge"] }).to_string(),
+    );
+    first.headers = "Link: </forged>; rel=\"next\"\r\n".into();
+    let replies = [
+        anonymous_token(),
+        first,
+        Reply::ok(
+            "/v2/fixture/charts/demo/tags/list?n=100&last=edge",
+            PULL,
+            json!({ "tags": ["1.10.0"] }).to_string(),
+        ),
+        Reply::ok(
+            "/v2/fixture/charts/demo/manifests/1.10.0",
+            PULL,
+            manifest.as_str(),
+        ),
+    ];
+    let pin = public_pin(&manifest);
+    let chart = thread::scope(|scope| {
+        let fixture = scope.spawn(|| serve(&registry, &replies));
+        let chart = native.public_chart(&pin.organization, &pin.repository);
+        fixture.join().unwrap();
+        chart.unwrap()
+    });
+    assert_eq!(lookup.0.get(), 0);
+    assert_eq!(chart.pin, pin);
+    assert_eq!(chart.metadata.role, DeployableRole::Service);
+
+    let blobs = listener();
+    let location = format!(
+        "Location: https://{}/signed?key=1\r\n",
+        blobs.local_addr().unwrap()
+    );
+    let replies = [
+        anonymous_token(),
+        self::manifest("charts/demo", PULL, &manifest),
+        blob("307 Temporary Redirect", location, ""),
+    ];
+    let stored = [Reply {
+        authorization: None,
+        ..Reply::ok("/signed?key=1", "", PACKAGE)
+    }];
+    let artifact = thread::scope(|scope| {
+        let fixture = scope.spawn(|| serve(&blobs, &stored));
+        let artifact = acquire(&replies, &blobs);
+        fixture.join().unwrap();
+        artifact.unwrap()
+    });
+    assert_eq!(artifact.manifest(), manifest.as_bytes());
+    assert_eq!(artifact.package(), PACKAGE.as_bytes());
+}
+
+#[test]
+#[trace("FR-107-AC-2", "FR-107-AC-5", "FR-114-AC-1")]
+fn private_replaced_and_redirected_packages_are_refused_without_a_credential_lookup() {
+    let manifest = public_manifest();
+    let elsewhere = listener();
+    let blobs = listener();
+    let private = [Reply {
+        status: "401 Unauthorized",
+        ..anonymous_token()
+    }];
+    assert_eq!(
+        acquire(&private, &blobs).unwrap_err().code(),
+        DiscoveryErrorCode::Authentication
+    );
+    let foreign = format!(
+        "Location: https://{}/signed\r\n",
+        elsewhere.local_addr().unwrap()
+    );
+    for (reply, expected) in [
+        (
+            blob("200 OK", String::new(), "replaced chart archive bytes!"),
+            DiscoveryErrorCode::InvalidMetadata,
+        ),
+        (
+            blob("307 Temporary Redirect", foreign, ""),
+            DiscoveryErrorCode::FetchFailed,
+        ),
+    ] {
+        let replies = [
+            anonymous_token(),
+            self::manifest("charts/demo", PULL, &manifest),
+            reply,
+        ];
+        assert_eq!(acquire(&replies, &blobs).unwrap_err().code(), expected);
+    }
+    // The fixed blob origin may not redirect again, even to itself.
+    let own = format!("https://{}/signed?key=1", blobs.local_addr().unwrap());
+    let replies = [
+        anonymous_token(),
+        self::manifest("charts/demo", PULL, &manifest),
+        blob("307 Temporary Redirect", format!("Location: {own}\r\n"), ""),
+    ];
+    let again = [Reply {
+        authorization: None,
+        status: "307 Temporary Redirect",
+        headers: format!("Location: {own}\r\n"),
+        ..Reply::ok("/signed?key=1", "", "")
+    }];
+    let refused = thread::scope(|scope| {
+        let fixture = scope.spawn(|| serve(&blobs, &again));
+        let refused = acquire(&replies, &blobs);
+        fixture.join().unwrap();
+        refused
+    });
+    assert_eq!(refused.unwrap_err().code(), DiscoveryErrorCode::FetchFailed);
+    for unused in [&elsewhere, &blobs] {
+        assert_eq!(
+            unused.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+}
+
 fn package_version(manifest: &str, tags: &[&str]) -> serde_json::Value {
     json!({ "name": manifest_digest(manifest), "metadata": { "container": { "tags": tags } } })
 }
@@ -305,12 +498,22 @@ fn manifest(repository: &str, auth: &'static str, body: &str) -> Reply {
 }
 
 fn native<'a>(lookup: &'a Lookup, api: &TcpListener, registry: &TcpListener) -> Ghcr<'a> {
+    with_blobs(lookup, api, registry, api)
+}
+
+fn with_blobs<'a>(
+    lookup: &'a Lookup,
+    api: &TcpListener,
+    registry: &TcpListener,
+    blobs: &TcpListener,
+) -> Ghcr<'a> {
     let roots = RootCerts::new_with_certs(&[Certificate::from_der(TLS_CA)]);
     Ghcr::with_endpoints(
         lookup,
         TlsConfig::builder().root_certs(roots).build(),
         &format!("https://{}/", api.local_addr().unwrap()),
         &format!("https://{}/", registry.local_addr().unwrap()),
+        &format!("https://{}/", blobs.local_addr().unwrap()),
     )
     .unwrap()
 }
@@ -371,7 +574,7 @@ fn serve(listener: &TcpListener, replies: &[Reply]) {
                 authorization = Some(value.trim().to_owned());
             }
         }
-        assert_eq!(authorization.as_deref(), Some(reply.authorization));
+        assert_eq!(authorization.as_deref(), reply.authorization);
         write!(
             stream,
             "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n{}",
