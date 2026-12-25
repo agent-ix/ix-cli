@@ -167,7 +167,7 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
     ///
     /// # Errors
     /// Returns validation or selected-backend errors. Catalog authorization must be stored.
-    #[implements("FR-078-AC-1", "FR-078-AC-3", "FR-078-AC-5", "FR-083-AC-2")]
+    #[implements("FR-078-AC-1", "FR-078-AC-3", "FR-078-AC-5", "FR-083-AC-4")]
     pub fn resolve(
         &self,
         declaration: &Declaration,

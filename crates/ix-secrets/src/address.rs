@@ -68,7 +68,7 @@ impl CatalogAddress {
     ///
     /// # Errors
     /// Returns [`SecretsErrorCode::IdInvalid`] if any required identity component is absent.
-    #[implements("FR-083-AC-1", "FR-083-AC-2")]
+    #[implements("FR-083-AC-4")]
     pub fn for_verified_source(
         user_root: &Path,
         source: &str,

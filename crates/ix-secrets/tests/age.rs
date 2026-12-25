@@ -294,7 +294,7 @@ fn import_keeps_all_namespaces_but_creates_separate_owner_only_state() {
 }
 
 #[test]
-#[trace("FR-083-AC-2")]
+#[trace("FR-083-AC-4")]
 fn legacy_import_cannot_populate_the_isolated_catalog_store() {
     let tmp = private_tempdir();
     let root = root(&tmp);

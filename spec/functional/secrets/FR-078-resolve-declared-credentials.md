@@ -29,7 +29,8 @@ The Rust secrets provider shall resolve each declared credential using the invoc
 | FR-078-AC-2 | A counting backend shows one initial keyring probe for storage operations in `auto`. A failed initial probe supplies the fallback reason. Pinned modes make zero calls to the unselected backend. | Test |
 | FR-078-AC-3 | A successful probe followed by a miss, lock or other operation failure keeps the same backend and yields distinct outcomes. The other backend receives zero calls. | Test |
 | FR-078-AC-4 | Help, version, completion and a non-secret route start with failing backend fixtures and complete with zero probes. | Test |
-| FR-078-AC-5 | Metadata, debug output, rendered errors and telemetry omit the synthetic secret sentinel and raw failure content for each tested source and backend failure. | Test |
+| FR-078-AC-5 | The provider's source metadata, credential debug representation and typed error text omit the synthetic secret sentinel. | Test |
+| FR-078-AC-6 | Assembled-host output and telemetry omit the synthetic secret sentinel and raw backend failure content when reporting a credential operation. | Test |
 
 ## Dependencies
 

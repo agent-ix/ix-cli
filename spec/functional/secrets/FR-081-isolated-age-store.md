@@ -25,10 +25,11 @@ The Rust age provider shall publish writes and explicit legacy imports only in t
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-081-AC-1 | Explicit selection plus a first set publishes readable isolated state with owner-only access. Without the selector, including with a different config root or project YAML claiming it, the same write receives the shared-store refusal. Invalid selectors and alias fixtures publish zero credential state. | Test |
+| FR-081-AC-1 | Explicit selection plus a first set publishes readable isolated state with owner-only access. Without the selector the same write receives the shared-store refusal. Invalid selectors and alias fixtures publish zero credential state. | Test |
 | FR-081-AC-2 | Controlled concurrent first writes and later edits retain all successful changes with one identity. A concurrent import and first write cannot overwrite the winner. Lock timeout, injected pre-publication failure and interruption preserve the prior readable snapshot. The next writer can proceed after abandoned staging is recovered. | Test |
 | FR-081-AC-3 | Explicit import copies the complete value set from a synthetic multi-namespace legacy fixture under a fresh isolated identity. Byte comparisons preserve the source. Missing, corrupt, insecure, changing and occupied cases leave the prior destination and source bytes intact. | Test |
 | FR-081-AC-4 | Delete of a missing isolated entry yields already absent and creates no credential files. Removing the last populated value leaves the identity usable. An injected post-publish durability failure yields the distinct unconfirmed code and a subsequent read identifies the visible state without retrying the write. | Test |
+| FR-081-AC-5 | With no operator selector, an assembled-host write to age receives the shared-store refusal under a config-root override or project YAML that claims isolated selection. | Test |
 
 ## Dependencies
 

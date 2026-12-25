@@ -204,7 +204,7 @@ fn locked_selected_keyring_stays_selected_and_recovers_in_a_new_session() {
 }
 
 #[test]
-#[trace("FR-078-AC-2", "FR-078-AC-5", "FR-080-AC-3")]
+#[trace("FR-078-AC-2", "FR-078-AC-5", "FR-080-AC-3", "FR-081-AC-1")]
 fn initial_probe_fallback_preserves_the_reason_and_shared_authority() {
     let tmp = tempfile::tempdir().expect("isolated directory");
     let keyring = FakeKeyring::default();
@@ -240,6 +240,11 @@ fn initial_probe_fallback_preserves_the_reason_and_shared_authority() {
     assert_eq!(keyring.0.probes.get(), 2);
     assert_eq!(keyring.0.operations.get(), 0);
     assert!(!tmp.path().join("absent").exists());
+    let invalid = AgeStores::new(tmp.path().join("absent"), Some("invalid".into()));
+    assert_eq!(
+        invalid.selection().expect_err("invalid selector").code(),
+        Code::AgeSelectionInvalid
+    );
 }
 
 #[cfg(unix)]
@@ -266,7 +271,7 @@ fn invalid_environment_encoding_is_a_redacted_error_before_backend_access() {
 }
 
 #[test]
-#[trace("FR-083-AC-1", "FR-083-AC-2")]
+#[trace("FR-083-AC-4")]
 fn storage_address_uses_every_registered_source_component() {
     let tmp = tempfile::tempdir().expect("isolated directory");
     let keyring = FakeKeyring::default();
