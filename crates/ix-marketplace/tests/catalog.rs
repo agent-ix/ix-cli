@@ -1,0 +1,618 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Public marketplace catalog contracts exercised with fixture indexes (FR-072–FR-074).
+
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::path::Path;
+use std::rc::Rc;
+use std::thread;
+
+use ix_marketplace::{
+    CatalogCache, CatalogEntry, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex,
+    CatalogSource, CatalogSourceId, CatalogSources, ContributionKind, GitRevision, HttpsEndpoint,
+    INDEX_FILENAME, LocalCatalogPath, MAX_INDEX_BYTES, Marketplace, MetadataOrigin, ModuleName,
+    NativeFetcher, PublisherId, SearchMode, SearchReport, SearchRequest, SourceLocation,
+    write_index,
+};
+use ix_trace_rs::trace;
+use tempfile::tempdir;
+
+const ALPHA: &[u8] = include_bytes!("fixtures/alpha.json");
+const BETA: &[u8] = include_bytes!("fixtures/beta.json");
+
+fn id(value: &str) -> CatalogSourceId {
+    CatalogSourceId::try_new(value).unwrap()
+}
+
+#[trace("FR-072-AC-4")]
+#[test]
+fn concurrent_registrations_merge_their_independent_source_ids() {
+    let root = tempdir().unwrap();
+    let store = CatalogSources::new(root.path());
+    let first = https("alpha", "alpha", "https://alpha.example.test/");
+    let second = https("beta", "beta", "https://beta.example.test/");
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let left = scope.spawn(|| {
+            start.wait();
+            store.add(first)
+        });
+        let right = scope.spawn(|| {
+            start.wait();
+            store.add(second)
+        });
+        left.join().unwrap().unwrap();
+        right.join().unwrap().unwrap();
+    });
+    let sources = store.list().unwrap();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.id().as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta"]
+    );
+}
+
+#[trace("FR-072-AC-4")]
+#[test]
+fn operator_registry_refuses_distribution_provenance() {
+    let root = tempdir().unwrap();
+    let store = CatalogSources::new(root.path());
+    let source = CatalogSource::new(
+        id("official"),
+        publisher("alpha"),
+        SourceLocation::Official {
+            endpoint: endpoint("https://official.example.test/"),
+        },
+    );
+    assert_eq!(
+        store.add(source.clone()).unwrap_err().code(),
+        CatalogErrorCode::SourceInvalid
+    );
+    assert!(!root.path().join("sources.json").exists());
+    fs::write(
+        root.path().join("sources.json"),
+        format!(
+            r#"{{"version":1,"sources":[{}]}}"#,
+            serde_json::to_string(&source).unwrap()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        store.list().unwrap_err().code(),
+        CatalogErrorCode::RegistryInvalid
+    );
+}
+
+fn publisher(value: &str) -> PublisherId {
+    PublisherId::try_new(value).unwrap()
+}
+
+fn endpoint(value: &str) -> HttpsEndpoint {
+    HttpsEndpoint::try_new(value).unwrap()
+}
+
+fn https(id_value: &str, publisher_value: &str, url: &str) -> CatalogSource {
+    CatalogSource::new(
+        id(id_value),
+        publisher(publisher_value),
+        SourceLocation::Https {
+            endpoint: endpoint(url),
+        },
+    )
+}
+
+#[derive(Clone)]
+struct FixtureFetcher {
+    calls: Rc<Cell<usize>>,
+    answer: Rc<RefCell<FixtureAnswer>>,
+}
+
+#[derive(Clone, Copy)]
+enum FixtureAnswer {
+    PublisherIndex,
+    Invalid,
+    Refused,
+    BetaIndex,
+}
+
+impl FixtureFetcher {
+    fn new() -> Self {
+        Self {
+            calls: Rc::new(Cell::new(0)),
+            answer: Rc::new(RefCell::new(FixtureAnswer::PublisherIndex)),
+        }
+    }
+
+    fn answer(&self, answer: FixtureAnswer) {
+        self.answer.replace(answer);
+    }
+}
+
+impl CatalogFetcher for FixtureFetcher {
+    fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        self.calls.set(self.calls.get() + 1);
+        match *self.answer.borrow() {
+            FixtureAnswer::PublisherIndex if source.publisher().as_str() == "alpha" => {
+                Ok(ALPHA.to_vec())
+            }
+            FixtureAnswer::PublisherIndex | FixtureAnswer::BetaIndex => Ok(BETA.to_vec()),
+            FixtureAnswer::Invalid => Ok(b"{\"schema_version\":2}".to_vec()),
+            FixtureAnswer::Refused => Err(CatalogError::new(
+                CatalogErrorCode::FetchFailed,
+                "fixture fetch failure",
+            )),
+        }
+    }
+}
+
+fn search<F: CatalogFetcher>(
+    marketplace: &Marketplace<F>,
+    query: Option<&str>,
+    source: Option<&CatalogSourceId>,
+    mode: SearchMode,
+    now: u64,
+) -> SearchReport {
+    marketplace
+        .search(SearchRequest {
+            query,
+            source,
+            mode,
+            now,
+        })
+        .unwrap()
+}
+
+#[trace("FR-072-AC-1")]
+#[test]
+fn source_kinds_preserve_binding_and_report_invalid_registrations() {
+    let root = tempdir().unwrap();
+    let locator = endpoint("https://catalog.example.test/index.json");
+    let locations = [
+        (
+            "official",
+            SourceLocation::Official {
+                endpoint: locator.clone(),
+            },
+        ),
+        (
+            "private",
+            SourceLocation::Private {
+                endpoint: locator.clone(),
+                credential: None,
+            },
+        ),
+        (
+            "git",
+            SourceLocation::Git {
+                repository: locator.clone(),
+                revision: GitRevision::try_new(&"a".repeat(40)).unwrap(),
+            },
+        ),
+        (
+            "local",
+            SourceLocation::Local {
+                path: LocalCatalogPath::try_new(&root.path().join(INDEX_FILENAME)).unwrap(),
+            },
+        ),
+        ("custom", SourceLocation::Https { endpoint: locator }),
+    ];
+    let sources: Vec<_> = locations
+        .into_iter()
+        .map(|(name, location)| CatalogSource::new(id(name), publisher("alpha"), location))
+        .collect();
+    let cache = CatalogCache::new(root.path().join("cache"));
+    let fetcher = FixtureFetcher::new();
+    assert_eq!(
+        Marketplace::try_new(
+            [sources[0].clone(), sources[0].clone()],
+            cache.clone(),
+            fetcher.clone()
+        )
+        .err()
+        .unwrap()
+        .code(),
+        CatalogErrorCode::SourceInvalid,
+    );
+    let marketplace = Marketplace::try_new(sources.clone(), cache, fetcher.clone()).unwrap();
+    let report = search(&marketplace, Some("meter"), None, SearchMode::Refresh, 10);
+    assert!(report.failures.is_empty());
+    assert_eq!(report.rows.len(), 10);
+    for source in sources {
+        assert_eq!(
+            report
+                .rows
+                .iter()
+                .filter(|row| row.source == *source.id() && row.publisher == *source.publisher())
+                .count(),
+            2
+        );
+    }
+    fetcher.answer(FixtureAnswer::BetaIndex);
+    let report = search(
+        &marketplace,
+        None,
+        Some(&id("official")),
+        SearchMode::Refresh,
+        11,
+    );
+    assert_eq!(report.rows, []);
+    assert_eq!(
+        report.failures[0].error.code(),
+        CatalogErrorCode::PublisherMismatch
+    );
+    for invalid in [
+        "http://catalog.example.test/index",
+        "https://user@catalog.example.test/",
+        "https://@catalog.example.test/",
+        "https://catalog.example.test/?token=value",
+        "https://catalog.example.test/#part",
+        "https:///",
+        "https://catalog.example.test/a b",
+    ] {
+        assert_eq!(
+            HttpsEndpoint::try_new(invalid).unwrap_err().code(),
+            CatalogErrorCode::SourceInvalid
+        );
+    }
+    assert!(GitRevision::try_new("main").is_err());
+    assert!(LocalCatalogPath::try_new(Path::new("ix-index.json")).is_err());
+    assert!(CatalogSourceId::try_new("../source").is_err());
+    assert!(serde_json::from_str::<CatalogSource>(r#"{"id":"catalog","publisher":"alpha","location":{"kind":"https","endpoint":"https://example.test/","token":"invalid"}}"#).is_err());
+}
+
+#[trace("FR-072-AC-2")]
+#[test]
+fn strict_index_decoder_rejects_malformed_index_documents() {
+    let valid = str::from_utf8(ALPHA).unwrap();
+    for invalid in [
+        valid.replace("1.2.0", "2.0.0"),
+        valid.replace("1.2.0", "1.2"),
+        valid.replace("\"meter\"", "\"Meter\""),
+        valid.replace("\"alpha\"", "\"../alpha\""),
+        valid.replace("\"server\", \"command\"", "\"server\", \"server\""),
+        valid.replace("\"server\", \"command\"", "\"unknown\""),
+        valid.replace("\"server\", \"command\"", ""),
+        valid.replace("\"schema_version\": 1", "\"schema_version\": 2"),
+        valid.replace(
+            "\"schema_version\": 1",
+            "\"schema_version\": 1, \"unknown\": true",
+        ),
+        valid.replace(
+            "\"name\": \"meter\"",
+            "\"name\": \"meter\", \"unknown\": true",
+        ),
+    ] {
+        assert_eq!(
+            CatalogIndex::decode(invalid.as_bytes()).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid,
+            "{invalid}"
+        );
+    }
+    assert_eq!(
+        CatalogIndex::decode(&vec![b' '; MAX_INDEX_BYTES + 1])
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::IndexTooLarge
+    );
+}
+
+#[trace("FR-072-AC-3", "FR-073-AC-1")]
+#[test]
+fn native_local_index_is_bounded_and_available_offline_only_from_cache() {
+    let root = tempdir().unwrap();
+    let path = root.path().join(INDEX_FILENAME);
+    fs::write(&path, ALPHA).unwrap();
+    let local = CatalogSource::new(
+        id("local"),
+        publisher("alpha"),
+        SourceLocation::Local {
+            path: LocalCatalogPath::try_new(&path).unwrap(),
+        },
+    );
+    let marketplace = Marketplace::try_new(
+        [local],
+        CatalogCache::new(root.path().join("cache")),
+        NativeFetcher::new(),
+    )
+    .unwrap();
+    let report = search(&marketplace, None, None, SearchMode::Offline, 5);
+    assert_eq!(
+        report.failures[0].error.code(),
+        CatalogErrorCode::OfflineCacheMiss
+    );
+    let online = search(
+        &marketplace,
+        Some("ALPHA/METER"),
+        None,
+        SearchMode::CacheFirst,
+        10,
+    );
+    assert!(online.failures.is_empty());
+    assert_eq!(online.rows.len(), 2);
+    assert_eq!(online.rows[0].version.to_string(), "2.0.0");
+    assert_eq!(online.rows[0].origin, MetadataOrigin::Fetched);
+    fs::write(&path, vec![0; MAX_INDEX_BYTES + 1]).unwrap();
+    let failed = search(&marketplace, None, None, SearchMode::Refresh, 11);
+    assert_eq!(
+        failed.failures[0].error.code(),
+        CatalogErrorCode::IndexTooLarge
+    );
+    fs::remove_file(path).unwrap();
+    let failed = search(&marketplace, None, None, SearchMode::Refresh, 12);
+    assert_eq!(
+        failed.failures[0].error.code(),
+        CatalogErrorCode::FetchFailed
+    );
+    let offline = search(&marketplace, Some("meter"), None, SearchMode::Offline, 40);
+    assert!(offline.failures.is_empty());
+    assert_eq!(offline.rows.len(), 2);
+    assert_eq!(offline.rows[0].source, id("local"));
+    assert_eq!(offline.rows[0].publisher, publisher("alpha"));
+    assert_eq!(offline.rows[0].contributions, [ContributionKind::Server]);
+    assert_eq!(offline.rows[0].origin, MetadataOrigin::Cached);
+    assert_eq!(offline.rows[0].age_seconds, 30);
+}
+
+#[trace("FR-073-AC-1", "FR-073-AC-2", "FR-073-AC-4")]
+#[test]
+fn refresh_preserves_last_good_snapshot_and_recovers_invalid_cache() {
+    let root = tempdir().unwrap();
+    let cache = CatalogCache::new(root.path());
+    let alpha = https("alpha-source", "alpha", "https://alpha.example.test/");
+    let beta = https("beta-source", "beta", "https://beta.example.test/");
+    let fetcher = FixtureFetcher::new();
+    let marketplace =
+        Marketplace::try_new([alpha.clone(), beta], cache.clone(), fetcher.clone()).unwrap();
+    let report = search(&marketplace, None, None, SearchMode::CacheFirst, 20);
+    assert!(report.failures.is_empty());
+    assert_eq!(fetcher.calls.get(), 2);
+    let alpha_cache = root.path().join("alpha-source.json");
+    let beta_cache = root.path().join("beta-source.json");
+    let original_alpha = fs::read(&alpha_cache).unwrap();
+    let original_beta = fs::read(&beta_cache).unwrap();
+    for failure in [
+        FixtureAnswer::Invalid,
+        FixtureAnswer::Refused,
+        FixtureAnswer::BetaIndex,
+    ] {
+        fetcher.answer(failure);
+        let result = search(
+            &marketplace,
+            None,
+            Some(alpha.id()),
+            SearchMode::Refresh,
+            21,
+        );
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(fs::read(&alpha_cache).unwrap(), original_alpha);
+    }
+    let original_calls = fetcher.calls.get();
+    assert_eq!(
+        search(&marketplace, None, None, SearchMode::Offline, 25)
+            .rows
+            .len(),
+        4
+    );
+    assert_eq!(fetcher.calls.get(), original_calls);
+    fs::write(&alpha_cache, b"{malformed JSON}").unwrap();
+    let report = search(&marketplace, None, None, SearchMode::Offline, 26);
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(
+        report.failures[0].error.code(),
+        CatalogErrorCode::CacheInvalid
+    );
+    assert_eq!(fetcher.calls.get(), original_calls);
+    fetcher.answer(FixtureAnswer::PublisherIndex);
+    let report = search(
+        &marketplace,
+        None,
+        Some(alpha.id()),
+        SearchMode::Refresh,
+        30,
+    );
+    assert!(report.failures.is_empty());
+    assert_eq!(fs::read(beta_cache).unwrap(), original_beta);
+    let reopened = Marketplace::try_new([alpha.clone()], cache.clone(), fetcher.clone()).unwrap();
+    let report = search(&reopened, None, None, SearchMode::Offline, 31);
+    assert_eq!(report.rows[0].age_seconds, 1);
+    for changed in [
+        https("alpha-source", "beta", "https://alpha.example.test/"),
+        https("alpha-source", "alpha", "https://new-alpha.example.test/"),
+    ] {
+        let marketplace = Marketplace::try_new([changed], cache.clone(), fetcher.clone()).unwrap();
+        let report = search(&marketplace, None, None, SearchMode::Offline, 32);
+        assert_eq!(report.rows, []);
+        assert_eq!(
+            report.failures[0].error.code(),
+            CatalogErrorCode::OfflineCacheMiss
+        );
+    }
+    assert_eq!(fetcher.calls.get(), original_calls + 1);
+}
+
+#[trace("FR-073-AC-1", "FR-073-AC-4")]
+#[test]
+fn cache_reopen_enforces_the_nested_index_wire_limit() {
+    let root = tempdir().unwrap();
+    let source = https("alpha", "alpha", "https://alpha.example.test/");
+    let catalog = str::from_utf8(ALPHA).unwrap().trim_end();
+    let catalog_body = catalog.strip_prefix('{').unwrap();
+    let padded = format!(
+        "{{{}{catalog_body}",
+        " ".repeat(MAX_INDEX_BYTES + 1 - catalog.len())
+    );
+    assert_eq!(
+        CatalogIndex::decode(padded.as_bytes()).unwrap_err().code(),
+        CatalogErrorCode::IndexTooLarge
+    );
+    let source_json = serde_json::to_string(&source).unwrap();
+    let snapshot =
+        format!(r#"{{"version":1,"source":{source_json},"fetched_at":1,"index":{padded}}}"#);
+    fs::write(root.path().join("alpha.json"), snapshot).unwrap();
+    let fetcher = FixtureFetcher::new();
+    let marketplace =
+        Marketplace::try_new([source], CatalogCache::new(root.path()), fetcher.clone()).unwrap();
+    let report = search(&marketplace, None, None, SearchMode::Offline, 31);
+    assert_eq!(report.rows, []);
+    assert_eq!(
+        report.failures[0].error.code(),
+        CatalogErrorCode::CacheInvalid
+    );
+    assert_eq!(fetcher.calls.get(), 0);
+}
+
+#[trace("FR-073-AC-3")]
+#[test]
+fn exact_selection_refuses_ambiguity_and_incomplete_views() {
+    let first = tempdir().unwrap();
+    let second = tempdir().unwrap();
+    let fetcher = FixtureFetcher::new();
+    let alpha = https("primary", "alpha", "https://alpha.example.test/");
+    let beta = https("beta-source", "beta", "https://beta.example.test/");
+    let duplicate = https("mirror", "alpha", "https://mirror.example.test/");
+    let a = Marketplace::try_new(
+        [alpha.clone(), beta.clone(), duplicate.clone()],
+        CatalogCache::new(first.path()),
+        fetcher.clone(),
+    )
+    .unwrap();
+    let b = Marketplace::try_new(
+        [duplicate, beta, alpha.clone()],
+        CatalogCache::new(second.path()),
+        fetcher,
+    )
+    .unwrap();
+    let report = search(&a, Some("MeTeR"), None, SearchMode::CacheFirst, 20);
+    assert_eq!(
+        report.rows,
+        search(&b, Some("meter"), None, SearchMode::CacheFirst, 20).rows
+    );
+    assert_eq!(
+        report
+            .rows
+            .iter()
+            .map(|row| row.source.as_str())
+            .collect::<Vec<_>>(),
+        ["mirror", "mirror", "primary", "primary", "beta-source"]
+    );
+    assert_eq!(
+        a.select("meter", None, SearchMode::Offline, 21)
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::ModuleAmbiguous
+    );
+    assert_eq!(
+        a.select("alpha/meter", None, SearchMode::Offline, 21)
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::ResolutionConflict
+    );
+    assert_eq!(
+        a.select("alpha/meter", Some(alpha.id()), SearchMode::Offline, 21)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        a.select("beta/meter", None, SearchMode::Offline, 21)
+            .unwrap()[0]
+            .publisher,
+        publisher("beta")
+    );
+    assert_eq!(
+        a.select("missing", None, SearchMode::Offline, 21)
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::ModuleMissing
+    );
+    fs::remove_file(first.path().join("mirror.json")).unwrap();
+    assert_eq!(
+        a.select("alpha/meter", None, SearchMode::Offline, 21)
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::OfflineCacheMiss
+    );
+}
+
+#[trace("FR-074-AC-1", "FR-074-AC-2")]
+#[test]
+fn generated_indexes_round_trip_and_leave_neighboring_catalogs_unchanged() {
+    let directory = tempdir().unwrap();
+    let agents_catalog = directory.path().join("agent-catalog.json");
+    let consumer = directory.path().join("consumer.lock");
+    fs::write(&agents_catalog, b"agents sentinel").unwrap();
+    fs::write(&consumer, b"consumer sentinel").unwrap();
+    let alpha = CatalogIndex::decode(ALPHA).unwrap();
+    write_index(directory.path(), &alpha).unwrap();
+    let path = directory.path().join(INDEX_FILENAME);
+    let original = fs::read(&path).unwrap();
+    let entries = alpha
+        .entries()
+        .iter()
+        .rev()
+        .map(|entry| {
+            CatalogEntry::new(
+                entry.name().clone(),
+                entry.version().clone(),
+                entry.contributions().iter().rev().copied().collect(),
+            )
+        })
+        .collect();
+    let reordered = CatalogIndex::try_new(publisher("alpha"), entries).unwrap();
+    write_index(directory.path(), &reordered).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let source = CatalogSource::new(
+        id("local"),
+        publisher("alpha"),
+        SourceLocation::Local {
+            path: LocalCatalogPath::try_new(&path).unwrap(),
+        },
+    );
+    assert_eq!(
+        CatalogIndex::decode(&NativeFetcher::new().fetch(&source).unwrap()).unwrap(),
+        alpha
+    );
+    let oversized = CatalogEntry::new(
+        ModuleName::try_new("oversized").unwrap(),
+        format!("1.0.0+{}", "a".repeat(MAX_INDEX_BYTES))
+            .parse()
+            .unwrap(),
+        vec![ContributionKind::Command],
+    );
+    let oversized = CatalogIndex::try_new(publisher("alpha"), vec![oversized]).unwrap();
+    assert_eq!(
+        write_index(directory.path(), &oversized)
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::IndexTooLarge
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read(agents_catalog).unwrap(), b"agents sentinel");
+    assert_eq!(fs::read(consumer).unwrap(), b"consumer sentinel");
+}
+
+#[trace("FR-074-AC-1")]
+#[test]
+fn an_index_at_the_inclusive_limit_can_be_published_and_reopened() {
+    let directory = tempdir().unwrap();
+    let (prefix, suffix) = (
+        r#"{"schema_version":1,"publisher":"alpha","entries":[{"name":"edge","version":"1.0.0+"#,
+        r#"","contributions":["command"]}]}"#,
+    );
+    let input = format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(MAX_INDEX_BYTES - prefix.len() - suffix.len())
+    );
+    let index = CatalogIndex::decode(input.as_bytes()).unwrap();
+    write_index(directory.path(), &index).unwrap();
+    let output = fs::read(directory.path().join(INDEX_FILENAME)).unwrap();
+    assert_eq!(output.len(), MAX_INDEX_BYTES);
+    assert_eq!(output, input.as_bytes());
+    assert_eq!(CatalogIndex::decode(&output).unwrap(), index);
+}
