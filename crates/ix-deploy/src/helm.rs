@@ -5,13 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::io::Write as _;
 use std::time::Duration;
 
 use ix_cluster::{CommandRequest, Context, Executor, Program};
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::Deserialize;
+use tempfile::NamedTempFile;
 
 use crate::error::{conflict, invalid, unavailable};
 use crate::values::strings;
@@ -46,13 +47,16 @@ pub struct Helm<'a, E> {
 }
 
 /// An upgrade invocation prepared from the exact chart staged by the planner.
-pub struct HelmUpgrade(Vec<OsString>);
+pub struct HelmUpgrade {
+    arguments: Vec<OsString>,
+    _values: Vec<NamedTempFile>,
+}
 
 impl HelmUpgrade {
     /// Native Helm arguments. A provider may execute them only with its guarded API.
     #[must_use]
     pub fn args(&self) -> &[OsString] {
-        &self.0
+        &self.arguments
     }
 }
 
@@ -66,8 +70,11 @@ pub(crate) fn upgrade(release: &DesiredRelease) -> Result<HelmUpgrade, DeployErr
     command.push(release.chart.as_os_str().to_owned());
     command.extend(options(release));
     command.push(OsString::from("--skip-crds"));
-    command.extend(values_args(release)?);
-    Ok(HelmUpgrade(command))
+    let values = stage_values(release, &mut command)?;
+    Ok(HelmUpgrade {
+        arguments: command,
+        _values: values,
+    })
 }
 
 impl<'a, E: Executor> Helm<'a, E> {
@@ -96,13 +103,15 @@ impl<'a, E: Executor> Helm<'a, E> {
         }
         let mut args = args(["template", release.key.name().as_str()]);
         args.push(release.chart.as_os_str().to_owned());
-        args.extend(values_args(release)?);
+        let _values = stage_values(release, &mut args)?;
         args.extend(options(release));
         args.push(OsString::from("--include-crds"));
-        let empty_config = release.staging.path().join("empty-kubeconfig");
-        fs::write(&empty_config, b"apiVersion: v1\nkind: Config\n")
+        let mut empty_config = NamedTempFile::new_in(release.staging.path())
             .map_err(|_| unavailable("Cannot stage the render client configuration."))?;
-        let output = self.read(&args, Some(empty_config.as_os_str()))?;
+        empty_config
+            .write_all(b"apiVersion: v1\nkind: Config\n")
+            .map_err(|_| unavailable("Cannot stage the render client configuration."))?;
+        let output = self.read(&args, Some(empty_config.path().as_os_str()))?;
         render_scope(release, &output)
     }
 
@@ -197,16 +206,23 @@ fn options(release: &DesiredRelease) -> Vec<OsString> {
     args
 }
 
-fn values_args(release: &DesiredRelease) -> Result<Vec<OsString>, DeployError> {
-    let mut args = Vec::new();
-    for (index, layer) in release.layers.iter().enumerate() {
-        let values = release.staging.path().join(format!("layer-{index}.yaml"));
-        fs::write(&values, layer.yaml()?).map_err(|_| unavailable("Cannot stage Helm values."))?;
+fn stage_values(
+    release: &DesiredRelease,
+    args: &mut Vec<OsString>,
+) -> Result<Vec<NamedTempFile>, DeployError> {
+    let mut files = Vec::new();
+    for layer in &release.layers {
+        let mut values = NamedTempFile::new_in(release.staging.path())
+            .map_err(|_| unavailable("Cannot stage Helm values."))?;
+        values
+            .write_all(&layer.yaml()?)
+            .map_err(|_| unavailable("Cannot stage Helm values."))?;
         args.push(OsString::from("--values"));
-        args.push(values.into_os_string());
+        args.push(values.path().as_os_str().to_owned());
+        files.push(values);
     }
     args.extend(strings(&release.settings)?.into_iter().map(OsString::from));
-    Ok(args)
+    Ok(files)
 }
 
 #[derive(Deserialize)]
