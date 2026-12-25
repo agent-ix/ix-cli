@@ -38,6 +38,26 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
+    /// Kind of the command diagnostic that reports this reason.
+    #[must_use]
+    pub const fn diagnostic_kind(self) -> &'static str {
+        match self {
+            Self::RootUnavailable => "config_unavailable",
+            Self::UnknownNamespace => "config_namespace_unknown",
+            Self::InvalidDeclaration => "config_internal",
+            Self::InvalidYaml
+            | Self::InvalidField
+            | Self::UnsafePermissions
+            | Self::UnsafeFile
+            | Self::FileTooLarge => "config_invalid",
+            Self::Io => "config_io",
+            Self::DiscoveryFailed => "config_discovery_failed",
+            Self::LockTimeout => "config_locked",
+            Self::EditorFailed => "config_editor_failed",
+            Self::EditConflict => "config_conflict",
+        }
+    }
+
     /// Stable diagnostic spelling of this reason.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

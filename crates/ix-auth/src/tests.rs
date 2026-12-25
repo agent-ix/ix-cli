@@ -635,6 +635,42 @@ fn clearing_one_host_isolates_the_other_and_recovers_from_each_failure() -> Resu
     Ok(())
 }
 
+#[trace("FR-172-AC-4")]
+#[test]
+fn clearing_every_host_continues_after_a_failed_deletion() -> Result<()> {
+    let site = Site::new()?;
+    let other = Script::new([
+        (200, on_host(document(), OTHER)),
+        (200, grant()),
+        approved("-2"),
+    ]);
+    site.login(OTHER, &other)?;
+    site.establish(HOST, "")?;
+    let results = |site: &Site| -> Result<Vec<_>> {
+        Ok(site
+            .sessions
+            .clear_all()?
+            .into_iter()
+            .map(|(host, result)| (host, result.ok()))
+            .collect())
+    };
+    // The first host's record is marked before its access token is deleted.
+    site.keyring.faults.arm(Some(1));
+    assert_eq!(
+        results(&site)?,
+        [
+            (HOST.to_owned(), None),
+            (OTHER.to_owned(), Some(Cleared::Removed))
+        ]
+    );
+    assert_eq!(site.session(HOST)?.0, Some(false));
+    assert_eq!(site.session(OTHER)?, (None, vec![]));
+    site.keyring.faults.arm(None);
+    assert_eq!(results(&site)?, [(HOST.to_owned(), Some(Cleared::Removed))]);
+    assert!(results(&site)?.is_empty());
+    Ok(())
+}
+
 #[trace("FR-172-AC-5", "FR-172-AC-9")]
 #[test]
 fn clearing_covers_absent_sessions_orphaned_and_missing_tokens() -> Result<()> {

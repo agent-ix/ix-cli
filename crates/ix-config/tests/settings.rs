@@ -508,3 +508,57 @@ fn an_empty_or_null_edit_preserves_the_original_mapping() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+#[trace("FR-076-AC-5")]
+#[test]
+fn removes_one_map_entry_and_leaves_absent_entries_unwritten() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let store = fixture.store(true)?;
+    assert!(!store.remove("core", "auth.hosts.one")?);
+    assert!(fixture.0.path().read_dir()?.next().is_none());
+
+    for host in ["one", "two"] {
+        store.set(
+            "core",
+            &format!("auth.hosts.{host}"),
+            r#"{"expiresAt": 7, "audience": "fixture"}"#,
+        )?;
+    }
+    store.set("core", "theme", "dark")?;
+    let file = fixture.path("user/config.yaml");
+    let before = fs::read(&file)?;
+    assert!(!store.remove("core", "auth.hosts.three")?);
+    for key in ["theme", "auth.hosts", "auth.hosts.one.expiresAt", ""] {
+        let error = store.remove("core", key).err();
+        assert_eq!(
+            error.map(|error| error.code()),
+            Some(ErrorCode::InvalidField),
+            "{key}"
+        );
+    }
+    assert_eq!(fs::read(&file)?, before);
+
+    assert!(store.remove("core", "auth.hosts.one")?);
+    let snapshot = store.snapshot("core", &empty_env, &[])?;
+    assert_eq!(
+        snapshot.get("auth.hosts"),
+        Some(&json!({"two": {"expiresAt": 7, "audience": "fixture"}}))
+    );
+    assert_eq!(snapshot.get("theme"), Some(&json!("dark")));
+    let entries = fixture.path("user").read_dir()?.count();
+    assert_eq!(entries, 1);
+
+    for (yaml, code) in [
+        (
+            "auth:\n  hosts:\n    two: {expiresAt: 7}\nunknown: 1\n",
+            ErrorCode::InvalidField,
+        ),
+        ("auth: [\n", ErrorCode::InvalidYaml),
+    ] {
+        write_private(&file, yaml)?;
+        let error = store.remove("core", "auth.hosts.two").err();
+        assert_eq!(error.map(|error| error.code()), Some(code));
+        assert_eq!(fs::read_to_string(&file)?, yaml);
+    }
+    Ok(())
+}

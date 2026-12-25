@@ -54,8 +54,10 @@ fn run(command: &mut Command) -> io::Result<ExitCode> {
 
 fn report(kind: &str, message: &str, remedy: Option<&str>) {
     let stderr = io::stderr();
+    // The human form shows only the message.
+    let message = format!("{kind}: {message}");
     let text = Renderer::process_stderr(&stderr).diagnostic(
-        Record::error(kind, message).with_fields(DiagnosticFields {
+        Record::error(kind, &message).with_fields(DiagnosticFields {
             subject: Some("flow"),
             remedy,
             ..DiagnosticFields::default()

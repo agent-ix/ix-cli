@@ -55,7 +55,7 @@ pub(crate) enum AuthError {
 impl From<&ConfigError> for AuthError {
     fn from(error: &ConfigError) -> Self {
         Self::Configuration {
-            code: error.code().as_str(),
+            code: error.code().diagnostic_kind(),
             message: error.to_string(),
         }
     }

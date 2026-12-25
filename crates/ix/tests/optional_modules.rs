@@ -1,0 +1,645 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! The packaged login and flow modules in the built host (FR-170 through FR-173).
+//!
+//! `cargo test -p ix` builds the module executables as examples. Credentials stay in a
+//! disposable age store, so these tests need Linux and never reach an operating-system
+//! keyring.
+#![cfg(target_os = "linux")]
+#![allow(clippy::panic, clippy::unwrap_used)]
+
+#[path = "support/approval.rs"]
+mod approval;
+#[path = "support/login_service.rs"]
+mod login_service;
+#[path = "support/package.rs"]
+mod package;
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, Permissions};
+use std::io::Write as _;
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
+use ix_secrets::{
+    AgeStores, BackendMode, CredentialSource, Declaration, LegacyId, Session, SystemKeyring,
+};
+use ix_trace_rs::trace;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use approval::answer;
+use login_service::{Behavior, LoginService};
+
+const IX: &str = env!("CARGO_BIN_EXE_ix");
+const AUTH: &str = "agent-ix/auth";
+const FLOW: &str = "agent-ix/flow";
+const ROOTS: [(&str, &str); 4] = [
+    ("login", AUTH),
+    ("logout", AUTH),
+    ("whoami", AUTH),
+    ("flow", FLOW),
+];
+const SETTINGS: [Namespace; 1] = [CORE];
+
+/// A private state root, a working directory and a local catalog.
+struct Site {
+    /// Beside the examples, so that they can be linked into a module directory.
+    build: TempDir,
+    /// On a filesystem that the age store supports.
+    root: TempDir,
+}
+
+impl Site {
+    fn new() -> Self {
+        let site = Self {
+            build: tempfile::tempdir_in(Path::new(IX).parent().unwrap()).unwrap(),
+            root: tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap(),
+        };
+        for name in ["state", "work", "home", "bin"] {
+            fs::create_dir(site.path(name)).unwrap();
+            fs::set_permissions(site.path(name), Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::create_dir(site.build.path().join("catalog")).unwrap();
+        site
+    }
+
+    /// A site with both modules installed from their packages.
+    fn installed() -> Self {
+        let site = Self::new();
+        let auth = site.module(
+            "ix-auth",
+            &["ix-auth-login", "ix-auth-logout", "ix-auth-whoami"],
+        );
+        let flow = site.module("ix-flow-adapter", &["ix-flow-adapter"]);
+        // The fixture case only needs a program that accepts `--version`.
+        symlink("/bin/true", site.program("ix-flow")).unwrap();
+        for module in [auth, flow] {
+            let module = module.to_str().unwrap();
+            for action in ["validate", "test"] {
+                success(&site.run(&["module", action, module]));
+            }
+            let catalog = site.catalog();
+            let package = ["module", "package", module, "--output-dir"];
+            success(&site.run(&[&package[..], &[catalog.to_str().unwrap()]].concat()));
+        }
+        fs::remove_file(site.program("ix-flow")).unwrap();
+        site.register_catalog();
+        for id in [AUTH, FLOW] {
+            success(&answer(site.command(&["install", id]), "y"));
+        }
+        site
+    }
+
+    /// Assembles a module directory from a crate's manifest and its built executables.
+    fn module(&self, package: &str, executables: &[&str]) -> PathBuf {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .with_file_name(package)
+            .join("module");
+        let module = self.build.path().join(package);
+        fs::create_dir_all(module.join("bin")).unwrap();
+        for file in ["ix-module.toml", "ix-module-test.toml"] {
+            fs::copy(source.join(file), module.join(file)).unwrap();
+        }
+        for name in executables {
+            fs::hard_link(example(name), module.join("bin").join(name)).unwrap();
+        }
+        module
+    }
+
+    fn register_catalog(&self) {
+        let index = self.catalog().join("ix-index.json");
+        success(&self.run(&[
+            "marketplace",
+            "add",
+            "local",
+            "--kind",
+            "local",
+            "--location",
+            index.canonicalize().unwrap().to_str().unwrap(),
+            "--publisher",
+            "agent-ix",
+        ]));
+    }
+
+    fn catalog(&self) -> PathBuf {
+        self.build.path().join("catalog")
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    /// Path of a program in the only `PATH` directory.
+    fn program(&self, name: &str) -> PathBuf {
+        self.path("bin").join(name)
+    }
+
+    fn command<S: AsRef<OsStr>>(&self, args: &[S]) -> Command {
+        let mut command = Command::new(IX);
+        command
+            .env_clear()
+            .env("PATH", self.path("bin"))
+            .env("HOME", self.path("home"))
+            .env("NO_COLOR", "1")
+            .env("IX_SECRETS_BACKEND", "age-file")
+            .env("IX_AGE_STORE", "isolated")
+            .current_dir(self.path("work"))
+            .stdin(Stdio::null())
+            .arg("--config-root")
+            .arg(self.path("state"))
+            .args(args);
+        command
+    }
+
+    fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn login(&self, service: &LoginService) -> Command {
+        self.command(&["login", &format!("http://{}", service.host()), "--insecure"])
+    }
+
+    fn installed_ids(&self) -> Vec<(String, u64)> {
+        let output = self.run(&["modules", "--json"]);
+        success(&output);
+        let listed: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        listed
+            .iter()
+            .map(|row| {
+                let module = row.pointer("/artifact/module").and_then(Value::as_str);
+                let receipt = row.get("receipt").and_then(Value::as_u64);
+                (module.unwrap().to_owned(), receipt.unwrap())
+            })
+            .collect()
+    }
+
+    /// Returns the recorded hosts, their records and where each access token is stored.
+    fn sessions(&self) -> Vec<(String, Value, CredentialSource)> {
+        let state = self.path("state");
+        let none = |_: &str| None;
+        let roots = ConfigRoots::resolve(&state, Some(state.as_os_str()), true, &none).unwrap();
+        let snapshot = ConfigStore::new(roots, &SETTINGS)
+            .unwrap()
+            .snapshot("core", &none, &[])
+            .unwrap();
+        let credentials = Session::new(
+            BackendMode::AgeFile,
+            SystemKeyring,
+            AgeStores::new(state.canonicalize().unwrap(), Some("isolated".into())),
+            none,
+        );
+        let hosts = snapshot.get("auth.hosts").and_then(Value::as_object);
+        hosts
+            .unwrap()
+            .iter()
+            .map(|(slug, record)| {
+                let id = LegacyId::try_new(&format!("core.auth-access-token-{slug}")).unwrap();
+                let declaration = Declaration::legacy(id, None).unwrap();
+                let host = record.get("host").and_then(Value::as_str).unwrap();
+                (
+                    host.to_owned(),
+                    record.clone(),
+                    credentials.which(&declaration).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn config(&self) -> PathBuf {
+        self.path("state/config.yaml")
+    }
+}
+
+fn example(name: &str) -> PathBuf {
+    let example = Path::new(IX).with_file_name("examples").join(name);
+    assert!(
+        example.exists(),
+        "run `cargo test -p ix` without a test name to build {}",
+        example.display()
+    );
+    example
+}
+
+fn success(output: &Output) {
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn text(bytes: &[u8]) -> &str {
+    str::from_utf8(bytes).unwrap()
+}
+
+/// Requires a baseline failure that reports `code` and writes no result.
+fn failure(output: &Output, code: &str) {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(output.stdout, b"", "{output:?}");
+    let expected = format!("error: {code}: ");
+    assert!(text(&output.stderr).contains(&expected), "{output:?}");
+}
+
+fn unavailable(site: &Site, root: &str, module: &str) {
+    let output = site.run(&["--diagnostics-format=json", root, "service.example"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.stdout, b"");
+    let record: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(record.get("kind"), Some(&json!("provider_unavailable")));
+    let remedy = format!("ix install {module}");
+    assert_eq!(record.get("remedy"), Some(&json!(remedy)));
+}
+
+fn listed_roots(site: &Site) -> Vec<&'static str> {
+    let help = site.run(&["--help"]);
+    success(&help);
+    let help = text(&help.stdout);
+    ROOTS
+        .into_iter()
+        .map(|(root, _)| root)
+        .filter(|root| {
+            help.lines()
+                .any(|line| line.split_whitespace().any(|word| word == *root))
+        })
+        .collect()
+}
+
+#[test]
+#[trace("FR-170-AC-1", "FR-056-AC-3", "FR-056-AC-4")]
+fn the_base_distribution_offers_no_optional_command() {
+    let site = Site::new();
+    for (root, module) in ROOTS {
+        unavailable(&site, root, module);
+    }
+    assert_eq!(listed_roots(&site), [""; 0]);
+    assert_eq!(fs::read_dir(site.path("state")).unwrap().count(), 0);
+}
+
+#[test]
+#[trace("FR-170-AC-2")]
+fn only_the_assigned_module_may_declare_an_optional_root() {
+    let site = Site::new();
+    for (name, id, root, path) in [
+        ("other", "agent-ix/other", "login", "[]"),
+        ("foreign", "agent-ix/flow", "whoami", "[]"),
+        ("nested", "agent-ix/auth", "login", "[\"device\"]"),
+    ] {
+        let manifest = format!(
+            r#"
+            manifest_version = 1
+            id = "{id}"
+            version = "1.0.0"
+            [compatibility]
+            host = "*"
+            [[commands]]
+            root = "{root}"
+            [[commands.routes]]
+            path = {path}
+            help = "Claim a reserved root"
+            executable = {{ entrypoint = "bin/demo", mode = "passthrough" }}
+            "#
+        );
+        let module = site.build.path().join(name);
+        fs::create_dir_all(module.join("bin")).unwrap();
+        fs::write(module.join("ix-module.toml"), &manifest).unwrap();
+        fs::hard_link(example("module-fixture"), module.join("bin/demo")).unwrap();
+        for action in [&["module", "validate"][..], &["link"]] {
+            let args = [
+                &["--diagnostics-format=json"],
+                action,
+                &[module.to_str().unwrap()],
+            ]
+            .concat();
+            let output = site.run(&args);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let record: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(record.get("kind"), Some(&json!("admission_rejected")));
+            assert_eq!(record.get("reason"), Some(&json!("reserved_route")));
+        }
+
+        let published =
+            package::publish(&site.catalog(), &example("module-fixture"), &manifest, &[]);
+        published.unwrap();
+    }
+    site.register_catalog();
+    for id in ["agent-ix/other", FLOW, AUTH] {
+        let output = answer(site.command(&["install", id]), "y");
+        assert!(!output.status.success(), "{output:?}");
+    }
+    assert_eq!(site.installed_ids(), []);
+    for (root, module) in ROOTS {
+        unavailable(&site, root, module);
+    }
+}
+
+#[test]
+#[trace("FR-170-AC-2", "FR-171-AC-1", "FR-172-AC-1", "FR-056-AC-3")]
+fn two_hosts_log_in_and_one_logs_out() {
+    let site = Site::installed();
+    assert_eq!(listed_roots(&site), ROOTS.map(|(root, _)| root));
+    let (one, two) = (LoginService::start("one"), LoginService::start("two"));
+
+    let empty = site.run(&["whoami"]);
+    success(&empty);
+    assert!(text(&empty.stdout).contains("Not logged in. Run `ix login <host>`"));
+    let empty = site.run(&["logout"]);
+    success(&empty);
+    assert!(text(&empty.stdout).contains("Nothing to do."));
+    assert!(!site.config().exists());
+
+    for (service, name) in [(&one, "one"), (&two, "two")] {
+        let output = site.login(service).output().unwrap();
+        success(&output);
+        assert!(text(&output.stdout).contains(&service.host()), "{output:?}");
+        assert!(text(&output.stdout).contains("expires "), "{output:?}");
+        let page = format!(
+            "Open http://{}/approve?user_code=WXYZ-1234\nConfirm the code WXYZ-1234\n",
+            service.host()
+        );
+        assert_eq!(text(&output.stderr), page);
+        let config = fs::read(site.config()).unwrap();
+        for secret in ["access-", "refresh-", "device-code-"] {
+            for bytes in [&output.stdout, &output.stderr, &config] {
+                assert!(!text(bytes).contains(&format!("{secret}{name}")));
+            }
+        }
+        let requests = service.requests();
+        let paths: Vec<_> = requests.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/.well-known/agentix-service.json",
+                "/device/authorize",
+                "/device/token",
+                "/device/token"
+            ]
+        );
+        let sent = requests.get(1).map(|(_, body)| body);
+        assert_eq!(
+            sent,
+            Some(&json!({"client_id": "ix-cli", "audience": name, "scope": "openid fixture:read"}))
+        );
+    }
+
+    let whoami = site.run(&["whoami"]);
+    success(&whoami);
+    for (service, audience) in [(&one, "audience one"), (&two, "audience two")] {
+        assert!(text(&whoami.stdout).contains(&service.host()));
+        assert!(text(&whoami.stdout).contains(audience));
+    }
+    let kept: Vec<_> = site
+        .sessions()
+        .into_iter()
+        .filter(|(host, ..)| *host == two.host())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_ne!(kept.first().unwrap().2, CredentialSource::Unset);
+
+    let logout = site.run(&["logout", "--host", &one.host()]);
+    success(&logout);
+    assert!(text(&logout.stdout).contains(&one.host()), "{logout:?}");
+    assert_eq!(site.sessions(), kept);
+    let absent = site.run(&["whoami", "--host", &one.host()]);
+    success(&absent);
+    assert!(text(&absent.stdout).contains("Not logged in"), "{absent:?}");
+    let present = site.run(&["whoami", &format!("--host=HTTP://{}/x", two.host())]);
+    assert!(text(&present.stdout).contains(&two.host()), "{present:?}");
+
+    success(&site.run(&["logout"]));
+    assert_eq!(site.sessions(), []);
+    assert_eq!((one.requests(), two.requests()), (vec![], vec![]));
+}
+
+#[test]
+#[trace(
+    "FR-171-AC-2",
+    "FR-171-AC-3",
+    "FR-171-AC-4",
+    "FR-171-AC-7",
+    "FR-172-AC-2",
+    "FR-172-AC-4",
+    "FR-172-AC-6",
+    "FR-172-AC-8"
+)]
+fn refused_logins_and_logouts_leave_sessions_in_place() {
+    let site = Site::installed();
+    let (service, elsewhere) = (LoginService::start("one"), LoginService::start("two"));
+    service.behave(Behavior::ApproveExpired);
+    success(&site.login(&service).output().unwrap());
+    let before = (site.sessions(), fs::read(site.config()).unwrap());
+    let whoami = site.run(&["whoami"]);
+    success(&whoami);
+    assert!(text(&whoami.stdout).contains("expired "), "{whoami:?}");
+    service.requests();
+
+    for (behavior, code, requests) in [
+        (Behavior::Deny, "access_denied", 3),
+        (
+            Behavior::Redirect(elsewhere.address()),
+            "discovery_failed",
+            1,
+        ),
+        (Behavior::Oversized, "discovery_failed", 1),
+    ] {
+        service.behave(behavior);
+        let output = site.login(&service).output().unwrap();
+        failure_after_page(&output, code);
+        assert!(!text(&output.stderr).contains("service-detail"));
+        assert_eq!(service.requests().len(), requests, "{behavior:?}");
+    }
+    assert_eq!(elsewhere.requests(), []);
+
+    service.behave(Behavior::Approve);
+    let plain = format!("http://{}", service.host());
+    failure(&site.run(&["login", &plain]), "host_insecure");
+    let named = format!("http://user@{}", service.host());
+    failure(&site.run(&["login", &named, "--insecure"]), "host_invalid");
+    let unknown = site.run(&["login", &plain, "--insecure", "--unknown"]);
+    assert_eq!(unknown.status.code(), Some(3), "{unknown:?}");
+
+    let shared = |mut command: Command| {
+        let output = command.env_remove("IX_AGE_STORE").output().unwrap();
+        failure(&output, "secret_shared_age_read_only");
+    };
+    shared(site.login(&service));
+    shared(site.command(&["logout"]));
+
+    let project = site.path("work/.ix");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("config.yaml"), "secretsBackend: keyring\n").unwrap();
+    let whoami = site.run(&["whoami"]);
+    success(&whoami);
+    assert!(text(&whoami.stdout).contains(&service.host()));
+    assert_eq!(service.requests(), []);
+    assert_eq!((site.sessions(), fs::read(site.config()).unwrap()), before);
+
+    fs::write(site.config(), "unknown: 1\n").unwrap();
+    failure(&site.login(&service).output().unwrap(), "config_invalid");
+    for args in [&["whoami"][..], &["logout"]] {
+        failure(&site.run(args), "config_invalid");
+    }
+    assert_eq!(service.requests(), []);
+    assert_eq!(fs::read(site.config()).unwrap(), b"unknown: 1\n");
+}
+
+/// As [`failure`], for a login that may have shown its approval page first.
+fn failure_after_page(output: &Output, code: &str) {
+    failure(output, code);
+    let errors = text(&output.stderr).matches("error: ").count();
+    assert_eq!(errors, 1, "{output:?}");
+}
+
+#[test]
+#[trace("FR-170-AC-3", "FR-171-AC-6")]
+fn a_login_starts_the_desktop_browser_once_unless_disabled() {
+    let site = Site::installed();
+    let service = LoginService::start("one");
+    symlink(example("module-fixture"), site.program("xdg-open")).unwrap();
+    let opened = site.path("home/opened");
+    let mut flagged = site.login(&service);
+    flagged.arg("--no-browser").env("DISPLAY", ":99");
+    let mut disabled = site.login(&service);
+    disabled.env("DISPLAY", ":99").env("IX_NO_BROWSER", "1");
+    let mut standard = site.login(&service);
+    standard.env("DISPLAY", ":99").env("NO_BROWSER", "true");
+    for mut command in [site.login(&service), flagged, disabled, standard] {
+        service.behave(Behavior::Approve);
+        success(&command.output().unwrap());
+        assert!(!opened.exists(), "{command:?}");
+    }
+
+    service.behave(Behavior::Approve);
+    let output = site.login(&service).env("DISPLAY", ":99").output().unwrap();
+    success(&output);
+    let started = Instant::now();
+    while !opened.exists() && started.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let page = format!("http://{}/approve?user_code=WXYZ-1234\n", service.host());
+    assert!(text(&output.stderr).contains(&page));
+    assert_eq!(fs::read_to_string(opened).unwrap(), page);
+}
+
+#[test]
+#[trace(
+    "FR-170-AC-3",
+    "FR-173-AC-1",
+    "FR-173-AC-2",
+    "FR-173-AC-3",
+    "FR-173-AC-4",
+    "FR-056-AC-4"
+)]
+fn flow_becomes_the_installed_ix_flow() {
+    let site = Site::installed();
+    let missing = |site: &Site| {
+        let output = site.run(&["flow", "run"]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(text(&output.stderr).contains("provider_unavailable: "));
+    };
+    missing(&site);
+    symlink(example("module-fixture"), site.path("work/ix-flow")).unwrap();
+    missing(&site);
+    fs::remove_file(site.path("work/ix-flow")).unwrap();
+    fs::write(site.program("ix-flow"), "#!/absent/interpreter\n").unwrap();
+    missing(&site);
+    fs::set_permissions(site.program("ix-flow"), Permissions::from_mode(0o755)).unwrap();
+    let broken = site.run(&["flow", "run"]);
+    assert_eq!(broken.status.code(), Some(4), "{broken:?}");
+    assert!(text(&broken.stderr).contains("provider_failed: "));
+    for directory in ["work", "home"] {
+        assert_eq!(fs::read_dir(site.path(directory)).unwrap().count(), 0);
+    }
+
+    fs::remove_file(site.program("ix-flow")).unwrap();
+    symlink(example("module-fixture"), site.program("ix-flow")).unwrap();
+    let help = site.run(&["flow", "--help"]);
+    success(&help);
+    assert!(text(&help.stdout).contains("Run Agent IX workflows with the installed ix-flow"));
+    // The fixture ends with this status for a scenario that it does not know.
+    let forwarded = site.run(&["flow", "run", "--help"]);
+    assert_eq!(forwarded.status.code(), Some(70), "{forwarded:?}");
+
+    let arguments: Vec<OsString> = [
+        &b"--config-root"[..],
+        b"",
+        b"--",
+        b"--help",
+        b"-h",
+        b"two words",
+        b"\xff\xfe",
+        b"--diagnostics-format=json",
+    ]
+    .map(|bytes| OsString::from_vec(bytes.to_vec()))
+    .into();
+    let record = site.path("record");
+    let mut args = vec!["flow".into(), "record".into(), record.clone().into()];
+    args.extend(arguments.iter().cloned());
+    let output = site.command(&args).env("DISPLAY", ":99").output().unwrap();
+    success(&output);
+    let recorded = fs::read(record).unwrap();
+    let mut expected = Vec::new();
+    for argument in arguments {
+        expected.extend(argument.into_vec());
+        expected.push(0);
+    }
+    expected.push(b'\n');
+    let environment = recorded.strip_prefix(&expected[..]).unwrap();
+    let names: Vec<_> = environment
+        .split(|byte| *byte == 0)
+        .map(|name| str::from_utf8(name).unwrap())
+        .collect();
+    assert!(names.contains(&"PATH"), "{names:?}");
+    for withheld in ["DISPLAY", "IX_SECRETS_BACKEND", "IX_AGE_STORE"] {
+        assert!(!names.contains(&withheld), "{names:?}");
+    }
+
+    let mut child = site
+        .command(&["flow", "relay"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"standard input")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    success(&output);
+    let directory = site.path("work").canonicalize().unwrap();
+    assert_eq!(
+        text(&output.stdout),
+        format!("{}\nstandard input", directory.display())
+    );
+
+    assert_eq!(site.run(&["flow", "exit", "7"]).status.code(), Some(7));
+    let aborted = site.run(&["flow", "abort"]).status;
+    assert_eq!(aborted.code(), Some(128 + 6), "{:?}", aborted.signal());
+}
+
+#[test]
+#[trace("FR-170-AC-4")]
+fn removing_the_login_module_keeps_sessions_and_the_flow_module() {
+    let site = Site::installed();
+    let service = LoginService::start("one");
+    success(&site.login(&service).output().unwrap());
+    let sessions = site.sessions();
+    let ids = site.installed_ids();
+    let (_, receipt) = ids.iter().find(|(module, _)| module == AUTH).unwrap();
+    let output = answer(site.command(&["uninstall", &receipt.to_string()]), "y");
+    success(&output);
+
+    for (root, module) in ROOTS.into_iter().filter(|(_, module)| *module == AUTH) {
+        unavailable(&site, root, module);
+    }
+    assert_eq!(site.sessions(), sessions);
+    symlink(example("module-fixture"), site.program("ix-flow")).unwrap();
+    assert_eq!(site.run(&["flow", "exit", "5"]).status.code(), Some(5));
+}

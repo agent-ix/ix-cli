@@ -1538,6 +1538,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "home",
+ "ix-auth",
  "ix-authoring",
  "ix-cli-kit",
  "ix-cluster",

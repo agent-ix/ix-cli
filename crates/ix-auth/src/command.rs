@@ -20,7 +20,7 @@ use jiff::{SignedDuration, Timestamp, Unit};
 use crate::browser;
 use crate::error::AuthError;
 use crate::host::{Endpoint, ServiceHost};
-use crate::session::{Cleared, Metadata, Sessions, TokenMetadata, UserConfig};
+use crate::session::{Cleared, Metadata, Sessions, UserConfig};
 use crate::transport::{Http, SystemClock};
 
 /// Exit status of a failed command, as in the npm entrypoint.
@@ -100,13 +100,18 @@ fn report(
     error: &AuthError,
     host: Option<&str>,
 ) -> io::Result<()> {
-    diagnostics.diagnostic(Record::error(error.code(), &error.to_string()).with_fields(
-        DiagnosticFields {
+    // The human form shows only the message, and a credential error already starts with its code.
+    let message = match error {
+        AuthError::Secrets(error) => error.to_string(),
+        error => format!("{}: {error}", error.code()),
+    };
+    diagnostics.diagnostic(
+        Record::error(error.code(), &message).with_fields(DiagnosticFields {
             subject: host,
             remedy: error.remedy(),
             ..DiagnosticFields::default()
-        },
-    ))
+        }),
+    )
 }
 
 fn variable(name: &str) -> Option<OsString> {
@@ -180,11 +185,7 @@ fn run_logout(args: &ArgMatches, diagnostics: &mut Diagnostics<'_>) -> Result<Ex
     let sessions = Sessions::new(config, credentials);
     let results = match &host {
         Some(host) => vec![(host.to_string(), sessions.clear_host(host))],
-        None => sessions
-            .records()?
-            .iter()
-            .map(|(slug, record)| (label(slug, record), sessions.clear(slug, record)))
-            .collect(),
+        None => sessions.clear_all()?,
     };
     let mut cleared = Vec::new();
     let mut failed = false;
@@ -197,7 +198,7 @@ fn run_logout(args: &ArgMatches, diagnostics: &mut Diagnostics<'_>) -> Result<Ex
                 diagnostics.diagnostic(
                     Record::warning(
                         "tokens_missing",
-                        "The selected credential store held no token of this session. Another store may still hold one.",
+                        "tokens_missing: The selected credential store held no token of this session. Another store may still hold one.",
                     )
                     .with_fields(DiagnosticFields {
                         subject: Some(host),
@@ -250,7 +251,7 @@ fn run_whoami(args: &ArgMatches, _: &mut Diagnostics<'_>) -> Result<ExitCode, Au
                 .map(|audience| format!("audience {audience}, "))
                 .unwrap_or_default();
             let state = describe(record.expiry(), now);
-            (label(slug, record), format!("{audience}{state}"))
+            (record.label(slug), format!("{audience}{state}"))
         })
         .collect();
     let rows: Vec<_> = rows
@@ -259,12 +260,6 @@ fn run_whoami(args: &ArgMatches, _: &mut Diagnostics<'_>) -> Result<ExitCode, Au
         .collect();
     listing("ix whoami", &rows, "Stored login sessions.")?;
     Ok(ExitCode::SUCCESS)
-}
-
-fn label(slug: &str, record: &TokenMetadata) -> String {
-    record
-        .host()
-        .map_or_else(|| slug.to_owned(), |host| host.to_string())
 }
 
 pub(crate) fn describe(expiry: Option<Timestamp>, now: Timestamp) -> String {

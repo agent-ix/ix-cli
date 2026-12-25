@@ -76,6 +76,12 @@ impl TokenMetadata {
         self.host.as_deref().map(ServiceHost::recorded)
     }
 
+    /// Names the owner, or the record's key when the record has no host.
+    pub(crate) fn label(&self, slug: &str) -> String {
+        self.host()
+            .map_or_else(|| slug.to_owned(), |host| host.to_string())
+    }
+
     /// Whether this record belongs to `host`. A record without a host belongs to its key.
     pub(crate) fn is_of(&self, host: &ServiceHost) -> bool {
         self.host().is_none_or(|owner| owner == *host)
@@ -286,9 +292,18 @@ impl<M: Metadata, K: Keyring> Sessions<M, K> {
         }
     }
 
-    /// Clears one recorded session.
-    #[implements("FR-172-AC-4", "FR-172-AC-9")]
-    pub(crate) fn clear(&self, slug: &str, record: &TokenMetadata) -> Result<Cleared, AuthError> {
+    /// Clears every recorded session in key order and continues after a failure.
+    #[implements("FR-172-AC-4")]
+    pub(crate) fn clear_all(&self) -> Result<Vec<(String, Result<Cleared, AuthError>)>, AuthError> {
+        Ok(self
+            .records()?
+            .iter()
+            .map(|(slug, record)| (record.label(slug), self.clear(slug, record)))
+            .collect())
+    }
+
+    #[implements("FR-172-AC-9")]
+    fn clear(&self, slug: &str, record: &TokenMetadata) -> Result<Cleared, AuthError> {
         let ids = TokenIds::of(slug)?;
         self.credentials.preflight_write(&ids.access)?;
         let complete = record.expiry().is_some();

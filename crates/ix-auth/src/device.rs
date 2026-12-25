@@ -232,7 +232,7 @@ struct TokenReply {
 }
 
 fn decide(reply: Reply) -> Result<Decision, AuthError> {
-    // A gateway can answer without a JSON body.
+    // An intermediary can answer without a JSON body.
     let answer: TokenReply = serde_json::from_slice(&reply.body).unwrap_or_default();
     if reply.is_success() && !answer.access_token.is_empty() {
         return Ok(Decision::Approved(Tokens {

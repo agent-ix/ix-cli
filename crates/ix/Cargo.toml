@@ -47,6 +47,7 @@ nix = { version = "0.31", default-features = false, features = ["poll"] }
 ix-cli-kit.workspace = true
 
 [dev-dependencies]
+ix-auth = { path = "../ix-auth" }
 aws-lc-rs = { version = "1.20.0", default-features = false }
 flate2 = "1.1.11"
 hex = "0.4.3"
@@ -63,6 +64,22 @@ rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs
 [[example]]
 name = "host-element-tools"
 path = "../ix-elements/tests/support/tools.rs"
+
+[[example]]
+name = "ix-auth-login"
+path = "../ix-auth/src/bin/login.rs"
+
+[[example]]
+name = "ix-auth-logout"
+path = "../ix-auth/src/bin/logout.rs"
+
+[[example]]
+name = "ix-auth-whoami"
+path = "../ix-auth/src/bin/whoami.rs"
+
+[[example]]
+name = "ix-flow-adapter"
+path = "../ix-flow-adapter/src/main.rs"
 
 [lints]
 workspace = true
