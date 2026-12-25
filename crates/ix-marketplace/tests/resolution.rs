@@ -13,12 +13,13 @@ use std::path::PathBuf;
 use std::slice::from_ref;
 
 use ix_marketplace::{
-    ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogEntry, CatalogError, CatalogErrorCode,
-    CatalogIndex, CatalogRelease, CatalogSource, CatalogSourceId, ContributionDeclaration,
-    ContributionKey, ContributionKind, ContributionName, ContributionRef, DependencyRequirement,
-    InstallScope, LocalCatalogPath, MAX_RESOLUTION_LOCK_BYTES, Marketplace, ModuleId, ModuleName,
-    ModuleRequest, NativeFetcher, PlatformArtifact, PublisherId, ResolutionLock, ResolutionRequest,
-    SearchMode, SearchRequest, SourceLocation, TargetPlatform, write_index,
+    ApprovedRelease, ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogEntry, CatalogError,
+    CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource, CatalogSourceId,
+    ContributionDeclaration, ContributionKey, ContributionKind, ContributionName, ContributionRef,
+    DependencyRequirement, InstallScope, LocalCatalogPath, MAX_RESOLUTION_LOCK_BYTES, Marketplace,
+    ModuleId, ModuleName, ModuleRequest, NativeFetcher, PlatformArtifact, PublisherId,
+    ResolutionLock, ResolutionRequest, SearchMode, SearchRequest, SourceLocation, TargetPlatform,
+    write_index,
 };
 use ix_module::manifest::ContributionKind as MemberKind;
 use ix_trace_rs::trace;
@@ -871,6 +872,66 @@ fn lock_decode_normalizes_order_and_refuses_invalid_graphs_and_wire_data() {
             .code(),
         CatalogErrorCode::ResolutionLockTooLarge,
     );
+}
+
+#[trace("FR-187-AC-2")]
+#[test]
+fn an_approved_release_covers_only_its_exact_catalog_release() {
+    let f = Fixture::new();
+    let source = f.catalog(
+        "catalog",
+        "team",
+        vec![
+            entry("app", "1.0.0", release(Vec::new())),
+            entry("other", "1.0.0", release(Vec::new())),
+        ],
+    );
+    let lock = f
+        .resolve(
+            std::slice::from_ref(&source),
+            &[root(None, "app", "*")],
+            &[],
+        )
+        .unwrap();
+    let approved = |value: &str| value.parse::<ApprovedRelease>().unwrap();
+    assert!(approved("team/app@1.0.0").covers(&lock));
+    for other in ["team/app@1.0.1", "team/other@1.0.0", "guild/app@1.0.0"] {
+        assert!(!approved(other).covers(&lock), "{other}");
+    }
+
+    // A second root is more than the release that was approved.
+    let two = f
+        .resolve(
+            &[source],
+            &[root(None, "app", "*"), root(None, "other", "*")],
+            &[],
+        )
+        .unwrap();
+    assert!(!approved("team/app@1.0.0").covers(&two));
+
+    // A directory can claim the same name and version.
+    let mut linked: Value = serde_json::from_slice(&lock.encode().unwrap()).unwrap();
+    linked["artifacts"][0]["artifact"]["source"] = json!("local-link");
+    let linked = ResolutionLock::decode(&serde_json::to_vec(&linked).unwrap(), &f.scope).unwrap();
+    assert!(!approved("team/app@1.0.0").covers(&linked));
+
+    for malformed in [
+        "",
+        "team/app",
+        "app@1.0.0",
+        "team/app@",
+        "team/app@*",
+        "team/app@^1.0.0",
+        "team/app@1.0",
+        "team/../app@1.0.0",
+        " team/app@1.0.0",
+    ] {
+        assert_eq!(
+            malformed.parse::<ApprovedRelease>().unwrap_err().code(),
+            CatalogErrorCode::SelectionInvalid,
+            "{malformed:?}"
+        );
+    }
 }
 
 #[trace("FR-084-AC-2", "FR-085-AC-2", "FR-086-AC-2")]

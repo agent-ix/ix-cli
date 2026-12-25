@@ -80,13 +80,7 @@ struct Fixture {
 impl Fixture {
     /// `alpha` and `beta` have newer versions, and so does the bundle with its member.
     fn new() -> Self {
-        let temp = tempdir().unwrap();
-        let state = temp.path().join("state");
-        let catalog = temp.path().join("catalog");
-        fs::create_dir(&state).unwrap();
-        fs::create_dir(&catalog).unwrap();
-        let publisher = PublisherId::try_new("tools").unwrap();
-        let entries = vec![
+        Self::listing(vec![
             entry("alpha", "1.0.0", &[]),
             entry("alpha", "1.1.0", &[]),
             entry("beta", "1.0.0", &[]),
@@ -95,7 +89,16 @@ impl Fixture {
             entry("bundle", "2.0.0", &[("member", "=2.0.0")]),
             entry("member", "1.0.0", &[]),
             entry("member", "2.0.0", &[]),
-        ];
+        ])
+    }
+
+    fn listing(entries: Vec<CatalogEntry>) -> Self {
+        let temp = tempdir().unwrap();
+        let state = temp.path().join("state");
+        let catalog = temp.path().join("catalog");
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&catalog).unwrap();
+        let publisher = PublisherId::try_new("tools").unwrap();
         write_index(
             &catalog,
             &CatalogIndex::try_new(publisher.clone(), entries).unwrap(),
@@ -141,8 +144,14 @@ impl Fixture {
 
     /// Every module installed at 1.0.0 and active.
     fn statuses(&self, pinned: &[&str]) -> Vec<ModuleStatus> {
-        let rows: Vec<_> = ["alpha", "beta", "bundle", "member", "linked"]
-            .into_iter()
+        self.statuses_of(&["alpha", "beta", "bundle", "member", "linked"], pinned)
+    }
+
+    /// The named modules installed at 1.0.0 and active.
+    fn statuses_of(&self, names: &[&str], pinned: &[&str]) -> Vec<ModuleStatus> {
+        let rows: Vec<_> = names
+            .iter()
+            .copied()
             .zip(0_u32..)
             .map(|(name, index)| {
                 let serial = json!({"scope": vec![0_u8; 32], "generation": 1, "index": index});
@@ -216,6 +225,63 @@ fn each_active_module_has_one_standing() {
             &ModuleStanding::Unlisted,
         ]
     );
+}
+
+#[trace("FR-188-AC-8")]
+#[test]
+fn a_version_that_another_active_module_excludes_is_not_behind() {
+    let fixture = Fixture::listing(vec![
+        entry("alpha", "1.0.0", &[]),
+        entry("alpha", "1.1.0", &[]),
+        entry("bundle", "1.0.0", &[("member", "=1.0.0")]),
+        entry("member", "1.0.0", &[]),
+        entry("member", "2.0.0", &[]),
+    ]);
+    let behind = ModuleStanding::Behind {
+        available: "1.1.0".parse().unwrap(),
+    };
+    let of = |names: &[&str], pinned: &[&str]| -> Vec<_> {
+        fixture
+            .statuses_of(names, pinned)
+            .into_iter()
+            .map(|status| status.standing)
+            .collect()
+    };
+    let current = ModuleStanding::Current;
+    assert_eq!(
+        of(&["alpha", "bundle", "member"], &[]),
+        [behind.clone(), current.clone(), current.clone()]
+    );
+    // A pinned bundle limits its member in the same way.
+    assert_eq!(
+        of(&["alpha", "bundle", "member"], &["bundle"]),
+        [behind.clone(), ModuleStanding::Pinned, current]
+    );
+    // Without the bundle the newer member is selectable.
+    let newer = ModuleStanding::Behind {
+        available: "2.0.0".parse().unwrap(),
+    };
+    assert_eq!(of(&["alpha", "member"], &[]), [behind, newer]);
+}
+
+#[trace("FR-188-AC-4")]
+#[test]
+fn a_pinned_module_that_no_source_lists_does_not_stop_the_others() {
+    let fixture = Fixture::new();
+    let statuses = fixture.statuses(&["linked"]);
+    let linked = statuses.last().unwrap();
+    assert_eq!(linked.standing, ModuleStanding::Pinned);
+    let update = fixture.plan(&statuses, &UpdateSelection::All);
+    assert_eq!(
+        moves(&update),
+        expected(&[
+            ("alpha", "1.1.0"),
+            ("beta", "1.1.0"),
+            ("bundle", "2.0.0"),
+            ("member", "2.0.0"),
+        ])
+    );
+    assert_eq!(update.pinned, std::slice::from_ref(&linked.installed));
 }
 
 #[trace("FR-188-AC-2", "FR-188-AC-4")]

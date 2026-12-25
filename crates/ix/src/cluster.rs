@@ -6,7 +6,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -78,6 +78,11 @@ impl Ambient {
                 })?
                 .join(".cache/ix/cluster-locks"),
         })
+    }
+
+    /// Directory of the locks of cluster changes.
+    pub(crate) fn locks(&self) -> &Path {
+        &self.lock_root
     }
 
     pub(crate) fn environment(&self) -> Environment<'_> {

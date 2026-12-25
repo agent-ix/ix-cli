@@ -3,6 +3,9 @@
 
 //! The life of one throwaway environment, with teardown on every path (FR-185).
 
+use std::fmt;
+use std::path::PathBuf;
+
 use ix_trace_rs::implements;
 
 /// Where one environment is in its life.
@@ -61,12 +64,39 @@ impl Failure {
     }
 }
 
+/// Why something of an environment may still exist.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Remaining {
+    /// Another daemon answers at the recorded address.
+    OtherDaemon,
+    /// The daemon did not prove that the cluster is gone.
+    Cluster(String),
+    /// The cluster is gone, and its host data is not.
+    HostData(PathBuf),
+    /// Everything is gone except the record.
+    Record,
+}
+
+impl fmt::Display for Remaining {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OtherDaemon => {
+                f.write_str("another Docker daemon answers at the recorded address")
+            }
+            Self::Cluster(reason) => f.write_str(reason),
+            Self::HostData(path) => write!(f, "host data remains in {}", path.display()),
+            Self::Record => f.write_str("the ownership record could not be removed"),
+        }
+    }
+}
+
 /// What the session reports as it goes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Event {
     Entered(State),
     Failed(State, Failure),
     Diagnostics { saved: bool },
+    Remaining(Remaining),
 }
 
 /// Effects of one environment.
@@ -75,7 +105,8 @@ pub(super) trait Environment {
     fn deploy(&mut self) -> Result<(), Failure>;
     fn run(&mut self) -> Result<(), Failure>;
     fn collect(&mut self) -> Result<(), Failure>;
-    fn delete(&mut self) -> Result<(), Failure>;
+    /// Succeeds only when nothing of the environment is left.
+    fn delete(&mut self) -> Result<(), Remaining>;
 }
 
 /// How the session ended.
@@ -83,6 +114,17 @@ pub(super) trait Environment {
 pub(super) struct Report {
     pub(super) end: State,
     pub(super) failure: Option<(State, Failure)>,
+}
+
+impl Report {
+    /// Exit status of the run.
+    #[implements("FR-185-AC-2", "FR-185-AC-3")]
+    pub(super) fn exit_code(self) -> u8 {
+        match self.failure {
+            Some((_, failure)) => failure.exit_code(),
+            None => u8::from(self.end == State::Leftover),
+        }
+    }
 }
 
 /// Owner of one reserved environment. Dropping an unfinished session tears it down.
@@ -150,7 +192,10 @@ impl<E: Environment, O: FnMut(Event)> Session<E, O> {
         self.enter(State::Deleting);
         let end = match self.environment.delete() {
             Ok(()) => State::Deleted,
-            Err(_) => State::Leftover,
+            Err(remaining) => {
+                (self.observer)(Event::Remaining(remaining));
+                State::Leftover
+            }
         };
         self.enter(end);
     }

@@ -23,7 +23,7 @@ const PINS_FILE: &str = "module-pins.json";
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "standing", rename_all = "snake_case")]
 pub enum ModuleStanding {
-    /// No newer version is selectable for this platform.
+    /// No newer version is selectable for this platform with the other active modules and pins.
     Current,
     /// A newer version is selectable.
     Behind {
@@ -105,13 +105,14 @@ pub type Resolve<'a> =
 ///
 /// # Errors
 /// Returns a catalog failure other than the source not listing a module.
-#[implements("FR-188-AC-1", "FR-188-AC-4")]
+#[implements("FR-188-AC-1", "FR-188-AC-4", "FR-188-AC-8")]
 pub fn standings(
     rows: &[ModuleListing],
     pins: &BTreeSet<ModuleId>,
     resolve: &Resolve<'_>,
 ) -> Result<Vec<ModuleStatus>, CatalogError> {
-    rows.iter()
+    let mut statuses = rows
+        .iter()
         .filter(|row| row.activation.is_some())
         .map(|row| {
             let installed = row.artifact.clone();
@@ -126,7 +127,76 @@ pub fn standings(
                 standing,
             })
         })
+        .collect::<Result<Vec<_>, CatalogError>>()?;
+    let behind = |status: &ModuleStatus| matches!(status.standing, ModuleStanding::Behind { .. });
+    if !statuses.iter().any(behind) {
+        return Ok(statuses);
+    }
+    // An active module can limit another one, as a bundle limits its members.
+    let mut roots = Vec::new();
+    for status in &statuses {
+        let operator = match status.standing {
+            ModuleStanding::Unlisted => continue,
+            ModuleStanding::Pinned if !listed(&status.installed, resolve)? => continue,
+            ModuleStanding::Pinned => "=",
+            ModuleStanding::Current | ModuleStanding::Behind { .. } => ">=",
+        };
+        roots.push(request(&status.installed, operator)?);
+    }
+    let pinned = pinned_artifacts(&statuses);
+    let lock = match resolve(&roots, &pinned) {
+        Ok(lock) => lock,
+        // Each module keeps its own standing. The update then reports the disagreement.
+        Err(error) if unsatisfied(&error) => return Ok(statuses),
+        Err(error) => return Err(error),
+    };
+    for status in statuses.iter_mut().filter(|status| behind(status)) {
+        status.standing = selected_standing(&status.installed, &lock);
+    }
+    Ok(statuses)
+}
+
+/// Whether no selection of the listed releases satisfies a request.
+fn unsatisfied(error: &CatalogError) -> bool {
+    error.code() == CatalogErrorCode::ResolutionConflict || not_listed(error)
+}
+
+/// Whether the source of a request supplies no matching release for this platform.
+fn not_listed(error: &CatalogError) -> bool {
+    matches!(
+        error.code(),
+        CatalogErrorCode::ModuleMissing | CatalogErrorCode::IncompatibleCandidate
+    )
+}
+
+/// Whether the installed source still supplies the exact installed artifact.
+#[implements("FR-188-AC-4")]
+fn listed(installed: &ArtifactIdentity, resolve: &Resolve<'_>) -> Result<bool, CatalogError> {
+    match resolve(&[request(installed, "=")?], std::slice::from_ref(installed)) {
+        Ok(_) => Ok(true),
+        Err(error) if not_listed(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn pinned_artifacts(statuses: &[ModuleStatus]) -> Vec<ArtifactIdentity> {
+    statuses
+        .iter()
+        .filter(|status| status.standing == ModuleStanding::Pinned)
+        .map(|status| status.installed.clone())
         .collect()
+}
+
+/// The standing of a listed module in a lock that selects it.
+fn selected_standing(installed: &ArtifactIdentity, lock: &ResolutionLock) -> ModuleStanding {
+    lock.artifacts()
+        .iter()
+        .map(LockedArtifact::identity)
+        .find(|identity| identity.module == installed.module)
+        .filter(|identity| identity.version > installed.version)
+        .map_or(ModuleStanding::Current, |identity| ModuleStanding::Behind {
+            available: identity.version.clone(),
+        })
 }
 
 fn standing(
@@ -135,23 +205,8 @@ fn standing(
 ) -> Result<ModuleStanding, CatalogError> {
     let root = request(installed, ">=")?;
     match resolve(&[root], &[]) {
-        Ok(lock) => Ok(lock
-            .artifacts()
-            .iter()
-            .map(LockedArtifact::identity)
-            .find(|identity| identity.module == installed.module)
-            .filter(|identity| identity.version > installed.version)
-            .map_or(ModuleStanding::Current, |identity| ModuleStanding::Behind {
-                available: identity.version.clone(),
-            })),
-        Err(error)
-            if matches!(
-                error.code(),
-                CatalogErrorCode::ModuleMissing | CatalogErrorCode::IncompatibleCandidate
-            ) =>
-        {
-            Ok(ModuleStanding::Unlisted)
-        }
+        Ok(lock) => Ok(selected_standing(installed, &lock)),
+        Err(error) if not_listed(&error) => Ok(ModuleStanding::Unlisted),
         Err(error) => Err(error),
     }
 }
@@ -243,11 +298,13 @@ pub fn plan_update(
     if !statuses.iter().any(selected) {
         return Ok(UpdatePlanning::NothingToMove);
     }
-    let pinned: Vec<_> = statuses
-        .iter()
-        .filter(|status| status.standing == ModuleStanding::Pinned)
-        .map(|status| status.installed.clone())
-        .collect();
+    let pinned = pinned_artifacts(statuses);
+    let mut unlisted = BTreeSet::new();
+    for artifact in &pinned {
+        if !listed(artifact, resolve)? {
+            unlisted.insert(&artifact.module);
+        }
+    }
     let kept_artifacts: Vec<_> = statuses
         .iter()
         .filter(|status| kept(status))
@@ -275,6 +332,7 @@ pub fn plan_update(
         .filter_map(|status| {
             let operator = match (&status.standing, selection) {
                 (ModuleStanding::Unlisted, _) => return None,
+                _ if unlisted.contains(&status.installed.module) => return None,
                 _ if kept(status) => "=",
                 (ModuleStanding::Pinned, _) => "=",
                 (ModuleStanding::Current | ModuleStanding::Behind { .. }, UpdateSelection::All) => {

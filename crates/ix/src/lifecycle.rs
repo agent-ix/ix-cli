@@ -126,7 +126,8 @@ pub(crate) fn run(
         ["modules", "authority"] => crate::authority::list(&authority, json, output.stdout),
         ["modules", "revoke"] => crate::authority::revoke(&authority, args, output),
         ["uninstall"] => {
-            let plan = installer.receipt_plan(ReceiptAction::Uninstall, &receipt_ids(args)?)?;
+            let selected = installer.with_dependent_bundles(&receipt_ids(args)?)?;
+            let plan = installer.receipt_plan(ReceiptAction::Uninstall, &selected)?;
             let approval = confirm_receipts(output, &plan)?;
             let result = installer.uninstall(&plan, &approval, &Uninterrupted)?;
             publication(&result, json, output.stdout)
@@ -253,8 +254,8 @@ fn change(
             let link = installer.capture_link(directory, &Uninterrupted)?;
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
-            let approval =
-                confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
+            // A directory can claim any release, so no advance approval applies to it.
+            let approval = confirm_install(output, &plan, &authority, "", None)?;
             installer.install(
                 &plan,
                 &approval,

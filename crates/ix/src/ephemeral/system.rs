@@ -3,30 +3,40 @@
 
 //! The effects of a throwaway environment as supervised child processes (FR-185).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ix_cluster::Executor;
+use ix_cluster::{Cancellation, CommandRequest, Executor, Program, SystemExecutor};
+use ix_trace_rs::implements;
 
+use super::record::Claim;
 use super::redact::Redactor;
-use super::session::{Environment, Failure};
+use super::session::{Environment, Failure, Remaining};
+use super::teardown::{self, Places};
+use crate::deployment::DATA_VARIABLES;
 
 const STEP: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const GRACE: Duration = Duration::from_secs(30);
-const DELETE_LIMIT: Duration = Duration::from_secs(600);
+const KUBECTL_LIMIT: Duration = Duration::from_secs(60);
 
 /// Variables that every child of one environment receives.
 pub(super) type Variables = Vec<(&'static str, OsString)>;
 
 /// The real environment.
 pub(super) struct System<'a, E: Executor> {
+    pub(super) claim: Claim,
+    pub(super) places: Places<'a>,
     pub(super) ix: PathBuf,
+    /// Options that every `ix` stage receives before its route.
+    pub(super) options: Vec<&'static str>,
     pub(super) variables: Variables,
+    /// Leave the identity service out of the cluster.
+    pub(super) skip_auth: bool,
     pub(super) profile: String,
     pub(super) command: Vec<OsString>,
     pub(super) deadline: Option<Instant>,
@@ -35,29 +45,58 @@ pub(super) struct System<'a, E: Executor> {
 }
 
 impl<E: Executor> System<'_, E> {
-    fn stage(&self, arguments: &[&str]) -> Result<(), Failure> {
-        let mut command = Command::new(&self.ix);
-        command.args(arguments);
-        self.bounded(command)
+    /// A child that can reach only this environment.
+    #[implements("FR-185-AC-8")]
+    pub(super) fn child(&self, program: &OsStr) -> Command {
+        let mut command = Command::new(program);
+        command.envs(self.variables.iter().cloned());
+        // The recorded address is in DOCKER_HOST, which a context would override.
+        for name in DATA_VARIABLES.iter().chain(&["DOCKER_CONTEXT"]) {
+            command.env_remove(name);
+        }
+        command
     }
 
-    fn bounded(&self, mut command: Command) -> Result<(), Failure> {
-        command.envs(self.variables.iter().cloned());
+    /// One `ix` stage of the run.
+    #[implements("FR-185-AC-8")]
+    pub(super) fn stage(&self, arguments: &[&str]) -> Command {
+        let mut command = self.child(self.ix.as_os_str());
+        command.args(&self.options).args(arguments);
+        command
+    }
+
+    /// The stage that creates the cluster.
+    #[implements("FR-185-AC-8")]
+    pub(super) fn init(&self) -> Command {
+        let mut command = self.stage(&["local", "init"]);
+        if self.skip_auth {
+            command.arg("--skip-auth");
+        }
+        command
+    }
+
+    fn bounded(&self, command: Command) -> Result<(), Failure> {
         supervise(command, self.deadline, &|| {
             self.interrupts.check_cancelled().is_err()
         })
     }
 
+    /// Read from the cluster. An interrupt that already ended the run does not stop it.
     fn kubectl(&self, arguments: &[&str]) -> Result<Vec<u8>, Failure> {
-        let output = Command::new("kubectl")
-            .envs(self.variables.iter().cloned())
-            .arg("--request-timeout=30s")
-            .args(arguments)
-            .stdin(Stdio::null())
-            .output()
+        let mut args = vec![OsString::from("--request-timeout=30s")];
+        args.extend(arguments.iter().map(OsString::from));
+        let result = SystemExecutor::new(Cancellation::default())
+            .execute(CommandRequest {
+                program: Program::Kubectl,
+                args: &args,
+                input: &[],
+                docker_host: None,
+                kubeconfig: Some(self.claim.kubeconfig().as_os_str()),
+                timeout: KUBECTL_LIMIT,
+            })
             .map_err(|_| Failure::Unavailable)?;
-        if output.status.success() {
-            Ok(output.stdout)
+        if result.code == Some(0) {
+            Ok(result.stdout)
         } else {
             Err(Failure::Unavailable)
         }
@@ -71,16 +110,16 @@ impl<E: Executor> System<'_, E> {
 
 impl<E: Executor> Environment for System<'_, E> {
     fn create(&mut self) -> Result<(), Failure> {
-        self.stage(&["local", "init"])
+        self.bounded(self.init())
     }
 
     fn deploy(&mut self) -> Result<(), Failure> {
-        self.stage(&["local", "up", "--profile", &self.profile])
+        self.bounded(self.stage(&["local", "up", "--profile", &self.profile]))
     }
 
     fn run(&mut self) -> Result<(), Failure> {
         let (program, arguments) = self.command.split_first().ok_or(Failure::Unavailable)?;
-        let mut command = Command::new(program);
+        let mut command = self.child(program);
         command.args(arguments);
         self.bounded(command)
     }
@@ -118,22 +157,14 @@ impl<E: Executor> Environment for System<'_, E> {
         Ok(())
     }
 
-    fn delete(&mut self) -> Result<(), Failure> {
-        delete(&self.ix, &self.variables)
+    fn delete(&mut self) -> Result<(), Remaining> {
+        teardown::remove(&mut self.claim, &self.places)
     }
 }
 
-/// Delete the cluster that the variables select. Interrupts do not stop it.
-pub(super) fn delete(ix: &Path, variables: &Variables) -> Result<(), Failure> {
-    let mut command = Command::new(ix);
-    command
-        .args(["local", "cluster", "down", "--yes"])
-        .envs(variables.iter().cloned());
-    supervise(command, Instant::now().checked_add(DELETE_LIMIT), &|| false)
-}
-
 /// Run one child in its own process group until it ends, is interrupted or runs out of time.
-fn supervise(
+#[implements("FR-185-AC-2")]
+pub(super) fn supervise(
     mut command: Command,
     deadline: Option<Instant>,
     interrupted: &dyn Fn() -> bool,

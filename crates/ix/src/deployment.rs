@@ -315,6 +315,10 @@ struct Inputs {
 impl Inputs {
     #[implements("FR-107-AC-1", "FR-108-AC-1", "FR-108-AC-3")]
     fn resolve(args: &ArgMatches) -> Result<Self, HostError> {
+        Self::with_data(args, DataOwner::Recorded)
+    }
+
+    fn with_data(args: &ArgMatches, owner: DataOwner) -> Result<Self, HostError> {
         let roots = crate::config::invocation_roots(args)?;
         let snapshot = ConfigStore::new(roots.clone(), &[LOCAL])?.snapshot(
             "local",
@@ -349,13 +353,7 @@ impl Inputs {
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
         let mut mounts = HostMount::of_profile(&profile, &home);
         let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-        let ports_selected = ["http-port", "https-port"]
-            .iter()
-            .any(|flag| matches!(args.try_get_one::<String>(flag), Ok(Some(_))))
-            || ["IX_CLUSTER_HTTP_PORT", "IX_CLUSTER_HTTPS_PORT"]
-                .iter()
-                .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()));
-        if let Some(root) = cluster_data_root(&home, target.name(), ports_selected) {
+        if let Some(root) = cluster_data_root(&home, target.name(), owner) {
             let shared = home.join(".ix");
             for mount in &mut mounts {
                 if let Ok(below) = Path::new(&mount.host).strip_prefix(&shared) {
@@ -765,6 +763,14 @@ struct HostMount {
     extra: Option<(&'static str, &'static str)>,
 }
 
+/// Variables that name host data which the everyday cluster keeps.
+pub(crate) const DATA_VARIABLES: [&str; 4] = [
+    "IX_VAULT_KEYS_DIR",
+    "IX_PAPERCLIP_DATA_DIR",
+    "IX_PAPERCLIP_DB_DIR",
+    "IX_AGE_VAULT_DATA_DIR",
+];
+
 /// Mount type that lets a missing host directory be created.
 const CREATED: (&str, &str) = ("hostPathType", "DirectoryOrCreate");
 
@@ -775,6 +781,7 @@ impl HostMount {
         if profile != "local" {
             return Vec::new();
         }
+        let [vault_keys, paperclip_data, paperclip_db, age_vault] = DATA_VARIABLES;
         let mount = |name, environment, default, container, extra| Self {
             name,
             host: env::var(environment)
@@ -809,28 +816,28 @@ impl HostMount {
             ),
             mount(
                 "vaultKeys",
-                "IX_VAULT_KEYS_DIR",
+                vault_keys,
                 ".ix/vault-keys",
                 Some("/var/ix/vault-keys"),
                 Some(CREATED),
             ),
             mount(
                 "paperclipData",
-                "IX_PAPERCLIP_DATA_DIR",
+                paperclip_data,
                 ".ix/paperclip/data",
                 Some("/paperclip"),
                 Some(CREATED),
             ),
             mount(
                 "paperclipDb",
-                "IX_PAPERCLIP_DB_DIR",
+                paperclip_db,
                 ".ix/paperclip/db",
                 Some("/var/lib/postgresql/data"),
                 Some(CREATED),
             ),
             mount(
                 "ageVault",
-                "IX_AGE_VAULT_DATA_DIR",
+                age_vault,
                 ".ix/age-vault/data",
                 Some("/vault"),
                 Some(CREATED),
@@ -859,14 +866,32 @@ impl HostMount {
     }
 }
 
+/// Which host data a named cluster has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DataOwner {
+    /// The cluster is about to be created beside the everyday one, with its own data.
+    Created,
+    /// The own directory of the cluster decides.
+    Recorded,
+}
+
+/// Directory of the host data that belongs to one named cluster only.
+pub(crate) fn cluster_data_directory(home: &Path, name: &str) -> PathBuf {
+    home.join(".ix/clusters").join(name)
+}
+
 /// Own data directory of a named cluster that runs beside the everyday one.
 ///
-/// Chosen ports mark such a cluster at init. The directory that init makes marks it later.
+/// The directory that init makes marks the cluster for every later command. A setting
+/// cannot, because the data of an existing cluster must not move.
 #[implements("FR-184-AC-4")]
-fn cluster_data_root(home: &Path, name: &str, ports_selected: bool) -> Option<PathBuf> {
-    let root = home.join(".ix/clusters").join(name);
-    (name != "platform" && (ports_selected || root.is_dir())).then_some(root)
+fn cluster_data_root(home: &Path, name: &str, owner: DataOwner) -> Option<PathBuf> {
+    let root = cluster_data_directory(home, name);
+    (name != EVERYDAY && (owner == DataOwner::Created || root.is_dir())).then_some(root)
 }
+
+/// Cluster that keeps the shared host data.
+const EVERYDAY: &str = "platform";
 
 fn invalid(message: &'static str) -> DeployError {
     DeployError::new(DeployErrorCode::Invalid, message)
@@ -882,17 +907,31 @@ mod cluster_data_tests {
 
     use ix_trace_rs::trace;
 
-    use super::cluster_data_root;
+    use super::{DATA_VARIABLES, DataOwner, HostMount, cluster_data_root};
 
     #[trace("FR-184-AC-4")]
     #[test]
-    fn only_a_second_cluster_gets_its_own_data_directory() {
-        let home = Path::new("/nonexistent");
-        assert_eq!(cluster_data_root(home, "platform", true), None);
-        assert_eq!(cluster_data_root(home, "other", false), None);
-        assert_eq!(
-            cluster_data_root(home, "other", true),
-            Some(home.join(".ix/clusters/other"))
-        );
+    fn only_a_cluster_that_init_creates_gets_its_own_data_directory() -> std::io::Result<()> {
+        use DataOwner::{Created, Recorded};
+
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        let own = Some(home.join(".ix/clusters/other"));
+        assert_eq!(cluster_data_root(home, "platform", Created), None);
+        assert_eq!(cluster_data_root(home, "other", Recorded), None);
+        assert_eq!(cluster_data_root(home, "other", Created), own);
+        std::fs::create_dir_all(home.join(".ix/clusters/other"))?;
+        std::fs::create_dir_all(home.join(".ix/clusters/platform"))?;
+        assert_eq!(cluster_data_root(home, "other", Recorded), own);
+        assert_eq!(cluster_data_root(home, "platform", Recorded), None);
+        Ok(())
+    }
+
+    #[trace("FR-185-AC-8")]
+    #[test]
+    fn each_mount_with_cluster_data_has_a_data_variable() {
+        let mounts = HostMount::of_profile("local", Path::new("/nonexistent"));
+        let created = mounts.iter().filter(|mount| mount.is_created()).count();
+        assert_eq!(created, DATA_VARIABLES.len());
     }
 }

@@ -33,7 +33,7 @@ use ix_ui::{Renderer, TerminalSession};
 use super::catalog::{Catalog, RegistryTokens};
 use super::exposure::{Routes, TunnelRoutes};
 use super::live::{Providers, Request, converge, options, report};
-use super::{Acquired, Inputs, Selected, Systems, invalid, unavailable};
+use super::{Acquired, DataOwner, Inputs, Selected, Systems, invalid, unavailable};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds, snapshot};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
@@ -59,8 +59,8 @@ struct Settings {
 
 impl Settings {
     #[implements("FR-054-AC-5", "FR-066-AC-1", "FR-067-AC-1")]
-    fn read(args: &ArgMatches) -> Result<Self, HostError> {
-        let inputs = Inputs::resolve(args)?;
+    fn read(args: &ArgMatches, ports: HostPorts, owner: DataOwner) -> Result<Self, HostError> {
+        let inputs = Inputs::with_data(args, owner)?;
         let local = snapshot(args)?;
         let text = |name| args.get_one::<String>(name).cloned();
         let request = BootstrapRequest {
@@ -76,7 +76,7 @@ impl Settings {
         let config = BootstrapConfig {
             mounts: node_mounts(&inputs)?,
             hosts: inputs.hosts.clone(),
-            ports: host_ports(args)?,
+            ports,
             cert_manager: ManifestSource::cert_manager(&version(
                 "IX_CERT_MANAGER_VERSION",
                 "v1.14.5",
@@ -111,16 +111,41 @@ impl Settings {
 }
 
 /// Host ports of this cluster: the flag, then the variable, then 80 and 443.
+///
+/// Also returns whether the operator chose one of them.
 #[implements("FR-184-AC-1")]
-fn host_ports(args: &ArgMatches) -> Result<HostPorts, Error> {
+fn host_ports(
+    args: &ArgMatches,
+    environment: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<(HostPorts, bool), Error> {
     let selected = |flag, variable| {
-        args.get_one::<String>(flag)
-            .cloned()
-            .or_else(|| env::var(variable).ok().filter(|value| !value.is_empty()))
+        args.get_one::<String>(flag).cloned().or_else(|| {
+            environment(variable)
+                .filter(|value| !value.is_empty())
+                .map(|value| value.to_string_lossy().into_owned())
+        })
     };
     let http = selected("http-port", "IX_CLUSTER_HTTP_PORT");
     let https = selected("https-port", "IX_CLUSTER_HTTPS_PORT");
-    HostPorts::resolve(http.as_deref(), https.as_deref())
+    let ports = HostPorts::resolve(http.as_deref(), https.as_deref())?;
+    Ok((ports, http.is_some() || https.is_some()))
+}
+
+/// Whether this init creates a cluster with its own host data.
+///
+/// An existing cluster keeps the data that it has, whatever ports are set now.
+#[implements("FR-184-AC-4")]
+fn data_owner(systems: &impl Systems, chosen: bool) -> Result<DataOwner, HostError> {
+    if !chosen {
+        return Ok(DataOwner::Recorded);
+    }
+    systems.on_cluster(|_, cluster| {
+        Ok(if cluster.exists()? {
+            DataOwner::Recorded
+        } else {
+            DataOwner::Created
+        })
+    })
 }
 
 fn strings(local: &ConfigSnapshot, key: &str) -> Result<Vec<String>, DeployError> {
@@ -482,7 +507,8 @@ pub(crate) fn run(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     crate::secrets::preflight_cluster_init(args)?;
-    let settings = Settings::read(args)?;
+    let (ports, chosen) = host_ports(args, &process_env)?;
+    let settings = Settings::read(args, ports, data_owner(systems, chosen)?)?;
     let session = invocation_session(args)?;
     let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
     let interactive = has_prompt(args) && output.terminal.interactive();

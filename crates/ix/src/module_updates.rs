@@ -41,6 +41,8 @@ enum UpdateEvent<'a> {
     AllHeld,
     Updated {
         rollback: &'a [ReceiptId],
+        /// Whether the receipts belong to the project scope.
+        project: bool,
     },
     Pinned(&'a ModuleId),
     Unpinned(&'a ModuleId),
@@ -51,9 +53,12 @@ impl fmt::Display for UpdateEvent<'_> {
         match self {
             Self::NothingToMove => f.write_str("No selected module has a newer version."),
             Self::AllHeld => f.write_str("No module was updated."),
-            Self::Updated { rollback: [] } => f.write_str("Modules are updated."),
-            Self::Updated { rollback } => {
+            Self::Updated { rollback: [], .. } => f.write_str("Modules are updated."),
+            Self::Updated { rollback, project } => {
                 f.write_str("Modules are updated. Return to the earlier versions:\n  ix rollback")?;
+                if *project {
+                    f.write_str(" --project")?;
+                }
                 rollback.iter().try_for_each(|id| write!(f, " {id}"))
             }
             Self::Pinned(module) => write!(f, "{module} is pinned."),
@@ -358,6 +363,7 @@ pub(crate) fn update(
     report(
         &UpdateEvent::Updated {
             rollback: &rollback,
+            project: scope.project_root().is_some(),
         },
         output,
     )

@@ -18,6 +18,7 @@ mod package;
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::{self, Permissions};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStringExt as _;
@@ -275,7 +276,8 @@ fn recorder(id: &str, roots: &[&str]) -> String {
         "#
     );
     for root in roots {
-        manifest += &format!(
+        write!(
+            manifest,
             r#"
             [[commands]]
             root = "{root}"
@@ -284,7 +286,8 @@ fn recorder(id: &str, roots: &[&str]) -> String {
             help = "Record the environment"
             executable = {{ entrypoint = "bin/demo", mode = "passthrough" }}
             "#
-        );
+        )
+        .unwrap();
     }
     manifest
 }

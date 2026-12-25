@@ -8,7 +8,7 @@ use std::str::FromStr;
 use ix_trace_rs::implements;
 use semver::Version;
 
-use crate::{CatalogError, CatalogErrorCode, ModuleId, ResolutionLock};
+use crate::{CatalogError, CatalogErrorCode, ModuleId, ModuleOrigin, ResolutionLock};
 
 /// A `<publisher>/<name>@<version>` approval. It names no range.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,11 +18,17 @@ pub struct ApprovedRelease {
 }
 
 impl ApprovedRelease {
-    /// Whether the lock's single requested root is exactly this release.
+    /// Whether the lock's single requested root is exactly this release from a catalog.
+    ///
+    /// Linked content covers nothing, because a directory can claim any name and version.
     #[must_use]
     #[implements("FR-187-AC-2")]
     pub fn covers(&self, lock: &ResolutionLock) -> bool {
         matches!(lock.roots(), [root] if *root == self.module)
+            && lock
+                .artifacts()
+                .iter()
+                .all(|locked| locked.identity().origin() != ModuleOrigin::Linked)
             && lock.artifacts().iter().any(|locked| {
                 let identity = locked.identity();
                 identity.module == self.module && identity.version == self.version

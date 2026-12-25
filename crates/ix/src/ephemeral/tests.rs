@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use ix_cluster::{Cancellation, HostPorts, SystemExecutor};
+use ix_config::ConfigRoots;
 use ix_trace_rs::trace;
 
 use super::record::{Record, orphans, reserve};
 use super::redact::Redactor;
-use super::session::{Environment, Event, Failure, Session, State};
+use super::selection;
+use super::session::{Environment, Event, Failure, Remaining, Report, Session, State};
+use super::system::{System, supervise};
+use super::teardown::Places;
+
+type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[derive(Default)]
 struct Fake<'a> {
@@ -43,8 +55,9 @@ impl Environment for Fake<'_> {
     fn collect(&mut self) -> Result<(), Failure> {
         self.call("collect")
     }
-    fn delete(&mut self) -> Result<(), Failure> {
+    fn delete(&mut self) -> Result<(), Remaining> {
         self.call("delete")
+            .map_err(|_| Remaining::HostData(PathBuf::from("/data")))
     }
 }
 
@@ -130,17 +143,162 @@ fn keep_retains_and_a_failed_deletion_is_a_leftover() {
         fail: Some(("delete", Failure::Unavailable)),
         ..Fake::default()
     };
+    let mut remaining = Vec::new();
+    let report = Session::new(fake, false, |event| {
+        if let Event::Remaining(reason) = event {
+            remaining.push(reason.to_string());
+        }
+    })
+    .drive();
+    assert_eq!(report.end, State::Leftover);
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(remaining, ["host data remains in /data"]);
+}
+
+#[trace("FR-185-AC-2")]
+#[test]
+fn the_run_exits_with_the_status_of_its_failure() {
+    for (failure, code) in [
+        (None, 0),
+        (Some(Failure::Exited(7)), 7),
+        (Some(Failure::TimedOut), 124),
+        (Some(Failure::Interrupted), 130),
+    ] {
+        let report = Report {
+            end: State::Deleted,
+            failure: failure.map(|failure| (State::Running, failure)),
+        };
+        assert_eq!(report.exit_code(), code);
+    }
+}
+
+fn shell(script: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]);
+    command
+}
+
+#[cfg(unix)]
+#[trace("FR-185-AC-2")]
+#[test]
+fn a_child_returns_its_status_and_gets_no_input() {
+    assert_eq!(supervise(shell("exit 0"), None, &|| false), Ok(()));
     assert_eq!(
-        Session::new(fake, false, |_| {}).drive().end,
-        State::Leftover
+        supervise(shell("exit 7"), None, &|| false),
+        Err(Failure::Exited(7))
     );
+    assert_eq!(supervise(shell("! read line"), None, &|| false), Ok(()));
+    assert_eq!(
+        supervise(Command::new("/nonexistent/program"), None, &|| false),
+        Err(Failure::Unavailable)
+    );
+}
+
+/// A descendant that ignores the first signal must also end.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[trace("FR-185-AC-2")]
+#[test]
+fn a_time_limit_and_an_interrupt_end_every_descendant() -> Test {
+    let root = tempfile::tempdir()?;
+    for expected in [Failure::TimedOut, Failure::Interrupted] {
+        let beat = root.path().join(format!("{expected:?}"));
+        let beats = || std::fs::metadata(&beat).map_or(0, |file| file.len());
+        let mut command =
+            shell("(trap '' TERM; while :; do echo x >> \"$BEAT\"; sleep 0.05; done) & wait");
+        command.env("BEAT", &beat);
+        let polls = Cell::new(0);
+        let interrupted = || {
+            polls.set(polls.get() + 1);
+            expected == Failure::Interrupted && beats() > 0
+        };
+        let deadline = (expected == Failure::TimedOut)
+            .then(|| Instant::now().checked_add(Duration::from_secs(1)))
+            .flatten();
+        assert_eq!(supervise(command, deadline, &interrupted), Err(expected));
+        assert!(polls.get() > 1);
+        let stopped = beats();
+        assert!(stopped > 0, "the descendant did not start");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(beats(), stopped, "a descendant still runs");
+    }
+    Ok(())
+}
+
+#[trace("FR-185-AC-8")]
+#[test]
+fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
+    let root = tempfile::tempdir()?;
+    let claim = reserve(root.path(), record("ix-e2e-child"))?;
+    let kubeconfig = claim.kubeconfig().into_os_string();
+    let selected = root.path().join("selected");
+    let interrupts = SystemExecutor::new(Cancellation::default());
+    let roots = |flag: Option<&OsStr>| {
+        ConfigRoots::resolve(root.path(), flag, true, &|name: &str| {
+            (name == "HOME").then(|| OsString::from("/home/operator"))
+        })
+    };
+    let ports = HostPorts::resolve(Some("8080"), Some("8443"))?;
+    let by_default = selection(&claim, &roots(None)?, ports);
+    assert!(by_default.iter().all(|(name, _)| *name != "IX_CONFIG_ROOT"));
+    let system = System {
+        variables: selection(&claim, &roots(Some(selected.as_os_str()))?, ports),
+        claim,
+        places: Places {
+            locks: root.path(),
+            data: root.path(),
+        },
+        ix: PathBuf::from("/bin/ix"),
+        options: vec!["--no-project-config"],
+        skip_auth: true,
+        profile: "agent-ix/stack:development".to_owned(),
+        command: Vec::new(),
+        deadline: None,
+        interrupts: &interrupts,
+        logs: root.path().to_owned(),
+    };
+    let stage = system.init();
+    let arguments: Vec<_> = stage.get_args().collect();
+    assert_eq!(
+        arguments,
+        ["--no-project-config", "local", "init", "--skip-auth"]
+    );
+    for command in [stage, system.child(OsStr::new("true"))] {
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(OsStr::to_owned))
+        };
+        for (name, expected) in [
+            ("IX_CONFIG_ROOT", selected.as_os_str()),
+            ("KUBECONFIG", &kubeconfig),
+            ("DOCKER_HOST", OsStr::new("unix:///run/docker.sock")),
+            ("IX_KIND_CLUSTER_NAME", OsStr::new("ix-e2e-child")),
+            ("IX_KUBE_CONTEXT", OsStr::new("kind-ix-e2e-child")),
+            ("IX_CLUSTER_HTTP_URL", OsStr::new("http://127.0.0.1:8080")),
+            ("IX_CLUSTER_HTTPS_URL", OsStr::new("https://127.0.0.1:8443")),
+        ] {
+            assert_eq!(value(name), Some(Some(expected.to_owned())), "{name}");
+        }
+        for name in [
+            "IX_VAULT_KEYS_DIR",
+            "IX_PAPERCLIP_DATA_DIR",
+            "IX_PAPERCLIP_DB_DIR",
+            "IX_AGE_VAULT_DATA_DIR",
+            "DOCKER_CONTEXT",
+        ] {
+            assert_eq!(value(name), Some(None), "{name}");
+        }
+    }
+    Ok(())
 }
 
 fn record(name: &str) -> Record {
     Record {
         name: name.to_owned(),
-        docker_host: None,
-        docker_context: None,
+        endpoint: "unix:///run/docker.sock".to_owned(),
+        daemon: "daemon".to_owned(),
+        node_image: None,
     }
 }
 

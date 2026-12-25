@@ -13,8 +13,9 @@ IX_KIND_CLUSTER_NAME=trial ix local init --http-port auto --https-port auto
 takes a port number. `IX_CLUSTER_HTTP_PORT` and `IX_CLUSTER_HTTPS_PORT` set the
 same values. A cluster keeps the ports it was created with.
 
-Its kubeconfig context is `kind-trial`, and its host data is in
-`~/.ix/clusters/trial`.
+Its kubeconfig context is `kind-trial`. Because it was created on chosen ports,
+its host data is in `~/.ix/clusters/trial`. A port setting never moves the data of
+a cluster that already exists.
 
 ## State of a cluster
 
@@ -37,5 +38,13 @@ status is the exit status of the run, except `124` for the time limit and `130`
 for an interrupt.
 
 After a failure, pod status and logs are in the `--logs-dir` directory with
-secret values removed. `--keep` keeps the cluster. `ix local ephemeral cleanup`
-deletes clusters that a stopped run left behind, and no other cluster.
+secret values removed. `--keep` keeps the cluster. `--skip-auth` creates it
+without the identity service.
+
+The run uses your configuration, installed modules and registry token, but not the
+host data of your everyday cluster.
+
+`ix local ephemeral cleanup` deletes clusters that a stopped run left behind, and
+no other cluster. It uses the Docker daemon of that run. `deleted` means that the
+daemon no longer has the cluster and that its host data is gone. Otherwise the
+report gives the reason, and the next cleanup tries again.

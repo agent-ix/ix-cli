@@ -18,8 +18,13 @@ pub(super) const PREFIX: &str = "ix-e2e-";
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     pub(super) name: String,
-    pub(super) docker_host: Option<String>,
-    pub(super) docker_context: Option<String>,
+    /// Resolved address of the Docker daemon.
+    pub(super) endpoint: String,
+    /// Identity that the daemon reported.
+    pub(super) daemon: String,
+    /// Image of the cluster's node, known when deletion starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) node_image: Option<String>,
 }
 
 /// A record whose lock this process holds.
@@ -35,18 +40,26 @@ impl Claim {
         self.directory.join("kubeconfig")
     }
 
-    /// Forget a cluster that is gone, with its host data.
-    ///
-    /// The record goes first: files that a container owns may outlive it.
+    /// Keep the node image, which a later cleanup needs after the cluster is gone.
+    pub(super) fn keep_node_image(&mut self, image: String) -> io::Result<()> {
+        self.record.node_image = Some(image);
+        write(&self.directory, &self.record)
+    }
+
+    /// Forget a cluster of which nothing is left.
     pub(super) fn release(&self) -> io::Result<()> {
         fs::remove_file(self.directory.join("record.json"))?;
-        if let Some(home) = home::home_dir() {
-            // Best effort, for the reason above.
-            let _ = fs::remove_dir_all(home.join(".ix/clusters").join(&self.record.name));
-        }
+        // Without a record the rest has no meaning, and nothing reads it.
         let _ = fs::remove_dir_all(&self.directory);
         Ok(())
     }
+}
+
+/// Replace the record in one step, so that a crash never leaves half of it.
+fn write(directory: &Path, record: &Record) -> io::Result<()> {
+    let next = directory.join("record.next");
+    fs::write(&next, serde_json::to_vec(record)?)?;
+    fs::rename(next, directory.join("record.json"))
 }
 
 fn lock(directory: &Path) -> io::Result<File> {
@@ -66,8 +79,7 @@ pub(super) fn reserve(root: &Path, record: Record) -> io::Result<Claim> {
     fs::create_dir_all(root)?;
     fs::create_dir(&directory)?;
     let held = lock(&directory)?;
-    let bytes = serde_json::to_vec(&record)?;
-    fs::write(directory.join("record.json"), bytes)?;
+    write(&directory, &record)?;
     Ok(Claim {
         record,
         directory,

@@ -478,6 +478,27 @@ impl<E: Executor> Cluster<'_, E> {
         &self.target
     }
 
+    /// Return the resolved address of the bound Docker daemon.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Return the identity that the bound Docker daemon reported.
+    #[must_use]
+    pub fn daemon_id(&self) -> &str {
+        &self.daemon_id
+    }
+
+    /// Whether the bound daemon has this cluster.
+    ///
+    /// # Errors
+    /// Refuses a changed daemon and an unobservable membership.
+    #[implements("FR-184-AC-4")]
+    pub fn exists(&self) -> Result<bool, Error> {
+        Ok(self.observe()?.is_some())
+    }
+
     /// Capture the exact instance and its verified client context without taking a write lease.
     ///
     /// # Errors

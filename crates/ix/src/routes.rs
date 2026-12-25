@@ -94,8 +94,8 @@ pub(crate) fn command() -> Command {
 
 fn modules() -> Command {
     leaf("modules", "List installed modules")
-        .after_help(
-            "These are the command modules of ix. The specification modules that Quoin and Quire \
+        .long_about(
+            "List installed modules. These are the command modules of ix. The specification modules that Quoin and Quire \
              read are managed by `quoin module`, or `ix quoin module`.",
         )
         .args([
@@ -405,6 +405,7 @@ fn ephemeral() -> Command {
                 .value_parser(value_parser!(u64)),
             option("logs-dir").value_parser(value_parser!(PathBuf)),
             flag("keep").help("Keep the cluster for a look"),
+            flag("skip-auth").help("Create the cluster without the identity service"),
             Arg::new("command")
                 .value_name("COMMAND")
                 .value_parser(OsStringValueParser::new())

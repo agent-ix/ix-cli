@@ -3,17 +3,30 @@
 
 //! Native marketplace discovery against synthetic publisher indexes.
 
-#![allow(clippy::expect_used, clippy::indexing_slicing)]
+#![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
+#[path = "support/package.rs"]
+mod package;
+
+use std::collections::BTreeSet;
+use std::env::consts::{ARCH, OS};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ix_cli_kit::Outcome;
-use ix_marketplace::INDEX_FILENAME;
+use ix_marketplace::lifecycle::{
+    ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
+    Installer, Uninterrupted,
+};
+use ix_marketplace::{
+    CatalogCache, CatalogError, CatalogFetcher, CatalogIndex, CatalogSource, INDEX_FILENAME,
+    InstallScope, Marketplace, ModuleName, ModuleRequest, OFFICIAL_INDEX_URL, PackageFetcher,
+    PackageLocation, ResolutionRequest, SearchMode, SourceLocation, TargetPlatform,
+};
 use ix_trace_rs::trace;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 const HOST: &str = env!("CARGO_BIN_EXE_ix");
@@ -289,4 +302,232 @@ fn an_unpublished_official_catalog_is_skipped_with_one_note() {
         Outcome::Invalid,
         "catalog_source_invalid",
     );
+}
+
+/// The published directory behind the address of the official index.
+struct Published(PathBuf);
+
+impl CatalogFetcher for Published {
+    fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        let SourceLocation::Official { endpoint } = source.location() else {
+            panic!("only the official source is contacted");
+        };
+        assert_eq!(endpoint.as_str(), OFFICIAL_INDEX_URL);
+        Ok(fs::read(self.0.join(INDEX_FILENAME)).expect("published index"))
+    }
+}
+
+impl PackageFetcher for Published {
+    fn fetch_package(
+        &self,
+        source: &CatalogSource,
+        location: &PackageLocation,
+        _: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        assert_eq!(source.id().as_str(), "official");
+        Ok(fs::read(self.0.join(location.as_str())).expect("published package"))
+    }
+}
+
+/// Publish a `quire` command that prints one setting and one credential variable.
+#[cfg(unix)]
+fn publish_quire(directory: &Path) {
+    let manifest = r#"
+        manifest_version = 1
+        id = "agent-ix/quire"
+        version = "1.0.0"
+        [compatibility]
+        host = "*"
+        [[commands]]
+        root = "quire"
+        routes = [
+          { path = [], help = "Run", executable = { entrypoint = "bin/run", mode = "passthrough" } },
+        ]
+    "#;
+    let program = b"#!/bin/sh\necho \"schemas=$IX_SCHEMA_PATH token=$GITHUB_TOKEN\"\n";
+    package::publish_files(directory, manifest, &[("bin/run", program, 0o500)], &[])
+        .expect("publish");
+}
+
+#[cfg(unix)]
+#[trace("FR-186-AC-1", "FR-201-AC-2")]
+#[test]
+fn a_fresh_root_searches_and_installs_from_the_official_source() {
+    let published = tempdir().expect("published directory");
+    publish_quire(published.path());
+
+    // The host itself supplies the source. Nothing is registered.
+    let root = tempdir().expect("user root");
+    let listed = result(&ix_with(
+        root.path(),
+        "on",
+        ["marketplace", "list", "--json"],
+    ));
+    let sources: Vec<CatalogSource> = serde_json::from_value(listed).expect("sources");
+    assert_eq!(sources, [CatalogSource::official().expect("official")]);
+
+    let fetcher = Published(published.path().to_owned());
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    let marketplace =
+        Marketplace::try_new(sources.clone(), cache.clone(), Published(fetcher.0.clone()))
+            .expect("marketplace");
+    let platform = TargetPlatform::try_new(&format!("{OS}/{ARCH}")).expect("platform");
+    let scope = InstallScope::user(root.path()).expect("scope");
+    let resolution = marketplace
+        .resolve(
+            ResolutionRequest {
+                scope: &scope,
+                platform: &platform,
+                roots: &[ModuleRequest {
+                    name: ModuleName::try_new("quire").expect("name"),
+                    publisher: None,
+                    version: "*".parse().expect("requirement"),
+                    source: None,
+                }],
+                pins: &[],
+            },
+            SearchMode::Refresh,
+            1,
+        )
+        .expect("resolve");
+    let artifacts = CatalogArtifacts::new(&sources, &cache, &fetcher, ArtifactLimits::default());
+    let authority = AuthorityStore::new(&scope);
+    let admission = CanonicalAdmission::new(
+        env!("CARGO_PKG_VERSION").parse().expect("host version"),
+        platform.clone(),
+        BTreeSet::new(),
+    );
+    let reserved = BTreeSet::new();
+    let installer = Installer::new(
+        scope.clone(),
+        &artifacts,
+        &authority,
+        Some(&admission),
+        &reserved,
+        ArtifactLimits::default(),
+    )
+    .expect("installer");
+    let plan = installer
+        .plan(resolution.into_lock(), true, None)
+        .expect("plan");
+    authority
+        .trust(&plan.requests().collect::<Vec<_>>())
+        .expect("trust");
+    let approval = plan.authorize(|_| true).expect("approval");
+    installer
+        .install(
+            &plan,
+            &approval,
+            None,
+            ArtifactAccess::Online,
+            &Uninterrupted,
+        )
+        .expect("install");
+
+    let found = result(&ix_with(
+        root.path(),
+        "on",
+        ["search", "quire", "--offline", "--json"],
+    ));
+    assert_eq!(found[0]["source"], "official");
+    let modules = result(&ix_with(root.path(), "on", ["modules", "--json"]));
+    assert_eq!(modules[0]["artifact"]["source"], "official");
+    assert_eq!(modules[0]["ineligible"], Value::Null);
+
+    // Only this source makes the module a first-party one, so its settings pass.
+    let output = Command::new(HOST)
+        .env("IX_OFFICIAL_CATALOG", "on")
+        .env("IX_SCHEMA_PATH", "/schemas")
+        .env("GITHUB_TOKEN", "sentinel")
+        .arg("--config-root")
+        .arg(root.path())
+        .arg("quire")
+        .output()
+        .expect("run the module");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"schemas=/schemas token=\n");
+}
+
+#[trace("FR-186-AC-2")]
+#[test]
+fn a_source_list_supplies_the_index_and_a_malformed_list_preserves_it() {
+    let directory = tempdir().expect("publisher directory");
+    let config = tempdir().expect("user root");
+    let list = directory.path().join("catalog.json");
+    let release = json!({
+        "artifacts": [{"platform": "linux/x86_64", "digest": format!("sha256:{}", "a".repeat(64))}],
+        "dependencies": [],
+        "contributions": [{"key": {"kind": "command", "name": "meter"}, "members": []}],
+    });
+    let source = json!({
+        "marketplace": {"ignored": true},
+        "plugins": [
+            {"name": "meter-plugin", "group": "tools", "description": "Reads a meter.",
+             "keywords": ["ignored"],
+             "ix": {"module": "meter", "published": {"version": "1.2.3", "release": release}}},
+            {"name": "draft", "group": "tools", "description": "Has no release.",
+             "ix": {"module": "draft"}},
+            {"name": "plain", "group": "tools", "description": "Is no module."},
+        ],
+        "modules": [
+            {"name": "scale", "group": "sets", "description": "Weighs.",
+             "ix": {"module": "scale", "published": {"version": "2.0.0", "release": release}}},
+        ],
+    });
+    let generate = |list: &Path| {
+        ix(
+            config.path(),
+            [
+                OsStr::new("marketplace"),
+                OsStr::new("index"),
+                list.as_os_str(),
+                OsStr::new("--output-dir"),
+                directory.path().as_os_str(),
+                OsStr::new("--from-source-list"),
+            ],
+        )
+    };
+    fs::write(&list, source.to_string()).expect("source list");
+    success(&generate(&list));
+    let index = directory.path().join(INDEX_FILENAME);
+    let written = fs::read(&index).expect("index");
+    let decoded = CatalogIndex::decode(&written).expect("valid index");
+    assert_eq!(decoded.publisher().as_str(), "agent-ix");
+    let document: Value = serde_json::from_slice(&written).expect("JSON index");
+    let entries = document["entries"].as_array().expect("entries");
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["release"]["artifacts"], release["artifacts"]);
+            assert_eq!(entry["release"]["contributions"][0]["key"]["name"], "meter");
+            ["name", "version", "group", "description"].map(|key| entry[key].as_str().expect(key))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ["meter", "1.2.3", "tools", "Reads a meter."],
+            ["scale", "2.0.0", "sets", "Weighs."],
+        ]
+    );
+
+    let mut without_group = source.clone();
+    without_group["plugins"][0]
+        .as_object_mut()
+        .expect("entry")
+        .remove("group");
+    let mut without_digest = source;
+    without_digest["plugins"][0]["ix"]["published"]["release"]["artifacts"][0]
+        .as_object_mut()
+        .expect("artifact")
+        .remove("digest");
+    for malformed in [
+        "{".to_owned(),
+        without_group.to_string(),
+        without_digest.to_string(),
+    ] {
+        fs::write(&list, malformed).expect("malformed list");
+        failure(&generate(&list), Outcome::Refused, "catalog_index_invalid");
+        assert_eq!(fs::read(&index).expect("previous index"), written);
+    }
 }
