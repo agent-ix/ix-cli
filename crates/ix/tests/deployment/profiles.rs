@@ -297,12 +297,14 @@ fn one_server_is_planned_alone_and_an_unusable_one_makes_no_helm_call() -> Test 
     let server = format!("{SERVICES}:api");
     let refused = |name: &str| site.refused(&["--server", name, "--plan"]);
     assert_eq!(refused(&server)?.0, "receipt_missing");
+    site.approve(&["install", STACK, "--inactive"]);
+    assert_eq!(refused(&server)?.0, "module_inactive");
     site.approve(&["install", STACK]);
     let rows = site.preview(&["--server", &server, "--diff"])?;
     assert_eq!(names(&rows), ["api"]);
     assert_only_reads(&site.0.calls()?);
     // The profile that also names the server adds no defaults.
-    assert!(!fs::read_to_string(site.0.path("values"))?.contains(API_DEFAULTS));
+    assert!(!site.0.path("values").exists());
 
     let (code, message) = refused(&format!("{SERVICES}:absent"))?;
     assert!(
@@ -315,9 +317,6 @@ fn one_server_is_planned_alone_and_an_unusable_one_makes_no_helm_call() -> Test 
         !code.is_empty() && code != "invalid_invocation",
         "{message}"
     );
-    site.approve(&["install", STACK, "--inactive"]);
-    assert_eq!(refused(&server)?.0, "module_inactive");
-
     for args in [
         &["--server", &*server, "--profile", &server][..],
         &["--server", &server, "--bundle", &server],

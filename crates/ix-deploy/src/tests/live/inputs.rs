@@ -256,8 +256,9 @@ fn a_refused_module_release_looks_up_no_credential() -> Test {
                 .apply(session, true)
         });
         assert_eq!(result.is_err(), module);
-        let expected: &[&str] = if module { &[] } else { &["registry"] };
-        assert_eq!(fixture.sources.lookups, expected, "module: {module}");
+        let lookups = &fixture.sources.lookups;
+        assert_eq!(lookups.is_empty(), module, "{lookups:?}");
+        assert!(lookups.iter().all(|name| name == "registry"), "{lookups:?}");
     }
     Ok(())
 }

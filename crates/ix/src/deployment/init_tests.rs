@@ -40,8 +40,8 @@ const TOKEN: &str = "synthetic-registry-token";
 const DEFAULT_CONFIG: &str = "/api/v1/namespaces/apps/configmaps/first";
 const IDENTITY_CONFIG: &str = "/api/v1/namespaces/auth/configmaps/identity-config";
 const IDENTITY_DEPLOYMENT: &str = "/apis/apps/v1/namespaces/auth/deployments/identity";
-const SETTINGS: &str = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: identity-config\ndata:\n  IDENTITY_PUBLIC_BASE_URL: \"BASE\"\n";
-const IDENTITY_WORKLOAD: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: identity\nspec:\n  selector:\n    matchLabels:\n      app: identity\n  template:\n    metadata:\n      labels:\n        app: identity\n    spec:\n      containers:\n        - name: fastapi\n          image: identity:1\n          envFrom:\n            - configMapRef:\n                name: identity-config\n";
+const SETTINGS: &str = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: identity-config\ndata:\n  IDENTITY_PUBLIC_BASE_URL: \"ORIGIN\"\n";
+const IDENTITY_WORKLOAD: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: identity\nspec:\n  selector:\n    matchLabels:\n      app: identity\n  template:\n    metadata:\n      labels:\n        app: identity\n    spec:\n      containers:\n        - name: fastapi\n          image: identity:1\n          envFrom:\n            - secretRef:\n                name: identity-secrets\n            - configMapRef:\n                name: identity-config\n";
 
 /// Provider state that init changes.
 #[derive(Default)]
@@ -78,7 +78,7 @@ impl Machine {
     fn new(template: &str, base: &str) -> Result<Self, Box<dyn StdError>> {
         let mut fixture = Fixture::new()?;
         let suite = packaged("suite", &[("first", template)])?;
-        let settings = SETTINGS.replace("BASE", base);
+        let settings = SETTINGS.replace("ORIGIN", base);
         let auth = packaged(
             "auth",
             &[("settings", &settings), ("identity", IDENTITY_WORKLOAD)],
@@ -784,7 +784,7 @@ fn init_binds_one_registry_token_and_replaces_it_only_on_request() -> Test {
 #[trace("FR-054-AC-6", "FR-067-AC-2")]
 fn an_unanswered_registry_question_keeps_the_stored_token() -> Test {
     let cancelled = || HostError::from(SecretsError::from(SecretsErrorCode::Interrupted));
-    for (answer, exit) in [(Ok(None), 1), (Ok(Some("  ")), 1), (Err(cancelled()), 130)] {
+    for (answer, exit) in [(Ok(None), 1), (Ok(Some("  ")), 3), (Err(cancelled()), 2)] {
         let (result, bound, kept, warnings) =
             bind(None, Some("old"), true, &Person::new(Some(answer)))?;
         let error = result.err().ok_or("the replacement was accepted")?;

@@ -176,9 +176,9 @@ fn routes_map_to_their_registered_operations() {
             Some(Operation::MarketplaceRefresh),
         ),
         (&["marketplace", "refresh", "--offline"], None),
-        (&["update"], None),
-        (&["doctor"], None),
-        (&["local", "status"], None),
+        (&["update"], Some(Operation::Update)),
+        (&["doctor"], Some(Operation::Doctor)),
+        (&["local", "status"], Some(Operation::LocalCluster)),
     ] {
         let matches = command
             .clone()

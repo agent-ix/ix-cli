@@ -50,12 +50,15 @@ fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
 
 #[trace("FR-053-AC-5", "FR-066-AC-7", "FR-069-AC-1")]
 #[test]
-fn init_without_providers_and_unconfirmed_down_refuse_before_cluster_effects()
+fn init_without_provider_programs_and_unconfirmed_down_refuse_before_cluster_effects()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let config = root.path().join("sentinel-kubeconfig");
     std::fs::write(&config, b"do not touch this fixture")?;
-    for args in [&["local", "init"][..], &["local", "cluster", "down"]] {
+    for (args, kind) in [
+        (&["local", "init"][..], "cluster_provider_failed"),
+        (&["local", "cluster", "down"], "cluster_unavailable"),
+    ] {
         let output = Command::new(BIN)
             .env_clear()
             .arg("--diagnostics-format=json")
@@ -67,7 +70,7 @@ fn init_without_providers_and_unconfirmed_down_refuse_before_cluster_effects()
             .env("PATH", root.path().join("no-provider-in-this-path"))
             .env("IX_GHCR_TOKEN", "fixture-registry-credential")
             .output()?;
-        diagnostic(&output, 1, "cluster_unavailable");
+        diagnostic(&output, 1, kind);
         assert_eq!(std::fs::read(&config)?, b"do not touch this fixture");
         assert!(!root.path().join(".cache/ix/cluster-locks").exists());
     }
