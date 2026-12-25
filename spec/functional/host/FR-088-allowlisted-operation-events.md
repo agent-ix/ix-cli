@@ -19,7 +19,11 @@ The shared telemetry library shall expose one typed event contract for approved 
 - The event API shall accept a closed operation identifier, a bucket derived from monotonic elapsed time, and a closed outcome. Aliases map to the same identifier as their canonical routes.
 - The encoded event shall have exactly `operation`, `duration_bucket` and `outcome`. The event API excludes extensible fields, arbitrary caller text, timestamps, invocation identifiers, arguments, paths, environment data, identities, content, provider replies and credential material.
 - The shared operation catalog shall own the identifiers for both native host and standalone producers. Adding an identifier requires a reviewed catalog entry bound to a specific operation. The standalone workflow verification operation uses `flow_verify`.
-- While a route has no registered telemetry identifier, the host shall create no event. Help, version, completion, update, doctor, module, element and local routes and rejected or unknown invocations have no registration in this delivery.
+- The host shall register one identifier for every native operation route and for dispatch of an installed module command. The identifiers are those of [the catalog](../../architecture/ADR-002-opt-in-telemetry.md#shared-event-and-export-api). Aliases map to the identifier of their canonical route.
+- While a route has no registered telemetry identifier, the host shall create no event. Help, version, completion, and rejected or unknown invocations have no registration.
+- While an invocation selects offline execution, the host shall create no event.
+- When a route ends with a status outside the closed outcome vocabulary, the host shall create no event.
+- When an SDK consumer completes a measurement with an [`ix-module`](https://github.com/agent-ix/ix-module) terminal report, the shared library shall derive the outcome from the report status alone. The report's payload and message never enter the event.
 
 ## Acceptance Criteria
 
@@ -29,6 +33,8 @@ The shared telemetry library shall expose one typed event contract for approved 
 | FR-088-AC-2 | Deterministic elapsed-time inputs exercise zero, the values immediately below each bucket boundary, the boundaries and a large duration. The exported buckets match the contract. | Test |
 | FR-088-AC-3 | The encoded event has exactly the three declared fields with values from their closed vocabulary. Recognizable query, argument, path, environment and provider diagnostic fixtures are absent from event debug and serialization output. | Test |
 | FR-088-AC-4 | A consumer integration test models standalone `ix-flow verify` using only the shared crate's public API, typed consent and a recording exporter. A verified fixture emits `flow_verify` with the supplied typed outcome and measured duration bucket. Disabled or withdrawn consent delivers zero events. A distinctive fixture run ID and path are absent from the event. | Test |
+| FR-088-AC-5 | Parsing each native operation route selects its catalog identifier, including `up`, `down` and `list` aliases. `update`, `doctor`, `module`, `modules`, `install`, `link`, `uninstall`, `rollback`, `elements`, `local` and `tunnel` routes and an installed module command are covered. The same routes with `--offline`, where accepted, and help, version and completion select none. The assembled binary records an event for a `modules` listing, `modules authority`, `module validate` and `doctor`, with no argument text in it. | Test |
+| FR-088-AC-6 | A consumer test completes a module's measurement with an `ix-module` terminal report of each status. Each event carries `module_command` and the matching outcome. A distinctive payload and message are absent from the event. | Test |
 
 ## Dependencies
 
