@@ -48,23 +48,49 @@ Capture a chart once and derive its release key, tags, values, dependencies,
 credential contract and build decision from that capture. Later edits to the
 checkout cannot change a prepared release.
 
+A declared dependency is present when `charts/<name>/` exists, or when a
+package in `charts/` names that chart in its own metadata and carries a version
+that satisfies the declared version or range. An unreadable package is an input
+failure.
+
 Resolve dependencies into the private capture with an invocation-owned registry
-login store and repository configuration that hold no host credential. Admit
-only `https://` and `oci://` repositories without embedded user information.
-Accept the result only when every declared dependency is present under its
-declared name, then capture the resolved chart again before rendering. A plan
-report names the unresolved prerequisite without resolving it.
+login store and repository configuration that hold no host credential. Helm
+looks for a `docker-credential-*` helper on `PATH` when its login store has no
+entry. IX therefore writes the store before every Helm call, with one entry for
+a reserved host that no chart can select. Admit only `https://` and `oci://`
+repositories without embedded user information. Accept the result only when
+every declared dependency is present, then capture the resolved chart again
+before rendering. A plan report names the unresolved prerequisite without
+resolving it.
+
+The chart identity covers every staged file. In the chart's own `Chart.lock` it
+leaves out the `generated` time, which Helm writes anew on each resolution. Two
+resolutions that supply the same bytes have the same intent.
 
 When a source checkout declares both `make build` and `make kind-load`, schedule
 the existing build and load phases against the captured source and verified Docker
 and kind target. When it declares neither or only one, skip the pair. Refuse a
 build or load that cannot honor the exact bound target and establish the
 per-node evidence required for [recovery](./FR-110-reconcile-deployment-retries.md).
-A load recipe selects the bound target when each of its commands is one
-`kind load` whose only `--name` value is `$(IX_KIND_CLUSTER_NAME)`, with no shell
-operator or substitution. Any other recipe, including one that reads the current
-kube context, is unbound. A preview names that missing prerequisite and an apply
-refuses the whole plan before its preflight.
+A load recipe selects the bound target only when IX can prove all of these from
+the captured Makefile:
+
+- One rule defines `kind-load`. Its header names no other target, no inline
+  recipe, no assignment and no prerequisite except `build`.
+- Each command in the whole recipe is `kind load docker-image` or
+  `kind load image-archive`, with images and one `--name $(IX_KIND_CLUSTER_NAME)`
+  as its only arguments. Blank lines and comments do not end a recipe. A
+  conditional inside it is not proven.
+- Each image is literal text or a reference to a variable whose every assignment
+  is one literal word, or a reference of the same kind.
+- The Makefile assigns `IX_KIND_CLUSTER_NAME` only with `?=`, so the value that IX
+  supplies always wins.
+- The Makefile has no `include`, `eval`, `define` or recipe prefix change, and no
+  target or variable with a computed name.
+
+Any other recipe is unbound, including one that reads the current kube context.
+A preview names that missing prerequisite and an apply refuses the whole plan
+before its preflight.
 After a successful source Helm upgrade or a change of the exact loaded image,
 restart matching Deployments, StatefulSets and DaemonSets when the observed
 workload still requires a restart for that revision and image combination.
@@ -74,9 +100,10 @@ workload still requires a restart for that revision and image combination.
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-106-AC-1 | A source app with standalone and embedded children chooses the standalone when present, applies each child's tag filters, and emits independent child release actions in dependency order. A broken standalone chart, escaping path or symlink, or changed captured input returns a typed refusal before its affected effect. | Test |
-| FR-106-AC-2 | With all dependencies vendored, ordinary source mode skips dependency updates. Missing dependencies or online `--refresh` stage resolved bytes before Helm apply. Offline requirements needing remote resolution fail before a remote or mutating call. | Test |
-| FR-106-AC-3 | A fixture with both make targets records build before load, load before Helm, and an exact target-bound restart for each matched supported workload after upgrade. A Makefile whose load target would fall back to another cluster is refused with no build, load or Helm mutation. A source without both targets skips the pair. | Test |
+| FR-106-AC-2 | With all dependencies vendored, ordinary source mode skips dependency updates. Missing dependencies or online `--refresh` stage resolved bytes before Helm apply. Offline requirements needing remote resolution fail before a remote or mutating call. A packaged dependency satisfies a declared version range, and a package with another name or version does not. Two resolutions of the same inputs have equal intent. | Test |
+| FR-106-AC-3 | A fixture with both make targets records build before load, load before Helm, and an exact target-bound restart for each matched supported workload after upgrade. A Makefile whose load target would fall back to another cluster, or whose binding is not proven by the rules above, is refused with no build, load or Helm mutation. A source without both targets skips the pair. | Test |
 | FR-106-AC-4 | A standalone service declared in `apps` and an app child declared in `auth` both select `preview` with `--namespace preview`. Their planned release keys, Secret writes, observations and restarts use `preview` only. A same-named sentinel in each original namespace has no effects. A child that explicitly renders into `auth` causes whole-plan refusal before mutation. | Test |
+| FR-106-AC-5 | With a credential helper on `PATH` and a chart that needs a remote dependency, resolution never starts the helper and sends no host credential to the registry. A dependency repository that is not `https://` or `oci://`, or that embeds user information, is refused before Helm starts. | Test |
 
 ## Dependencies
 

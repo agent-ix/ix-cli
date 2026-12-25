@@ -54,8 +54,11 @@ For a legacy image umbrella namespace override, keep the Helm release namespace
 and requested child observation and credential namespace distinct. Confirm
 each affected workload target against rendering before accepting the split.
 Without an override, use the chart-declared namespace for both scopes. Derive
-each observation from verified chart identity and rendered workload bindings and
-limit active watchers to the configured bound.
+each observation from verified chart identity and rendered workload bindings.
+Observe workloads concurrently and limit active watchers to the bound that the
+host reads from `concurrency.kubectlWatch`. A slow workload does not delay its
+siblings while a watcher is free. The live provider passes that configured value
+([AGE-2352](https://linear.app/agent-ix/issue/AGE-2352)).
 
 ## Acceptance Criteria
 
@@ -65,6 +68,7 @@ limit active watchers to the configured bound.
 | FR-107-AC-2 | When the original pin is available after a tag is changed, IX uses the pinned bytes. When only the replacement is available, IX refuses the replacement and makes zero mutating calls. An offline miss makes zero remote calls. | Test |
 | FR-107-AC-3 | An umbrella with `--latest` and a tag filter retains the selected umbrella bytes and installed children, while the report shows the selected child and distinguishes the advertised version from the bundled version. Hiding an enabled child cannot remove that child's required prerequisites. | Test |
 | FR-107-AC-4 | With release namespace `apps` and explicit child namespace `preview`, an umbrella whose affected workloads render in `preview` keeps the Helm release in `apps` and binds observation and credentials to `preview`. When those workloads render in `apps`, the same request fails with a namespace conflict before credential materialization or Helm mutation. | Test |
+| FR-107-AC-5 | An anonymous selection makes zero credential lookups. The pull token reaches only the registry. A blob redirect to the registry's fixed blob origin is followed once without the token, and any other or second redirect is refused. | Test |
 
 ## Dependencies
 

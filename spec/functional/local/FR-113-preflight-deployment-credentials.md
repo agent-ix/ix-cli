@@ -33,7 +33,10 @@ dependency remains external. Derive its exact source namespace, name and key
 from its declaration and validate the access under the selected cluster.
 
 Validate the target, selections and authority before any deployment credential
-lookup. A marketplace receipt is reauthorized by the host for the exact
+lookup. Then ask the provider about every required credential of every planned
+release, and stop the plan at the first one that no declared source can satisfy.
+A key that its chart generates, or that its chart marks as not required, needs
+no answer. A marketplace receipt is reauthorized by the host for the exact
 artifact, contribution, install scope, activation, action and destination at
 operation start. A rejected binding stops before credential lookup and Helm.
 Acquire an artifact transport credential only for a required permitted chart
@@ -62,7 +65,8 @@ Create a managed Secret only if the exact name is absent. Update only after
 confirming the admitted owner and with server-enforced matching identity and
 revision. Preserve keys outside the admitted write set. If concurrent state
 changes invalidate the observed precondition, refuse the write and keep the
-changed object intact. Use a new guarded preflight before retry. Skip an
+changed object intact. Refuse a value for a key outside the admitted set without
+calling the API. Use a new guarded preflight before retry. Skip an
 equivalent write when the observed managed keys already contain the desired
 values. Never resolve a source conflict by silently choosing the later release.
 

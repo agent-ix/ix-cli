@@ -35,6 +35,9 @@ chart bytes or unavailable render evidence results in a typed prerequisite
 diagnostic. An offline preview makes zero remote calls outside the verified
 local environment.
 
+Support Helm 3 and Helm 4. Pass only commands and flags that both accept. Observe
+a release in every state, because Helm 3 hides pending releases by default.
+
 Use already admitted local artifacts for credential-free chart rendering. These
 modes may consume an independently requested discovery result according to the
 discovery policy. They do not look up deployment credentials, populate a
@@ -50,6 +53,7 @@ manifest content, live Secret contents and diagnostic streams out of previews.
 | FR-114-AC-1 | The same inputs and observations produce stable plan, diff and dry-run reports. A present changed release, matching release, absent release and unreadable release report upgrade, unchanged, install and indeterminate respectively. An uncached private chart reports its unavailable prerequisite without a deployment credential lookup. | Test |
 | FR-114-AC-2 | Across all three previews the effect recorder sees zero namespace, Secret, build, load, registry login, Helm mutation, hook cleanup and restart calls. Offline fixtures also see zero remote calls, both for a complete local plan and for missing local chart bytes. | Test |
 | FR-114-AC-3 | A chart and an observed release each contain a sentinel in Secret data and an arbitrary value. A Helm render failure echoes those values on stderr. Neither sentinel appears in any preview output, including the failure path. | Test |
+| FR-114-AC-4 | Every Helm command that IX builds uses only flags that Helm 3 and Helm 4 both accept. A pending release is reported as indeterminate under either version, never as absent. | Test |
 
 ## Dependencies
 
