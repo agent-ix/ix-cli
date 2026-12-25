@@ -51,6 +51,27 @@ disables checks, as does any other value except `true`.
 `IX_UPDATE_AUTO_INSTALL=true` enables installation. A project file or another
 configuration root cannot enable installation.
 
+## Installed modules
+
+`ix update` alone updates `ix`. These commands update modules:
+
+```sh
+ix modules --outdated            # list modules with a newer version
+ix update --modules              # update all of them after one approval
+ix update agent-ix/quire         # update one module
+ix modules pin agent-ix/quire    # keep the installed version
+ix modules unpin agent-ix/quire  # let it update again
+```
+
+A module whose newer version needs a newer `ix` keeps its version, and the other
+modules update. The warning names the held module. Run `ix update`, then try
+again. After an update, `ix` prints the `ix rollback` command that restores the
+earlier versions.
+
+`ix` reads the official catalog and your registered sources. While the official
+catalog has no index, `ix` skips it with a note. `IX_OFFICIAL_CATALOG=off` leaves
+it out.
+
 ## Doctor
 
 `ix doctor` accepts the surfaces `update`, `local`, `tunnel`, `elements` and
