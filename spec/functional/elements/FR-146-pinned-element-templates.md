@@ -39,7 +39,8 @@ commit from the last successful online use.
 ### Marketplace contributions
 
 A marketplace element is available when its module is installed and active in
-the selected scope. The controller selects the exact scope, receipt and
+the selected scope. `--project` selects the installation scope of the current
+project. The user scope is the default. The controller selects the exact scope, receipt and
 activation and reads the declaration from the verified artifact under a current
 receipt lease. Fetching runs without a lease. A new lease on the same binding
 is required before staging starts, and the artifact stays pinned until the

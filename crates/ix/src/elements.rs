@@ -184,11 +184,11 @@ impl<'a> Elements<'a> {
             }));
         }
         let total = groups.iter().map(|(_, items)| items.len()).sum();
-        let mut summary = format!("{} available.", count(total, "element"));
+        let summary = format!("{} available.", count(total, "element"));
         if !tap_elements {
-            summary.push_str(
-                " No tap elements found. Add a tap with `ix elements tap add <github-url>`.",
-            );
+            rows.push(ListingRow::Note(
+                "No tap elements found. Add a tap with `ix elements tap add <github-url>`.",
+            ));
         }
         listing(output, "ix elements list", &[], &rows, &summary)?;
         let unavailable: Vec<_> = match &catalog {
@@ -270,7 +270,7 @@ impl<'a> Elements<'a> {
             &format!("ix elements init {element_type} {name}"),
             &format!("Scaffolding {element_type} project"),
             &path,
-            "",
+            None,
         )
     }
 
@@ -339,17 +339,14 @@ impl<'a> Elements<'a> {
             .iter()
             .any(|entry| entry.eq_ignore_ascii_case(&tap) || entry.eq_ignore_ascii_case(&source));
         let path = scaffold(&project, &Template::BuiltIn(repository), &self.tools)?;
-        let advice = if configured {
-            String::new()
-        } else {
-            format!(" Add its tap with `ix elements tap add {tap}`.")
-        };
+        let advice =
+            (!configured).then(|| format!("Add its tap with `ix elements tap add {tap}`."));
         created(
             output,
             &format!("ix elements new {}", element.as_str()),
             &format!("Creating element {}", element.as_str()),
             &path,
-            &advice,
+            advice.as_deref(),
         )
     }
 
@@ -433,10 +430,11 @@ fn created(
     title: &str,
     progress: &str,
     path: &Path,
-    advice: &str,
+    advice: Option<&str>,
 ) -> Result<ExitCode, HostError> {
-    let summary = format!("Created {}.{advice}", path.display());
-    listing(output, title, &[progress], &[], &summary)
+    let rows: Vec<_> = advice.map(ListingRow::Note).into_iter().collect();
+    let summary = format!("Created {}.", path.display());
+    listing(output, title, &[progress], &rows, &summary)
 }
 
 fn listing(

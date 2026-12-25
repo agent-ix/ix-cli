@@ -82,13 +82,32 @@ Each command's `--help` writes to stdout and exits `0`. Listings generally use s
 
 - Keep the 59 planned paths in the compatibility inventory. Standard installs include `local auth`. The observed `login`, `logout` and `whoami` are the optional service-auth surface under [FR-021](../spec/functional/core/FR-021-ix-login.md), [FR-022](../spec/functional/core/FR-022-ix-whoami.md) and [FR-023](../spec/functional/core/FR-023-ix-logout.md).
 - Preserve the dispatch from `up`, `down` and `list` to local service commands. `down` follows [FR-035](../spec/functional/local/FR-035-halt-all-image-mode.md). Cluster deletion has its own two-stage confirmation under [FR-006](../spec/functional/local/FR-006-cluster-down.md) and [NFR-002](../spec/non-functional/local/NFR-002-destructive-operation-confirmation.md).
-- Migrate `taps` from `elements-taps.yaml` to marketplace repositories and keep elements as a repository type. Use the root, duplicate and cache cases from [FR-012](../spec/functional/elements/FR-012-elements-tap.md) as migration inputs.
+- Keep taps in `elements-taps.yaml` as element repository sources beside marketplace catalogs. Rust IX reads and writes the npm file and discovery cache in place, so no import runs and either host can be restored. The table in [Elements migration](#elements-migration) lists the differences.
 - Preserve successful piped values. Move config and secrets diagnostics observed on stdout to stderr in Rust and verify redaction. Use the [ix-cli-kit stream contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-003-stream-discipline.md), [color contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-005-colour-resolution.md) and [exit taxonomy](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-001-exit-taxonomy.md) for the Rust outcomes. An oclif parser error exits `2`. The replay records legacy outcomes separately from the Rust contracts.
 - Preserve the IX terminal layout from [NFR-001](../spec/non-functional/local/NFR-001-output-via-ix-ui-cli.md), including Listing status glyphs, PhaseTable progress and prompts. The piped tap-list fixture records legacy ANSI even with `NO_COLOR=1`. The Rust color contract governs plain piped results.
 - Use the [ix-cli-kit self-update contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-018-self-update.md) to classify `update` by the Rust binary's installation channel.
 - Return nonzero on tunnel reconciliation errors in Rust, as required by [FR-038-AC-30](../spec/functional/local/FR-038-cloudflare-tunnel-exposure.md#acceptance-criteria). The npm implementation exits `0` for per-release failures it catches and reports. An installation failure that propagates still exits `1` in npm.
 
 The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-5](../spec/functional/core/FR-020-core-plugin-schema.md#acceptance-criteria). The npm teardown exits `0` after a name mismatch. [FR-006](../spec/functional/local/FR-006-cluster-down.md) specifies a nonzero exit.
+
+## Elements migration
+
+An npm tap list and its fresh discovery records work in Rust IX unchanged, under [FR-144](../spec/functional/elements/FR-144-element-tap-sources.md) and [FR-145](../spec/functional/elements/FR-145-element-listing.md). These behaviors differ.
+
+| npm behavior | Rust behavior |
+| --- | --- |
+| Tap names `.` and `..` are accepted. | They are refused. |
+| An invalid tap entry fails during discovery. | Discovery names the entry. `tap list` shows it and `tap remove` removes it. |
+| A write drops other keys in the tap file. | Other keys are kept. Comments are lost, as in npm. |
+| An expired discovery record is deleted. | It is kept for `--offline`. |
+| `list` fails when one tap fails. | The other sources are listed, with a diagnostic and exit `1`. |
+| Templates are cloned to `elements/repos/<name>` and pulled. Two owners with one repository name share a clone. | Commits are cached under `elements/templates/` for each repository URL. The npm clones are not read or removed. |
+| `cookiecutter` writes directly into the output directory. | It writes to a staging directory. One project directory is published, and an occupied destination is refused. |
+| Hooks run in the final directory. | Hooks run in the staging directory, so a hook must not store its absolute path. |
+| Project names are normalized to a slug, including names with separators. | Names with a separator, `..` or a control character are refused. |
+| `new` prints manual steps. | It creates a template repository, under [FR-148](../spec/functional/elements/FR-148-built-in-repository-templates.md). |
+
+To move a tap element into a marketplace module, declare it as an element in `ix-module.toml` with its repository and full commit ID. It is then selected as `<publisher>/<module>:<element>`, and the tap can be removed.
 
 ## Paths absent from the npm build
 

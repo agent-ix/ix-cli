@@ -50,8 +50,7 @@ metadata. Listing installs, activates and scaffolds nothing.
 
 If a source fails, the listing still shows the other sources, reports one
 diagnostic for each failed source and exits with the Partial outcome. When no
-tap supplies an element, the completion line tells the operator how to add a
-tap.
+tap supplies an element, the listing tells the operator how to add a tap.
 
 ## Acceptance Criteria
 

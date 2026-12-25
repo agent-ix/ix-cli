@@ -49,8 +49,8 @@ template validation of FR-146.
 
 The command accepts the `--org`, `--output-dir`, `--no-git` and `--no-github`
 switches of `init`. After it creates the GitHub repository, it adds the topic
-with `gh repo edit <org>/<directory> --add-topic ix-element`. The completion
-line tells the operator to add the organization as a tap unless that tap or
+with `gh repo edit <org>/<directory> --add-topic ix-element`. The result
+tells the operator to add the organization as a tap unless that tap or
 that repository is configured.
 
 ## Acceptance Criteria
