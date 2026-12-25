@@ -257,15 +257,12 @@ impl BuiltinRoute<'_> {
     /// Whether a notice or an automatic update may follow this route.
     ///
     /// A module test leaves signal actions that would end the host in the middle of
-    /// an installation. A cluster command leaves interrupts without any effect.
+    /// an installation. A local command can leave interrupts without any effect.
     #[implements("FR-142-AC-2")]
     fn allows_automatic_work(&self) -> bool {
         !matches!(
             self.0.as_slice(),
-            ["update" | "doctor"]
-                | ["module", "test"]
-                | ["local", "status"]
-                | ["local", "cluster", ..]
+            ["update" | "doctor"] | ["module", "test"] | ["local", ..]
         )
     }
 }
@@ -471,7 +468,7 @@ mod tests {
 
     #[trace("FR-142-AC-2")]
     #[test]
-    fn automatic_work_follows_no_update_doctor_module_test_or_cluster_command() {
+    fn automatic_work_follows_no_update_doctor_module_test_or_local_command() {
         for (route, allowed) in [
             (vec!["update"], false),
             (vec!["doctor"], false),
@@ -482,6 +479,8 @@ mod tests {
             (vec!["local", "cluster", "stop"], false),
             (vec!["local", "cluster", "down"], false),
             (vec!["local", "cluster", "refresh-cert"], false),
+            (vec!["local", "auth", "create-user"], false),
+            (vec!["local", "admin-reset"], false),
             (vec!["module", "validate"], true),
             (vec!["marketplace", "list"], true),
         ] {
