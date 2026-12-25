@@ -58,6 +58,10 @@ impl ModuleError {
         Self::from_failure(route, error.into())
     }
 
+    pub(crate) fn cancelled(route: &str, signal: i32) -> Self {
+        Self::from_failure(route, Failure::Cancelled(signal))
+    }
+
     fn from_failure(route: &str, failure: Failure) -> Self {
         Self {
             route: route.to_owned(),
@@ -450,7 +454,7 @@ fn report(kind: &'static str, outcome: Outcome, message: String) -> Failure {
     }
 }
 
-fn structured(
+pub(crate) fn structured(
     name: &str,
     route: ModuleRoute<'_>,
     registry: &ModuleRegistry<'_>,

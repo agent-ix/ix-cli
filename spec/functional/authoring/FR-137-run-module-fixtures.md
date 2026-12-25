@@ -15,13 +15,13 @@ relationships:
 
 ## Description
 
-When an author tests a module directory, IX shall validate one captured copy
+When an author tests a module, IX shall validate one captured copy
 and run its declared cases from that copy through the host's module execution
 path.
 
 ## Behavior
 
-`ix module test [<directory>]` reads the optional UTF-8 file
+`ix module test [<path>]` accepts a module directory or package file and reads the optional UTF-8 file
 `ix-module-test.toml`, of at most 256 KiB, at the root of the captured copy.
 The default is the working directory. The file holds a list of `cases`.
 
@@ -42,13 +42,14 @@ route without a case returns `fixture_missing`.
 Cases run one at a time in file order under the host's process supervision and
 environment allowlist. `IX_CONFIG_ROOT` names an empty scratch directory. Every
 mediated operation is denied with `capability_denied`, so a case reads no
-credential. A passthrough child inherits the caller's streams. IX repeats a
+credential. A passthrough child inherits the caller's streams and runs in its own
+process group, so a case cannot depend on terminal input. IX repeats a
 structured child's stderr as diagnostics.
 
 The run ends at the first case whose status differs, whose exchange fails or
 whose time limit passes, and returns `fixture_failed` with the case as the
 subject. A limit terminates the child's process tree first. A signal to IX
-during a structured case returns `operation_cancelled` with the
+during a case ends the run and returns `operation_cancelled` with the
 [shell status](../host/FR-049-host-dispatch-lifecycle.md) of that signal.
 
 A server start target is an explicit operator action. IX reports declared
@@ -61,7 +62,7 @@ validation.
 |---|---|---|
 | FR-137-AC-1 | Structured and passthrough cases with matching expectations pass, including an expected refusal and an expected nonzero exit. A module with only a server passes and its start target never runs. | Test |
 | FR-137-AC-2 | An unknown field, a repeated name, an undeclared route, an undeclared structured argument and a mode mismatch return `fixture_invalid`. An uncovered route returns `fixture_missing`. Each occurs with zero child starts, including when an earlier case is valid. | Test |
-| FR-137-AC-3 | A different status, a protocol violation and an expired time limit each return `fixture_failed` with the case name. After the limit the child no longer runs and later cases do not start. | Test |
+| FR-137-AC-3 | A different status, a protocol violation and an expired time limit each return `fixture_failed` with the case name. After the limit the child no longer runs and later cases do not start. A termination signal during a passthrough case returns `operation_cancelled` with status 143 even when the child exits as expected. | Test |
 | FR-137-AC-4 | A child sees an empty configuration root other than the caller's. A mediated operation receives `capability_denied`. | Test |
 
 ## Dependencies

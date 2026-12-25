@@ -19,14 +19,14 @@ relationships:
 
 ## Description
 
-When an author packages a module directory, IX shall write one reproducible
+When an author packages a module, IX shall write one reproducible
 package and record it in the marketplace index of an existing output
 directory.
 
 ## Behavior
 
-`ix module package <directory> --output-dir <directory> [--platform <os/arch>] [--json]`
-validates the module directory for the selected platform under the
+`ix module package <path> --output-dir <directory> [--platform <os/arch>] [--json]`
+validates a module directory or package for the selected platform under the
 [candidate rules](./FR-136-validate-module-candidate.md) before it writes
 output. An output directory inside the module directory returns
 `output_inside_module`.
