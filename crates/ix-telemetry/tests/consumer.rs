@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ix_cli_kit::Outcome;
+use ix_module::protocol::{JsonPayload, TerminalReport};
 use ix_telemetry::{
     Consent, DurationBucket, ExportError, Exporter, Measurement, Operation, OperationEvent,
 };
@@ -84,4 +85,36 @@ fn bucket_boundaries_use_monotonic_elapsed_time() {
         DurationBucket::from(Duration::MAX),
         DurationBucket::TenSecondsOrMore
     );
+}
+
+#[test]
+#[trace("FR-088-AC-6")]
+fn a_module_observes_each_terminal_report_without_its_content() {
+    let payload = JsonPayload::try_parse(r#""sentinel-payload""#).expect("payload");
+    let message = || "sentinel-message".to_owned();
+    for (report, outcome) in [
+        (
+            TerminalReport::Ok {
+                payload: payload.clone(),
+            },
+            "ok",
+        ),
+        (TerminalReport::Partial { payload }, "partial"),
+        (TerminalReport::Refused { message: message() }, "refused"),
+        (TerminalReport::Invalid { message: message() }, "invalid"),
+        (TerminalReport::Internal { message: message() }, "internal"),
+    ] {
+        let measurement =
+            Measurement::start(Operation::ModuleCommand, Consent::Enabled).expect("consented");
+        let event = measurement
+            .report(&report)
+            .admit(Consent::Enabled)
+            .expect("admitted");
+
+        assert!(!format!("{event:?}").contains("sentinel"));
+        let encoded = serde_json::to_value(&event).expect("serialize event");
+        assert_eq!(encoded["operation"], "module_command");
+        assert_eq!(encoded["outcome"], outcome);
+        assert!(!encoded.to_string().contains("sentinel"));
+    }
 }

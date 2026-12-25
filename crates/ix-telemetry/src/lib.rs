@@ -8,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use ix_cli_kit::Outcome;
+use ix_module::protocol::TerminalReport;
 use ix_trace_rs::implements;
 use serde::{Serialize, Serializer};
 
@@ -27,6 +28,28 @@ pub enum Operation {
     MarketplaceRefresh,
     /// Generate a catalog index.
     MarketplaceIndex,
+    /// Check for or install an update.
+    Update,
+    /// Check the environment.
+    Doctor,
+    /// List or create from element taps.
+    Elements,
+    /// Create, check, test or package a module.
+    ModuleAuthoring,
+    /// List, install, repair or remove modules.
+    ModuleLifecycle,
+    /// List, grant or revoke module authority.
+    ModuleAuthority,
+    /// Run a command of an installed module.
+    ModuleCommand,
+    /// Bootstrap, deploy, halt or list local services.
+    LocalDeployment,
+    /// Manage the local cluster.
+    LocalCluster,
+    /// Manage local identity.
+    LocalIdentity,
+    /// Manage tunnel exposure.
+    Tunnel,
     /// Verify a standalone workflow run.
     FlowVerify,
 }
@@ -102,6 +125,21 @@ fn serialize_outcome<S: Serializer>(outcome: &Outcome, serializer: S) -> Result<
     serializer.serialize_str(outcome.as_str())
 }
 
+/// The outcome that an `ix-module` terminal report states.
+///
+/// Only the status is read, so a payload or message cannot reach an event.
+#[must_use]
+#[implements("FR-088-AC-6")]
+pub const fn report_outcome(report: &TerminalReport) -> Outcome {
+    match report {
+        TerminalReport::Ok { .. } => Outcome::Ok,
+        TerminalReport::Partial { .. } => Outcome::Partial,
+        TerminalReport::Refused { .. } => Outcome::Refused,
+        TerminalReport::Invalid { .. } => Outcome::Invalid,
+        TerminalReport::Internal { .. } => Outcome::Internal,
+    }
+}
+
 /// A decision made by the caller's trusted consent policy.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Consent {
@@ -127,6 +165,13 @@ impl Measurement {
             operation,
             started: Instant::now(),
         })
+    }
+
+    /// Captures the outcome of the report that an SDK module is about to send.
+    #[must_use]
+    #[implements("FR-088-AC-6")]
+    pub fn report(self, report: &TerminalReport) -> Observation {
+        self.finish(report_outcome(report))
     }
 
     /// Captures the final outcome before the caller rechecks consent.

@@ -54,16 +54,15 @@ impl Route {
     }
 
     #[implements("FR-088-AC-1", "FR-089-AC-1")]
-    pub(crate) fn telemetry_operation(self, args: &ArgMatches) -> Option<ix_telemetry::Operation> {
+    pub(crate) fn telemetry_operation(self, args: &ArgMatches) -> ix_telemetry::Operation {
         use ix_telemetry::Operation;
 
         match self {
-            Self::Search | Self::Refresh if args.get_flag("offline") => None,
-            Self::Refresh => Some(Operation::MarketplaceRefresh),
-            Self::Search if args.get_flag("refresh") => Some(Operation::MarketplaceRefresh),
-            Self::Search => Some(Operation::MarketplaceSearch),
-            Self::Add | Self::List | Self::Remove => Some(Operation::MarketplaceSources),
-            Self::Index => Some(Operation::MarketplaceIndex),
+            Self::Refresh => Operation::MarketplaceRefresh,
+            Self::Search if args.get_flag("refresh") => Operation::MarketplaceRefresh,
+            Self::Search => Operation::MarketplaceSearch,
+            Self::Add | Self::List | Self::Remove => Operation::MarketplaceSources,
+            Self::Index => Operation::MarketplaceIndex,
         }
     }
 }
