@@ -46,12 +46,17 @@ holds an exclusive lock, rereads the file, preserves other keys and replaces
 the file atomically. Rust writers serialize with each other. npm IX takes no
 lock on this file.
 
+A template can contain hooks, which are programs that the renderer starts with
+the operator's rights. Adding a tap trusts every repository it supplies, now and
+later, to run hooks when one of its elements is scaffolded. `tap add` says so
+when it adds a tap. The root tap is trusted by default.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-144-AC-1 | An absent file, an empty file and an npm-written file each yield the root tap and the npm entries in order, with duplicates collapsed. Listing creates no file. | Test |
-| FR-144-AC-2 | Adding an organization or repository tap persists the npm document shape, keeps unknown keys and removes only that tap's cache record. Adding it again leaves the bytes unchanged. | Test |
+| FR-144-AC-2 | Adding an organization or repository tap persists the npm document shape, keeps unknown keys and removes only that tap's cache record. The report states that the tap's templates can run code. Adding it again leaves the bytes unchanged. | Test |
 | FR-144-AC-3 | Malformed tap text, `.` or `..` components, another host and removal of the root tap return typed refusals and leave the file unchanged. | Test |
 | FR-144-AC-4 | An invalid entry written by hand is listed, refuses discovery by name, and can be removed. A malformed or oversized document refuses every tap operation without a write. | Test |
 | FR-144-AC-5 | Concurrent Rust additions of different taps all survive. | Test |

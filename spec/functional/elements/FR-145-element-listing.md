@@ -28,7 +28,7 @@ An organization tap yields every repository of that owner with the GitHub topic
 `ix-element`. A repository tap yields that repository without a network
 request. The element type is the repository name without a `-cookiecutter`
 suffix. Discovery reads at most 1000 repositories and requires a complete
-result. It uses the first nonempty value of `IX_GITHUB_TOKEN`, `GITHUB_TOKEN`,
+result. Fewer repositories than the reported total are an incomplete result. It uses the first nonempty value of `IX_GITHUB_TOKEN`, `GITHUB_TOKEN`,
 `GH_TOKEN`, `IX_GHCR_TOKEN` and `CR_PAT` as authorization and sends it only to
 the GitHub API origin. Redirects are refused.
 
@@ -56,7 +56,7 @@ tap supplies an element, the listing tells the operator how to add a tap.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-145-AC-1 | A paged GitHub fixture yields the npm types, names and descriptions, sends the token only as authorization, and refuses an incomplete or malformed result with a typed error. A repository tap makes no request. | Test |
+| FR-145-AC-1 | A paged GitHub fixture yields the npm types, names and descriptions, sends the token only as authorization, and refuses a malformed result, a result marked incomplete and a result shorter than its reported total with a typed error. A repository tap makes no request. | Test |
 | FR-145-AC-2 | A cache record written by npm IX is read without a fetch while fresh, and a record written by Rust IX has the npm shape. An expired record is fetched again and remains usable with `--offline`. `--refresh` bypasses a fresh record. | Test |
 | FR-145-AC-3 | A record whose entries name another tap or an unrelated repository is not used. Offline use without a usable record returns a typed missing-cache refusal and makes no request. | Test |
 | FR-145-AC-4 | The native listing groups the root tap first, then other taps, the built-in `ix-module` template and catalog offers with their selector and version. The listing leaves the project directory, tap file and module state unchanged. | Test |

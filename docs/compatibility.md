@@ -104,7 +104,8 @@ An npm tap list and its fresh discovery records work in Rust IX unchanged, under
 | Templates are cloned to `elements/repos/<name>` and pulled. Two owners with one repository name share a clone. | Commits are cached under `elements/templates/` for each repository URL. The npm clones are not read or removed. |
 | `cookiecutter` writes directly into the output directory. | It writes to a staging directory. One project directory is published, and an occupied destination is refused. |
 | Hooks run in the final directory. | Hooks run in the staging directory, so a hook must not store its absolute path. |
-| Project names are normalized to a slug, including names with separators. | Names with a separator, `..` or a control character are refused. |
+| `cookiecutter` and its hooks inherit every variable, including tokens. | They receive only the variables that [FR-049](../spec/functional/host/FR-049-host-dispatch-lifecycle.md) allows a module child. Proxy, `SSH_AUTH_SOCK` and `COOKIECUTTER_CONFIG` variables are withheld. |
+| Project names are normalized to a slug, including names with separators. | Names with a separator, `..`, a brace or a control character are refused. |
 | `new` prints manual steps. | It creates a template repository, under [FR-148](../spec/functional/elements/FR-148-built-in-repository-templates.md). |
 
 To move a tap element into a marketplace module, declare it as an element in `ix-module.toml` with its repository and full commit ID. It is then selected as `<publisher>/<module>:<element>`, and the tap can be removed.

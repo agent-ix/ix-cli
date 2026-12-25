@@ -34,7 +34,13 @@ Every repository-backed selection is the shared `ElementContribution` from the
 public `ix-module` contract. It holds the repository, a full commit ID and an
 optional template directory. A tap selection resolves the repository's default
 branch to a commit each time it is used online. With `--offline`, it uses the
-commit from the last successful online use.
+commit from the last successful online use. A use is successful when the
+template passes validation and renders a valid project. A later failure to
+publish, commit or create the remote does not change that. An unsuccessful use
+keeps the earlier commit for offline use.
+
+The full commit ID names a commit itself. The object ID of an annotated tag is
+refused on every use, and a cached copy of the tag does not change that.
 
 ### Marketplace contributions
 
@@ -44,7 +50,8 @@ project. The user scope is the default. The controller selects the exact scope, 
 activation and reads the declaration from the verified artifact under a current
 receipt lease. Fetching runs without a lease. A new lease on the same binding
 is required before staging starts, and the artifact stays pinned until the
-project is published. A missing, inactive, stale, untrusted or wrong-scope
+project is published. Installing and activating a module trusts the template
+hooks of its elements. A missing, inactive, stale, untrusted or wrong-scope
 binding returns its lifecycle code and stages nothing.
 
 ### Template cache
@@ -73,6 +80,8 @@ the template root. A violation is refused before the renderer runs.
 | FR-146-AC-3 | A missing or malformed `cookiecutter.json`, a missing `project_name`, no project directory, two project directories, and an absolute, escaping or dangling link are each refused before the renderer runs, with an empty output directory. | Test |
 | FR-146-AC-4 | An active marketplace element scaffolds its declared revision and directory from cache. A module that is removed or replaced while the template is fetched, a binding from another scope, an inactive module and revoked trust each return their lifecycle code with zero stages and zero renderer starts. | Test |
 | FR-146-AC-5 | Repository hooks, filters and the operator's Git configuration have no effect on materialized files. | Test |
+| FR-146-AC-6 | After one successful online use, an online use of a newer commit that fails validation or rendering leaves `--offline` on the earlier commit. | Test |
+| FR-146-AC-7 | The object ID of an annotated tag is refused with the same error on the first online use, on a repeated use and on a later offline use. | Test |
 
 ## Dependencies
 
