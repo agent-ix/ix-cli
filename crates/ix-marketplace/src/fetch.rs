@@ -13,7 +13,8 @@ use ureq::http::HeaderValue;
 use crate::index::index_too_large;
 use crate::storage::{open_regular, read_bounded};
 use crate::{
-    CatalogError, CatalogErrorCode, CatalogSource, HttpsEndpoint, MAX_INDEX_BYTES, SourceLocation,
+    CatalogCredentialRef, CatalogError, CatalogErrorCode, CatalogSource, HttpsEndpoint,
+    MAX_INDEX_BYTES, SourceLocation,
 };
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,13 +28,41 @@ pub trait CatalogFetcher {
     fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError>;
 }
 
-/// Native HTTPS, pinned Git and local file catalog reads.
-pub struct NativeFetcher {
-    https: ureq::Agent,
-    authorization: Vec<(CatalogSource, HeaderValue)>,
+/// Authorization returned by an explicitly configured secret lookup.
+pub struct CatalogAuthorization(HeaderValue);
+
+impl CatalogAuthorization {
+    /// Wraps a validated HTTP authorization value for one private catalog read.
+    ///
+    /// # Errors
+    /// Returns `catalog_credential_unavailable` if the supplied value is an invalid header.
+    pub fn try_new(value: &str) -> Result<Self, CatalogError> {
+        let mut header = HeaderValue::from_str(value).map_err(|_| credential_unavailable())?;
+        header.set_sensitive(true);
+        Ok(Self(header))
+    }
 }
 
-impl NativeFetcher {
+/// Looks up a private catalog's source-bound secret through the host's credential backend.
+pub trait CatalogCredentialLookup {
+    /// Returns authorization only if the reference is permitted for the exact source.
+    ///
+    /// # Errors
+    /// Returns a typed failure when a reference is missing, inaccessible or refused.
+    fn authorization(
+        &self,
+        source: &CatalogSource,
+        reference: &CatalogCredentialRef,
+    ) -> Result<CatalogAuthorization, CatalogError>;
+}
+
+/// Native HTTPS, pinned Git and local file catalog reads.
+pub struct NativeFetcher<'a> {
+    https: ureq::Agent,
+    credentials: Option<&'a dyn CatalogCredentialLookup>,
+}
+
+impl<'a> NativeFetcher<'a> {
     /// Creates a TLS-only reader with no redirects, proxy or ambient authorization.
     #[must_use]
     pub fn new() -> Self {
@@ -46,37 +75,31 @@ impl NativeFetcher {
             .build();
         Self {
             https: config.into(),
-            authorization: Vec::new(),
+            credentials: None,
         }
     }
 
-    /// Associates an explicitly supplied HTTP authorization header with a private source.
-    /// The value is retained in memory and applies only to the same registration.
-    ///
-    /// # Errors
-    /// Returns `catalog_source_invalid` for non-private sources or invalid header values.
-    pub fn with_private_authorization(
-        mut self,
+    /// Installs the host-provided private catalog credential lookup port.
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: &'a dyn CatalogCredentialLookup) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    #[implements("FR-072-AC-5")]
+    fn authorization(
+        &self,
         source: &CatalogSource,
-        header: &str,
-    ) -> Result<Self, CatalogError> {
-        if !matches!(source.location(), SourceLocation::Private { .. }) {
-            return Err(CatalogError::new(
-                CatalogErrorCode::SourceInvalid,
-                "authorization requires a private HTTPS catalog",
-            ));
-        }
-        let mut value = HeaderValue::from_str(header).map_err(|_| {
-            CatalogError::new(
-                CatalogErrorCode::SourceInvalid,
-                "invalid private catalog authorization header",
-            )
-        })?;
-        value.set_sensitive(true);
-        self.authorization
-            .retain(|(registered, _)| registered != source);
-        self.authorization.push((source.clone(), value));
-        Ok(self)
+    ) -> Result<Option<CatalogAuthorization>, CatalogError> {
+        let SourceLocation::Private {
+            credential: Some(reference),
+            ..
+        } = source.location()
+        else {
+            return Ok(None);
+        };
+        let lookup = self.credentials.ok_or_else(credential_unavailable)?;
+        lookup.authorization(source, reference).map(Some)
     }
 
     fn fetch_https(
@@ -85,12 +108,8 @@ impl NativeFetcher {
         endpoint: &HttpsEndpoint,
     ) -> Result<Vec<u8>, CatalogError> {
         let mut request = self.https.get(endpoint.as_str());
-        if let Some((_, value)) = self
-            .authorization
-            .iter()
-            .find(|(registered, _)| registered == source)
-        {
-            request = request.header("authorization", value.clone());
+        if let Some(CatalogAuthorization(value)) = self.authorization(source)? {
+            request = request.header("authorization", value);
         }
         let response = request.call().map_err(|error| https_error(&error))?;
         if !response.status().is_success() {
@@ -107,18 +126,18 @@ impl NativeFetcher {
     }
 }
 
-impl Default for NativeFetcher {
+impl Default for NativeFetcher<'_> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CatalogFetcher for NativeFetcher {
+impl CatalogFetcher for NativeFetcher<'_> {
     #[implements("FR-072-AC-3")]
     fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
         match source.location() {
             SourceLocation::Official { endpoint }
-            | SourceLocation::Private { endpoint }
+            | SourceLocation::Private { endpoint, .. }
             | SourceLocation::Https { endpoint } => self.fetch_https(source, endpoint),
             SourceLocation::Git {
                 repository,
@@ -147,6 +166,13 @@ fn fetch_failed(message: &str) -> CatalogError {
     CatalogError::new(CatalogErrorCode::FetchFailed, message)
 }
 
+fn credential_unavailable() -> CatalogError {
+    CatalogError::new(
+        CatalogErrorCode::CredentialUnavailable,
+        "private catalog authorization is unavailable",
+    )
+}
+
 fn https_error(error: &ureq::Error) -> CatalogError {
     match error {
         ureq::Error::Timeout(_) => timed_out("HTTPS"),
@@ -157,15 +183,36 @@ fn https_error(error: &ureq::Error) -> CatalogError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::{FETCH_TIMEOUT, NativeFetcher};
     use crate::{
-        CatalogErrorCode, CatalogSource, CatalogSourceId, HttpsEndpoint, PublisherId,
-        SourceLocation,
+        CatalogAuthorization, CatalogCredentialLookup, CatalogCredentialRef, CatalogError,
+        CatalogErrorCode, CatalogFetcher, CatalogSource, CatalogSourceId, HttpsEndpoint,
+        PublisherId, SourceLocation,
     };
 
-    /// Trace: FR-072-AC-3
+    struct Lookup<'a> {
+        source: &'a CatalogSource,
+        lookups: Cell<usize>,
+    }
+
+    impl CatalogCredentialLookup for Lookup<'_> {
+        fn authorization(
+            &self,
+            source: &CatalogSource,
+            reference: &CatalogCredentialRef,
+        ) -> Result<CatalogAuthorization, CatalogError> {
+            assert_eq!(source, self.source);
+            assert_eq!(reference.as_str(), "marketplace/access-token");
+            self.lookups.set(self.lookups.get() + 1);
+            CatalogAuthorization::try_new("Bearer fixture")
+        }
+    }
+
+    /// Trace: FR-072-AC-3, FR-072-AC-5
     #[test]
-    #[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+    #[allow(clippy::unwrap_used)]
     fn https_transport_disables_redirects_and_uses_only_bound_authorization() {
         let native = NativeFetcher::new();
         let config = native.https.config();
@@ -174,7 +221,6 @@ mod tests {
         assert!(config.max_redirects_will_error());
         assert!(config.proxy().is_none());
         assert_eq!(config.timeouts().global, Some(FETCH_TIMEOUT));
-        assert!(native.authorization.is_empty());
 
         let id = CatalogSourceId::try_new("private").unwrap();
         let publisher = PublisherId::try_new("fixture").unwrap();
@@ -184,21 +230,25 @@ mod tests {
             publisher.clone(),
             SourceLocation::Private {
                 endpoint: endpoint.clone(),
+                credential: Some(
+                    CatalogCredentialRef::try_new("marketplace/access-token").unwrap(),
+                ),
             },
         );
         let public = CatalogSource::new(id, publisher, SourceLocation::Https { endpoint });
         assert_eq!(
-            NativeFetcher::new()
-                .with_private_authorization(&public, "Bearer fixture")
-                .err()
-                .unwrap()
-                .code(),
-            CatalogErrorCode::SourceInvalid
+            native.fetch(&private).unwrap_err().code(),
+            CatalogErrorCode::CredentialUnavailable
         );
-        let native = native
-            .with_private_authorization(&private, "Bearer fixture")
-            .unwrap();
-        assert_eq!(native.authorization[0].0, private);
-        assert!(native.authorization[0].1.is_sensitive());
+        let lookup = Lookup {
+            source: &private,
+            lookups: Cell::new(0),
+        };
+        let native = native.with_credentials(&lookup);
+        assert!(native.authorization(&public).unwrap().is_none());
+        assert_eq!(lookup.lookups.get(), 0);
+        let header = native.authorization(&private).unwrap().unwrap();
+        assert!(header.0.is_sensitive());
+        assert_eq!(lookup.lookups.get(), 1);
     }
 }

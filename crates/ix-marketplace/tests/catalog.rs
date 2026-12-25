@@ -152,6 +152,7 @@ fn source_kinds_preserve_binding_and_report_invalid_registrations() {
             "private",
             SourceLocation::Private {
                 endpoint: locator.clone(),
+                credential: None,
             },
         ),
         (

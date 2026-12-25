@@ -53,6 +53,8 @@ error_catalog! {
     FetchFailed => "catalog_fetch_failed",
     /// A catalog provider exceeded its deadline.
     FetchTimedOut => "catalog_fetch_timed_out",
+    /// A private catalog's referenced authorization is unavailable.
+    CredentialUnavailable => "catalog_credential_unavailable",
     /// A valid snapshot for this source is absent offline.
     OfflineCacheMiss => "offline_catalog_cache_miss",
     /// Explicit refresh was requested while offline.

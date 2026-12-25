@@ -14,14 +14,14 @@ mod source;
 mod storage;
 
 pub use error::{CatalogError, CatalogErrorCode};
-pub use fetch::{CatalogFetcher, NativeFetcher};
+pub use fetch::{CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, NativeFetcher};
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use registry::CatalogSources;
 pub use search::{
     CatalogRow, Marketplace, MetadataOrigin, SearchFailure, SearchMode, SearchReport, SearchRequest,
 };
 pub use source::{
-    CatalogSource, CatalogSourceId, GitRevision, HttpsEndpoint, LocalCatalogPath, ModuleName,
-    PublisherId, SourceLocation,
+    CatalogCredentialRef, CatalogSource, CatalogSourceId, GitRevision, HttpsEndpoint,
+    LocalCatalogPath, ModuleName, PublisherId, SourceLocation,
 };
 pub use storage::{CatalogCache, write_index};

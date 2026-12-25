@@ -213,6 +213,53 @@ impl TryFrom<PathBuf> for LocalCatalogPath {
     }
 }
 
+/// Qualified secret reference for a private catalog, without any secret value.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct CatalogCredentialRef(String);
+
+impl CatalogCredentialRef {
+    /// Validates the `namespace/key` reference accepted by the lookup port.
+    ///
+    /// # Errors
+    /// Returns `catalog_source_invalid` for malformed reference text.
+    pub fn try_new(reference: &str) -> Result<Self, CatalogError> {
+        let name_valid = |part: &str| {
+            part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && part.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'-' | b'_' | b'.')
+                })
+        };
+        if reference.len() > 255
+            || !reference
+                .split_once('/')
+                .is_some_and(|(namespace, key)| name_valid(namespace) && name_valid(key))
+        {
+            return Err(CatalogError::new(
+                CatalogErrorCode::SourceInvalid,
+                "invalid private catalog credential reference",
+            ));
+        }
+        Ok(Self(reference.to_owned()))
+    }
+
+    /// Returns the qualified reference for the host's credential adapter.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CatalogCredentialRef {
+    type Error = CatalogError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_new(&value)
+    }
+}
+
 /// Distinguishes catalog provenance and picks the underlying transport.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -227,6 +274,9 @@ pub enum SourceLocation {
     Private {
         /// Configured index endpoint.
         endpoint: HttpsEndpoint,
+        /// Optional source-bound authorization reference resolved at fetch time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential: Option<CatalogCredentialRef>,
     },
     /// Index inside an immutable Git revision, fetched over HTTPS.
     Git {
