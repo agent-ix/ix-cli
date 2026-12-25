@@ -28,6 +28,11 @@ struct ScopeRecord {
     project: Option<PathBuf>,
 }
 
+pub(super) fn scope_key(scope: &InstallScope) -> Result<[u8; 32]> {
+    let bytes = serde_json::to_vec(&ScopeRecord::from(scope)).map_err(|_| invalid())?;
+    Ok(hash_key(&bytes))
+}
+
 impl From<&InstallScope> for ScopeRecord {
     fn from(scope: &InstallScope) -> Self {
         Self { root: scope.state_root().to_owned(), project: scope.project_root().map(Path::to_owned) }
@@ -85,8 +90,7 @@ impl Store {
     }
 
     fn new_at(root: PathBuf, scope: InstallScope) -> Result<Self> {
-        let bytes = serde_json::to_vec(&ScopeRecord::from(&scope)).map_err(|_| invalid())?;
-        let key = hash_key(&bytes);
+        let key = hex::encode(scope_key(&scope)?);
         let directory = root.join("scopes").join(&key);
         let enrollment = root.join("enrolled").join(key);
         Ok(Self { root, directory, enrollment, scope })

@@ -140,11 +140,11 @@ pub(super) fn digest(bytes: &[u8]) -> Result<ArtifactDigest> {
 }
 
 fn finish_hash(hash: Sha256) -> Result<ArtifactDigest> {
-    ArtifactDigest::try_new(&format!("sha256:{:x}", hash.finalize())).map_err(|_| storage())
+    ArtifactDigest::try_new(&format!("sha256:{}", hex::encode(hash.finalize()))).map_err(|_| storage())
 }
 
-pub(super) fn hash_key(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+pub(super) fn hash_key(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 pub(super) fn unsafe_artifact() -> LifecycleError {

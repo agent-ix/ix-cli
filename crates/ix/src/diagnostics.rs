@@ -13,6 +13,7 @@ use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
 use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
 use ix_marketplace::{CatalogError, CatalogErrorCode};
+use ix_marketplace::lifecycle::{LifecycleCode, LifecycleError};
 use ix_trace_rs::implements;
 use ix_ui::TerminalSession;
 
@@ -27,6 +28,7 @@ enum ErrorCode {
     OutputFailed,
     Configuration(ConfigErrorCode),
     Marketplace(CatalogErrorCode),
+    Lifecycle(LifecycleCode),
 }
 
 impl ErrorCode {
@@ -39,6 +41,7 @@ impl ErrorCode {
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
             Self::Marketplace(reason) => reason.as_str(),
+            Self::Lifecycle(reason) => reason.as_str(),
         }
     }
 }
@@ -84,6 +87,8 @@ pub(crate) enum HostError {
     Configuration(#[from] ConfigError),
     #[error(transparent)]
     Marketplace(#[from] CatalogError),
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
 }
 
 impl HostError {
@@ -116,6 +121,7 @@ impl HostError {
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
+            Self::Lifecycle(error) => ErrorCode::Lifecycle(error.code()),
         }
     }
 
@@ -128,6 +134,7 @@ impl HostError {
             ErrorCode::ProviderFailed | ErrorCode::OutputFailed => Outcome::Internal.into(),
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
+            ErrorCode::Lifecycle(reason) => crate::lifecycle::outcome(reason).into(),
         }
     }
 
@@ -147,6 +154,18 @@ impl HostError {
             }
             Self::Marketplace(error) => {
                 return write(marketplace::record(error, &error.to_string()));
+            }
+            Self::Lifecycle(error) => {
+                let message = error.committed().map_or_else(|| error.to_string(), |phase| {
+                    let receipts = phase.receipts.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    format!("{error} Committed {:?} in generation {}. Receipts {}.",
+                        phase.phase, phase.generation, receipts.join(", "))
+                });
+                let remedy = matches!(error.code(), LifecycleCode::PublicationUncertain | LifecycleCode::RetirementUnconfirmed)
+                    .then_some("Run ix modules repair for the affected scope.");
+                return write(Record::error(error.code().as_str(), &message).with_fields(DiagnosticFields {
+                    subject: Some("modules"), remedy, ..DiagnosticFields::default()
+                }));
             }
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),

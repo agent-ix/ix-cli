@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 
 use crate::release::canonicalize_contributions;
 use crate::{
-    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionKey, ContributionKind,
+    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionKind,
     ContributionName, InstallScope, LockedArtifact, ModuleId, ResolutionLock,
 };
 use super::artifact::{ArtifactLimits, Stage, mismatch, unsafe_artifact};
@@ -22,7 +22,7 @@ use super::model::{
     FailurePoint, GenerationId, LifecycleCode, LifecycleControl, LifecycleError, ModuleListing,
     Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
 };
-use super::store::{Snapshot, Store};
+use super::store::{Snapshot, Store, scope_key};
 
 /// Exact scope and predecessor selected before operator approval.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -431,7 +431,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
         let verification = trust.authorization(self.request(item.node.identity(), item.origin))?;
         self.store.promote(item.stage.get(), self.limits)?;
-        let id = ReceiptId { generation: snapshot.id, index: index(snapshot.receipts.len())? };
+        let id = ReceiptId { scope: scope_key(self.store.scope())?, generation: snapshot.id, index: index(snapshot.receipts.len())? };
         snapshot.receipts.push(Receipt {
             id, artifact: item.node.identity().clone(), origin: item.origin.clone(),
             verification, seal: item.stage.get().seal.clone(), manifest: item.manifest.clone(),
@@ -462,7 +462,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             }
             proposed.push(Activation {
                 module: receipt.artifact.module.clone(), receipt: *id,
-                id: ActivationId { generation: GenerationId(0), index: index(proposed.len())? },
+                id: ActivationId { scope: scope_key(self.store.scope())?, generation: GenerationId(0), index: index(proposed.len())? },
                 trust,
             });
         }
@@ -478,7 +478,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
         snapshot.active.sort_unstable_by(|left, right| left.module.cmp(&right.module));
         snapshot.id = id;
-        validate_active(&snapshot).map_err(|_| activation_rejected())?;
+        validate_active(&snapshot, scope_key(self.store.scope())?).map_err(|_| activation_rejected())?;
         self.check_registries(&snapshot)?;
         self.store.commit(predecessor, &snapshot, Publication {
             generation: id, phase: CommitPhase::Active, receipts: ids.to_owned(),
@@ -819,14 +819,14 @@ fn receipt_closure<M>(snapshot: &Snapshot<M>, root: ReceiptId) -> Result<BTreeSe
     Ok(closure)
 }
 
-fn validate_active<M>(snapshot: &Snapshot<M>) -> Result<()> {
+fn validate_active<M>(snapshot: &Snapshot<M>, key: [u8; 32]) -> Result<()> {
     let mut modules = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let selected: BTreeSet<_> = snapshot.active.iter().map(|item| item.receipt).collect();
     for activation in &snapshot.active {
         let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
         let closure = receipt_closure(snapshot, activation.receipt).map_err(|_| invalid())?;
-        if activation.id.generation.0 == 0 || activation.id.generation > snapshot.id
+        if activation.id.scope != key || activation.id.generation.0 == 0 || activation.id.generation > snapshot.id
             || receipt.artifact.module != activation.module || !modules.insert(&activation.module)
             || !ids.insert(activation.id) || !closure.is_subset(&selected)
             || !closure.into_iter().eq(activation.trust.iter().map(|(id, _)| *id))
@@ -838,9 +838,10 @@ fn validate_active<M>(snapshot: &Snapshot<M>) -> Result<()> {
 }
 
 fn validate_snapshot<M>(snapshot: &Snapshot<M>, scope: &InstallScope) -> Result<()> {
+    let key = scope_key(scope)?;
     let mut ids = BTreeSet::new();
     for receipt in &snapshot.receipts {
-        if receipt.id.generation.0 == 0 || receipt.id.generation > snapshot.id || !ids.insert(receipt.id) {
+        if receipt.id.scope != key || receipt.id.generation.0 == 0 || receipt.id.generation > snapshot.id || !ids.insert(receipt.id) {
             return Err(invalid());
         }
         let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
@@ -856,7 +857,7 @@ fn validate_snapshot<M>(snapshot: &Snapshot<M>, scope: &InstallScope) -> Result<
             }
         }
     }
-    validate_active(snapshot)
+    validate_active(snapshot, key)
 }
 
 fn route_owners<M>(snapshot: &Snapshot<M>, scope: &InstallScope) -> Result<BTreeSet<ContributionName>> {

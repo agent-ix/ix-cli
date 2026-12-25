@@ -146,11 +146,15 @@ macro_rules! serial_id {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
         #[serde(deny_unknown_fields)]
-        pub struct $name { pub(super) generation: GenerationId, pub(super) index: u32 }
+        pub struct $name {
+            pub(super) scope: [u8; 32],
+            pub(super) generation: GenerationId,
+            pub(super) index: u32,
+        }
 
         impl std::fmt::Display for $name {
             fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(formatter, "{}-{}", self.generation, self.index)
+                write!(formatter, "{}-{}-{}", hex::encode(self.scope), self.generation, self.index)
             }
         }
     };
@@ -166,8 +170,12 @@ impl std::str::FromStr for ReceiptId {
 
     fn from_str(value: &str) -> Result<Self> {
         let malformed = || LifecycleError::new(LifecycleCode::ReceiptMissing, "Receipt ID is malformed.");
-        let (generation, index) = value.split_once('-').ok_or_else(malformed)?;
+        let (scope, serial) = value.split_once('-').ok_or_else(malformed)?;
+        let (generation, index) = serial.split_once('-').ok_or_else(malformed)?;
+        let mut key = [0_u8; 32];
+        hex::decode_to_slice(scope, &mut key).map_err(|_| malformed())?;
         let receipt = Self {
+            scope: key,
             generation: GenerationId(generation.parse().map_err(|_| malformed())?),
             index: index.parse().map_err(|_| malformed())?,
         };
