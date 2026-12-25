@@ -183,11 +183,15 @@ fn local() -> Command {
             flag("latest"),
             flag("refresh"),
             flag("expose"),
-            flag("plan").conflicts_with_all(["diff", "dry-run"]),
-            flag("diff").conflicts_with("dry-run"),
-            flag("dry-run"),
-            flag("offline"),
-            flag("json"),
+            flag("plan")
+                .help("Show the ordered deployment plan")
+                .conflicts_with_all(["diff", "dry-run"]),
+            flag("diff")
+                .help("Compare the plan with the selected cluster")
+                .conflicts_with("dry-run"),
+            flag("dry-run").help("Render and validate charts without writes"),
+            flag("offline").help("Use only locally available deployment inputs"),
+            flag("json").help("Write the preview as JSON"),
         ]),
     ])
 }

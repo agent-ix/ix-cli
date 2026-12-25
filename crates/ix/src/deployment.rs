@@ -32,21 +32,33 @@ pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let roots = crate::config::invocation_roots(args)?;
-    let names = collected(args, "services");
-    if names.is_empty() {
-        return Err(unavailable("Deployment planning requires explicitly named releases.").into());
-    }
     let namespace = args
         .get_one::<String>("namespace")
-        .map(|name| Namespace::try_new(name.trim()))
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(Namespace::try_new)
         .transpose()
         .map_err(|_| invalid("Invalid requested deployment namespace."))?;
+    let names = collected(args, "services");
+    let from_source = args.get_flag("from-source") || args.get_flag("src");
+    let all = names.is_empty() || names.iter().any(|name| name == "all");
+    if all && !from_source {
+        return Err(invalid(
+            "Image deployment requires explicitly named releases. 'all' requires --from-source.",
+        )
+        .into());
+    }
+    if !(args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run")) {
+        return Err(HostError::BuiltinUnavailable("local up".to_owned()));
+    }
+    if all {
+        return Err(unavailable("Source previews require explicitly named checkouts.").into());
+    }
+    let roots = crate::config::invocation_roots(args)?;
     let tags = Tags {
         include: collected(args, "include-tag"),
         exclude: collected(args, "exclude-tag"),
     };
-    let from_source = args.get_flag("from-source") || args.get_flag("src");
     let snapshot = ConfigStore::new(roots.clone(), &[LOCAL])?.snapshot(
         "local",
         &|name: &str| env::var_os(name),
@@ -155,12 +167,6 @@ pub(crate) fn run(
             }
         }
         plan.secret_destinations(&chart_writes)?;
-    }
-    if !(args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run")) {
-        return Err(unavailable(
-            "This build does not have a guarded Helm writer. Use --plan, --diff or --dry-run.",
-        )
-        .into());
     }
     if args.get_flag("expose") {
         return Err(unavailable("Tunnel exposure requires the separate tunnel provider.").into());
