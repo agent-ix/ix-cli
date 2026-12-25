@@ -49,9 +49,33 @@ If the record is absent, then no trust or grant exists. If the record has an
 unsupported version, an unknown field, a duplicate ID, an ID above the stored
 serial, a malformed value, access permissions for another user or no lock
 file, then the marketplace shall return `state_invalid`, authorize nothing
-and accept no change. If the record or its lock cannot be read, then the
+and accept no change. A missing lock file has the typed cause
+`authority_lock_missing`. If the record or its lock cannot be read, then the
 marketplace shall return `storage_unavailable`, authorize nothing and accept
 no change.
+
+### Recovery
+
+| Loss | Recovery |
+|---|---|
+| The lock file beside a valid record | [Explicit repair](./FR-133-manage-operator-authority.md) restores the lock. Every recorded decision applies again. |
+| A damaged record | The operator removes the record, which withdraws every decision, and approves each artifact and grant again. |
+
+A lease taken before the loss still holds the missing lock, so a new lock
+does not exclude it. When repairing, the marketplace shall hold the root
+publication guard and the exclusive publication gate of every scope in the
+state root until the new lock is durable. This waits for every publication
+and operation start in progress. A lease shall authorize nothing if its lock
+is no longer the current lock file. Repair changes no decision. If the record
+is invalid, then repair shall return `state_invalid` and create no lock. If
+the record is absent or the lock exists, then repair shall change nothing.
+
+When the first change creates a record, the marketplace shall start its serial
+at the highest trust authorization ID that any retained generation of the
+state root references. An activation committed before the record was lost
+therefore stays ineligible when its artifact is trusted again. If a retained
+generation cannot be read, then the marketplace shall refuse the change with
+that failure's code.
 
 ## Acceptance Criteria
 
@@ -63,6 +87,9 @@ no change.
 | FR-130-AC-4 | An unknown field, an unsupported version, a duplicate ID, an ID above the serial and permissions for another user each return `state_invalid` for trust and grant requests. An absent record denies both. | Test |
 | FR-130-AC-5 | A change blocks while another process holds a lease and completes after its release. An interrupted write leaves the previous complete record in force. | Test |
 | FR-130-AC-6 | A record without its lock file returns `state_invalid` for trust and grant requests. An unreadable record and an unreadable lock each return `storage_unavailable` for both. In each case a change fails with the same code and preserves the record. | Test |
+| FR-130-AC-7 | Remove the lock file beside a valid record. Trust, grant and revocation requests return `state_invalid` with cause `authority_lock_missing`. Repair restores the lock and keeps the record bytes, and the next revocation succeeds. Repair with a current lock, without a record or beside an invalid record creates no lock. | Test |
+| FR-130-AC-8 | Remove the lock file while a lease waits at operation start. Repair completes only after that start. A lease taken before the loss that reaches final authorization after the repair returns `state_invalid` with zero starts. | Test |
+| FR-130-AC-9 | Revoke the trust of an active module, remove the record and trust the same artifact again. The new ID is higher than every ID that the retained generations reference, and the old activation returns `trust_denied`. An unreadable retained generation refuses the first change. | Test |
 
 ## Dependencies
 

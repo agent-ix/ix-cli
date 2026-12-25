@@ -122,8 +122,9 @@ scope, the host shall recover that scope under the root publication guard,
 scope writer lock and exclusive publication gate. The operator can request
 repair while ordinary generation selection returns `publication_uncertain`.
 Repair requires no install plan or receipt selection. It validates or
-retires existing state and initializes no scope. Pure reads can diagnose
-abandoned staging without modifying it. Recovery may discard unreachable
+retires existing state and initializes no scope. The same command restores a
+missing [authority lock](./FR-130-persist-operator-authority.md) of the state
+root. Pure reads can diagnose abandoned staging without modifying it. Recovery may discard unreachable
 staging and reclaim retired content only after proving no durable receipt,
 rollback history or live artifact lease references it. Cleanup never unlinks content
 needed by an in-flight command and never treats an unknown owner as an
