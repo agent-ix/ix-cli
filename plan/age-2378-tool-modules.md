@@ -16,6 +16,7 @@ All use `ix-cli-kit`. Release readiness differs:
 
 - AGE-2370: the official catalog exists and registers in the host.
 - AGE-2374: the Quire module is the pattern (manifest, per-platform archive, catalog entry proposal, install ownership in `ix-cli-kit` self-update).
+- Private source: [FR-200](../spec/functional/optional/FR-200-reserve-tool-roots.md#assignments-from-a-private-source) gives a private module its root and variables through the private index, so no public file names it. The `assignments` field has to be in the index format before the first public `ix` release, because released hosts reject unknown fields. Which endpoint is the private source is owner decision 5.
 - Artifact delivery: [FR-116](../spec/functional/catalog/FR-116-locate-locked-artifacts.md) reads a package from the index's own HTTPS origin and refuses redirects. GitHub release downloads redirect. AGE-2370 has to settle this before any module here can be listed.
 
 ## Work slices
@@ -26,11 +27,11 @@ All use `ix-cli-kit`. Release readiness differs:
 | 1 | B | `engineering-assurance` | Manifest, archives, missing platforms, self-update source. Files the program needs at run time go in the archive. |
 | 1 | C | `signet` | Release workflow (tag or manual trigger only), first tag, archives, manifest. Decide which of the broker and platform helpers ship. |
 | 1 | D | private | See the Linear ticket. |
-| 2 | E | `ix-cli` | FR-200 table and tests, in the same change as the AGE-2379 roots |
+| 2 | E | `ix-cli` | All of FR-200 and FR-201: the whole public table, `board` and `relay` included, private assignments and the variable lists. One change, one build. AGE-2379 has no `ix-cli` slice of its own. |
 | 2 | F | `agent-plugins` | Catalog entries, from each repository's release proposal |
 | 3 | G | all | Acceptance on a clean machine for each platform, standalone install beside it |
 
-Wave 1 slices touch separate repositories and run in parallel, one build each. Wave 2 is one `ix-cli` build and one catalog change. Wave 3 needs tags on the wave 1 repositories.
+Wave 1 slices touch separate repositories and run in parallel, one build each. Wave 2 is one `ix-cli` build and one catalog change. Wave 3 needs tags on the wave 1 repositories. Slice E needs nothing from AGE-2379: a reserved root without its module only names the install command.
 
 ## Acceptance criteria
 
@@ -42,7 +43,7 @@ For each module:
 4. A user without `ix` sees no change.
 5. Requirements written with `/specify`, one independent review, tests traced to criteria.
 
-FR-200-AC-1 to AC-3 cover the host.
+The FR-200 and FR-201 criteria cover the host.
 
 ## Module environment
 
@@ -56,3 +57,4 @@ The host passes a module only the variables of [FR-049](../spec/functional/host/
 | 2 | Required platforms | Linux x86_64 and arm64, macOS arm64. Add the others when a user needs them. |
 | 3 | Programs that run `quoin` or `quire` find them on `PATH`, where an `ix`-installed module is not | Keep the standalone install as the stated prerequisite for now. A host rule that exposes module binaries is a separate requirement. |
 | 4 | Which Signet helpers ship in the module | `signet` alone first. The helpers that need platform signing wait. |
+| 5 | Where the private source is hosted. Its HTTPS endpoint is compiled into the public host, so its name must not give a product away. | A small static HTTPS host with a neutral name. Until this is decided, the list of Agent IX private endpoints is empty and private modules can't claim a root. |

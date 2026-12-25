@@ -5,6 +5,8 @@ type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-084"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-060"
+    type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-064"
     type: requires
 ---
@@ -18,15 +20,49 @@ resolving it and shall tell the operator which installed modules it affects.
 
 ## Behavior
 
-A withdrawal names the module, version, artifact digests, a reason and a
-severity of `advisory` or `blocked`. It stays in the index. An offline host
-applies the withdrawals in its cached index. A project file or manifest cannot
-clear one. Planned in AGE-2380.
+Planned in AGE-2380. The index carries a `withdrawals` list.
 
-| Severity | New install or rollback to it | Installed copy |
+| Field | Value |
+|---|---|
+| `module`, `version` | The qualified module and exact version |
+| `digests` | The artifact digests of that release |
+| `status` | `advisory`, `blocked` or `lifted` |
+| `reason` | Text shown to the operator |
+| `replacement` | Optional. A version of the same module that fixes the problem |
+| `revision` | A positive integer, raised with every change to this withdrawal |
+
+| Status | New install or rollback to it | Installed copy |
 |---|---|---|
-| `advisory` | refused | runs, with a notice that names the fixed version |
+| `advisory` | refused | runs, with a notice |
 | `blocked` | refused | command refused with a typed denial; other modules and built-ins keep working |
+| `lifted` | allowed | runs without a notice |
+
+The notice and the denial give the reason and the replacement version. Without a
+replacement, or when the replacement is itself withdrawn, they say that no fixed
+version is available.
+
+### Whose withdrawal counts
+
+A withdrawal applies only to a release from the source that publishes it. For an
+installed copy, the source ID, module, version and digest in its receipt must
+all match. A withdrawal in one catalog has no effect on a copy that came from
+another catalog or from a linked directory. An index can withdraw only modules
+of a publisher that it may list.
+
+### What the host remembers
+
+The host records each withdrawal for its source, with its revision. An index has
+no date or sequence, so the rule uses only the record and the revision:
+
+- A recorded withdrawal stays in force when a later index does not contain it.
+- A higher revision replaces the record. A lower one is ignored.
+- An equal revision with different content makes the index invalid, and the
+  record stays.
+- A mistaken withdrawal is lifted by publishing it with status `lifted` and a
+  higher revision. Removing it from the index does not lift it.
+
+An offline host applies its records. A project file or manifest cannot clear
+one. Removing a source keeps the records that match an installed copy.
 
 The host never uninstalls or replaces a module by itself.
 
@@ -35,9 +71,13 @@ The host never uninstalls or replaces a module by itself.
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-203-AC-1 | A withdrawn release is absent from resolution and refused by install, lock install and rollback. | Test |
-| FR-203-AC-2 | An installed `advisory` release runs and reports the notice on stderr with unchanged stdout and exit status. A `blocked` one starts no process. | Test |
-| FR-203-AC-3 | The cached withdrawal applies offline, and an older index cannot remove a withdrawal the host has recorded. | Test |
+| FR-203-AC-2 | An installed `advisory` release runs and reports the notice on stderr with unchanged stdout and exit status. The command of a `blocked` one exits Refused with zero spawns. | Test |
+| FR-203-AC-3 | A recorded withdrawal applies offline, after a refresh whose index lacks it, and after one that carries a lower revision. | Test |
+| FR-203-AC-4 | A `lifted` record with a higher revision makes the release installable and an installed copy run without a notice. | Test |
+| FR-203-AC-5 | The notice and the denial name the replacement version. With no replacement, and with a withdrawn one, they say that no fixed version is available. | Test |
+| FR-203-AC-6 | With the same module, version and digest installed from source A, a `blocked` withdrawal in source B leaves the copy running and installable from A. The same withdrawal in source A stops it. | Test |
 
 ## Dependencies
 
 - [Catalog sources](./FR-072-catalog-sources.md)
+- [Listing provenance](./FR-202-listing-provenance.md)
