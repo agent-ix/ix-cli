@@ -166,10 +166,13 @@ impl HostError {
             }
             Self::Secrets { error, store } => {
                 let subject = store.as_ref().map(|path| path.display().to_string());
+                let path = error.path().map(|path| path.display().to_string());
                 return write(
                     Record::error(error.code().as_str(), &error.to_string()).with_fields(
                         DiagnosticFields {
                             subject: subject.as_deref(),
+                            path: path.as_deref(),
+                            reason: error.filesystem(),
                             ..DiagnosticFields::default()
                         },
                     ),

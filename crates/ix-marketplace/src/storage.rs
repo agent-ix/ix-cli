@@ -3,7 +3,7 @@
 
 //! Versioned source snapshots and atomic publication under an IX-owned directory (FR-073, FR-074).
 
-use std::fs::{self, File};
+use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -58,13 +58,29 @@ impl CatalogCache {
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
     pub(crate) fn publish(&self, snapshot: &Snapshot) -> Result<(), CatalogError> {
         let bytes = encode(snapshot, MAX_SNAPSHOT_BYTES)?;
-        fs::create_dir_all(&self.0).map_err(|error| write_failed(&error))?;
+        create_private_dir(&self.0)?;
         publish_bytes(&self.0, &self.path(snapshot.source.id()), &bytes)
     }
 
     fn path(&self, source: &CatalogSourceId) -> PathBuf {
         self.0.join(format!("{source}.json"))
     }
+}
+
+/// Creates each missing directory with owner-only access under any umask.
+///
+/// The directory can hold the credential stores, which refuse a root that others can write.
+#[implements("FR-072-AC-6")]
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), CatalogError> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|error| write_failed(&error))
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]

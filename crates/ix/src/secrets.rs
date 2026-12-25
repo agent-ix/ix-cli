@@ -90,7 +90,23 @@ pub(crate) type InvocationSecrets<K = SystemKeyring> = Session<K, fn(&str) -> Op
 /// Creates a lazy credential session for the selected invocation's user root.
 pub(crate) fn invocation_session(args: &ArgMatches) -> Result<InvocationSecrets, HostError> {
     let roots = invocation_roots(args)?;
-    session_for(&roots, roots.user().to_owned(), SystemKeyring)
+    session_for(&roots, admitted_root(roots.user()), SystemKeyring)
+}
+
+/// Resolves links in the selected user root once for every credential route.
+///
+/// Components without a resolvable target keep their spelling. The age store follows no
+/// links, so it refuses a dangling link and creates only plain directories.
+#[implements("FR-080-AC-12")]
+fn admitted_root(user: &Path) -> PathBuf {
+    for ancestor in user.ancestors() {
+        if let (Ok(mut root), Ok(missing)) = (ancestor.canonicalize(), user.strip_prefix(ancestor))
+        {
+            root.extend(missing);
+            return root;
+        }
+    }
+    user.to_owned()
 }
 
 fn session_for<K: Keyring>(
@@ -140,7 +156,7 @@ impl Reference {
 
     fn bind(self, roots: &ConfigRoots) -> Result<(Declaration, PathBuf), SecretsError> {
         match self {
-            Self::Legacy(secret) => Ok((secret.declaration()?, roots.user().to_owned())),
+            Self::Legacy(secret) => Ok((secret.declaration()?, admitted_root(roots.user()))),
             Self::Catalog(reference) => catalog::management_declaration(roots, &reference),
         }
     }
@@ -311,7 +327,7 @@ pub(crate) fn import(
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        age_stores(roots.user().to_owned()),
+        age_stores(admitted_root(roots.user())),
         process_env,
     );
     session.import_age(&|| false)?;

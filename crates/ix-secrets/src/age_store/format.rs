@@ -3,14 +3,13 @@
 
 //! Age and YAML codecs for the existing per-namespace wire format.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 
 use age::secrecy::ExposeSecret;
-use serde::de::{self, MapAccess, Visitor};
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use ix_trace_rs::implements;
+use saphyr_parser::{Event, Parser, ScalarStyle};
 use zeroize::Zeroizing;
 
 use crate::address::valid_component;
@@ -19,72 +18,10 @@ use crate::{SecretsError, SecretsErrorCode};
 pub(super) const MAX_IDENTITY: u64 = 4 * 1024;
 pub(super) const MAX_BLOB: u64 = 16 * 1024 * 1024;
 
+const ESCAPED_REPLACEMENT: &[u8; 6] = b"\\uFFFD";
+
 #[derive(Default)]
 pub(super) struct Secrets(pub(super) BTreeMap<String, Zeroizing<String>>);
-
-impl<'de> Deserialize<'de> for Secrets {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SecretsVisitor;
-
-        impl<'de> Visitor<'de> for SecretsVisitor {
-            type Value = Secrets;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an unambiguous map of credential names to strings")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Secrets, M::Error> {
-                let mut values = BTreeMap::new();
-                while let Some(name) = map.next_key::<YamlString>()? {
-                    let name = name.0;
-                    if !valid_component(&name) || values.contains_key(&name) {
-                        return Err(de::Error::custom("invalid or duplicate credential name"));
-                    }
-                    values.insert(name, Zeroizing::new(map.next_value::<YamlString>()?.0));
-                }
-                Ok(Secrets(values))
-            }
-        }
-
-        deserializer.deserialize_map(SecretsVisitor)
-    }
-}
-
-impl Serialize for Secrets {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (name, value) in &self.0 {
-            map.serialize_entry(name, value.as_str())?;
-        }
-        map.end()
-    }
-}
-
-struct YamlString(String);
-
-impl<'de> Deserialize<'de> for YamlString {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct StringVisitor;
-
-        impl Visitor<'_> for StringVisitor {
-            type Value = YamlString;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a YAML string")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(YamlString(value.to_owned()))
-            }
-
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(YamlString(value))
-            }
-        }
-
-        deserializer.deserialize_any(StringVisitor)
-    }
-}
 
 pub(super) fn parse_identity(bytes: &[u8]) -> Result<age::x25519::Identity, SecretsError> {
     std::str::from_utf8(bytes)
@@ -96,44 +33,60 @@ pub(super) fn parse_identity(bytes: &[u8]) -> Result<age::x25519::Identity, Secr
 
 pub(super) fn identity_bytes(identity: &age::x25519::Identity) -> Zeroizing<Vec<u8>> {
     let serialized = identity.to_string();
-    let mut bytes = Zeroizing::new(serialized.expose_secret().as_bytes().to_vec());
+    let text = serialized.expose_secret().as_bytes();
+    let mut bytes = Zeroizing::new(Vec::with_capacity(text.len() + 1));
+    bytes.extend_from_slice(text);
     bytes.push(b'\n');
     bytes
+}
+
+/// Reads to the end within one allocation, which is cleared on release.
+///
+/// Growing a buffer would free earlier copies of its contents without clearing them.
+/// Returns `None` if the reader still had data when `capacity` bytes were filled.
+pub(super) fn read_fixed(
+    mut reader: impl Read,
+    capacity: usize,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let mut bytes = Zeroizing::new(vec![0; capacity]);
+    let mut filled = 0;
+    while let Some(free) = bytes.get_mut(filled..).filter(|free| !free.is_empty()) {
+        match reader.read(free) {
+            Ok(0) => {
+                bytes.truncate(filled);
+                return Ok(Some(bytes));
+            }
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn decrypt(
     binary: &[u8],
     identity: &age::x25519::Identity,
 ) -> Result<Secrets, SecretsError> {
+    check_limit(binary.len())?;
     let failure = |_| SecretsErrorCode::CiphertextInvalid;
     let decryptor = age::Decryptor::new(binary).map_err(failure)?;
     let reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
         .map_err(failure)?;
-    let mut plaintext = Zeroizing::new(Vec::new());
-    reader
-        .take(MAX_BLOB + 1)
-        .read_to_end(&mut plaintext)
-        .map_err(|_| SecretsErrorCode::CiphertextInvalid)?;
-    check_limit(&plaintext)?;
-    serde_yaml_ng::from_slice(&plaintext).map_err(|_| SecretsErrorCode::CiphertextInvalid.into())
+    // The age header and authentication tags make plaintext shorter than its ciphertext.
+    let plaintext = read_fixed(reader, binary.len())
+        .ok()
+        .flatten()
+        .ok_or(SecretsErrorCode::CiphertextInvalid)?;
+    decode(plaintext)
 }
 
 pub(super) fn encrypt(
     secrets: &Secrets,
     identity: &age::x25519::Identity,
 ) -> Result<Vec<u8>, SecretsError> {
-    let mut plain = LimitedPlaintext {
-        bytes: Zeroizing::new(Vec::new()),
-        exceeded: false,
-    };
-    serde_yaml_ng::to_writer(&mut plain, secrets).map_err(|_| {
-        if plain.exceeded {
-            SecretsErrorCode::AgeLimit
-        } else {
-            SecretsErrorCode::AgeWriteFailed
-        }
-    })?;
+    let plain = encode(secrets)?;
     let recipient = identity.to_public();
     let encryptor =
         age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
@@ -143,38 +96,361 @@ pub(super) fn encrypt(
         .wrap_output(&mut ciphertext)
         .map_err(|_| SecretsErrorCode::AgeWriteFailed)?;
     writer
-        .write_all(&plain.bytes)
+        .write_all(&plain)
         .map_err(|_| SecretsErrorCode::AgeWriteFailed)?;
     writer
         .finish()
         .map_err(|_| SecretsErrorCode::AgeWriteFailed)?;
-    check_limit(&ciphertext)?;
+    check_limit(ciphertext.len())?;
     Ok(ciphertext)
 }
 
-fn check_limit(bytes: &[u8]) -> Result<(), SecretsError> {
-    if u64::try_from(bytes.len()).map_or(true, |len| len > MAX_BLOB) {
+fn check_limit(size: usize) -> Result<(), SecretsError> {
+    if u64::try_from(size).map_or(true, |size| size > MAX_BLOB) {
         return Err(SecretsErrorCode::AgeLimit.into());
     }
     Ok(())
 }
 
-struct LimitedPlaintext {
-    bytes: Zeroizing<Vec<u8>>,
-    exceeded: bool,
+/// Encodes entries as YAML double-quoted scalars, for which JSON strings are valid.
+fn encode(secrets: &Secrets) -> Result<Zeroizing<Vec<u8>>, SecretsError> {
+    let mut size = Size(0);
+    write_entries(&mut size, secrets).map_err(|_| SecretsErrorCode::AgeLimit)?;
+    check_limit(size.0)?;
+    let mut plain = Zeroizing::new(Vec::with_capacity(size.0));
+    write_entries(&mut *plain, secrets).map_err(|_| SecretsErrorCode::AgeWriteFailed)?;
+    Ok(plain)
 }
 
-impl Write for LimitedPlaintext {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let size = self.bytes.len().saturating_add(bytes.len());
-        if u64::try_from(size).map_or(true, |size| size > MAX_BLOB) {
-            self.exceeded = true;
-            return Err(std::io::ErrorKind::FileTooLarge.into());
-        }
-        self.bytes.write(bytes)
+fn write_entries(writer: &mut impl Write, secrets: &Secrets) -> io::Result<()> {
+    for (name, value) in &secrets.0 {
+        serde_json::to_writer(&mut *writer, name)?;
+        writer.write_all(b": ")?;
+        serde_json::to_writer(&mut *writer, value.as_str())?;
+        writer.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+/// Measures the encoded text so that the encoder can allocate once.
+struct Size(usize);
+
+impl Write for Size {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or(io::ErrorKind::FileTooLarge)?;
+        Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+enum Malformed {
+    /// The scanner stopped at this character index.
+    Scan(usize),
+    /// The document is valid YAML of an unsupported shape.
+    Shape,
+}
+
+#[implements("FR-080-AC-2", "FR-080-AC-14")]
+fn decode(mut plaintext: Zeroizing<Vec<u8>>) -> Result<Secrets, SecretsError> {
+    if plaintext.is_empty() {
+        return Ok(Secrets::default());
+    }
+    loop {
+        let text =
+            std::str::from_utf8(&plaintext).map_err(|_| SecretsErrorCode::CiphertextInvalid)?;
+        let stopped = match parse(text) {
+            Ok(secrets) => return Ok(secrets),
+            Err(Malformed::Shape) => return Err(SecretsErrorCode::CiphertextInvalid.into()),
+            Err(Malformed::Scan(index)) => text.char_indices().nth(index).map(|(byte, _)| byte),
+        };
+        // Each pass repairs one whole scalar, so the loop ends after the last entry.
+        let repaired = stopped
+            .and_then(|start| plaintext.get_mut(start..))
+            .is_some_and(replace_lone_surrogates);
+        if !repaired {
+            return Err(SecretsErrorCode::CiphertextInvalid.into());
+        }
+    }
+}
+
+fn parse(text: &str) -> Result<Secrets, Malformed> {
+    let mut parser = Parser::new_from_str(text);
+    let mut next = || match parser.next() {
+        Some(Ok((event, _))) => Ok(event),
+        Some(Err(error)) => Err(Malformed::Scan(error.marker().index())),
+        None => Err(Malformed::Shape),
+    };
+    let (Event::StreamStart, Event::DocumentStart(_), Event::MappingStart(_, None)) =
+        (next()?, next()?, next()?)
+    else {
+        return Err(Malformed::Shape);
+    };
+    let mut secrets = Secrets::default();
+    loop {
+        let name = match next()? {
+            Event::MappingEnd => break,
+            Event::Scalar(name, _, _, None) => name,
+            _ => return Err(Malformed::Shape),
+        };
+        let value = string(next()?).ok_or(Malformed::Shape)?;
+        if !valid_component(&name) || secrets.0.contains_key(&*name) {
+            return Err(Malformed::Shape);
+        }
+        secrets.0.insert(name.into_owned(), value);
+    }
+    match (next()?, next()?) {
+        (Event::DocumentEnd, Event::StreamEnd) => Ok(secrets),
+        _ => Err(Malformed::Shape),
+    }
+}
+
+fn string(event: Event<'_>) -> Option<Zeroizing<String>> {
+    let Event::Scalar(text, style, _, tag) = event else {
+        return None;
+    };
+    let text = Zeroizing::new(Cow::into_owned(text));
+    let is_string = match tag {
+        None => style != ScalarStyle::Plain || is_core_string(&text),
+        Some(tag) => tag.is_yaml_core_schema() && tag.suffix == "str",
+    };
+    is_string.then_some(text)
+}
+
+/// Resolves an untagged plain scalar by the YAML 1.2 core schema.
+fn is_core_string(text: &str) -> bool {
+    if matches!(
+        text,
+        "" | "~"
+            | "null"
+            | "Null"
+            | "NULL"
+            | "true"
+            | "True"
+            | "TRUE"
+            | "false"
+            | "False"
+            | "FALSE"
+            | ".nan"
+            | ".NaN"
+            | ".NAN"
+    ) {
+        return false;
+    }
+    if let Some(digits) = text.strip_prefix("0o") {
+        return digits.is_empty() || !digits.bytes().all(|digit| matches!(digit, b'0'..=b'7'));
+    }
+    if let Some(digits) = text.strip_prefix("0x") {
+        return digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    }
+    let unsigned = unsigned(text);
+    !matches!(unsigned, ".inf" | ".Inf" | ".INF") && !is_decimal(unsigned)
+}
+
+fn is_decimal(text: &str) -> bool {
+    let digits = |part: &str| part.bytes().all(|digit| digit.is_ascii_digit());
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(unsigned(exponent))),
+        None => (text, None),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    digits(whole)
+        && digits(fraction)
+        && !(whole.is_empty() && fraction.is_empty())
+        && exponent.is_none_or(|exponent| !exponent.is_empty() && digits(exponent))
+}
+
+fn unsigned(text: &str) -> &str {
+    text.strip_prefix(['-', '+']).unwrap_or(text)
+}
+
+/// Replaces escaped lone surrogates in the double-quoted scalar at the start of `text`.
+///
+/// npm writes such a code unit as an escape that no UTF-8 string can hold. Returns whether
+/// the scalar changed. An escaped surrogate pair is left as it is, since replacing its
+/// halves would change the character it encodes.
+fn replace_lone_surrogates(text: &mut [u8]) -> bool {
+    if text.first() != Some(&b'"') {
+        return false;
+    }
+    let mut changed = false;
+    let mut index = 1;
+    loop {
+        match text.get(index) {
+            None | Some(b'"') => return changed,
+            Some(b'\\') => (),
+            Some(_) => {
+                index += 1;
+                continue;
+            }
+        }
+        let (current, rest) = text
+            .get_mut(index..)
+            .unwrap_or_default()
+            .split_at_mut_checked(ESCAPED_REPLACEMENT.len())
+            .unwrap_or_default();
+        match (surrogate(current), surrogate(rest)) {
+            (Some(Surrogate::High), Some(Surrogate::Low)) => return false,
+            (Some(_), _) => {
+                current.copy_from_slice(ESCAPED_REPLACEMENT);
+                changed = true;
+                index += ESCAPED_REPLACEMENT.len();
+            }
+            (None, _) => index += 2,
+        }
+    }
+}
+
+enum Surrogate {
+    High,
+    Low,
+}
+
+fn surrogate(escape: &[u8]) -> Option<Surrogate> {
+    match escape {
+        [b'\\', b'u', b'd' | b'D', kind, third, fourth, ..]
+            if third.is_ascii_hexdigit() && fourth.is_ascii_hexdigit() =>
+        {
+            match kind {
+                b'8' | b'9' | b'a' | b'b' | b'A' | b'B' => Some(Surrogate::High),
+                b'c'..=b'f' | b'C'..=b'F' => Some(Surrogate::Low),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use ix_trace_rs::trace;
+
+    use super::{Secrets, Zeroizing, decode, encode, read_fixed};
+    use crate::SecretsErrorCode;
+
+    fn text(yaml: &str) -> Result<Secrets, SecretsErrorCode> {
+        decode(Zeroizing::new(yaml.as_bytes().to_vec())).map_err(|error| error.code())
+    }
+
+    #[test]
+    #[trace("FR-080-AC-14")]
+    fn plain_scalars_follow_the_core_schema() {
+        for value in [
+            "0b1010", "-0x1f", "+0x1", "+0o7", "0x", "0o8", "1_000", "1:30", ".", "1e", "e5",
+            "1.2.3", "-a", "yes", "nan",
+        ] {
+            let secrets = text(&format!("name: {value}\n")).expect("core-schema string");
+            assert_eq!(
+                secrets.0.get("name").map(|value| value.as_str()),
+                Some(value)
+            );
+        }
+        for value in [
+            "9", "-9", "+9", "0123", "0o17", "0x1F", "1.5", "1.", ".5", "1e5", "1.5E-3", ".inf",
+            "-.INF", ".NaN", "null", "~", "", "True", "false", "!!int 9", "!other x", "*x", "[a]",
+        ] {
+            assert_eq!(
+                text(&format!("name: {value}\n")).err(),
+                Some(SecretsErrorCode::CiphertextInvalid),
+                "{value}"
+            );
+        }
+        let tagged = text("name: !!str 9\n").expect("explicit string tag");
+        assert_eq!(tagged.0.get("name").map(|value| value.as_str()), Some("9"));
+    }
+
+    #[test]
+    #[trace("FR-080-AC-14")]
+    fn only_lone_surrogate_escapes_in_double_quotes_are_replaced() {
+        let secrets = text(concat!(
+            "literal: \\ud800\n",
+            "single: '\\ud800'\n",
+            "escaped: \"\\\\ud800\"\n",
+            "first: \"\\ud800\\\"\\udfff: x\"\n",
+            "other: kept\n",
+            "last: \"a\\nb\\uD800\"\n",
+        ))
+        .expect("one malformed value does not hide its namespace");
+        for (name, value) in [
+            ("literal", "\\ud800"),
+            ("single", "\\ud800"),
+            ("escaped", "\\ud800"),
+            ("first", "\u{fffd}\"\u{fffd}: x"),
+            ("other", "kept"),
+            ("last", "a\nb\u{fffd}"),
+        ] {
+            assert_eq!(
+                secrets.0.get(name).map(|value| value.as_str()),
+                Some(value),
+                "{name}"
+            );
+        }
+        for malformed in [
+            "name: \"\\ud83d\\ude00\"\n",
+            "name: \"\\ud800\n",
+            "name: \"\\q\"\n",
+        ] {
+            assert_eq!(
+                text(malformed).err(),
+                Some(SecretsErrorCode::CiphertextInvalid)
+            );
+        }
+    }
+
+    #[test]
+    #[trace("FR-080-AC-2")]
+    fn documents_other_than_one_string_mapping_are_refused() {
+        assert!(text("").expect("npm reads an empty blob").0.is_empty());
+        assert!(text("{}\n").expect("empty mapping").0.is_empty());
+        for malformed in [
+            "\n",
+            "[first, second]\n",
+            "name: a\nname: b\n",
+            "name: a\n---\nname: b\n",
+            "Name: a\n",
+            "name: {a: b}\n",
+            "name: a\nother: [\n",
+        ] {
+            assert_eq!(
+                text(malformed).err(),
+                Some(SecretsErrorCode::CiphertextInvalid),
+                "{malformed}"
+            );
+        }
+        assert!(decode(Zeroizing::new(vec![b'a', b':', b' ', 0xff])).is_err());
+    }
+
+    #[test]
+    fn plaintext_buffers_are_allocated_once_and_round_trip() {
+        let mut secrets = Secrets::default();
+        for (name, value) in [
+            ("ambiguous", "0b1010".to_owned()),
+            (
+                "control",
+                "\u{0}\t\r\n\u{7f}\u{85}\u{2028}\u{feff}\"\\".to_owned(),
+            ),
+            ("long", "x: \u{1f600} ".repeat(20_000)),
+            ("number", "9".to_owned()),
+        ] {
+            secrets.0.insert(name.to_owned(), Zeroizing::new(value));
+        }
+        let plain = encode(&secrets).expect("bounded text");
+        assert_eq!(plain.capacity(), plain.len());
+        let decoded = decode(plain).expect("own encoding");
+        assert_eq!(decoded.0, secrets.0);
+
+        let source = [7_u8; 100];
+        let read = read_fixed(&source[..], 101)
+            .expect("memory read")
+            .expect("spare capacity");
+        assert_eq!((read.len(), read.capacity()), (100, 101));
+        assert!(read_fixed(&source[..], 100).expect("memory read").is_none());
     }
 }

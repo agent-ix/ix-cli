@@ -250,6 +250,7 @@ pub(crate) fn record<'a>(error: &'a CatalogError, message: &'a str) -> Record<'a
     Record::error(error.code().as_str(), message).with_fields(DiagnosticFields {
         subject: error.context().get("source").map(String::as_str),
         reason: error.context().get("reason").map(String::as_str),
+        path: error.context().get("path").map(String::as_str),
         remedy: (error.code() == CatalogErrorCode::CredentialUnavailable).then_some(
             "Check the registered private source and its stored reference with `ix secrets which`.",
         ),

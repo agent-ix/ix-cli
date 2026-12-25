@@ -8,7 +8,6 @@ use std::path::Path;
 
 use age::x25519::Identity;
 use ix_trace_rs::implements;
-use rustix::fd::OwnedFd;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -16,7 +15,8 @@ use crate::address::valid_component;
 use crate::{DeleteStatus, Presence, SecretValue, SecretsError, SecretsErrorCode as Code};
 
 use super::format::{self, MAX_BLOB, MAX_IDENTITY, Secrets};
-use super::{SecretFile, Store, fs};
+use super::fs::{self, Directory};
+use super::{SecretFile, Store};
 
 const IDENTITY: &str = "secrets.key";
 const BLOBS: &str = "secrets.d";
@@ -69,7 +69,7 @@ fn read(root: &Path, request: &SecretFile<'_>) -> Result<Option<Zeroizing<String
         return Ok(None);
     };
     let blob_name = blob_name(request.namespace);
-    let blobs = fs::directory(&directory, BLOBS, true)?;
+    let blobs = fs::directory(&directory, BLOBS)?;
     let blob = match &blobs {
         Some(blobs) => fs::file(blobs, &blob_name, Code::AgeReadFailed)?,
         None if request.store == Store::Shared => None,
@@ -112,7 +112,7 @@ pub(super) fn set(
     let parent = state_parent(root, true)?.ok_or(Code::AgeWriteFailed)?;
     let _lock = fs::lock(&parent, target.lock, cancelled)?;
     let name = blob_name(request.namespace);
-    if let Some(published) = fs::directory(&parent, target.published, true)? {
+    if let Some(published) = fs::directory(&parent, target.published)? {
         let (_, identity) = identity(&published)?;
         let blobs = require_blobs(&published)?;
         let existing = values(&blobs, &name, &identity)?;
@@ -150,11 +150,11 @@ pub(super) fn delete(
     let Some(parent) = state_parent(root, false)? else {
         return Ok(DeleteStatus::AlreadyAbsent);
     };
-    if fs::directory(&parent, target.published, true)?.is_none() {
+    if fs::directory(&parent, target.published)?.is_none() {
         return Ok(DeleteStatus::AlreadyAbsent);
     }
     let _lock = fs::lock(&parent, target.lock, cancelled)?;
-    let published = fs::directory(&parent, target.published, true)?.ok_or(Code::AgeReadFailed)?;
+    let published = fs::directory(&parent, target.published)?.ok_or(Code::AgeReadFailed)?;
     let blobs = require_blobs(&published)?;
     let (_, identity) = identity(&published)?;
     let name = blob_name(request.namespace);
@@ -180,7 +180,7 @@ pub(super) fn import(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), Se
     let source = fs::root(root, false)?.ok_or(Code::AgeSourceMissing)?;
     let parent = state_parent(root, true)?.ok_or(Code::AgeWriteFailed)?;
     let _lock = fs::lock(&parent, LEGACY.lock, cancelled)?;
-    if fs::directory(&parent, LEGACY.published, true)?.is_some() {
+    if fs::directory(&parent, LEGACY.published)?.is_some() {
         return Err(Code::AgeDestinationOccupied.into());
     }
     let fresh_identity = Identity::generate();
@@ -211,11 +211,11 @@ struct Snapshot {
 }
 
 fn scan(
-    source: &OwnedFd,
+    source: &Directory,
     cancelled: &dyn Fn() -> bool,
     mut visit: impl FnMut(&str, &[u8], &Identity) -> Result<(), SecretsError>,
 ) -> Result<Snapshot, SecretsError> {
-    let blobs = fs::directory(source, BLOBS, true)?;
+    let blobs = fs::directory(source, BLOBS)?;
     let names = match &blobs {
         Some(blobs) => blob_names(blobs)?,
         None => Vec::new(),
@@ -248,19 +248,19 @@ fn scan(
     Ok(snapshot)
 }
 
-fn open_store(root: &Path, store: Store) -> Result<Option<OwnedFd>, SecretsError> {
+fn open_store(root: &Path, store: Store) -> Result<Option<Directory>, SecretsError> {
     match store {
         Store::Shared => fs::root(root, false),
         Store::Legacy | Store::Catalog => {
             let Some(parent) = state_parent(root, false)? else {
                 return Ok(None);
             };
-            fs::directory(&parent, layout(store)?.published, true)
+            fs::directory(&parent, layout(store)?.published)
         }
     }
 }
 
-fn state_parent(root: &Path, create: bool) -> Result<Option<OwnedFd>, SecretsError> {
+fn state_parent(root: &Path, create: bool) -> Result<Option<Directory>, SecretsError> {
     let Some(root) = fs::root(root, create)? else {
         return Ok(None);
     };
@@ -268,17 +268,17 @@ fn state_parent(root: &Path, create: bool) -> Result<Option<OwnedFd>, SecretsErr
         let state = fs::ensure_dir(&root, "rust-state")?;
         return Ok(Some(fs::ensure_dir(&state, "age")?));
     }
-    let Some(state) = fs::directory(&root, "rust-state", true)? else {
+    let Some(state) = fs::directory(&root, "rust-state")? else {
         return Ok(None);
     };
-    fs::directory(&state, "age", true)
+    fs::directory(&state, "age")
 }
 
 fn blob_name(namespace: &str) -> String {
     format!("{namespace}.age")
 }
 
-fn blob_names(blobs: &OwnedFd) -> Result<Vec<String>, SecretsError> {
+fn blob_names(blobs: &Directory) -> Result<Vec<String>, SecretsError> {
     let mut names = Vec::new();
     for name in fs::names(blobs)? {
         if Path::new(&name)
@@ -298,22 +298,22 @@ fn blob_names(blobs: &OwnedFd) -> Result<Vec<String>, SecretsError> {
     Ok(names)
 }
 
-fn identity(directory: &OwnedFd) -> Result<([u8; 32], Identity), SecretsError> {
+fn identity(directory: &Directory) -> Result<([u8; 32], Identity), SecretsError> {
     let fd =
         fs::file(directory, IDENTITY, Code::IdentityUnreadable)?.ok_or(Code::IdentityMissing)?;
-    let bytes = Zeroizing::new(fs::read(fd, MAX_IDENTITY, Code::IdentityUnreadable)?);
+    let bytes = fs::read(fd, MAX_IDENTITY, Code::IdentityUnreadable)?;
     Ok((
         Sha256::digest(&bytes).into(),
         format::parse_identity(&bytes)?,
     ))
 }
 
-fn require_blobs(directory: &OwnedFd) -> Result<OwnedFd, SecretsError> {
-    fs::directory(directory, BLOBS, true)?.ok_or_else(|| Code::AgeReadFailed.into())
+fn require_blobs(directory: &Directory) -> Result<Directory, SecretsError> {
+    fs::directory(directory, BLOBS)?.ok_or_else(|| Code::AgeReadFailed.into())
 }
 
 fn values(
-    blobs: &OwnedFd,
+    blobs: &Directory,
     name: &str,
     identity: &Identity,
 ) -> Result<Option<Secrets>, SecretsError> {
@@ -325,7 +325,7 @@ fn values(
 }
 
 fn replace_blob(
-    blobs: &OwnedFd,
+    blobs: &Directory,
     name: &str,
     values: &Secrets,
     identity: &Identity,
@@ -342,11 +342,11 @@ fn replace_blob(
 }
 
 fn prepare_stage(
-    parent: &OwnedFd,
+    parent: &Directory,
     layout: &Layout,
     identity: &Identity,
-) -> Result<(OwnedFd, OwnedFd), SecretsError> {
-    if let Some(abandoned) = fs::directory(parent, layout.stage, true)? {
+) -> Result<(Directory, Directory), SecretsError> {
+    if let Some(abandoned) = fs::directory(parent, layout.stage)? {
         clear_stage(parent, layout, &abandoned)?;
     }
     let stage = fs::ensure_dir(parent, layout.stage)?;
@@ -355,14 +355,14 @@ fn prepare_stage(
     Ok((stage, blobs))
 }
 
-fn clear_stage(parent: &OwnedFd, layout: &Layout, stage: &OwnedFd) -> Result<(), SecretsError> {
+fn clear_stage(parent: &Directory, layout: &Layout, stage: &Directory) -> Result<(), SecretsError> {
     if fs::names(stage)?
         .iter()
         .any(|name| name != IDENTITY && name != BLOBS)
     {
         return Err(Code::AgeAlias.into());
     }
-    if let Some(blobs) = fs::directory(stage, BLOBS, true)? {
+    if let Some(blobs) = fs::directory(stage, BLOBS)? {
         let names = blob_names(&blobs)?;
         if names.len() != fs::names(&blobs)?.len() {
             return Err(Code::AgeAlias.into());
@@ -380,10 +380,10 @@ fn clear_stage(parent: &OwnedFd, layout: &Layout, stage: &OwnedFd) -> Result<(),
 }
 
 fn publish_store(
-    parent: &OwnedFd,
+    parent: &Directory,
     target: &Layout,
-    stage: &OwnedFd,
-    blobs: &OwnedFd,
+    stage: &Directory,
+    blobs: &Directory,
     cancelled: &dyn Fn() -> bool,
     confirm: impl FnOnce() -> rustix::io::Result<()>,
 ) -> Result<(), SecretsError> {

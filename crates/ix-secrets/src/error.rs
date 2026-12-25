@@ -4,6 +4,7 @@
 //! Stable, sanitized credential failures.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -76,7 +77,7 @@ error_codes! {
     /// The identity is malformed or unsupported.
     IdentityInvalid => ("secret_identity_invalid", "Restore a valid age identity from backup"),
     /// The store contains a file or directory with unsafe ownership or access.
-    PermissionsDenied => ("secret_permissions_denied", "Restore owner-only access to the age store"),
+    PermissionsDenied => ("secret_permissions_denied", "Restore owner-only access to the reported path: 0700 for a directory, 0600 for a file"),
     /// A blob failed age authentication or plaintext decoding.
     CiphertextInvalid => ("secret_ciphertext_invalid", "Restore the encrypted credentials from backup"),
     /// An age path is outside the admitted layout or contains an alias.
@@ -84,7 +85,7 @@ error_codes! {
     /// A persisted or supplied value exceeded the age size or count limit.
     AgeLimit => ("secret_age_limit", "The age data exceeds the supported storage limit"),
     /// This target cannot establish age filesystem protections.
-    AgeUnavailable => ("secret_age_unavailable", "Protected age storage is unavailable on this target"),
+    AgeUnavailable => ("secret_age_unavailable", "Protected age storage is unavailable on this filesystem or platform. Use the operating-system keyring, the declared environment override, or a config root on Linux ext4, Btrfs or tmpfs"),
     /// The backend could not acquire its bounded writer lock.
     AgeBusy => ("secret_age_busy", "Wait for the current age writer and retry"),
     /// An age import had no initialized source.
@@ -109,23 +110,86 @@ impl fmt::Display for SecretsErrorCode {
     }
 }
 
-/// A credential operation failure carrying only an allowlisted message and code.
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[error("{code}: {}", .code.message())]
+/// A credential operation failure carrying an allowlisted message and code.
+///
+/// A refused age path is storage metadata and can accompany the code. File contents
+/// and backend error text cannot.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[error("{code}: {}{}", .code.message(), Place(.refused.as_deref()))]
 pub struct SecretsError {
     code: SecretsErrorCode,
+    refused: Option<Box<Refused>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Refused {
+    path: PathBuf,
+    filesystem: Option<&'static str>,
+}
+
+struct Place<'a>(Option<&'a Refused>);
+
+impl fmt::Display for Place<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(refused) = self.0 else {
+            return Ok(());
+        };
+        // Debug formatting escapes control characters in an operator-selected path.
+        write!(f, " ({:?}", refused.path.to_string_lossy())?;
+        if let Some(name) = refused.filesystem {
+            write!(f, " is on {name}")?;
+        }
+        f.write_str(")")
+    }
 }
 
 impl SecretsError {
     /// Returns the machine-readable failure classification.
     #[must_use]
-    pub const fn code(self) -> SecretsErrorCode {
+    pub const fn code(&self) -> SecretsErrorCode {
         self.code
+    }
+
+    /// Returns the age path that the operation refused, if one was identified.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.refused.as_deref().map(|refused| &*refused.path)
+    }
+
+    /// Returns the filesystem that made the refused path ineligible.
+    #[must_use]
+    pub fn filesystem(&self) -> Option<&'static str> {
+        self.refused
+            .as_deref()
+            .and_then(|refused| refused.filesystem)
+    }
+
+    /// Names the refused path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn at(self, path: impl Into<PathBuf>) -> Self {
+        self.refuse(path.into(), None)
+    }
+
+    /// Names the refused path and the filesystem that holds it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn on(self, filesystem: &'static str, path: impl Into<PathBuf>) -> Self {
+        self.refuse(path.into(), Some(filesystem))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refuse(self, path: PathBuf, filesystem: Option<&'static str>) -> Self {
+        Self {
+            refused: Some(Box::new(Refused { path, filesystem })),
+            ..self
+        }
     }
 }
 
 impl From<SecretsErrorCode> for SecretsError {
     fn from(code: SecretsErrorCode) -> Self {
-        Self { code }
+        Self {
+            code,
+            refused: None,
+        }
     }
 }
