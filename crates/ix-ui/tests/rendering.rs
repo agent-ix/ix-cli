@@ -225,7 +225,7 @@ fn table_borders_and_numeric_values_align_in_display_cells() {
                 .map(|(i, _)| line.get(..i).unwrap_or("").width())
                 .collect::<Vec<_>>()
         };
-        assert!(!lines.is_empty());
+        assert!(!lines.is_empty(), "no lines at width {width}");
         assert!(lines.windows(2).all(|pair| matches!(pair, [first, second] if border_positions(first) == border_positions(second))));
         let numeric_positions = table
             .lines()
@@ -698,7 +698,7 @@ fn destructive_confirmation_input_defaults_to_decline_and_skips_pipes() -> io::R
     let answer = plain(80).prompt(&mut untouched, false, prompt, || {
         Err(io::Error::other("unexpected read"))
     })?;
-    assert!(untouched.is_empty());
+    assert_eq!(untouched, b"");
     assert!(matches!(answer, PromptAnswer::Cancelled));
     Ok(())
 }

@@ -188,7 +188,7 @@ fn native_handler_fixture_and_standalone_listing_agree() {
     assert_eq!(result, ExitCode::SUCCESS);
     assert_eq!(stdout, tap_fixture(terminal.stdout).as_bytes());
     assert!(stdout.ends_with("✧ 1 tap configured.\n".as_bytes()));
-    assert!(stderr.is_empty());
+    assert_eq!(stderr, b"");
 }
 
 fn tap_fixture(renderer: Renderer) -> String {
