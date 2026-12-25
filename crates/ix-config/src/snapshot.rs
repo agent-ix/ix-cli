@@ -283,6 +283,17 @@ pub(crate) fn set_path(document: &mut Document, key: &[&str], value: Value) {
     }
 }
 
+pub(crate) fn remove_path(document: &mut Document, key: &[&str]) -> bool {
+    match key {
+        [] => false,
+        [last] => document.remove(*last).is_some(),
+        [first, rest @ ..] => document
+            .get_mut(*first)
+            .and_then(Value::as_object_mut)
+            .is_some_and(|child| remove_path(child, rest)),
+    }
+}
+
 fn merge(
     current: &mut Document,
     incoming: Document,

@@ -66,7 +66,7 @@ impl Tools {
         let mut command = Command::new("cookiecutter");
         command
             .env_clear()
-            .envs(child_environment(std::env::vars_os(), None));
+            .envs(child_environment(std::env::vars_os(), None, &[]));
         self.configure(command)
     }
 

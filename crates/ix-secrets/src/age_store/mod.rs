@@ -31,6 +31,23 @@ pub struct AgeStores {
     selector: Option<OsString>,
 }
 
+/// Resolves links in the operator's selected user root before it reaches [`AgeStores`].
+///
+/// Components without a resolvable target keep their spelling. The age store follows no
+/// links, so it refuses a dangling link and creates only plain directories.
+#[must_use]
+#[implements("FR-080-AC-12")]
+pub fn admitted_root(user: &Path) -> PathBuf {
+    for ancestor in user.ancestors() {
+        if let (Ok(mut root), Ok(missing)) = (ancestor.canonicalize(), user.strip_prefix(ancestor))
+        {
+            root.extend(missing);
+            return root;
+        }
+    }
+    user.to_owned()
+}
+
 impl AgeStores {
     /// Records the admitted absolute user root and operator-only `IX_AGE_STORE` value.
     ///

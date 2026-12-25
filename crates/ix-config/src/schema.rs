@@ -184,6 +184,17 @@ impl Namespace {
         bindings
     }
 
+    /// Whether `key` addresses one entry of a map with arbitrary keys.
+    pub(crate) fn is_map_entry(self, key: &[&str]) -> bool {
+        let Some((_, parents)) = key.split_last() else {
+            return false;
+        };
+        let parent = parents
+            .iter()
+            .try_fold(self.root, |kind, part| kind.child(part));
+        matches!(parent, Some(FieldKind::Record(_)))
+    }
+
     pub(crate) fn parse_edit(self, key: &[&str], raw: &str) -> Result<Value, ConfigError> {
         let mut kind = self.root;
         for part in key {

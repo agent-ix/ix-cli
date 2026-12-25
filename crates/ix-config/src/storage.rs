@@ -12,7 +12,7 @@ use ix_trace_rs::implements;
 use tempfile::{Builder, NamedTempFile};
 
 use crate::schema::Document;
-use crate::snapshot::{set_path, unregistered};
+use crate::snapshot::{remove_path, set_path, unregistered};
 use crate::{
     ConfigError, ConfigRoots, ConfigSnapshot, Environment, FlagOverride, Namespace, Origin,
 };
@@ -132,6 +132,37 @@ impl<'a> ConfigStore<'a> {
         let validated = namespace.validate(document)?;
         publish(&file, &encode(&file, &validated)?)?;
         Ok(file)
+    }
+
+    /// Remove one entry of a map with arbitrary keys from the user file.
+    ///
+    /// Returns whether the file held the entry. An absent entry writes nothing.
+    ///
+    /// # Errors
+    /// Returns an error for a key that names no map entry, an invalid file or a failed
+    /// transaction. No failure changes the file.
+    #[implements("FR-076-AC-5")]
+    pub fn remove(&self, namespace: &str, key: &str) -> Result<bool, ConfigError> {
+        let namespace = self.namespace(namespace)?;
+        let file = self.roots.user_file(namespace.id());
+        let parts = key.split('.').collect::<Vec<_>>();
+        if !namespace.is_map_entry(&parts) {
+            return Err(ConfigError::field(&parts, "expected a map entry"));
+        }
+        // The lock needs a directory, which an absent file may not have.
+        if matches!(read_document(&file)?, ConfigFile::Absent) {
+            return Ok(false);
+        }
+        let _lock = WriterLock::acquire(&file)?;
+        let ConfigFile::Map(mut document) = read_document(&file)? else {
+            return Ok(false);
+        };
+        namespace.validate(document.clone())?;
+        if !remove_path(&mut document, &parts) {
+            return Ok(false);
+        }
+        publish(&file, &encode(&file, &namespace.validate(document)?)?)?;
+        Ok(true)
     }
 
     /// Run an explicit whole-file editing transaction.

@@ -25,13 +25,12 @@ runtime, and it never installs or updates anything.
 
 The adapter takes the first executable file named `ix-flow` in the absolute
 directories of `PATH`. It skips empty and relative entries, so the working
-directory supplies no executable. On Windows it looks for `ix-flow.exe` and
-then `ix-flow.cmd`.
+directory supplies no executable.
 
 `ix-flow` receives every argument after `flow` unchanged, the working
-directory, the standard streams and the adapter's environment. On Unix it
-replaces the adapter process, so signals and the exit status belong to it. On
-other systems the adapter waits and returns its status.
+directory, the standard streams and the adapter's environment. It replaces
+the adapter process, so signals and the exit status belong to it. The module
+supports Linux and macOS.
 
 `ix flow --help` shows the module's static help and starts nothing. The host
 reserves help only before the first argument, so `ix flow run --help` reaches

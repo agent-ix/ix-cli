@@ -20,7 +20,7 @@ use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
 use ix_marketplace::CatalogCredentialRef;
 use ix_secrets::{
     AgeStores, BackendMode, BackendSelection, CredentialSource, Declaration, DeleteStatus, Keyring,
-    LegacyId, SecretValue, SecretsError, SecretsErrorCode, Session, SystemKeyring,
+    LegacyId, SecretValue, SecretsError, SecretsErrorCode, Session, SystemKeyring, admitted_root,
 };
 use ix_trace_rs::implements;
 use ix_ui::{FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
@@ -95,22 +95,6 @@ pub(crate) type InvocationSecrets<K = SystemKeyring> = Session<K, fn(&str) -> Op
 pub(crate) fn invocation_session(args: &ArgMatches) -> Result<InvocationSecrets, HostError> {
     let roots = invocation_roots(args)?;
     session_for(&roots, admitted_root(roots.user()), SystemKeyring)
-}
-
-/// Resolves links in the selected user root once for every credential route.
-///
-/// Components without a resolvable target keep their spelling. The age store follows no
-/// links, so it refuses a dangling link and creates only plain directories.
-#[implements("FR-080-AC-12")]
-fn admitted_root(user: &Path) -> PathBuf {
-    for ancestor in user.ancestors() {
-        if let (Ok(mut root), Ok(missing)) = (ancestor.canonicalize(), user.strip_prefix(ancestor))
-        {
-            root.extend(missing);
-            return root;
-        }
-    }
-    user.to_owned()
 }
 
 /// Check the registry credential write boundary before preparing local init.

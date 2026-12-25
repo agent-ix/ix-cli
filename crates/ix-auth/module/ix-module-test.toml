@@ -1,0 +1,15 @@
+[[cases]]
+name = "login refuses user information in a host"
+command = ["login"]
+arguments = ["user@service.example"]
+expect = { exit = 1 }
+
+[[cases]]
+name = "logout without a session"
+command = ["logout"]
+expect = { exit = 0 }
+
+[[cases]]
+name = "whoami without a session"
+command = ["whoami"]
+expect = { exit = 0 }

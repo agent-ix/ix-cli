@@ -4,13 +4,14 @@
 //! Local diagnosis of the installation, update policy and external tools (FR-143).
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_marketplace::MINIMUM_GIT;
+use ix_programs::find_program;
 use ix_trace_rs::implements;
 use ix_ui::{DiagnosticFields, FrameStatus, Record};
 
@@ -250,11 +251,13 @@ fn report(
 /// Describe a usable tool by its version and path.
 fn inspect(tool: Tool) -> Result<String, Problem> {
     let name = tool.name();
-    let path = find(name).ok_or_else(|| Problem {
-        kind: "dependency_missing",
-        message: format!("`{name}` is not in an absolute PATH directory."),
-        path: None,
-    })?;
+    let path = process_env("PATH")
+        .and_then(|path| find_program(name, &path))
+        .ok_or_else(|| Problem {
+            kind: "dependency_missing",
+            message: format!("`{name}` is not in an absolute PATH directory."),
+            path: None,
+        })?;
     let output =
         version_output(&path, tool.version_args(), PROBE_LIMIT).map_err(|error| Problem {
             kind: "dependency_failed",
@@ -272,28 +275,6 @@ fn inspect(tool: Tool) -> Result<String, Problem> {
         });
     }
     Ok(format!("{version} ({})", path.display()))
-}
-
-fn find(name: &str) -> Option<PathBuf> {
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&process_env("PATH")?)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(&file))
-        .find(|path| is_executable(path))
-}
-
-fn is_executable(path: &Path) -> bool {
-    path.metadata().is_ok_and(|metadata| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            metadata.is_file()
-        }
-    })
 }
 
 /// Read the first dotted version, with absent parts as zero.

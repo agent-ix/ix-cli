@@ -22,6 +22,7 @@ mod marketplace;
 #[cfg(all(test, unix))]
 mod module_tests;
 mod modules;
+mod optional;
 mod probe;
 mod routes;
 mod secrets;
@@ -298,12 +299,12 @@ mod tests {
     #[test]
     fn inactive_reservations_refuse_before_argument_validation() -> Result<(), serde_json::Error> {
         for (args, remedy) in [
-            (&["login"][..], "Enable the IX service login provider."),
+            (&["login"][..], "ix install agent-ix/auth"),
             (
                 &["login", "--unknown-provider-flag"],
-                "Enable the IX service login provider.",
+                "ix install agent-ix/auth",
             ),
-            (&["flow"], "Install and enable the ix-flow provider."),
+            (&["flow"], "ix install agent-ix/flow"),
         ] {
             let resolver = Resolver::default();
             let mut output = Vec::new();

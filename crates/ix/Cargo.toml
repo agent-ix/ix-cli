@@ -23,6 +23,7 @@ ix-discovery = { path = "../ix-discovery" }
 ix-cluster = { path = "../ix-cluster" }
 ix-elements = { path = "../ix-elements" }
 ix-marketplace = { path = "../ix-marketplace" }
+ix-programs = { path = "../ix-programs" }
 ix-module.workspace = true
 ix-secrets = { path = "../ix-secrets" }
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
