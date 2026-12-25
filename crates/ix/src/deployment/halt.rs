@@ -4,7 +4,7 @@
 //! Selection, confirmation and report of a local halt (FR-161).
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -12,20 +12,20 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::Executor;
 use ix_deploy::{
-    DeployError, HaltOutcome, HaltReport, LiveOptions, LiveParts, LiveSession, ReleaseKey,
-    ReleaseName, bundled_releases,
+    DeployError, HaltOutcome, HaltReport, HaltTarget, LiveOptions, LiveParts, LiveSession,
+    ReleaseKey, ReleaseName, bundled_releases,
 };
 use ix_discovery::{
-    AuthorizedCharts, Chart, ChartSource, DeployableRole, DiscoveryErrorCode, DiscoveryMode, Ghcr,
-    Namespace, PublicChartSource,
+    Chart, ChartSource, DeployableRole, DiscoveryErrorCode, DiscoveryMode, Namespace,
+    PublicChartSource,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
 use super::catalog::{Catalog, OfflineCharts, RegistryTokens};
-use super::live::{Providers, open_api, options};
+use super::live::{Providers, options};
 use super::progress::{Console, Credentials, Events};
-use super::{Inputs, Selected, connect, invalid, unavailable};
+use super::{Inputs, Selected, Systems, explicit_repository, invalid, unavailable};
 use crate::cluster::has_prompt;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
@@ -35,16 +35,30 @@ use crate::secrets::{invocation_session, legacy_ghcr_value};
 pub(super) struct Selection {
     pub(super) names: Vec<String>,
     pub(super) complete: bool,
-    pub(super) releases: Vec<ReleaseKey>,
+    pub(super) releases: Vec<HaltTarget>,
 }
 
 #[implements("FR-161-AC-1", "FR-161-AC-2", "FR-161-AC-6")]
 pub(crate) fn run(
+    systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let mut selected = Selected::named(args);
+    perform(systems, args, output).map(|(exit, _)| exit)
+}
+
+/// Halt the selection and return the exit status with one row for each release.
+#[implements("FR-161-AC-1", "FR-161-AC-2")]
+pub(super) fn perform(
+    systems: &impl Systems,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<(ExitCode, HaltReport), HostError> {
+    let mut selected = Selected::named(args)?;
     let complete = selected.is_complete()?;
+    if complete && selected.namespace.is_some() {
+        return Err(invalid("--namespace applies only to named services.").into());
+    }
     if complete && selected.from_source {
         return Err(unavailable("A source halt requires explicitly named checkouts.").into());
     }
@@ -65,9 +79,9 @@ pub(crate) fn run(
             session: &session,
             compatible: legacy_ghcr_value,
         };
-        let charts = AuthorizedCharts::new(Ghcr::new(&tokens)?);
+        let charts = systems.charts(&tokens)?;
         let catalog = Catalog::open(&inputs.roots)?;
-        catalog_releases(&catalog, &charts, &selected.names, complete, output)?
+        catalog_releases(&catalog, &charts, &selected, complete, output)?
     };
     let selection = Selection {
         names: selected.names,
@@ -75,13 +89,13 @@ pub(crate) fn run(
         releases,
     };
     if complete && !args.get_flag("yes") && !confirm(&selection, output)? {
-        return Ok(ExitCode::SUCCESS);
+        return Ok((ExitCode::SUCCESS, HaltReport::default()));
     }
-    connect(|executor, cluster| {
+    systems.on_cluster(|executor, cluster| {
         let providers = Providers {
             executor,
             cluster,
-            api: &open_api,
+            api: &|context| systems.api(context),
             environment: &|_| None,
             token: &|| Ok(None),
             interactive: false,
@@ -91,26 +105,77 @@ pub(crate) fn run(
 }
 
 /// Resolve the releases of source checkouts, dependents before their prerequisites.
-fn source_releases(inputs: &Inputs, selected: &Selected<'_>) -> Result<Vec<ReleaseKey>, HostError> {
+fn source_releases(inputs: &Inputs, selected: &Selected<'_>) -> Result<Vec<HaltTarget>, HostError> {
     let plan = inputs.source_plan(selected, "selection".to_owned())?;
     Ok(plan
         .releases()
         .iter()
         .rev()
-        .map(|release| release.key().clone())
+        .map(|release| HaltTarget {
+            key: release.key().clone(),
+            chart: release.chart_name().to_owned(),
+        })
         .collect())
 }
 
-/// Resolve named or all cataloged charts to their releases and older child releases.
-#[implements("FR-161-AC-1", "FR-161-AC-2")]
+/// Resolve named or all charts to their releases and older child releases.
+#[implements("FR-161-AC-1", "FR-161-AC-2", "FR-161-AC-7")]
 pub(super) fn catalog_releases(
     catalog: &Catalog,
     registry: &(impl ChartSource + PublicChartSource),
-    names: &[String],
+    selected: &Selected<'_>,
     complete: bool,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<Vec<ReleaseKey>, HostError> {
-    let known = match catalog.load(&OfflineCharts, DiscoveryMode::Offline) {
+) -> Result<Vec<HaltTarget>, HostError> {
+    let explicit = selected
+        .names
+        .iter()
+        .map(|name| explicit_repository(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let known = if !complete && explicit.iter().all(Option::is_some) {
+        Vec::new()
+    } else {
+        recorded(catalog, registry)?
+    };
+    let mut releases = Vec::new();
+    if complete {
+        for chart in &known {
+            let namespace = &chart.metadata.namespace;
+            releases.extend(chart_releases(catalog, registry, chart, namespace, output)?);
+        }
+        releases.sort_by_key(|release| tier(release.key.namespace()));
+        return Ok(unique(releases));
+    }
+    for (name, repository) in selected.names.iter().zip(explicit) {
+        let listed = |chart: &Chart| chart.pin.repository.name() == name;
+        if repository.is_none() && known.iter().any(listed) {
+            let chart = super::cataloged(&known, name)?;
+            let declared = &chart.metadata.namespace;
+            // An umbrella release stays in its declared namespace, as in a deployment.
+            let namespace = match chart.metadata.role {
+                DeployableRole::App => declared,
+                DeployableRole::Service => selected.namespace.as_ref().unwrap_or(declared),
+            };
+            releases.extend(chart_releases(catalog, registry, chart, namespace, output)?);
+        } else {
+            let name = repository
+                .as_ref()
+                .map_or(name.as_str(), |(_, repository)| repository.name());
+            // No catalog record tells the namespace of this release.
+            let namespace = selected.namespace.clone().ok_or_else(|| {
+                invalid(
+                    "The catalog does not tell the namespace of a selected release. Add --namespace.",
+                )
+            })?;
+            releases.push(target(name, namespace)?);
+        }
+    }
+    Ok(unique(releases))
+}
+
+/// The recorded catalog at any age, or the registry when none is valid.
+fn recorded(catalog: &Catalog, registry: &impl ChartSource) -> Result<Vec<Chart>, HostError> {
+    let found = match catalog.load(&OfflineCharts, DiscoveryMode::Offline) {
         Err(error)
             if matches!(
                 error.code(),
@@ -120,54 +185,61 @@ pub(super) fn catalog_releases(
             catalog.load(registry, DiscoveryMode::CacheFirst)?
         }
         result => result?,
-    }
-    .charts;
-    let charts = if complete {
-        known.iter().collect()
-    } else {
-        names
-            .iter()
-            .map(|name| super::cataloged(&known, name))
-            .collect::<Result<Vec<_>, _>>()?
     };
-    let mut seen = BTreeSet::new();
-    let mut releases = Vec::new();
-    for chart in charts {
-        let namespace = &chart.metadata.namespace;
-        let mut names = vec![ReleaseName::try_new(chart.pin.repository.name())?];
-        if chart.metadata.role == DeployableRole::App {
-            match children(catalog, registry, chart) {
-                Ok(children) => names.extend(children),
-                Err(error) => output
-                    .terminal
-                    .diagnostic(Record::warning(
-                        "halt_children_unknown",
-                        &format!(
-                            "Older child releases of {} are not selected: {error}",
-                            chart.pin.repository.name()
-                        ),
-                    ))
-                    .map_err(HostError::OutputWrite)?,
+    Ok(found.charts)
+}
+
+/// The release of one chart and, for an app, the older releases of its children.
+#[implements("FR-161-AC-1")]
+fn chart_releases(
+    catalog: &Catalog,
+    registry: &impl PublicChartSource,
+    chart: &Chart,
+    namespace: &Namespace,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<Vec<HaltTarget>, HostError> {
+    let name = chart.pin.repository.name();
+    let mut releases = vec![target(name, namespace.clone())?];
+    if chart.metadata.role == DeployableRole::App {
+        match children(catalog, registry, chart) {
+            Ok(children) => {
+                releases.extend(children.into_iter().map(|(name, chart)| HaltTarget {
+                    key: ReleaseKey::new(name, namespace.clone()),
+                    chart: chart.as_str().to_owned(),
+                }));
             }
+            Err(error) => output
+                .terminal
+                .diagnostic(Record::warning(
+                    "halt_children_unknown",
+                    &format!("Older child releases of {name} are not selected: {error}"),
+                ))
+                .map_err(HostError::OutputWrite)?,
         }
-        for name in names {
-            let key = ReleaseKey::new(name, namespace.clone());
-            if seen.insert(key.clone()) {
-                releases.push(key);
-            }
-        }
-    }
-    if complete {
-        releases.sort_by_key(|release| tier(release.namespace()));
     }
     Ok(releases)
+}
+
+/// A release that has the name of its chart.
+fn target(name: &str, namespace: Namespace) -> Result<HaltTarget, DeployError> {
+    Ok(HaltTarget {
+        key: ReleaseKey::new(ReleaseName::try_new(name)?, namespace),
+        chart: name.to_owned(),
+    })
+}
+
+/// The first selection of each release, in order.
+fn unique(mut releases: Vec<HaltTarget>) -> Vec<HaltTarget> {
+    let mut seen = BTreeSet::new();
+    releases.retain(|release| seen.insert(release.key.clone()));
+    releases
 }
 
 fn children(
     catalog: &Catalog,
     registry: &impl PublicChartSource,
     chart: &Chart,
-) -> Result<Vec<ReleaseName>, HostError> {
+) -> Result<BTreeMap<ReleaseName, ReleaseName>, HostError> {
     let stored = catalog
         .packages
         .package(Some(registry), chart.pin.clone())?;
@@ -200,7 +272,11 @@ pub(super) fn confirm(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<bool, HostError> {
     let count = selection.releases.len();
-    let names = selection.releases.iter().map(line).collect::<Vec<_>>();
+    let names = selection
+        .releases
+        .iter()
+        .map(|release| line(&release.key))
+        .collect::<Vec<_>>();
     let rows = names
         .iter()
         .map(|name| ListingRow::Item(name, None))
@@ -215,7 +291,7 @@ pub(super) fn confirm(
     );
     write_output(output.stdout, listing.as_bytes())?;
     let question = format!(
-        "Halt all {count} listed release(s)? This will uninstall every deployable and delete all PVCs in their namespaces."
+        "Halt all {count} listed release(s)? This will uninstall every deployable and delete all PVCs in their namespaces, whoever created them."
     );
     let answer = output
         .terminal
@@ -243,7 +319,7 @@ pub(super) fn halt<E: Executor + Sync>(
     selection: &Selection,
     options: LiveOptions,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
+) -> Result<(ExitCode, HaltReport), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
     let guard = cluster.guard_deployment(&bound)?;
@@ -292,13 +368,14 @@ pub(super) fn halt<E: Executor + Sync>(
     };
     console.finish(status, None);
     show(selection, &report, output)?;
-    Ok(if report.succeeded() {
+    let exit = if report.succeeded() {
         ExitCode::SUCCESS
     } else if executor.check_cancelled().is_err() {
         ExitCode::from(130)
     } else {
         ExitCode::from(1)
-    })
+    };
+    Ok((exit, report))
 }
 
 #[implements("FR-161-AC-1", "FR-161-AC-4")]
@@ -321,7 +398,7 @@ fn show(
         lines.push((line(&row.key), state));
         notes.extend(row.kept.iter().map(|object| {
             format!(
-                "Kept {} {}/{}, which belongs to another owner.",
+                "Kept {} {}/{}. It has another owner or the policy keep.",
                 object.kind(),
                 object.namespace(),
                 object.name()

@@ -7,6 +7,7 @@
 //! path of a Helm 3 or Helm 4 binary to run the ignored test, which repeats them with
 //! the real client.
 
+mod halt;
 mod inputs;
 
 use std::collections::BTreeMap;
@@ -158,15 +159,7 @@ impl Fixture {
         services: &[(&str, &str)],
         claims: bool,
     ) -> Result<HaltReport, Box<dyn std::error::Error>> {
-        let releases = services
-            .iter()
-            .map(|(name, namespace)| {
-                Ok(ReleaseKey::new(
-                    ReleaseName::try_new(name)?,
-                    ix_discovery::Namespace::try_new(namespace)?,
-                ))
-            })
-            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+        let releases = targets(services)?;
         self.session(|session, _, _| session.halt(&releases, claims))
     }
 
@@ -182,6 +175,22 @@ impl Fixture {
             .cloned()
             .collect()
     }
+}
+
+/// Halt targets of fixture checkouts, which all share the chart `demo`.
+fn targets(services: &[(&str, &str)]) -> Result<Vec<HaltTarget>, Box<dyn std::error::Error>> {
+    services
+        .iter()
+        .map(|(name, namespace)| {
+            Ok(HaltTarget {
+                key: ReleaseKey::new(
+                    ReleaseName::try_new(name)?,
+                    ix_discovery::Namespace::try_new(namespace)?,
+                ),
+                chart: "demo".to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn outcomes(reports: &[ApplyReport]) -> Vec<Outcome> {
@@ -346,6 +355,66 @@ fn keeps_objects_that_changed_after_their_observation(helm: Option<&Path>) -> Te
     fixture.api.take_writes();
     assert!(fixture.apply(&["demo"]).is_err());
     assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    Ok(())
+}
+
+fn a_status_update_does_not_refuse_the_write(helm: Option<&Path>) -> Test {
+    let mut fixture = Fixture::new(helm)?;
+    let other = "/apis/apps/v1/namespaces/apps/deployments/other";
+    fixture.chart(
+        "demo",
+        &[
+            ("main", &workload("demo", "demo:1")),
+            ("other", &workload("other", "demo:1")),
+        ],
+    )?;
+    assert_eq!(outcomes(&fixture.apply(&["demo"])?), [Outcome::Converged]);
+    fixture.chart("demo", &[("main", &workload("demo", "demo:2"))])?;
+    // The controller updates both objects between their observation and each write.
+    let writes = [
+        format!("POST {APPS}/secrets"),
+        format!("PATCH {DEPLOYMENT}"),
+        format!("DELETE {other}"),
+    ];
+    fixture.api.state().interference = Some(Box::new(move |line, state| {
+        if writes.iter().any(|write| write == line) {
+            for path in [DEPLOYMENT, other] {
+                state.update(path, |object| {
+                    object["status"]["conditions"] =
+                        json!([{"type": "Available", "status": "True"}]);
+                });
+            }
+        }
+    }));
+    let reports = fixture.apply(&["demo"]);
+    fixture.api.state().interference = None;
+    // The API double updates the status before every attempt, so the attempts run out.
+    assert_eq!(outcomes(&reports?), [Outcome::Failed]);
+
+    let mut late = [DEPLOYMENT, other].map(|path| (path, false));
+    fixture.api.state().interference = Some(Box::new(move |line, state| {
+        for (path, updated) in &mut late {
+            if !*updated && !line.starts_with("GET") && line.ends_with(*path) {
+                *updated = true;
+                state.update(path, |object| {
+                    object["status"]["conditions"] = json!([]);
+                });
+            }
+        }
+    }));
+    let reports = fixture.apply(&["demo"])?;
+    fixture.api.state().interference = None;
+    assert_eq!(outcomes(&reports), [Outcome::Converged]);
+    let state = fixture.api.state();
+    assert_eq!(
+        text(
+            state.get(DEPLOYMENT),
+            "/spec/template/spec/containers/0/image"
+        ),
+        Some("demo:2")
+    );
+    assert!(state.get(other).is_none());
+    assert_eq!(state.unguarded, [] as [String; 0]);
     Ok(())
 }
 
@@ -574,7 +643,9 @@ fn recovers_failed_and_unfinished_revisions(helm: Option<&Path>) -> Test {
     fixture.api.take_writes();
     let refused = fixture.apply(&["demo"]);
     assert!(
-        refused.is_err_and(|error| error.to_string().contains("ix local halt demo")),
+        refused.is_err_and(|error| error
+            .to_string()
+            .contains("ix local halt demo --namespace apps")),
         "an unfinished revision names its recovery"
     );
     assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
@@ -600,6 +671,57 @@ fn a_release_installs_then_matches_then_upgrades_with_a_prune() -> Test {
 #[trace("FR-160-AC-4", "FR-112-AC-2", "FR-112-AC-4")]
 fn a_changed_or_occupied_object_survives_the_apply() -> Test {
     keeps_objects_that_changed_after_their_observation(None)
+}
+
+#[test]
+#[trace("FR-160-AC-4")]
+fn an_object_with_only_a_new_status_is_still_written() -> Test {
+    a_status_update_does_not_refuse_the_write(None)
+}
+
+#[test]
+#[trace("FR-110-AC-6")]
+fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Test {
+    const INTENT: &str = "/metadata/labels/ix.agent-ix.org~1intent";
+    const VALUE: &str = "input-sentinel";
+    let mut fixture = Fixture::new(None)?;
+    let config = CONFIG.replace("first", VALUE);
+    fixture.chart("demo", &[("config", &config)])?;
+    fixture.apply(&["demo"])?;
+    fixture
+        .api
+        .state()
+        .update(&format!("{REVISION}.v1"), |secret| {
+            secret["metadata"]["labels"]
+                .as_object_mut()
+                .map(|labels| labels.remove("ix.agent-ix.org/intent"));
+        });
+    let reports = fixture.apply(&["demo"])?;
+    assert_eq!(outcomes(&reports), [Outcome::Converged]);
+    assert_eq!(reports.first().and_then(|report| report.revision), Some(2));
+    fixture.api.take_writes();
+    assert_eq!(outcomes(&fixture.apply(&["demo"])?), [Outcome::Unchanged]);
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    let secret = fixture.api.state().get(&format!("{REVISION}.v2")).cloned();
+    assert!(text(secret.as_ref(), INTENT).is_some());
+    assert!(
+        !format!(
+            "{:?}",
+            secret.and_then(|secret| secret.pointer("/metadata").cloned())
+        )
+        .contains(VALUE)
+    );
+
+    // The same release name with another chart belongs to someone else.
+    let chart = fixture.root.path().join("dev/demo/helm/Chart.yaml");
+    write(&chart, CHART.replace("name: demo", "name: other"))?;
+    let refused = fixture.apply(&["demo"]).err().ok_or("not refused")?;
+    assert!(
+        refused.to_string().contains("belongs to another chart"),
+        "{refused}"
+    );
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    Ok(())
 }
 
 #[test]
@@ -639,12 +761,14 @@ fn real_helm_passes_every_live_scenario() -> Test {
     let helm = std::env::var_os(HELM)
         .map(PathBuf::from)
         .ok_or("set IX_TEST_HELM to a Helm binary")?;
-    let scenarios: [(&str, Scenario); 6] = [
+    let scenarios: [(&str, Scenario); 8] = [
         ("upgrade", converges_and_upgrades),
         (
             "conflicts",
             keeps_objects_that_changed_after_their_observation,
         ),
+        ("status", a_status_update_does_not_refuse_the_write),
+        ("former", halt::removes_objects_of_the_former_revision),
         ("render", refuses_a_render_that_differs_in_the_live_cluster),
         ("hooks", runs_and_cleans_up_hooks),
         ("halt", halts_only_owned_objects),

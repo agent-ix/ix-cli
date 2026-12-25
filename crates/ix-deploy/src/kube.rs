@@ -15,6 +15,8 @@ use crate::{DeployError, DeployErrorCode, ObjectVersion};
 
 /// Longest reply that is not a watch, above the size of an `OpenAPI` document.
 const MAX_REPLY: u64 = 64 * 1024 * 1024;
+/// Most attempts of one write to an object that changes only its status.
+pub(crate) const STATUS_ATTEMPTS: usize = 5;
 const MERGE: &str = "application/merge-patch+json";
 
 /// Requests of one invocation to its verified API.
@@ -98,6 +100,34 @@ impl<'a> Kube<'a> {
         let options = delete_options(&Value::Null, observed);
         self.write(ApiMethod::Delete, path, "application/json", &options)
             .map(drop)
+    }
+
+    /// Delete the observed object unless anything but its status changed since then.
+    #[implements("FR-161-AC-3")]
+    pub(crate) fn remove(self, path: &str, observed: &Value) -> Result<(), DeployError> {
+        let mut version =
+            object_version(observed).ok_or_else(|| unavailable("A live object has no version."))?;
+        let observed = content(observed);
+        for _ in 0..STATUS_ATTEMPTS {
+            match self.delete(path, &version) {
+                Err(error) if error.code() == DeployErrorCode::Conflict => {
+                    version = self.unchanged(path, &observed).ok_or(error)?;
+                }
+                result => return result,
+            }
+        }
+        self.delete(path, &version)
+    }
+
+    /// Present version of an object whose content still equals the observed content.
+    #[implements("FR-160-AC-4")]
+    pub(crate) fn unchanged(self, path: &str, observed: &Value) -> Option<ObjectVersion> {
+        let live = self.read(path).ok()??;
+        if content(&live) == *observed {
+            object_version(&live)
+        } else {
+            None
+        }
     }
 
     fn write(
@@ -228,6 +258,19 @@ pub(crate) fn delete_options(requested: &Value, version: &ObjectVersion) -> Valu
             "resourceVersion": version.resource_version(),
         },
     })
+}
+
+/// Object without the fields that controllers update while its content stays.
+pub(crate) fn content(object: &Value) -> Value {
+    let mut object = object.clone();
+    if let Some(fields) = object.as_object_mut() {
+        fields.remove("status");
+    }
+    if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
+        metadata.remove("resourceVersion");
+        metadata.remove("managedFields");
+    }
+    object
 }
 
 pub(crate) fn object_version(object: &Value) -> Option<ObjectVersion> {

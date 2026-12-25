@@ -7,6 +7,7 @@ mod catalog;
 mod exposure;
 mod halt;
 mod live;
+mod operations;
 mod progress;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -21,20 +22,22 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::ArgMatches;
-use ix_cluster::{Cluster, SystemExecutor, Target};
+use ix_cluster::{Cluster, Context, Executor, KubernetesApi, SystemExecutor, Target};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
     Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, Plan, Preview,
     PreviewMode, ReleaseName, SourceOptions, SourceRequest, plan_image, plan_source, read_values,
 };
 use ix_discovery::{
-    Chart, ChartRepository, ChartSource, ChartTag, DeployableRole, DiscoveryErrorCode,
-    DiscoveryMode, Ghcr, GhcrOrganization, Namespace, PublicChartSource, StoredChart,
+    AuthorizedCharts, Chart, ChartRepository, ChartSource, ChartTag, DeployableRole,
+    DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization, Namespace, PublicChartSource,
+    RegistryCredentialLookup, StoredChart,
 };
 use ix_trace_rs::implements;
 
 pub(crate) use catalog::{list, refresh};
 pub(crate) use halt::run as halt;
+pub(crate) use operations::{LocalOperation, local_operations};
 
 use crate::cluster::Ambient;
 use crate::diagnostics::HostError;
@@ -60,22 +63,10 @@ struct Selected<'a> {
 
 impl<'a> Selected<'a> {
     /// Read only the arguments that every operation on services accepts.
-    fn named(args: &ArgMatches) -> Self {
-        Self {
+    fn named(args: &ArgMatches) -> Result<Self, DeployError> {
+        Ok(Self {
             names: collected(args, "services"),
             from_source: args.get_flag("from-source") || args.get_flag("src"),
-            namespace: None,
-            tags: Tags::default(),
-            image_tag: None,
-            latest: false,
-            refresh: false,
-            offline: false,
-            expose: false,
-        }
-    }
-
-    fn deployment(args: &'a ArgMatches) -> Result<Self, DeployError> {
-        Ok(Self {
             namespace: args
                 .get_one::<String>("namespace")
                 .map(|name| name.trim())
@@ -83,6 +74,17 @@ impl<'a> Selected<'a> {
                 .map(Namespace::try_new)
                 .transpose()
                 .map_err(|_| invalid("Invalid requested deployment namespace."))?,
+            tags: Tags::default(),
+            image_tag: None,
+            latest: false,
+            refresh: false,
+            offline: false,
+            expose: false,
+        })
+    }
+
+    fn deployment(args: &'a ArgMatches) -> Result<Self, DeployError> {
+        Ok(Self {
             tags: Tags {
                 include: collected(args, "include-tag"),
                 exclude: collected(args, "exclude-tag"),
@@ -92,7 +94,7 @@ impl<'a> Selected<'a> {
             refresh: args.get_flag("refresh"),
             offline: args.get_flag("offline"),
             expose: args.get_flag("expose"),
-            ..Self::named(args)
+            ..Self::named(args)?
         })
     }
 
@@ -107,19 +109,63 @@ impl<'a> Selected<'a> {
     }
 }
 
-/// Run work on the cluster that the environment selects.
-fn connect<T>(
-    work: impl FnOnce(&SystemExecutor, &Cluster<'_, SystemExecutor>) -> Result<T, HostError>,
-) -> Result<T, HostError> {
-    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-    let ambient = Ambient::capture()?;
-    let executor = SystemExecutor::process()?;
-    let cluster = Cluster::connect(&executor, target, ambient.environment())?;
-    work(&executor, &cluster)
+/// Systems outside the host that a local operation reaches.
+pub(crate) trait Systems {
+    type Executor: Executor + Sync;
+    type Charts<'a>: ChartSource + PublicChartSource
+    where
+        Self: 'a;
+
+    /// Run work on the selected cluster.
+    fn on_cluster<T>(
+        &self,
+        work: impl FnOnce(&Self::Executor, &Cluster<'_, Self::Executor>) -> Result<T, HostError>,
+    ) -> Result<T, HostError>;
+
+    /// Open the Kubernetes API of a verified context.
+    fn api(&self, context: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error>;
+
+    /// Chart registry that reads with the credential of `tokens`.
+    fn charts<'a>(
+        &'a self,
+        tokens: &'a dyn RegistryCredentialLookup,
+    ) -> Result<Self::Charts<'a>, HostError>;
+}
+
+/// The cluster that the environment selects and the public chart registry.
+pub(crate) struct Process;
+
+impl Systems for Process {
+    type Executor = SystemExecutor;
+    type Charts<'a> = AuthorizedCharts<'a>;
+
+    fn on_cluster<T>(
+        &self,
+        work: impl FnOnce(&SystemExecutor, &Cluster<'_, SystemExecutor>) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+        let ambient = Ambient::capture()?;
+        let executor = SystemExecutor::process()?;
+        let cluster = Cluster::connect(&executor, target, ambient.environment())?;
+        work(&executor, &cluster)
+    }
+
+    /// Use the inline authority of the context.
+    fn api(&self, context: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> {
+        Ok(Box::new(context.api()?))
+    }
+
+    fn charts<'a>(
+        &'a self,
+        tokens: &'a dyn RegistryCredentialLookup,
+    ) -> Result<AuthorizedCharts<'a>, HostError> {
+        Ok(AuthorizedCharts::new(Ghcr::new(tokens)?))
+    }
 }
 
 #[implements("FR-105-AC-1", "FR-106-AC-4", "FR-114-AC-1", "FR-114-AC-2")]
 pub(crate) fn run(
+    systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
@@ -143,9 +189,9 @@ pub(crate) fn run(
     } else if args.get_flag("dry-run") {
         PreviewMode::DryRun
     } else {
-        return live::run(&inputs, &selected, args, output);
+        return live::run(systems, &inputs, &selected, args, output).map(|(exit, _)| exit);
     };
-    connect(|executor, cluster| {
+    systems.on_cluster(|executor, cluster| {
         let bound = cluster.deployment_context()?;
         let plan = if selected.from_source {
             inputs.source_plan(&selected, bound.identity().to_string())?

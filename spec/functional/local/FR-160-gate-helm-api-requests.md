@@ -68,7 +68,13 @@ create. Refuse a Helm version other than 3 or 4 before the first
 write of the plan.
 
 Add the observed UID and resource version to each forwarded update and delete,
-so that the API server refuses the write when the object changed. Create with
+so that the API server refuses the write when the object changed. A controller
+updates the `status` of a healthy object at any time, and that is not a change of
+the admitted content. After a refused update or prune, read the object again. When
+its UID and every field are equal to the observation except `status`,
+`metadata.resourceVersion` and `metadata.managedFields`, forward the write with the
+new version, at most five times. Otherwise the refusal stands. A failed hook is
+admitted by its status, so its cleanup has no second attempt. Create with
 the create verb only, so that the API server refuses an occupied name. Answer a
 hook cleanup for a name that was observed absent with an absent result and
 forward nothing. After a confirmed write, use the version from its reply for
@@ -93,7 +99,7 @@ success.
 | FR-160-AC-1 | A request without the invocation token, an unlisted read, a write to an unlisted object, a server-side apply and a request outside the supported protocol each receive a refusal, and the upstream API receives nothing. The kubeconfig file is readable only by its owner and holds no upstream credential. | Test |
 | FR-160-AC-2 | Install and upgrade commands of the supported Helm 3 and Helm 4 versions complete through the endpoint against a synthetic API with the same final objects. Each forwarded update and delete carries the UID and resource version of the observed object. | Test |
 | FR-160-AC-3 | A patch that sets a value outside the rendered object, removes a rendered field, or replaces a rendered list with a subset is refused. A patch that only applies the rendered change is admitted. | Test |
-| FR-160-AC-4 | An object that is replaced or changed after its observation keeps its new content. The API server refuses the forwarded write and the release is reported as failed. A name that another writer occupies after an absent observation stays unchanged. | Test |
+| FR-160-AC-4 | An object that is replaced or changed after its observation keeps its new content. The API server refuses the forwarded write and the release is reported as failed. A name that another writer occupies after an absent observation stays unchanged. An update and a prune of an object of which only the status changed succeed. | Test |
 | FR-160-AC-5 | A chart whose live render differs from the admitted render causes a refusal of the first revision Secret and no object write. A replacement of a revision Secret with other rendered objects is refused. | Test |
 | FR-160-AC-6 | Cleanup of a hook name that was observed absent forwards nothing. A successful hook with a matching policy is deleted with the UID of its create. A hook replaced by another writer survives. | Test |
 | FR-160-AC-7 | After Helm exits or is stopped, the endpoint accepts no connection and its threads ended before the cluster guard is released. | Test |

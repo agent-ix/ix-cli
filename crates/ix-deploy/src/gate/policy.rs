@@ -16,7 +16,9 @@ use super::http::Request;
 use super::narrow;
 use super::protobuf::{self, PROTOBUF};
 use crate::error::conflict;
-use crate::kube::{delete_options, job_state, object_version, received, with_version};
+use crate::kube::{
+    Kube, STATUS_ATTEMPTS, delete_options, job_state, object_version, received, with_version,
+};
 use crate::patch::{admits_patch, helm_object, same_object};
 use crate::plan::Intent;
 use crate::revision::{self, Record, Revision};
@@ -63,6 +65,8 @@ pub(crate) struct Admission<'a> {
     pub(crate) previous: Option<&'a RenderScope>,
     /// Ordered writes with their observed preconditions.
     pub(crate) effects: EffectSet,
+    /// Observed content of the objects that exist, as `kube::content` returns it.
+    pub(crate) contents: BTreeMap<ObjectKey, Value>,
     /// Every observed revision.
     pub(crate) revisions: Vec<Revision>,
     /// Effect of the command on the release.
@@ -141,6 +145,7 @@ pub(super) struct Policy<'a> {
     previous: Option<&'a RenderScope>,
     operation: Operation,
     effects: EffectSet,
+    contents: BTreeMap<ObjectKey, Value>,
     revisions: BTreeMap<String, Tracked>,
     /// Number of the revision that an install or upgrade creates.
     next: u64,
@@ -295,6 +300,7 @@ impl<'a> Policy<'a> {
             previous: admission.previous,
             operation: admission.operation,
             effects: admission.effects,
+            contents: admission.contents,
             revisions: admission
                 .revisions
                 .into_iter()
@@ -317,6 +323,11 @@ impl<'a> Policy<'a> {
 
     pub(super) const fn verdict(&self) -> Verdict {
         self.verdict
+    }
+
+    /// Present version of an object of which only the status changed since its observation.
+    fn unchanged(&self, key: &ObjectKey) -> Option<ObjectVersion> {
+        Kube::new(self.api).unchanged(&key.path(), self.contents.get(key)?)
     }
 
     fn is_revision(&self, key: &ObjectKey) -> bool {
@@ -453,8 +464,15 @@ impl<'a> Policy<'a> {
         }
     }
 
-    /// Forward one admitted write and keep the reply for Helm.
+    /// Forward one admitted write and record a refusal of the API server.
     fn forward(&mut self, method: ApiMethod, path: &str, kind: &str, body: &Value) -> Forwarded {
+        let forwarded = self.send(method, path, kind, body);
+        self.verdict.conflicted |= forwarded.object.is_none();
+        forwarded
+    }
+
+    /// Send one admitted write and keep the reply for Helm.
+    fn send(&mut self, method: ApiMethod, path: &str, kind: &str, body: &Value) -> Forwarded {
         let bytes = body.to_string().into_bytes();
         self.verdict.wrote = true;
         let reply = self
@@ -469,14 +487,12 @@ impl<'a> Policy<'a> {
             .ok()
             .and_then(received);
         let Some((status, kind, bytes)) = reply else {
-            self.verdict.conflicted = true;
             return Forwarded {
                 answer: Answer::refused(502, "The Kubernetes API did not confirm the write."),
                 object: None,
             };
         };
         let accepted = (200..300).contains(&status);
-        self.verdict.conflicted |= !accepted;
         Forwarded {
             object: accepted.then(|| serde_json::from_slice(&bytes).unwrap_or(Value::Null)),
             answer: Answer::whole(status, kind, bytes),
@@ -701,14 +717,14 @@ struct Conditional<'p, 'a, 'b> {
     forwarded: Option<Forwarded>,
 }
 
-impl ConditionalApi for Conditional<'_, '_, '_> {
-    fn write(
+impl Conditional<'_, '_, '_> {
+    /// Send the request of Helm once under one precondition.
+    fn send(
         &mut self,
         key: &ObjectKey,
         kind: EffectKind,
         expected: &WritePrecondition,
-        _body: Option<&[u8]>,
-    ) -> Result<(), DeployError> {
+    ) -> Result<Forwarded, DeployError> {
         let outside = || conflict(OUTSIDE);
         let (method, path, format, body) = match (kind, expected) {
             (EffectKind::Create, WritePrecondition::Absent) => (
@@ -734,7 +750,33 @@ impl ConditionalApi for Conditional<'_, '_, '_> {
             ),
             _ => return Err(outside()),
         };
-        let forwarded = self.policy.forward(method, &path, format, &body);
+        Ok(self.policy.send(method, &path, format, &body))
+    }
+}
+
+impl ConditionalApi for Conditional<'_, '_, '_> {
+    #[implements("FR-160-AC-4")]
+    fn write(
+        &mut self,
+        key: &ObjectKey,
+        kind: EffectKind,
+        expected: &WritePrecondition,
+        _body: Option<&[u8]>,
+    ) -> Result<(), DeployError> {
+        let mut forwarded = self.send(key, kind, expected)?;
+        // A failed hook is admitted by its status, so a changed status ends its cleanup.
+        if matches!(kind, EffectKind::Update | EffectKind::Prune) {
+            for _ in 0..STATUS_ATTEMPTS {
+                if forwarded.answer.status != 409 {
+                    break;
+                }
+                let Some(version) = self.policy.unchanged(key) else {
+                    break;
+                };
+                forwarded = self.send(key, kind, &WritePrecondition::Exact(version))?;
+            }
+        }
+        self.policy.verdict.conflicted |= forwarded.object.is_none();
         let accepted = forwarded.object.is_some();
         self.forwarded = Some(forwarded);
         if accepted {

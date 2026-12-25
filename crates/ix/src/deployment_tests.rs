@@ -3,28 +3,32 @@
 
 //! Local operations against a synthetic cluster and a synthetic registry.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use clap::ArgMatches;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use ix_cli_kit::streams::DiagnosticsFormat;
-use ix_cluster::{Cluster, DeploymentContext, Environment, Target};
+use ix_cluster::{Cluster, Context, DeploymentContext, Environment, KubernetesApi, Target};
 use ix_deploy::synthetic::{Api, Host};
-use ix_deploy::{DeployErrorCode, ReleaseKey};
+use ix_deploy::{DeployErrorCode, HaltTarget, ReleaseKey};
 use ix_discovery::{
     Chart, ChartArtifact, ChartPin, ChartRepository, ChartSource, ChartTag, DeployableRole,
     DeploymentMetadata, DiscoveryError, DiscoveryErrorCode, DiscoveryMode, GhcrOrganization,
-    Namespace, PublicChartSource, RegistryCredentialLookup as _,
+    Namespace, PublicChartSource, RegistryCredentialLookup,
 };
 use ix_marketplace::ArtifactDigest;
+use ix_marketplace::execution::{OperationGrant, OperationProvider as _};
+use ix_module::protocol::{BrokerFailure, JsonObject};
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Keyring, Presence, SecretValue,
     SecretsError, Session,
@@ -38,7 +42,7 @@ use super::catalog::{self, Catalog, Filters, RegistryTokens};
 use super::exposure::Routes;
 use super::halt::{self, Selection};
 use super::live::{self, Providers, Request};
-use super::{Inputs, Selected};
+use super::{Inputs, Selected, Systems, local_operations};
 use crate::diagnostics::HostError;
 use crate::dispatch::InvocationOutput;
 use crate::terminal::Terminal;
@@ -83,22 +87,56 @@ impl Streams {
 /// Registry double that counts its reads.
 #[derive(Default)]
 struct Registry {
-    charts: RefCell<Vec<Chart>>,
+    charts: Mutex<Vec<Chart>>,
     archive: Vec<u8>,
-    unavailable: Cell<bool>,
-    reads: Cell<usize>,
+    unavailable: AtomicBool,
+    reads: AtomicUsize,
+}
+
+fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Registry {
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    fn fail(&self) {
+        self.unavailable.store(true, Ordering::Relaxed);
+    }
+}
+
+impl ChartSource for &Registry {
+    fn discover(&self, organization: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
+        (**self).discover(organization)
+    }
+}
+
+impl PublicChartSource for &Registry {
+    fn public_chart(
+        &self,
+        organization: &GhcrOrganization,
+        repository: &ChartRepository,
+    ) -> Result<Chart, DiscoveryError> {
+        (**self).public_chart(organization, repository)
+    }
+
+    fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
+        (**self).public_artifact(pin)
+    }
 }
 
 impl ChartSource for Registry {
     fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
-        self.reads.set(self.reads.get() + 1);
-        if self.unavailable.get() {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.unavailable.load(Ordering::Relaxed) {
             return Err(DiscoveryError::new(
                 DiscoveryErrorCode::FetchFailed,
                 "synthetic registry failure",
             ));
         }
-        Ok(self.charts.borrow().clone())
+        Ok(locked(&self.charts).clone())
     }
 }
 
@@ -115,7 +153,7 @@ impl PublicChartSource for Registry {
     }
 
     fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
-        if self.unavailable.get() {
+        if self.unavailable.load(Ordering::Relaxed) {
             return Err(DiscoveryError::new(
                 DiscoveryErrorCode::FetchFailed,
                 "synthetic registry failure",
@@ -207,14 +245,14 @@ struct TunnelDouble {
     values: BTreeMap<&'static str, Value>,
     /// Call and release that fails.
     failing: Option<&'static str>,
-    calls: RefCell<Vec<String>>,
+    calls: Mutex<Vec<String>>,
 }
 
 impl TunnelDouble {
     fn call(&self, name: &str, key: &ReleaseKey) -> Result<(), ix_tunnel::Error> {
         let call = format!("{name} {}", key.name().as_str());
         let failing = self.failing == Some(call.as_str());
-        self.calls.borrow_mut().push(call);
+        locked(&self.calls).push(call);
         if failing {
             Err(ix_tunnel::Error::new(
                 ix_tunnel::ErrorCode::Unresolved,
@@ -259,6 +297,34 @@ struct Fixture {
     tunnel: TunnelDouble,
     password: Option<&'static str>,
     token: Option<&'static str>,
+    /// Uses of the cluster, its API or the registry through a production entry point.
+    reached: AtomicUsize,
+}
+
+impl Systems for Fixture {
+    type Executor = Host;
+    type Charts<'a> = &'a Registry;
+
+    fn on_cluster<T>(
+        &self,
+        work: impl FnOnce(&Host, &Cluster<'_, Host>) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.reached.fetch_add(1, Ordering::Relaxed);
+        self.connect(work)
+    }
+
+    fn api(&self, _: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> {
+        self.reached.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(self.api.clone()))
+    }
+
+    fn charts<'a>(
+        &'a self,
+        _: &'a dyn RegistryCredentialLookup,
+    ) -> Result<&'a Registry, HostError> {
+        self.reached.fetch_add(1, Ordering::Relaxed);
+        Ok(&self.registry)
+    }
 }
 
 impl Fixture {
@@ -271,7 +337,12 @@ impl Fixture {
             tunnel: TunnelDouble::default(),
             password: None,
             token: None,
+            reached: AtomicUsize::new(0),
         })
+    }
+
+    fn reached(&self) -> usize {
+        self.reached.load(Ordering::Relaxed)
     }
 
     fn checkout(&self, name: &str, templates: &[&str]) -> Test {
@@ -319,9 +390,9 @@ impl Fixture {
         Ok(Catalog::open(&self.inputs(&args)?.roots)?)
     }
 
-    fn on_cluster<T>(
+    fn connect<T>(
         &self,
-        work: impl FnOnce(&Providers<'_, '_, Host>) -> Result<T, HostError>,
+        work: impl FnOnce(&Host, &Cluster<'_, Host>) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         let locks = self.root.path().join("locks");
         let cluster = Cluster::connect(
@@ -334,14 +405,7 @@ impl Fixture {
                 lock_root: &locks,
             },
         )?;
-        work(&Providers {
-            executor: &self.host,
-            cluster: &cluster,
-            api: &|_| Ok(Box::new(self.api.clone())),
-            environment: &|name| (name == "FIRST_PASSWORD").then_some(self.password?.into()),
-            token: &|| Ok(self.token.map(SecretValue::new)),
-            interactive: false,
-        })
+        work(&self.host, &cluster)
     }
 
     fn up(&self, options: &[&str]) -> Ran {
@@ -362,44 +426,61 @@ impl Fixture {
             json: args.get_flag("json"),
         };
         Ok(Streams::capture(|output| {
-            self.on_cluster(|providers| {
+            self.connect(|executor, cluster| {
+                let providers = Providers {
+                    executor,
+                    cluster,
+                    api: &|_| Ok(Box::new(self.api.clone())),
+                    environment: &|name| {
+                        (name == "FIRST_PASSWORD").then_some(self.password?.into())
+                    },
+                    token: &|| Ok(self.token.map(SecretValue::new)),
+                    interactive: false,
+                };
                 live::deploy(
-                    (providers, &self.tunnel),
+                    (&providers, &self.tunnel),
                     &inputs,
                     &selected,
                     &self.registry,
                     &request,
                     output,
                 )
+                .map(|(exit, _)| exit)
             })
         }))
     }
 
     fn halt(&self, names: &[&str]) -> Ran {
-        let args = self.parse(&["local", "halt"])?;
-        let watchers = self.inputs(&args)?.watchers;
-        let catalog = self.catalog()?;
-        let names = names.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let complete = names.is_empty();
-        Ok(Streams::capture(|output| {
-            let releases =
-                halt::catalog_releases(&catalog, &self.registry, &names, complete, output)?;
-            self.on_cluster(|providers| {
-                halt::halt(
-                    providers,
-                    &Selection {
-                        names,
-                        complete,
-                        releases,
-                    },
-                    ix_deploy::LiveOptions {
-                        watchers,
-                        rollout: Duration::from_secs(5),
-                    },
-                    output,
-                )
-            })
-        }))
+        let args = self.parse(&[&["local", "halt", "--yes"], names].concat())?;
+        Ok(Streams::capture(|output| halt::run(self, &args, output)))
+    }
+
+    /// Request one operation as the broker does for a granted module.
+    fn operate(
+        self: &Arc<Self>,
+        name: &str,
+        parameters: &Value,
+        secret: Option<&str>,
+    ) -> Result<Result<Value, BrokerFailure>, Box<dyn Error>> {
+        let root = self.root.path().join("config").into_os_string();
+        let operations = local_operations(self, &["ix".into(), "--config-root".into(), root]);
+        let provider = operations
+            .iter()
+            .find(|provider| provider.operation().name.as_str() == name)
+            .ok_or("the operation has no provider")?;
+        let grant = OperationGrant {
+            operation: provider.operation().clone(),
+            audience: provider.audience().to_owned(),
+            secret: secret.map(ToOwned::to_owned),
+        };
+        let reply = provider
+            .prepare(&JsonObject::try_encode(parameters)?)
+            .and_then(|prepared| prepared.start(&grant))
+            .and_then(|complete| complete());
+        Ok(match reply {
+            Ok(reply) => Ok(reply.decode()?),
+            Err(failure) => Err(failure),
+        })
     }
 }
 
@@ -514,23 +595,27 @@ fn cataloged(fixture: &mut Fixture, entries: &[&str]) -> Test {
         .iter()
         .map(|entry| chart(entry, &digest))
         .collect::<Result<Vec<_>, _>>()?;
-    fixture.registry.charts.replace(charts);
+    *locked(&fixture.registry.charts) = charts;
     Ok(())
 }
 
 fn resolved(fixture: &Fixture, names: &[&str]) -> Result<(Vec<String>, String), Box<dyn Error>> {
-    let names = names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let args = fixture.parse(&[&["local", "halt"], names].concat())?;
+    let selected = Selected::named(&args)?;
     let catalog = fixture.catalog()?;
     let (releases, _, stderr) = Streams::capture(|output| {
         halt::catalog_releases(
             &catalog,
             &fixture.registry,
-            &names,
+            &selected,
             names.is_empty(),
             output,
         )
     });
-    let line = |key: &ReleaseKey| format!("{}/{}", key.namespace(), key.name().as_str());
+    let line = |release: &HaltTarget| {
+        let key = &release.key;
+        format!("{}/{}", key.namespace(), key.name().as_str())
+    };
     Ok((releases?.iter().map(line).collect(), stderr))
 }
 
@@ -564,11 +649,11 @@ fn a_halt_selects_each_release_once_in_dependent_order() -> Test {
         ]
     );
     // The recorded catalog and the stored package serve every later selection.
-    assert_eq!(fixture.registry.reads.get(), 1);
-    fixture.registry.unavailable.set(true);
+    assert_eq!(fixture.registry.reads(), 1);
+    fixture.registry.fail();
     assert_eq!(resolved(&fixture, &["suite"])?.0.len(), 3);
     assert!(resolved(&fixture, &["missing"]).is_err());
-    assert_eq!(fixture.registry.reads.get(), 1);
+    assert_eq!(fixture.registry.reads(), 1);
     fs::remove_dir_all(
         fixture
             .inputs(&fixture.parse(&["local", "list"])?)?
@@ -645,10 +730,14 @@ fn an_unconfirmed_or_ambiguous_halt_has_no_effect() -> Test {
         // The test process has no terminal.
         (&[], DeployErrorCode::Unavailable),
         (&["all"], DeployErrorCode::Unavailable),
+        (
+            &["all", "--yes", "--namespace", "apps"],
+            DeployErrorCode::Invalid,
+        ),
     ] {
         for spelling in [&["down"][..], &["local", "halt"]] {
             let args = fixture.parse(&[spelling, route].concat())?;
-            let (result, stdout, _) = Streams::capture(|output| halt::run(&args, output));
+            let (result, stdout, _) = Streams::capture(|output| halt::run(&fixture, &args, output));
             assert!(
                 matches!(&result, Err(HostError::Deployment(error)) if error.code() == expected),
                 "{route:?}"
@@ -656,13 +745,17 @@ fn an_unconfirmed_or_ambiguous_halt_has_no_effect() -> Test {
             assert_eq!(stdout, "");
         }
     }
+    assert_eq!(fixture.reached(), 0);
     let selection = Selection {
         names: vec!["all".to_owned()],
         complete: true,
-        releases: vec![ReleaseKey::new(
-            ix_deploy::ReleaseName::try_new("first")?,
-            Namespace::try_new("apps")?,
-        )],
+        releases: vec![HaltTarget {
+            key: ReleaseKey::new(
+                ix_deploy::ReleaseName::try_new("first")?,
+                Namespace::try_new("apps")?,
+            ),
+            chart: "first".to_owned(),
+        }],
     };
     let (confirmed, stdout, stderr) = Streams::capture(|output| halt::confirm(&selection, output));
     assert!(!confirmed?);
@@ -684,7 +777,7 @@ fn a_list_groups_filters_and_warns_when_nothing_matches() -> Test {
             "app/suite@3.0.0#apps",
         ],
     )?;
-    if let Some(chart) = fixture.registry.charts.borrow_mut().first_mut() {
+    if let Some(chart) = locked(&fixture.registry.charts).first_mut() {
         chart.metadata.category = Some("data".to_owned());
         chart.metadata.tags = vec!["store".to_owned()];
     }
@@ -721,7 +814,7 @@ fn a_list_groups_filters_and_warns_when_nothing_matches() -> Test {
     })?;
     place(&empty, "No deployables found.")?;
     // Only the first of these reads reached the registry.
-    assert_eq!(fixture.registry.reads.get(), 1);
+    assert_eq!(fixture.registry.reads(), 1);
     Ok(())
 }
 
@@ -750,7 +843,7 @@ fn a_refresh_shows_changed_versions_and_keeps_the_former_catalog_on_failure() ->
     place(&changed, "service:alpha  — 1.0.0 -> 1.1.0")?;
     place(&changed, "app:suite  — (new) 3.0.0")?;
     place(&changed, "Refreshed: 2 chart(s) updated.")?;
-    fixture.registry.unavailable.set(true);
+    fixture.registry.fail();
     assert!(refreshed(&fixture).is_err());
     let kept = catalog.load(&fixture.registry, DiscoveryMode::Offline)?;
     assert_eq!(kept.charts.len(), 2);
@@ -882,7 +975,7 @@ fn a_deployment_carries_and_confirms_only_the_recorded_exposure() -> Test {
             })
             .count()
     };
-    let calls = |fixture: &Fixture| std::mem::take(&mut *fixture.tunnel.calls.borrow_mut());
+    let calls = |fixture: &Fixture| std::mem::take(&mut *locked(&fixture.tunnel.calls));
     assert_eq!(fixture.up(&["first", "second"])?.0?, ExitCode::SUCCESS);
     assert_eq!(
         calls(&fixture),
@@ -934,7 +1027,7 @@ fn an_exposure_follows_only_a_complete_deployment() -> Test {
     fixture.checkout("first", &[CONFIG])?;
     fixture.checkout("second", &[WORKLOAD])?;
     let exposed = |fixture: &Fixture| {
-        let calls = std::mem::take(&mut *fixture.tunnel.calls.borrow_mut());
+        let calls = std::mem::take(&mut *locked(&fixture.tunnel.calls));
         calls
             .into_iter()
             .filter(|call| call.starts_with("expose"))
@@ -969,7 +1062,7 @@ fn this_distribution_refuses_an_exposure_before_cluster_access() -> Test {
         (&["up", "first", "--expose", "--src"], false),
     ] {
         let args = fixture.parse(route)?;
-        let (result, stdout, _) = Streams::capture(|output| super::run(&args, output));
+        let (result, stdout, _) = Streams::capture(|output| super::run(&fixture, &args, output));
         match result {
             Err(HostError::Tunnel(error)) => {
                 assert!(unadmitted);
@@ -983,6 +1076,7 @@ fn this_distribution_refuses_an_exposure_before_cluster_access() -> Test {
         }
         assert_eq!(stdout, "");
     }
+    assert_eq!(fixture.reached(), 0);
     Ok(())
 }
 
@@ -1006,10 +1100,7 @@ fn an_image_umbrella_shows_its_children_and_pulls_with_the_stored_token() -> Tes
         .replace("image: NAME:1", "image: ghcr.io/agent-ix/NAME:1");
     fixture.registry.archive = umbrella(&[("first", WORKLOAD), ("second", &private)])?;
     let digest = sha256(&manifest(&fixture.registry.archive));
-    fixture
-        .registry
-        .charts
-        .replace(vec![chart("app/suite@1.0.0#apps", &digest)?]);
+    *locked(&fixture.registry.charts) = vec![chart("app/suite@1.0.0#apps", &digest)?];
 
     // Without a token the pull Secret has no source, and nothing is written.
     let (exit, _, _) = fixture.deploy(&["suite"])?;
@@ -1031,10 +1122,238 @@ fn an_image_umbrella_shows_its_children_and_pulls_with_the_stored_token() -> Tes
     );
     assert!(!stdout.contains(TOKEN) && !stderr.contains(TOKEN));
     // The recorded catalog and the stored package served the second plan.
-    assert_eq!(fixture.registry.reads.get(), 1);
+    assert_eq!(fixture.registry.reads(), 1);
 
     let (exit, stdout, _) = fixture.halt(&["suite"])?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
     place(&stdout, "apps/suite  — removed")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-161-AC-7")]
+fn a_halt_finds_a_release_only_in_its_selected_namespace() -> Test {
+    let mut fixture = Fixture::new()?;
+    for name in ["first", "solo", "other"] {
+        fixture.checkout(name, &[CONFIG])?;
+    }
+    cataloged(
+        &mut fixture,
+        &["service/first@1.0.0#apps", "app/suite@1.0.0#apps"],
+    )?;
+    let custom = ["--namespace", "custom"];
+    let up = fixture.up(&["first", "solo", "other", "--namespace", "custom"])?;
+    assert_eq!(up.0?, ExitCode::SUCCESS);
+    let exists = |name: &str| {
+        let path = format!("/api/v1/namespaces/custom/configmaps/{name}");
+        fixture.api.state().get(&path).is_some()
+    };
+
+    let (exit, stdout, _) = fixture.halt(&["first"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS);
+    place(&stdout, "apps/first  — absent")?;
+    assert!(exists("first"));
+    let (exit, stdout, _) = fixture.halt(&[&["first"], &custom[..]].concat())?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
+    place(&stdout, "custom/first  — removed")?;
+    assert!(!exists("first"));
+
+    // The catalog does not name these releases, so only the option tells their namespace.
+    let remote = "oci://ghcr.io/agent-ix/charts/other";
+    for (name, release) in [("solo", "solo"), (remote, "other")] {
+        let error = fixture.halt(&[name])?.0.err().ok_or("no refusal")?;
+        assert!(error.to_string().contains("--namespace"), "{error}");
+        assert!(exists(release));
+        let (exit, stdout, _) = fixture.halt(&[&[name], &custom[..]].concat())?;
+        assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
+        place(&stdout, &format!("custom/{release}  — removed"))?;
+        assert!(!exists(release));
+    }
+
+    // An umbrella keeps its declared namespace, as in a deployment.
+    let (exit, stdout, _) = fixture.halt(&[&["suite"], &custom[..]].concat())?;
+    assert_eq!(exit?, ExitCode::SUCCESS);
+    place(&stdout, "apps/suite  — absent")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-163-AC-1")]
+fn every_local_operation_has_one_version_and_one_audience() {
+    let operations = local_operations(&Arc::new(super::Process), &["ix".into()]);
+    let listed = operations
+        .iter()
+        .map(|provider| {
+            assert_eq!(provider.operation().version.get(), 1);
+            assert_eq!(provider.audience(), "ix-local");
+            provider.operation().name.as_str().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        [
+            "ix.local.list",
+            "ix.local.refresh",
+            "ix.local.status",
+            "ix.local.up",
+            "ix.local.halt",
+        ]
+    );
+}
+
+#[test]
+#[trace("FR-163-AC-2")]
+fn a_refused_operation_reaches_no_system() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    let fixture = Arc::new(fixture);
+    let many = vec!["suite"; 65];
+    for name in ["ix.local.up", "ix.local.halt"] {
+        for parameters in [
+            json!({}),
+            json!({"services": []}),
+            json!({"services": many}),
+            json!({"services": ["all"]}),
+            json!({"services": ["suite", "--expose"]}),
+            json!({"services": ["-y"]}),
+            json!({"services": ["oci://ghcr.io/agent-ix/charts/suite"]}),
+            json!({"services": ["suite"], "namespace": "Not Valid"}),
+            json!({"services": ["suite"], "namespace": "--yes"}),
+            json!({"services": ["suite"], "from-source": true}),
+        ] {
+            assert_eq!(
+                fixture.operate(name, &parameters, None)?,
+                Err(BrokerFailure::InvalidParameters),
+                "{name} {parameters}"
+            );
+        }
+        assert_eq!(
+            fixture.operate(name, &json!({"services": ["suite"]}), Some("token"))?,
+            Err(BrokerFailure::CapabilityDenied)
+        );
+    }
+    for name in ["ix.local.list", "ix.local.refresh", "ix.local.status"] {
+        assert_eq!(
+            fixture.operate(name, &json!({"config-root": "/other"}), None)?,
+            Err(BrokerFailure::InvalidParameters)
+        );
+        assert_eq!(
+            fixture.operate(name, &json!({}), Some("token"))?,
+            Err(BrokerFailure::CapabilityDenied)
+        );
+    }
+    assert_eq!(fixture.reached(), 0);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-163-AC-3")]
+fn a_granted_module_deploys_and_halts_with_every_outcome() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    let fixture = Arc::new(fixture);
+    let suite = json!({"services": ["suite"]});
+    let row =
+        |name: &str, outcome: &str| json!({"namespace": "apps", "name": name, "outcome": outcome});
+    let exists = || {
+        let state = fixture.api.state();
+        state
+            .get("/api/v1/namespaces/apps/configmaps/first")
+            .is_some()
+    };
+    assert_eq!(
+        fixture.operate("ix.local.up", &suite, None)?,
+        Ok(json!({"complete": true, "releases": [row("suite", "converged")]}))
+    );
+    assert!(exists());
+    assert_eq!(
+        fixture.operate("ix.local.halt", &suite, None)?,
+        Ok(json!({
+            "complete": true,
+            "releases": [row("suite", "removed"), row("first", "absent"), row("second", "absent")],
+        }))
+    );
+    assert!(!exists());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-163-AC-3", "FR-163-AC-5")]
+fn an_incomplete_or_failed_operation_never_looks_complete() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    fixture.registry.archive = umbrella(&[("first", WORKLOAD)])?;
+    let digest = sha256(&manifest(&fixture.registry.archive));
+    *locked(&fixture.registry.charts) = vec![chart("app/suite@1.0.0#apps", &digest)?];
+    fixture.api.state().stalled.insert("first".to_owned());
+    let fixture = Arc::new(fixture);
+    let reply = fixture
+        .operate("ix.local.up", &json!({"services": ["suite"]}), None)?
+        .map_err(|failure| format!("{failure:?}"))?;
+    assert_eq!(reply.get("complete"), Some(&json!(false)), "{reply}");
+    assert_eq!(reply.pointer("/releases/0/name"), Some(&json!("suite")));
+    assert_ne!(
+        reply.pointer("/releases/0/outcome"),
+        Some(&json!("converged"))
+    );
+
+    // A failure without a report has a reason for the operator only.
+    fixture.registry.fail();
+    for (name, parameters) in [
+        ("ix.local.refresh", json!({})),
+        ("ix.local.up", json!({"services": ["missing"]})),
+        ("ix.local.halt", json!({"services": ["missing"]})),
+    ] {
+        assert_eq!(
+            fixture.operate(name, &parameters, None)?,
+            Err(BrokerFailure::OperationFailed),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-163-AC-4")]
+fn a_read_operation_returns_only_its_listed_fields() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["service/alpha@1.0.0#apps"])?;
+    let mut fixture = Arc::new(fixture);
+    assert_eq!(
+        fixture.operate("ix.local.list", &json!({}), None)?,
+        Ok(json!({"deployables": [
+            {"name": "alpha", "role": "service", "version": "1.0.0", "namespace": "apps"},
+        ]}))
+    );
+    cataloged(
+        Arc::get_mut(&mut fixture).ok_or("the fixture is shared")?,
+        &["service/alpha@1.1.0#apps", "app/suite@3.0.0#apps"],
+    )?;
+    let refreshed = fixture
+        .operate("ix.local.refresh", &json!({}), None)?
+        .map_err(|failure| format!("{failure:?}"))?;
+    assert_eq!(refreshed.get("deployables"), Some(&json!(2)));
+    let mut changes = refreshed
+        .get("changes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    changes.sort_by_key(ToString::to_string);
+    assert_eq!(
+        changes,
+        [
+            json!({"name": "alpha", "role": "service", "former": "1.0.0", "current": "1.1.0"}),
+            json!({"name": "suite", "role": "app", "former": null, "current": "3.0.0"}),
+        ]
+    );
+    assert_eq!(
+        fixture.operate("ix.local.status", &json!({}), None)?,
+        Ok(json!({
+            "nodes": [{"name": "example-control-plane", "control_plane": true, "ready": true}],
+            "unhealthy_pods": [
+                {"namespace": "apps", "name": "stuck", "phase": "Pending", "restarts": 2},
+            ],
+        }))
+    );
     Ok(())
 }

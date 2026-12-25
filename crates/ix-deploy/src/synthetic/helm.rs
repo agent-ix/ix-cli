@@ -434,10 +434,19 @@ pub(super) fn upgrade(args: &[&str], kubeconfig: &Path) -> Result<(), Failure> {
             .and_then(Value::as_str)
             .unwrap_or_default()
     );
-    let result = install(&client, release, namespace, &documents, history.last());
+    // Helm compares with the deployed revision, also after a failed upgrade.
+    let previous = history
+        .iter()
+        .rfind(|secret| {
+            secret
+                .pointer("/metadata/labels/status")
+                .is_some_and(|state| state == "deployed")
+        })
+        .or(history.last());
+    let result = install(&client, release, namespace, &documents, previous);
     let state = if result.is_ok() { "deployed" } else { "failed" };
     if result.is_ok()
-        && let Some(last) = history.last()
+        && let Some(last) = previous
     {
         let path = format!(
             "{}/sh.helm.release.v1.{release}.v{}",

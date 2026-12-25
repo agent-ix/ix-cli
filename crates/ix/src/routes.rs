@@ -288,6 +288,9 @@ fn local() -> Command {
             services(),
             flag("from-source"),
             flag("src"),
+            option("namespace")
+                .short('n')
+                .help("Namespace of a service that up --namespace deployed"),
             flag("yes").short('y'),
         ]),
         leaf("init", "Bootstrap the local cluster").args([

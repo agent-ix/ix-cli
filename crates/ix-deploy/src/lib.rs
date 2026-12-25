@@ -40,8 +40,8 @@ pub use image::{
     plan_server,
 };
 pub use live::{
-    DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, LiveOptions,
-    LiveParts, LiveSession,
+    DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, HaltTarget,
+    LiveOptions, LiveParts, LiveSession,
 };
 pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,

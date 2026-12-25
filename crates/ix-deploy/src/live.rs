@@ -24,11 +24,11 @@ use ix_marketplace::ArtifactDigest;
 use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
-pub use halt::{HaltOutcome, HaltReport, HaltRow};
+pub use halt::{HaltOutcome, HaltReport, HaltRow, HaltTarget};
 
 use crate::error::{conflict, unavailable};
 use crate::gate::{self, Admission, Operation, Verdict};
-use crate::kube::{Kube, job_state, object_version};
+use crate::kube::{Kube, content, job_state, object_version};
 use crate::materialize::{self, Credentials};
 use crate::render::Binding;
 use crate::revision::{self, IMAGE_LABEL, INTENT_LABEL, Revision, RevisionState};
@@ -235,37 +235,28 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
         release: &ReleaseKey,
         keys: impl IntoIterator<Item = &'k ObjectKey>,
         recorded_hooks: &BTreeSet<ObjectKey>,
-    ) -> Result<BTreeMap<ObjectKey, ObjectObservation>, DeployError> {
-        let mut observed = BTreeMap::new();
+    ) -> Result<Observed, DeployError> {
+        let mut observed = Observed::default();
         for key in keys {
-            if observed.contains_key(key) {
+            if observed.states.contains_key(key) {
                 continue;
             }
             let state = match self.kube.read(&key.path())? {
                 None => ObjectObservation::Absent,
                 Some(object) => {
-                    let metadata = |group: &str, name: &str| {
-                        object
-                            .pointer(&format!("/metadata/{group}"))
-                            .and_then(|entries| entries.get(name))
-                            .and_then(Value::as_str)
-                    };
-                    let owned = metadata("labels", "app.kubernetes.io/managed-by") == Some("Helm")
-                        && metadata("annotations", "meta.helm.sh/release-name")
-                            == Some(release.name().as_str())
-                        && metadata("annotations", "meta.helm.sh/release-namespace")
-                            == Some(release.namespace().as_str());
                     let hook = recorded_hooks.contains(key)
-                        && metadata("annotations", "helm.sh/hook").is_some();
+                        && metadata(&object, "annotations", "helm.sh/hook").is_some();
+                    observed.contents.insert(key.clone(), content(&object));
                     ObjectObservation::Present {
-                        owner: (owned || hook).then(|| EffectOwner::Release(release.clone())),
+                        owner: (is_owned(release, &object) || hook)
+                            .then(|| EffectOwner::Release(release.clone())),
                         version: object_version(&object)
                             .ok_or_else(|| unavailable("A live object has no version."))?,
                         failed_hook: hook && job_state(&object, "Failed"),
                     }
                 }
             };
-            observed.insert(key.clone(), state);
+            observed.states.insert(key.clone(), state);
         }
         Ok(observed)
     }
@@ -276,7 +267,7 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
         &self,
         release: &DesiredRelease,
         revisions: &[Revision],
-    ) -> Result<(EffectSet, Option<RenderScope>), DeployError> {
+    ) -> Result<Admitted, DeployError> {
         let scope = classified(release)?;
         let previous = match previous(revisions) {
             Some(revision) => Some(recorded(release.key(), revision, RenderMode::Upgrade)?),
@@ -298,8 +289,11 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             .objects()
             .chain(previous.iter().flat_map(RenderScope::objects));
         let observed = self.observe_objects(release.key(), keys, &hooks)?;
-        let effects = plan_helm_effects(release.key(), scope, previous.as_ref(), &observed)?;
-        Ok((effects, previous))
+        Ok(Admitted {
+            effects: plan_helm_effects(release.key(), scope, previous.as_ref(), &observed.states)?,
+            contents: observed.contents,
+            previous,
+        })
     }
 
     fn ensure_namespace(&self, namespace: &Namespace) -> Result<(), DeployError> {
@@ -345,6 +339,40 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
         }
         Ok(true)
     }
+}
+
+/// Objects of one release as the cluster holds them.
+#[derive(Default)]
+struct Observed {
+    states: BTreeMap<ObjectKey, ObjectObservation>,
+    /// Content of each object that exists.
+    contents: BTreeMap<ObjectKey, Value>,
+}
+
+/// Writes that one apply may cause.
+struct Admitted {
+    effects: EffectSet,
+    contents: BTreeMap<ObjectKey, Value>,
+    /// Objects of the revision that the apply replaces.
+    previous: Option<RenderScope>,
+}
+
+/// Value of one label or annotation.
+fn metadata<'v>(object: &'v Value, group: &str, name: &str) -> Option<&'v str> {
+    object
+        .get("metadata")?
+        .get(group)?
+        .get(name)
+        .and_then(Value::as_str)
+}
+
+/// Whether an object carries the marks that Helm gives the objects of this release.
+fn is_owned(release: &ReleaseKey, object: &Value) -> bool {
+    metadata(object, "labels", "app.kubernetes.io/managed-by") == Some("Helm")
+        && metadata(object, "annotations", "meta.helm.sh/release-name")
+            == Some(release.name().as_str())
+        && metadata(object, "annotations", "meta.helm.sh/release-namespace")
+            == Some(release.namespace().as_str())
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -581,7 +609,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
             return Err(conflict("The release changed after its observation."));
         }
         let intent = release.intent()?;
-        let (effects, previous) = self.admit(release, &revisions)?;
+        let admitted = self.admit(release, &revisions)?;
         let mut labels = format!("{INTENT_LABEL}={}", revision::intent_label(intent));
         if let Some(image) = self.images.get(key) {
             labels = format!("{labels},{IMAGE_LABEL}={image}");
@@ -597,8 +625,9 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
             Admission {
                 release: key,
                 scope: classified(release)?,
-                previous: previous.as_ref(),
-                effects,
+                previous: admitted.previous.as_ref(),
+                effects: admitted.effects,
+                contents: admitted.contents,
                 revisions,
                 operation: Operation::Apply { intent },
             },
@@ -657,24 +686,35 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
     }
 }
 
+/// Refuse a release that another chart owns.
+#[implements("FR-110-AC-6", "FR-161-AC-8")]
+fn check_chart(key: &ReleaseKey, chart: &str, last: &Revision) -> Result<(), DeployError> {
+    if last.record.chart() == Some(chart) {
+        Ok(())
+    } else {
+        Err(conflict(format!(
+            "Release {} belongs to another chart.",
+            key.name().as_str()
+        )))
+    }
+}
+
 /// Refuse a release that another chart owns or that a command left unfinished.
 #[implements("FR-110-AC-2", "FR-110-AC-6")]
 fn check_revision(release: &DesiredRelease, revisions: &[Revision]) -> Result<(), DeployError> {
     let Some(last) = revisions.last() else {
         return Ok(());
     };
-    let name = release.key().name().as_str();
-    if last.record.chart() != Some(&*release.chart_name) {
-        return Err(conflict(format!(
-            "Release {name} belongs to another chart."
-        )));
-    }
+    let key = release.key();
+    check_chart(key, &release.chart_name, last)?;
     match last.state {
         RevisionState::Deployed | RevisionState::Failed => Ok(()),
         RevisionState::Pending | RevisionState::Past => Err(DeployError::new(
             DeployErrorCode::Indeterminate,
             format!(
-                "Release {name} has an unfinished revision. Run ix local halt {name} to remove it."
+                "Release {name} has an unfinished revision. Run ix local halt {name} --namespace {} to remove it.",
+                key.namespace(),
+                name = key.name().as_str(),
             ),
         )),
     }

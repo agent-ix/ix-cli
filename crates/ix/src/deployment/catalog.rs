@@ -14,15 +14,15 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_config::ConfigRoots;
 use ix_discovery::{
-    AuthorizedCharts, Chart, ChartCache, ChartChange, ChartDiscovery, ChartPackages, ChartSource,
-    DeployableRole, DiscoveryError, DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization,
-    RegistryCredential, RegistryCredentialLookup,
+    Chart, ChartCache, ChartChange, ChartDiscovery, ChartPackages, ChartSource, DeployableRole,
+    DiscoveryError, DiscoveryErrorCode, DiscoveryMode, GhcrOrganization, RegistryCredential,
+    RegistryCredentialLookup,
 };
 use ix_secrets::{Keyring, SecretValue, SecretsError, Session};
 use ix_trace_rs::implements;
 use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Table};
 
-use super::{invalid, unavailable};
+use super::{Systems, invalid, unavailable};
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use crate::secrets::{GHCR, invocation_session, legacy_ghcr_value};
@@ -150,7 +150,7 @@ fn category(chart: &Chart) -> &str {
     chart.metadata.category.as_deref().unwrap_or(UNCATEGORIZED)
 }
 
-const fn role(role: DeployableRole) -> &'static str {
+pub(super) const fn role(role: DeployableRole) -> &'static str {
     match role {
         DeployableRole::App => "app",
         DeployableRole::Service => "service",
@@ -159,6 +159,7 @@ const fn role(role: DeployableRole) -> &'static str {
 
 #[implements("FR-162-AC-4", "FR-162-AC-6")]
 pub(crate) fn list(
+    systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
@@ -176,25 +177,31 @@ pub(crate) fn list(
     } else {
         DiscoveryMode::CacheFirst
     };
-    let found = discover(args, mode)?;
+    let found = discover(systems, args, mode)?;
     show(&found, &filters, output)
 }
 
 #[implements("FR-162-AC-5")]
 pub(crate) fn refresh(
+    systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    show_changes(&discover(args, DiscoveryMode::Refresh)?, output)
+    show_changes(&discover(systems, args, DiscoveryMode::Refresh)?, output)
 }
 
-fn discover(args: &ArgMatches, mode: DiscoveryMode) -> Result<ChartDiscovery, HostError> {
+/// Read the catalog with the registry token of this invocation.
+pub(super) fn discover(
+    systems: &impl Systems,
+    args: &ArgMatches,
+    mode: DiscoveryMode,
+) -> Result<ChartDiscovery, HostError> {
     let session = invocation_session(args)?;
     let tokens = RegistryTokens {
         session: &session,
         compatible: legacy_ghcr_value,
     };
-    let source = AuthorizedCharts::new(Ghcr::new(&tokens)?);
+    let source = systems.charts(&tokens)?;
     let roots = crate::config::invocation_roots(args)?;
     Ok(Catalog::open(&roots)?.load(&source, mode)?)
 }

@@ -13,19 +13,28 @@ use ix_trace_rs::implements;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{DeployEvent, LiveSession, recorded};
+use super::{DeployEvent, LiveSession, check_chart, is_owned, metadata, recorded};
 use crate::error::{conflict, unavailable};
 use crate::gate::{Admission, Operation};
 use crate::kube::object_version;
-use crate::revision::Revision;
+use crate::revision::{Revision, RevisionState};
 use crate::{
     DeployError, DeployErrorCode, Effect, EffectKind, EffectOwner, ObjectKey, ObjectObservation,
-    ReleaseKey, RenderMode, WritePrecondition, admit_effects,
+    ReleaseKey, RenderMode, RenderScope, WritePrecondition, admit_effects,
 };
 
 const CLAIM_LIMIT: Duration = Duration::from_secs(120);
 const INTERVAL: Duration = Duration::from_millis(500);
 const VOLUMES: &str = "/api/v1/persistentvolumes";
+
+/// One release that a halt selects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HaltTarget {
+    /// Release to remove.
+    pub key: ReleaseKey,
+    /// Name of the chart that the release must record.
+    pub chart: String,
+}
 
 /// Final state of one selected release.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -50,7 +59,7 @@ pub struct HaltRow {
     pub diagnostic: Option<&'static str>,
     /// Sanitized explanation of a failure.
     pub message: Option<String>,
-    /// Recorded objects that belong to another owner and were kept.
+    /// Recorded objects that remain, because of another owner or the policy `keep`.
     pub kept: Vec<ObjectKey>,
 }
 
@@ -87,23 +96,22 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     #[implements("FR-161-AC-1", "FR-161-AC-4")]
     pub fn halt(
         &mut self,
-        releases: &[ReleaseKey],
+        releases: &[HaltTarget],
         delete_claims: bool,
     ) -> Result<HaltReport, DeployError> {
         self.check_helm()?;
         let mut report = HaltReport::default();
-        for key in releases {
+        for target in releases {
             let mut kept = Vec::new();
-            let result = match self.executor.check_cancelled() {
-                Ok(()) => self.uninstall(key, &mut kept),
-                Err(_) => Err(interrupted()),
-            };
+            let result = self
+                .check_interrupted()
+                .and_then(|()| self.uninstall(target, &mut kept));
             let (outcome, error) = match result {
                 Ok(outcome) => (outcome, None),
                 Err(error) => (HaltOutcome::Failed, Some(error)),
             };
             report.releases.push(HaltRow {
-                key: key.clone(),
+                key: target.key.clone(),
                 outcome,
                 diagnostic: error.as_ref().map(|error| error.code().as_str()),
                 message: error.map(|error| error.to_string()),
@@ -119,34 +127,38 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 .collect::<BTreeSet<_>>();
             let namespaces = releases
                 .iter()
-                .map(ReleaseKey::namespace)
+                .map(|target| target.key.namespace())
                 .filter(|namespace| !failed.contains(namespace))
                 .cloned()
                 .collect::<BTreeSet<_>>();
             if let Err(error) = self.release_storage(&namespaces, &mut report) {
                 report.cleanup = Some(error.to_string());
             }
+            for row in &mut report.releases {
+                row.kept.retain(|object| !report.claims.contains(object));
+            }
         }
         Ok(report)
     }
 
-    #[implements("FR-161-AC-3")]
+    #[implements("FR-161-AC-3", "FR-161-AC-8")]
     fn uninstall(
         &mut self,
-        key: &ReleaseKey,
+        HaltTarget { key, chart }: &HaltTarget,
         kept: &mut Vec<ObjectKey>,
     ) -> Result<HaltOutcome, DeployError> {
         let revisions = self.revisions(key)?;
         let Some(last) = revisions.last() else {
             return Ok(HaltOutcome::Absent);
         };
+        check_chart(key, chart, last)?;
         self.progress.event(DeployEvent::Halting(key.clone()));
         let scope = recorded(key, last, RenderMode::Uninstall)?;
         let hooks = recorded_hooks(key, last)?;
         let observed = self.observe_objects(key, scope.objects(), &hooks)?;
         let owner = EffectOwner::Release(key.clone());
         let mut effects = Vec::new();
-        for (object, state) in &observed {
+        for (object, state) in &observed.states {
             let hook = scope.hook(object).is_some();
             let mut effect = Effect {
                 key: object.clone(),
@@ -162,7 +174,12 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 ObjectObservation::Absent => {}
                 ObjectObservation::Present {
                     owner: live_owner, ..
-                } if !hook && live_owner.as_ref() != Some(&owner) => kept.push(object.clone()),
+                } if !hook
+                    && (live_owner.as_ref() != Some(&owner)
+                        || scope.body(object).is_some_and(is_retained)) =>
+                {
+                    kept.push(object.clone());
+                }
                 ObjectObservation::Present {
                     owner: live_owner,
                     version,
@@ -188,6 +205,8 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 }
             }
         }
+        let effects = admit_effects(effects)?;
+        self.remove_former(key, &revisions, &scope, kept)?;
         let args = [
             "uninstall",
             key.name().as_str(),
@@ -202,7 +221,8 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 release: key,
                 scope: &scope,
                 previous: None,
-                effects: admit_effects(effects)?,
+                effects,
+                contents: observed.contents,
                 revisions,
                 operation: Operation::Uninstall,
             },
@@ -218,8 +238,50 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         }
     }
 
+    /// Delete owned objects that only a revision before the last one records.
+    #[implements("FR-161-AC-3")]
+    fn remove_former(
+        &self,
+        key: &ReleaseKey,
+        revisions: &[Revision],
+        last: &RenderScope,
+        kept: &mut Vec<ObjectKey>,
+    ) -> Result<(), DeployError> {
+        let deployed = revisions
+            .iter()
+            .rposition(|revision| revision.state == RevisionState::Deployed)
+            .unwrap_or_default();
+        let mut former = BTreeSet::new();
+        for revision in revisions.iter().skip(deployed) {
+            let scope = recorded(key, revision, RenderMode::Uninstall)?;
+            former.extend(
+                scope
+                    .objects()
+                    .filter(|object| scope.hook(object).is_none() && !last.contains(object))
+                    .cloned(),
+            );
+        }
+        for object in former {
+            self.check_interrupted()?;
+            let path = object.path();
+            let Some(live) = self.kube.read(&path)? else {
+                continue;
+            };
+            if is_owned(key, &live) && !is_retained(&live) {
+                self.kube.remove(&path, &live)?;
+            } else {
+                kept.push(object);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_interrupted(&self) -> Result<(), DeployError> {
+        self.executor.check_cancelled().map_err(|_| interrupted())
+    }
+
     /// Delete the claims of halted namespaces and free the volumes that they used.
-    #[implements("FR-161-AC-5")]
+    #[implements("FR-161-AC-5", "FR-161-AC-9")]
     fn release_storage(
         &self,
         namespaces: &BTreeSet<Namespace>,
@@ -227,6 +289,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     ) -> Result<(), DeployError> {
         let mut deleted = BTreeMap::new();
         for namespace in namespaces {
+            self.check_interrupted()?;
             let prototype =
                 ObjectKey::try_new("v1", "PersistentVolumeClaim", namespace.clone(), "x")?;
             for claim in self.kube.list(&prototype.collection(), None)? {
@@ -237,16 +300,15 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                     .ok_or_else(|| unavailable("A volume claim has no valid name."))?;
                 let version = object_version(&claim)
                     .ok_or_else(|| unavailable("A volume claim has no version."))?;
-                self.kube.delete(&key.path(), &version)?;
+                self.check_interrupted()?;
+                self.kube.remove(&key.path(), &claim)?;
                 deleted.insert(key.clone(), version.uid().to_owned());
                 report.claims.push(key);
             }
         }
         let deadline = self.executor.now() + CLAIM_LIMIT;
         while self.claims_remain(&deleted)? || self.volumes_bound(&deleted)? {
-            if self.executor.check_cancelled().is_err() {
-                return Err(interrupted());
-            }
+            self.check_interrupted()?;
             if self.executor.now() >= deadline {
                 return Err(unavailable("A deleted volume claim is still in use."));
             }
@@ -263,6 +325,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
             else {
                 return Err(conflict("A released volume has no version."));
             };
+            self.check_interrupted()?;
             self.kube.merge(
                 &format!("{VOLUMES}/{name}"),
                 json!({"spec": {"claimRef": null}}),
@@ -297,6 +360,12 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                         .is_some_and(|uid| deleted.values().any(|claim| claim == uid))
             }))
     }
+}
+
+/// Whether the chart asks Helm to keep this object.
+fn is_retained(object: &Value) -> bool {
+    metadata(object, "annotations", "helm.sh/resource-policy")
+        .is_some_and(|policy| policy.trim().eq_ignore_ascii_case("keep"))
 }
 
 fn recorded_hooks(

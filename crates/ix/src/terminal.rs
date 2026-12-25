@@ -54,7 +54,7 @@ impl Terminal {
         TerminalSession::new(writer, self.stderr, format, self.stdin_is_tty)
     }
 
-    #[cfg(test)]
+    /// Plain streams without a terminal, where nobody answers a question.
     pub(crate) fn piped() -> Self {
         let renderer = Renderer::new(
             Capabilities::new(80, false, false, false),

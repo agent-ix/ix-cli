@@ -17,7 +17,7 @@ use ix_cluster::{Cluster, Context, DeploymentGuard, Executor, KubernetesApi};
 use ix_deploy::{
     ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, Outcome, Plan, RenderScope,
 };
-use ix_discovery::{AuthorizedCharts, ChartSource, Ghcr, PublicChartSource};
+use ix_discovery::{ChartSource, PublicChartSource};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use ix_tunnel::Unadmitted;
@@ -26,7 +26,7 @@ use ix_ui::{Completion, FrameStatus};
 use super::catalog::RegistryTokens;
 use super::exposure::{Exposures, Routes, TunnelRoutes};
 use super::progress::{Console, Credentials, Events};
-use super::{Inputs, Selected, connect, unavailable};
+use super::{Inputs, Selected, Systems, unavailable};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
@@ -55,18 +55,15 @@ pub(super) fn options(watchers: NonZeroUsize) -> Result<LiveOptions, HostError> 
     })
 }
 
-/// Open the Kubernetes API of a verified context with its inline authority.
-pub(super) fn open_api(context: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> {
-    Ok(Box::new(context.api()?))
-}
-
+/// Deploy the selection and return the exit status with one report for each release.
 #[implements("FR-162-AC-6", "FR-162-AC-7")]
 pub(super) fn run(
+    systems: &impl Systems,
     inputs: &Inputs,
     selected: &Selected<'_>,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
+) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let request = Request {
         certificates: certificate_timeout()?,
         options: options(inputs.watchers)?,
@@ -78,12 +75,12 @@ pub(super) fn run(
         session: &session,
         compatible: legacy_ghcr_value,
     };
-    let charts = AuthorizedCharts::new(Ghcr::new(&tokens)?);
-    connect(|executor, cluster| {
+    let charts = systems.charts(&tokens)?;
+    systems.on_cluster(|executor, cluster| {
         let providers = Providers {
             executor,
             cluster,
-            api: &open_api,
+            api: &|context| systems.api(context),
             environment: &process_env,
             token: &|| {
                 tokens.token().map_err(|error| {
@@ -131,7 +128,7 @@ pub(super) fn deploy<E: Executor + Sync>(
     charts: &(impl ChartSource + PublicChartSource),
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
+) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
     let plan = if selected.from_source {
@@ -194,13 +191,14 @@ pub(super) fn deploy<E: Executor + Sync>(
         }
     }
     write_output(output.stdout, text.as_bytes())?;
-    Ok(if complete {
+    let exit = if complete {
         ExitCode::SUCCESS
     } else if executor.check_cancelled().is_err() {
         ExitCode::from(130)
     } else {
         ExitCode::from(1)
-    })
+    };
+    Ok((exit, reports))
 }
 
 fn warn(
