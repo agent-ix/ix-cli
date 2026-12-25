@@ -8,7 +8,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
@@ -814,20 +813,20 @@ impl<E: Executor> Cluster<'_, E> {
     #[implements("FR-068-AC-4")]
     pub(crate) fn wait_api(&self, context: &Context) -> Result<bool, Error> {
         crate::readiness::verify_auth(&context.user)?;
-        let deadline = Instant::now() + API_LIMIT;
-        while let Some(remaining) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|time| !time.is_zero())
-        {
-            let tick = Instant::now();
+        let deadline = self.executor.now() + API_LIMIT;
+        while let Some(remaining) = time_left(self.executor, deadline) {
+            let tick = self.executor.now();
             if self
                 .executor
                 .connect_api(context.endpoint, remaining.min(API_INTERVAL))?
                 == ApiConnection::Connected
             {
-                let remaining = deadline.checked_duration_since(Instant::now())
-                    .filter(|time| !time.is_zero())
-                    .ok_or_else(|| Error::new(ErrorCode::Timeout, "The Kubernetes readiness response was unavailable within its deadline."))?;
+                let remaining = time_left(self.executor, deadline).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Timeout,
+                        "The Kubernetes readiness response was unavailable within its deadline.",
+                    )
+                })?;
                 if self
                     .executor
                     .api_readiness(context, remaining.min(API_INTERVAL))?
@@ -1010,10 +1009,17 @@ fn lock_error() -> Error {
     )
 }
 
+/// Nonzero time before the deadline on the executor's clock.
+pub(crate) fn time_left(executor: &impl Executor, deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(executor.now())
+        .filter(|time| !time.is_zero())
+}
+
 pub(crate) fn nap(executor: &impl Executor, until: Instant) -> Result<(), Error> {
-    while let Some(wait) = until.checked_duration_since(Instant::now()) {
+    while let Some(wait) = time_left(executor, until) {
         executor.check_cancelled()?;
-        thread::sleep(wait.min(Duration::from_millis(50)));
+        executor.pause(wait.min(Duration::from_millis(50)));
     }
     Ok(())
 }

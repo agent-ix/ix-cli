@@ -31,6 +31,10 @@ Planning validates source paths, dependencies, site values, tag filters, namespa
 | FR-054-AC-2 | Plan, diff and dry-run show deterministic actions. Invalid site values, dependency cycles or missing offline artifacts result in zero mutating calls. Explicit namespace, tag and values inputs take precedence at the documented stage. A stale or wrong-scope marketplace contribution fails before credential lookup or Helm mutation. | bdd-spec-by-example |
 | FR-054-AC-3 | An image umbrella uses one Helm install, scoped registry and chart credentials, and per-workload readiness. Source mode preserves its refresh/restart behavior. A failed service reports partial results under the baseline policy and retry reuses successful releases. | fault-injection |
 | FR-054-AC-4 | `up`, `down` and `list` produce the same results and effects as their canonical routes. Halt-all removes the selected releases without deleting the cluster. Refresh surfaces the changed set. | bdd-spec-by-example |
+| FR-054-AC-5 | Native `ix local init` composes the admitted profile mounts and the deployment provider with the [bootstrap controller](./FR-066-cluster-infrastructure-bootstrap.md). Fresh init deploys the default service profile under exact release keys into the namespaces selected by chart annotations and prints the DNS guidance for the observed node address. Invalid selected site values cause zero release writes. After one healthy release and one failed release, retry retains the healthy release and completes the failed release before the identity stage. | fault-injection |
+| FR-054-AC-6 | Native `ix local init --reconfigure-credentials` with a writable backend prompts once through masked input despite an existing environment or backend value and stores the replacement. Nested deployment receives the new secret reference. Process arguments, progress rows and diagnostics contain zero secret material. | bdd-spec-by-example |
+
+[AGE-2351](https://linear.app/agent-ix/issue/AGE-2351) owns FR-054-AC-5 and FR-054-AC-6. Until that composition is present, `ix local init` keeps the typed refusal in [FR-066-AC-7](./FR-066-cluster-infrastructure-bootstrap.md).
 
 ## Dependencies
 

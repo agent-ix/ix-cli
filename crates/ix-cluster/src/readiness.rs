@@ -330,6 +330,8 @@ mod tests {
                 Err(error) => return Err(error),
             }
         };
+        // Darwin's accepted sockets inherit the listener's nonblocking mode.
+        socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
         let server = ServerConnection::new(config).map_err(io::Error::other)?;

@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::bootstrap_images::Workloads;
 use crate::certificates::{INGRESS, WILDCARD, desired_sans};
-use crate::cluster::{Instance, PROVIDER_LIMIT, argv, malformed, nap};
+use crate::cluster::{Instance, PROVIDER_LIMIT, argv, malformed, nap, time_left};
 use crate::{
     Cluster, Context, Error, ErrorCode, Executor, MemberOutcome, Power, Program, Target, health,
 };
@@ -430,7 +430,7 @@ impl<E: Executor> Cluster<'_, E> {
                 config.certificate_timeout,
             ]
             .iter()
-            .any(|timeout| timeout.is_zero() || Instant::now().checked_add(*timeout).is_none())
+            .any(|timeout| timeout.is_zero() || self.executor.now().checked_add(*timeout).is_none())
             {
                 return Err(Error::new(
                     ErrorCode::Invalid,
@@ -854,8 +854,8 @@ impl<E: Executor> Cluster<'_, E> {
             "ingress-nginx",
             timeout,
         )?;
-        let deadline = Instant::now() + timeout;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let deadline = self.executor.now() + timeout;
+        while let Some(remaining) = time_left(self.executor, deadline) {
             match self.kube(
                 context,
                 &argv(["apply", "--dry-run=server", "-f", "-"]),
@@ -866,7 +866,7 @@ impl<E: Executor> Cluster<'_, E> {
                 Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
                 _ => nap(
                     self.executor,
-                    deadline.min(Instant::now() + Duration::from_secs(2)),
+                    deadline.min(self.executor.now() + Duration::from_secs(2)),
                 )?,
             }
         }

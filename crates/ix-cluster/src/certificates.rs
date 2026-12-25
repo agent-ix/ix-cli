@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
-use crate::cluster::{PROVIDER_LIMIT, argv, dns_label, malformed, nap};
+use crate::cluster::{PROVIDER_LIMIT, argv, dns_label, malformed, nap, time_left};
 use crate::{Cluster, Context, Error, ErrorCode, Executor};
 
 #[derive(Clone, Copy)]
@@ -65,7 +65,7 @@ impl<E: Executor> Cluster<'_, E> {
         timeout: Duration,
     ) -> Result<CertificateReport, Error> {
         let sans = desired_sans(hosts)?;
-        certificate_deadline(timeout)?;
+        certificate_deadline(self.executor, timeout)?;
         let _lease = self.lease()?;
         self.existing()?;
         let context = self.context()?;
@@ -121,13 +121,13 @@ impl<E: Executor> Cluster<'_, E> {
         sans: &BTreeSet<String>,
         timeout: Duration,
     ) -> Result<BTreeSet<String>, Error> {
-        let deadline = certificate_deadline(timeout)?;
+        let deadline = certificate_deadline(self.executor, timeout)?;
         let mut pending = LEAVES.iter().map(|leaf| leaf.name).collect::<Vec<_>>();
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        while let Some(remaining) = time_left(self.executor, deadline) {
             let mut current_pending = Vec::new();
             let mut ingress = None;
             for leaf in LEAVES {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                let Some(remaining) = time_left(self.executor, deadline) else {
                     break;
                 };
                 match self.observe_leaf(context, leaf, sans, remaining.min(PROVIDER_LIMIT)) {
@@ -153,7 +153,7 @@ impl<E: Executor> Cluster<'_, E> {
             }
             nap(
                 self.executor,
-                deadline.min(Instant::now() + remaining.min(Duration::from_secs(5))),
+                deadline.min(self.executor.now() + remaining.min(Duration::from_secs(5))),
             )?;
         }
         Err(Error::new(
@@ -211,7 +211,7 @@ impl<E: Executor> Cluster<'_, E> {
         desired: &BTreeSet<String>,
         timeout: Duration,
     ) -> Result<Option<BTreeSet<String>>, Error> {
-        let started = Instant::now();
+        let started = self.executor.now();
         let Some(certificate) = self.managed_resource(context, leaf, timeout)? else {
             return Ok(None);
         };
@@ -219,7 +219,7 @@ impl<E: Executor> Cluster<'_, E> {
             return Ok(None);
         }
         let remaining = timeout
-            .checked_sub(started.elapsed())
+            .checked_sub(self.executor.now().saturating_duration_since(started))
             .ok_or_else(|| Error::new(ErrorCode::Timeout, "Certificate observation timed out."))?;
         let result = self.kube(
             context,
@@ -244,8 +244,9 @@ impl<E: Executor> Cluster<'_, E> {
     }
 }
 
-fn certificate_deadline(timeout: Duration) -> Result<Instant, Error> {
-    Instant::now()
+fn certificate_deadline(executor: &impl Executor, timeout: Duration) -> Result<Instant, Error> {
+    executor
+        .now()
         .checked_add(timeout)
         .filter(|_| !timeout.is_zero())
         .ok_or_else(|| {

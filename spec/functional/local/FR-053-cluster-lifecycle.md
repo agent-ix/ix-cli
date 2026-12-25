@@ -35,13 +35,24 @@ The [cluster authority contract](./FR-065-cluster-target-authority.md) governs e
 | `ix local cluster refresh-cert` | [Managed leaf certificate reconciliation](./FR-070-cluster-certificate-refresh.md) |
 | `ix local cluster status`, `ix local status` | [Read-only cluster health](./FR-071-cluster-health-observation.md) |
 
+The lifecycle controller reaches credentials, deployment, identity and tunnels through injected providers. Each provider owner composes its implementation into the native route and carries the acceptance criteria for that composition.
+
+| Native composition | Owning criteria | Ticket |
+|---|---|---|
+| Profile mounts, credential session and default releases behind `ix local init` | [FR-054-AC-5, FR-054-AC-6](./FR-054-deployment-planning-and-recovery.md) | [AGE-2351](https://linear.app/agent-ix/issue/AGE-2351) |
+| Dedicated identity deployment and administrator seed behind `ix local init` | [FR-055-AC-6](./FR-055-identity-and-tunnel-reconciliation.md) | [AGE-2353](https://linear.app/agent-ix/issue/AGE-2353) |
+| Tunnel reconciliation behind `ix local cluster start` | [FR-055-AC-7](./FR-055-identity-and-tunnel-reconciliation.md) | [AGE-2354](https://linear.app/agent-ix/issue/AGE-2354) |
+| Live two-cluster evidence for every route | [IT-003](../../integration/IT-003-local-environment-lifecycle.md) | [AGE-2360](https://linear.app/agent-ix/issue/AGE-2360) |
+
+While a required init provider is absent from the installation, `ix local init` SHALL refuse with a typed unavailable result before cluster effects. While the tunnel provider is absent, an enabled automatic start SHALL report a typed unavailable warning and keep the successful start result.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-053-AC-1 | Fresh init uses the selected mount and default service profile, including chart namespace selection. Retry after a post-create failure reuses the observed cluster instance and completes the missing infrastructure and release stages. | fault-injection |
-| FR-053-AC-2 | A permitted forced credential reconfiguration binds a fresh credential for init. Include and exclude filters select the normal release set. The administrator seed runs only after the selected dedicated identity stage is healthy. | bdd-spec-by-example |
-| FR-053-AC-3 | Stop/start preserves data in the verified target even with an unrelated current kube context. Both status routes and certificate refresh operate on that same target. An optional tunnel auto-start failure leaves successful start status intact. | bdd-spec-by-example |
+| FR-053-AC-1 | With injected providers, fresh init uses the selected mount and enters the release stage after infrastructure completes. Retry after a post-create failure reuses the observed cluster instance and completes the missing infrastructure and release stages. | fault-injection |
+| FR-053-AC-2 | With injected providers, a permitted forced credential reconfiguration binds one fresh credential for init. Include and exclude filters select the normal release set. The administrator seed runs only after the selected dedicated identity stage is healthy. | bdd-spec-by-example |
+| FR-053-AC-3 | With an unrelated current kube context, stop/start keeps the member identities of the verified target and issues only power changes to them. The status controller and certificate refresh operate on that same target. An optional tunnel auto-start failure leaves successful start status intact. | bdd-spec-by-example |
 | FR-053-AC-4 | Decline, cluster-name mismatch and failed provider inventory make zero delete calls. An explicit bypass acts only on the selected kind cluster. Repeated teardown of a proven absent cluster succeeds without deletion. | bdd-spec-by-example |
 
 ## Dependencies

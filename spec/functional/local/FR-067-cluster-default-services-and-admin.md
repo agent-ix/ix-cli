@@ -52,11 +52,13 @@ The controller SHALL report completed, failed, skipped and interrupted stages th
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-067-AC-1 | Selection of tagged apps with a duplicate extra, chart annotation and skipped app preserves registry then configured-extra order, filters by the supplied tags and dispatches exact release keys. An unknown extra or invalid selected site values causes zero release writes. | Test |
-| FR-067-AC-2 | With a writable backend the forced credential flag prompts once despite an existing environment/backend value. Downstream steps receive the new secret reference and diagnostics contain zero secret material. Cancellation, unavailable protected input or a shared legacy age backend causes zero cluster mutations. | Test |
-| FR-067-AC-3 | Even when filters select `auth` with `--skip-auth`, only its normal default deploy runs and in-pod seed is never called. Without the flag and with an empty default set, dedicated deployment runs once, seed runs only after health, and the scoped handoff is printed. | Test |
-| FR-067-AC-4 | After one healthy release and one failed release, retry retains the healthy release and completes the failed release before auth. After identity commits but Secret publication fails, the result reports recovery and a retry does not implicitly reset the administrator. | Test |
+| FR-067-AC-1 | Selection of tagged apps with a duplicate extra and skipped app preserves registry then configured-extra order and filters by the supplied tags. An unknown extra is refused, and a deployment preflight refusal causes zero cluster and release writes. | Test |
+| FR-067-AC-2 | The controller requests the credential once per invocation with the forced flag and passes the returned reference to deployment preflight. Cancellation, unavailable protected input or a shared legacy age backend causes zero cluster mutations. | Test |
+| FR-067-AC-3 | Even when filters select `auth` with `--skip-auth`, only its normal default deploy runs and in-pod seed is never called. Without the flag and with an empty default set, dedicated deployment runs once, seed runs only after health, and the result requests the scoped handoff. | Test |
+| FR-067-AC-4 | A failed release stage stops init before the identity stage, and retry reconciles the release stage again before identity. A failed administrator seed reports the administrator stage as failed with the provider's recovery diagnostic, and retry reconciles identity before the seed stage. | Test |
 
 ## Dependencies
+
+[FR-054-AC-5 and FR-054-AC-6](./FR-054-deployment-planning-and-recovery.md) own release retention, namespace annotations, site values and credential provisioning in the composed route. [FR-055-AC-6](./FR-055-identity-and-tunnel-reconciliation.md) owns the identity seed, its Secret publication recovery and the printed handoff.
 
 The npm behavior comes from `apps/ix/src/commands/local/init.ts`, `commands/cluster-up.ts`, `credentials.tsx` and `commands/auth-init.tsx`. The npm flag for credential reconfiguration reaches an unused parameter and normal credential lookup runs after infrastructure setup. Rust honors the documented flag and checks the prerequisites before cluster mutation. [The identity namespace contract](./auth.md) owns the in-pod seed protocol, Secret custody and recovery operation.
