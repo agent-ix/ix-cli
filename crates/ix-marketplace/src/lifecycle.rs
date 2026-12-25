@@ -8,6 +8,7 @@ mod artifact;
 mod authority;
 mod candidate;
 mod catalog;
+mod deployment;
 mod engine;
 mod inputs;
 mod installed;
@@ -22,9 +23,12 @@ pub use authority::{
 };
 pub use candidate::{ModuleCandidate, ModulePackage};
 pub use catalog::CatalogArtifacts;
+pub use deployment::{
+    DEPLOYMENT_FILE, DeploymentDefinition, MAX_DEPLOYMENT_INPUT_BYTES, ServerChart,
+};
 pub use engine::{
-    ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, ReceiptAction,
-    ReceiptApproval, ReceiptEffect, ReceiptLease, ReceiptPlan, ScopePlan,
+    ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, MemberBinding,
+    ReceiptAction, ReceiptApproval, ReceiptEffect, ReceiptLease, ReceiptPlan, ScopePlan,
 };
 pub use inputs::{ModuleSecrets, NoModuleSecrets, module_config_file};
 pub use installed::{InstalledModules, ModuleHost};

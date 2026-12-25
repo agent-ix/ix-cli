@@ -25,14 +25,19 @@ use clap::ArgMatches;
 use ix_cluster::{Cluster, Context, Executor, KubernetesApi, SystemExecutor, Target};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
-    Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, Plan, Preview,
-    PreviewMode, ReleaseName, SourceOptions, SourceRequest, plan_image, plan_source, read_values,
+    Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, ModuleServers, Plan,
+    Preview, PreviewMode, ReleaseName, SourceOptions, SourceRequest, Values, plan_image,
+    plan_source, read_values,
 };
 use ix_discovery::{
     AuthorizedCharts, Chart, ChartRepository, ChartSource, ChartTag, DeployableRole,
     DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization, Namespace, PublicChartSource,
     RegistryCredentialLookup, StoredChart,
 };
+use ix_marketplace::lifecycle::{
+    ArtifactLimits, AuthorityStore, CanonicalAdmission, Installer, LocalArtifacts,
+};
+use ix_marketplace::{ContributionKey, ContributionKind, ModuleId};
 use ix_trace_rs::implements;
 
 pub(crate) use catalog::{list, refresh};
@@ -51,6 +56,8 @@ use catalog::{Catalog, OfflineCharts};
 )]
 struct Selected<'a> {
     names: Vec<String>,
+    /// Installed profile or bundle in place of names.
+    module: Option<(ModuleId, ContributionKey)>,
     from_source: bool,
     namespace: Option<Namespace>,
     tags: Tags,
@@ -66,6 +73,7 @@ impl<'a> Selected<'a> {
     fn named(args: &ArgMatches) -> Result<Self, DeployError> {
         Ok(Self {
             names: collected(args, "services"),
+            module: None,
             from_source: args.get_flag("from-source") || args.get_flag("src"),
             namespace: args
                 .get_one::<String>("namespace")
@@ -83,8 +91,9 @@ impl<'a> Selected<'a> {
         })
     }
 
-    fn deployment(args: &'a ArgMatches) -> Result<Self, DeployError> {
+    fn deployment(args: &'a ArgMatches) -> Result<Self, HostError> {
         Ok(Self {
+            module: module_selection(args)?,
             tags: Tags {
                 include: collected(args, "include-tag"),
                 exclude: collected(args, "exclude-tag"),
@@ -98,6 +107,14 @@ impl<'a> Selected<'a> {
         })
     }
 
+    /// The selection as the operator wrote it.
+    fn title(&self) -> String {
+        self.module.as_ref().map_or_else(
+            || self.names.join(", "),
+            |(module, contribution)| format!("{module}:{}", contribution.name.as_str()),
+        )
+    }
+
     /// Whether no name restricts the selection.
     #[implements("FR-161-AC-1")]
     fn is_complete(&self) -> Result<bool, DeployError> {
@@ -105,7 +122,7 @@ impl<'a> Selected<'a> {
         if all && self.names.iter().any(|name| name != "all") {
             return Err(halt::mixed());
         }
-        Ok(all || self.names.is_empty())
+        Ok(self.module.is_none() && (all || self.names.is_empty()))
     }
 }
 
@@ -193,7 +210,12 @@ pub(crate) fn run(
     };
     systems.on_cluster(|executor, cluster| {
         let bound = cluster.deployment_context()?;
-        let plan = if selected.from_source {
+        let plan = if let Some(module) = &selected.module {
+            let cluster = bound.identity().to_string();
+            with_installer(args, &inputs.roots, |installer| {
+                inputs.module_plan(&selected, cluster, module, installer)
+            })?
+        } else if selected.from_source {
             inputs.source_plan(&selected, bound.identity().to_string())?
         } else {
             // A preview has no authority to read the operator's registry credential.
@@ -380,6 +402,38 @@ impl Inputs {
         self.plan_images(&catalog, &charts, selected, cluster, registry)
     }
 
+    /// Plan the servers of an installed profile or bundle from its pinned receipts.
+    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
+    fn module_plan(
+        &self,
+        selected: &Selected<'_>,
+        cluster: String,
+        (module, contribution): &(ModuleId, ContributionKey),
+        installer: &Installer<'_, CanonicalAdmission>,
+    ) -> Result<Plan, HostError> {
+        let servers = ModuleServers::select(installer, module, contribution)?;
+        let mut sites = BTreeMap::new();
+        for name in servers.names() {
+            if let Some(site) = site_values(&self.roots, name)? {
+                sites.insert(name.clone(), site);
+            }
+        }
+        Ok(servers.plan(
+            installer,
+            cluster,
+            &sites,
+            &|metadata| selected.tags.matches(&metadata.tags),
+            &ImageOptions {
+                namespace: selected.namespace.clone(),
+                image_tag: selected.image_tag,
+                settings: &self.settings,
+                auth_audience: self.auth_audience.as_deref(),
+                excluded_children: &BTreeSet::new(),
+                advertised_versions: &BTreeMap::new(),
+            },
+        )?)
+    }
+
     /// Select, acquire and plan image charts. Remote reads need `registry`.
     #[implements("FR-107-AC-2", "FR-107-AC-3", "FR-108-AC-2", "FR-114-AC-1")]
     fn plan_images(
@@ -402,12 +456,7 @@ impl Inputs {
                 Selection::Public(_, repository) => repository.name(),
                 Selection::Cataloged(chart) => chart.pin.repository.name(),
             };
-            let path = self
-                .roots
-                .user()
-                .join("values.d")
-                .join(format!("{}.yaml", ReleaseName::try_new(release)?.as_str()));
-            let site = read_values(&path)?.map(|values| (path, values));
+            let site = site_values(&self.roots, &ReleaseName::try_new(release)?)?;
             selections.push((selection, site));
         }
         let mut stored = Vec::new();
@@ -457,6 +506,27 @@ impl Inputs {
     }
 }
 
+/// Run work with the lifecycle of the scope that the invocation selects.
+fn with_installer<T>(
+    args: &ArgMatches,
+    roots: &ConfigRoots,
+    work: impl FnOnce(&Installer<'_, CanonicalAdmission>) -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    let scope = crate::lifecycle::installed_scope(args, roots)?;
+    let artifacts = LocalArtifacts::new(&[]);
+    let authority = AuthorityStore::new(&scope);
+    let admission = crate::installed::admission()?;
+    let reservations = crate::routes::reserved_roots();
+    work(&Installer::new(
+        scope,
+        &artifacts,
+        &authority,
+        Some(&admission),
+        &reservations,
+        ArtifactLimits::default(),
+    )?)
+}
+
 /// Cataloged charts. A selection of explicit repositories needs none.
 fn catalog_charts(
     catalog: &Catalog,
@@ -490,6 +560,36 @@ fn cataloged<'c>(charts: &'c [Chart], name: &str) -> Result<&'c Chart, DeployErr
             "A chart selection is missing or ambiguous in the catalog. ix local list shows it.",
         )),
     }
+}
+
+/// Read the explicit profile or bundle option.
+#[implements("FR-181-AC-4")]
+fn module_selection(args: &ArgMatches) -> Result<Option<(ModuleId, ContributionKey)>, HostError> {
+    for (option, kind) in [
+        ("profile", ContributionKind::Profile),
+        ("bundle", ContributionKind::Bundle),
+    ] {
+        if let Some(selector) = args.get_one::<String>(option) {
+            return ContributionKey::qualified(kind, selector).map(Some).ok_or(
+                HostError::InvalidInvocation(
+                    "A profile or bundle is written as `<publisher>/<module>:<name>`.",
+                ),
+            );
+        }
+    }
+    Ok(None)
+}
+
+/// Read the operator's optional values for one release.
+fn site_values(
+    roots: &ConfigRoots,
+    name: &ReleaseName,
+) -> Result<Option<(PathBuf, Values)>, DeployError> {
+    let path = roots
+        .user()
+        .join("values.d")
+        .join(format!("{}.yaml", name.as_str()));
+    Ok(read_values(&path)?.map(|values| (path, values)))
 }
 
 fn collected(args: &ArgMatches, name: &str) -> Vec<String> {

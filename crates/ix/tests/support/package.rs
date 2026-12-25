@@ -32,6 +32,10 @@ pub(crate) fn source(directory: &Path) -> Result<CatalogSource, serde_json::Erro
     }))
 }
 
+#[allow(
+    dead_code,
+    reason = "the deployment tests publish modules without a program"
+)]
 /// Package `executable` as `bin/demo` and release it for this platform.
 pub(crate) fn publish(
     directory: &Path,
@@ -39,17 +43,30 @@ pub(crate) fn publish(
     manifest: &str,
     dependencies: &[&str],
 ) -> Result<Published, Box<dyn Error>> {
-    let mut archive = tar::Builder::new(Vec::new());
     let program = fs::read(executable).map_err(|error| {
         format!(
             "run `cargo test -p ix` without a test name to build {}: {error}",
             executable.display()
         )
     })?;
-    for (path, bytes, mode) in [
-        (MANIFEST_FILE, manifest.as_bytes(), 0o400),
-        ("bin/demo", &program, 0o500),
-    ] {
+    publish_files(
+        directory,
+        manifest,
+        &[("bin/demo", &program, 0o500)],
+        dependencies,
+    )
+}
+
+/// Package `files` with their modes next to the manifest and release them.
+pub(crate) fn publish_files(
+    directory: &Path,
+    manifest: &str,
+    files: &[(&str, &[u8], u32)],
+    dependencies: &[&str],
+) -> Result<Published, Box<dyn Error>> {
+    let mut archive = tar::Builder::new(Vec::new());
+    let manifest_file = [(MANIFEST_FILE, manifest.as_bytes(), 0o400)];
+    for &(path, bytes, mode) in manifest_file.iter().chain(files) {
         let mut header = tar::Header::new_ustar();
         header.set_size(bytes.len().try_into()?);
         header.set_mode(mode);

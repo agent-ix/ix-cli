@@ -12,6 +12,7 @@ use ix_discovery::{
     ActivatedServerProvider, ActiveServer, Chart, ChartPin, ChartRepository, ChartTag,
     DeployableRole, DeploymentMetadata, DiscoveryError, GhcrOrganization, pin_active_server,
 };
+use ix_marketplace::lifecycle::{ContributionBinding, LifecycleCode, LifecycleError, ReceiptLease};
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogError, CatalogSourceId, ContributionOffer,
     ContributionRef, InstallScope, MetadataOrigin, TargetPlatform,
@@ -508,6 +509,17 @@ impl Drop for Lease {
     }
 }
 
+struct NoReceipts;
+
+impl ModuleReceipts for NoReceipts {
+    fn lease(&self, _: &ContributionBinding) -> Result<ReceiptLease<'_>, LifecycleError> {
+        Err(LifecycleError::new(
+            LifecycleCode::ActivationStale,
+            "The fixture has no receipts.",
+        ))
+    }
+}
+
 struct Activation {
     artifact: ArtifactIdentity,
     released: Rc<Cell<bool>>,
@@ -532,7 +544,7 @@ impl ActivatedServerProvider for Activation {
 }
 
 #[test]
-#[trace("FR-105-AC-1")]
+#[trace("FR-105-AC-1", "FR-181-AC-5")]
 fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Test {
     let root = TempDir::new()?;
     let bytes = archive(&[("server/Chart.yaml", b"name: server\n")])?;
@@ -572,6 +584,7 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
                 ServerPackage {
                     server,
                     chart,
+                    defaults: None,
                     site: None,
                 },
                 options,
@@ -593,6 +606,11 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
         .authority::<ix_discovery::PinnedServer<Lease>>()
         .ok_or_else(|| io::Error::other("the exact handoff was dropped"))?;
     assert!(!handoff.lease().0.get());
+    // A handoff without receipt bindings cannot start an operation.
+    assert!(matches!(
+        plan.authorize(&NoReceipts),
+        Err(ModulePlanError::Deployment(error)) if error.code() == DeployErrorCode::Unavailable
+    ));
     let plan = bind(plan, &deployment("server", "server"))?;
     assert!(!released.get(), "a bound plan still holds the lease");
     drop(plan);
@@ -612,6 +630,226 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
     ] {
         assert_eq!(code(attempt(chart)?), Some(expected));
         assert!(released.get(), "a refused server releases its lease");
+    }
+    Ok(())
+}
+
+/// One anchored list that `count` aliases repeat.
+fn aliases(items: usize, count: usize) -> String {
+    format!(
+        "base: &base [{}]\nlist: [{}]\n",
+        vec!["x"; items].join(","),
+        vec!["*base"; count].join(",")
+    )
+}
+
+#[test]
+#[trace("FR-181-AC-3")]
+fn values_expand_aliases_only_within_the_limit() {
+    assert!(Values::parse(aliases(10, 10).as_bytes()).is_ok());
+    assert!(Values::parse(b"tagged: !custom {key: [1, 2.5, true, null, text]}\n").is_ok());
+    let text = format!(
+        "base: &base {}\nlist: [{}]\n",
+        "x".repeat(1024 * 1024),
+        ["*base"; 16].join(",")
+    );
+    for refused in [aliases(1_000, 1_000), text] {
+        assert_eq!(
+            code(Values::parse(refused.as_bytes())),
+            Some(DeployErrorCode::Invalid)
+        );
+    }
+}
+
+/// One rendered object for each way in which a chart can name the managed registry Secret.
+fn registry_references() -> Vec<(&'static str, String)> {
+    let workload = |pod: &str| {
+        object(
+            "server",
+            "apps/v1",
+            "Deployment",
+            "server",
+            &format!("spec:\n  template:\n    spec: {pod}\n"),
+        )
+    };
+    let container = |fields: &str| {
+        workload(&format!(
+            "{{containers: [{{name: main, image: docker.io/demo:1, {fields}}}]}}"
+        ))
+    };
+    vec![
+        (
+            "service account",
+            object(
+                "server",
+                "v1",
+                "ServiceAccount",
+                "server",
+                "imagePullSecrets: [{name: ghcr-creds}]\n",
+            ),
+        ),
+        (
+            "pull from GHCR",
+            workload(
+                "{imagePullSecrets: [{name: ghcr-creds}], containers: [{image: ghcr.io/demo:1}]}",
+            ),
+        ),
+        (
+            "pull from another registry",
+            workload(
+                "{imagePullSecrets: [{name: ghcr-creds}], containers: [{image: docker.io/demo:1}]}",
+            ),
+        ),
+        (
+            "volume",
+            workload("{volumes: [{name: login, secret: {secretName: ghcr-creds}}]}"),
+        ),
+        (
+            "projected volume",
+            workload(
+                "{volumes: [{name: login, projected: {sources: [{secret: {name: ghcr-creds}}]}}]}",
+            ),
+        ),
+        (
+            "secretKeyRef",
+            container(
+                "env: [{name: LOGIN, valueFrom: {secretKeyRef: {name: ghcr-creds, key: .dockerconfigjson}}}]",
+            ),
+        ),
+        (
+            "envFrom",
+            container("envFrom: [{secretRef: {name: ghcr-creds}}]"),
+        ),
+        (
+            "scheduled job",
+            object(
+                "server",
+                "batch/v1",
+                "CronJob",
+                "server",
+                "spec: {jobTemplate: {spec: {template: {spec: {volumes: [{name: login, secret: {secretName: ghcr-creds}}]}}}}}\n",
+            ),
+        ),
+        (
+            "ingress",
+            object(
+                "server",
+                "networking.k8s.io/v1",
+                "Ingress",
+                "server",
+                "spec: {tls: [{secretName: ghcr-creds}]}\n",
+            ),
+        ),
+        (
+            "object name",
+            object("server", "v1", "Secret", "ghcr-creds", ""),
+        ),
+        (
+            "inactive hook Pod",
+            object(
+                "server",
+                "v1",
+                "Pod",
+                "server",
+                "  annotations: {helm.sh/hook: test}\nspec: {volumes: [{name: login, secret: {secretName: ghcr-creds}}]}\n",
+            ),
+        ),
+    ]
+}
+
+#[test]
+#[trace("FR-181-AC-7", "FR-181-AC-3")]
+fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> Test {
+    let root = TempDir::new()?;
+    let path = root.path().join("server.tgz");
+    let contribution: ContributionRef = serde_json::from_value(serde_json::json!({
+        "module": "fixture/module", "kind": "server", "name": "server",
+    }))?;
+    let artifact = ArtifactIdentity {
+        source: CatalogSourceId::try_new("primary")?,
+        module: contribution.module.clone(),
+        version: "1.2.3".parse()?,
+        platform: TargetPlatform::try_new("linux/x86_64")?,
+        digest: sha256(b"module artifact")?,
+    };
+    let settings = BTreeMap::new();
+    let attempt = |files: &[(&str, &[u8])]| -> Result<_, Box<dyn std::error::Error>> {
+        let bytes = archive(files)?;
+        write(&path, &bytes)?;
+        let server = ActiveServer {
+            scope: InstallScope::user(root.path())?,
+            artifact: artifact.clone(),
+            contribution: contribution.clone(),
+            metadata: metadata(DeployableRole::Service)?,
+            lease: (),
+        }
+        .pin()?;
+        let digest = sha256(&bytes)?;
+        Ok(defaults(&settings, |options| {
+            plan_server(
+                "fixture".to_owned(),
+                ServerPackage {
+                    server,
+                    chart: Some(AdmittedChart {
+                        artifact: &artifact,
+                        contribution: &contribution,
+                        digest: &digest,
+                        archive: &path,
+                    }),
+                    defaults: None,
+                    site: None,
+                },
+                options,
+            )
+        }))
+    };
+    let chart: (&str, &[u8]) = ("server/Chart.yaml", b"name: server\n");
+    let contract = "server/ix-local.secrets.yaml";
+    assert!(attempt(&[chart, (contract, b"secrets: []\n")])?.is_ok());
+
+    let key = |source: &str| {
+        format!(
+            "secrets:\n  - name: login\n    keys:\n      - secretKey: token\n        {source}\n"
+        )
+    };
+    let environment = key("env: [GITHUB_TOKEN]");
+    for declared in [
+        environment.clone(),
+        key("valueFrom: {secretKeyRef: {namespace: other, name: login, key: token}}"),
+        key("generate: uuidV4"),
+        "secrets:\n  - name: login\n    type: dockerconfigjson\n    registries:\n      - {host: ghcr.io, passwordEnv: GITHUB_TOKEN}\n".to_owned(),
+    ] {
+        let result = attempt(&[chart, (contract, declared.as_bytes())])?;
+        assert_eq!(code(result), Some(DeployErrorCode::Unavailable), "{declared}");
+    }
+    let bundled = attempt(&[
+        chart,
+        ("server/charts/child/Chart.yaml", b"name: child\n"),
+        (
+            "server/charts/child/ix-local.secrets.yaml",
+            environment.as_bytes(),
+        ),
+    ])?;
+    assert_eq!(code(bundled), Some(DeployErrorCode::Unavailable));
+
+    let wide = aliases(1_000, 1_000);
+    let annotated = format!("name: server\nannotations: {{}}\n{wide}");
+    for files in [
+        &[("server/Chart.yaml", annotated.as_bytes())][..],
+        &[chart, (contract, wide.as_bytes())],
+    ] {
+        assert_eq!(code(attempt(files)?), Some(DeployErrorCode::Invalid));
+    }
+
+    for (form, render) in registry_references() {
+        let refused = bind(attempt(&[chart])??, &render)
+            .err()
+            .and_then(|error| error.downcast::<DeployError>().ok())
+            .map(|error| error.code());
+        assert_eq!(refused, Some(DeployErrorCode::Unavailable), "{form}");
+        // The same reference to a Secret of the chart's own needs no grant.
+        let own = render.replace("ghcr-creds", "server-login");
+        assert!(bind(attempt(&[chart])??, &own).is_ok(), "{form}");
     }
     Ok(())
 }

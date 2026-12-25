@@ -38,15 +38,6 @@ pub struct CredentialRequirement {
     pub prompt: Option<String>,
 }
 
-impl CredentialRequirement {
-    /// Whether the registry token of the host supplies this value.
-    pub(crate) fn is_registry_pull(&self) -> bool {
-        self.secret.name() == "ghcr-creds"
-            && self.key == ".dockerconfigjson"
-            && self.environment.is_empty()
-    }
-}
-
 impl SecretContract {
     /// The exact Secret writer and its declared key set.
     #[must_use]
@@ -74,23 +65,6 @@ impl SecretContract {
     /// Declared sources of each value, without a value.
     pub(crate) const fn declared(&self) -> &Declared {
         &self.declared
-    }
-
-    /// Whether a value can come from the host environment, the cluster or the registry.
-    ///
-    /// Generated and prompted values do not count.
-    pub(crate) fn reads_operator_sources(&self) -> bool {
-        match &self.declared {
-            Declared::Keys(keys) => {
-                keys.iter()
-                    .any(|key| !key.environment().is_empty() || key.source().is_some())
-                    || self
-                        .required
-                        .iter()
-                        .any(CredentialRequirement::is_registry_pull)
-            }
-            Declared::Registries(_) => true,
-        }
     }
 
     pub(crate) fn cluster_sources(&self) -> &[ClusterSecretSource] {
@@ -278,7 +252,7 @@ pub(crate) fn parse(
     scope: &Namespace,
 ) -> Result<Vec<SecretContract>, DeployError> {
     let failure = || invalid("A chart Secret contract is malformed.");
-    let parsed: File = yaml_serde::from_slice(bytes).map_err(|_| failure())?;
+    let parsed: File = crate::values::decode(bytes).ok_or_else(failure)?;
     let mut seen = BTreeSet::new();
     parsed
         .secrets

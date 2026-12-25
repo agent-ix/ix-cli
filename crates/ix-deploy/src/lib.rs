@@ -17,6 +17,7 @@ mod live;
 mod local_image;
 mod makefile;
 mod materialize;
+mod module;
 mod patch;
 mod plan;
 mod render;
@@ -47,6 +48,7 @@ pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
 pub use materialize::CredentialSource;
+pub use module::{ModuleAuthority, ModulePlanError, ModuleReceipts, ModuleServers};
 pub use plan::{
     ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
     Plan, PreparedImage, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,

@@ -14,6 +14,8 @@ use crate::error::{conflict, invalid};
 use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
 
 const MAX_RESOURCES: usize = 2048;
+/// Name of the registry Secret that IX manages in each image namespace.
+const REGISTRY_SECRET: &str = "ghcr-creds";
 
 /// Helm release context for the prospective operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,6 +104,7 @@ pub struct RenderScope {
     registry_pull: bool,
     /// Namespace and name of each Secret that a pod or a service account names.
     secret_references: BTreeSet<(String, String)>,
+    registry_named: bool,
 }
 
 impl RenderScope {
@@ -112,6 +115,7 @@ impl RenderScope {
             objects: BTreeMap::new(),
             registry_pull: false,
             secret_references: BTreeSet::new(),
+            registry_named: false,
         }
     }
 
@@ -195,12 +199,11 @@ impl RenderScope {
         self.registry_pull
     }
 
-    /// First Secret that a pod can read and that neither the release nor `managed` creates.
-    #[implements("FR-113-AC-7")]
-    pub(crate) fn foreign_secret(&self, managed: &[&ObjectKey]) -> Option<(&str, &str)> {
+    /// First Secret that a pod can read and that the release does not create.
+    #[implements("FR-181-AC-8")]
+    pub(crate) fn foreign_secret(&self) -> Option<(&str, &str)> {
         let created = self
             .objects()
-            .chain(managed.iter().copied())
             .filter(|key| key.kind() == "Secret")
             .map(|key| (key.namespace().as_str(), key.name()))
             .collect::<BTreeSet<_>>();
@@ -208,6 +211,11 @@ impl RenderScope {
             .iter()
             .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
             .find(|reference| !created.contains(reference))
+    }
+
+    /// Whether any object, an inactive hook included, names the managed registry Secret.
+    pub(crate) const fn registry_named(&self) -> bool {
+        self.registry_named
     }
 
     pub(crate) fn same_effective_content(&self, observed: &Self) -> bool {
@@ -252,11 +260,14 @@ impl RenderScope {
         if document.trim().is_empty() {
             return Ok(());
         }
-        let input: yaml_serde::Value = yaml_serde::from_str(document).map_err(|_| malformed())?;
+        let input: yaml_serde::Value =
+            crate::values::decode(document.as_bytes()).ok_or_else(malformed)?;
         if input.is_null() {
             return Ok(());
         }
         let body = serde_json::to_value(input).map_err(|_| malformed())?;
+        // A later operation can run a hook that is inactive in this mode.
+        self.registry_named |= names_registry_secret(&body);
         let object = ManifestObject::deserialize(&body).map_err(|_| malformed())?;
         let mut names = BTreeSet::new();
         secret_names(readers(&body), &mut names);
@@ -428,10 +439,12 @@ fn is_encrypted(ingress: &serde_json::Value, host: &str) -> bool {
 
 /// Part of an object that gives a pod access to Secrets.
 fn readers(body: &serde_json::Value) -> Option<&serde_json::Value> {
-    if body.get("kind").and_then(serde_json::Value::as_str) == Some("ServiceAccount") {
-        return Some(body);
+    match body.get("kind").and_then(serde_json::Value::as_str) {
+        Some("ServiceAccount") => Some(body),
+        // Only a hook that the present operation does not run may be a bare pod.
+        Some("Pod") => body.get("spec"),
+        _ => POD_SPECS.iter().find_map(|pointer| body.pointer(pointer)),
     }
-    POD_SPECS.iter().find_map(|pointer| body.pointer(pointer))
 }
 
 /// Collect every Secret name below one value. A reference without a name is empty.
@@ -484,6 +497,20 @@ const POD_SPECS: [&str; 2] = [
     "/spec/jobTemplate/spec/template/spec",
 ];
 
+/// Whether any value of an object is the name of the managed registry Secret.
+///
+/// This matches the name in every field, so it needs no list of the fields that can hold a
+/// Secret reference.
+#[implements("FR-181-AC-7")]
+fn names_registry_secret(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == REGISTRY_SECRET,
+        serde_json::Value::Array(items) => items.iter().any(names_registry_secret),
+        serde_json::Value::Object(fields) => fields.values().any(names_registry_secret),
+        _ => false,
+    }
+}
+
 /// Whether an object pulls GHCR images with, or grants pods, the managed registry Secret.
 fn references_registry_secret(body: &serde_json::Value) -> bool {
     let names_secret = |owner: &serde_json::Value| {
@@ -492,7 +519,8 @@ fn references_registry_secret(body: &serde_json::Value) -> bool {
             .and_then(serde_json::Value::as_array)
             .is_some_and(|references| {
                 references.iter().any(|reference| {
-                    reference.get("name").and_then(serde_json::Value::as_str) == Some("ghcr-creds")
+                    reference.get("name").and_then(serde_json::Value::as_str)
+                        == Some(REGISTRY_SECRET)
                 })
             })
     };

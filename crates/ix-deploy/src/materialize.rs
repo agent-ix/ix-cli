@@ -93,7 +93,7 @@ impl<'a> Credentials<'a> {
         kube: Kube<'_>,
         requirement: &CredentialRequirement,
     ) -> Result<bool, DeployError> {
-        if requirement.is_registry_pull() {
+        if is_registry_pull(requirement) {
             return Ok(self.source.registry_token()?.is_some());
         }
         if self.environment(&requirement.environment)?.is_some() {
@@ -235,6 +235,12 @@ fn user(registry: &Registry) -> &str {
         .as_deref()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or("_token")
+}
+
+fn is_registry_pull(requirement: &CredentialRequirement) -> bool {
+    requirement.secret.name() == "ghcr-creds"
+        && requirement.key == DOCKER_CONFIG
+        && requirement.environment.is_empty()
 }
 
 fn missing(object: &ObjectKey, key: &str) -> DeployError {

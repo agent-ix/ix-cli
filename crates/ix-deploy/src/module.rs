@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Servers of installed profiles and bundles (FR-181).
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use ix_discovery::{ActiveServer, DeploymentMetadata, PinnedServer};
+use ix_marketplace::lifecycle::{
+    Admission, ArtifactPin, ContributionBinding, DeploymentDefinition, Installer, LifecycleError,
+    MemberBinding, ReceiptId, ReceiptLease,
+};
+use ix_marketplace::{ContributionKey, ContributionKind, ContributionRef, ModuleId};
+use ix_module::manifest::{ContributionKind as MemberKind, ModuleManifest};
+use ix_trace_rs::implements;
+
+use crate::error::{conflict, invalid, unavailable};
+use crate::image::{chart_digest, declared_metadata, server_release};
+use crate::values::read_bounded;
+use crate::{AdmittedChart, DeployError, ImageOptions, Plan, ReleaseName, ServerPackage, Values};
+
+/// Failure to plan an installed profile or bundle.
+#[derive(Debug, thiserror::Error)]
+pub enum ModulePlanError {
+    /// The lifecycle denied the selection or one of its members.
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+    /// The selected servers have no valid deployment plan.
+    #[error(transparent)]
+    Deployment(#[from] DeployError),
+}
+
+/// Every binding that produced one planned module release.
+///
+/// The bindings grant nothing. [`Plan::authorize`] requires them again at operation start.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleAuthority(Vec<ContributionBinding>);
+
+impl ModuleAuthority {
+    fn new(selection: &ContributionBinding, server: &MemberBinding) -> Self {
+        let mut bindings = vec![selection.clone()];
+        for binding in server.profiles.iter().chain([&server.binding]) {
+            if !bindings.contains(binding) {
+                bindings.push(binding.clone());
+            }
+        }
+        Self(bindings)
+    }
+
+    /// The selection, the profiles that name the server and the server itself.
+    #[must_use]
+    pub fn bindings(&self) -> &[ContributionBinding] {
+        &self.0
+    }
+}
+
+/// Current receipt authority of one installation scope.
+pub trait ModuleReceipts {
+    /// Acquires the lease that covers the start of an operation.
+    ///
+    /// # Errors
+    /// Denies an inactive, stale or untrusted binding.
+    fn lease(&self, binding: &ContributionBinding) -> Result<ReceiptLease<'_>, LifecycleError>;
+}
+
+impl<A: Admission> ModuleReceipts for Installer<'_, A> {
+    fn lease(&self, binding: &ContributionBinding) -> Result<ReceiptLease<'_>, LifecycleError> {
+        self.authorize(binding)
+    }
+}
+
+impl Plan {
+    /// Authorizes every module binding of this plan for the start of one operation.
+    ///
+    /// Keep the leases until the operation has started. A plan without module releases
+    /// needs none.
+    ///
+    /// # Errors
+    /// Returns the first denial, before any credential lookup or mutation.
+    #[implements("FR-181-AC-5")]
+    pub fn authorize<'r>(
+        &self,
+        receipts: &'r dyn ModuleReceipts,
+    ) -> Result<Vec<ReceiptLease<'r>>, ModulePlanError> {
+        let mut bindings = Vec::new();
+        for release in self.releases() {
+            if release.authority.is_none() {
+                continue;
+            }
+            let handoff = release
+                .authority::<PinnedServer<ModuleAuthority>>()
+                .ok_or_else(|| {
+                    unavailable("A planned marketplace release has no receipt to authorize.")
+                })?;
+            for binding in handoff.lease().bindings() {
+                if !bindings.contains(&binding) {
+                    bindings.push(binding);
+                }
+            }
+        }
+        Ok(bindings
+            .into_iter()
+            .map(|binding| receipts.lease(binding))
+            .collect::<Result<_, _>>()?)
+    }
+}
+
+/// The pinned servers of one selected profile or bundle.
+#[derive(Debug)]
+pub struct ModuleServers {
+    selection: ContributionBinding,
+    servers: Vec<(ReleaseName, MemberBinding)>,
+}
+
+impl ModuleServers {
+    /// Resolves an active profile or bundle without reading a chart.
+    ///
+    /// # Errors
+    /// Returns the lifecycle denial. Refuses a selection that names no server, or servers
+    /// of two modules with one name.
+    #[implements("FR-181-AC-2")]
+    pub fn select<A: Admission>(
+        installer: &Installer<'_, A>,
+        module: &ModuleId,
+        contribution: &ContributionKey,
+    ) -> Result<Self, ModulePlanError> {
+        let selection = installer.select(module, contribution)?;
+        let servers = installer
+            .members(&selection)?
+            .into_iter()
+            .filter(|member| member.binding.contribution.kind == ContributionKind::Server)
+            .map(|member| {
+                ReleaseName::try_new(member.binding.contribution.name.as_str())
+                    .map(|name| (name, member))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut names = BTreeSet::new();
+        if !servers.iter().all(|(name, _)| names.insert(name)) {
+            return Err(conflict("Two selected modules declare a server with one name.").into());
+        }
+        if servers.is_empty() {
+            return Err(invalid("The selected profile or bundle names no server.").into());
+        }
+        Ok(Self { selection, servers })
+    }
+
+    /// Release names of the servers, for reading the operator's values before any chart.
+    pub fn names(&self) -> impl Iterator<Item = &ReleaseName> {
+        self.servers.iter().map(|(name, _)| name)
+    }
+
+    /// Plans the servers that `keep` admits, from their pinned artifacts.
+    ///
+    /// # Errors
+    /// Returns a lifecycle denial, an invalid definition, chart or defaults file, or a
+    /// conflict between two profiles. Refuses a filter that admits no server.
+    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
+    pub fn plan<A: Admission<Manifest = ModuleManifest>>(
+        &self,
+        installer: &Installer<'_, A>,
+        cluster: String,
+        sites: &BTreeMap<ReleaseName, (PathBuf, Values)>,
+        keep: &dyn Fn(&DeploymentMetadata) -> bool,
+        options: &ImageOptions<'_>,
+    ) -> Result<Plan, ModulePlanError> {
+        let mut artifacts = Artifacts {
+            installer,
+            opened: BTreeMap::new(),
+        };
+        let mut releases = Vec::new();
+        for (name, server) in &self.servers {
+            let contribution = ContributionRef {
+                module: server.binding.module.clone(),
+                kind: MemberKind::Server,
+                name: name.as_str().to_owned(),
+            };
+            let (content, definition) = artifacts.open(&server.binding)?;
+            let chart = definition.chart(name.as_str()).ok_or_else(|| {
+                unavailable("A selected server supplies no admitted chart definition.")
+            })?;
+            let archive = content.join(&chart.chart);
+            let bytes = read_bounded(&archive)?;
+            let digest = chart_digest(&bytes)?;
+            let metadata = declared_metadata(&bytes)?;
+            if !keep(&metadata) {
+                continue;
+            }
+            let defaults = defaults(&mut artifacts, server)?;
+            let pinned = ActiveServer {
+                scope: server.binding.scope.clone(),
+                artifact: server.artifact.clone(),
+                contribution: contribution.clone(),
+                metadata,
+                lease: ModuleAuthority::new(&self.selection, server),
+            }
+            .pin()
+            .map_err(|_| conflict("A selected server does not belong to its artifact."))?;
+            releases.push(server_release(
+                ServerPackage {
+                    server: pinned,
+                    chart: Some(AdmittedChart {
+                        artifact: &server.artifact,
+                        contribution: &contribution,
+                        digest: &digest,
+                        archive: &archive,
+                    }),
+                    defaults,
+                    site: sites.get(name).cloned(),
+                },
+                options,
+            )?);
+        }
+        if releases.is_empty() {
+            return Err(invalid("No selected server matches the requested tag filters.").into());
+        }
+        Ok(Plan::new(cluster, releases)?)
+    }
+}
+
+/// Reads the defaults of the only profile that supplies them for this server.
+fn defaults<A: Admission<Manifest = ModuleManifest>>(
+    artifacts: &mut Artifacts<'_, '_, A>,
+    server: &MemberBinding,
+) -> Result<Option<Values>, ModulePlanError> {
+    let mut selected = None;
+    for profile in &server.profiles {
+        let (content, definition) = artifacts.open(profile)?;
+        let Some(file) = definition.defaults(
+            profile.contribution.name.as_str(),
+            &server.binding.module,
+            server.binding.contribution.name.as_str(),
+        ) else {
+            continue;
+        };
+        let values = Values::parse(&read_bounded(&content.join(file))?)?;
+        if selected.replace(values).is_some() {
+            return Err(conflict("Two selected profiles give defaults to one server.").into());
+        }
+    }
+    Ok(selected)
+}
+
+/// Artifacts pinned while their charts and defaults are read.
+struct Artifacts<'i, 'a, A: Admission> {
+    installer: &'i Installer<'a, A>,
+    opened: BTreeMap<ReceiptId, (ArtifactPin, DeploymentDefinition)>,
+}
+
+impl<A: Admission<Manifest = ModuleManifest>> Artifacts<'_, '_, A> {
+    /// Checks the definition under a current lease on the exact binding.
+    fn open(
+        &mut self,
+        binding: &ContributionBinding,
+    ) -> Result<(&Path, &DeploymentDefinition), LifecycleError> {
+        let (pin, definition) = match self.opened.entry(binding.receipt) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let manifest = self.installer.manifest(binding.receipt)?;
+                let (definition, pin) = self
+                    .installer
+                    .authorize(binding)?
+                    .start(|pin| DeploymentDefinition::read(pin.content(), &manifest))?;
+                entry.insert((pin, definition))
+            }
+        };
+        Ok((pin.content(), definition))
+    }
+}

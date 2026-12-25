@@ -184,6 +184,22 @@ pub struct ContributionKey {
     pub name: ContributionName,
 }
 
+impl ContributionKey {
+    /// Reads a `<publisher>/<module>:<name>` selector for one contribution category.
+    #[must_use]
+    pub fn qualified(kind: ContributionKind, selector: &str) -> Option<(ModuleId, Self)> {
+        let (module, name) = selector.split_once(':')?;
+        let (publisher, module) = module.split_once('/')?;
+        Some((
+            ModuleId::try_new(publisher, module).ok()?,
+            Self {
+                kind,
+                name: ContributionName::try_new(name).ok()?,
+            },
+        ))
+    }
+}
+
 /// Catalog or lock declaration of a contribution and its members.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

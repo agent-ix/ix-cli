@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use ix_marketplace::lifecycle::{ArtifactLimits, ModuleCandidate};
+use ix_marketplace::lifecycle::{ArtifactLimits, DeploymentDefinition, ModuleCandidate};
 use ix_marketplace::{ContributionDeclaration, TargetPlatform, manifest_contributions};
 use ix_module::manifest::{
     AdmissionContext, AdmittedModule, MANIFEST_FILE, MAX_MANIFEST_BYTES, ModuleId, ModuleManifest,
@@ -48,7 +48,7 @@ impl InspectedModule {
     ///
     /// # Errors
     /// Returns the first failed check.
-    #[implements("FR-136-AC-1", "FR-136-AC-3", "FR-136-AC-4")]
+    #[implements("FR-136-AC-1", "FR-136-AC-3", "FR-136-AC-4", "FR-180-AC-4")]
     pub fn open(
         path: &Path,
         platform: &TargetPlatform,
@@ -74,6 +74,7 @@ impl InspectedModule {
             }
         }
         let contributions = manifest_contributions(manifest)?;
+        DeploymentDefinition::read(&candidate.content(), manifest)?;
         Ok(Self {
             candidate,
             source: path.canonicalize()?,

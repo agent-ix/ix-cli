@@ -15,8 +15,8 @@ mod server;
 pub use cache::{ChartCache, ChartChange, ChartDiscovery, DiscoveryMode, chart_changes};
 pub use error::{DiscoveryError, DiscoveryErrorCode};
 pub use ghcr::{
-    AuthorizedCharts, ChartArtifact, ChartSource, Ghcr, PublicChartSource, RegistryCredential,
-    RegistryCredentialLookup,
+    AuthorizedCharts, ChartAnnotations, ChartArtifact, ChartSource, Ghcr, PublicChartSource,
+    RegistryCredential, RegistryCredentialLookup,
 };
 pub use model::{
     Chart, ChartPin, ChartRepository, ChartTag, Deployable, DeployableOrigin, DeployableRole,
