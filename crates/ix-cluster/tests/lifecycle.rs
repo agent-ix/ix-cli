@@ -7,15 +7,16 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{
-    BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
-    Cluster, CommandRequest, CommandResult, Context, CredentialBroker, DownReport, Environment,
-    Error, ErrorCode, Executor, ManifestSource, MemberOutcome, Mount, Phase, PhaseResult, Power,
-    Program, PromptReply, Question, RefreshMode, Target, TunnelHook,
+    ApiConnection, BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices,
+    CatalogEntry, Cluster, CommandRequest, CommandResult, Context, CredentialBroker, DownReport,
+    Environment, Error, ErrorCode, Executor, ManifestSource, MemberOutcome, Mount, Phase,
+    PhaseResult, Power, Program, PromptReply, Question, RefreshMode, Target, TunnelHook,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -40,6 +41,13 @@ enum InspectionFault {
     Replaced,
 }
 
+#[derive(Clone, Copy)]
+enum ReadyReply {
+    Healthy,
+    Denied,
+    Invalid,
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "independent provider faults and simulated external state"
@@ -55,6 +63,9 @@ struct State {
     malformed_list: bool,
     forged: bool,
     bad_kubeconfig: Option<bool>,
+    kind_kubeconfig_unavailable: bool,
+    connection_pending: bool,
+    ready_reply: ReadyReply,
     use_scoped: bool,
     cancel_on_start: Option<&'static str>,
     fault_after_effect: Option<(&'static str, InspectionFault)>,
@@ -86,6 +97,9 @@ impl Fixture {
                 malformed_list: false,
                 forged: false,
                 bad_kubeconfig: None,
+                kind_kubeconfig_unavailable: false,
+                connection_pending: false,
+                ready_reply: ReadyReply::Healthy,
                 use_scoped: false,
                 cancel_on_start: None,
                 fault_after_effect: None,
@@ -191,6 +205,22 @@ impl Executor for Fixture {
         } else {
             Ok(())
         }
+    }
+
+    fn connect_api(
+        &self,
+        endpoint: SocketAddr,
+        _timeout: Duration,
+    ) -> Result<ApiConnection, Error> {
+        self.check_cancelled()?;
+        assert_eq!(endpoint, SocketAddr::from(([127, 0, 0, 1], 54321)));
+        let mut state = self.state.borrow_mut();
+        state.calls.push("Probe verified endpoint".into());
+        Ok(if std::mem::take(&mut state.connection_pending) {
+            ApiConnection::Pending
+        } else {
+            ApiConnection::Connected
+        })
     }
 
     #[allow(
@@ -302,7 +332,7 @@ impl Executor for Fixture {
                 Ok(ok(state.ids.keys().copied().collect::<Vec<_>>().join("\n")))
             }
             (Program::Kind, ["get", "kubeconfig", "--name", TARGET]) => {
-                if state.powers.get(CONTROL) == Some(&true) {
+                if state.powers.get(CONTROL) == Some(&true) && !state.kind_kubeconfig_unavailable {
                     json_result(&Self::kubeconfig(&state, true))
                 } else {
                     Ok(failed())
@@ -379,7 +409,12 @@ impl Executor for Fixture {
 )]
 fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult, Error> {
     match args {
-        ["get", "--raw=/readyz" | "job" | "clusterissuer", ..]
+        ["get", "--raw=/readyz", ..] => Ok(match state.ready_reply {
+            ReadyReply::Healthy => ok("ok\n"),
+            ReadyReply::Denied => failed(),
+            ReadyReply::Invalid => ok("unexpected response"),
+        }),
+        ["get", "job" | "clusterissuer", ..]
         | ["rollout", ..]
         | ["get", "certificate", "ix-ca", ..]
         | ["apply", "--dry-run=server", ..] => Ok(ok("")),
@@ -799,6 +834,78 @@ fn partial_start_preserves_reports_and_rejects_malformed_kubeconfig()
 }
 
 #[test]
+#[trace("FR-068-AC-4")]
+fn partial_start_requires_target_evidence_and_verified_readiness()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    for (kind_unavailable, ready_reply, expected) in [
+        (true, ReadyReply::Healthy, ErrorCode::Target),
+        (false, ReadyReply::Denied, ErrorCode::Provider),
+        (false, ReadyReply::Invalid, ErrorCode::Provider),
+    ] {
+        let fixture = Fixture::new();
+        {
+            let mut state = fixture.state.borrow_mut();
+            state.kind_kubeconfig_unavailable = kind_unavailable;
+            state.ready_reply = ready_reply;
+            state.powers.insert(WORKER, false);
+            state.refused_node = Some(WORKER);
+        }
+        let cluster = fixture.cluster(tmp.path())?;
+        let failure = cluster
+            .power(Power::Start, Some(&mut WarningHook))
+            .err()
+            .ok_or_else(|| unavailable("unverified readiness must fail start"))?;
+        let (report, error) = failure.into_parts();
+        assert_eq!(error.code(), expected);
+        assert_eq!(
+            outcomes(&report),
+            [MemberOutcome::Running, MemberOutcome::Failed]
+        );
+        assert_eq!(report.api_ready, None);
+        assert_eq!(report.tunnel_warning, None);
+        assert_eq!(
+            fixture
+                .state
+                .borrow()
+                .calls
+                .iter()
+                .filter(|call| call.contains("--raw=/readyz"))
+                .count(),
+            usize::from(!kind_unavailable)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-068-AC-4")]
+fn readiness_retries_pending_transport_before_polling_the_bound_api()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    fixture.state.borrow_mut().connection_pending = true;
+    let cluster = fixture.cluster(tmp.path())?;
+    assert_eq!(cluster.power(Power::Start, None)?.api_ready, Some(true));
+    let calls = &fixture.state.borrow().calls;
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.as_str() == "Probe verified endpoint")
+            .count(),
+        2
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("--raw=/readyz"))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 #[trace("FR-069-AC-5")]
 fn teardown_interrupted_during_inventory_never_starts_a_prompt_or_delete()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1133,14 +1240,17 @@ fn offline_init_refuses_missing_node_cache_and_pull_required_manifest()
     let tmp = TempDir::new()?;
     let manager = tmp.path().join("manager.yaml");
     let ingress = tmp.path().join("ingress.yaml");
-    let manifest = |image, policy| {
+    let manifest = |image, policy: Option<&str>| {
+        let policy = policy.map_or_else(String::new, |policy| {
+            format!("        imagePullPolicy: {policy}\n")
+        });
         format!(
-            "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: fixture\n        image: {image}\n        imagePullPolicy: {policy}\n"
+            "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: fixture\n        image: {image}\n{policy}"
         )
     };
     let manager_image = "registry.local/manager:v1";
     let ingress_image = "registry.local/ingress:v1";
-    fs::write(&manager, manifest(manager_image, "IfNotPresent"))?;
+    fs::write(&manager, manifest(manager_image, Some("Never")))?;
     let mut config = bootstrap_config(tmp.path())?;
     config.cert_manager = ManifestSource::admitted_local(manager);
     config.ingress = ManifestSource::admitted_local(ingress.clone());
@@ -1149,9 +1259,11 @@ fn offline_init_refuses_missing_node_cache_and_pull_required_manifest()
         ..BootstrapRequest::default()
     };
     for (policy, missing) in [
-        ("IfNotPresent", Some((WORKER, manager_image))),
-        ("IfNotPresent", Some((WORKER, ingress_image))),
-        ("Always", None),
+        (Some("Never"), Some((WORKER, manager_image))),
+        (Some("Never"), Some((WORKER, ingress_image))),
+        (Some("IfNotPresent"), None),
+        (Some("Always"), None),
+        (None, None),
     ] {
         fs::write(&ingress, manifest(ingress_image, policy))?;
         let fixture = Fixture::new();
@@ -1181,7 +1293,7 @@ fn offline_init_refuses_missing_node_cache_and_pull_required_manifest()
             let id = "b".repeat(64);
             assert!(calls.contains(&format!("Docker exec -- {id} crictl inspecti -- {image}")));
         } else {
-            assert!(failure.to_string().contains("require a pull"));
+            assert!(failure.to_string().contains("imagePullPolicy: Never"));
             assert!(!calls.iter().any(|call| call.contains("crictl")));
         }
         assert!(

@@ -80,7 +80,7 @@ pub(crate) fn referenced_images(bytes: &[u8]) -> Result<BTreeSet<String>, Error>
             if !container.can_use_cache() {
                 return Err(Error::new(
                     ErrorCode::Unavailable,
-                    "An infrastructure image could require a pull in offline mode.",
+                    "Each offline infrastructure image must explicitly use imagePullPolicy: Never.",
                 ));
             }
             images.insert(container.image);
@@ -104,18 +104,7 @@ impl Container {
         {
             return false;
         }
-        match self.image_pull_policy.as_deref() {
-            Some("Never" | "IfNotPresent") => true,
-            Some(_) => false,
-            None => {
-                image.contains('@')
-                    || image
-                        .rsplit('/')
-                        .next()
-                        .and_then(|last| last.rsplit_once(':'))
-                        .is_some_and(|(_, tag)| !tag.is_empty() && tag != "latest")
-            }
-        }
+        self.image_pull_policy.as_deref() == Some("Never")
     }
 }
 

@@ -4,6 +4,8 @@
 //! Bounded process execution for the kind, Docker and Kubernetes provider ports.
 
 use std::ffi::{OsStr, OsString};
+use std::io;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -60,6 +62,15 @@ pub struct CommandResult {
     pub stdout: Vec<u8>,
 }
 
+/// Connection state at the verified API endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApiConnection {
+    /// The local endpoint accepted a connection.
+    Connected,
+    /// The local endpoint refused the connection or did not answer in time.
+    Pending,
+}
+
 /// Execute a provider request within its deadline and cancellation scope.
 pub trait Executor {
     /// Run one provider request.
@@ -67,6 +78,12 @@ pub trait Executor {
     /// # Errors
     /// Returns a typed transport, timeout or interruption failure.
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error>;
+
+    /// Probe transport at the verified local endpoint.
+    ///
+    /// # Errors
+    /// Returns interruption or a non-retryable connection error.
+    fn connect_api(&self, endpoint: SocketAddr, timeout: Duration) -> Result<ApiConnection, Error>;
 
     /// Reject further work if cancellation has been observed.
     ///
@@ -157,6 +174,28 @@ impl Executor for SystemExecutor {
                 ErrorCode::Unavailable,
                 "Local cluster process supervision requires a Unix installation.",
             ))
+        }
+    }
+
+    #[implements("FR-068-AC-4")]
+    fn connect_api(&self, endpoint: SocketAddr, timeout: Duration) -> Result<ApiConnection, Error> {
+        self.check_cancelled()?;
+        let connection = TcpStream::connect_timeout(&endpoint, timeout);
+        self.check_cancelled()?;
+        match connection {
+            Ok(_) => Ok(ApiConnection::Connected),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(ApiConnection::Pending)
+            }
+            Err(_) => Err(Error::new(
+                ErrorCode::Provider,
+                "Could not connect to the verified Kubernetes endpoint.",
+            )),
         }
     }
 

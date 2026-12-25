@@ -22,7 +22,9 @@ pub use cluster::{
     PowerReport, PromptReply, Question, Target, TunnelHook,
 };
 pub use health::{Health, NodeHealth, PodHealth};
-pub use process::{Cancellation, CommandRequest, CommandResult, Executor, Program, SystemExecutor};
+pub use process::{
+    ApiConnection, Cancellation, CommandRequest, CommandResult, Executor, Program, SystemExecutor,
+};
 
 /// Stable cluster lifecycle failure categories.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

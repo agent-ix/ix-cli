@@ -15,7 +15,7 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::{CommandRequest, CommandResult, Error, ErrorCode, Executor, Program};
+use crate::{ApiConnection, CommandRequest, CommandResult, Error, ErrorCode, Executor, Program};
 
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
 const API_LIMIT: Duration = Duration::from_secs(60);
@@ -79,6 +79,7 @@ pub struct Environment<'a> {
 pub struct Context {
     file: NamedTempFile,
     name: String,
+    endpoint: SocketAddr,
 }
 
 impl Context {
@@ -501,18 +502,18 @@ impl<E: Executor> Cluster<'_, E> {
 
     #[implements("FR-065-AC-2", "FR-071-AC-3")]
     pub(crate) fn context(&self) -> Result<Context, Error> {
-        let kind = self.provider(
-            Program::Kind,
-            &argv(["get", "kubeconfig", "--name", self.target.name()]),
-            &[],
-            PROVIDER_LIMIT,
-        )?;
+        let kind = self
+            .provider(
+                Program::Kind,
+                &argv(["get", "kubeconfig", "--name", self.target.name()]),
+                &[],
+                PROVIDER_LIMIT,
+            )
+            .map_err(context_read_error)?;
         let kind: KubeConfig = yaml_serde::from_slice(&kind.stdout).map_err(|_| context_error())?;
         let canonical = self.target.canonical_context();
         let expected = kind.identity(&canonical).ok_or_else(context_error)?;
-        if !expected.is_local() {
-            return Err(context_error());
-        }
+        let endpoint = expected.local_endpoint().ok_or_else(context_error)?;
 
         let config = self
             .provider(
@@ -521,13 +522,7 @@ impl<E: Executor> Cluster<'_, E> {
                 &[],
                 PROVIDER_LIMIT,
             )
-            .map_err(|error| {
-                if error.code() == ErrorCode::Interrupted {
-                    error
-                } else {
-                    context_error()
-                }
-            })?;
+            .map_err(context_read_error)?;
         let mut config: KubeConfig =
             serde_json::from_slice(&config.stdout).map_err(|_| context_error())?;
         if kind.api_version != "v1"
@@ -553,7 +548,11 @@ impl<E: Executor> Cluster<'_, E> {
         config.restrict(&name)?;
         let file = NamedTempFile::new().map_err(|_| context_error())?;
         serde_json::to_writer(file.as_file(), &config).map_err(|_| context_error())?;
-        Ok(Context { file, name })
+        Ok(Context {
+            file,
+            name,
+            endpoint,
+        })
     }
 
     pub(crate) fn kube(
@@ -616,17 +615,7 @@ impl<E: Executor> Cluster<'_, E> {
         report: &mut PowerReport,
         optional_hook: Option<&mut dyn TunnelHook>,
     ) -> Result<(), Error> {
-        let context = match self.context() {
-            Ok(context) => context,
-            Err(error)
-                if observation_unavailable(&error)
-                    && report.nodes.iter().any(|node| !node.outcome.verified()) =>
-            {
-                report.api_ready = Some(false);
-                return Ok(());
-            }
-            Err(error) => return Err(error),
-        };
+        let context = self.context()?;
         let ready = self.wait_api(&context)?;
         report.api_ready = Some(ready);
         if ready && let Some(hook) = optional_hook {
@@ -712,19 +701,35 @@ impl<E: Executor> Cluster<'_, E> {
         current.members.remove(name).ok_or_else(changed)
     }
 
+    #[implements("FR-068-AC-4")]
     pub(crate) fn wait_api(&self, context: &Context) -> Result<bool, Error> {
         let deadline = Instant::now() + API_LIMIT;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        while let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+        {
             let tick = Instant::now();
-            match self.kube(
-                context,
-                &argv(["get", "--raw=/readyz", "--request-timeout=2s"]),
-                &[],
-                remaining.min(API_INTERVAL),
-            ) {
-                Ok(_) => return Ok(true),
-                Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
-                _ => {}
+            if self
+                .executor
+                .connect_api(context.endpoint, remaining.min(API_INTERVAL))?
+                == ApiConnection::Connected
+            {
+                let remaining = deadline.checked_duration_since(Instant::now())
+                    .filter(|time| !time.is_zero())
+                    .ok_or_else(|| Error::new(ErrorCode::Timeout, "The Kubernetes readiness response was unavailable within its deadline."))?;
+                let response = self.kube(
+                    context,
+                    &argv(["get", "--raw=/readyz", "--request-timeout=2s"]),
+                    &[],
+                    remaining.min(API_INTERVAL),
+                )?;
+                if response.trim_ascii() == b"ok" {
+                    return Ok(true);
+                }
+                return Err(Error::new(
+                    ErrorCode::Provider,
+                    "The verified Kubernetes API returned an invalid readiness response.",
+                ));
             }
             nap(self.executor, deadline.min(tick + API_INTERVAL))?;
         }
@@ -878,6 +883,14 @@ fn context_error() -> Error {
     )
 }
 
+fn context_read_error(error: Error) -> Error {
+    if error.code() == ErrorCode::Interrupted {
+        error
+    } else {
+        context_error()
+    }
+}
+
 fn invalid_provider() -> Error {
     Error::new(
         ErrorCode::Target,
@@ -968,15 +981,18 @@ struct ApiIdentity {
 }
 
 impl ApiIdentity {
-    fn is_local(&self) -> bool {
+    fn local_endpoint(&self) -> Option<SocketAddr> {
+        if self.certificate_authority_data.is_empty()
+            || self.insecure_skip_tls_verify
+            || self.proxy_url.is_some()
+            || self.tls_server_name.is_some()
+        {
+            return None;
+        }
         self.server
             .strip_prefix("https://")
             .and_then(|address| address.parse::<SocketAddr>().ok())
-            .is_some_and(|address| address.ip().is_loopback())
-            && !self.certificate_authority_data.is_empty()
-            && !self.insecure_skip_tls_verify
-            && self.proxy_url.is_none()
-            && self.tls_server_name.is_none()
+            .filter(|address| address.ip().is_loopback())
     }
 }
 
