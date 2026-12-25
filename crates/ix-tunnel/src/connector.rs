@@ -675,6 +675,26 @@ fn has_connector_chart(release: &InstalledRelease) -> bool {
 }
 
 impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
+    /// The local package of the admitted chart, fetched when the store does not hold it.
+    fn connector_package(
+        &self,
+        chart: &ConnectorChart,
+        credentials: &Credentials,
+    ) -> Result<PathBuf, Error> {
+        match &chart.origin {
+            ChartOrigin::Local(path) => Ok(path.clone()),
+            ChartOrigin::Registry => {
+                let registry = credentials.registry.as_ref().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Credential,
+                        "The connector chart needs a registry credential.",
+                    )
+                })?;
+                self.authority.fetch_connector_chart(chart, registry)
+            }
+        }
+    }
+
     /// Converge the connector to the admitted chart and the given credentials.
     #[implements(
         "FR-123-AC-1",
@@ -690,18 +710,7 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
         credentials: &Credentials,
     ) -> Result<ConnectorOutcome, Error> {
         let provider = &self.provider;
-        let path = match &chart.origin {
-            ChartOrigin::Local(path) => path.clone(),
-            ChartOrigin::Registry => {
-                let registry = credentials.registry.as_ref().ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Credential,
-                        "The connector chart needs a registry credential.",
-                    )
-                })?;
-                self.authority.fetch_connector_chart(chart, registry)?
-            }
-        };
+        let path = self.connector_package(chart, credentials)?;
         let mut values = Map::new();
         insert_path(&mut values, &chart.secret_name_value, SECRET)?;
         insert_path(&mut values, &chart.secret_key_value, SECRET_KEY)?;

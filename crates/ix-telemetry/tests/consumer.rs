@@ -113,8 +113,8 @@ fn a_module_observes_each_terminal_report_without_its_content() {
 
         assert!(!format!("{event:?}").contains("sentinel"));
         let encoded = serde_json::to_value(&event).expect("serialize event");
-        assert_eq!(encoded["operation"], "module_command");
-        assert_eq!(encoded["outcome"], outcome);
+        assert_eq!(encoded.get("operation"), Some(&json!("module_command")));
+        assert_eq!(encoded.get("outcome"), Some(&json!(outcome)));
         assert!(!encoded.to_string().contains("sentinel"));
     }
 }
