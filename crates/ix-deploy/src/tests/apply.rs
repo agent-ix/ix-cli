@@ -328,7 +328,7 @@ fn apply_recovers_a_lost_helm_reply_without_a_duplicate_upgrade() -> Test {
         code(plan.apply(&mut session, false)),
         Some(DeployErrorCode::Unavailable)
     );
-    assert!(session.take_log().is_empty());
+    assert_eq!(session.take_log(), [] as [String; 0]);
 
     session.guarded = true;
     session.reply = Some(LostReply {
@@ -512,7 +512,7 @@ fn a_release_that_appeared_after_its_install_render_is_refused() -> Test {
         reports.first().and_then(|report| report.diagnostic),
         Some("deploy_conflict")
     );
-    assert!(session.take_log().is_empty());
+    assert_eq!(session.take_log(), [] as [String; 0]);
     Ok(())
 }
 
@@ -549,7 +549,7 @@ fn source_apply_orders_build_load_helm_and_restart_on_the_bound_target() -> Test
         code(unbound.apply(&mut session, true)),
         Some(DeployErrorCode::Unavailable)
     );
-    assert!(session.take_log().is_empty());
+    assert_eq!(session.take_log(), [] as [String; 0]);
 
     write(&makefile, BOUND_MAKEFILE)?;
     let plan = rendered(
@@ -854,7 +854,7 @@ fn every_required_credential_is_checked_after_authority_and_before_any_write() -
         code(selected()?.apply(&mut session, true)),
         Some(DeployErrorCode::Unavailable)
     );
-    assert!(session.take_log().is_empty());
+    assert_eq!(session.take_log(), [] as [String; 0]);
 
     // A stale receipt or another authority refusal ends the preflight before a lookup.
     let plan = rendered(selected()?, RenderMode::Install)?;
@@ -863,7 +863,7 @@ fn every_required_credential_is_checked_after_authority_and_before_any_write() -
         code(plan.apply(&mut session, true)),
         Some(DeployErrorCode::Unavailable)
     );
-    assert!(session.take_log().is_empty());
+    assert_eq!(session.take_log(), [] as [String; 0]);
 
     session.guarded = true;
     session.unresolved.insert("two-login".to_owned());
@@ -1187,7 +1187,7 @@ fn guarded_helm_writes_only_the_admitted_object_payload_on_the_exact_target() ->
             reports.first().and_then(|report| report.diagnostic),
             Some("deploy_conflict")
         );
-        assert!(session.api.writes.is_empty());
+        assert_eq!(session.api.writes, [] as [(ObjectKey, EffectKind); 0]);
     }
 
     // An existing object without verified ownership stops the plan before Helm.

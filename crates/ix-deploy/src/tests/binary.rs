@@ -284,7 +284,7 @@ fn real_helm_resolves_ranges_without_a_host_credential() -> Test {
         Some(DeployErrorCode::Provider)
     );
     let requests = registry.take();
-    assert!(!requests.is_empty());
+    assert_ne!(requests, [] as [String; 0]);
     assert!(
         requests
             .iter()

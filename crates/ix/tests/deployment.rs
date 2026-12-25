@@ -546,7 +546,7 @@ fn an_interrupted_preview_stops_helm_and_reports_the_interruption() -> Test {
     assert!(signal.success());
     let output = child.wait_with_output()?;
     assert_eq!(output.status.code(), Some(130));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(!is_running(&helm)?);
     Ok(())
 }

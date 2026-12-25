@@ -907,7 +907,7 @@ fn deployment_guard_shares_lifecycle_exclusion_and_refuses_replaced_members()
             .map(|error| error.code()),
         Some(ErrorCode::Target)
     );
-    assert!(fixture.writes().is_empty());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     Ok(())
 }
 

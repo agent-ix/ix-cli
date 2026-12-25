@@ -397,7 +397,7 @@ fn vendored_dependencies_need_no_resolution_and_offline_needs_refuse() -> Test {
         code(helm.render(first(&missing)?, RenderMode::Install)),
         Some(DeployErrorCode::Unavailable)
     );
-    assert!(provider.verbs().is_empty());
+    assert_eq!(provider.verbs(), [] as [String; 0]);
     assert_eq!(
         code(helm.resolve_dependencies(missing)),
         Some(DeployErrorCode::Unavailable),
@@ -428,7 +428,7 @@ fn vendored_dependencies_need_no_resolution_and_offline_needs_refuse() -> Test {
     let vendored = Provider::rendering(deployment("demo", "demo"));
     let plan = source(root.path(), &["demo"], None)?;
     Helm::new(&vendored).resolve_dependencies(plan)?;
-    assert!(vendored.verbs().is_empty());
+    assert_eq!(vendored.verbs(), [] as [String; 0]);
     assert!(first(&online(true)?)?.requires_dependency_resolution());
     assert_eq!(
         code(planned(root.path(), &["demo"], |options| options.refresh = true)),
