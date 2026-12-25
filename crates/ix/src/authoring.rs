@@ -17,7 +17,7 @@ use ix_authoring::{
 use ix_cli_kit::Outcome;
 use ix_marketplace::TargetPlatform;
 use ix_marketplace::execution::{
-    ChildScope, Interruption, ModuleRegistry, StructuredOutcome, Supervision, child_environment,
+    Interruption, ModuleRegistry, StructuredOutcome, Supervision, child_environment,
 };
 use ix_module::protocol::{PROTOCOL_VERSION, TerminalReport};
 use ix_trace_rs::implements;
@@ -161,11 +161,9 @@ fn test(
         runs.push((case, bind(case, &registry)?));
     }
     if !runs.is_empty() {
-        let mut supervision = providers
+        let supervision = providers
             .supervision()
             .map_err(AuthoringError::Supervision)?;
-        // A time limit must reach every process that the case started.
-        supervision.passthrough = ChildScope::Owned;
         for (case, invocation) in runs {
             execute(case, invocation, &registry, &supervision, output)?;
             result_line(output.stdout, &format!("Passed {}", case.name))?;
@@ -236,7 +234,7 @@ fn execute(
     supervision.interrupts.limit(case.timeout());
     let outcome = match invocation {
         ModuleInvocation::Passthrough { route, args } => route
-            .run_passthrough(&args, environment, supervision)
+            .run_passthrough_contained(&args, environment, supervision)
             .map(|status| compare_status(case, status)),
         ModuleInvocation::Structured { route, argv } => modules::structured(
             &name,

@@ -36,7 +36,39 @@ impl ModuleRoute<'_> {
         environment: Vec<(OsString, OsString)>,
         supervision: &Supervision,
     ) -> Result<ExitStatus, ExecutionError> {
-        let scope = supervision.passthrough;
+        self.passthrough(args, environment, supervision, Lifetime::Child)
+    }
+
+    /// Run a passthrough route that may leave no process behind.
+    ///
+    /// The child leads its own process group whatever `supervision` selects, so it
+    /// cannot read from the terminal. When it exits, the rest of the group is
+    /// terminated, and killed after the contract's cancellation grace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the authority's denial, a spawn failure or a supervision failure.
+    #[implements("FR-137-AC-3", "FR-137-AC-5")]
+    pub fn run_passthrough_contained(
+        &self,
+        args: &[&OsStr],
+        environment: Vec<(OsString, OsString)>,
+        supervision: &Supervision,
+    ) -> Result<ExitStatus, ExecutionError> {
+        self.passthrough(args, environment, supervision, Lifetime::Group)
+    }
+
+    fn passthrough(
+        &self,
+        args: &[&OsStr],
+        environment: Vec<(OsString, OsString)>,
+        supervision: &Supervision,
+        lifetime: Lifetime,
+    ) -> Result<ExitStatus, ExecutionError> {
+        let scope = match lifetime {
+            Lifetime::Child => supervision.passthrough,
+            Lifetime::Group => ChildScope::Owned,
+        };
         let mut child = self.launch(|entrypoint| {
             let mut command = Command::new(entrypoint);
             command.args(args).env_clear().envs(environment);
@@ -48,6 +80,12 @@ impl ModuleRoute<'_> {
                 if deadline.is_some() {
                     // A signal applies to the whole owned tree.
                     child.kill();
+                } else if lifetime == Lifetime::Group {
+                    child.stop(CANCEL_GRACE, |wait| {
+                        // A signal that arrives now still interrupts the run.
+                        let _ = supervision.interrupts.take();
+                        thread::sleep(wait);
+                    })?;
                 }
                 return Ok(status);
             }
@@ -63,6 +101,15 @@ impl ModuleRoute<'_> {
             thread::sleep(POLL);
         }
     }
+}
+
+/// How long the processes of a passthrough run may last.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Lifetime {
+    /// The run ends with the direct child. Others in its group may continue.
+    Child,
+    /// The run ends with the child's whole group.
+    Group,
 }
 
 fn forwards(scope: ChildScope, signal: i32) -> bool {

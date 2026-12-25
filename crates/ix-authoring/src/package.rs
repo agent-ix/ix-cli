@@ -11,7 +11,7 @@ use ix_marketplace::lifecycle::ArtifactLimits;
 use ix_marketplace::{
     ArtifactDigest, CatalogEntry, CatalogError, CatalogErrorCode, CatalogIndex, CatalogRelease,
     ContributionKind, INDEX_FILENAME, ModuleName, PackageLocation, PlatformArtifact, PublisherId,
-    write_index,
+    StagedIndex,
 };
 use ix_module::manifest;
 use ix_trace_rs::implements;
@@ -43,7 +43,7 @@ pub struct PackageReport<'a> {
 /// # Errors
 /// Returns a refusal before writing when the output directory is unsuitable or the
 /// index holds a conflicting release. An I/O failure leaves the index unchanged.
-#[implements("FR-138-AC-2", "FR-138-AC-3", "FR-138-AC-4")]
+#[implements("FR-138-AC-2", "FR-138-AC-3", "FR-138-AC-4", "FR-138-AC-6")]
 pub fn publish_package<'a>(
     module: &'a InspectedModule,
     output: &Path,
@@ -76,6 +76,12 @@ pub fn publish_package<'a>(
         None
     };
     let next = release(module, artifact, current.as_ref())?;
+    // A refusal of the new index must leave the package unpublished.
+    let next = if current.as_ref() == Some(&next) {
+        None
+    } else {
+        Some(StagedIndex::new(&output, &next)?)
+    };
     let destination = output.join(file);
     let mut temporary = NamedTempFile::new_in(&output)?;
     temporary.write_all(package.bytes())?;
@@ -83,8 +89,8 @@ pub fn publish_package<'a>(
     temporary
         .persist(&destination)
         .map_err(|error| error.error)?;
-    if current.as_ref() != Some(&next) {
-        write_index(&output, &next)?;
+    if let Some(next) = next {
+        next.publish()?;
     }
     Ok(PackageReport {
         module: report.module,

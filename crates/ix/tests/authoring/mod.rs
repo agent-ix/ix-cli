@@ -87,6 +87,24 @@ impl Workspace {
         module
     }
 
+    /// Writes a module whose only route runs `program` as a passthrough script.
+    pub(super) fn script(&self, name: &str, program: &str, cases: &str) -> PathBuf {
+        let module = self.path(name);
+        fs::create_dir_all(module.join("bin")).expect("module directory");
+        fs::write(module.join("bin/demo"), program).expect("program");
+        set_mode(&module.join("bin/demo"), 0o755);
+        let split = "[[commands.routes]]";
+        let (header, _) = EXECUTABLE.split_once(split).expect("header");
+        let (_, raw) = EXECUTABLE.rsplit_once(split).expect("route");
+        fs::write(
+            module.join("ix-module.toml"),
+            format!("{header}{split}{raw}"),
+        )
+        .expect("manifest");
+        fs::write(module.join("ix-module-test.toml"), cases).expect("fixtures");
+        module
+    }
+
     /// Writes a module whose server start target records that it ran.
     pub(super) fn declarative(&self, name: &str) -> PathBuf {
         let module = self.path(name);

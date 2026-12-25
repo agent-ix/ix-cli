@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ix_cli_kit::Outcome;
+use ix_marketplace::MAX_INDEX_BYTES;
 use ix_trace_rs::trace;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -506,38 +507,47 @@ fn a_signal_cancels_the_run_even_when_the_child_exits_as_expected() {
     assert!(!marker.exists());
 }
 
+#[trace("FR-137-AC-5")]
+#[test]
+fn a_case_leaves_no_background_process() {
+    let workspace = Workspace::new();
+    let left = workspace.path("left");
+    let text = left.to_str().expect("UTF-8 workspace");
+    // The background process keeps the inherited standard output open.
+    let program = "#!/bin/sh\ncase \"$1\" in\n\
+                   leave) sleep 60 & echo $! > \"$2\"; exit \"$3\" ;;\n\
+                   gone) if kill -0 \"$(cat \"$2\")\"; then exit 1; fi ;;\nesac\n";
+    let passing = [
+        case("leaves", "raw", &["leave", text, "0"], "{ exit = 0 }"),
+        case("follows", "raw", &["gone", text], "{ exit = 0 }"),
+    ];
+    let started = Instant::now();
+    success(&workspace.module(
+        "test",
+        &workspace.script("passing", program, &passing.concat()),
+        &[],
+    ));
+    let failing = case("leaves", "raw", &["leave", text, "3"], "{ exit = 0 }");
+    let output = workspace.module("test", &workspace.script("failing", program, &failing), &[]);
+    failure(&output, Outcome::Refused, "fixture_failed");
+    let id = fs::read_to_string(&left).expect("process ID");
+    let id = Pid::from_raw(id.trim().parse().expect("process ID"));
+    assert!(kill(id, None).is_err());
+    assert!(started.elapsed() < Duration::from_secs(50));
+}
+
 #[trace("FR-137-AC-4")]
 #[test]
 fn a_case_sees_scratch_configuration_and_no_operation() {
     let workspace = Workspace::new();
     fs::write(workspace.path("root/secret"), "sentinel").expect("caller configuration");
     let report = workspace.path("report");
-    let module = workspace.path("scratch");
-    fs::create_dir_all(module.join("bin")).expect("module directory");
     let program = format!(
         "#!/bin/sh\nls -A \"$IX_CONFIG_ROOT\" > '{0}.files' && printf %s \"$IX_CONFIG_ROOT\" > '{0}'\n",
         report.display()
     );
-    fs::write(module.join("bin/demo"), program).expect("program");
-    set_mode(&module.join("bin/demo"), 0o755);
-    let header = EXECUTABLE
-        .split("[[commands.routes]]")
-        .next()
-        .expect("header");
-    let raw = EXECUTABLE
-        .rsplit("[[commands.routes]]")
-        .next()
-        .expect("route");
-    fs::write(
-        module.join("ix-module.toml"),
-        format!("{header}[[commands.routes]]{raw}"),
-    )
-    .expect("manifest");
-    fs::write(
-        module.join("ix-module-test.toml"),
-        case("looks", "raw", &[], "{ exit = 0 }"),
-    )
-    .expect("fixtures");
+    let looks = case("looks", "raw", &[], "{ exit = 0 }");
+    let module = workspace.script("scratch", &program, &looks);
     success(&workspace.module("test", &module, &[]));
     let scratch = fs::read_to_string(&report).expect("configuration root");
     assert_ne!(Path::new(&scratch), workspace.path("root"));
@@ -665,6 +675,91 @@ fn a_published_release_only_gains_platforms() {
         fs::write(&manifest, source).expect("manifest");
         failure(&package(platform), Outcome::Refused, kind);
         assert_eq!(tree(&out), before, "{edit:?}");
+    }
+}
+
+#[trace("FR-138-AC-3")]
+#[test]
+fn an_index_past_its_limit_refuses_the_package() {
+    let workspace = Workspace::new();
+    let module = workspace.declarative("api");
+    let index = workspace.out().join("ix-index.json");
+    result(&workspace.package(&module, &[]));
+    let alone = fs::read(&index).expect("index").len();
+    for (excess, fits) in [(0, true), (1, false)] {
+        fs::remove_dir_all(workspace.out()).expect("remove output");
+        fs::create_dir(workspace.out()).expect("output directory");
+        let padded = |padding: usize| {
+            format!(
+                r#"{{"name":"edge","version":"1.0.0+{}","contributions":["command"]}}"#,
+                "a".repeat(padding)
+            )
+        };
+        // One comma separates the padded entry from the new one.
+        let padding = MAX_INDEX_BYTES + excess - alone - padded(0).len() - 1;
+        let source = format!(
+            r#"{{"schema_version":1,"publisher":"acme","entries":[{}]}}"#,
+            padded(padding)
+        );
+        fs::write(&index, source).expect("padded index");
+        let before = tree(&workspace.out());
+        let output = workspace.package(&module, &[]);
+        if fits {
+            result(&output);
+            assert_eq!(fs::read(&index).expect("index").len(), MAX_INDEX_BYTES);
+        } else {
+            failure(&output, Outcome::Refused, "catalog_index_too_large");
+            // Printing a difference would repeat the padding.
+            assert!(
+                tree(&workspace.out()) == before,
+                "the refusal changed the output"
+            );
+        }
+    }
+}
+
+#[trace("FR-138-AC-6")]
+#[test]
+fn concurrent_runs_publish_every_package() {
+    const RUNS: usize = 6;
+    let workspace = Workspace::new();
+    let module = workspace.declarative("api");
+    let out = workspace.out();
+    let held = fs::File::open(&out).expect("output directory");
+    held.lock().expect("directory lock");
+    let runs: Vec<_> = (0..RUNS)
+        .map(|run| {
+            workspace
+                .command()
+                .args(["module", "package"])
+                .arg(&module)
+                .arg("--output-dir")
+                .arg(&out)
+                .args(["--platform", &format!("linux/arch{run}")])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start native ix")
+        })
+        .collect();
+    // Gives a run that ignores the lock time to publish. A run that respects it
+    // publishes nothing however long this takes.
+    thread::sleep(Duration::from_secs(2));
+    let published = tree(&out);
+    drop(held);
+    for run in runs {
+        success(&run.wait_with_output().expect("native ix"));
+    }
+    assert!(published.is_empty(), "{:?}", published.keys());
+    let index: Value = serde_json::from_slice(&fs::read(out.join("ix-index.json")).expect("index"))
+        .expect("JSON index");
+    let artifacts = index["entries"][0]["release"]["artifacts"]
+        .as_array()
+        .expect("artifacts");
+    assert_eq!(artifacts.len(), RUNS);
+    for artifact in artifacts {
+        let location = artifact["location"].as_str().expect("location");
+        assert!(out.join(location).is_file(), "{location}");
     }
 }
 

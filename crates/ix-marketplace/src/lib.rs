@@ -40,4 +40,4 @@ pub use source::{
     CatalogCredentialRef, CatalogSource, CatalogSourceId, ContributionName, GitRevision,
     HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, SourceLocation,
 };
-pub use storage::{CatalogCache, write_index};
+pub use storage::{CatalogCache, StagedIndex, write_index};
