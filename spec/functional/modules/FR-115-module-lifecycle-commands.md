@@ -38,7 +38,9 @@ publishing receipts.
 
 When approval is needed, the host shall present the action, canonical scope,
 planned generation, and complete exact lock or receipt selection and its
-effect on activation. An approval authorizes that plan for the selected
+effect on activation. A receipt selection identifies the module and version
+of each retained receipt and the activation that the action ends, and marks a
+receipt that is already absent. An approval authorizes that plan for the selected
 action. An install lock supplied by a project, a general confirmation flag,
 and a grant of artifact trust confer no install approval. A noninteractive
 request without matching host-issued approval returns `approval_required`.
@@ -57,6 +59,7 @@ activation identifies the installed receipts and the activation failure.
 | FR-115-AC-2 | Inspect a proposed install that contains a dependency. Approval displays both exact artifacts and their digests and binds the action and scope. Declining, omitting approval in noninteractive mode, or reusing approval with a different action, dependency digest or scope produces no receipt publication. | Test |
 | FR-115-AC-3 | Install from a matching approved lock, then request an inactive installation of a different version. The first reports the committed activation. The second reports the retained receipt and leaves the first activation selected. A failed activation after receipt commit reports that receipt as installed. | Test |
 | FR-115-AC-4 | Undo or remove by exact receipt IDs selected from the same scope. An unknown or wrong-scope rollback receipt returns `receipt_missing`. An already removed receipt reports absence and writes no generation. | Test |
+| FR-115-AC-5 | Request noninteractive removal of an active receipt, an inactive receipt and an already removed receipt. The presented plan names the scope and generation, the module and version of both retained receipts, the activation that ends and the absent receipt. The request returns `approval_required` and changes no state. | Test |
 
 ## Dependencies
 

@@ -56,7 +56,9 @@ A retry shall reconfirm the durability of the genesis reference before
 enrollment and of enrollment before first publication, including when a
 prior attempt left the renamed records visible. Reusing a verified content
 object shall reconfirm its directory entry is durable before receipt
-publication.
+publication. Each mutation shall also reconfirm the directory entries of the
+lifecycle store it writes to before publishing. A directory left visible by an
+interrupted writer is no evidence that its entry is durable.
 
 Readers, including authorization checks in freshly started processes,
 shall take the read side of that gate when selecting a generation. A
@@ -140,7 +142,7 @@ abandoned writer.
 | FR-063-AC-7 | Hold an install after sealing and hold a link awaiting approval. Run reclamation in a second process against each stage. Both live candidates survive and commit. After abandoning another candidate and releasing ownership, reclamation can remove that stage. | Test |
 | FR-063-AC-8 | Invoke `ix modules repair` in a fresh process on each of the surviving-reference fixtures in FR-063-AC-3. Each successful repair exposes the exact observed durable generation and writes no replacement generation. The same command on a never-enrolled scope makes no storage changes. | Test |
 | FR-063-AC-9 | Inject intent removal failure and, separately, directory sync failure after a successful removal. Both return `retirement_unconfirmed` with the committed phase. A fresh reader sees `publication_uncertain` while the marker remains and sees the durable generation when the marker is absent. Retry repair for both visible-marker and absent-marker cases and verify durable retirement without changing generation or activation IDs. | Test |
-| FR-063-AC-10 | Fail the directory sync after renaming the genesis reference, enrollment record and verified content object in separate fixtures. Retry with the same sync fault and observe zero receipt publication. Remove the fault and observe successful publication. | Test |
+| FR-063-AC-10 | Fail the directory sync after creating the lifecycle directories and after renaming the genesis reference, enrollment record and verified content object, in separate fixtures. Retry with the same sync fault and observe zero receipt publication. Remove the fault and observe successful publication. | Test |
 
 ## Dependencies
 

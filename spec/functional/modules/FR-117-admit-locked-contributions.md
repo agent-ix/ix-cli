@@ -45,8 +45,8 @@ Check the whole proposed closure, including existing retained receipts
 selected by the lock. Each external member must name a contribution on
 the exact dependency receipt selected for that module by the lock. If the
 artifact adds, removes, renames or changes a locked contribution or
-member, then the marketplace shall return `admission_rejected` with a
-typed lock mismatch cause. This refusal publishes no part of the
+member, then the marketplace shall return `admission_rejected` with the
+typed cause `lock_mismatch`. This refusal publishes no part of the
 candidate closure.
 
 The host supplies the immutable artifact and validated host context to
@@ -61,7 +61,7 @@ admission or authority to start work.
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-117-AC-1 | An admitted declaration set in different order matches the lock and all of its external members bind to their exact selected receipts. No executable starts during comparison. | Test |
-| FR-117-AC-2 | Fixture manifests with an extra command, missing server or changed external member each return a typed lock mismatch and publish zero receipts, even if all artifact digests and module identities match. | Test |
+| FR-117-AC-2 | Fixture manifests with an extra command, missing server or changed external member each return `admission_rejected` with cause `lock_mismatch` and publish zero receipts, even if all artifact digests and module identities match. | Test |
 | FR-117-AC-3 | Without the canonical admission adapter, an otherwise valid candidate returns `admission_unavailable` and publishes neither a receipt nor a binding. Built-in commands remain available. | Test |
 | FR-117-AC-4 | Supply shape-valid locks that omit an ordinary dependency, add an undeclared dependency, or select a disallowed dependency version or source. Each returns `resolution_conflict` and publishes zero receipts. | Test |
 | FR-117-AC-5 | A supplied lock with a complete valid dependency graph installs using trusted local release metadata while offline. With the packages available but exact release metadata missing, the same request returns `release_metadata_unavailable` with zero remote reads or receipt publication. | Test |

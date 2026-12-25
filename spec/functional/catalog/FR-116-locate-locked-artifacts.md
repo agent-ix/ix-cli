@@ -30,7 +30,10 @@ inputs. A locator never enters the resolution lock or supplies approval or
 trust evidence.
 
 For a local source, resolve the locator from the configured index directory
-with contained, symlink-free lookup to a regular file. For an HTTPS,
+with contained, symlink-free lookup to a regular file. That directory is the
+parent of the configured index path. The operator may configure a path whose
+directory or index file is a symlink, with the same meaning as in a catalog
+search. Containment applies to the locator below the directory. For an HTTPS,
 official or private source, resolve it from the configured index directory
 at the same HTTPS origin, with redirects refused. Private transport
 authorization remains bound to the configured source. For a Git source,
@@ -58,7 +61,7 @@ source or release.
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-116-AC-1 | An index containing records with missing and valid locators round-trips with unchanged lock bytes. Absolute, escaping, encoded, empty, oversized and explicit null locators return `catalog_index_invalid`. | Test |
-| FR-116-AC-2 | Install a trusted package from a configured local index while offline with zero network and credential calls. A locator escaping through a symlink yields no package. A missing pinned dependency returns `offline_artifact_missing` with no publication. | Test |
+| FR-116-AC-2 | Install a trusted package from a configured local index while offline with zero network and credential calls. An index path through a symlinked directory or a symlinked index file installs the same package. A locator escaping through a symlink yields no package. A missing pinned dependency returns `offline_artifact_missing` with no publication. | Test |
 | FR-116-AC-3 | An online lookup requests only the locked identity at the bound source. A supplied lock whose exact release is absent returns `release_metadata_unavailable`, including when another source has a matching release for the same module, version, platform and digest. After exact metadata validation, a redirect, absent locator with no cache hit, or missing pinned Git blob yields `artifact_unavailable`. Located bytes with a wrong digest yield `artifact_mismatch`. | Test |
 
 ## Dependencies

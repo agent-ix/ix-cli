@@ -45,7 +45,7 @@ receipt and activation facts without disclosing secrets.
 |---|---|---|
 | FR-119-AC-1 | List an active receipt and a retained inactive version. Human and machine results identify the same exact IDs and selection, and another canonical project has no rows for these receipts. | Test |
 | FR-119-AC-2 | List after trust revocation and after verified content becomes unavailable. Reports distinguish the selected receipt from an eligible activation and show `trust_denied` and `artifact_mismatch`, respectively. Listing performs zero credential and remote calls. | Test |
-| FR-119-AC-3 | Compare a never-enrolled scope, a surviving intent and malformed committed state. Listing respectively returns an empty result, `publication_uncertain` with the repair command, and `state_invalid`. Each scope is byte-for-byte unchanged. | Test |
+| FR-119-AC-3 | Compare a never-enrolled scope, a surviving intent and malformed committed state. Listing respectively returns an empty result, `publication_uncertain` with the repair command, and `state_invalid`. Each scope is byte-for-byte unchanged. When the state root is inaccessible, listing and repair return `storage_unavailable`. | Test |
 
 ## Dependencies
 
