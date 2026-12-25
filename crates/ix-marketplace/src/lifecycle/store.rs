@@ -437,13 +437,15 @@ impl Store {
     }
 
     pub(super) fn related(&self) -> Result<Vec<Self>> {
+        if self.scope.project_root().is_some() {
+            let user =
+                InstallScope::from_stored(self.scope.state_root(), None).ok_or_else(invalid)?;
+            return Ok(vec![Self::new_at(self.root.clone(), user)?]);
+        }
         Ok(self
             .enrolled()?
             .into_iter()
-            .filter(|store| {
-                store.scope != self.scope
-                    && (self.scope.project_root().is_none() || store.scope.project_root().is_none())
-            })
+            .filter(|store| store.scope != self.scope)
             .collect())
     }
 
