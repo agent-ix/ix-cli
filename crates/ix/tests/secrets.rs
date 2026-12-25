@@ -571,7 +571,9 @@ fn marketplace_creates_a_root_that_age_admits_and_leaves_existing_modes() {
     }
     let refresh = ["marketplace", "refresh", "--source", "fixture"];
     let diagnostic = failure(
-        Fixture::group_writable(&existing, &refresh).arg("--diagnostics-format=json"),
+        Fixture::group_writable(&existing, &refresh)
+            .env("IX_AGE_STORE", "isolated")
+            .arg("--diagnostics-format=json"),
         Outcome::Refused,
         "catalog_credential_unavailable",
     );
