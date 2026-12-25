@@ -158,18 +158,28 @@ impl<'a> ConfigStore<'a> {
         let namespace = self.namespace(namespace)?;
         let file = self.roots.user_file(namespace.id());
         ensure_parent(&file)?;
-        let (original, staged) = {
+        let parent = file
+            .parent()
+            .ok_or(ConfigError::RootUnavailable("namespace"))?;
+        let workspace = Builder::new()
+            .prefix(".ix-config-edit-")
+            .tempdir_in(parent)
+            .map_err(|error| ConfigError::io("stage", &file, error))?;
+        let filename = file
+            .file_name()
+            .ok_or(ConfigError::RootUnavailable("namespace"))?;
+        let staged = workspace.path().join(filename);
+        let original = {
             let _lock = WriterLock::acquire(&file)?;
             let original = read_bytes(&file)?;
-            let contents = match &original {
-                Some(bytes) => bytes.clone(),
-                None => encode(&file, &namespace.validate(Document::new())?)?,
-            };
-            let mut staged = temp_file(&file)?;
-            staged
-                .write_all(&contents)
-                .map_err(|error| ConfigError::io("stage", &file, error))?;
-            (original, staged.into_temp_path())
+            match &original {
+                Some(bytes) => publish(&staged, bytes)?,
+                None => publish(
+                    &staged,
+                    &encode(&file, &namespace.validate(Document::new())?)?,
+                )?,
+            }
+            original
         };
         editor(&staged)?;
         let edited = read_bytes(&staged)?.ok_or(ConfigError::EditorFailed)?;

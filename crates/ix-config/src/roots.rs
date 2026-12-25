@@ -4,7 +4,7 @@
 //! Select the invocation's configuration, project and cache roots (FR-075).
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use ix_cli_kit::config::{self, Source};
 use ix_trace_rs::implements;
@@ -47,12 +47,6 @@ impl ConfigRoots {
         no_project: bool,
         env: &impl Environment,
     ) -> Result<Self, ConfigError> {
-        let home = env
-            .var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(home::home_dir);
-        let user_default = base(env, "XDG_CONFIG_HOME", home.as_deref(), ".config");
         let selected = config::resolve(
             flag.filter(|value| !value.is_empty())
                 .map(PathBuf::from)
@@ -61,28 +55,38 @@ impl ConfigRoots {
                 .filter(|value| !value.is_empty())
                 .map(|value| ("IX_CONFIG_ROOT", Some(PathBuf::from(value)))),
             None,
-            user_default,
+            None,
         );
-        let user = cwd.join(
-            selected
-                .value
-                .ok_or(ConfigError::RootUnavailable("configuration"))?,
-        );
-        let (user_origin, cache) = match selected.source {
-            Source::Flag => (Origin::Flag, user.join("cache")),
-            Source::Env => (Origin::Environment("IX_CONFIG_ROOT"), user.join("cache")),
-            Source::Default | Source::File => {
-                let origin = if env
-                    .var("XDG_CONFIG_HOME")
-                    .is_some_and(|value| !value.is_empty())
-                {
+        let (user, user_origin, cache) = match selected.value {
+            Some(path) => {
+                let user = resolve_path(cwd, &path);
+                let cache = user.join("cache");
+                let origin = if selected.source == Source::Flag {
+                    Origin::Flag
+                } else {
+                    Origin::Environment("IX_CONFIG_ROOT")
+                };
+                (user, origin, cache)
+            }
+            None => {
+                let config_home = nonempty_path(env, "XDG_CONFIG_HOME");
+                let cache_home = nonempty_path(env, "XDG_CACHE_HOME");
+                let home = if config_home.is_none() || cache_home.is_none() {
+                    nonempty_path(env, if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                        .or_else(home::home_dir)
+                } else {
+                    None
+                };
+                let origin = if config_home.is_some() {
                     Origin::Environment("XDG_CONFIG_HOME")
                 } else {
                     Origin::Default
                 };
-                let cache = base(env, "XDG_CACHE_HOME", home.as_deref(), ".cache")
+                let user = base(config_home, home.as_deref(), ".config")
+                    .ok_or(ConfigError::RootUnavailable("configuration"))?;
+                let cache = base(cache_home, home.as_deref(), ".cache")
                     .ok_or(ConfigError::RootUnavailable("cache"))?;
-                (origin, cwd.join(cache))
+                (resolve_path(cwd, &user), origin, resolve_path(cwd, &cache))
             }
         };
         Ok(Self {
@@ -136,15 +140,27 @@ pub(crate) fn namespace_file(root: &Path, id: NamespaceId) -> PathBuf {
     }
 }
 
-fn base(
-    env: &impl Environment,
-    variable: &str,
-    home: Option<&Path>,
-    fallback: &str,
-) -> Option<PathBuf> {
+fn nonempty_path(env: &impl Environment, variable: &str) -> Option<PathBuf> {
     env.var(variable)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(fallback)))
+}
+
+fn base(xdg: Option<PathBuf>, home: Option<&Path>, fallback: &str) -> Option<PathBuf> {
+    xdg.or_else(|| home.map(|home| home.join(fallback)))
         .map(|base| base.join("ix"))
+}
+
+fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in cwd.join(path).components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    resolved
 }

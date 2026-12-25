@@ -158,6 +158,14 @@ impl Namespace {
         self.id
     }
 
+    /// Dot-notated schema field paths, with dynamic maps represented as a unit.
+    #[must_use]
+    pub fn field_paths(self) -> Vec<String> {
+        let mut paths = Vec::new();
+        self.root.collect_paths(&mut Vec::new(), &mut paths);
+        paths
+    }
+
     pub(crate) fn validate(self, document: Document) -> Result<Document, ConfigError> {
         let Value::Object(validated) = self
             .root
@@ -192,6 +200,19 @@ impl Namespace {
 }
 
 impl FieldKind {
+    fn collect_paths(self, path: &mut Vec<&'static str>, paths: &mut Vec<String>) {
+        match self {
+            Self::Object(fields, _) => {
+                for field in fields {
+                    path.push(field.name);
+                    field.kind.collect_paths(path, paths);
+                    path.pop();
+                }
+            }
+            _ => paths.push(path.join(".")),
+        }
+    }
+
     fn child(self, key: &str) -> Option<Self> {
         match self {
             Self::Object(fields, additional) => fields
@@ -348,13 +369,15 @@ fn legacy_truthiness(value: &Value) -> bool {
 }
 
 fn integer(value: &Value, min: u64, max: Option<u64>) -> Option<Number> {
+    const MAX_SAFE: u64 = 9_007_199_254_740_991;
+    let max = max.unwrap_or(MAX_SAFE).min(MAX_SAFE);
     let exact = match value {
         Value::Number(number) => number.as_u64(),
         Value::String(text) => text.trim().parse::<u64>().ok(),
         _ => None,
     };
     if let Some(number) = exact {
-        return (number >= min && max.is_none_or(|max| number <= max)).then(|| number.into());
+        return (min..=max).contains(&number).then(|| number.into());
     }
     let number = match value {
         Value::Number(number) => number.as_f64()?,
@@ -362,14 +385,11 @@ fn integer(value: &Value, min: u64, max: Option<u64>) -> Option<Number> {
         Value::String(text) => legacy_number(text)?,
         _ => return None,
     };
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "the legacy coercion accepts IEEE-754 numbers"
-    )]
-    if number.fract() != 0.0 || number < min as f64 || max.is_some_and(|max| number > max as f64) {
+    if number.fract() != 0.0 {
         return None;
     }
-    Number::from_f64(number)
+    let integral = format!("{number:.0}").parse::<u64>().ok()?;
+    (min..=max).contains(&integral).then(|| integral.into())
 }
 
 fn legacy_number(text: &str) -> Option<f64> {

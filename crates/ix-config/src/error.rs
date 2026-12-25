@@ -169,7 +169,7 @@ impl ConfigError {
     pub(crate) fn field(path: &[&str], expected: &'static str) -> Self {
         let field = path
             .iter()
-            .map(|segment| {
+            .map(|&segment| {
                 if segment.len() <= 64
                     && !segment.is_empty()
                     && segment
@@ -178,10 +178,9 @@ impl ConfigError {
                 {
                     segment
                 } else {
-                    &"<field>"
+                    "<field>"
                 }
             })
-            .copied()
             .collect::<Vec<_>>()
             .join(".");
         Self::InvalidField { field, expected }

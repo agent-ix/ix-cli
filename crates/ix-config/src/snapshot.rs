@@ -109,11 +109,6 @@ impl ConfigSnapshot {
         Some(value)
     }
 
-    /// Top-level keys in the validated namespace.
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.values.keys().map(String::as_str)
-    }
-
     /// Winning layers for a scalar or the contained leaves of a composite value.
     #[must_use]
     pub fn origins(&self, key: &str) -> BTreeSet<Origin> {
@@ -231,8 +226,8 @@ impl ConfigSnapshot {
 
 fn matching_origins(origins: &BTreeMap<Vec<String>, Origin>, path: &[String]) -> BTreeSet<Origin> {
     origins
-        .iter()
-        .filter(|(candidate, _)| candidate.starts_with(path))
+        .range(path.to_vec()..)
+        .take_while(|(candidate, _)| candidate.starts_with(path))
         .map(|(_, origin)| *origin)
         .collect()
 }
@@ -304,7 +299,14 @@ fn merge(
                 }
             }
             (_, value) => {
-                origins.retain(|path, _| !path.starts_with(prefix));
+                let replaced = origins
+                    .range(prefix.clone()..)
+                    .take_while(|(path, _)| path.starts_with(prefix))
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
+                for path in replaced {
+                    origins.remove(&path);
+                }
                 visit_leaves(&value, prefix, &mut |path| {
                     origins.insert(path.to_vec(), origin);
                 });
@@ -330,13 +332,12 @@ pub(crate) fn unregistered(
         let path = entry
             .map_err(|error| ConfigError::io("list", &directory, error))?
             .path();
-        let Some(stem) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
+        let Some(stem) = path.file_stem() else {
             continue;
         };
         if path
             .extension()
             .is_some_and(|extension| extension == "yaml")
-            && NamespaceId::is_valid(stem)
             && !namespaces
                 .iter()
                 .any(|namespace| namespace.id().as_str() == stem && stem != "core")
