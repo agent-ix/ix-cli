@@ -13,6 +13,7 @@ use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
 use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
 use ix_marketplace::{CatalogError, CatalogErrorCode};
+use ix_secrets::{SecretsError, SecretsErrorCode};
 use ix_trace_rs::implements;
 use ix_ui::TerminalSession;
 
@@ -26,7 +27,9 @@ enum ErrorCode {
     ProviderFailed,
     OutputFailed,
     Configuration(ConfigErrorCode),
+    Cluster(ix_cluster::ErrorCode),
     Marketplace(CatalogErrorCode),
+    Secrets(SecretsErrorCode),
 }
 
 impl ErrorCode {
@@ -38,7 +41,9 @@ impl ErrorCode {
             Self::ProviderFailed => "provider_failed",
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
+            Self::Cluster(reason) => cluster_kind(reason),
             Self::Marketplace(reason) => reason.as_str(),
+            Self::Secrets(reason) => reason.as_str(),
         }
     }
 }
@@ -83,7 +88,20 @@ pub(crate) enum HostError {
     #[error(transparent)]
     Configuration(#[from] ConfigError),
     #[error(transparent)]
+    Cluster(#[from] ix_cluster::Error),
+    #[error(transparent)]
     Marketplace(#[from] CatalogError),
+    #[error("{error}")]
+    Secrets {
+        error: SecretsError,
+        store: Option<std::path::PathBuf>,
+    },
+}
+
+impl From<SecretsError> for HostError {
+    fn from(error: SecretsError) -> Self {
+        Self::Secrets { error, store: None }
+    }
 }
 
 impl HostError {
@@ -115,7 +133,9 @@ impl HostError {
             | Self::ChildStatus(_) => ErrorCode::ProviderFailed,
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
+            Self::Cluster(error) => ErrorCode::Cluster(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
+            Self::Secrets { error, .. } => ErrorCode::Secrets(error.code()),
         }
     }
 
@@ -127,7 +147,10 @@ impl HostError {
             ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
             ErrorCode::ProviderFailed | ErrorCode::OutputFailed => Outcome::Internal.into(),
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
+            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted) => ExitCode::from(130),
+            ErrorCode::Cluster(_) => ExitCode::from(1),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
+            ErrorCode::Secrets(reason) => secrets_outcome(reason).into(),
         }
     }
 
@@ -147,6 +170,17 @@ impl HostError {
             }
             Self::Marketplace(error) => {
                 return write(marketplace::record(error, &error.to_string()));
+            }
+            Self::Secrets { error, store } => {
+                let subject = store.as_ref().map(|path| path.display().to_string());
+                return write(
+                    Record::error(error.code().as_str(), &error.to_string()).with_fields(
+                        DiagnosticFields {
+                            subject: subject.as_deref(),
+                            ..DiagnosticFields::default()
+                        },
+                    ),
+                );
             }
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),
@@ -183,6 +217,56 @@ impl HostError {
             _ => DiagnosticFields::default(),
         };
         write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
+    }
+}
+
+const fn cluster_kind(reason: ix_cluster::ErrorCode) -> &'static str {
+    use ix_cluster::ErrorCode as Cluster;
+
+    match reason {
+        Cluster::Invalid => "cluster_invalid",
+        Cluster::Absent => "cluster_absent",
+        Cluster::Provider => "cluster_provider_failed",
+        Cluster::Target => "cluster_target_unverified",
+        Cluster::ApiDenied => "cluster_api_denied",
+        Cluster::ApiAuthUnsupported => "cluster_api_auth_unsupported",
+        Cluster::Busy => "cluster_busy",
+        Cluster::Interrupted => "cluster_interrupted",
+        Cluster::Timeout => "cluster_timeout",
+        Cluster::Mismatch => "cluster_name_mismatch",
+        Cluster::Unavailable => "cluster_unavailable",
+        Cluster::Failed => "cluster_failed",
+    }
+}
+
+const fn secrets_outcome(reason: SecretsErrorCode) -> Outcome {
+    match reason {
+        SecretsErrorCode::IdInvalid
+        | SecretsErrorCode::Undeclared
+        | SecretsErrorCode::EnvironmentInvalid
+        | SecretsErrorCode::EmptyValue
+        | SecretsErrorCode::AgeSelectionInvalid => Outcome::Invalid,
+        SecretsErrorCode::EnvironmentOverride
+        | SecretsErrorCode::EnvironmentRetained
+        | SecretsErrorCode::Interrupted
+        | SecretsErrorCode::CatalogBindingDenied
+        | SecretsErrorCode::SharedAgeReadOnly
+        | SecretsErrorCode::KeyringLocked
+        | SecretsErrorCode::KeyringUnavailable
+        | SecretsErrorCode::IdentityMissing
+        | SecretsErrorCode::IdentityUnreadable
+        | SecretsErrorCode::IdentityInvalid
+        | SecretsErrorCode::PermissionsDenied
+        | SecretsErrorCode::CiphertextInvalid
+        | SecretsErrorCode::AgeAlias
+        | SecretsErrorCode::AgeLimit
+        | SecretsErrorCode::AgeUnavailable
+        | SecretsErrorCode::AgeBusy
+        | SecretsErrorCode::AgeSourceMissing
+        | SecretsErrorCode::AgeSourceChanged
+        | SecretsErrorCode::AgeDestinationOccupied
+        | SecretsErrorCode::AgeInterrupted => Outcome::Refused,
+        _ => Outcome::Internal,
     }
 }
 

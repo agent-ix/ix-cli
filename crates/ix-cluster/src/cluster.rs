@@ -1,0 +1,1062 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! kind/Docker authority, context verification, power, and teardown (FR-065, FR-068, FR-069).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ix_trace_rs::implements;
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use crate::{
+    ApiConnection, ApiReadiness, CommandRequest, CommandResult, Error, ErrorCode, Executor, Program,
+};
+
+pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
+const API_LIMIT: Duration = Duration::from_secs(60);
+const API_INTERVAL: Duration = Duration::from_secs(2);
+const CLUSTER_LABEL: &str = "io.x-k8s.kind.cluster";
+
+/// Validated exact kind cluster name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Target(String);
+
+impl Target {
+    /// Resolve and validate the kind cluster name, with the shipped default.
+    ///
+    /// # Errors
+    /// Returns invalid for an invalid or non-UTF-8 kind name.
+    #[implements("FR-065-AC-1")]
+    pub fn try_new(name: Option<&OsStr>) -> Result<Self, Error> {
+        let name = name.unwrap_or_else(|| OsStr::new("platform"));
+        let Some(name) = name.to_str() else {
+            return Err(Error::new(ErrorCode::Invalid, "Invalid kind cluster name."));
+        };
+        if !dns_label(name) || name.len() > 63 {
+            return Err(Error::new(ErrorCode::Invalid, "Invalid kind cluster name."));
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    /// Exact kind name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn canonical_context(&self) -> String {
+        format!("kind-{}", self.name())
+    }
+}
+
+pub(crate) fn dns_label(text: &str) -> bool {
+    let alphanumeric = |byte: &u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let bytes = text.as_bytes();
+    bytes.first().is_some_and(alphanumeric)
+        && bytes.last().is_some_and(alphanumeric)
+        && bytes.iter().all(|byte| alphanumeric(byte) || *byte == b'-')
+}
+
+/// Input captured by the host before binding a cluster invocation.
+#[derive(Clone, Copy)]
+pub struct Environment<'a> {
+    /// Explicit Docker context, when selected.
+    pub docker_context: Option<&'a OsStr>,
+    /// An explicit Docker endpoint, when selected without a context.
+    pub docker_host: Option<&'a OsStr>,
+    /// Effective kubeconfig path list, if supplied.
+    pub kubeconfig: Option<&'a OsStr>,
+    /// Common per-user lock directory, independent of the IX config root.
+    pub lock_root: &'a Path,
+}
+
+/// Verified, immutable client configuration for nested providers.
+pub struct Context {
+    file: NamedTempFile,
+    name: String,
+    pub(crate) endpoint: SocketAddr,
+    pub(crate) ca_data: String,
+    pub(crate) user: serde_json::Value,
+    pub(crate) namespace: Option<String>,
+}
+
+impl Context {
+    /// Path of the owner-only client configuration.
+    #[must_use]
+    pub fn kubeconfig(&self) -> &Path {
+        self.file.path()
+    }
+
+    /// Name of the verified context in the supplied client configuration.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Optional start hook, composed by the deployment and tunnel providers.
+pub trait TunnelHook {
+    /// Reconcile bound intent without prompting for credentials.
+    ///
+    /// # Errors
+    /// Returns a safe warning diagnostic on reconciliation failure.
+    fn reconcile(&mut self, target: &Target, context: &Context) -> Result<(), Error>;
+}
+
+/// Bound authority for one kind lifecycle invocation.
+pub struct Cluster<'a, E: Executor> {
+    pub(crate) executor: &'a E,
+    pub(crate) target: Target,
+    endpoint: String,
+    daemon_id: String,
+    kubeconfig: Option<&'a OsStr>,
+    lock_root: &'a Path,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Member {
+    pub(crate) id: String,
+    pub(crate) running: bool,
+    pub(crate) mounts: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Instance {
+    members: BTreeMap<String, Member>,
+}
+
+impl Instance {
+    fn ids(&self) -> BTreeSet<&str> {
+        self.members
+            .values()
+            .map(|member| member.id.as_str())
+            .collect()
+    }
+
+    pub(crate) fn members(&self) -> impl Iterator<Item = &Member> {
+        self.members.values()
+    }
+
+    pub(crate) fn same_members(&self, other: &Self) -> bool {
+        self.members
+            .iter()
+            .map(|(name, member)| (name, &member.id))
+            .eq(other
+                .members
+                .iter()
+                .map(|(name, member)| (name, &member.id)))
+    }
+}
+
+/// Desired container power state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Power {
+    /// Make nodes run.
+    Start,
+    /// Stop nodes while preserving storage.
+    Stop,
+}
+
+/// Result for one member node.
+#[derive(Debug, Eq, PartialEq)]
+pub struct MemberReport {
+    /// Verified container name for operator display.
+    pub node: String,
+    /// Actual provider outcome for the requested transition.
+    pub outcome: MemberOutcome,
+}
+
+/// Observed outcome of a requested member power transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberOutcome {
+    /// Verified in the running state.
+    Running,
+    /// Verified in the stopped state.
+    Stopped,
+    /// Docker reported failure or the requested state was not reached.
+    Failed,
+    /// No transition was dispatched and there is no verified resulting state.
+    Skipped,
+    /// A transition was dispatched but its result could not be verified.
+    Unknown,
+}
+
+impl MemberOutcome {
+    /// Stable display value for the requested power transition.
+    #[must_use]
+    pub const fn state(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Failed => "transition failed",
+            Self::Skipped => "skipped",
+            Self::Unknown => "transition outcome unknown",
+        }
+    }
+
+    /// Whether the requested state was verified.
+    #[must_use]
+    pub const fn verified(self) -> bool {
+        matches!(self, Self::Running | Self::Stopped)
+    }
+}
+
+/// Outcome of an existing cluster power operation.
+#[derive(Debug, Default)]
+pub struct PowerReport {
+    /// Result for each observed member.
+    pub nodes: Vec<MemberReport>,
+    /// Reachability result for a start, absent for a stop.
+    pub api_ready: Option<bool>,
+    /// Optional tunnel outcome. It cannot fail the start.
+    pub tunnel_warning: Option<String>,
+}
+
+/// A terminal power operation error with the member results known at that point.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct PowerFailure {
+    #[source]
+    error: Error,
+    report: PowerReport,
+}
+
+impl PowerFailure {
+    /// Stable error classification.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        self.error.code()
+    }
+
+    /// Separate the retained report and the diagnostic for rendering.
+    #[must_use]
+    pub fn into_parts(self) -> (PowerReport, Error) {
+        (self.report, self.error)
+    }
+}
+
+/// Interactive teardown question.
+#[derive(Clone, Copy)]
+pub enum Question<'a> {
+    /// Confirm intent to delete the named cluster.
+    Delete(&'a str),
+    /// Ask for the verbatim name of the selected cluster.
+    Name(&'a str),
+}
+
+/// Authorization reply with distinct input and cancellation outcomes.
+pub enum PromptReply {
+    /// Affirmative confirmation.
+    Confirmed,
+    /// Explicit decline, dismissal, or end of input.
+    Cancelled,
+    /// The exact text submitted at the name gate.
+    Text(String),
+}
+
+/// Terminal disposition for the teardown path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownReport {
+    /// Deletion and resulting absence were confirmed.
+    Deleted,
+    /// Successful discovery established absence.
+    Absent,
+    /// The operator refused or dismissed a confirmation.
+    Cancelled,
+}
+
+impl<E: Executor> Cluster<'_, E> {
+    /// Bind a logical cluster target to one local Docker daemon.
+    ///
+    /// # Errors
+    /// Returns a typed diagnostic if the selected provider is unavailable or cannot be bound.
+    pub fn connect<'a>(
+        executor: &'a E,
+        target: Target,
+        env: Environment<'a>,
+    ) -> Result<Cluster<'a, E>, Error> {
+        let docker = |args: &[OsString]| {
+            require(
+                executor.execute(CommandRequest {
+                    program: Program::Docker,
+                    args,
+                    input: &[],
+                    docker_host: None,
+                    kubeconfig: None,
+                    timeout: PROVIDER_LIMIT,
+                })?,
+                "resolve Docker context",
+            )
+        };
+        let endpoint = if let Some(host) = env.docker_host.filter(|_| env.docker_context.is_none())
+        {
+            host.to_str()
+                .map(str::to_owned)
+                .ok_or_else(invalid_provider)?
+        } else {
+            let name = if let Some(context) = env.docker_context {
+                context.to_os_string()
+            } else {
+                OsString::from(output_text(docker(&argv(["context", "show"]))?)?.trim())
+            };
+            let mut args = argv([
+                "context",
+                "inspect",
+                "--format",
+                "{{.Endpoints.docker.Host}}",
+                "--",
+            ]);
+            args.push(name);
+            output_text(docker(&args)?)?.trim().to_owned()
+        };
+        if !endpoint
+            .strip_prefix("unix://")
+            .is_some_and(|path| Path::new(path).is_absolute())
+        {
+            return Err(invalid_provider());
+        }
+        let mut cluster = Cluster {
+            executor,
+            target,
+            endpoint,
+            daemon_id: String::new(),
+            kubeconfig: env.kubeconfig,
+            lock_root: env.lock_root,
+        };
+        cluster.daemon_id = cluster.daemon()?;
+        Ok(cluster)
+    }
+
+    /// Return the exact selected cluster name.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    fn daemon(&self) -> Result<String, Error> {
+        let result = self.provider(
+            Program::Docker,
+            &argv(["info", "--format", "{{.ID}}"]),
+            &[],
+            PROVIDER_LIMIT,
+        )?;
+        let id = output_text(result)?.trim().to_owned();
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':' | b'_'))
+        {
+            return Err(invalid_provider());
+        }
+        Ok(id)
+    }
+
+    #[implements("FR-065-AC-4")]
+    pub(crate) fn lease(&self) -> Result<File, Error> {
+        self.executor.check_cancelled()?;
+        fs::create_dir_all(self.lock_root).map_err(|_| lock_error())?;
+        let id = self.daemon_id.replace(':', ".");
+        let path = self
+            .lock_root
+            .join(format!("{id}.{}.lock", self.target.name()));
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .mode(0o600)
+                .custom_flags(OFlags::NOFOLLOW.bits().cast_signed());
+        }
+        let file = options.open(path).map_err(|_| lock_error())?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(Error::new(
+                ErrorCode::Busy,
+                "A lifecycle mutation for the selected cluster is already running.",
+            )),
+            Err(TryLockError::Error(_)) => Err(lock_error()),
+        }
+    }
+
+    pub(crate) fn provider(
+        &self,
+        program: Program,
+        args: &[OsString],
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<CommandResult, Error> {
+        let result = self.execute_provider(program, args, input, timeout)?;
+        require(
+            result,
+            match program {
+                Program::Docker => "Docker request",
+                Program::Kind => "kind request",
+                Program::Kubectl => "Kubernetes request",
+            },
+        )
+    }
+
+    fn execute_provider(
+        &self,
+        program: Program,
+        args: &[OsString],
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<CommandResult, Error> {
+        self.executor.execute(CommandRequest {
+            program,
+            args,
+            input,
+            docker_host: Some(&self.endpoint),
+            kubeconfig: self.kubeconfig,
+            timeout,
+        })
+    }
+
+    #[implements("FR-065-AC-3")]
+    pub(crate) fn observe(&self) -> Result<Option<Instance>, Error> {
+        if self.daemon()? != self.daemon_id {
+            return Err(changed());
+        }
+        let clusters = self.provider(
+            Program::Kind,
+            &argv(["get", "clusters"]),
+            &[],
+            PROVIDER_LIMIT,
+        )?;
+        let clusters = output_text(clusters).map_err(|_| invalid_membership())?;
+        if !inventory(&clusters)?.contains(self.target.name()) {
+            return Ok(None);
+        }
+        let nodes = self.provider(
+            Program::Kind,
+            &argv(["get", "nodes", "--name", self.target.name()]),
+            &[],
+            PROVIDER_LIMIT,
+        )?;
+        let nodes = output_text(nodes).map_err(|_| invalid_membership())?;
+        let names = inventory(&nodes)?;
+        if names.is_empty() {
+            return Err(changed());
+        }
+        let mut args = argv(["inspect", "--type=container", "--"]);
+        args.extend(names.iter().map(OsString::from));
+        let inspected = self.provider(Program::Docker, &args, &[], PROVIDER_LIMIT)?;
+        let containers: Vec<Container> =
+            serde_json::from_slice(&inspected.stdout).map_err(|_| invalid_membership())?;
+        let mut members = BTreeMap::new();
+        for container in containers {
+            let Some(name) = container.name.strip_prefix('/') else {
+                return Err(changed());
+            };
+            if !names.contains(name)
+                || container
+                    .config
+                    .labels
+                    .get(CLUSTER_LABEL)
+                    .map(String::as_str)
+                    != Some(self.target.name())
+                || container.id.len() != 64
+                || !container.id.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(changed());
+            }
+            let mounts = container
+                .mounts
+                .into_iter()
+                .filter(|mount| mount.kind == "bind")
+                .map(|mount| (mount.destination, mount.source))
+                .collect();
+            let member = Member {
+                id: container.id,
+                running: container.state.running,
+                mounts,
+            };
+            if members.insert(name.to_owned(), member).is_some() {
+                return Err(changed());
+            }
+        }
+        let instance = Instance { members };
+        if instance.members.len() != names.len() || instance.ids().len() != names.len() {
+            return Err(changed());
+        }
+        Ok(Some(instance))
+    }
+
+    pub(crate) fn existing(&self) -> Result<Instance, Error> {
+        self.observe()?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Absent,
+                format!(
+                    "No kind cluster '{}'. Run `ix local init` first.",
+                    self.target.name()
+                ),
+            )
+        })
+    }
+
+    #[implements("FR-065-AC-2", "FR-071-AC-3")]
+    pub(crate) fn context(&self) -> Result<Context, Error> {
+        let kind = self
+            .provider(
+                Program::Kind,
+                &argv(["get", "kubeconfig", "--name", self.target.name()]),
+                &[],
+                PROVIDER_LIMIT,
+            )
+            .map_err(context_read_error)?;
+        let kind: KubeConfig = yaml_serde::from_slice(&kind.stdout).map_err(|_| context_error())?;
+        let canonical = self.target.canonical_context();
+        let expected = kind.identity(&canonical).ok_or_else(context_error)?;
+        let endpoint = expected.local_endpoint().ok_or_else(context_error)?;
+
+        let config = self
+            .provider(
+                Program::Kubectl,
+                &argv(["config", "view", "--flatten", "--raw", "-o", "json"]),
+                &[],
+                PROVIDER_LIMIT,
+            )
+            .map_err(context_read_error)?;
+        let mut config: KubeConfig =
+            serde_json::from_slice(&config.stdout).map_err(|_| context_error())?;
+        if kind.api_version != "v1"
+            || kind.kind != "Config"
+            || config.api_version != "v1"
+            || config.kind != "Config"
+        {
+            return Err(context_error());
+        }
+        if config.has_context(&canonical) && config.identity(&canonical) != Some(expected) {
+            return Err(context_error());
+        }
+        if config.has_context(&config.current) && config.identity(&config.current).is_none() {
+            return Err(context_error());
+        }
+        let name = if config.identity(&config.current) == Some(expected) {
+            config.current.clone()
+        } else if config.identity(&canonical) == Some(expected) {
+            canonical
+        } else {
+            return Err(context_error());
+        };
+        config.restrict(&name)?;
+        let file = NamedTempFile::new().map_err(|_| context_error())?;
+        serde_json::to_writer(file.as_file(), &config).map_err(|_| context_error())?;
+        let user = config.users.pop().ok_or_else(context_error)?.user;
+        let namespace = config
+            .contexts
+            .pop()
+            .ok_or_else(context_error)?
+            .context
+            .namespace;
+        Ok(Context {
+            file,
+            name,
+            endpoint,
+            ca_data: expected.certificate_authority_data.clone(),
+            user,
+            namespace,
+        })
+    }
+
+    pub(crate) fn kube(
+        &self,
+        context: &Context,
+        args: &[OsString],
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, Error> {
+        let mut bound_args = vec![OsString::from("--context"), OsString::from(context.name())];
+        bound_args.extend_from_slice(args);
+        let response = self.executor.execute(CommandRequest {
+            program: Program::Kubectl,
+            args: &bound_args,
+            input,
+            docker_host: Some(&self.endpoint),
+            kubeconfig: Some(context.kubeconfig().as_os_str()),
+            timeout,
+        })?;
+        Ok(require(response, "Kubernetes request")?.stdout)
+    }
+
+    /// Start or stop only the selected cluster's verified member containers.
+    ///
+    /// # Errors
+    /// Returns unavailable authority, conflicting mutation or interruption along
+    /// with the observed member results.
+    #[implements(
+        "FR-068-AC-1",
+        "FR-068-AC-2",
+        "FR-068-AC-3",
+        "FR-068-AC-4",
+        "FR-068-AC-5",
+        "FR-068-AC-6"
+    )]
+    pub fn power(
+        &self,
+        desired: Power,
+        optional_hook: Option<&mut dyn TunnelHook>,
+    ) -> Result<PowerReport, PowerFailure> {
+        let mut report = PowerReport::default();
+        let result = (|| {
+            let _lease = self.lease()?;
+            let instance = self.existing()?;
+            self.set_power(&instance, desired, &mut report.nodes)?;
+            if desired == Power::Start {
+                self.observe_start(&instance, &mut report, optional_hook)?;
+            }
+            self.executor.check_cancelled()
+        })();
+        match result {
+            Ok(()) => Ok(report),
+            Err(error) => Err(PowerFailure { error, report }),
+        }
+    }
+
+    fn observe_start(
+        &self,
+        initial: &Instance,
+        report: &mut PowerReport,
+        optional_hook: Option<&mut dyn TunnelHook>,
+    ) -> Result<(), Error> {
+        let context = self.context()?;
+        let ready = self.wait_api(&context)?;
+        report.api_ready = Some(ready);
+        if ready && let Some(hook) = optional_hook {
+            self.executor.check_cancelled()?;
+            match self.existing() {
+                Ok(current) if current.same_members(initial) => {}
+                Ok(_) => return Err(changed()),
+                Err(error) if observation_unavailable(&error) => {
+                    report.tunnel_warning = Some(error.to_string());
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+            match hook.reconcile(&self.target, &context) {
+                Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
+                Err(error) => report.tunnel_warning = Some(error.to_string()),
+                Ok(()) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_power(
+        &self,
+        initial: &Instance,
+        desired: Power,
+        reports: &mut Vec<MemberReport>,
+    ) -> Result<(), Error> {
+        let (verb, running, verified) = match desired {
+            Power::Start => ("start", true, MemberOutcome::Running),
+            Power::Stop => ("stop", false, MemberOutcome::Stopped),
+        };
+        *reports = initial
+            .members
+            .keys()
+            .map(|name| MemberReport {
+                node: name.clone(),
+                outcome: MemberOutcome::Skipped,
+            })
+            .collect();
+        for report in reports {
+            self.executor.check_cancelled()?;
+            let member = match self.observe_member(initial, &report.node) {
+                Ok(member) => member,
+                Err(error) if observation_unavailable(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if member.running == running {
+                report.outcome = verified;
+                continue;
+            }
+            report.outcome = MemberOutcome::Unknown;
+            match self.execute_provider(
+                Program::Docker,
+                &argv([verb, "--", member.id.as_str()]),
+                &[],
+                PROVIDER_LIMIT,
+            ) {
+                Ok(CommandResult { code: Some(0), .. }) => {}
+                Ok(CommandResult { code: Some(_), .. }) => {
+                    report.outcome = MemberOutcome::Failed;
+                    continue;
+                }
+                Ok(CommandResult { code: None, .. }) => continue,
+                Err(error) if observation_unavailable(&error) => continue,
+                Err(error) => return Err(error),
+            }
+            match self.observe_member(initial, &report.node) {
+                Ok(member) if member.running == running => report.outcome = verified,
+                Ok(_) => report.outcome = MemberOutcome::Failed,
+                Err(error) if observation_unavailable(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_member(&self, initial: &Instance, name: &str) -> Result<Member, Error> {
+        let mut current = self.existing()?;
+        if !current.same_members(initial) {
+            return Err(changed());
+        }
+        current.members.remove(name).ok_or_else(changed)
+    }
+
+    #[implements("FR-068-AC-4")]
+    pub(crate) fn wait_api(&self, context: &Context) -> Result<bool, Error> {
+        crate::readiness::verify_auth(&context.user)?;
+        let deadline = Instant::now() + API_LIMIT;
+        while let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+        {
+            let tick = Instant::now();
+            if self
+                .executor
+                .connect_api(context.endpoint, remaining.min(API_INTERVAL))?
+                == ApiConnection::Connected
+            {
+                let remaining = deadline.checked_duration_since(Instant::now())
+                    .filter(|time| !time.is_zero())
+                    .ok_or_else(|| Error::new(ErrorCode::Timeout, "The Kubernetes readiness response was unavailable within its deadline."))?;
+                if self
+                    .executor
+                    .api_readiness(context, remaining.min(API_INTERVAL))?
+                    == ApiReadiness::Ready
+                {
+                    return Ok(true);
+                }
+            }
+            nap(self.executor, deadline.min(tick + API_INTERVAL))?;
+        }
+        Ok(false)
+    }
+
+    /// Tear down only the selected cluster after confirmation.
+    ///
+    /// # Errors
+    /// Returns a failure when confirmation, authority or provider outcome cannot be verified.
+    #[implements(
+        "FR-069-AC-1",
+        "FR-069-AC-2",
+        "FR-069-AC-3",
+        "FR-069-AC-4",
+        "FR-069-AC-5"
+    )]
+    pub fn down(
+        &self,
+        yes: bool,
+        mut prompt: impl FnMut(Question<'_>) -> Result<PromptReply, Error>,
+    ) -> Result<DownReport, Error> {
+        let displayed = if yes {
+            None
+        } else {
+            let initial = match self.observe() {
+                Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
+                result => result,
+            };
+            self.executor.check_cancelled()?;
+            let confirmation = prompt(Question::Delete(self.target.name()))?;
+            self.executor.check_cancelled()?;
+            if !matches!(confirmation, PromptReply::Confirmed) {
+                return Ok(DownReport::Cancelled);
+            }
+            let name = prompt(Question::Name(self.target.name()))?;
+            self.executor.check_cancelled()?;
+            match name {
+                PromptReply::Text(name) if name == self.target.name() => {}
+                PromptReply::Text(_) => {
+                    return Err(Error::new(
+                        ErrorCode::Mismatch,
+                        format!(
+                            "Name did not match '{}'. Cluster was not deleted.",
+                            self.target.name()
+                        ),
+                    ));
+                }
+                _ => return Ok(DownReport::Cancelled),
+            }
+            Some(initial?)
+        };
+        let _lease = self.lease()?;
+        let Some(current) = self.observe()? else {
+            return Ok(DownReport::Absent);
+        };
+        if displayed.as_ref().is_some_and(|before| {
+            before
+                .as_ref()
+                .is_none_or(|before| !before.same_members(&current))
+        }) {
+            return Err(changed());
+        }
+        self.executor.check_cancelled()?;
+        self.provider(
+            Program::Kind,
+            &argv(["delete", "cluster", "--name", self.target.name()]),
+            &[],
+            PROVIDER_LIMIT,
+        )?;
+        if self.observe()?.is_some() {
+            return Err(Error::new(
+                ErrorCode::Failed,
+                "kind did not confirm cluster deletion.",
+            ));
+        }
+        Ok(DownReport::Deleted)
+    }
+}
+
+pub(crate) fn argv<const N: usize>(parts: [&str; N]) -> Vec<OsString> {
+    parts.into_iter().map(OsString::from).collect()
+}
+
+fn require(result: CommandResult, action: &str) -> Result<CommandResult, Error> {
+    if result.code == Some(0) {
+        Ok(result)
+    } else {
+        Err(Error::new(
+            ErrorCode::Provider,
+            format!(
+                "{action} failed (status {}).",
+                result
+                    .code
+                    .map_or_else(|| "unknown".into(), |code| code.to_string())
+            ),
+        ))
+    }
+}
+
+fn output_text(result: CommandResult) -> Result<String, Error> {
+    String::from_utf8(result.stdout).map_err(|_| malformed())
+}
+
+fn inventory(output: &str) -> Result<BTreeSet<&str>, Error> {
+    if output.trim() == "No kind clusters found." {
+        return Ok(BTreeSet::new());
+    }
+    let mut names = BTreeSet::new();
+    for name in output
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if !dns_label(name) || !names.insert(name) {
+            return Err(invalid_membership());
+        }
+    }
+    Ok(names)
+}
+
+pub(crate) fn malformed() -> Error {
+    Error::new(
+        ErrorCode::Provider,
+        "Provider returned invalid or ambiguous data.",
+    )
+}
+
+fn invalid_membership() -> Error {
+    Error::new(
+        ErrorCode::Target,
+        "The provider returned invalid cluster membership evidence.",
+    )
+}
+
+fn observation_unavailable(error: &Error) -> bool {
+    matches!(error.code(), ErrorCode::Provider | ErrorCode::Timeout)
+}
+
+fn changed() -> Error {
+    Error::new(
+        ErrorCode::Target,
+        "Selected cluster membership or provider identity changed. Retry after checking the target.",
+    )
+}
+
+fn context_error() -> Error {
+    Error::new(
+        ErrorCode::Target,
+        "The selected kubeconfig does not verify against the named kind cluster.",
+    )
+}
+
+fn context_read_error(error: Error) -> Error {
+    if error.code() == ErrorCode::Interrupted {
+        error
+    } else {
+        context_error()
+    }
+}
+
+fn invalid_provider() -> Error {
+    Error::new(
+        ErrorCode::Target,
+        "The selected Docker provider is not a verified local Unix socket.",
+    )
+}
+
+fn lock_error() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "Could not open the local cluster mutation lock.",
+    )
+}
+
+pub(crate) fn nap(executor: &impl Executor, until: Instant) -> Result<(), Error> {
+    while let Some(wait) = until.checked_duration_since(Instant::now()) {
+        executor.check_cancelled()?;
+        thread::sleep(wait.min(Duration::from_millis(50)));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Container {
+    id: String,
+    name: String,
+    config: ContainerConfig,
+    state: ContainerState,
+    #[serde(default)]
+    mounts: Vec<ContainerMount>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerConfig {
+    labels: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerState {
+    running: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ContainerMount {
+    #[serde(rename = "Type")]
+    kind: String,
+    source: String,
+    destination: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct KubeConfig {
+    #[serde(rename = "apiVersion")]
+    api_version: String,
+    kind: String,
+    #[serde(default)]
+    clusters: Vec<NamedCluster>,
+    #[serde(default)]
+    contexts: Vec<NamedContext>,
+    #[serde(default)]
+    users: Vec<NamedUser>,
+    #[serde(rename = "current-context", default)]
+    current: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct NamedCluster {
+    name: String,
+    cluster: ApiIdentity,
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+struct ApiIdentity {
+    server: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    certificate_authority_data: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    insecure_skip_tls_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tls_server_name: Option<String>,
+}
+
+impl ApiIdentity {
+    fn local_endpoint(&self) -> Option<SocketAddr> {
+        if self.certificate_authority_data.is_empty()
+            || self.insecure_skip_tls_verify
+            || self.proxy_url.is_some()
+            || self.tls_server_name.is_some()
+        {
+            return None;
+        }
+        self.server
+            .strip_prefix("https://")
+            .and_then(|address| address.parse::<SocketAddr>().ok())
+            .filter(|address| address.ip().is_loopback())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct NamedContext {
+    name: String,
+    context: ContextRecord,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ContextRecord {
+    cluster: String,
+    user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    namespace: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct NamedUser {
+    name: String,
+    user: serde_json::Value,
+}
+
+fn only<T>(values: impl Iterator<Item = T>) -> Option<T> {
+    let mut values = values;
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+impl KubeConfig {
+    fn has_context(&self, name: &str) -> bool {
+        self.contexts.iter().any(|context| context.name == name)
+    }
+
+    fn identity(&self, name: &str) -> Option<&ApiIdentity> {
+        let context = only(self.contexts.iter().filter(|entry| entry.name == name))?;
+        let cluster = only(
+            self.clusters
+                .iter()
+                .filter(|entry| entry.name == context.context.cluster),
+        )?;
+        Some(&cluster.cluster)
+    }
+
+    fn restrict(&mut self, name: &str) -> Result<(), Error> {
+        self.contexts.retain(|context| context.name == name);
+        let context = only(self.contexts.iter()).ok_or_else(context_error)?;
+        self.clusters
+            .retain(|cluster| cluster.name == context.context.cluster);
+        self.users.retain(|user| user.name == context.context.user);
+        if self.clusters.len() != 1 || self.users.len() != 1 {
+            return Err(context_error());
+        }
+        name.clone_into(&mut self.current);
+        Ok(())
+    }
+}

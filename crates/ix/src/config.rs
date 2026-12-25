@@ -40,7 +40,7 @@ pub(crate) fn invocation_roots(args: &ArgMatches) -> Result<ConfigRoots, HostErr
     .map_err(HostError::from)
 }
 
-fn process_env(name: &str) -> Option<OsString> {
+pub(crate) fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 

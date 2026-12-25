@@ -225,7 +225,7 @@ fn table_borders_and_numeric_values_align_in_display_cells() {
                 .map(|(i, _)| line.get(..i).unwrap_or("").width())
                 .collect::<Vec<_>>()
         };
-        assert!(!lines.is_empty());
+        assert!(!lines.is_empty(), "no lines at width {width}");
         assert!(lines.windows(2).all(|pair| matches!(pair, [first, second] if border_positions(first) == border_positions(second))));
         let numeric_positions = table
             .lines()
@@ -698,7 +698,7 @@ fn destructive_confirmation_input_defaults_to_decline_and_skips_pipes() -> io::R
     let answer = plain(80).prompt(&mut untouched, false, prompt, || {
         Err(io::Error::other("unexpected read"))
     })?;
-    assert!(untouched.is_empty());
+    assert_eq!(untouched, b"");
     assert!(matches!(answer, PromptAnswer::Cancelled));
     Ok(())
 }
@@ -751,7 +751,10 @@ fn prompt_focus_and_mask_preserve_layout_and_redaction() -> io::Result<()> {
         password,
         sentinel.chars().map(Key::Char).chain([Key::Enter]),
     )?;
-    assert!(matches!(answer, PromptAnswer::Text(secret) if secret == sentinel));
+    let PromptAnswer::Masked(secret) = answer else {
+        return Err(io::Error::other("expected protected input"));
+    };
+    assert_eq!(secret.into_string()?, sentinel);
     assert!(!screen.contains(sentinel));
     assert!(screen.ends_with("? Password ••••••••\r\n\x1b[?25h"));
     let (_, cancelled) = drive(password, [Key::Char('x'), Key::Cancel])?;

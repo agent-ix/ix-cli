@@ -18,6 +18,7 @@ use ix_ui::{Renderer, TerminalSession};
 use serde::Serialize;
 
 use crate::LONG_VERSION;
+use crate::cluster::{self, Route as ClusterRoute};
 use crate::diagnostics::HostError;
 use crate::marketplace;
 use crate::routes::{self, ALIASES};
@@ -43,7 +44,24 @@ pub(crate) trait Providers {
     fn entrypoint(&self, route: OptionalRoute) -> Option<&Path>;
 }
 
-pub(crate) struct BaseDistribution;
+pub(crate) struct BaseDistribution {
+    catalog_fetcher: fn() -> ix_marketplace::NativeFetcher<'static>,
+}
+
+impl BaseDistribution {
+    pub(crate) const fn new() -> Self {
+        Self {
+            catalog_fetcher: ix_marketplace::NativeFetcher::new,
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) const fn with_catalog_fixture(
+        catalog_fetcher: fn() -> ix_marketplace::NativeFetcher<'static>,
+    ) -> Self {
+        Self { catalog_fetcher }
+    }
+}
 
 impl Providers for BaseDistribution {
     #[implements(
@@ -62,10 +80,22 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["local", "init"] => cluster::init(args),
+            ["local", "status"] | ["local", "cluster", "status"] => {
+                cluster::run(ClusterRoute::Status, args, output)
+            }
+            ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
+            ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
+            ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
+            ["local", "cluster", "refresh-cert"] => {
+                cluster::run(ClusterRoute::Refresh, args, output)
+            }
+            ["secrets", action] => crate::secrets::run(action, args, output),
+            ["secrets", "age", "import"] => crate::secrets::import(args, output),
             path => {
                 let selected = marketplace::Route::from_path(path)
                     .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;
-                marketplace::Invocation::bind(selected, args)?.run(output)
+                marketplace::Invocation::bind(selected, args)?.run(self.catalog_fetcher, output)
             }
         }
     }

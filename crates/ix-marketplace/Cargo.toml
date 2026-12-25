@@ -14,6 +14,7 @@ process-wrap = { version = "10.0.1", default-features = false, features = ["std"
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
+sha2 = "0.10.9"
 tempfile = "3.27.0"
 thiserror = "2.0.20"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }

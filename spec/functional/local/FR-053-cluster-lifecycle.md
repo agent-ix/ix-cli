@@ -3,31 +3,50 @@ id: FR-053
 title: "Local cluster targeting, bootstrap and recovery"
 type: FR
 relationships:
-  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-036"
-    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-065"
+    type: references
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-066"
+    type: references
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-067"
+    type: references
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-068"
+    type: references
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-069"
+    type: references
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-070"
+    type: references
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-071"
+    type: references
 ---
 
 ## Description
 
-The local lifecycle controller shall preserve the shipped kind cluster operations and reconcile only the selected IX cluster and resources it owns.
+The local lifecycle controller SHALL preserve the shipped kind cluster routes and constrain their effects to the verified target and the resources each route owns.
 
 ## Behavior
 
-A validated cluster target includes kind name, canonical kube context, node ownership, namespace defaults, mount bindings and certificate selection. `local init` preflights provider and credential requirements, creates or resumes kind, waits for the Kubernetes API, reconciles managed infrastructure and deploys the selected core services. The dedicated identity deployment and seeding stage follows the legacy `--skip-auth` rules. Preserve credential reconfiguration and inclusion/exclusion flags. Each stage reports completed, failed or skipped state. On retry inspect kind, Kubernetes and releases before replaying missing stages.
+The [cluster authority contract](./FR-065-cluster-target-authority.md) governs every route. kind and Docker supply member and power evidence. Kubernetes supplies API and resource evidence. Helm supplies release evidence. A retry binds the target again and uses those observations to decide which effects to resume.
 
-`cluster stop` pauses owned nodes and retains workloads and mounted data. `cluster start` resumes them, checks API availability and triggers configured tunnel reconciliation after readiness. An optional tunnel-start failure is a warning on successful cluster start. `cluster status` observes readiness without mutation. `refresh-cert` updates only the addressed managed certificate and applicable trust state. `cluster down` removes the selected cluster after the legacy confirmation and cluster-name gate or its explicit bypass. The teardown is idempotent when absent. Keep workload halt separate.
+| Route | Owning contracts |
+|---|---|
+| `ix local init` | [Infrastructure and partial bootstrap](./FR-066-cluster-infrastructure-bootstrap.md), [default releases and administrator bootstrap](./FR-067-cluster-default-services-and-admin.md) |
+| `ix local cluster stop`, `ix local cluster start` | [Node power and optional tunnel startup](./FR-068-cluster-node-power.md) |
+| `ix local cluster down` | [Target-scoped confirmation and teardown](./FR-069-cluster-teardown-authority.md) |
+| `ix local cluster refresh-cert` | [Managed leaf certificate reconciliation](./FR-070-cluster-certificate-refresh.md) |
+| `ix local cluster status`, `ix local status` | [Read-only cluster health](./FR-071-cluster-health-observation.md) |
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-053-AC-1 | A fresh init uses the selected mount, namespace and default service profile. Repeating init after a forced post-create failure reuses the cluster and resumes missing stages. | fault-injection |
-| FR-053-AC-2 | Init preserves credential reconfiguration, include/exclude filters and the legacy `--skip-auth` behavior. It seeds the administrator only when the dedicated stage is selected and healthy. | bdd-spec-by-example |
-| FR-053-AC-3 | Stop/start preserves test data and scope. Status and certificate refresh address the chosen cluster and resource. A tunnel auto-start failure leaves successful start status intact. | bdd-spec-by-example |
-| FR-053-AC-4 | Decline and cluster-name mismatch cause zero delete calls. An explicit bypass uses kind deletion on the selected cluster only. Repeated teardown of an absent cluster succeeds without deletion. | bdd-spec-by-example |
+| FR-053-AC-1 | Fresh init uses the selected mount and default service profile, including chart namespace selection. Retry after a post-create failure reuses the observed cluster instance and completes the missing infrastructure and release stages. | fault-injection |
+| FR-053-AC-2 | A permitted forced credential reconfiguration binds a fresh credential for init. Include and exclude filters select the normal release set. The administrator seed runs only after the selected dedicated identity stage is healthy. | bdd-spec-by-example |
+| FR-053-AC-3 | Stop/start preserves data in the verified target even with an unrelated current kube context. Both status routes and certificate refresh operate on that same target. An optional tunnel auto-start failure leaves successful start status intact. | bdd-spec-by-example |
+| FR-053-AC-4 | Decline, cluster-name mismatch and failed provider inventory make zero delete calls. An explicit bypass acts only on the selected kind cluster. Repeated teardown of a proven absent cluster succeeds without deletion. | bdd-spec-by-example |
 
 ## Dependencies
 
-- [Cluster bootstrap](./FR-005-cluster-up.md), [teardown](./FR-006-cluster-down.md), and [status](./FR-007-cluster-status.md)
-- [Stop and start](./FR-036-cluster-stop-start.md)
-- [Destructive confirmation](../../non-functional/local/NFR-002-destructive-operation-confirmation.md)
+- [Application architecture](../../assurance/AD-001-ix-application.md)
+- [Deployment planning and recovery](./FR-054-deployment-planning-and-recovery.md)
+- [Identity and tunnel reconciliation](./FR-055-identity-and-tunnel-reconciliation.md)
+- [Real local lifecycle evidence](../../integration/IT-003-local-environment-lifecycle.md)
