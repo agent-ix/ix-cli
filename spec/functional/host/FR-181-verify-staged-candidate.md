@@ -17,7 +17,7 @@ When the release owner verifies a staged candidate, the candidate tool shall ins
 
 ## Behavior
 
-- Before installing, the tool shall compare every artifact with its recorded digest and refuse a mismatch.
+- When verification starts, the tool shall compare every artifact with its recorded digest and refuse a mismatch.
 - The tool shall extract the native archive into an empty directory and install the npm package offline into its own empty prefix without running scripts. It shall not use the operator's npm configuration or global prefix.
 - Both installed binaries shall have the recorded binary digest and report the recorded version and a clean source at the recorded revision.
 - The tool shall record the base command inventory of each installed binary. Each route of the optional login and flow modules shall be absent and report its activation command.

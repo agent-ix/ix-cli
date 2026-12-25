@@ -24,6 +24,8 @@ pub(crate) enum Refusal {
     StagingExists(String),
     #[error("{0} does not match its recorded digest")]
     DigestMismatch(String),
+    #[error("the previous binary reports the candidate's own revision {0}")]
+    PreviousIsCandidate(String),
     #[error("{0} is not the candidate binary")]
     NotCandidate(String),
     #[error("the previous binary is revision {found}; the candidate supports {supported}")]
@@ -50,6 +52,7 @@ impl Refusal {
             Self::UnknownRevision(_) => "unknown_revision",
             Self::StagingExists(_) => "staging_exists",
             Self::DigestMismatch(_) => "digest_mismatch",
+            Self::PreviousIsCandidate(_) => "previous_is_candidate",
             Self::NotCandidate(_) => "not_candidate",
             Self::WrongPrevious { .. } => "wrong_previous",
             Self::Incompatible { .. } => "incompatible_state",

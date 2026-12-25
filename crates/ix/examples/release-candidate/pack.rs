@@ -60,6 +60,10 @@ fn stage(request: &Request) -> Result<(), Refusal> {
     write_executable(&binary, &bytes)?;
     let version = Version::clean(&binary)?;
     let previous = Version::clean(&request.previous)?;
+    // A build directory shared between checkouts can stamp one revision into both builds.
+    if previous.revision == version.revision {
+        return Err(Refusal::PreviousIsCandidate(previous.revision));
+    }
 
     let lock = at_revision(&request.source, &version.revision, "Cargo.lock")?;
     let license_text = at_revision(&request.source, &version.revision, "LICENSE")?;

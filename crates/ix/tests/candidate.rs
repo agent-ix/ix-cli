@@ -223,7 +223,7 @@ fn one_binary_is_packed_into_both_candidates() {
 fn packing_refuses_unprovable_inputs_and_an_existing_directory() {
     let fixture = Fixture::new();
     fixture.host("modified", REVISION, "dirty");
-    fixture.host("unknown", PREVIOUS, "clean");
+    fixture.host("unknown", &"b".repeat(40), "clean");
     for (binary, code) in [
         ("modified", "source_not_clean"),
         ("unknown", "unknown_revision"),
@@ -231,6 +231,10 @@ fn packing_refuses_unprovable_inputs_and_an_existing_directory() {
         refused(&fixture.pack(binary, "out"), code);
         assert!(!fixture.path("out").exists(), "{binary}");
     }
+    fixture.host("previous", REVISION, "clean");
+    refused(&fixture.pack("candidate", "out"), "previous_is_candidate");
+    assert!(!fixture.path("out").exists());
+    fixture.host("previous", PREVIOUS, "clean");
     fs::create_dir(fixture.path("out")).unwrap();
     refused(&fixture.pack("candidate", "out"), "staging_exists");
     assert_eq!(fs::read_dir(fixture.path("out")).unwrap().count(), 0);

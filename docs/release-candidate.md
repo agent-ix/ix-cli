@@ -16,6 +16,9 @@ Requirements: [packaging](../spec/functional/host/FR-180-package-native-candidat
 - A clean checkout of the revision to release. A binary built from a modified
   tree is refused.
 - The revision of the previous Rust build that operators can return to.
+- A build directory for each build that no other checkout or revision uses. Leave
+  `CARGO_TARGET_DIR` unset for `cargo install`. A shared directory can stamp one
+  revision into another build, and `pack` then refuses the previous binary.
 
 ## Build, pack and verify
 
