@@ -42,7 +42,9 @@ Explicit offline installation may use a local source or
 an exact cached package.
 
 The artifact reader shall select metadata only for the complete locked
-identity. A current operator-controlled source and publisher binding
+identity. If the trusted source lacks exact release metadata for a supplied
+lock, then the marketplace shall return `release_metadata_unavailable`
+before attempting to obtain package bytes. A current source and publisher binding
 is required before retrieval. Exactly matching metadata and available bytes
 remain subject to [verification](../modules/FR-061-verify-and-admit-module-candidates.md)
 even on a cache hit. If an offline request lacks eligible bytes, then the
@@ -57,7 +59,7 @@ source or release.
 |---|---|---|
 | FR-116-AC-1 | An index containing records with missing and valid locators round-trips with unchanged lock bytes. Absolute, escaping, encoded, empty, oversized and explicit null locators return `catalog_index_invalid`. | Test |
 | FR-116-AC-2 | Install a trusted package from a configured local index while offline with zero network and credential calls. A locator escaping through a symlink yields no package. A missing pinned dependency returns `offline_artifact_missing` with no publication. | Test |
-| FR-116-AC-3 | An online lookup requests only the locked identity at the bound source. A same-identity record from another source, redirect, absent locator with no cache hit, or missing pinned Git blob yields `artifact_unavailable`. Return `artifact_mismatch` for located bytes with a wrong digest. | Test |
+| FR-116-AC-3 | An online lookup requests only the locked identity at the bound source. A supplied lock whose exact release is absent returns `release_metadata_unavailable`, including when another source has a matching release for the same module, version, platform and digest. After exact metadata validation, a redirect, absent locator with no cache hit, or missing pinned Git blob yields `artifact_unavailable`. Located bytes with a wrong digest yield `artifact_mismatch`. | Test |
 
 ## Dependencies
 
