@@ -57,7 +57,9 @@ If materialization fails a path or file-kind check, then the marketplace shall r
 If manifest, compatibility or ownership checks fail, then the marketplace shall return
 `admission_rejected` with a typed cause. The cause is the module contract's
 manifest error code, `version_mismatch` when the manifest version differs from the
-resolved version, or `lock_mismatch` when the declarations differ from the lock.
+resolved version, `lock_mismatch` when the declarations differ from the lock, or
+`invalid_deployment_definition` for an invalid
+[deployment definition](./FR-170-module-deployment-definitions.md).
 A route owned by another module is a
 [publication conflict](./FR-062-publish-module-activations.md). These failures publish no receipt and start no process.
 

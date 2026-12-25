@@ -68,4 +68,5 @@ description: "Index of artifacts in this directory."
 * [FR-112 Admit Helm deployment effects before mutation](./FR-112-admit-deployment-effects.md)
 * [FR-113 Preflight deployment credential requirements](./FR-113-preflight-deployment-credentials.md)
 * [FR-114 Preview deployments without applying effects](./FR-114-preview-deployment-without-effects.md)
+* [FR-171 Plan installed profiles and bundles](./FR-171-plan-installed-profiles.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

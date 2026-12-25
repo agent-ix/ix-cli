@@ -38,5 +38,6 @@ An enabled flow route resolves an admitted adapter and pinned executable. It for
 
 - [Elements discovery, tap and template requirements](./index.md)
 - [Tap sources](./FR-144-element-tap-sources.md), [listing](./FR-145-element-listing.md), [template pinning](./FR-146-pinned-element-templates.md), [scaffolding](./FR-147-scaffold-element-repositories.md) and [built-in templates](./FR-148-built-in-repository-templates.md) refine FR-056-AC-1
+- [Module deployment definitions](../modules/FR-170-module-deployment-definitions.md) and [profile plans](../local/FR-171-plan-installed-profiles.md) refine FR-056-AC-2
 - [Device login](../core/FR-021-ix-login.md), [whoami](../core/FR-022-ix-whoami.md), [logout](../core/FR-023-ix-logout.md)
 - [Verified marketplace contribution handoff](../host/FR-052-module-contribution-integration.md)
