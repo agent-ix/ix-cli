@@ -34,7 +34,7 @@ Candidate package manifests, expected artifact digests, update ownership fixture
 2. Extract the binary from each candidate package for the same platform. Install it beside the npm reference.
    - IT-004-SC-02: Binary digest, version and provenance agree. The legacy executable and global package state remain unchanged.
 3. Exercise manual, Cargo-owned, checks-only and npm-registry override paths.
-   - IT-004-SC-03: Manager calls occur only for a verified supported owner and explicit mutation request. The sibling npm prefix and files are unchanged.
+   - IT-004-SC-03: Manager calls occur only for a verified supported owner and either an explicit mutation request or the operator's [installation opt-in](../functional/host/FR-142-cached-update-notices.md). The sibling npm prefix and files are unchanged.
 4. With the new candidate, perform an ordinary config edit and an approved module activation or trust change in the test scope. Attempt an incompatible rollback, then restore the supported previous Rust binary and read the resulting state. Inspect release metadata.
    - IT-004-SC-04: The incompatible target is rejected before binary replacement. The supported previous binary reads the committed setting and the current receipt, activation and trust state, including the effect of any revocation. The candidate records source availability and exact inputs before any publication.
 5. Exercise manifest admission and structured executable dispatch through the standard host entrypoint with the public conformance fixtures.

@@ -55,6 +55,12 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         self
     }
 
+    /// Whether a person reads this session on a terminal without a machine result.
+    #[must_use]
+    pub const fn interactive(&self) -> bool {
+        self.renderer.capabilities.interactive()
+    }
+
     /// Write one typed diagnostic and flush the diagnostic writer.
     ///
     /// # Errors

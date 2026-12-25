@@ -5,6 +5,8 @@
 
 mod git;
 
+pub use git::{MINIMUM_GIT, read_repository_head};
+
 use std::time::Duration;
 
 use ix_trace_rs::implements;
