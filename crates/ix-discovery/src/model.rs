@@ -6,9 +6,11 @@
 use std::fmt;
 
 use ix_marketplace::{
-    ArtifactDigest, ArtifactIdentity, CatalogSourceId, ContributionRef, InstallScope,
+    ArtifactDigest, ArtifactIdentity, CatalogSourceId, ContributionRef, InstallScope, ServerOffer,
+    ServerSearchReport,
 };
 use ix_trace_rs::implements;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::error::invalid;
@@ -218,7 +220,7 @@ impl fmt::Display for ProviderIdentity {
                 organization,
                 repository,
             } => {
-                write!(formatter, "oci:ghcr.io/{organization}/{repository}")
+                write!(formatter, "oci://ghcr.io/{organization}/{repository}")
             }
             Self::Marketplace {
                 source,
@@ -230,6 +232,24 @@ impl fmt::Display for ProviderIdentity {
                     contribution.module, contribution.key.name
                 )
             }
+        }
+    }
+}
+
+impl From<&ChartPin> for ProviderIdentity {
+    fn from(chart: &ChartPin) -> Self {
+        Self::Ghcr {
+            organization: chart.organization.clone(),
+            repository: chart.repository.clone(),
+        }
+    }
+}
+
+impl From<&ServerOffer> for ProviderIdentity {
+    fn from(offer: &ServerOffer) -> Self {
+        Self::Marketplace {
+            source: offer.source.clone(),
+            contribution: offer.contribution.clone(),
         }
     }
 }
@@ -255,10 +275,7 @@ impl DeployableOrigin {
     #[must_use]
     pub fn provider(&self) -> ProviderIdentity {
         match self {
-            Self::Ghcr(chart) => ProviderIdentity::Ghcr {
-                organization: chart.organization.clone(),
-                repository: chart.repository.clone(),
-            },
+            Self::Ghcr(chart) => chart.into(),
             Self::Marketplace {
                 artifact,
                 contribution,
@@ -298,28 +315,94 @@ impl From<Chart> for Deployable {
     }
 }
 
-/// Either a short name or an exact provider identity.
+/// Short name, qualified provider identity or exact marketplace release.
 #[derive(Clone, Copy, Debug)]
 pub enum DeployableSelector<'a> {
     /// Short name that must resolve to exactly one entry.
     Name(&'a str),
     /// Select the exact repository or marketplace source and contribution.
     Provider(&'a ProviderIdentity),
+    /// Select a particular marketplace release from a qualified provider.
+    MarketplaceRelease {
+        /// Operator-configured catalog source.
+        source: &'a CatalogSourceId,
+        /// Named server and its qualified owning module.
+        contribution: &'a ContributionRef,
+        /// Exact advertised version including build metadata.
+        version: &'a Version,
+    },
 }
 
-/// Matches one deployable independently of the order of discovery.
+/// A chart or marketplace offer selected from metadata before any operation starts.
+#[derive(Clone, Copy, Debug)]
+pub enum DiscoveredDeployable<'a> {
+    /// A chart with an exact recorded OCI revision.
+    Chart(&'a Chart),
+    /// An advertised server that requires an explicit activation handoff for use.
+    Server(&'a ServerOffer),
+}
+
+impl DiscoveredDeployable<'_> {
+    /// Returns the source-qualified identity.
+    #[must_use]
+    pub fn provider(self) -> ProviderIdentity {
+        match self {
+            Self::Chart(chart) => (&chart.pin).into(),
+            Self::Server(offer) => offer.into(),
+        }
+    }
+
+    fn matches(self, selector: DeployableSelector<'_>) -> bool {
+        match selector {
+            DeployableSelector::Name(name) => match self {
+                Self::Chart(chart) => chart.pin.repository.name() == name,
+                Self::Server(offer) => offer.contribution.key.name.as_str() == name,
+            },
+            DeployableSelector::Provider(identity) => self.provider() == *identity,
+            DeployableSelector::MarketplaceRelease {
+                source,
+                contribution,
+                version,
+            } => {
+                matches!(self, Self::Server(offer)
+                    if offer.source == *source
+                        && offer.contribution == *contribution
+                        && offer.version == *version)
+            }
+        }
+    }
+}
+
+/// Selects one chart or server offer from metadata without using activation or deployment.
 ///
 /// # Errors
-/// Returns an ambiguous or missing diagnostic unless exactly one deployable matches.
+/// Returns an incomplete-catalog error if selection depends on an unavailable catalog,
+/// or an ambiguous or missing error unless exactly one deployable matches.
 #[implements("FR-092-AC-3")]
-pub fn select_deployable<'a>(
-    deployables: &'a [Deployable],
+pub fn select_discovered<'a>(
+    charts: &'a [Chart],
+    servers: &'a ServerSearchReport,
     selector: DeployableSelector<'_>,
-) -> Result<&'a Deployable, DiscoveryError> {
-    let mut matches = deployables.iter().filter(|candidate| match selector {
-        DeployableSelector::Name(name) => candidate.origin.name() == name,
-        DeployableSelector::Provider(identity) => candidate.origin.provider() == *identity,
+) -> Result<DiscoveredDeployable<'a>, DiscoveryError> {
+    let incomplete = servers.failures.iter().any(|failure| match selector {
+        DeployableSelector::Name(_) => true,
+        DeployableSelector::MarketplaceRelease { source, .. }
+        | DeployableSelector::Provider(ProviderIdentity::Marketplace { source, .. }) => {
+            failure.source == *source
+        }
+        DeployableSelector::Provider(ProviderIdentity::Ghcr { .. }) => false,
     });
+    if incomplete {
+        return Err(DiscoveryError::new(
+            DiscoveryErrorCode::IncompleteCatalog,
+            "a catalog required for discovery selection is unavailable",
+        ));
+    }
+    let mut matches = charts
+        .iter()
+        .map(DiscoveredDeployable::Chart)
+        .chain(servers.offers.iter().map(DiscoveredDeployable::Server))
+        .filter(|candidate| candidate.matches(selector));
     let first = matches.next().ok_or_else(|| {
         DiscoveryError::new(DiscoveryErrorCode::Missing, "deployable was not discovered")
     })?;

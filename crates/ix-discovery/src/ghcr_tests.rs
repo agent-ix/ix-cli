@@ -91,16 +91,16 @@ fn native_discovery_pages_metadata_and_uses_only_package_bound_tokens() {
         ),
         versions(
             "alpha%2Fserver",
-            json!([
+            &json!([
                 package_version(APP, &["v2.0.0", "latest"]),
                 package_version(SERVICE, &["v2.0.0-rc.11", "v1.0.0"]),
             ]),
         ),
         versions(
             "beta%2Fserver",
-            json!([package_version(SERVICE, &["edge", "newest"])]),
+            &json!([package_version(SERVICE, &["edge", "newest"])]),
         ),
-        versions("x%2Fimage", json!([package_version(IMAGE, &["3.0.0"])])),
+        versions("x%2Fimage", &json!([package_version(IMAGE, &["3.0.0"])])),
     ];
     let registry_replies = [
         token("alpha%2Fserver", "alpha-token"),
@@ -194,7 +194,7 @@ fn digest_mismatch_refuses_the_entire_snapshot() {
             "/orgs/fixture/packages?package_type=container&per_page=100&page=1",
             r#"[{"name":"alpha/server"}]"#,
         ),
-        versions("alpha%2Fserver", json!([package_version(APP, &["1.0.0"])])),
+        versions("alpha%2Fserver", &json!([package_version(APP, &["1.0.0"])])),
     ];
     let registry_replies = [
         token("alpha%2Fserver", "alpha-token"),
@@ -252,7 +252,7 @@ fn manifest_digest(bytes: &str) -> String {
     digest_string
 }
 
-fn versions(package: &str, body: serde_json::Value) -> Reply {
+fn versions(package: &str, body: &serde_json::Value) -> Reply {
     Reply::github(
         format!("/orgs/fixture/packages/container/{package}/versions?per_page=100&page=1"),
         body.to_string(),
@@ -295,15 +295,20 @@ fn listener() -> TcpListener {
     listener
 }
 
+#[allow(clippy::panic)]
 fn serve(listener: &TcpListener, replies: &[Reply]) {
     let config = Arc::new(
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(TLS_CERT.to_vec())],
-                PrivatePkcs8KeyDer::from(TLS_KEY.to_vec()).into(),
-            )
-            .unwrap(),
+        ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(TLS_CERT.to_vec())],
+            PrivatePkcs8KeyDer::from(TLS_KEY.to_vec()).into(),
+        )
+        .unwrap(),
     );
     for reply in replies {
         let start = Instant::now();

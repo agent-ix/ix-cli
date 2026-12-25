@@ -16,7 +16,7 @@ pub use error::{DiscoveryError, DiscoveryErrorCode};
 pub use ghcr::{ChartSource, Ghcr, RegistryCredential, RegistryCredentialLookup};
 pub use model::{
     Chart, ChartPin, ChartRepository, ChartTag, Deployable, DeployableOrigin, DeployableRole,
-    DeployableSelector, DeploymentMetadata, GhcrOrganization, Namespace, ProviderIdentity,
-    select_deployable,
+    DeployableSelector, DeploymentMetadata, DiscoveredDeployable, GhcrOrganization, Namespace,
+    ProviderIdentity, select_discovered,
 };
 pub use server::{ActivatedServerProvider, ActiveServer, PinnedServer, pin_active_server};

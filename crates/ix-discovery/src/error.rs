@@ -26,6 +26,8 @@ pub enum DiscoveryErrorCode {
     Missing,
     /// Multiple deployables matched the selector.
     Ambiguous,
+    /// A source relevant to selection could not supply its catalog snapshot.
+    IncompleteCatalog,
     /// The requested marketplace server has no current activation.
     Inactive,
     /// The marketplace binding is stale or does not match the request.
@@ -47,6 +49,7 @@ impl DiscoveryErrorCode {
             Self::DiscoveryLimit,
             Self::Missing,
             Self::Ambiguous,
+            Self::IncompleteCatalog,
             Self::Inactive,
             Self::ActivationMismatch,
         ]
@@ -66,6 +69,7 @@ impl DiscoveryErrorCode {
             Self::DiscoveryLimit => "discovery_limit",
             Self::Missing => "deployable_missing",
             Self::Ambiguous => "deployable_ambiguous",
+            Self::IncompleteCatalog => "discovery_catalog_incomplete",
             Self::Inactive => "module_inactive",
             Self::ActivationMismatch => "activation_stale",
         }

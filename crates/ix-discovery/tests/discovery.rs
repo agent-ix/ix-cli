@@ -12,13 +12,15 @@ use std::rc::Rc;
 use ix_discovery::{
     ActivatedServerProvider, ActiveServer, Chart, ChartCache, ChartPin, ChartRepository,
     ChartSource, ChartTag, Deployable, DeployableOrigin, DeployableRole, DeployableSelector,
-    DeploymentMetadata, DiscoveryError, DiscoveryErrorCode, DiscoveryMode, GhcrOrganization,
-    Namespace, ProviderIdentity, chart_changes, pin_active_server, select_deployable,
+    DeploymentMetadata, DiscoveredDeployable, DiscoveryError, DiscoveryErrorCode, DiscoveryMode,
+    GhcrOrganization, Namespace, ProviderIdentity, chart_changes, pin_active_server,
+    select_discovered,
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher,
     CatalogSource, CatalogSourceId, InstallScope, LocalCatalogPath, Marketplace, MetadataOrigin,
-    PublisherId, SearchMode, SearchRequest, ServerOffer, SourceLocation, TargetPlatform,
+    PublisherId, SearchMode, SearchRequest, ServerOffer, ServerSearchReport, SourceLocation,
+    TargetPlatform,
 };
 use ix_trace_rs::trace;
 use tempfile::tempdir;
@@ -299,6 +301,7 @@ struct ServerFixture {
     artifact: ArtifactIdentity,
     offer: ServerOffer,
     refusal: Option<DiscoveryErrorCode>,
+    activation_calls: Rc<Cell<usize>>,
 }
 
 impl ServerFixture {
@@ -327,6 +330,7 @@ impl ServerFixture {
             },
             offer,
             refusal: None,
+            activation_calls: Rc::new(Cell::new(0)),
         }
     }
 }
@@ -339,6 +343,7 @@ impl ActivatedServerProvider for ServerFixture {
         _scope: &InstallScope,
         _offer: &ServerOffer,
     ) -> Result<ActiveServer<Self::ReceiptLease>, DiscoveryError> {
+        self.activation_calls.set(self.activation_calls.get() + 1);
         if let Some(code) = self.refusal {
             return Err(DiscoveryError::new(code, "fixture activation refusal"));
         }
@@ -416,48 +421,130 @@ fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
 fn qualified_selection_distinguishes_same_named_charts_and_marketplace_servers() {
     let directory = tempdir().unwrap();
     let provider = ServerFixture::new(directory.path());
-    let server = pin_active_server(&provider, &provider.scope, &provider.offer).unwrap();
     let org = GhcrOrganization::try_new("fixture").unwrap();
-    let chart_a = Deployable::from(chart(&org, "alpha/server", OLD));
-    let chart_b = Deployable::from(chart(&org, "beta/server", OLD));
-    let mut entries = vec![
-        chart_a.clone(),
-        server.deployable().clone(),
-        chart_b.clone(),
-    ];
-    let qualified = ProviderIdentity::Marketplace {
-        source: provider.offer.source.clone(),
-        contribution: provider.offer.contribution.clone(),
+    let chart_a = chart(&org, "alpha/server", OLD);
+    let chart_b = chart(&org, "beta/server", OLD);
+    let mut charts = [chart_a.clone(), chart_b.clone()];
+    let servers = ServerSearchReport {
+        offers: vec![provider.offer.clone()],
+        failures: Vec::new(),
     };
+    let dispatch_calls = Cell::new(0);
+    let dispatch = |deployable: &Deployable| {
+        dispatch_calls.set(dispatch_calls.get() + 1);
+        Ok::<_, DiscoveryError>(deployable.clone())
+    };
+    let attempt = |charts: &[Chart], selector: DeployableSelector<'_>| match select_discovered(
+        charts, &servers, selector,
+    )? {
+        DiscoveredDeployable::Chart(chart) => dispatch(&Deployable::from(chart.clone())),
+        DiscoveredDeployable::Server(offer) => {
+            let pinned = pin_active_server(&provider, &provider.scope, offer)?;
+            assert_eq!(pinned.lease(), &17);
+            dispatch(pinned.deployable())
+        }
+    };
+    assert_eq!(
+        attempt(
+            std::slice::from_ref(&chart_a),
+            DeployableSelector::Name("server")
+        )
+        .unwrap_err()
+        .code(),
+        DiscoveryErrorCode::Ambiguous
+    );
     for reverse in [false, true] {
         if reverse {
-            entries.reverse();
+            charts.reverse();
         }
         assert_eq!(
-            select_deployable(&entries, DeployableSelector::Name("server"))
+            attempt(&charts, DeployableSelector::Name("server"))
                 .unwrap_err()
                 .code(),
             DiscoveryErrorCode::Ambiguous
         );
         assert_eq!(
-            select_deployable(&entries, DeployableSelector::Name("missing"))
+            attempt(&charts, DeployableSelector::Name("missing"))
                 .unwrap_err()
                 .code(),
             DiscoveryErrorCode::Missing
         );
-        assert_eq!(
-            select_deployable(&entries, DeployableSelector::Provider(&qualified)).unwrap(),
-            server.deployable()
-        );
-        for chart in [&chart_a, &chart_b] {
-            assert_eq!(
-                select_deployable(
-                    &entries,
-                    DeployableSelector::Provider(&chart.origin.provider())
-                )
-                .unwrap(),
-                chart
-            );
-        }
     }
+    assert_eq!(provider.activation_calls.get(), 0);
+    assert_eq!(dispatch_calls.get(), 0);
+    let qualified = ProviderIdentity::from(&provider.offer);
+    assert_eq!(
+        attempt(&charts, DeployableSelector::Provider(&qualified))
+            .unwrap()
+            .origin
+            .provider(),
+        qualified
+    );
+    for chart in [chart_a, chart_b] {
+        let qualified = ProviderIdentity::from(&chart.pin);
+        let selected = attempt(&charts, DeployableSelector::Provider(&qualified)).unwrap();
+        assert_eq!(selected, chart.into());
+    }
+    assert_eq!(provider.activation_calls.get(), 1);
+    assert_eq!(dispatch_calls.get(), 3);
+}
+
+#[test]
+#[trace("FR-092-AC-3")]
+fn marketplace_selection_requires_visible_source_and_exact_release_for_multiple_versions() {
+    let directory = tempdir().unwrap();
+    let (marketplace, _) = marketplace_fixture(directory.path(), &["primary", "uncached"]);
+    let primary = CatalogSourceId::try_new("primary").unwrap();
+    let request = SearchRequest {
+        query: None,
+        source: None,
+        mode: SearchMode::Offline,
+        now: 0,
+    };
+    marketplace
+        .search_servers(SearchRequest {
+            source: Some(&primary),
+            mode: SearchMode::Refresh,
+            ..request
+        })
+        .unwrap();
+    let servers = marketplace.search_servers(request).unwrap();
+    assert_eq!(servers.failures.len(), 1);
+    assert_eq!(servers.offers.len(), 2);
+    assert_eq!(
+        select_discovered(&[], &servers, DeployableSelector::Name("server"))
+            .unwrap_err()
+            .code(),
+        DiscoveryErrorCode::IncompleteCatalog
+    );
+    let offer = servers.offers.first().unwrap();
+    let qualified = offer.into();
+    assert_eq!(
+        select_discovered(&[], &servers, DeployableSelector::Provider(&qualified))
+            .unwrap_err()
+            .code(),
+        DiscoveryErrorCode::Ambiguous
+    );
+    let selector = DeployableSelector::MarketplaceRelease {
+        source: &offer.source,
+        contribution: &offer.contribution,
+        version: &offer.version,
+    };
+    let DiscoveredDeployable::Server(selected) =
+        select_discovered(&[], &servers, selector).unwrap()
+    else {
+        unreachable!("a marketplace release cannot select a chart");
+    };
+    assert_eq!(selected, offer);
+    let unavailable = DeployableSelector::MarketplaceRelease {
+        source: &servers.failures.first().unwrap().source,
+        contribution: &offer.contribution,
+        version: &offer.version,
+    };
+    assert_eq!(
+        select_discovered(&[], &servers, unavailable)
+            .unwrap_err()
+            .code(),
+        DiscoveryErrorCode::IncompleteCatalog
+    );
 }
