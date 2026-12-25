@@ -170,6 +170,10 @@ impl Snapshot {
             index,
         }
     }
+
+    pub(crate) fn source_id(&self) -> &CatalogSourceId {
+        self.source.id()
+    }
 }
 
 /// Writes the complete canonical index to `directory/ix-index.json`.

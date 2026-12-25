@@ -82,6 +82,10 @@ identifier!(
     /// Unqualified module name as declared in catalog discovery metadata.
     ModuleName, SelectionInvalid, "invalid catalog module name"
 );
+identifier!(
+    /// Name of a contribution within a module and contribution category.
+    ContributionName, IndexInvalid, "invalid contribution name"
+);
 
 /// Configured HTTPS locator with no user credentials, query or fragment.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]

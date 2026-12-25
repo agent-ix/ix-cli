@@ -36,4 +36,6 @@ description: "Index of artifacts in this directory."
 * [FR-053 Local cluster targeting, bootstrap and recovery](./FR-053-cluster-lifecycle.md)
 * [FR-054 Deployment discovery, planning and execution](./FR-054-deployment-planning-and-recovery.md)
 * [FR-055 Local identity and ingress reconciliation](./FR-055-identity-and-tunnel-reconciliation.md)
+* [FR-091 Discover and cache GHCR chart metadata](./FR-091-ghcr-deployable-discovery.md)
+* [FR-092 Select discovered servers by provider identity](./FR-092-select-discovered-servers.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

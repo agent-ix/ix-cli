@@ -747,6 +747,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-crate"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1305,6 +1315,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "hex",
  "ix-cli-kit",
  "ix-config",
  "ix-marketplace",
@@ -1315,7 +1326,9 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "shlex 1.3.0",
+ "tar",
  "tempfile",
  "thiserror 2.0.24",
 ]
@@ -1348,9 +1361,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ix-discovery"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "ix-marketplace",
+ "ix-trace-rs",
+ "rustix",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "ureq",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "ix-marketplace"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "ix-trace-rs",
  "process-wrap",
  "rustix",
@@ -1358,7 +1392,8 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
+ "tar",
  "tempfile",
  "thiserror 2.0.24",
  "ureq",
@@ -2433,6 +2468,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3103,6 +3149,16 @@ dependencies = [
  "rand_core",
  "serde",
  "zeroize",
+]
+
+[[package]]
+name = "xattr"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
+dependencies = [
+ "libc",
+ "rustix",
 ]
 
 [[package]]
