@@ -13,7 +13,7 @@ mod authoring;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -507,6 +507,24 @@ fn a_signal_cancels_the_run_even_when_the_child_exits_as_expected() {
     assert!(!marker.exists());
 }
 
+/// Writes a module whose only route runs `program` as a passthrough script.
+fn script(workspace: &Workspace, name: &str, program: &str, cases: &str) -> PathBuf {
+    let module = workspace.path(name);
+    fs::create_dir_all(module.join("bin")).expect("module directory");
+    fs::write(module.join("bin/demo"), program).expect("program");
+    set_mode(&module.join("bin/demo"), 0o755);
+    let split = "[[commands.routes]]";
+    let (header, _) = EXECUTABLE.split_once(split).expect("header");
+    let (_, raw) = EXECUTABLE.rsplit_once(split).expect("route");
+    fs::write(
+        module.join("ix-module.toml"),
+        format!("{header}{split}{raw}"),
+    )
+    .expect("manifest");
+    fs::write(module.join("ix-module-test.toml"), cases).expect("fixtures");
+    module
+}
+
 #[trace("FR-137-AC-5")]
 #[test]
 fn a_case_leaves_no_background_process() {
@@ -524,11 +542,15 @@ fn a_case_leaves_no_background_process() {
     let started = Instant::now();
     success(&workspace.module(
         "test",
-        &workspace.script("passing", program, &passing.concat()),
+        &script(&workspace, "passing", program, &passing.concat()),
         &[],
     ));
     let failing = case("leaves", "raw", &["leave", text, "3"], "{ exit = 0 }");
-    let output = workspace.module("test", &workspace.script("failing", program, &failing), &[]);
+    let output = workspace.module(
+        "test",
+        &script(&workspace, "failing", program, &failing),
+        &[],
+    );
     failure(&output, Outcome::Refused, "fixture_failed");
     let id = fs::read_to_string(&left).expect("process ID");
     let id = Pid::from_raw(id.trim().parse().expect("process ID"));
@@ -547,7 +569,7 @@ fn a_case_sees_scratch_configuration_and_no_operation() {
         report.display()
     );
     let looks = case("looks", "raw", &[], "{ exit = 0 }");
-    let module = workspace.script("scratch", &program, &looks);
+    let module = script(&workspace, "scratch", &program, &looks);
     success(&workspace.module("test", &module, &[]));
     let scratch = fs::read_to_string(&report).expect("configuration root");
     assert_ne!(Path::new(&scratch), workspace.path("root"));
