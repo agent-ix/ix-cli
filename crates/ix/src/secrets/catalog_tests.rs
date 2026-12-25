@@ -166,48 +166,49 @@ fn denied_registrations_leave_the_host_session_uninitialized() -> io::Result<()>
     Ok(())
 }
 
+/// Counts every credential operation and reports a locked keyring to each read.
 #[derive(Clone, Copy)]
 struct LockedKeyring<'a>(&'a Cell<u32>);
 
+impl LockedKeyring<'_> {
+    fn count(&self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
 impl Keyring for LockedKeyring<'_> {
     fn probe(&self) -> Result<(), SecretsError> {
+        self.count();
         Ok(())
     }
 
     fn get(&self, _: &CredentialAddress) -> Result<Option<SecretValue>, SecretsError> {
-        self.0.set(self.0.get() + 1);
+        self.count();
         Err(SecretsErrorCode::KeyringLocked.into())
     }
 
     fn status(&self, _: &CredentialAddress) -> Result<Presence, SecretsError> {
+        self.count();
         Err(SecretsErrorCode::KeyringFailed.into())
     }
 
     fn set(&self, _: &CredentialAddress, _: &SecretValue) -> Result<(), SecretsError> {
+        self.count();
         Err(SecretsErrorCode::KeyringFailed.into())
     }
 
     fn delete(&self, _: &CredentialAddress) -> Result<DeleteStatus, SecretsError> {
+        self.count();
         Err(SecretsErrorCode::KeyringFailed.into())
     }
 }
 
-#[test]
-#[trace("FR-083-AC-2")]
-fn locked_catalog_backend_refuses_before_network_or_retry() -> io::Result<()> {
-    let fixture = Fixture::new()?;
+fn locked_credentials<'a>(
+    fixture: &'a Fixture,
+    operations: &'a Cell<u32>,
+) -> CatalogCredentials<'a, LockedKeyring<'a>> {
     let root = fixture.roots.user().to_owned();
-    let source = private(
-        "fixture",
-        "alpha",
-        fixture.endpoint("/index"),
-        CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference"),
-    );
-    registry(&root)
-        .add(source.clone())
-        .expect("register fixture");
-    let reads = Cell::new(0);
-    let keyring = LockedKeyring(&reads);
+    let keyring = LockedKeyring(operations);
     let lookup = CatalogCredentials::with_keyring(&fixture.roots, keyring);
     let session = Session::new(
         BackendMode::Keyring,
@@ -216,21 +217,99 @@ fn locked_catalog_backend_refuses_before_network_or_retry() -> io::Result<()> {
         no_env as fn(&str) -> Option<OsString>,
     );
     assert!(lookup.session.set(Ok((root, session))).is_ok());
+    lookup
+}
+
+fn refusal_reason(result: Result<impl Sized, CatalogError>) -> String {
+    let error = result.err().expect("credential refusal");
+    assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
+    error.context().get("reason").cloned().expect("reason")
+}
+
+#[test]
+#[trace("FR-083-AC-2")]
+fn locked_catalog_backend_refuses_before_network_or_retry() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let source = private(
+        "fixture",
+        "alpha",
+        fixture.endpoint("/index"),
+        CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference"),
+    );
+    registry(fixture.roots.user())
+        .add(source.clone())
+        .expect("register fixture");
+    let operations = Cell::new(0);
+    let lookup = locked_credentials(&fixture, &operations);
     let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
     let error = native
         .fetch(&source)
         .expect_err("locked credential refuses before network");
-    assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
-    assert_eq!(
-        error.context().get("reason").map(String::as_str),
-        Some("secret_keyring_locked")
-    );
     assert!(
         !error
             .to_string()
             .contains(&fixture.listener.local_addr()?.to_string())
     );
-    assert_eq!(reads.get(), 1);
+    assert_eq!(refusal_reason(Err::<(), _>(error)), "secret_keyring_locked");
+    assert_eq!(operations.get(), 2, "one probe and one read");
+    fixture.assert_no_request();
+    Ok(())
+}
+
+#[test]
+#[trace("FR-083-AC-5")]
+fn unmatched_registrations_perform_no_credential_operation() -> io::Result<()> {
+    const DENIED: &str = "secret_catalog_binding_denied";
+    let fixture = Fixture::new()?;
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let other = CatalogCredentialRef::try_new("fixture/other").expect("different reference");
+    let endpoint = fixture.endpoint("/index");
+    let source = private("fixture", "alpha", endpoint.clone(), reference.clone());
+    let operations = Cell::new(0);
+    let lookup = locked_credentials(&fixture, &operations);
+    let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
+
+    assert_eq!(refusal_reason(native.fetch(&source)), DENIED);
+    assert_eq!(operations.get(), 0, "no registration");
+
+    let registrations = registry(fixture.roots.user());
+    registrations.add(source.clone()).expect("register fixture");
+    assert_eq!(
+        refusal_reason(native.fetch(&source)),
+        "secret_keyring_locked"
+    );
+    let authorized = operations.get();
+    assert_ne!(authorized, 0, "an exact registration reaches the keyring");
+
+    assert_eq!(
+        refusal_reason(lookup.authorization(&source, &other)),
+        DENIED
+    );
+    // Each replacement leaves the source from the authorized lookup stale.
+    for changed in [
+        private("fixture", "other", endpoint.clone(), reference.clone()),
+        private(
+            "fixture",
+            "alpha",
+            fixture.endpoint("/other"),
+            reference.clone(),
+        ),
+        private("fixture", "alpha", endpoint.clone(), other),
+        CatalogSource::new(
+            source.id().clone(),
+            source.publisher().clone(),
+            SourceLocation::Https { endpoint },
+        ),
+    ] {
+        registrations
+            .remove(source.id())
+            .expect("remove registration");
+        registrations.add(changed).expect("replace registration");
+        assert_eq!(refusal_reason(native.fetch(&source)), DENIED);
+    }
+    registrations.remove(source.id()).expect("unregister");
+    assert_eq!(refusal_reason(native.fetch(&source)), DENIED);
+    assert_eq!(operations.get(), authorized);
     fixture.assert_no_request();
     Ok(())
 }

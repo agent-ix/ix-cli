@@ -13,6 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use ix_cli_kit::Outcome;
 use ix_trace_rs::trace;
 use serde_json::Value;
 
@@ -419,6 +420,8 @@ fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Re
         &["unknown"],
         &["search", "--offline"],
         &["config", "get"],
+        &["modules"],
+        &["module", "validate", "sentinel-path"],
     ] {
         let _ = fixture
             .command(route)
@@ -446,6 +449,46 @@ fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Re
         .output()?;
     assert!(!failed.status.success());
     let value = event(&fixture.record(), "marketplace_refresh", "invalid")?;
+    assert!(!value.to_string().contains("sentinel"));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-078-AC-6", "FR-088-AC-3", "FR-047-AC-6")]
+fn credential_values_and_arguments_stay_out_of_every_observation() -> io::Result<()> {
+    const SECRET: &str = "sentinel-credential-value";
+    let fixture = Fixture::new()?;
+    let run = |route: &[&str]| {
+        fixture
+            .command(route)
+            .env("IX_TELEMETRY", "true")
+            .env("IX_GITHUB_TOKEN", SECRET)
+            .output()
+    };
+    let found = run(&["secrets", "which", "core.github-token"])?;
+    assert!(found.status.success(), "{found:?}");
+    assert_eq!(found.stdout, b"env\n");
+    assert_eq!(found.stderr, b"");
+    let value = event(&fixture.record(), "secrets", "ok")?;
+    assert!(!value.to_string().contains("sentinel"));
+    fs::remove_file(fixture.record())?;
+
+    // A credential given as an argument is rejected before an operation is selected.
+    let rejected = run(&["secrets", "set", "core.github-token", SECRET])?;
+    assert_eq!(
+        rejected.status.code(),
+        Some(i32::from(Outcome::Invalid.code()))
+    );
+    assert_eq!(rejected.stdout, b"");
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains(SECRET));
+    assert!(!fixture.record().exists());
+
+    let argument = run(&["config", "set", "theme", "sentinel-argument"])?;
+    assert_eq!(
+        argument.status.code(),
+        Some(i32::from(Outcome::Invalid.code()))
+    );
+    let value = event(&fixture.record(), "config", "invalid")?;
     assert!(!value.to_string().contains("sentinel"));
     Ok(())
 }
