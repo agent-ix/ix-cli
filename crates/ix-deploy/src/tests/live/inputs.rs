@@ -20,7 +20,13 @@ fn decoded(object: Option<&Value>, key: &str) -> Option<String> {
 }
 
 #[test]
-#[trace("FR-110-AC-1", "FR-110-AC-4", "FR-110-AC-5", "FR-106-AC-3")]
+#[trace(
+    "FR-110-AC-1",
+    "FR-110-AC-4",
+    "FR-110-AC-5",
+    "FR-106-AC-3",
+    "FR-054-AC-3"
+)]
 fn another_image_restarts_its_workload_without_a_helm_revision() -> Test {
     for manifest_store in [false, true] {
         let mut fixture = Fixture::new(None)?;
@@ -106,7 +112,13 @@ const CONTRACT: &str = "secrets:\n  - name: demo\n    keys:\n      - secretKey: 
 const SECRET: &str = "/api/v1/namespaces/apps/secrets/demo";
 
 #[test]
-#[trace("FR-113-AC-1", "FR-113-AC-3", "FR-113-AC-5", "FR-110-AC-3")]
+#[trace(
+    "FR-113-AC-1",
+    "FR-113-AC-3",
+    "FR-113-AC-5",
+    "FR-110-AC-3",
+    "FR-054-AC-3"
+)]
 fn credentials_reach_only_their_admitted_secret_keys() -> Test {
     let mut fixture = Fixture::new(None)?;
     fixture.chart("demo", &[("config", CONFIG)])?;
@@ -210,7 +222,7 @@ fn credentials_reach_only_their_admitted_secret_keys() -> Test {
 }
 
 #[test]
-#[trace("FR-181-AC-9")]
+#[trace("FR-181-AC-9", "FR-054-AC-2")]
 fn a_module_release_without_receipts_starts_nothing() -> Test {
     let mut fixture = Fixture::new(None)?;
     fixture.chart("demo", &[("main", CONFIG)])?;
@@ -231,7 +243,7 @@ fn a_module_release_without_receipts_starts_nothing() -> Test {
 }
 
 #[test]
-#[trace("FR-181-AC-9", "FR-113-AC-3")]
+#[trace("FR-181-AC-9", "FR-113-AC-3", "FR-054-AC-2")]
 fn a_refused_module_release_looks_up_no_credential() -> Test {
     let pulled = workload("demo", "ghcr.io/agent-ix/demo:1").replace(
         "      containers:\n",
@@ -305,7 +317,7 @@ fn the_pull_secret_holds_the_registry_token_and_nothing_else_does() -> Test {
 }
 
 #[test]
-#[trace("FR-110-AC-1", "FR-162-AC-1", "FR-111-AC-2")]
+#[trace("FR-110-AC-1", "FR-162-AC-1", "FR-111-AC-2", "FR-054-AC-3")]
 fn a_stalled_workload_keeps_its_sibling_row_and_resumes_without_helm() -> Test {
     let mut fixture = Fixture::new(None)?;
     fixture.chart(
@@ -440,7 +452,7 @@ fn one_failed_halt_keeps_its_claims_and_not_those_of_its_sibling() -> Test {
 }
 
 #[test]
-#[trace("FR-111-AC-2", "FR-110-AC-1")]
+#[trace("FR-111-AC-2", "FR-110-AC-1", "FR-054-AC-3")]
 fn a_failed_release_keeps_its_converged_sibling_and_converges_later() -> Test {
     let mut fixture = Fixture::new(None)?;
     two_namespaces(&fixture)?;

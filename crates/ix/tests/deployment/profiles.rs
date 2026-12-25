@@ -186,7 +186,8 @@ fn assert_only_reads(calls: &str) {
     "FR-181-AC-4",
     "FR-181-AC-6",
     "FR-108-AC-1",
-    "FR-056-AC-2"
+    "FR-056-AC-2",
+    "FR-054-AC-2"
 )]
 fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
     let site = Site::new()?;
@@ -249,7 +250,7 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
 }
 
 #[test]
-#[trace("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
+#[trace("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4", "FR-054-AC-2")]
 fn an_unusable_selection_is_refused_before_helm() -> Test {
     let site = Site::new()?;
     site.publish("1.0.0", API_DEFAULTS)?;

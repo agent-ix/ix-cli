@@ -456,7 +456,8 @@ fn source_settings_hold_only_the_ingress_mount_tag_and_audience_keys() -> Test {
     "FR-114-AC-1",
     "FR-114-AC-2",
     "FR-114-AC-3",
-    "FR-114-AC-4"
+    "FR-114-AC-4",
+    "FR-054-AC-2"
 )]
 fn source_previews_compare_the_live_release_and_never_write() -> Test {
     let host = Host::new()?;
@@ -522,7 +523,7 @@ fn source_previews_compare_the_live_release_and_never_write() -> Test {
 }
 
 #[test]
-#[trace("FR-107-AC-2", "FR-114-AC-1", "FR-114-AC-2")]
+#[trace("FR-107-AC-2", "FR-114-AC-1", "FR-114-AC-2", "FR-054-AC-2")]
 fn offline_image_previews_use_only_verified_stored_packages() -> Test {
     let host = Host::new()?;
     let explicit = "oci://ghcr.io/agent-ix/charts/demo";

@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-098-AC-1", "FR-098-AC-2", "FR-098-AC-3")]
+    #[trace("FR-098-AC-1", "FR-098-AC-2", "FR-098-AC-3", "FR-055-AC-2")]
     fn invite_uses_typed_grant_and_exact_nondefault_expiry()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut fixture = Recorded::new(scope(), [Ok(invitation()?)]);
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-100-AC-1", "FR-100-AC-2", "FR-100-AC-3")]
+    #[trace("FR-100-AC-1", "FR-100-AC-2", "FR-100-AC-3", "FR-055-AC-2")]
 
     fn reset_checks_admitted_expiry_and_rotation_uses_only_rotation_bearer()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1210,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-099-AC-1", "FR-099-AC-2", "FR-095-AC-3")]
+    #[trace("FR-099-AC-1", "FR-099-AC-2", "FR-095-AC-3", "FR-055-AC-2")]
     fn explicit_grants_drive_claim_and_vault() -> Result<(), Box<dyn std::error::Error>> {
         let claimed = || {
             Reply::Claim(ClaimResult {

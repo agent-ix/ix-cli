@@ -227,7 +227,8 @@ fn routes() -> Vec<Route> {
     "FR-151-AC-5",
     "FR-152-AC-1",
     "FR-152-AC-5",
-    "FR-101-AC-1"
+    "FR-101-AC-1",
+    "FR-055-AC-2"
 )]
 fn each_scoped_route_makes_one_exchange_and_its_exact_requests() -> Outcome {
     for route in routes() {
@@ -267,7 +268,13 @@ fn each_scoped_route_makes_one_exchange_and_its_exact_requests() -> Outcome {
 }
 
 #[test]
-#[trace("FR-151-AC-1", "FR-152-AC-1", "FR-152-AC-6", "FR-152-AC-7")]
+#[trace(
+    "FR-151-AC-1",
+    "FR-152-AC-1",
+    "FR-152-AC-6",
+    "FR-152-AC-7",
+    "FR-055-AC-2"
+)]
 fn acceptance_and_rotation_check_the_contract_and_make_no_exchange() -> Outcome {
     let api = provider(|_, _| None);
     let report = invoke(

@@ -553,7 +553,7 @@ fn a_live_deployment_shows_its_phases_and_prints_only_rendered_addresses() -> Te
 }
 
 #[test]
-#[trace("FR-162-AC-3", "FR-111-AC-1", "FR-111-AC-2")]
+#[trace("FR-162-AC-3", "FR-111-AC-1", "FR-111-AC-2", "FR-054-AC-3")]
 fn a_partial_deployment_fails_names_every_release_and_continues_on_retry() -> Test {
     let fixture = Fixture::new()?;
     fixture.checkout("first", &[CONFIG])?;
@@ -1100,7 +1100,8 @@ fn this_distribution_refuses_an_exposure_before_cluster_access() -> Test {
     "FR-162-AC-7",
     "FR-107-AC-3",
     "FR-113-AC-3",
-    "FR-161-AC-1"
+    "FR-161-AC-1",
+    "FR-054-AC-3"
 )]
 fn an_image_umbrella_shows_its_children_and_pulls_with_the_stored_token() -> Test {
     const TOKEN: &str = "synthetic-registry-token";

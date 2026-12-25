@@ -30,7 +30,7 @@ fn legacy_applied() -> Release {
 }
 
 #[test]
-#[trace("FR-128-AC-1")]
+#[trace("FR-128-AC-1", "FR-055-AC-5")]
 fn a_legacy_exposure_is_cleared_before_helm() -> TestResult {
     let world = World::new()?;
     world.set_legacy("docs", Some("old.example.net"))?;
@@ -50,6 +50,9 @@ fn a_legacy_exposure_is_cleared_before_helm() -> TestResult {
     assert_eq!(world.state()?, Value::Null);
 
     world.set_legacy("docs", Some("old.example.net"))?;
+    let shared = world.legacy_entries()?;
+    assert!(world.unexpose(&selector("docs"))?.is_err());
+    assert_eq!(world.legacy_entries()?, shared);
     world.cluster.helm_fault.set(HelmFault::Refused);
     assert!(world.unexpose(&legacy("docs", "dev/apps"))?.is_err());
     // Helm failed, yet the npm reader no longer finds the entry.
@@ -58,6 +61,8 @@ fn a_legacy_exposure_is_cleared_before_helm() -> TestResult {
     let removed = world.unexpose(&selector("docs"))??;
     assert_eq!(removed.hosts.len(), 2);
     assert_eq!(world.cluster.hosts(APPS, "docs", "docs"), ["docs.dev.ix"]);
+    // An npm tunnel start exposes the shared entries, and none is left.
+    assert_eq!(world.legacy_entries()?, json!({}));
     assert_eq!(world.state()?.get("exposures"), Some(&json!([])));
     Ok(())
 }
@@ -107,7 +112,7 @@ fn a_failed_marker_or_settings_write_stops_before_helm() -> TestResult {
 }
 
 #[test]
-#[trace("FR-128-AC-2", "FR-129-AC-3")]
+#[trace("FR-128-AC-2", "FR-129-AC-3", "FR-055-AC-4")]
 fn an_interrupted_removal_is_finished_and_never_restored() -> TestResult {
     let world = World::new()?;
     world.cluster.install(APPS, "docs", Release::service());

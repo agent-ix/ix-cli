@@ -73,7 +73,7 @@ impl ChartSource for ChartFixture {
 }
 
 #[test]
-#[trace("FR-091-AC-3", "FR-091-AC-4")]
+#[trace("FR-091-AC-3", "FR-091-AC-4", "FR-054-AC-1")]
 fn chart_snapshot_ttl_refresh_and_offline_are_org_bound() {
     let directory = tempdir().unwrap();
     let cache = ChartCache::new(directory.path());
@@ -154,7 +154,7 @@ fn chart_snapshot_ttl_refresh_and_offline_are_org_bound() {
 }
 
 #[test]
-#[trace("FR-091-AC-4")]
+#[trace("FR-091-AC-4", "FR-054-AC-1")]
 fn refresh_changes_are_keyed_by_complete_repository_and_digest() {
     let org = GhcrOrganization::try_new("fixture").unwrap();
     let repository_a = chart(&org, "alpha/server", OLD);
@@ -369,7 +369,7 @@ impl ActivatedServerProvider for ServerFixture {
 }
 
 #[test]
-#[trace("FR-092-AC-2")]
+#[trace("FR-092-AC-2", "FR-054-AC-1")]
 fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
     let directory = tempdir().unwrap();
     let (provider, _) = ServerFixture::new(directory.path());
@@ -427,7 +427,7 @@ fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
 }
 
 #[test]
-#[trace("FR-092-AC-3")]
+#[trace("FR-092-AC-3", "FR-054-AC-1")]
 fn qualified_selection_distinguishes_same_named_charts_and_marketplace_servers() {
     let directory = tempdir().unwrap();
     let (provider, servers) = ServerFixture::new(directory.path());
@@ -558,7 +558,7 @@ fn marketplace_selection_requires_visible_source_and_exact_release_for_multiple_
 }
 
 #[test]
-#[trace("FR-092-AC-3")]
+#[trace("FR-092-AC-3", "FR-054-AC-1")]
 fn a_source_or_text_filter_cannot_hide_a_short_name_collision() {
     let directory = tempdir().unwrap();
     let (marketplace, _) = marketplace_fixture(directory.path(), &["empty", "primary"]);
@@ -719,7 +719,7 @@ impl PublicChartSource for Registry {
 }
 
 #[test]
-#[trace("FR-107-AC-2", "FR-114-AC-1", "FR-114-AC-2")]
+#[trace("FR-107-AC-2", "FR-114-AC-1", "FR-114-AC-2", "FR-054-AC-1")]
 fn stored_packages_keep_the_selected_pin_after_a_tag_change_and_offline() {
     let directory = tempdir().unwrap();
     let store = ChartPackages::new(directory.path().join("charts"));

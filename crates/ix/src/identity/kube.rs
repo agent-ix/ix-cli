@@ -542,7 +542,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[trace("FR-102-AC-2", "FR-102-AC-3")]
+    #[trace("FR-102-AC-2", "FR-102-AC-3", "FR-055-AC-2")]
     fn kubeconfig_publication_is_owner_only_and_no_clobber()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
