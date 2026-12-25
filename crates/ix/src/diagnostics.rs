@@ -228,6 +228,8 @@ const fn cluster_kind(reason: ix_cluster::ErrorCode) -> &'static str {
         Cluster::Absent => "cluster_absent",
         Cluster::Provider => "cluster_provider_failed",
         Cluster::Target => "cluster_target_unverified",
+        Cluster::ApiDenied => "cluster_api_denied",
+        Cluster::ApiAuthUnsupported => "cluster_api_auth_unsupported",
         Cluster::Busy => "cluster_busy",
         Cluster::Interrupted => "cluster_interrupted",
         Cluster::Timeout => "cluster_timeout",

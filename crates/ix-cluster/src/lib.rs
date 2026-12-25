@@ -6,11 +6,13 @@
 #![forbid(unsafe_code)]
 
 mod bootstrap;
+mod bootstrap_admission;
 mod bootstrap_images;
 mod certificates;
 mod cluster;
 mod health;
 mod process;
+mod readiness;
 
 pub use bootstrap::{
     BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
@@ -23,7 +25,8 @@ pub use cluster::{
 };
 pub use health::{Health, NodeHealth, PodHealth};
 pub use process::{
-    ApiConnection, Cancellation, CommandRequest, CommandResult, Executor, Program, SystemExecutor,
+    ApiConnection, ApiReadiness, Cancellation, CommandRequest, CommandResult, Executor, Program,
+    SystemExecutor,
 };
 
 /// Stable cluster lifecycle failure categories.
@@ -37,6 +40,10 @@ pub enum ErrorCode {
     Provider,
     /// Provider evidence cannot authorize the effect.
     Target,
+    /// The verified API refused the selected principal.
+    ApiDenied,
+    /// The selected kubeconfig authentication cannot be used safely.
+    ApiAuthUnsupported,
     /// A conflicting local invocation owns the cluster.
     Busy,
     /// The invocation was interrupted.

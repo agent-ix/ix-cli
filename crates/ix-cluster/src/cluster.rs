@@ -15,7 +15,9 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use crate::{ApiConnection, CommandRequest, CommandResult, Error, ErrorCode, Executor, Program};
+use crate::{
+    ApiConnection, ApiReadiness, CommandRequest, CommandResult, Error, ErrorCode, Executor, Program,
+};
 
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
 const API_LIMIT: Duration = Duration::from_secs(60);
@@ -79,7 +81,10 @@ pub struct Environment<'a> {
 pub struct Context {
     file: NamedTempFile,
     name: String,
-    endpoint: SocketAddr,
+    pub(crate) endpoint: SocketAddr,
+    pub(crate) ca_data: String,
+    pub(crate) user: serde_json::Value,
+    pub(crate) namespace: Option<String>,
 }
 
 impl Context {
@@ -548,10 +553,20 @@ impl<E: Executor> Cluster<'_, E> {
         config.restrict(&name)?;
         let file = NamedTempFile::new().map_err(|_| context_error())?;
         serde_json::to_writer(file.as_file(), &config).map_err(|_| context_error())?;
+        let user = config.users.pop().ok_or_else(context_error)?.user;
+        let namespace = config
+            .contexts
+            .pop()
+            .ok_or_else(context_error)?
+            .context
+            .namespace;
         Ok(Context {
             file,
             name,
             endpoint,
+            ca_data: expected.certificate_authority_data.clone(),
+            user,
+            namespace,
         })
     }
 
@@ -703,6 +718,7 @@ impl<E: Executor> Cluster<'_, E> {
 
     #[implements("FR-068-AC-4")]
     pub(crate) fn wait_api(&self, context: &Context) -> Result<bool, Error> {
+        crate::readiness::verify_auth(&context.user)?;
         let deadline = Instant::now() + API_LIMIT;
         while let Some(remaining) = deadline
             .checked_duration_since(Instant::now())
@@ -717,19 +733,13 @@ impl<E: Executor> Cluster<'_, E> {
                 let remaining = deadline.checked_duration_since(Instant::now())
                     .filter(|time| !time.is_zero())
                     .ok_or_else(|| Error::new(ErrorCode::Timeout, "The Kubernetes readiness response was unavailable within its deadline."))?;
-                let response = self.kube(
-                    context,
-                    &argv(["get", "--raw=/readyz", "--request-timeout=2s"]),
-                    &[],
-                    remaining.min(API_INTERVAL),
-                )?;
-                if response.trim_ascii() == b"ok" {
+                if self
+                    .executor
+                    .api_readiness(context, remaining.min(API_INTERVAL))?
+                    == ApiReadiness::Ready
+                {
                     return Ok(true);
                 }
-                return Err(Error::new(
-                    ErrorCode::Provider,
-                    "The verified Kubernetes API returned an invalid readiness response.",
-                ));
             }
             nap(self.executor, deadline.min(tick + API_INTERVAL))?;
         }

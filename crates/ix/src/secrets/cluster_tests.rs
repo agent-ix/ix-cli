@@ -9,9 +9,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use ix_cluster::{
-    ApiConnection, BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices,
-    Cluster, CommandRequest, CommandResult, Context, CredentialBroker, Environment, Error,
-    ErrorCode, Executor, ManifestSource, Mount, Program, Target,
+    ApiConnection, ApiReadiness, BootstrapCapabilities, BootstrapConfig, BootstrapRequest,
+    BootstrapServices, Cluster, CommandRequest, CommandResult, Context, CredentialBroker,
+    Environment, Error, ErrorCode, Executor, ManifestSource, Mount, Program, Target,
 };
 use ix_secrets::{AgeStores, BackendMode, SecretsErrorCode, Session, SystemKeyring};
 use ix_trace_rs::trace;
@@ -59,6 +59,14 @@ impl Executor for RecordingExecutor {
 
     fn check_cancelled(&self) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn api_readiness(&self, _context: &Context, _timeout: Duration) -> Result<ApiReadiness, Error> {
+        self.0.borrow_mut().push("unexpected readiness call");
+        Err(Error::new(
+            ErrorCode::Provider,
+            "Unexpected bootstrap readiness call.",
+        ))
     }
 }
 

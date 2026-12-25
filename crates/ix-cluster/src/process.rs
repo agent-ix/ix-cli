@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ix_trace_rs::implements;
 
-use crate::{Error, ErrorCode};
+use crate::{Context, Error, ErrorCode};
 
 /// A supervised provider executable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,6 +71,15 @@ pub enum ApiConnection {
     Pending,
 }
 
+/// Authenticated Kubernetes readiness from the bound local API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApiReadiness {
+    /// The API confirmed readiness.
+    Ready,
+    /// The verified API is still initializing.
+    Pending,
+}
+
 /// Execute a provider request within its deadline and cancellation scope.
 pub trait Executor {
     /// Run one provider request.
@@ -84,6 +93,12 @@ pub trait Executor {
     /// # Errors
     /// Returns interruption or a non-retryable connection error.
     fn connect_api(&self, endpoint: SocketAddr, timeout: Duration) -> Result<ApiConnection, Error>;
+
+    /// Query readiness with the selected API principal and trust.
+    ///
+    /// # Errors
+    /// Returns cancellation, verification, authentication or protocol failures.
+    fn api_readiness(&self, context: &Context, timeout: Duration) -> Result<ApiReadiness, Error>;
 
     /// Reject further work if cancellation has been observed.
     ///
@@ -201,6 +216,15 @@ impl Executor for SystemExecutor {
 
     fn check_cancelled(&self) -> Result<(), Error> {
         self.cancelled.check()
+    }
+
+    #[implements("FR-068-AC-4")]
+    fn api_readiness(&self, context: &Context, timeout: Duration) -> Result<ApiReadiness, Error> {
+        self.check_cancelled()?;
+        let readiness =
+            crate::readiness::probe(context.endpoint, &context.ca_data, &context.user, timeout);
+        self.check_cancelled()?;
+        readiness
     }
 }
 

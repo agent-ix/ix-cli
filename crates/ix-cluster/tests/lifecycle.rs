@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{
-    ApiConnection, BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices,
-    CatalogEntry, Cluster, CommandRequest, CommandResult, Context, CredentialBroker, DownReport,
-    Environment, Error, ErrorCode, Executor, ManifestSource, MemberOutcome, Mount, Phase,
-    PhaseResult, Power, Program, PromptReply, Question, RefreshMode, Target, TunnelHook,
+    ApiConnection, ApiReadiness, BootstrapCapabilities, BootstrapConfig, BootstrapRequest,
+    BootstrapServices, CatalogEntry, Cluster, CommandRequest, CommandResult, Context,
+    CredentialBroker, DownReport, Environment, Error, ErrorCode, Executor, ManifestSource,
+    MemberOutcome, Mount, Phase, PhaseResult, Power, Program, PromptReply, Question, RefreshMode,
+    Target, TunnelHook,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -44,8 +45,18 @@ enum InspectionFault {
 #[derive(Clone, Copy)]
 enum ReadyReply {
     Healthy,
+    Starting,
     Denied,
     Invalid,
+}
+
+#[derive(Clone, Copy)]
+enum AdmissionFault {
+    ActiveWebhook,
+    IncompleteApply,
+    RetainedSidecar,
+    CachedSidecar,
+    PodPullPolicy,
 }
 
 #[allow(
@@ -73,6 +84,7 @@ struct State {
     cancelled: bool,
     cancel_discovery: bool,
     missing_cache: Option<(&'static str, &'static str)>,
+    admission_fault: Option<AdmissionFault>,
     fail_export: bool,
     fail_pods: bool,
     cancel_after_leaf: bool,
@@ -107,6 +119,7 @@ impl Fixture {
                 cancelled: false,
                 cancel_discovery: false,
                 missing_cache: None,
+                admission_fault: None,
                 fail_export: false,
                 fail_pods: false,
                 cancel_after_leaf: false,
@@ -221,6 +234,33 @@ impl Executor for Fixture {
         } else {
             ApiConnection::Connected
         })
+    }
+
+    fn api_readiness(&self, context: &Context, _timeout: Duration) -> Result<ApiReadiness, Error> {
+        self.check_cancelled()?;
+        let mut state = self.state.borrow_mut();
+        let context_name = if state.use_scoped {
+            "scoped"
+        } else {
+            "kind-example"
+        };
+        assert_eq!(context.name(), context_name);
+        state.calls.push("HTTPS GET /readyz".into());
+        match state.ready_reply {
+            ReadyReply::Healthy => Ok(ApiReadiness::Ready),
+            ReadyReply::Starting => {
+                state.ready_reply = ReadyReply::Healthy;
+                Ok(ApiReadiness::Pending)
+            }
+            ReadyReply::Denied => Err(Error::new(
+                ErrorCode::ApiDenied,
+                "Fixture readiness denied.",
+            )),
+            ReadyReply::Invalid => Err(Error::new(
+                ErrorCode::Provider,
+                "Fixture readiness invalid.",
+            )),
+        }
     }
 
     #[allow(
@@ -409,11 +449,64 @@ impl Executor for Fixture {
 )]
 fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult, Error> {
     match args {
-        ["get", "--raw=/readyz", ..] => Ok(match state.ready_reply {
-            ReadyReply::Healthy => ok("ok\n"),
-            ReadyReply::Denied => failed(),
-            ReadyReply::Invalid => ok("unexpected response"),
-        }),
+        ["get", "--raw=/apis/admissionregistration.k8s.io"] => json_result(&json!({
+            "name":"admissionregistration.k8s.io","versions":[{"version":"v1"}]
+        })),
+        ["get", "--raw=/apis/admissionregistration.k8s.io/v1"] => json_result(&json!({
+            "groupVersion":"admissionregistration.k8s.io/v1",
+            "resources":[{"name":"mutatingwebhookconfigurations"},{"name":"validatingwebhookconfigurations"}]
+        })),
+        ["get", path] if path.starts_with("--raw=/apis/admissionregistration.k8s.io/v1/") => {
+            let items = if matches!(state.admission_fault, Some(AdmissionFault::ActiveWebhook)) {
+                json!([{"metadata":{"name":"unverified-mutator"}}])
+            } else {
+                json!([])
+            };
+            json_result(&json!({"metadata":{},"items":items}))
+        }
+        ["apply", "--dry-run=server", "-f", "-", "-o", "json"] => {
+            let mut resource: Value =
+                yaml_serde::from_slice(input).map_err(|error| unavailable(error.to_string()))?;
+            match state.admission_fault {
+                Some(AdmissionFault::IncompleteApply) => {
+                    return json_result(&json!({"kind":"List","items":[]}));
+                }
+                Some(AdmissionFault::RetainedSidecar | AdmissionFault::CachedSidecar) => {
+                    let containers = resource
+                        .pointer_mut("/spec/template/spec/containers")
+                        .and_then(Value::as_array_mut)
+                        .ok_or_else(|| unavailable("no fixture containers"))?;
+                    let policy =
+                        if matches!(state.admission_fault, Some(AdmissionFault::RetainedSidecar)) {
+                            "Always"
+                        } else {
+                            "Never"
+                        };
+                    containers.push(json!({
+                        "name":"live-sidecar",
+                        "image":"registry.local/live-sidecar:v1",
+                        "imagePullPolicy":policy,
+                    }));
+                }
+                _ => {}
+            }
+            json_result(&resource)
+        }
+        ["create", "--dry-run=server", "-f", "-", "-o", "json"] => {
+            let mut pod: Value =
+                serde_json::from_slice(input).map_err(|error| unavailable(error.to_string()))?;
+            pod.get_mut("metadata")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| unavailable("no fixture Pod metadata"))?
+                .insert("name".into(), json!("ix-offline-preflight-fake"));
+            if matches!(state.admission_fault, Some(AdmissionFault::PodPullPolicy)) {
+                let policy = pod
+                    .pointer_mut("/spec/containers/0/imagePullPolicy")
+                    .ok_or_else(|| unavailable("no fixture Pod pull policy"))?;
+                *policy = json!("Always");
+            }
+            json_result(&pod)
+        }
         ["get", "job" | "clusterissuer", ..]
         | ["rollout", ..]
         | ["get", "certificate", "ix-ca", ..]
@@ -840,7 +933,7 @@ fn partial_start_requires_target_evidence_and_verified_readiness()
     let tmp = TempDir::new()?;
     for (kind_unavailable, ready_reply, expected) in [
         (true, ReadyReply::Healthy, ErrorCode::Target),
-        (false, ReadyReply::Denied, ErrorCode::Provider),
+        (false, ReadyReply::Denied, ErrorCode::ApiDenied),
         (false, ReadyReply::Invalid, ErrorCode::Provider),
     ] {
         let fixture = Fixture::new();
@@ -870,7 +963,7 @@ fn partial_start_requires_target_evidence_and_verified_readiness()
                 .borrow()
                 .calls
                 .iter()
-                .filter(|call| call.contains("--raw=/readyz"))
+                .filter(|call| call.contains("/readyz"))
                 .count(),
             usize::from(!kind_unavailable)
         );
@@ -896,11 +989,34 @@ fn readiness_retries_pending_transport_before_polling_the_bound_api()
         2
     );
     assert_eq!(
-        calls
-            .iter()
-            .filter(|call| call.contains("--raw=/readyz"))
-            .count(),
+        calls.iter().filter(|call| call.contains("/readyz")).count(),
         1
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-068-AC-4")]
+fn readiness_retries_authenticated_startup_without_falling_back()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.use_scoped = true;
+        state.ready_reply = ReadyReply::Starting;
+    }
+    let cluster = fixture.cluster(tmp.path())?;
+    assert_eq!(cluster.power(Power::Start, None)?.api_ready, Some(true));
+    assert_eq!(
+        fixture
+            .state
+            .borrow()
+            .calls
+            .iter()
+            .filter(|call| call.contains("/readyz"))
+            .count(),
+        2
     );
     Ok(())
 }
@@ -1235,77 +1351,127 @@ fn init_refusal_leaves_cluster_and_mounts_untouched() -> Result<(), Box<dyn std:
 
 #[test]
 #[trace("FR-066-AC-6")]
-fn offline_init_refuses_missing_node_cache_and_pull_required_manifest()
+fn offline_init_refuses_unsafe_or_unverified_effective_images_before_any_mutation()
 -> Result<(), Box<dyn std::error::Error>> {
+    let sidecar_image = "registry.local/live-sidecar:v1";
+    for (missing, admission, diagnostic) in [
+        (Some(MANAGER_IMAGE), None, MANAGER_IMAGE),
+        (Some(INGRESS_IMAGE), None, INGRESS_IMAGE),
+        (
+            Some(sidecar_image),
+            Some(AdmissionFault::CachedSidecar),
+            sidecar_image,
+        ),
+        (
+            None,
+            Some(AdmissionFault::RetainedSidecar),
+            "imagePullPolicy: Never",
+        ),
+        (
+            None,
+            Some(AdmissionFault::PodPullPolicy),
+            "imagePullPolicy: Never",
+        ),
+        (
+            None,
+            Some(AdmissionFault::IncompleteApply),
+            "effective infrastructure workloads",
+        ),
+        (
+            None,
+            Some(AdmissionFault::ActiveWebhook),
+            "active admission configuration",
+        ),
+    ] {
+        assert_offline_refusal(Some("Never"), missing, admission, diagnostic)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-6")]
+fn offline_init_rejects_a_candidate_without_explicit_cache_only_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    for policy in [Some("IfNotPresent"), Some("Always"), None] {
+        assert_offline_refusal(policy, None, None, "imagePullPolicy: Never")?;
+    }
+    Ok(())
+}
+
+const MANAGER_IMAGE: &str = "registry.local/manager:v1";
+const INGRESS_IMAGE: &str = "registry.local/ingress:v1";
+
+fn assert_offline_refusal(
+    policy: Option<&str>,
+    missing: Option<&'static str>,
+    admission: Option<AdmissionFault>,
+    diagnostic: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let manager = tmp.path().join("manager.yaml");
     let ingress = tmp.path().join("ingress.yaml");
-    let manifest = |image, policy: Option<&str>| {
+    let manifest = |name, image, policy: Option<&str>| {
         let policy = policy.map_or_else(String::new, |policy| {
             format!("        imagePullPolicy: {policy}\n")
         });
         format!(
-            "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: fixture\n        image: {image}\n{policy}"
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  template:\n    spec:\n      containers:\n      - name: fixture\n        image: {image}\n{policy}"
         )
     };
-    let manager_image = "registry.local/manager:v1";
-    let ingress_image = "registry.local/ingress:v1";
-    fs::write(&manager, manifest(manager_image, Some("Never")))?;
+    fs::write(&manager, manifest("manager", MANAGER_IMAGE, Some("Never")))?;
+    fs::write(&ingress, manifest("ingress", INGRESS_IMAGE, policy))?;
     let mut config = bootstrap_config(tmp.path())?;
     config.cert_manager = ManifestSource::admitted_local(manager);
-    config.ingress = ManifestSource::admitted_local(ingress.clone());
+    config.ingress = ManifestSource::admitted_local(ingress);
     let request = BootstrapRequest {
         offline: true,
         ..BootstrapRequest::default()
     };
-    for (policy, missing) in [
-        (Some("Never"), Some((WORKER, manager_image))),
-        (Some("Never"), Some((WORKER, ingress_image))),
-        (Some("IfNotPresent"), None),
-        (Some("Always"), None),
-        (None, None),
-    ] {
-        fs::write(&ingress, manifest(ingress_image, policy))?;
-        let fixture = Fixture::new();
-        fixture.state.borrow_mut().missing_cache = missing;
-        let cluster = fixture.cluster(tmp.path())?;
-        let mut broker = Broker {
-            available: false,
-            forced: Vec::new(),
-        };
-        let mut services = Services::default();
-        let result = cluster.init(
-            &request,
-            &config,
-            BootstrapCapabilities {
-                credentials: &mut broker,
-                services: &mut services,
-            },
-            |_| {},
-        );
-        let failure = result
-            .err()
-            .ok_or_else(|| unavailable("missing cached image should refuse"))?;
-        assert_eq!(failure.code(), ErrorCode::Unavailable);
-        let calls = &fixture.state.borrow().calls;
-        if let Some((_, image)) = missing {
-            assert!(failure.to_string().contains(image));
-            let id = "b".repeat(64);
-            assert!(calls.contains(&format!("Docker exec -- {id} crictl inspecti -- {image}")));
-        } else {
-            assert!(failure.to_string().contains("imagePullPolicy: Never"));
-            assert!(!calls.iter().any(|call| call.contains("crictl")));
-        }
-        assert!(
-            !calls
-                .iter()
-                .any(|call| call.contains("Kubectl") || call.contains(" apply "))
-        );
-        assert!(!tmp.path().join("mounted").exists());
-        assert_eq!(fixture.writes(), [] as [String; 0]);
-        assert_eq!(broker.forced, [] as [bool; 0]);
-        assert_eq!(services.0, [] as [&str; 0]);
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.missing_cache = missing.map(|image| (WORKER, image));
+        state.admission_fault = admission;
     }
+    let cluster = fixture.cluster(tmp.path())?;
+    let mut broker = Broker {
+        available: false,
+        forced: Vec::new(),
+    };
+    let mut services = Services::default();
+    let result = cluster.init(
+        &request,
+        &config,
+        BootstrapCapabilities {
+            credentials: &mut broker,
+            services: &mut services,
+        },
+        |_| {},
+    );
+    let failure = result
+        .err()
+        .ok_or_else(|| unavailable("unsafe offline workload should refuse"))?;
+    assert_eq!(failure.code(), ErrorCode::Unavailable);
+    assert!(failure.to_string().contains(diagnostic), "{failure}");
+    let calls = &fixture.state.borrow().calls;
+    if let Some(image) = missing {
+        let id = "b".repeat(64);
+        assert!(calls.contains(&format!("Docker exec -- {id} crictl inspecti -- {image}")));
+    } else {
+        assert!(!calls.iter().any(|call| call.contains("crictl")));
+    }
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.contains(" apply -f ") || call.contains("Kind export"))
+    );
+    if policy != Some("Never") || matches!(admission, Some(AdmissionFault::ActiveWebhook)) {
+        assert!(!calls.iter().any(|call| call.contains("--dry-run=server")));
+    }
+    assert!(!tmp.path().join("mounted").exists());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
+    assert_eq!(broker.forced, [] as [bool; 0]);
+    assert_eq!(services.0, [] as [&str; 0]);
     Ok(())
 }
 

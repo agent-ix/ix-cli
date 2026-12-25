@@ -15,7 +15,7 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bootstrap_images::referenced_images;
+use crate::bootstrap_images::Workloads;
 use crate::certificates::{INGRESS, WILDCARD, desired_sans};
 use crate::cluster::{Instance, PROVIDER_LIMIT, argv, malformed, nap};
 use crate::{
@@ -25,6 +25,11 @@ use crate::{
 const CA: &[u8] = include_bytes!("../assets/ca.yaml");
 const ACCESS: &[u8] = include_bytes!("../assets/access.yaml");
 const WEBHOOK_PROBE: &[u8] = include_bytes!("../assets/webhook-probe.yaml");
+
+struct OfflineEvidence {
+    instance: Instance,
+    context: Context,
+}
 
 /// Resolve the registry credential capability from the host's bound settings and secret store.
 pub trait CredentialBroker {
@@ -416,7 +421,7 @@ impl<E: Executor> Cluster<'_, E> {
         } = capabilities;
         let _lease = self.lease()?;
         let mut progress = Progress(&mut observer);
-        let (manager, ingress, offline_instance, plan) = progress.run(Phase::Preflight, || {
+        let (manager, ingress, offline_evidence, plan) = progress.run(Phase::Preflight, || {
             let manager = config.cert_manager.input(request.offline)?;
             let ingress = config.ingress.input(request.offline)?;
             if [
@@ -433,7 +438,7 @@ impl<E: Executor> Cluster<'_, E> {
                 ));
             }
             self.executor.check_cancelled()?;
-            let offline_instance = if request.offline {
+            let offline_evidence = if request.offline {
                 Some(self.verify_offline_images(&manager, &ingress)?)
             } else {
                 None
@@ -451,10 +456,10 @@ impl<E: Executor> Cluster<'_, E> {
                 Some(credentials.resolve(request.reconfigure_credentials)?)
             };
             let plan = services.preflight(&self.target, request, credential)?;
-            Ok((manager, ingress, offline_instance, plan))
+            Ok((manager, ingress, offline_evidence, plan))
         })?;
         let context = progress.run(Phase::Kind, || {
-            self.init_kind(&config.mounts, offline_instance.as_ref())
+            self.init_kind(&config.mounts, offline_evidence)
         })?;
         progress.run(Phase::CertManager, || {
             self.install_manager(&context, manager, config.cert_manager_timeout)
@@ -511,13 +516,11 @@ impl<E: Executor> Cluster<'_, E> {
         &self,
         manager: &ManifestInput,
         ingress: &ManifestInput,
-    ) -> Result<Instance, Error> {
+    ) -> Result<OfflineEvidence, Error> {
         let (ManifestInput::Local(manager), ManifestInput::Local(ingress)) = (manager, ingress)
         else {
             return Err(unavailable_manifest());
         };
-        let mut images = referenced_images(manager)?;
-        images.extend(referenced_images(ingress)?);
         let instance = self
             .observe()?
             .filter(|instance| instance.members().all(|node| node.running))
@@ -527,6 +530,14 @@ impl<E: Executor> Cluster<'_, E> {
                     "Offline init needs running kind nodes to verify their image caches.",
                 )
             })?;
+        let context = self.context()?;
+        crate::readiness::verify_auth(&context.user)?;
+        let namespace = context.namespace.as_deref().unwrap_or("default");
+        let manager_workloads = Workloads::candidate(manager, namespace)?;
+        let ingress_workloads = Workloads::candidate(ingress, namespace)?;
+        self.check_offline_admission(&context)?;
+        let mut images = self.effective_offline_images(&context, manager, &manager_workloads)?;
+        images.extend(self.effective_offline_images(&context, ingress, &ingress_workloads)?);
         for member in instance.members() {
             for image in &images {
                 let result = self.provider(
@@ -559,18 +570,19 @@ impl<E: Executor> Cluster<'_, E> {
                 }
             }
         }
-        Ok(instance)
+        Ok(OfflineEvidence { instance, context })
     }
 
     fn init_kind(
         &self,
         mounts: &[Mount],
-        offline_instance: Option<&Instance>,
+        offline: Option<OfflineEvidence>,
     ) -> Result<Context, Error> {
         let observed = self.observe()?;
-        if offline_instance.is_some_and(|before| {
+        if offline.as_ref().is_some_and(|before| {
             observed.as_ref().is_none_or(|current| {
-                !before.same_members(current) || current.members().any(|node| !node.running)
+                !before.instance.same_members(current)
+                    || current.members().any(|node| !node.running)
             })
         }) {
             return Err(Error::new(
@@ -639,7 +651,10 @@ impl<E: Executor> Cluster<'_, E> {
             &[],
             PROVIDER_LIMIT,
         )?;
-        let context = self.context()?;
+        let context = match offline {
+            Some(evidence) => evidence.context,
+            None => self.context()?,
+        };
         if self.wait_api(&context)? {
             Ok(context)
         } else {
