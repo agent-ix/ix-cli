@@ -61,7 +61,7 @@ with or without a takeover.
 
 - A stored `true` in one of the three settings is doubtful until the operator
   sets that setting, to either value, with the Rust `ix config set`.
-- The host records the confirmed settings with the digest of the file that it
+- The host records the confirmed settings with the modification time of the file that it
   wrote. If another program changes the file, a stored `true` is doubtful again.
   A Rust edit to another setting confirms nothing.
 - Doubtful telemetry consent counts as off. This narrows
