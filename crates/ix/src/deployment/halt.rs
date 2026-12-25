@@ -48,7 +48,7 @@ pub(crate) fn run(
     if complete && selected.from_source {
         return Err(unavailable("A source halt requires explicitly named checkouts.").into());
     }
-    let interactive = has_prompt(args);
+    let interactive = has_prompt(args) && output.terminal.interactive();
     if complete && !args.get_flag("yes") && !interactive {
         return Err(unavailable("A complete halt requires a terminal or explicit --yes.").into());
     }

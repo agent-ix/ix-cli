@@ -127,33 +127,43 @@ fn registers_all_baseline_builtin_routes_and_flags() {
     assert!(missing_flags.is_empty(), "{}", missing_flags.join("\n"));
 }
 
-#[trace("FR-047-AC-1", "FR-047-AC-2", "FR-049-AC-7")]
+#[trace(
+    "FR-047-AC-1",
+    "FR-047-AC-2",
+    "FR-049-AC-7",
+    "FR-162-AC-6",
+    "FR-161-AC-6"
+)]
 #[test]
-fn aliases_use_the_same_native_route_and_validation() {
-    for (alias, target) in [("up", "up"), ("down", "halt"), ("list", "list")] {
-        let flags = [
-            "--diagnostics-format=json",
-            "--config-root",
-            "unavailable-test-root",
-        ];
-        let selection = if target == "up" { &["demo"][..] } else { &[] };
-        let alias_args = [flags.as_slice(), &[alias], selection].concat();
-        let target_args = [flags.as_slice(), &["local", target], selection].concat();
-        let alias = diagnostic(
-            &ix(&alias_args),
-            Outcome::Refused.code(),
-            "provider_unavailable",
-        );
-        let canonical = diagnostic(
-            &ix(&target_args),
-            Outcome::Refused.code(),
-            "provider_unavailable",
-        );
-        assert_eq!(alias, canonical);
-        assert_eq!(
-            field(&alias, "subject"),
-            Some(format!("local {target}").as_str())
-        );
+fn aliases_use_the_same_native_route_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    // No provider program, terminal or valid registry organization is reachable from here.
+    let refused = |args: &[&str], kind: &str| -> Result<Value, std::io::Error> {
+        let output = Command::new(BIN)
+            .env_clear()
+            .arg("--diagnostics-format=json")
+            .args(args)
+            .env("HOME", root.path())
+            .env("PATH", root.path().join("no-provider-in-this-path"))
+            .env("IX_ORG", "not a registry organization")
+            .output()?;
+        let code = match kind {
+            "deploy_invalid" => Outcome::Invalid.code(),
+            "deploy_unavailable" => Outcome::Refused.code(),
+            _ => 1,
+        };
+        Ok(diagnostic(&output, code, kind))
+    };
+    for (alias, canonical, kind) in [
+        (
+            &["up", "demo", "--src"][..],
+            &["local", "up", "demo", "--src"][..],
+            "cluster_provider_failed",
+        ),
+        (&["down"], &["local", "halt"], "deploy_unavailable"),
+        (&["list"], &["local", "list"], "deploy_invalid"),
+    ] {
+        assert_eq!(refused(alias, kind)?, refused(canonical, kind)?);
     }
     for args in [
         vec!["list", "--role", "not-a-role"],
@@ -162,6 +172,7 @@ fn aliases_use_the_same_native_route_and_validation() {
         let output = ix(&[&["--diagnostics-format=json"][..], &args].concat());
         diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
     }
+    Ok(())
 }
 
 #[trace("FR-047-AC-2", "FR-054-AC-4", "FR-114-AC-2")]

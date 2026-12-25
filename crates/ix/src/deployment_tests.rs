@@ -856,12 +856,14 @@ fn a_deployment_carries_and_confirms_only_the_recorded_exposure() -> Test {
     fixture.checkout("first", &[CONFIG])?;
     fixture.checkout("second", &[CONFIG])?;
     let revisions = |fixture: &Fixture, name: &str| {
-        let prefix = format!("/api/v1/namespaces/apps/secrets/sh.helm.release.v1.{name}.");
         let state = fixture.api.state();
-        state
-            .paths()
-            .iter()
-            .filter(|path| path.starts_with(&prefix))
+        (1..9)
+            .take_while(|number| {
+                let secret = format!("sh.helm.release.v1.{name}.v{number}");
+                state
+                    .get(&format!("/api/v1/namespaces/apps/secrets/{secret}"))
+                    .is_some()
+            })
             .count()
     };
     let calls = |fixture: &Fixture| std::mem::take(&mut *fixture.tunnel.calls.borrow_mut());
