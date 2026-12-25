@@ -524,7 +524,7 @@ fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
     world.cluster.install("apps", "docs", Release::service());
     let locks = world.root.path().join("locks");
     let bound = world.cluster.bind(&locks)?;
-    let (identity, context) = bound.verified_context()?;
+    let target = bound.deployment_context()?;
     let namespaces = [LOCAL];
     let store = ConfigStore::new(world.roots()?, &namespaces)?;
     let snapshot = store.snapshot("local", &|_: &str| None, &[])?;
@@ -532,13 +532,13 @@ fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
     let state = ix_tunnel::StateStore::new(store.roots().user());
     let tunnel = ix_tunnel::Tunnel::new(
         &world.cluster,
-        (&identity, &context),
+        (target.identity(), target.context()),
         &settings,
         &state,
         &Unadmitted,
     );
     let selector = ix_tunnel::Selector {
-        name: ix_tunnel::ReleaseName::try_new("docs")?,
+        name: ix_deploy::ReleaseName::try_new("docs")?,
         namespace: None,
         legacy: None,
     };

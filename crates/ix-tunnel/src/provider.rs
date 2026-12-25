@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ix_cluster::{CommandRequest, Context, Executor, Program};
+use ix_deploy::ReleaseName;
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::Deserialize;
@@ -19,7 +20,7 @@ use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
 use crate::projection::{ReleaseView, Rules};
-use crate::{Error, ErrorCode, InstalledRelease, ReleaseName};
+use crate::{Error, ErrorCode, InstalledRelease};
 
 const READ_LIMIT: Duration = Duration::from_secs(30);
 const WRITE_LIMIT: Duration = Duration::from_secs(300);

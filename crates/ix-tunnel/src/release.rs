@@ -4,42 +4,11 @@
 //! Exact release identity on one cluster instance (FR-126).
 
 use ix_cluster::ClusterIdentity;
+use ix_deploy::ReleaseName;
 use ix_discovery::Namespace;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-
-/// A Helm release name within Helm's length limit.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(try_from = "String")]
-pub struct ReleaseName(String);
-
-impl ReleaseName {
-    /// Validate a release name for exact Helm selection.
-    ///
-    /// # Errors
-    /// Returns invalid for a name outside Helm's DNS label grammar.
-    pub fn try_new(name: &str) -> Result<Self, Error> {
-        Self::try_from(name.to_owned())
-    }
-
-    /// The validated name.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for ReleaseName {
-    type Error = Error;
-
-    fn try_from(name: String) -> Result<Self, Error> {
-        if name.len() > 53 || Namespace::try_new(&name).is_err() {
-            return Err(Error::invalid("Invalid Helm release name."));
-        }
-        Ok(Self(name))
-    }
-}
 
 /// One Helm release on one verified cluster instance.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]

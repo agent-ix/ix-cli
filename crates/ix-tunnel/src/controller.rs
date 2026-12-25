@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use ix_cluster::{ClusterIdentity, Context, Executor};
+use ix_deploy::ReleaseName;
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde_json::Value;
@@ -15,8 +16,8 @@ use crate::provider::Provider;
 use crate::state::{Document, Exposure, Intent, Record};
 use crate::{
     AdmittedChart, Authority, Classification, ConnectorOutcome, Credentials, DesiredHost, Error,
-    ErrorCode, Hostname, InstalledRelease, LegacyEntry, LegacyScope, Projection, ReleaseKey,
-    ReleaseName, Route, RoutingAdmission, Settings, StateStore,
+    ErrorCode, Hostname, InstalledRelease, LegacyEntry, LegacyScope, Projection, ReleaseKey, Route,
+    RoutingAdmission, Settings, StateStore,
 };
 
 /// Operator selection of one release.

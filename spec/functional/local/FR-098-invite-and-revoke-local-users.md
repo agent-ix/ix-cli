@@ -31,5 +31,6 @@ Observe registration policy for the invitation preflight and distinguish policy 
 
 ## Dependencies
 
+- [Grant exchange](./FR-151-exchange-scoped-operator-grant.md) identifies the operator's primary tenant for this route.
 - [Operation authority](./FR-095-bind-local-identity-authority.md) admits the invitation or revocation capability.
 - [Protected credential delivery](./FR-104-protect-local-identity-secret-io.md) applies to the invitation link.

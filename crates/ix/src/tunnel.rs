@@ -11,14 +11,15 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::{Record, Severity};
 use ix_cluster::{Cluster, ClusterIdentity, Context, Executor, SystemExecutor, Target, TunnelHook};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, Namespace as Schema, Origin};
+use ix_deploy::ReleaseName;
 use ix_discovery::Namespace;
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
 use ix_trace_rs::implements;
 use ix_tunnel::{
     Authority, ChartOrigin, Classification, ConnectorChart, ConnectorOutcome, Credentials,
     DeferredCleanup, Error, ErrorCode, ExposeOutcome, Hostname, LegacyScope, PendingKind,
-    ReconcileRow, ReleaseName, RowOutcome, Selector, Settings, StartReport, StateStore,
-    StatusReport, Tunnel, TunnelDomain, Unadmitted, Workload,
+    ReconcileRow, RowOutcome, Selector, Settings, StartReport, StateStore, StatusReport, Tunnel,
+    TunnelDomain, Unadmitted, Workload,
 };
 use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
@@ -52,7 +53,8 @@ impl Request {
             let app =
                 text("app").ok_or(HostError::InvalidInvocation("A release name is required."))?;
             Ok(Selector {
-                name: ReleaseName::try_new(app)?,
+                name: ReleaseName::try_new(app)
+                    .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?,
                 namespace: text("namespace")
                     .map(|name| {
                         Namespace::try_new(name)
@@ -358,10 +360,10 @@ fn perform<E: Executor>(
         Request::Status => None,
         _ => Some(bound.lease()?),
     };
-    let (identity, context) = bound.verified_context()?;
+    let target = bound.deployment_context()?;
     let tunnel = Tunnel::new(
         executor,
-        (&identity, &context),
+        (target.identity(), target.context()),
         &settings,
         &state,
         authority,

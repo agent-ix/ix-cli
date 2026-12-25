@@ -156,6 +156,57 @@ impl ClusterIdentity {
     }
 }
 
+impl std::fmt::Display for ClusterIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}\n{}", self.daemon, self.name)?;
+        self.nodes
+            .iter()
+            .try_for_each(|node| write!(formatter, "\n{node}"))
+    }
+}
+
+/// An invocation-owned view of one verified kind instance for another controller.
+pub struct DeploymentContext {
+    instance: Instance,
+    identity: ClusterIdentity,
+    target: Target,
+    context: Context,
+}
+
+impl DeploymentContext {
+    /// Immutable kubeconfig and selected context used for scoped observations.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Canonical kind name for operator output.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Identity of the exact instance.
+    #[must_use]
+    pub const fn identity(&self) -> &ClusterIdentity {
+        &self.identity
+    }
+}
+
+/// Exclusive native mutation scope for a verified deployment instance.
+pub struct DeploymentGuard<'a> {
+    _lease: File,
+    context: &'a DeploymentContext,
+}
+
+impl DeploymentGuard<'_> {
+    /// Original immutable invocation context while mutation exclusion is held.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        self.context.context()
+    }
+}
+
 /// Optional start hook, composed by the deployment and tunnel providers.
 pub trait TunnelHook {
     /// Reconcile bound intent without prompting for credentials.
@@ -395,6 +446,51 @@ impl<E: Executor> Cluster<'_, E> {
         &self.target
     }
 
+    /// Capture the exact instance and its verified client context without taking a write lease.
+    ///
+    /// # Errors
+    /// Fails if the current instance or local API authority cannot be verified.
+    #[implements("FR-109-AC-2", "FR-126-AC-1")]
+    pub fn deployment_context(&self) -> Result<DeploymentContext, Error> {
+        let instance = self.existing()?;
+        let context = self.context()?;
+        context.require_inline_auth()?;
+        if !self.existing()?.same_members(&instance) {
+            return Err(changed());
+        }
+        Ok(DeploymentContext {
+            identity: self.identity(&instance),
+            instance,
+            target: self.target.clone(),
+            context,
+        })
+    }
+
+    /// Acquire the lifecycle write lease and reverify the deployment instance.
+    ///
+    /// # Errors
+    /// Fails on contention, replacement or an unverifiable API binding.
+    #[implements("FR-109-AC-1", "FR-109-AC-2")]
+    pub fn guard_deployment<'a>(
+        &self,
+        bound: &'a DeploymentContext,
+    ) -> Result<DeploymentGuard<'a>, Error> {
+        let lease = self.lease()?;
+        let current = self.deployment_context()?;
+        if current.identity != bound.identity
+            || !current.instance.same_members(&bound.instance)
+            || current.context.endpoint != bound.context.endpoint
+            || current.context.ca_data != bound.context.ca_data
+            || current.context.user != bound.context.user
+        {
+            return Err(changed());
+        }
+        Ok(DeploymentGuard {
+            _lease: lease,
+            context: bound,
+        })
+    }
+
     fn daemon(&self) -> Result<String, Error> {
         let result = self.provider(
             Program::Docker,
@@ -559,23 +655,6 @@ impl<E: Executor> Cluster<'_, E> {
             name: self.target.name().to_owned(),
             nodes: instance.ids().into_iter().map(str::to_owned).collect(),
         }
-    }
-
-    /// Bind the exact running instance together with its verified client configuration.
-    ///
-    /// The caller holds [`Cluster::lease`] when it goes on to change the cluster.
-    ///
-    /// # Errors
-    /// Fails for an absent cluster, an unverified context or a membership change in between.
-    #[implements("FR-126-AC-1")]
-    pub fn verified_context(&self) -> Result<(ClusterIdentity, Context), Error> {
-        let instance = self.existing()?;
-        let context = self.context()?;
-        context.require_inline_auth()?;
-        if !self.existing()?.same_members(&instance) {
-            return Err(changed());
-        }
-        Ok((self.identity(&instance), context))
     }
 
     pub(crate) fn existing(&self) -> Result<Instance, Error> {

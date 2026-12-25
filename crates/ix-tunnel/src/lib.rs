@@ -33,7 +33,7 @@ pub use controller::{
 pub use error::{Error, ErrorCode};
 pub use host::{DesiredHost, Hostname, TunnelDomain};
 pub use projection::{Classification, Projection, RoutePart};
-pub use release::{InstalledRelease, LegacyScope, ReleaseKey, ReleaseName};
+pub use release::{InstalledRelease, LegacyScope, ReleaseKey};
 pub use settings::{LegacyEntry, Settings};
 pub use state::{SecretIdentity, StateStore};
 pub use status::{ObservedHost, PendingExposure, PendingKind, StatusReport, Workload};

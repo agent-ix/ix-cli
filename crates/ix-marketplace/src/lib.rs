@@ -21,7 +21,10 @@ mod source;
 mod storage;
 
 pub use error::{CatalogError, CatalogErrorCode};
-pub use fetch::{CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, NativeFetcher};
+pub use fetch::{
+    CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MINIMUM_GIT, NativeFetcher,
+    read_repository_head,
+};
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
 pub use projection::manifest_contributions;

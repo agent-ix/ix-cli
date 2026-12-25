@@ -45,6 +45,7 @@ pub(crate) fn command() -> Command {
 
     root.subcommands([
         config(),
+        doctor(),
         elements(),
         lifecycle_mutation("install", "Install a marketplace module").args([
             positional("module", "MODULE").required_unless_present("lock"),
@@ -71,8 +72,11 @@ pub(crate) fn command() -> Command {
         secrets(),
         tunnel(),
         lifecycle_mutation("uninstall", "Remove selected module receipts").arg(receipt_ids()),
-        leaf("update", "Check or update the Rust IX installation")
-            .args([flag("check"), option("registry")]),
+        leaf("update", "Check or update the Rust IX installation").args([
+            flag("check").help("Report the available update without installing it"),
+            flag("offline").help("Use the cached check without contacting the source"),
+            option("registry"),
+        ]),
         leaf("version", "Show Rust IX version and source provenance")
             .arg(flag("json").help("Write version information as JSON")),
         leaf(
@@ -154,6 +158,18 @@ fn config() -> Command {
                 .action(ArgAction::Append),
         ]),
     ])
+}
+
+#[implements("FR-143-AC-1")]
+fn doctor() -> Command {
+    leaf("doctor", "Check the IX installation and its external tools").arg(
+        positional("surface", "SURFACE")
+            .value_parser(PossibleValuesParser::new(
+                crate::doctor::SURFACES.map(|(name, _)| name),
+            ))
+            .num_args(0..)
+            .action(ArgAction::Append),
+    )
 }
 
 fn elements() -> Command {
@@ -275,6 +291,15 @@ fn local() -> Command {
             flag("latest"),
             flag("refresh"),
             flag("expose"),
+            flag("plan")
+                .help("Show the ordered deployment plan")
+                .conflicts_with_all(["diff", "dry-run"]),
+            flag("diff")
+                .help("Compare the plan with the selected cluster")
+                .conflicts_with("dry-run"),
+            flag("dry-run").help("Render and validate charts without writes"),
+            flag("offline").help("Use only locally available deployment inputs"),
+            flag("json").help("Write the preview as JSON"),
         ]),
     ])
 }
@@ -510,6 +535,7 @@ mod tests {
             .filter(|path| !matches!(*path, "login" | "logout" | "whoami"))
             .chain([
                 "completion",
+                "doctor",
                 "version",
                 "marketplace add",
                 "marketplace list",

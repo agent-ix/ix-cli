@@ -10,12 +10,12 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, Namespace as Schema};
+use ix_deploy::ReleaseName;
 use ix_discovery::Namespace;
 use ix_secrets::SecretValue;
 use ix_tunnel::{
     ConnectorRemoval, Credentials, Error, Exposed, Hostname, LegacyScope, ReconcileRow, ReleaseKey,
-    ReleaseName, RowOutcome, Selector, Settings, StartReport, StateStore, StatusReport, Tunnel,
-    UnexposeOutcome,
+    RowOutcome, Selector, Settings, StartReport, StateStore, StatusReport, Tunnel, UnexposeOutcome,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -163,19 +163,19 @@ impl World {
         let locks = self.root.path().join("locks");
         let bound = cluster.bind(&locks)?;
         let _lease = bound.lease()?;
-        let (identity, context) = bound.verified_context()?;
+        let target = bound.deployment_context()?;
         let store = ConfigStore::new(self.roots()?, &SCHEMAS)?;
         let snapshot = store.snapshot("local", &no_env, &[])?;
         let settings = Settings::capture(&store, &snapshot)?;
         let state = StateStore::new(&self.user_root());
         let tunnel = Tunnel::new(
             cluster,
-            (&identity, &context),
+            (target.identity(), target.context()),
             &settings,
             &state,
             &self.profile,
         );
-        let keys = ReleaseKeys(identity.clone());
+        let keys = ReleaseKeys(target.identity().clone());
         Ok(operation(&tunnel, &keys))
     }
 

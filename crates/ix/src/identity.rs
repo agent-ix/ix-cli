@@ -24,7 +24,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::ArgMatches;
-use ix_cluster::{Cluster, Environment, Executor, SystemExecutor, Target};
+use ix_cluster::{Cluster, Executor, SystemExecutor, Target};
 use ix_config::LocalIngress;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
@@ -147,26 +147,8 @@ pub(crate) fn run(
         })?,
         operation => {
             let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-            let home = home::home_dir().ok_or_else(|| {
-                Failure::new(
-                    Code::Unavailable,
-                    "The cluster lock directory is unavailable.",
-                )
-            })?;
-            let lock_root = home.join(".cache/ix/cluster-locks");
-            let docker_context = env::var_os("DOCKER_CONTEXT").filter(|value| !value.is_empty());
-            let docker_host = env::var_os("DOCKER_HOST").filter(|value| !value.is_empty());
-            let kubeconfig = env::var_os("KUBECONFIG").filter(|value| !value.is_empty());
-            let cluster = Cluster::connect(
-                &executor,
-                target,
-                Environment {
-                    docker_context: docker_context.as_deref(),
-                    docker_host: docker_host.as_deref(),
-                    kubeconfig: kubeconfig.as_deref(),
-                    lock_root: &lock_root,
-                },
-            )?;
+            let ambient = crate::cluster::Ambient::capture()?;
+            let cluster = Cluster::connect(&executor, target, ambient.environment())?;
             let context = cluster.identity_context()?;
             context.require_inline_auth()?;
             let client = kube::Client::new(&executor, &context);

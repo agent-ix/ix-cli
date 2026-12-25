@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 
 use ix_config::{ConfigSnapshot, ConfigStore, Origin};
+use ix_deploy::ReleaseName;
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Error, ReleaseName, TunnelDomain};
+use crate::{Error, TunnelDomain};
 
 const NAMESPACE: &str = "local";
 const EXPOSED: &str = "tunnel.exposed";

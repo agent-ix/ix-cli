@@ -136,8 +136,9 @@ fn aliases_use_the_same_native_route_and_validation() {
             "--config-root",
             "unavailable-test-root",
         ];
-        let alias_args = [flags.as_slice(), &[alias]].concat();
-        let target_args = [flags.as_slice(), &["local", target]].concat();
+        let selection = if target == "up" { &["demo"][..] } else { &[] };
+        let alias_args = [flags.as_slice(), &[alias], selection].concat();
+        let target_args = [flags.as_slice(), &["local", target], selection].concat();
         let alias = diagnostic(
             &ix(&alias_args),
             Outcome::Refused.code(),
@@ -160,6 +161,24 @@ fn aliases_use_the_same_native_route_and_validation() {
     ] {
         let output = ix(&[&["--diagnostics-format=json"][..], &args].concat());
         diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
+    }
+}
+
+#[trace("FR-047-AC-2", "FR-054-AC-4", "FR-114-AC-2")]
+#[test]
+fn named_image_selection_is_required_before_either_alias_resolves_a_provider() {
+    for route in [vec!["up"], vec!["local", "up"]] {
+        for preview in [&[][..], &["--plan"][..]] {
+            let options = [route.as_slice(), &["--diagnostics-format=json"], preview].concat();
+            for selection in [
+                &[][..],
+                &["all"][..],
+                &["demo", "--namespace", "bad/name"][..],
+            ] {
+                let result = ix(&[options.as_slice(), selection].concat());
+                diagnostic(&result, Outcome::Invalid.code(), "deploy_invalid");
+            }
+        }
     }
 }
 

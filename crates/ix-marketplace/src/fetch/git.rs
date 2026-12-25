@@ -38,6 +38,26 @@ pub(super) fn fetch(
     git.acquire(Repository::Https(repository), revision)
 }
 
+/// Oldest Git release, as major and minor numbers, that the native reader accepts.
+pub const MINIMUM_GIT: (u32, u32) = (2, 38);
+
+/// Reads the commit at the head of a public repository within `limit`.
+///
+/// The read uses no credentials, ambient Git configuration or working directory.
+///
+/// # Errors
+/// Returns a typed error if Git is unavailable or the head cannot be read in time.
+#[implements("FR-140-AC-2")]
+pub fn read_repository_head(
+    repository: &HttpsEndpoint,
+    limit: Duration,
+) -> Result<GitRevision, CatalogError> {
+    let temporary = tempfile::tempdir().map_err(|error| git_io(&error))?;
+    let git = Git::new(temporary.path(), Instant::now() + limit)?;
+    git.require_supported()?;
+    git.head(Repository::Https(repository))
+}
+
 #[derive(Clone, Copy)]
 enum Repository<'a> {
     Https(&'a HttpsEndpoint),
@@ -96,6 +116,27 @@ impl<'a> Git<'a> {
             || check_pack_size(self.directory),
         )?;
         self.read_index(revision)
+    }
+
+    fn head(&self, repository: Repository<'_>) -> Result<GitRevision, CatalogError> {
+        let (locator, file_policy) = repository.acquisition_args();
+        let output = self.output(
+            &[
+                "-c",
+                file_policy,
+                "ls-remote",
+                "--exit-code",
+                "--",
+                locator,
+                "HEAD",
+            ],
+            4096,
+        )?;
+        str::from_utf8(&output)
+            .ok()
+            .and_then(|output| output.trim_end().strip_suffix("\tHEAD"))
+            .and_then(|revision| GitRevision::try_new(revision).ok())
+            .ok_or_else(|| fetch_failed("invalid Git repository head"))
     }
 
     fn new(directory: &'a Path, deadline: Instant) -> Result<Self, CatalogError> {
@@ -259,7 +300,7 @@ fn supported_version(output: &[u8]) -> bool {
     let mut numbers = version.split('.');
     let major = numbers.next().and_then(|value| value.parse::<u32>().ok());
     let minor = numbers.next().and_then(|value| value.parse::<u32>().ok());
-    matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= (2, 38))
+    matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= MINIMUM_GIT)
 }
 
 fn git_setup_error(error: CatalogError) -> CatalogError {
@@ -359,6 +400,26 @@ mod tests {
             git.acquire(repository, &missing).unwrap_err().code(),
             CatalogErrorCode::FetchFailed
         );
+    }
+
+    #[trace("FR-140-AC-2")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn head_reads_the_default_branch_commit_and_refuses_a_repository_without_one() {
+        let publisher = tempfile::tempdir().unwrap();
+        let git = Git::new(publisher.path(), Instant::now() + FETCH_TIMEOUT).unwrap();
+        git.output(&["init", "--template=", "."], 4096).unwrap();
+        let repository = Repository::LocalFixture(publisher.path().to_str().unwrap());
+        assert_eq!(
+            git.head(repository).unwrap_err().code(),
+            CatalogErrorCode::FetchFailed
+        );
+        let selected = publish_fixture_revision(&git, "selected", b"selected");
+        let other = publish_fixture_revision(&git, "other", b"other");
+        git.output(&["symbolic-ref", "HEAD", "refs/heads/selected"], 128)
+            .unwrap();
+        assert_ne!(selected, other);
+        assert_eq!(git.head(repository).unwrap(), selected);
     }
 
     #[allow(clippy::unwrap_used)]
