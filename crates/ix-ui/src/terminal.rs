@@ -4,9 +4,14 @@
 //! Cursor and input mode lifetimes for interactive sessions.
 
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
 
+#[cfg(not(unix))]
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, is_raw_mode_enabled};
 use ix_trace_rs::implements;
+#[cfg(unix)]
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
 
 use crate::Capabilities;
 
@@ -127,8 +132,39 @@ impl<W: Write> Drop for LiveFrame<'_, W> {
     }
 }
 
+#[cfg(unix)]
+pub(crate) struct RawMode {
+    input: OwnedFd,
+    previous: Option<Termios>,
+}
+
+#[cfg(unix)]
+impl RawMode {
+    pub(crate) fn enter() -> io::Result<Self> {
+        let input = io::stdin().as_fd().try_clone_to_owned()?;
+        let previous = tcgetattr(&input)?;
+        let mut raw = previous.clone();
+        raw.make_raw();
+        tcsetattr(&input, OptionalActions::Now, &raw)?;
+        Ok(Self {
+            input,
+            previous: Some(previous),
+        })
+    }
+
+    pub(crate) fn restore(&mut self) -> io::Result<()> {
+        if let Some(previous) = &self.previous {
+            tcsetattr(&self.input, OptionalActions::Now, previous)?;
+            self.previous = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
 pub(crate) struct RawMode(bool);
 
+#[cfg(not(unix))]
 impl RawMode {
     pub(crate) fn enter() -> io::Result<Self> {
         let enabled = is_raw_mode_enabled()?;

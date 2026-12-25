@@ -439,7 +439,7 @@ fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
     let refusal = add(&user, fixture.lock(&[&package]), true, &Uninterrupted).unwrap_err();
     assert_eq!(refusal.code(), LifecycleCode::ActivationRejected);
     assert_eq!(refusal.cause(), Some(LifecycleCause::RouteConflict));
-    assert!(user.bindings().unwrap().is_empty());
+    assert_eq!(user.bindings().unwrap(), []);
     assert_eq!(
         installer
             .bindings()

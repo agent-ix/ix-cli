@@ -20,9 +20,8 @@ use ix_marketplace::lifecycle::{
     ReceiptId, ReceiptPlan, ScopePlan, Uninterrupted,
 };
 use ix_marketplace::{
-    CatalogCache, CatalogSource, CatalogSources, InstallScope, Marketplace, ModuleName,
-    ModuleRequest, NativeFetcher, PublisherId, ResolutionLock, ResolutionRequest, SearchMode,
-    TargetPlatform,
+    CatalogCache, InstallScope, Marketplace, ModuleName, ModuleRequest, NativeFetcher, PublisherId,
+    ResolutionLock, ResolutionRequest, SearchMode, TargetPlatform,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Prompt, PromptAnswer, PromptKind};
@@ -30,6 +29,7 @@ use semver::VersionReq;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::secrets::catalog::{CatalogCredentials, registry};
 
 pub(crate) fn selected(path: &[&str]) -> bool {
     matches!(
@@ -43,6 +43,7 @@ pub(crate) fn selected(path: &[&str]) -> bool {
 pub(crate) fn run(
     path: &[&str],
     args: &ArgMatches,
+    fetcher: fn() -> NativeFetcher<'static>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let roots = crate::config::invocation_roots(args)?;
@@ -96,7 +97,7 @@ pub(crate) fn run(
             let result = installer.uninstall(&plan, &approval, &Uninterrupted)?;
             publication(&result, json, output.stdout)
         }
-        _ => change(path, args, &roots, &scope, output),
+        _ => change(path, args, &roots, &scope, fetcher, output),
     }
 }
 
@@ -125,17 +126,19 @@ fn change(
     args: &ArgMatches,
     roots: &ConfigRoots,
     scope: &InstallScope,
+    fetcher: fn() -> NativeFetcher<'static>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install"]) {
-        CatalogSources::new(roots.user().join("marketplace")).list()?
+        registry(roots.user()).list()?
     } else {
         Vec::new()
     };
     let cache = CatalogCache::new(roots.cache().join("marketplace"));
-    let fetcher = NativeFetcher::new();
-    let artifacts = CatalogArtifacts::new(&sources, &cache, &fetcher, ArtifactLimits::default());
+    let credentials = CatalogCredentials::new(roots);
+    let packages = fetcher().with_credentials(&credentials);
+    let artifacts = CatalogArtifacts::new(&sources, &cache, &packages, ArtifactLimits::default());
     let reservations = crate::routes::reserved_roots();
     let admission = crate::installed::admission()?;
     let installer = Installer::new(
@@ -162,16 +165,15 @@ fn change(
             } else {
                 ArtifactAccess::Online
             };
-            let lock = match args.get_one::<PathBuf>("lock") {
-                Some(path) => ResolutionLock::read_file(path, scope)?,
-                None => resolve(
-                    args,
-                    scope,
-                    admission.platform(),
-                    &sources,
+            let lock = if let Some(path) = args.get_one::<PathBuf>("lock") {
+                ResolutionLock::read_file(path, scope)?
+            } else {
+                let marketplace = Marketplace::try_new(
+                    sources.clone(),
                     cache.clone(),
-                    access,
-                )?,
+                    fetcher().with_credentials(&credentials),
+                )?;
+                resolve(args, scope, admission.platform(), &marketplace, access)?
             };
             let plan = installer.plan(lock, activate(), None)?;
             let approval = confirm_install(output, &plan, &authority)?;
@@ -219,8 +221,7 @@ fn resolve(
     args: &ArgMatches,
     scope: &InstallScope,
     platform: &TargetPlatform,
-    sources: &[CatalogSource],
-    cache: CatalogCache,
+    marketplace: &Marketplace<NativeFetcher<'_>>,
     access: ArtifactAccess,
 ) -> Result<ResolutionLock, HostError> {
     let request = args
@@ -236,7 +237,6 @@ fn resolve(
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs());
-    let marketplace = Marketplace::try_new(sources.to_vec(), cache, NativeFetcher::new())?;
     Ok(marketplace
         .resolve(
             ResolutionRequest {

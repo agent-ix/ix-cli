@@ -45,7 +45,7 @@ pub(crate) fn resolve_roots(
     ConfigRoots::resolve(&cwd, config_root, no_project, &process_env).map_err(HostError::from)
 }
 
-fn process_env(name: &str) -> Option<OsString> {
+pub(crate) fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 

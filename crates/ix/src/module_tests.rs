@@ -7,6 +7,8 @@
 //! `module-fixture` example, which `cargo test -p ix` builds.
 
 mod installed;
+#[path = "../tests/support/package.rs"]
+pub(crate) mod package;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;

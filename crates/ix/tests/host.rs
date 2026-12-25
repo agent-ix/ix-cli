@@ -40,7 +40,7 @@ fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
         "{}",
         text(&output.stderr)
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, b"");
     assert!(!output.stderr.contains(&0x1b));
     let json: Value = serde_json::from_slice(&output.stderr).expect("one JSON diagnostic");
     assert_eq!(field(&json, "kind"), Some(kind));
@@ -175,7 +175,7 @@ fn renders_offline_help_completion_and_version() {
             .output()
             .expect("run offline surface");
         assert!(output.status.success(), "{}", text(&output.stderr));
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, b"");
         assert!(!output.stdout.contains(&0x1b));
         let stdout = text(&output.stdout);
         for name in ["local", "tunnel", "config", "secrets", "elements"] {
@@ -222,7 +222,7 @@ fn renders_offline_help_completion_and_version() {
 
     let output = ix(&["version", "--json"]);
     assert!(output.status.success());
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, b"");
     let json: Value = serde_json::from_slice(&output.stdout).expect("version result JSON");
     assert_eq!(field(&json, "version"), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(field(&json, "revision"), Some(env!("IX_SOURCE_REVISION")));
@@ -235,7 +235,7 @@ fn standalone_update_reports_its_channel_and_rejects_an_npm_registry() {
     for args in [vec!["update"], vec!["update", "--check"]] {
         let output = ix(&args);
         assert!(output.status.success());
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, b"");
         assert!(text(&output.stdout).contains("https://github.com/agent-ix/ix-cli/releases"));
     }
     let output = ix(&[
@@ -254,7 +254,7 @@ fn standalone_update_reports_its_channel_and_rejects_an_npm_registry() {
 fn help_uses_the_actual_stdout_terminal_width() -> std::io::Result<()> {
     let (help, terminal) = run_in_terminal(&["--help"], false, 40)?;
     assert!(help.status.success());
-    assert!(terminal.is_empty());
+    assert_eq!(terminal, b"");
     assert!(text(&help.stdout).contains("\nUSAGE\n  $ ix"));
     assert!(!help.stdout.contains(&0x1b));
 
@@ -334,7 +334,7 @@ fn help_uses_the_actual_stdout_terminal_width() -> std::io::Result<()> {
     assert!(wide.status.success());
     let (narrow, terminal) = run_in_terminal(&["local", "init", "--help"], true, 40)?;
     assert!(narrow.status.success());
-    assert!(narrow.stderr.is_empty());
+    assert_eq!(narrow.stderr, b"");
     let help = text(&terminal);
     assert!(
         help.lines().all(|line| line.chars().count() <= 40),
@@ -362,7 +362,7 @@ fn mixed_terminals_preserve_result_and_diagnostic_modes() -> Result<(), Box<dyn 
         unknown.status.code(),
         Some(i32::from(RESERVED_COMMAND_NOT_FOUND))
     );
-    assert!(unknown.stdout.is_empty());
+    assert_eq!(unknown.stdout, b"");
     let failure = text(&terminal);
     assert!(failure.contains("\x1b[38;5;167m⊗"));
     assert_eq!(failure.matches("ix local init").count(), 1);
@@ -384,7 +384,7 @@ fn mixed_terminals_preserve_result_and_diagnostic_modes() -> Result<(), Box<dyn 
 
     let (version, terminal) = run_in_terminal(&["version", "--json"], false, 80)?;
     assert!(version.status.success());
-    assert!(terminal.is_empty());
+    assert_eq!(terminal, b"");
     assert_eq!(version.stdout, ix(&["version", "--json"]).stdout);
 
     for args in [
@@ -402,7 +402,7 @@ fn mixed_terminals_preserve_result_and_diagnostic_modes() -> Result<(), Box<dyn 
             invalid.status.code(),
             Some(i32::from(Outcome::Invalid.code()))
         );
-        assert!(invalid.stdout.is_empty());
+        assert_eq!(invalid.stdout, b"");
         assert!(!terminal.contains(&0x1b));
         assert!(
             text(&terminal).starts_with("error: Unrecognized option"),
@@ -424,7 +424,7 @@ fn mixed_terminals_preserve_result_and_diagnostic_modes() -> Result<(), Box<dyn 
         invalid.status.code(),
         Some(i32::from(Outcome::Invalid.code()))
     );
-    assert!(invalid.stdout.is_empty());
+    assert_eq!(invalid.stdout, b"");
     assert!(!terminal.contains(&0x1b));
     assert_eq!(
         field(&serde_json::from_slice(&terminal)?, "kind"),

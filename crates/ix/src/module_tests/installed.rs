@@ -3,9 +3,6 @@
 
 //! Dispatch from installed receipts and persisted operator authority.
 
-#[path = "../../tests/support/package.rs"]
-mod package;
-
 use std::collections::BTreeSet;
 use std::env::consts::{ARCH, OS};
 use std::path::Path;

@@ -221,7 +221,7 @@ fn source_kinds_preserve_binding_and_report_invalid_registrations() {
     );
     let marketplace = Marketplace::try_new(sources.clone(), cache, fetcher.clone()).unwrap();
     let report = search(&marketplace, Some("meter"), None, SearchMode::Refresh, 10);
-    assert!(report.failures.is_empty());
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(report.rows.len(), 10);
     for source in sources {
         assert_eq!(
@@ -333,7 +333,7 @@ fn native_local_index_is_bounded_and_available_offline_only_from_cache() {
         SearchMode::CacheFirst,
         10,
     );
-    assert!(online.failures.is_empty());
+    assert!(online.failures.is_empty(), "{:?}", online.failures);
     assert_eq!(online.rows.len(), 2);
     assert_eq!(online.rows[0].version.to_string(), "2.0.0");
     assert_eq!(online.rows[0].origin, MetadataOrigin::Fetched);
@@ -350,7 +350,7 @@ fn native_local_index_is_bounded_and_available_offline_only_from_cache() {
         CatalogErrorCode::FetchFailed
     );
     let offline = search(&marketplace, Some("meter"), None, SearchMode::Offline, 40);
-    assert!(offline.failures.is_empty());
+    assert!(offline.failures.is_empty(), "{:?}", offline.failures);
     assert_eq!(offline.rows.len(), 2);
     assert_eq!(offline.rows[0].source, id("local"));
     assert_eq!(offline.rows[0].publisher, publisher("alpha"));
@@ -370,7 +370,7 @@ fn refresh_preserves_last_good_snapshot_and_recovers_invalid_cache() {
     let marketplace =
         Marketplace::try_new([alpha.clone(), beta], cache.clone(), fetcher.clone()).unwrap();
     let report = search(&marketplace, None, None, SearchMode::CacheFirst, 20);
-    assert!(report.failures.is_empty());
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(fetcher.calls.get(), 2);
     let alpha_cache = root.path().join("alpha-source.json");
     let beta_cache = root.path().join("beta-source.json");
@@ -416,7 +416,7 @@ fn refresh_preserves_last_good_snapshot_and_recovers_invalid_cache() {
         SearchMode::Refresh,
         30,
     );
-    assert!(report.failures.is_empty());
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(fs::read(beta_cache).unwrap(), original_beta);
     let reopened = Marketplace::try_new([alpha.clone()], cache.clone(), fetcher.clone()).unwrap();
     let report = search(&reopened, None, None, SearchMode::Offline, 31);

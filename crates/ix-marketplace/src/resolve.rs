@@ -398,7 +398,7 @@ fn collect_candidates(snapshots: &[Snapshot]) -> BTreeMap<ModuleId, Vec<Candidat
                 continue;
             };
             catalog.entry(module).or_default().push(Candidate {
-                source: snapshot.source.id(),
+                source: snapshot.source_id(),
                 entry,
             });
         }

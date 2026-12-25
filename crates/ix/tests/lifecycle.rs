@@ -75,7 +75,7 @@ fn refused_listing(root: &std::path::Path) -> serde_json::Value {
     let before = files(root);
     let listing = ix(root, &["--diagnostics-format", "json", "modules"]);
     assert!(!listing.status.success());
-    assert!(listing.stdout.is_empty());
+    assert_eq!(listing.stdout, b"");
     assert_eq!(files(root), before);
     serde_json::from_slice(&listing.stderr).unwrap()
 }
@@ -221,7 +221,10 @@ fn project_selection_binds_the_canonical_working_directory() {
         assert_eq!(modules(directory, &["--project"]), ["helper"]);
         assert_eq!(modules(directory, &[]), ["tool"]);
     }
-    assert!(modules(&unrelated, &["--project"]).is_empty());
+    assert_eq!(
+        modules(&unrelated, &["--project"]),
+        Vec::<serde_json::Value>::new()
+    );
 }
 
 #[cfg(unix)]
@@ -253,7 +256,7 @@ fn noninteractive_removal_presents_its_effects_and_requires_approval() {
         .output()
         .unwrap();
     assert!(!refusal.status.success());
-    assert!(refusal.stdout.is_empty());
+    assert_eq!(refusal.stdout, b"");
     assert_eq!(files(&fixture.root), before);
     let records: Vec<serde_json::Value> = String::from_utf8(refusal.stderr)
         .unwrap()
@@ -298,7 +301,7 @@ fn an_inaccessible_state_root_is_a_storage_failure() {
                 .output()
                 .unwrap();
             assert!(!refusal.status.success());
-            assert!(refusal.stdout.is_empty());
+            assert_eq!(refusal.stdout, b"");
             let error: serde_json::Value = serde_json::from_slice(&refusal.stderr).unwrap();
             assert_eq!(error.get("kind").unwrap(), "storage_unavailable", "{error}");
         }

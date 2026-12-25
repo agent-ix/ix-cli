@@ -12,6 +12,7 @@ use clap::{ArgMatches, Command};
 use clap_complete::Shell;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::write_result;
+use ix_marketplace::NativeFetcher;
 use ix_marketplace::execution::{ModuleRegistry, Supervision};
 use ix_marketplace::lifecycle::InstalledModules;
 use ix_module::protocol::BrokerFailure;
@@ -56,6 +57,7 @@ pub(crate) trait Providers {
 pub(crate) struct BaseDistribution<'a> {
     args: &'a [OsString],
     installed: OnceCell<InstalledModules>,
+    catalog_fetcher: fn() -> NativeFetcher<'static>,
 }
 
 impl<'a> BaseDistribution<'a> {
@@ -63,6 +65,19 @@ impl<'a> BaseDistribution<'a> {
         Self {
             args,
             installed: OnceCell::new(),
+            catalog_fetcher: NativeFetcher::new,
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) const fn with_catalog_fixture(
+        args: &'a [OsString],
+        catalog_fetcher: fn() -> NativeFetcher<'static>,
+    ) -> Self {
+        Self {
+            args,
+            installed: OnceCell::new(),
+            catalog_fetcher,
         }
     }
 }
@@ -98,12 +113,16 @@ impl Providers for BaseDistribution<'_> {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["secrets", action] => crate::secrets::run(action, args, output),
+            ["secrets", "age", "import"] => crate::secrets::import(args, output),
             ["module", action] => crate::authoring::run(action, args, self, output),
-            path if crate::lifecycle::selected(path) => crate::lifecycle::run(path, args, output),
+            path if crate::lifecycle::selected(path) => {
+                crate::lifecycle::run(path, args, self.catalog_fetcher, output)
+            }
             path => {
                 let selected = marketplace::Route::from_path(path)
                     .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;
-                marketplace::Invocation::bind(selected, args)?.run(output)
+                marketplace::Invocation::bind(selected, args)?.run(self.catalog_fetcher, output)
             }
         }
     }

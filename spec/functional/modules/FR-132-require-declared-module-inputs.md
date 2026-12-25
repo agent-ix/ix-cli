@@ -32,7 +32,10 @@ a regular file or exceeds 1 MiB, then the host shall refuse with
 opened or read, then the host shall refuse with `storage_unavailable`.
 
 The host shall ask the scope's secret store whether each required secret
-exists under its qualified ID. This check reads no secret value. If a secret
+exists under its qualified ID. That store is the scope's dedicated module
+store under the [module storage identity](../../architecture/ADR-001-rust-ix-host.md#module-storage-identity).
+A legacy or catalog credential satisfies no module requirement. This check
+reads no secret value. If a secret
 is absent, or if the distribution has no secret store for modules, then the
 host shall refuse the launch with `capability_denied`.
 
@@ -52,4 +55,4 @@ and asks no secret store.
 ## Dependencies
 
 - [Module storage namespaces](../../architecture/ADR-001-rust-ix-host.md)
-- [Secrets and credential migration](https://linear.app/agent-ix/issue/AGE-2340)
+- [Declared credential resolution](../secrets/FR-078-resolve-declared-credentials.md)

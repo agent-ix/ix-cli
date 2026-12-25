@@ -13,9 +13,9 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_marketplace::{
     CatalogCache, CatalogCredentialRef, CatalogError, CatalogErrorCode, CatalogIndex, CatalogRow,
-    CatalogSource, CatalogSourceId, CatalogSources, ContributionKind, GitRevision, HttpsEndpoint,
-    INDEX_FILENAME, LocalCatalogPath, Marketplace, MetadataOrigin, NativeFetcher, PublisherId,
-    SearchMode, SearchRequest, SourceLocation, write_index,
+    CatalogSource, CatalogSourceId, ContributionKind, GitRevision, HttpsEndpoint, INDEX_FILENAME,
+    LocalCatalogPath, Marketplace, MetadataOrigin, NativeFetcher, PublisherId, SearchMode,
+    SearchRequest, SourceLocation, write_index,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Alignment, Column, Renderer};
@@ -24,6 +24,7 @@ use serde::Serialize;
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::secrets::catalog::{CatalogCredentials, registry};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -139,6 +140,7 @@ impl<'a> Invocation<'a> {
     #[implements("FR-072-AC-4", "FR-073-AC-5", "FR-074-AC-3")]
     pub(crate) fn run(
         self,
+        fetcher: impl FnOnce() -> NativeFetcher<'static>,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
         match self.action {
@@ -147,7 +149,7 @@ impl<'a> Invocation<'a> {
                 write_index(directory, &index)?;
                 line(output.stdout, &format!("Generated {INDEX_FILENAME}"))
             }
-            Action::Registry(action) => action.run(self.args, output),
+            Action::Registry(action) => action.run(self.args, fetcher, output),
         }
     }
 }
@@ -156,10 +158,11 @@ impl RegistryAction<'_> {
     fn run(
         self,
         args: &ArgMatches,
+        fetcher: impl FnOnce() -> NativeFetcher<'static>,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
         let roots = invocation_roots(args)?;
-        let registry = CatalogSources::new(roots.user().join("marketplace"));
+        let registry = registry(roots.user());
         match self {
             Self::Add(source) => {
                 let message = format!("Added marketplace source {}", source.id());
@@ -190,8 +193,12 @@ impl RegistryAction<'_> {
                 json,
             } => {
                 let cache = CatalogCache::new(roots.cache().join("marketplace"));
-                let marketplace =
-                    Marketplace::try_new(registry.list()?, cache, NativeFetcher::new())?;
+                let credentials = CatalogCredentials::new(&roots);
+                let marketplace = Marketplace::try_new(
+                    registry.list()?,
+                    cache,
+                    fetcher().with_credentials(&credentials),
+                )?;
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |duration| duration.as_secs());
@@ -242,6 +249,11 @@ pub(crate) fn outcome(code: CatalogErrorCode) -> Outcome {
 pub(crate) fn record<'a>(error: &'a CatalogError, message: &'a str) -> Record<'a> {
     Record::error(error.code().as_str(), message).with_fields(DiagnosticFields {
         subject: error.context().get("source").map(String::as_str),
+        reason: error.context().get("reason").map(String::as_str),
+        path: error.context().get("path").map(String::as_str),
+        remedy: (error.code() == CatalogErrorCode::CredentialUnavailable).then_some(
+            "Check the registered private source and its stored reference with `ix secrets which`.",
+        ),
         ..DiagnosticFields::default()
     })
 }
