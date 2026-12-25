@@ -17,6 +17,7 @@ mod marketplace;
 mod module_tests;
 mod modules;
 mod routes;
+mod secrets;
 mod terminal;
 
 use std::cell::{LazyCell, OnceCell};
@@ -55,7 +56,7 @@ fn main() -> ExitCode {
     let terminal = Terminal::process(&stdout, &stderr);
     execute(
         &args,
-        &dispatch::BaseDistribution,
+        &dispatch::BaseDistribution::new(),
         &mut stdout.lock(),
         &mut stderr.lock(),
         &terminal,
@@ -278,9 +279,9 @@ mod tests {
                     execute(&args, &Ineligible, &mut present, &mut stderr, &terminal),
                     ExitCode::SUCCESS
                 );
-                assert!(!baseline.is_empty());
+                assert_ne!(baseline, b"");
                 assert_eq!(baseline, present);
-                assert!(stderr.is_empty());
+                assert_eq!(stderr, b"");
             }
         }
     }
@@ -301,7 +302,7 @@ mod tests {
             let (exit, diagnostics) = invoke(args, &resolver, &mut output);
             assert_eq!(exit, Outcome::Refused.into());
             assert_eq!(resolver.reads.get(), 1);
-            assert!(output.is_empty());
+            assert_eq!(output, b"");
             let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
             for (field, expected) in [("kind", "provider_unavailable"), ("remedy", remedy)] {
                 assert_eq!(

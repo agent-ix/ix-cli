@@ -187,7 +187,7 @@ fn native_handler_fixture_and_standalone_listing_agree() {
     assert_eq!(result, ExitCode::SUCCESS);
     assert_eq!(stdout, tap_fixture(terminal.stdout).as_bytes());
     assert!(stdout.ends_with("✧ 1 tap configured.\n".as_bytes()));
-    assert!(stderr.is_empty());
+    assert_eq!(stderr, b"");
 }
 
 fn tap_fixture(renderer: Renderer) -> String {
@@ -305,7 +305,12 @@ impl Providers for ProgressFixture<'_> {
             .prompt(prompt, latest)
             .map_err(HostError::OutputWrite)?;
         match (mode, answer) {
-            ("submit", PromptAnswer::Text(value)) if value == "private-fixture" => {}
+            ("submit", PromptAnswer::Masked(value)) => {
+                assert_eq!(
+                    value.into_string().map_err(HostError::OutputWrite)?,
+                    "private-fixture"
+                );
+            }
             ("cancel" | "interrupt" | "pipe" | "machine", PromptAnswer::Cancelled) => {}
             _ => return Err(HostError::InvalidInvocation("Unexpected prompt answer.")),
         }
