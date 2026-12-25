@@ -1,0 +1,74 @@
+---
+id: FR-162
+title: "Present local deployment progress, inventory and catalog changes"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-111"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-091"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-054"
+    type: derives_from
+---
+
+# Present local deployment progress, inventory and catalog changes
+
+## Description
+
+While a local operation runs, IX shall show the observed state of each selected
+item, and IX shall end the operation with one result that agrees with its report.
+
+## Behavior
+
+`ix local up` shows one row for each release, or for each selected child of an
+umbrella release. A row moves through image pull, secrets, install and readiness.
+A release that waits for its turn is queued. Helm commands run one at a time
+under one cluster guard. The workloads of a release are observed at the same
+time, up to the configured bound, and each workload changes its own row.
+
+Derive a readiness detail only from an observed controller state. No pod is
+scheduled, an init container runs, a container starts, or all containers are
+ready while the controller has not yet confirmed the rollout. Show these states
+with the ready and total counts. A terminal waiting reason ends the observation of
+that workload as failed.
+
+After a successful apply, print the hosts of the Ingress objects that this
+invocation rendered, each once and with its observed scheme. Print no host that
+no rendered object declares. With `--json` the result is the outcome record of
+[FR-111](./FR-111-report-partial-deployments.md), and progress goes only to the
+diagnostic stream. The command succeeds only when every release converged or was
+unchanged.
+
+`ix local list` shows the known deployables by category in name order, with the
+role, version, title and tags. The role, category and tag filters combine. An
+empty selection is a warning and not a failure.
+
+`ix local refresh` reads the registry again and shows the catalog changes. A new
+deployable shows its version. A changed deployable shows its former and its
+present version. Without a change, show the number of known deployables. A failed
+read keeps the former catalog.
+
+`ix up`, `ix down` and `ix list` use the same handlers and arguments as
+`ix local up`, `ix local halt` and `ix local list`.
+
+Read a private chart or catalog with the first token that is set among
+`IX_GHCR_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, `GHCR_TOKEN` and `CR_PAT`, then with
+the stored `local.ghcr-token`. Look up a token only when the operation needs a
+registry read or a pull Secret.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-162-AC-1 | Two releases show queued, active and finished phases in the order of the observed events. Two workloads of one release are observed at the same time and a slow workload does not delay the row of its sibling. | Test |
+| FR-162-AC-2 | Pod and controller snapshots without a pod, with an init container, with a starting container, with ready containers and an unfinished rollout, with a terminal waiting reason and with a finished rollout each give their own detail or result. | Test |
+| FR-162-AC-3 | A successful apply prints each rendered Ingress host once with its scheme. A failed release prints no address and the command exits with a failure. The JSON result names every release and contains no progress text. | Test |
+| FR-162-AC-4 | List groups by category, sorts by name and combines its filters. An empty selection warns and exits with success. | Test |
+| FR-162-AC-5 | Refresh shows a new and a changed deployable with versions, shows no change for an equal catalog, and keeps the former catalog after a failed read. | Test |
+| FR-162-AC-6 | `ix up`, `ix down` and `ix list` select the canonical handler with identical validated arguments. | Test |
+| FR-162-AC-7 | The registry token comes from the first declared source that is set. A list from the cache and an offline preview look up no token. No output contains the token. | Test |
+
+## Dependencies
+
+- [Deployment outcomes](./FR-111-report-partial-deployments.md)
+- [Catalog discovery](./FR-091-ghcr-deployable-discovery.md)

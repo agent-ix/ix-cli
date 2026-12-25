@@ -57,8 +57,7 @@ Without an override, use the chart-declared namespace for both scopes. Derive
 each observation from verified chart identity and rendered workload bindings.
 Observe workloads concurrently and limit active watchers to the bound that the
 host reads from `concurrency.kubectlWatch`. A slow workload does not delay its
-siblings while a watcher is free. The live provider passes that configured value
-([AGE-2352](https://linear.app/agent-ix/issue/AGE-2352)).
+siblings while a watcher is free. The live provider passes that configured value.
 
 ## Acceptance Criteria
 

@@ -65,4 +65,7 @@ description: "Index of artifacts in this directory."
 * [FR-112 Admit Helm deployment effects before mutation](./FR-112-admit-deployment-effects.md)
 * [FR-113 Preflight deployment credential requirements](./FR-113-preflight-deployment-credentials.md)
 * [FR-114 Preview deployments without applying effects](./FR-114-preview-deployment-without-effects.md)
+* [FR-160 Gate the Kubernetes requests of a Helm invocation](./FR-160-gate-helm-api-requests.md)
+* [FR-161 Halt selected local releases](./FR-161-halt-local-releases.md)
+* [FR-162 Present local deployment progress, inventory and catalog changes](./FR-162-present-local-operations.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)
