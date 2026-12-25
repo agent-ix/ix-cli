@@ -420,6 +420,11 @@ enum Exchange<'a> {
     Invite {
         grant: &'a TenantGrant,
         request: &'a Invite,
+        condition: InviteCondition,
+    },
+    ObserveCreation {
+        grant: &'a TenantGrant,
+        email: &'a str,
     },
     Revoke {
         grant: &'a TenantGrant,
@@ -456,6 +461,25 @@ enum Exchange<'a> {
         email: &'a str,
         password: &'a SecretValue,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InviteCondition {
+    Explicit,
+    AbsentAccount,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the fixture provider currently supports the scoped account observation"
+    )
+)]
+enum AccountObservation {
+    Absent,
+    Pending,
+    Claimed(ClaimResult),
 }
 
 struct InviteResult {
@@ -497,6 +521,7 @@ struct RotateToken(SecretValue);
 )]
 enum Reply {
     Invite(InviteResult),
+    ObservedAccount(AccountObservation),
     Claim(ClaimResult),
     Reset(Link),
     RotateToken(RotateToken),
@@ -537,7 +562,7 @@ fn run_with(
     }
     match (request.0, grant) {
         (Command::Invite(request), Authority::Scoped(grant)) => {
-            let result = invite(transport, &grant, &request)?;
+            let result = invite(transport, &grant, &request, InviteCondition::Explicit)?;
             let mut report = link_report("Invitation issued.", "Invite URL", &result.result);
             report.field("Email sent", if result.email_sent { "yes" } else { "no" });
             Ok(report)
@@ -616,8 +641,13 @@ fn invite(
     provider: &mut impl Transport,
     grant: &TenantGrant,
     request: &Invite,
+    condition: InviteCondition,
 ) -> Result<InviteResult, Failure> {
-    match provider.exchange(Exchange::Invite { grant, request })? {
+    match provider.exchange(Exchange::Invite {
+        grant,
+        request,
+        condition,
+    })? {
         Reply::Invite(result) => Ok(result),
         _ => Err(Failure::protocol()),
     }
@@ -648,15 +678,48 @@ fn link_report(summary: &'static str, label: &'static str, link: &Link) -> Repor
     report
 }
 
-#[implements("FR-043-AC-5", "FR-099-AC-2", "FR-099-AC-3")]
+#[implements("FR-043-AC-5", "FR-099-AC-2", "FR-099-AC-3", "FR-099-AC-4")]
 fn create(
     provider: &mut impl Transport,
     grant: &TenantGrant,
     request: Create,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
 ) -> Result<Report, Failure> {
+    let observation = provider.exchange(Exchange::ObserveCreation {
+        grant,
+        email: &request.invite.email,
+    })?;
+    match observation {
+        Reply::ObservedAccount(AccountObservation::Absent) => {}
+        Reply::ObservedAccount(AccountObservation::Pending) => {
+            return Err(Failure::new(
+                Code::Conflict,
+                "An invitation is already pending. Use its authorized acceptance or revoke route.",
+            ));
+        }
+        Reply::ObservedAccount(AccountObservation::Claimed(claimed))
+            if claimed.tenant == request.tenant && uuid(&claimed.user) =>
+        {
+            let mut report = claim_report(&claimed);
+            report.summary = "User already claimed.";
+            report.field("Vault", "unchanged");
+            return Ok(report);
+        }
+        Reply::ObservedAccount(AccountObservation::Claimed(_)) => {
+            return Err(Failure::new(
+                Code::Denied,
+                "The observed account does not match the selected tenant.",
+            ));
+        }
+        _ => return Err(Failure::protocol()),
+    }
     let password = read_password(request.source, read)?;
-    let invitation = invite(provider, grant, &request.invite)?;
+    let invitation = invite(
+        provider,
+        grant,
+        &request.invite,
+        InviteCondition::AbsentAccount,
+    )?;
     let claimed = match claim(provider, &invitation.token, &password) {
         Ok(claimed) if claimed.tenant == request.tenant => claimed,
         result => {
@@ -812,7 +875,9 @@ mod tests {
             expires_in_hours: u8,
             name: Option<String>,
             groups: Vec<String>,
+            condition: InviteCondition,
         },
+        ObserveCreation,
         Revoke(String),
         Claim,
         Reset {
@@ -857,7 +922,11 @@ mod tests {
 
         fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure> {
             self.actions.push(match request {
-                Exchange::Invite { grant, request } => {
+                Exchange::Invite {
+                    grant,
+                    request,
+                    condition,
+                } => {
                     assert!(request.email.ends_with("@example.test"));
                     assert_eq!(request.display_name.as_deref(), Some("Fixture User"));
                     Observation::Invite {
@@ -865,7 +934,13 @@ mod tests {
                         expires_in_hours: request.expires_in_hours,
                         name: request.username.clone(),
                         groups: request.groups.clone(),
+                        condition,
                     }
+                }
+                Exchange::ObserveCreation { grant, email } => {
+                    assert_eq!(grant.tenant.0, OWN);
+                    assert_eq!(email, "user@example.test");
+                    Observation::ObserveCreation
                 }
                 Exchange::Revoke { grant, email } => {
                     assert_eq!(grant.tenant.0, OWN);
@@ -980,6 +1055,7 @@ mod tests {
                 expires_in_hours: 12,
                 name: Some("fixture".into()),
                 groups: vec!["readers".into()],
+                condition: InviteCondition::Explicit,
             }]
         );
         assert!(report.fields.iter().any(|(name, _)| *name == "Invite URL"));
@@ -1004,6 +1080,7 @@ mod tests {
         let mut fixture = Recorded::new(
             scope(),
             [
+                Ok(Reply::ObservedAccount(AccountObservation::Absent)),
                 Ok(invitation()?),
                 Err(Failure::new(Code::Policy, "Rejected.")),
             ],
@@ -1026,7 +1103,14 @@ mod tests {
                 .iter()
                 .all(|(_, value)| !value.contains(SENTINEL))
         );
-        assert_eq!(fixture.actions.len(), 2);
+        assert_eq!(fixture.actions.len(), 3);
+        assert!(matches!(
+            fixture.actions.get(1),
+            Some(Observation::Invite {
+                condition: InviteCondition::AbsentAccount,
+                ..
+            })
+        ));
         assert_eq!(fixture.actions.last(), Some(&Observation::Claim));
         Ok(())
     }
@@ -1157,6 +1241,7 @@ mod tests {
         let mut fixture = Recorded::new(
             scope(),
             [
+                Ok(Reply::ObservedAccount(AccountObservation::Absent)),
                 Ok(invitation()?),
                 Ok(claimed()),
                 Ok(Reply::VaultSaved(true)),
@@ -1189,6 +1274,98 @@ mod tests {
             fixture.actions,
             [Observation::TestEmail("user@example.test".into())]
         );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-099-AC-3", "FR-099-AC-4")]
+    fn retries_observe_pending_and_claimed_accounts_without_reissuing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let request = || {
+            Request(Command::Create(Create {
+                invite: invite(),
+                tenant: TenantId(OWN.into()),
+                source: PasswordSource::Generated { disclose: false },
+                vault: Some("paper".into()),
+            }))
+        };
+        let claim = || ClaimResult {
+            user: USER.into(),
+            tenant: TenantId(OWN.into()),
+        };
+        let lost_claim = Err(Failure::new(Code::Unresolved, "Claim outcome unknown."));
+        let failed_vault = Err(Failure::new(
+            Code::Failed,
+            "The vault fixture refused storage.",
+        ));
+        let mut first = Recorded::new(
+            scope(),
+            [
+                Ok(Reply::ObservedAccount(AccountObservation::Absent)),
+                Ok(invitation()?),
+                lost_claim,
+            ],
+        );
+        let report = run_with(request(), &mut first, || Err(Failure::protocol()))?;
+        assert_eq!(
+            report.status.map(|error| error.code),
+            Some(Code::Unresolved)
+        );
+        for observed in [
+            AccountObservation::Pending,
+            AccountObservation::Claimed(claim()),
+        ] {
+            let mut retry = Recorded::new(scope(), [Ok(Reply::ObservedAccount(observed))]);
+            let _ = run_with(request(), &mut retry, || Err(Failure::protocol()));
+            assert_eq!(retry.actions, [Observation::ObserveCreation]);
+        }
+        let mut first = Recorded::new(
+            scope(),
+            [
+                Ok(Reply::ObservedAccount(AccountObservation::Absent)),
+                Ok(invitation()?),
+                Ok(Reply::Claim(claim())),
+                failed_vault,
+            ],
+        );
+        let report = run_with(request(), &mut first, || Err(Failure::protocol()))?;
+        assert_eq!(report.status.map(|error| error.code), Some(Code::Failed));
+        let mut retry = Recorded::new(
+            scope(),
+            [Ok(Reply::ObservedAccount(AccountObservation::Claimed(
+                claim(),
+            )))],
+        );
+        let report = run_with(request(), &mut retry, || Err(Failure::protocol()))?;
+        assert_eq!(report.summary, "User already claimed.");
+        assert_eq!(retry.actions, [Observation::ObserveCreation]);
+
+        let mut raced = Recorded::new(
+            scope(),
+            [
+                Ok(Reply::ObservedAccount(AccountObservation::Absent)),
+                Err(Failure::new(
+                    Code::Conflict,
+                    "The account appeared before issuance.",
+                )),
+            ],
+        );
+        assert_eq!(
+            run_with(request(), &mut raced, || Err(Failure::protocol()))
+                .err()
+                .map(|error| error.code),
+            Some(Code::Conflict)
+        );
+        assert!(matches!(
+            raced.actions.as_slice(),
+            [
+                Observation::ObserveCreation,
+                Observation::Invite {
+                    condition: InviteCondition::AbsentAccount,
+                    ..
+                }
+            ]
+        ));
         Ok(())
     }
 }

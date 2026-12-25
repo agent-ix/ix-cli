@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::kube::{AUTH, Client, SYSTEM};
-use super::{Code, Failure, Report, accounts};
+use super::{Code, Failure, Report, accounts, settings};
 
 const DEPLOYMENT: &str = "deployment/identity";
 const SECRET: &str = "secret/admin-bootstrap";
@@ -52,7 +52,8 @@ struct CredentialEnvelope {
     username: String,
     password: String,
     expires_at: String,
-    login_url: String,
+    #[serde(rename = "login_url")]
+    _provider_login_url: String,
 }
 
 struct Credential {
@@ -65,7 +66,7 @@ struct Credential {
 }
 
 impl Credential {
-    fn parse(bytes: &[u8]) -> Result<Self, Failure> {
+    fn parse(bytes: &[u8], login: &LoginUrl) -> Result<Self, Failure> {
         let result: CredentialEnvelope =
             serde_json::from_slice(bytes).map_err(|_| Failure::protocol())?;
         let password = SecretValue::new(result.password);
@@ -76,15 +77,6 @@ impl Credential {
         {
             return Err(Failure::protocol());
         }
-        let login_url = url::Url::parse(&result.login_url)
-            .ok()
-            .filter(|url| {
-                url.scheme() == "https"
-                    && url.has_host()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            })
-            .ok_or_else(Failure::protocol)?;
         let expires_at: jiff::Timestamp =
             result.expires_at.parse().map_err(|_| Failure::protocol())?;
         if expires_at <= jiff::Timestamp::now() {
@@ -96,7 +88,7 @@ impl Credential {
             username: accounts::label(&result.username).map_err(|_| Failure::protocol())?,
             password,
             expires_at,
-            login_url,
+            login_url: login.0.clone(),
         })
     }
 
@@ -234,6 +226,7 @@ fn execute(
     menu: Menu,
     selector: Option<&Selector>,
     email: &str,
+    login: &LoginUrl,
 ) -> Result<ExecOutcome, Failure> {
     let (command, email_flag) = match menu {
         Menu::Seed => ("init-admin", "--email"),
@@ -271,7 +264,7 @@ fn execute(
         }
     })?;
     if result.code == Some(0) {
-        return Credential::parse(&result.stdout)
+        return Credential::parse(&result.stdout, login)
             .map(ExecOutcome::Credential)
             .map_err(|_| unknown());
     }
@@ -297,7 +290,89 @@ fn execute(
     }
 }
 
-fn preflight(client: &Client<'_, impl Executor>) -> Result<(), Failure> {
+struct LoginUrl(url::Url);
+
+impl LoginUrl {
+    fn read(client: &Client<'_, impl Executor>) -> Result<Self, Failure> {
+        const PUBLIC_BASE: &str = "IDENTITY_PUBLIC_BASE_URL";
+        let unavailable = || {
+            Failure::new(
+                Code::Unavailable,
+                "Configure an HTTPS public base URL for the selected identity deployment before administrator seed or recovery.",
+            )
+        };
+        let deployment = settings::deployment(client)?;
+        let mut targets = deployment
+            .pointer("/spec/template/spec/containers")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|container| {
+                container.get("name").and_then(serde_json::Value::as_str) == Some("identity")
+            });
+        let target = targets.next().ok_or_else(unavailable)?;
+        if targets.next().is_some() {
+            return Err(unavailable());
+        }
+        let mut explicit = target
+            .get("env")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|setting| {
+                setting.get("name").and_then(serde_json::Value::as_str) == Some(PUBLIC_BASE)
+            });
+        let base = if let Some(setting) = explicit.next() {
+            if explicit.next().is_some() || setting.get("valueFrom").is_some() {
+                return Err(unavailable());
+            }
+            setting
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(unavailable)?
+                .to_owned()
+        } else {
+            let configured = target
+                .get("envFrom")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|sources| {
+                    sources.iter().any(|source| {
+                        source
+                            .get("prefix")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(str::is_empty)
+                            && source
+                                .pointer("/configMapRef/name")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("identity-config")
+                    })
+                });
+            if !configured {
+                return Err(unavailable());
+            }
+            settings::read_value(client, PUBLIC_BASE)?.ok_or_else(unavailable)?
+        };
+        let mut url = url::Url::parse(&base)
+            .ok()
+            .filter(|url| {
+                url.scheme() == "https"
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .ok_or_else(unavailable)?;
+        url.path_segments_mut()
+            .map_err(|()| unavailable())?
+            .pop_if_empty()
+            .push("login");
+        Ok(Self(url))
+    }
+}
+
+#[implements("FR-097-AC-4")]
+fn preflight(client: &Client<'_, impl Executor>) -> Result<LoginUrl, Failure> {
     client.allow("get", "deployments/identity", AUTH)?;
     client.allow("list", "pods", AUTH)?;
     client.allow_exec()?;
@@ -306,13 +381,7 @@ fn preflight(client: &Client<'_, impl Executor>) -> Result<(), Failure> {
     if client.get(SYSTEM, SECRET)?.is_none() {
         client.allow("create", "secrets", SYSTEM)?;
     }
-    if client.get(AUTH, DEPLOYMENT)?.is_none() {
-        return Err(Failure::new(
-            Code::Missing,
-            "The identity deployment is missing.",
-        ));
-    }
-    Ok(())
+    LoginUrl::read(client)
 }
 
 #[implements("FR-097-AC-3", "FR-096-AC-4", "FR-104-AC-1")]
@@ -331,20 +400,6 @@ fn publish_credential(
     })
 }
 
-fn seed(client: &Client<'_, impl Executor>, email: &str) -> Result<Credential, Failure> {
-    match execute(client, Menu::Seed, None, email)? {
-        ExecOutcome::Credential(credential) => Ok(credential),
-        ExecOutcome::AdminExists => {
-            let _observed = client.get(SYSTEM, SECRET)?;
-            Err(Failure::new(
-                Code::Unresolved,
-                "An administrator already exists. Bootstrap publication could not be verified. Check known administrator access before using explicit recovery.",
-            ))
-        }
-        ExecOutcome::AdminAbsent => Err(Failure::protocol()),
-    }
-}
-
 #[implements("FR-097-AC-1", "FR-097-AC-2")]
 pub(super) fn recover(
     client: &Client<'_, impl Executor>,
@@ -352,10 +407,20 @@ pub(super) fn recover(
     domain: &str,
 ) -> Result<Report, Failure> {
     let address = admin_email(domain)?;
-    preflight(client)?;
-    let credential = match execute(client, Menu::Recover, selector, &address)? {
+    let login = preflight(client)?;
+    let outcome = execute(client, Menu::Recover, selector, &address, &login)?;
+    let credential = match outcome {
         ExecOutcome::Credential(credential) => credential,
-        ExecOutcome::AdminAbsent => seed(client, &address)?,
+        ExecOutcome::AdminAbsent => match execute(client, Menu::Seed, None, &address, &login)? {
+            ExecOutcome::Credential(credential) => credential,
+            ExecOutcome::AdminExists => {
+                return Err(Failure::new(
+                    Code::Conflict,
+                    "An administrator appeared during recovery. Verify administrator access before retrying.",
+                ));
+            }
+            ExecOutcome::AdminAbsent => return Err(Failure::protocol()),
+        },
         ExecOutcome::AdminExists => return Err(Failure::protocol()),
     };
     publish_credential(client, &credential)?;
@@ -381,7 +446,7 @@ fn admin_email(domain: &str) -> Result<String, Failure> {
         reason = "the production deployment dependency does not yet consume the bootstrap stage"
     )
 )]
-pub(crate) struct BootstrapReport(Credential);
+pub(crate) struct BootstrapReport(Option<Credential>);
 
 impl BootstrapReport {
     #[cfg_attr(
@@ -392,7 +457,68 @@ impl BootstrapReport {
         )
     )]
     pub(super) fn into_report(self) -> Report {
-        self.0.report()
+        self.0.map_or_else(
+            || Report::new("Administrator already initialized."),
+            |credential| credential.report(),
+        )
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CredentialGeneration {
+    administrator: String,
+    generation: String,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the installed identity CLI cannot attest credential generations"
+    )
+)]
+enum BootstrapEvidence {
+    Published(CredentialGeneration),
+    Consumed(CredentialGeneration),
+}
+
+struct ObservedBootstrap {
+    current: CredentialGeneration,
+    evidence: BootstrapEvidence,
+}
+
+#[implements("FR-096-AC-3", "FR-096-AC-4")]
+fn existing_bootstrap(observation: Option<ObservedBootstrap>) -> Result<BootstrapReport, Failure> {
+    if let Some(ObservedBootstrap { current, evidence }) = observation {
+        let completed = match evidence {
+            BootstrapEvidence::Published(generation) | BootstrapEvidence::Consumed(generation) => {
+                generation
+            }
+        };
+        if current == completed {
+            return Ok(BootstrapReport(None));
+        }
+    }
+    Err(Failure::new(
+        Code::Unresolved,
+        "An administrator already exists. Bootstrap publication could not be verified. Check known administrator access before using explicit recovery.",
+    ))
+}
+
+fn bootstrap(
+    client: &Client<'_, impl Executor>,
+    domain: &str,
+    observe: impl FnOnce() -> Result<Option<ObservedBootstrap>, Failure>,
+) -> Result<BootstrapReport, Failure> {
+    let address = admin_email(domain)?;
+    let login = preflight(client)?;
+    match execute(client, Menu::Seed, None, &address, &login)? {
+        ExecOutcome::Credential(credential) => {
+            publish_credential(client, &credential)?;
+            Ok(BootstrapReport(Some(credential)))
+        }
+        ExecOutcome::AdminExists => existing_bootstrap(observe()?),
+        ExecOutcome::AdminAbsent => Err(Failure::protocol()),
     }
 }
 
@@ -412,14 +538,8 @@ pub(crate) fn seed_admin(
 ) -> Result<BootstrapReport, Error> {
     context.require_inline_auth()?;
     let client = Client::new(executor, context);
-    let operation = || -> Result<BootstrapReport, Failure> {
-        let address = admin_email(domain)?;
-        preflight(&client)?;
-        let credential = seed(&client, &address)?;
-        publish_credential(&client, &credential)?;
-        Ok(BootstrapReport(credential))
-    };
-    operation().map_err(|failure| {
+    // The deployed CLI returns admin_exists without any generation-bound proof.
+    bootstrap(&client, domain, || Ok(None)).map_err(|failure| {
         Error::new(
             if failure.code == Code::Interrupted {
                 ErrorCode::Interrupted
@@ -463,6 +583,7 @@ mod tests {
         deny: bool,
         publish_fails: bool,
         has_bootstrap_secret: bool,
+        public_base: Option<&'static str>,
     }
 
     impl ExecutorFixture {
@@ -511,7 +632,15 @@ mod tests {
                         "deployment/identity",
                         ..,
                     ],
-                ) => b"{}".to_vec(),
+                ) => br#"{"metadata":{"name":"identity","namespace":"auth"},
+                    "spec":{"template":{"spec":{"containers":[{"name":"identity","envFrom":[{"configMapRef":{"name":"identity-config"}}]}]}}}}"#.to_vec(),
+                (Program::Kubectl, ["--context", "kind-platform", "get", "configmap/identity-config", ..]) => {
+                    serde_json::to_vec(&serde_json::json!({
+                        "apiVersion":"v1","kind":"ConfigMap",
+                        "metadata":{"name":"identity-config","namespace":"auth","resourceVersion":"9"},
+                        "data":{"IDENTITY_PUBLIC_BASE_URL":self.public_base.unwrap_or("https://identity.example.test")}
+                    })).map_err(|_| Error::new(ErrorCode::Failed, "Fixture configuration encode failed."))?
+                }
                 (
                     Program::Kubectl,
                     [
@@ -542,6 +671,7 @@ mod tests {
                         manifest.pointer("/data/password"),
                         Some(&serde_json::json!(STANDARD.encode(SECRET_SENTINEL)))
                     );
+                    assert_eq!(manifest.pointer("/data/login_url"), Some(&serde_json::json!(STANDARD.encode("https://identity.example.test/login"))));
                     if self.publish_fails {
                         return Ok(CommandResult {
                             code: Some(1),
@@ -626,7 +756,7 @@ mod tests {
             stdout: Zeroizing::new(serde_json::to_vec(&serde_json::json!({
                 "user_id":"d55b9574-9bd5-4d8a-98fb-25706ded5d1c", "username":"admin",
                 "email":"admin@example.test","password": SECRET_SENTINEL,
-                "expires_at":"2099-01-01T12:00:00Z","login_url":"https://identity.example.test/login"
+                "expires_at":"2099-01-01T12:00:00Z","login_url":"http://identity.example.test/login"
             }))?),
             stderr: Zeroizing::new(Vec::new()),
         })
@@ -773,7 +903,81 @@ mod tests {
         let stdout = String::from_utf8(stdout)?;
         assert_eq!(stdout.matches(SECRET_SENTINEL).count(), 1);
         assert!(stdout.contains("kubeconfig issue"));
+        assert!(stdout.contains("https://identity.example.test/login"));
+        assert!(!stdout.contains("http://"));
         assert_eq!(stderr.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-097-AC-4", "FR-096-AC-2")]
+    fn pinned_http_default_refuses_before_irreversible_exec()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fixture = ExecutorFixture {
+            public_base: Some("http://identity.example.test"),
+            ..ExecutorFixture::default()
+        };
+        let context = fixture.context(dir.path())?;
+        let client = Client::new(&fixture, &context);
+        assert_eq!(
+            recover(&client, None, "example.test")
+                .err()
+                .map(|error| error.code),
+            Some(Code::Unavailable)
+        );
+        assert!(seed_admin(&fixture, &context, "example.test").is_err());
+        assert_eq!(*fixture.writes.borrow(), 0);
+        assert!(
+            !fixture
+                .log
+                .borrow()
+                .iter()
+                .any(|line| line.contains("identity.cli"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-096-AC-3", "FR-096-AC-4")]
+    fn prior_publication_and_consumption_must_match_current_generation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let generation = |id: &str| CredentialGeneration {
+            administrator: "fixture-admin".into(),
+            generation: id.into(),
+        };
+        for (evidence, confirmed) in [
+            (BootstrapEvidence::Published(generation("current")), true),
+            (BootstrapEvidence::Consumed(generation("current")), true),
+            (BootstrapEvidence::Consumed(generation("superseded")), false),
+        ] {
+            let fixture = ExecutorFixture::default();
+            fixture
+                .replies
+                .borrow_mut()
+                .push_back(error_reply(2, "admin_exists"));
+            let context = fixture.context(dir.path())?;
+            let client = Client::new(&fixture, &context);
+            let result = bootstrap(&client, "example.test", || {
+                Ok(Some(ObservedBootstrap {
+                    current: generation("current"),
+                    evidence,
+                }))
+            });
+            assert_eq!(result.is_ok(), confirmed);
+            if let Ok(report) = result {
+                assert!(report.0.is_none());
+            }
+            assert_eq!(*fixture.writes.borrow(), 0);
+            assert!(
+                !fixture
+                    .log
+                    .borrow()
+                    .iter()
+                    .any(|line| line.contains("reset-admin"))
+            );
+        }
         Ok(())
     }
 }
