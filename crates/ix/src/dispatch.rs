@@ -45,6 +45,19 @@ pub(crate) trait Providers {
 pub(crate) struct BaseDistribution;
 
 impl Providers for BaseDistribution {
+    #[implements("FR-077-AC-1", "FR-077-AC-2", "FR-077-AC-3")]
+    fn builtin(
+        &self,
+        route: BuiltinRoute<'_>,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) -> Result<ExitCode, HostError> {
+        match route.0.as_slice() {
+            ["config", action] => crate::config::run(action, args, output),
+            _ => Err(HostError::BuiltinUnavailable(route.0.join(" "))),
+        }
+    }
+
     fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
         None
     }

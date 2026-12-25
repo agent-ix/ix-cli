@@ -118,32 +118,6 @@ fn aliases_use_the_same_native_route_and_validation() {
     }
 }
 
-#[trace("FR-047-AC-1", "FR-049-AC-2", "FR-049-AC-7")]
-#[test]
-fn config_set_accepts_the_legacy_variadic_tail() {
-    let help = ix(&["config", "set", "--help"]);
-    assert!(help.status.success());
-    let usage = text(&help.stdout)
-        .lines()
-        .find(|line| line.starts_with("  $ "));
-    assert!(
-        usage.is_some_and(|line| line.ends_with("<PLUGINORKEY> <KEYORVALUE> [VALUE]...")),
-        "{}",
-        text(&help.stdout)
-    );
-
-    for values in [
-        &["logLevel", "debug"][..],
-        &["local", "concurrency.dockerPull", "7", "trailing"],
-    ] {
-        let args = [&["--diagnostics-format=json", "config", "set"][..], values].concat();
-        let record = diagnostic(&ix(&args), Outcome::Refused.code(), "provider_unavailable");
-        assert_eq!(field(&record, "subject"), Some("config set"));
-    }
-    let output = ix(&["--diagnostics-format=json", "config", "set", "logLevel"]);
-    diagnostic(&output, Outcome::Invalid.code(), "invalid_invocation");
-}
-
 #[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14")]
 #[test]
 fn separates_unknown_invalid_and_inactive_commands_without_echoing_input() {

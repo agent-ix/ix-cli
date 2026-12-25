@@ -11,6 +11,7 @@ use clap::error::ErrorKind;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
+use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
 use ix_trace_rs::implements;
 use ix_ui::TerminalSession;
 
@@ -21,6 +22,7 @@ enum ErrorCode {
     ProviderUnavailable,
     ProviderFailed,
     OutputFailed,
+    Configuration(ConfigErrorCode),
 }
 
 impl ErrorCode {
@@ -31,6 +33,7 @@ impl ErrorCode {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::ProviderFailed => "provider_failed",
             Self::OutputFailed => "output_failed",
+            Self::Configuration(reason) => configuration_kind(reason),
         }
     }
 }
@@ -72,6 +75,8 @@ pub(crate) enum HostError {
     OutputEncoding(#[source] ix_cli_kit::json::JsonError),
     #[error("Could not write the IX result.")]
     OutputWrite(#[source] io::Error),
+    #[error(transparent)]
+    Configuration(#[from] ConfigError),
 }
 
 impl HostError {
@@ -102,6 +107,7 @@ impl HostError {
             | Self::ProviderPath(_)
             | Self::ChildStatus(_) => ErrorCode::ProviderFailed,
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
+            Self::Configuration(error) => ErrorCode::Configuration(error.code()),
         }
     }
 
@@ -112,6 +118,7 @@ impl HostError {
             ErrorCode::InvalidInvocation => Outcome::Invalid.into(),
             ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
             ErrorCode::ProviderFailed | ErrorCode::OutputFailed => Outcome::Internal.into(),
+            ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
         }
     }
 
@@ -122,6 +129,13 @@ impl HostError {
 
     pub(crate) fn with_record<T>(&self, write: impl FnOnce(Record<'_>) -> T) -> T {
         let fields = match self {
+            Self::Configuration(error) => {
+                return write(configuration_record(
+                    error,
+                    "configuration",
+                    &error.to_string(),
+                ));
+            }
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),
                 remedy: Some(activation),
@@ -158,6 +172,64 @@ impl HostError {
         };
         write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
     }
+}
+
+const fn configuration_kind(reason: ConfigErrorCode) -> &'static str {
+    match reason {
+        ConfigErrorCode::RootUnavailable => "config_unavailable",
+        ConfigErrorCode::UnknownNamespace => "config_namespace_unknown",
+        ConfigErrorCode::InvalidDeclaration => "config_internal",
+        ConfigErrorCode::InvalidYaml
+        | ConfigErrorCode::InvalidField
+        | ConfigErrorCode::UnsafePermissions
+        | ConfigErrorCode::UnsafeFile
+        | ConfigErrorCode::FileTooLarge => "config_invalid",
+        ConfigErrorCode::Io => "config_io",
+        ConfigErrorCode::DiscoveryFailed => "config_discovery_failed",
+        ConfigErrorCode::LockTimeout => "config_locked",
+        ConfigErrorCode::EditorFailed => "config_editor_failed",
+        ConfigErrorCode::EditConflict => "config_conflict",
+    }
+}
+
+const fn configuration_outcome(reason: ConfigErrorCode) -> Outcome {
+    match reason {
+        ConfigErrorCode::UnknownNamespace
+        | ConfigErrorCode::InvalidYaml
+        | ConfigErrorCode::InvalidField
+        | ConfigErrorCode::UnsafePermissions
+        | ConfigErrorCode::UnsafeFile
+        | ConfigErrorCode::FileTooLarge => Outcome::Invalid,
+        ConfigErrorCode::LockTimeout
+        | ConfigErrorCode::EditorFailed
+        | ConfigErrorCode::EditConflict
+        | ConfigErrorCode::RootUnavailable => Outcome::Refused,
+        ConfigErrorCode::InvalidDeclaration
+        | ConfigErrorCode::Io
+        | ConfigErrorCode::DiscoveryFailed => Outcome::Internal,
+    }
+}
+
+#[implements("FR-077-AC-1", "FR-077-AC-2", "FR-077-AC-3")]
+pub(crate) fn configuration_record<'a>(
+    error: &ConfigError,
+    subject: &'a str,
+    message: &'a str,
+) -> Record<'a> {
+    let reason = error.code();
+    let remedy = match reason {
+        ConfigErrorCode::InvalidField | ConfigErrorCode::InvalidYaml => {
+            Some("Run `ix config edit [plugin]` to repair a configuration file.")
+        }
+        ConfigErrorCode::UnsafePermissions => Some("Restrict file access to the owner."),
+        _ => None,
+    };
+    Record::error(configuration_kind(reason), message).with_fields(DiagnosticFields {
+        subject: Some(subject),
+        reason: Some(reason.as_str()),
+        remedy,
+        ..DiagnosticFields::default()
+    })
 }
 
 pub(crate) fn format_for_parse_error(args: &[OsString]) -> DiagnosticsFormat {
