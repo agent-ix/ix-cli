@@ -700,10 +700,15 @@ impl Model {
             }
             _ => return,
         }
-        let name = match (process, state.trust()) {
+        // The record is already replaced in the last step.
+        let revokes = match state.processes[process].staged {
+            Some(staged) => staged.trust.is_none(),
+            None => state.trust().is_some(),
+        };
+        let name = match (process, revokes) {
             (UNRELATED, _) => "unrelated change",
-            (_, Some(_)) => "revoke",
-            (_, None) => "trust again",
+            (_, true) => "revoke",
+            (_, false) => "trust again",
         };
         steps.push((format!("{name}: {step:?}"), Ok(next)));
     }

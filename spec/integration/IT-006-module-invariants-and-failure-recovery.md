@@ -104,7 +104,7 @@ Removing one protocol step at a time gives the shortest trace for each violation
 - A power loss is simulated by editing the files that a boundary had not synced. No test cuts power to a real disk.
 - If `root.lock`, `writer.lock` or `publication.lock` is deleted while an operation holds it, a new lock file does not exclude that operation. The tests delete these files only between operations.
 - `authority.lock` can be deleted at any time. Its protection depends on `root.lock`, so losing both during one change is not covered.
-- If a process stops after an authority record became visible but before it is durable, another process can use that record, and a later power loss can still revert it. No search combines these two faults with an authority file loss.
+- If a process stops before a new authority record is durable, another process can start operations under it, and a later power loss can revert it. An install or rollback syncs the directory of the record before it writes a generation, so no activation keeps an ID from a reverted record. No test covers this order.
 - An older copy of the authority record is indistinguishable from the current one, so restoring it revives decisions that were revoked since.
 - The model has one scope. Two scopes in one race are covered by the ordered fixtures of [FR-062-AC-8](../functional/modules/FR-062-publish-module-activations.md).
 - When several refusals apply to a resolution, the tests require the same diagnostic for every input order but do not predict which one is first.

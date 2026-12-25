@@ -529,6 +529,13 @@ fn repair_restores_a_lost_lock_and_the_next_revocation_applies() {
     let valid = fs::read(&path).unwrap();
     assert!(!store.repair().unwrap());
     let selection = artifact(&store);
+    let refusal = || store.repair().map_err(|error| error.code()).unwrap_err();
+    fs::write(&path, b"{}").unwrap();
+    assert_eq!(refusal(), LifecycleCode::StateInvalid);
+    fs::write(&path, &valid).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(refusal(), LifecycleCode::StorageUnavailable);
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
 
     fs::remove_file(&lock).unwrap();
     assert_eq!(
@@ -539,8 +546,7 @@ fn repair_restores_a_lost_lock_and_the_next_revocation_applies() {
     assert_eq!(refused.code(), LifecycleCode::StateInvalid);
     assert_eq!(refused.cause(), Some(LifecycleCause::AuthorityLockMissing));
     fs::write(&path, b"{}").unwrap();
-    let invalid = store.repair().unwrap_err();
-    assert_eq!(invalid.code(), LifecycleCode::StateInvalid);
+    assert_eq!(refusal(), LifecycleCode::StateInvalid);
     assert!(!lock.exists());
     fs::write(&path, &valid).unwrap();
 

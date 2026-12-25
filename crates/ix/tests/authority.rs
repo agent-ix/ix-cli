@@ -584,7 +584,7 @@ fn repair_restores_a_lost_authority_lock_and_revocation_works_again() {
 }
 
 #[test]
-#[trace("FR-130-AC-9", "FR-133-AC-1")]
+#[trace("FR-130-AC-9", "FR-133-AC-1", "FR-133-AC-6")]
 fn a_removed_damaged_record_is_replaced_by_a_new_approval() {
     let site = Site::new();
     site.publish(DEMO, "demo", &[]);
@@ -592,10 +592,10 @@ fn a_removed_damaged_record_is_replaced_by_a_new_approval() {
     let run = &["demo", "export", "exit", "6"];
     site.approve(install);
     fs::write(site.record(), b"{}").unwrap();
-    assert_eq!(
-        last_kind(&site.refused(&["modules", "authority"])),
-        Some("state_invalid")
-    );
+    for command in ["authority", "repair"] {
+        let records = site.refused(&["modules", command]);
+        assert_eq!(last_kind(&records), Some("state_invalid"), "{command}");
+    }
     assert_eq!(last_kind(&site.refused(run)), Some("state_invalid"));
 
     fs::remove_file(site.record()).unwrap();
