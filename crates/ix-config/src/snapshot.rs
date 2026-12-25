@@ -323,16 +323,18 @@ pub(crate) fn unregistered(
     namespaces: &[Namespace],
 ) -> Result<Vec<PathBuf>, ConfigError> {
     let directory = root.join("config.d");
+    let discovery_failed = |source| ConfigError::DiscoveryFailed {
+        path: directory.clone(),
+        source,
+    };
     let entries = match directory.read_dir() {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(ConfigError::io("list", &directory, error)),
+        Err(error) => return Err(discovery_failed(error)),
     };
     let mut paths = Vec::new();
     for entry in entries {
-        let path = entry
-            .map_err(|error| ConfigError::io("list", &directory, error))?
-            .path();
+        let path = entry.map_err(discovery_failed)?.path();
         let Some(stem) = path.file_stem() else {
             continue;
         };

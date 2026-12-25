@@ -321,6 +321,18 @@ fn protects_prior_bytes_and_allows_explicit_repair() -> Result<(), Box<dyn Error
     }
     let repaired = "# retained comment\ntheme: dark\n";
     store.edit("core", |stage| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = stage
+                .parent()
+                .expect("staged file parent")
+                .metadata()
+                .expect("inspect editor staging directory")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
         fs::write(stage, repaired).expect("write repair to stage");
         Ok(())
     })?;
@@ -373,7 +385,14 @@ fn persists_user_settings_and_preserves_other_files_and_admitted_fields()
     let before = fs::read_to_string(&changed)?;
     assert!(!before.contains("dockerPull: 9"));
     assert_eq!(fs::read_to_string(&private)?, "cannot: be [parsed\n");
-    assert_eq!(store.unregistered_files()?, [(Origin::User, private)]);
+    let discovered = store
+        .unregistered_files()
+        .map(|(origin, paths)| Ok((origin, paths?)))
+        .collect::<Result<Vec<_>, ConfigError>>()?;
+    assert_eq!(
+        discovered,
+        [(Origin::User, vec![private]), (Origin::Project, Vec::new())]
+    );
     assert_eq!(
         store
             .set("local", "concurrency.dockerPull", "bad")
@@ -421,5 +440,71 @@ fn reclaims_an_old_lock_after_the_owner_has_exited() -> Result<(), Box<dyn Error
         store.snapshot("core", &empty_env, &[])?.get("logLevel"),
         Some(&json!("debug"))
     );
+    Ok(())
+}
+
+#[trace("FR-075-AC-2", "FR-075-AC-4")]
+#[test]
+fn record_defaults_apply_only_when_the_field_is_absent() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let store = fixture.store(false)?;
+    let key = "auth.clientAudienceAllowlist";
+
+    let default = store.snapshot("local", &empty_env, &[])?;
+    assert_eq!(
+        default.get(key),
+        Some(&json!({"filament-ui": ["filament"], "ix-cli": ["filament"]}))
+    );
+    assert_eq!(default.origins(key), BTreeSet::from([Origin::Default]));
+
+    fixture.yaml(
+        "user/config.d/local.yaml",
+        "auth:\n  clientAudienceAllowlist: {}\n",
+    )?;
+    let empty = store.snapshot("local", &empty_env, &[])?;
+    assert_eq!(empty.get(key), Some(&json!({})));
+    assert_eq!(empty.origins(key), BTreeSet::from([Origin::User]));
+
+    fixture.yaml(
+        "user/config.d/local.yaml",
+        "auth:\n  clientAudienceAllowlist:\n    custom: [user-audience]\n",
+    )?;
+    fixture.yaml(
+        ".ix/config.d/local.yaml",
+        "auth:\n  clientAudienceAllowlist:\n    dashboard: [project-audience]\n",
+    )?;
+    let merged = store.snapshot("local", &empty_env, &[])?;
+    assert_eq!(
+        merged.get(key),
+        Some(&json!({"custom": ["user-audience"], "dashboard": ["project-audience"]}))
+    );
+    assert_eq!(
+        merged.origins("auth.clientAudienceAllowlist.custom"),
+        BTreeSet::from([Origin::User])
+    );
+    assert_eq!(
+        merged.origins("auth.clientAudienceAllowlist.dashboard"),
+        BTreeSet::from([Origin::Project])
+    );
+    Ok(())
+}
+
+#[trace("FR-076-AC-3")]
+#[test]
+fn an_empty_or_null_edit_preserves_the_original_mapping() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let original = "# preserve these bytes\ntheme: dark\n";
+    let path = fixture.yaml("user/config.yaml", original)?;
+    let store = fixture.store(true)?;
+    for value in ["", "null\n", "~\n"] {
+        let error = store
+            .edit("core", |staged| {
+                fs::write(staged, value).expect("write a non-mapping editor result");
+                Ok(())
+            })
+            .expect_err("an empty or null staged document cannot commit");
+        assert_eq!(error.code(), ErrorCode::InvalidYaml);
+        assert_eq!(fs::read_to_string(&path)?, original);
+    }
     Ok(())
 }

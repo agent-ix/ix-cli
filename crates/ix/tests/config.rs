@@ -298,3 +298,140 @@ fn config_yaml_round_trips_with_the_pinned_npm_binary() -> Result<(), Box<dyn Er
     }
     Ok(())
 }
+
+#[trace("FR-077-AC-1")]
+#[test]
+fn config_get_preserves_long_json_collections_on_one_line() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let long = format!("{}\u{009b}🦀", "a value with spaces ".repeat(12));
+    for (key, value) in [
+        ("cluster.defaultTags", serde_json::json!([long])),
+        (
+            "auth.clientAudienceAllowlist",
+            serde_json::json!({ "client": [long] }),
+        ),
+    ] {
+        let written = fixture.ix(&["config", "set", "local", key, &value.to_string()])?;
+        assert!(success(&written).contains("Set local."));
+        let read = fixture.ix(&["config", "get", "local", key])?;
+        let stdout = success(&read);
+        assert!(stdout.contains(&format!("local.{key}")));
+        assert!(!stdout.contains('\u{009b}'));
+        let decoded = stdout
+            .lines()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok());
+        assert_eq!(decoded, Some(value));
+    }
+    Ok(())
+}
+
+#[trace("FR-077-AC-3")]
+#[test]
+fn config_doctor_reports_discovery_failure_and_keeps_healthy_rows() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fixture.user_file("config.yaml", "theme: dark\n")?;
+    fixture.user_file("config.d", "namespace directory unavailable\n")?;
+    file(
+        &fixture.path(".ix/config.d/unregistered-project.yaml"),
+        "[bad yaml\n",
+    )?;
+    let outcome = fixture.ix(&["config", "doctor"])?;
+    assert_eq!(
+        outcome.status.code(),
+        Some(i32::from(Outcome::Partial.code()))
+    );
+    let stdout = text(&outcome.stdout);
+    assert!(stdout.contains("core (user)"));
+    assert!(stdout.contains("local (user)"));
+    assert!(stdout.contains("Namespace discovery (user)"));
+    assert!(stdout.contains("unregistered-project (project)"));
+    assert!(stdout.contains("unregistered file"));
+    let records = text(&outcome.stderr)
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(records.iter().any(|record| {
+        let text = |key| record.get(key).and_then(Value::as_str);
+        text("kind") == Some("config_discovery_failed")
+            && text("reason") == Some("discovery_failed")
+            && text("subject") == Some("Namespace discovery (user)")
+    }));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[trace("FR-077-AC-2", "FR-076-AC-3")]
+#[test]
+fn config_edit_reports_invalid_staging_and_writer_conflicts() -> Result<(), Box<dyn Error>> {
+    use std::io::{self, Write};
+    use std::process::Stdio;
+
+    let fixture = Fixture::new()?;
+    let original = "# preserve original after invalid editor output\ntheme: dark\n";
+    let file = fixture.user_file("config.yaml", original)?;
+    let invalid = fixture
+        .command()
+        .args(["config", "edit"])
+        .env("VISUAL", "sed -i.bak s/dark/[/")
+        .output()?;
+    assert_error(&invalid, Outcome::Invalid, "config_invalid", "invalid_yaml");
+    assert_eq!(fs::read_to_string(&file)?, original);
+
+    let mut editor = fixture
+        .command()
+        .args(["config", "edit"])
+        .env("VISUAL", "sed -i.bak -f /dev/stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let committed = wait_for_edit_stage(&fixture.root())
+        .and_then(|()| fixture.ix(&["config", "set", "theme", "light"]));
+    let authoritative = fs::read(&file);
+    let script = editor
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+        .and_then(|mut input| input.write_all(b"s/dark/auto/\n"));
+    let conflict = editor.wait_with_output()?;
+    assert!(success(&committed?).contains("Set core.theme"));
+    script?;
+    assert_error(
+        &conflict,
+        Outcome::Refused,
+        "config_conflict",
+        "edit_conflict",
+    );
+    assert_eq!(fs::read(file)?, authoritative?);
+    let resolved = fixture.ix(&["config", "get", "theme"])?;
+    assert!(success(&resolved).contains("light"));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_for_edit_stage(root: &Path) -> std::io::Result<()> {
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    loop {
+        for entry in root.read_dir()? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ix-config-edit-")
+                && entry.path().join("config.yaml").is_file()
+            {
+                return Ok(());
+            }
+        }
+        if start.elapsed() >= Duration::from_secs(5) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "waiting for editor staging file",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

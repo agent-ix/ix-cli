@@ -4,6 +4,7 @@
 //! Native config handlers using the shared namespace store (FR-077).
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -111,6 +112,14 @@ pub(crate) fn run(
             let snapshot = store.snapshot(namespace, &process_env, &[])?;
             let name = format!("{namespace}.{key}");
             let (rows, summary) = match snapshot.get(key) {
+                Some(value) if value.is_array() || value.is_object() => {
+                    return print_collection(
+                        output,
+                        &name,
+                        &origin_text(&snapshot, key),
+                        &value.to_string(),
+                    );
+                }
                 Some(value) => {
                     let value = value
                         .as_str()
@@ -227,15 +236,24 @@ fn doctor(
             }
         }
     }
-    for (origin, path) in store.unregistered_files()? {
-        let name = path
-            .file_stem()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default();
-        rows.push((
-            format!("{name} ({})", origin.label()),
-            format!("unregistered file ({})", path.display()),
-        ));
+    for (origin, discovered) in store.unregistered_files() {
+        let paths = match discovered {
+            Ok(paths) => paths,
+            Err(error) => {
+                let label = format!("Namespace discovery ({})", origin.label());
+                failures += 1;
+                print_incident(output, &label, &error)?;
+                rows.push((label, "unavailable".into()));
+                continue;
+            }
+        };
+        for path in paths {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+            rows.push((
+                format!("{name} ({})", origin.label()),
+                format!("unregistered file ({})", path.display()),
+            ));
+        }
     }
     if failures == 0 {
         return print_listing(
@@ -269,6 +287,37 @@ fn origin_text(snapshot: &ConfigSnapshot, key: &str) -> String {
         .map(Origin::label)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[implements("FR-077-AC-1")]
+fn print_collection(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    name: &str,
+    origin: &str,
+    json: &str,
+) -> Result<ExitCode, HostError> {
+    let mut report = output.renderer.listing(
+        "ix config get",
+        FrameStatus::Passed,
+        &[],
+        &[
+            ListingRow::Item(name, None),
+            ListingRow::Item("Origin", Some(origin)),
+        ],
+        None,
+    );
+    // JSON escapes preserve the value and keep terminal controls out of the payload.
+    for character in json.chars() {
+        if character.is_ascii() {
+            report.push(character);
+        } else {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                let _ = write!(report, "\\u{unit:04x}");
+            }
+        }
+    }
+    report.push('\n');
+    write_output(output.stdout, report.as_bytes())
 }
 
 fn print_listing(

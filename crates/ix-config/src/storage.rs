@@ -94,23 +94,14 @@ impl<'a> ConfigStore<'a> {
         )
     }
 
-    /// Report unowned files by name, without reading their contents.
-    ///
-    /// # Errors
-    /// Returns an error if an enabled namespace directory cannot be listed.
+    /// Discover unowned files by name and retain each enabled layer's result.
     #[implements("FR-077-AC-3")]
-    pub fn unregistered_files(&self) -> Result<Vec<(Origin, PathBuf)>, ConfigError> {
-        let mut files = Vec::new();
-        for (root, origin) in std::iter::once((self.roots.user(), Origin::User))
+    pub fn unregistered_files(
+        &self,
+    ) -> impl Iterator<Item = (Origin, Result<Vec<PathBuf>, ConfigError>)> + '_ {
+        std::iter::once((self.roots.user(), Origin::User))
             .chain(self.roots.project().map(|root| (root, Origin::Project)))
-        {
-            files.extend(
-                unregistered(root, self.namespaces)?
-                    .into_iter()
-                    .map(|path| (origin, path)),
-            );
-        }
-        Ok(files)
+            .map(|(root, origin)| (origin, unregistered(root, self.namespaces)))
     }
 
     /// Atomically update one field in the persistent user layer.
@@ -164,8 +155,14 @@ impl<'a> ConfigStore<'a> {
         let parent = file
             .parent()
             .ok_or(ConfigError::RootUnavailable("namespace"))?;
-        let workspace = Builder::new()
-            .prefix(".ix-config-edit-")
+        let mut builder = Builder::new();
+        builder.prefix(".ix-config-edit-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let workspace = builder
             .tempdir_in(parent)
             .map_err(|error| ConfigError::io("stage", &file, error))?;
         let filename = file
@@ -190,7 +187,9 @@ impl<'a> ConfigStore<'a> {
         if read_bytes(&file)? != original {
             return Err(ConfigError::EditConflict(file));
         }
-        namespace.validate(decode(&file, &edited)?.unwrap_or_default())?;
+        let document =
+            decode(&file, &edited)?.ok_or_else(|| ConfigError::InvalidYaml(file.clone()))?;
+        namespace.validate(document)?;
         publish(&file, &edited)?;
         Ok(file)
     }
@@ -315,15 +314,26 @@ fn temp_file(path: &Path) -> Result<NamedTempFile, ConfigError> {
 }
 
 fn publish(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    publish_with(path, contents, |staged, destination| {
+        staged
+            .persist(destination)
+            .map(drop)
+            .map_err(|error| error.error)
+    })
+}
+
+#[implements("FR-076-AC-2")]
+fn publish_with(
+    path: &Path,
+    contents: &[u8],
+    replace: impl FnOnce(NamedTempFile, &Path) -> io::Result<()>,
+) -> Result<(), ConfigError> {
     let mut staged = temp_file(path)?;
     staged
         .write_all(contents)
         .and_then(|()| staged.as_file().sync_all())
         .map_err(|error| ConfigError::io("write", path, error))?;
-    staged
-        .persist(path)
-        .map_err(|error| ConfigError::io("replace", path, error.error))?;
-    Ok(())
+    replace(staged, path).map_err(|error| ConfigError::io("replace", path, error))
 }
 
 struct WriterLock(PathBuf);
@@ -429,4 +439,39 @@ fn process_exists(pid: i32) -> bool {
 #[cfg(not(unix))]
 fn process_exists(_pid: i32) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::io;
+
+    use ix_trace_rs::trace;
+
+    use super::{ConfigError, publish_with};
+
+    #[trace("FR-076-AC-2")]
+    #[test]
+    fn failed_replacement_keeps_the_authoritative_yaml() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let destination = directory.path().join("config.yaml");
+        let original = b"# previous version\ntheme: light\n";
+        let replacement = b"theme: dark\n";
+        fs::write(&destination, original)?;
+        let result = publish_with(&destination, replacement, |staged, path| {
+            assert_eq!(path, destination);
+            assert_eq!(staged.path().parent(), destination.parent());
+            assert_eq!(fs::read(staged.path())?, replacement);
+            assert_eq!(fs::read(path)?, original);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(
+            matches!(result, Err(ConfigError::Io { operation: "replace", source, .. })
+            if source.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(fs::read(&destination)?, original);
+        assert_eq!(directory.path().read_dir()?.count(), 1);
+        Ok(())
+    }
 }

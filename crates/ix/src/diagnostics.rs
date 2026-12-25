@@ -185,6 +185,7 @@ const fn configuration_kind(reason: ConfigErrorCode) -> &'static str {
         | ConfigErrorCode::UnsafeFile
         | ConfigErrorCode::FileTooLarge => "config_invalid",
         ConfigErrorCode::Io => "config_io",
+        ConfigErrorCode::DiscoveryFailed => "config_discovery_failed",
         ConfigErrorCode::LockTimeout => "config_locked",
         ConfigErrorCode::EditorFailed => "config_editor_failed",
         ConfigErrorCode::EditConflict => "config_conflict",
@@ -203,7 +204,9 @@ const fn configuration_outcome(reason: ConfigErrorCode) -> Outcome {
         | ConfigErrorCode::EditorFailed
         | ConfigErrorCode::EditConflict
         | ConfigErrorCode::RootUnavailable => Outcome::Refused,
-        ConfigErrorCode::InvalidDeclaration | ConfigErrorCode::Io => Outcome::Internal,
+        ConfigErrorCode::InvalidDeclaration
+        | ConfigErrorCode::Io
+        | ConfigErrorCode::DiscoveryFailed => Outcome::Internal,
     }
 }
 

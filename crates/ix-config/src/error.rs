@@ -27,6 +27,8 @@ pub enum ErrorCode {
     FileTooLarge,
     /// A filesystem operation failed.
     Io,
+    /// The configured namespace directory could not be listed.
+    DiscoveryFailed,
     /// Another writer held the lock until the deadline.
     LockTimeout,
     /// The editor could not run successfully.
@@ -49,6 +51,7 @@ impl ErrorCode {
             Self::UnsafeFile => "unsafe_file",
             Self::FileTooLarge => "file_too_large",
             Self::Io => "io",
+            Self::DiscoveryFailed => "discovery_failed",
             Self::LockTimeout => "lock_timeout",
             Self::EditorFailed => "editor_failed",
             Self::EditConflict => "edit_conflict",
@@ -68,6 +71,7 @@ impl ErrorCode {
             Self::UnsafeFile,
             Self::FileTooLarge,
             Self::Io,
+            Self::DiscoveryFailed,
             Self::LockTimeout,
             Self::EditorFailed,
             Self::EditConflict,
@@ -127,6 +131,15 @@ pub enum ConfigError {
         #[source]
         source: io::Error,
     },
+    /// Namespace discovery failed in one selected configuration layer.
+    #[error("Could not list configuration namespaces at {}.", path.display())]
+    DiscoveryFailed {
+        /// Namespace directory that could not be listed.
+        path: PathBuf,
+        /// Underlying filesystem failure, omitted from formatted diagnostics.
+        #[source]
+        source: io::Error,
+    },
     /// Another writer owns the namespace lock.
     #[error("Timed out waiting for configuration lock {}.", .0.display())]
     LockTimeout(PathBuf),
@@ -152,6 +165,7 @@ impl ConfigError {
             Self::UnsafeFile(_) => ErrorCode::UnsafeFile,
             Self::FileTooLarge(_) => ErrorCode::FileTooLarge,
             Self::Io { .. } => ErrorCode::Io,
+            Self::DiscoveryFailed { .. } => ErrorCode::DiscoveryFailed,
             Self::LockTimeout(_) => ErrorCode::LockTimeout,
             Self::EditorFailed => ErrorCode::EditorFailed,
             Self::EditConflict(_) => ErrorCode::EditConflict,
