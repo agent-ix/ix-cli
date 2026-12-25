@@ -18,3 +18,8 @@ description: "Requirements for the Rust IX host."
 * [FR-075 Resolve invocation configuration with provenance](./FR-075-config-snapshot.md)
 * [FR-076 Publish validated namespace edits atomically](./FR-076-config-transactions.md)
 * [FR-077 Run configuration commands through the native host](./FR-077-config-routes.md)
+* [FR-139 Prove the update owner of the running binary](./FR-139-prove-update-owner.md)
+* [FR-140 Check and update through the confirmed owner](./FR-140-update-through-owner.md)
+* [FR-141 Restore the previous binary after a failed update](./FR-141-restore-previous-binary.md)
+* [FR-142 Show cached update notices and install only by opt-in](./FR-142-cached-update-notices.md)
+* [FR-143 Diagnose the environment for a command surface](./FR-143-environment-doctor.md)
