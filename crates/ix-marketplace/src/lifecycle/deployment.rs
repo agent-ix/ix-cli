@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Server charts and profile defaults that a module artifact supplies (FR-190).
+//! Server charts and profile defaults that a module artifact supplies (FR-180).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -68,7 +68,7 @@ impl DeploymentDefinition {
     ///
     /// # Errors
     /// Returns `admission_rejected` with `invalid_deployment_definition`.
-    #[implements("FR-190-AC-1", "FR-190-AC-2", "FR-190-AC-3")]
+    #[implements("FR-180-AC-1", "FR-180-AC-2", "FR-180-AC-3")]
     pub fn read(artifact: &Path, manifest: &ModuleManifest) -> Result<Self> {
         if matches!(
             artifact.join(DEPLOYMENT_FILE).symlink_metadata(),

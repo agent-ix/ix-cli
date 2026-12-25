@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Plans from installed profiles and bundles, and their reauthorization (FR-191).
+//! Plans from installed profiles and bundles, and their reauthorization (FR-181).
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
@@ -174,7 +174,7 @@ fn lifecycle<T>(result: Result<T, ModulePlanError>) -> Option<LifecycleCode> {
 }
 
 #[test]
-#[trace("FR-191-AC-2", "FR-191-AC-3", "FR-190-AC-1", "FR-056-AC-2")]
+#[trace("FR-181-AC-2", "FR-181-AC-3", "FR-180-AC-1", "FR-056-AC-2")]
 fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
     let modules = Modules::new()?;
     let directory = modules.root.path();
@@ -246,7 +246,7 @@ fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
 }
 
 #[test]
-#[trace("FR-191-AC-5", "FR-064-AC-1")]
+#[trace("FR-181-AC-5", "FR-064-AC-1")]
 fn a_plan_is_authorized_only_by_the_current_receipts_that_produced_it() -> Test {
     let modules = Modules::new()?;
     let directory = modules.root.path();

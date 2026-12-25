@@ -75,7 +75,7 @@ authorized environment alternatives, then an admitted cluster reference, then
 the declared generator or optional absence or required prompt according to the
 contract. A declaration conveys no authority to read arbitrary host or cluster
 credentials. A chart from a marketplace module has no authority for any source,
-so its [plan is refused](./FR-191-plan-installed-profiles.md#authority-and-credentials)
+so its [plan is refused](./FR-181-plan-installed-profiles.md#authority-and-credentials)
 when it declares one. Resolve and materialize only scoped credentials in
 protected memory or over protected provider input. Materialize `ghcr-creds` once
 per distinct validated image workload namespace that requires GHCR pulls. Source

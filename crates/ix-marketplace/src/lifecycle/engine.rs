@@ -1236,7 +1236,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     ///
     /// # Errors
     /// Denies a stale, inactive or untrusted selection, or returns a typed state failure.
-    #[implements("FR-191-AC-2")]
+    #[implements("FR-181-AC-2")]
     pub fn members(&self, selection: &ContributionBinding) -> Result<Vec<MemberBinding>> {
         if selection.scope != *self.store.scope() {
             return Err(stale_binding());

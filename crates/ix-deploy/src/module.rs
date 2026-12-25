@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Servers of installed profiles and bundles (FR-191).
+//! Servers of installed profiles and bundles (FR-181).
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,7 +79,7 @@ impl Plan {
     ///
     /// # Errors
     /// Returns the first denial, before any credential lookup or mutation.
-    #[implements("FR-191-AC-5")]
+    #[implements("FR-181-AC-5")]
     pub fn authorize<'r>(
         &self,
         receipts: &'r dyn ModuleReceipts,
@@ -120,7 +120,7 @@ impl ModuleServers {
     /// # Errors
     /// Returns the lifecycle denial. Refuses a selection that names no server, or servers
     /// of two modules with one name.
-    #[implements("FR-191-AC-2")]
+    #[implements("FR-181-AC-2")]
     pub fn select<A: Admission>(
         installer: &Installer<'_, A>,
         module: &ModuleId,
@@ -156,7 +156,7 @@ impl ModuleServers {
     /// # Errors
     /// Returns a lifecycle denial, an invalid definition, chart or defaults file, or a
     /// conflict between two profiles. Refuses a filter that admits no server.
-    #[implements("FR-191-AC-2", "FR-191-AC-3", "FR-191-AC-4")]
+    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
     pub fn plan<A: Admission<Manifest = ModuleManifest>>(
         &self,
         installer: &Installer<'_, A>,

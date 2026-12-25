@@ -262,7 +262,7 @@ impl Inputs {
     }
 
     /// Plan the servers of an installed profile or bundle from its pinned receipts.
-    #[implements("FR-191-AC-2", "FR-191-AC-3", "FR-191-AC-4")]
+    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
     fn module_plan(
         &self,
         args: &ArgMatches,
@@ -309,7 +309,7 @@ impl Inputs {
 }
 
 /// Read the explicit profile or bundle option.
-#[implements("FR-191-AC-4")]
+#[implements("FR-181-AC-4")]
 fn module_selection(args: &ArgMatches) -> Result<Option<(ModuleId, ContributionKey)>, HostError> {
     for (option, kind) in [
         ("profile", ContributionKind::Profile),
