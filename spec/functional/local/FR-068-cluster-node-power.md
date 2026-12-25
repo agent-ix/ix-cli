@@ -21,7 +21,9 @@ The cluster power controller SHALL change the power state of the selected kind c
 
 When `ix local cluster stop` or `ix local cluster start` is invoked, the controller SHALL discover the exact member set from the bound kind provider and resolve those members to stable Docker container IDs before issuing effects. A missing cluster produces a failed listing with an init hint and exit 1. An unavailable provider produces a distinct failure and exit 1.
 
-The controller SHALL request Docker stop or start for each verified member that requires the transition, continue through ordinary per-node provider errors and report every node's terminal result as `Stopped`, `Running`, `Failed`, `Skipped` or `Unknown`. A member already in the requested state counts as that state. A node effect that fails or cannot be observed produces a degraded listing with the actual results and legacy exit 0. Cancellation terminates scheduling and follows the host interrupt outcome. The commands have no create, delete, reinstall or volume removal effect.
+The controller SHALL request Docker stop or start for each verified member that requires the transition and report every node's terminal result as `Stopped`, `Running`, `Failed`, `Skipped` or `Unknown`. A member already in the requested state counts as that state. Docker refusal is a failed transition. An effect with unavailable follow-up observation is unknown. After an ordinary provider failure, each further mutation requires fresh membership verification. Changed or invalid target evidence stops further effects. A partial outcome from ordinary provider errors produces a degraded listing with the observed results and legacy exit 0.
+
+When cancellation interrupts a power operation, the controller SHALL stop scheduling effects and report previously verified results. An interrupted in-flight effect is unknown. Members without a verified result or dispatched effect are skipped. The host interruption outcome is exit 130. The commands have no create, delete, reinstall or volume removal effect.
 
 When the node start requests finish, the controller SHALL poll reachability of the selected Kubernetes API with a 60-second total deadline and a two-second retry interval. If that deadline expires following successful node transitions, then start SHALL report that nodes started and the API is pending, with the shipped warning and exit 0. It SHALL give actual failed node results when there are also node failures. A refused or malformed target remains a target failure.
 
@@ -33,9 +35,10 @@ Where `tunnel.autoStart` is enabled and the target API is ready, start SHALL inv
 |---|---|---|
 | FR-068-AC-1 | On a cluster with several members, repeated stop and repeated start reach the same requested power state and yield one resulting row per member. A neighboring container receives zero operations, and live release, ingress and PVC data survive a stop/start. | Test |
 | FR-068-AC-2 | On an absent target or failed discovery, no node mutation occurs and the failure distinguishes absence from provider failure. | Test |
-| FR-068-AC-3 | If one node transition fails, the remaining valid nodes are attempted. The report identifies the actual mixed results, preserves legacy exit 0 and a retry addresses only members still needing transition. | Test |
+| FR-068-AC-3 | A Docker refusal or a failed post-transition observation retains previously verified rows and allows remaining nodes to proceed after fresh membership verification. The report distinguishes failed and unknown results, preserves legacy exit 0 and retry addresses only members still needing transition. Replaced or invalid member evidence stops further effects. | Test |
 | FR-068-AC-4 | With successful node starts and a stale current context that has a ready API, the wait still follows the selected target. Target timeout warns and exits 0 with zero tunnel calls. | Test |
 | FR-068-AC-5 | A ready target with auto-start enabled triggers the bound optional hook once. Missing credentials or a hook error leaves the cluster start result successful. With auto-start disabled, there is no hook output or invocation. | Test |
+| FR-068-AC-6 | Interruption after a verified transition and during a later effect retains the verified row, reports the in-flight row as unknown, skips later members without issuing effects and returns exit 130. | Test |
 
 ## Dependencies
 
