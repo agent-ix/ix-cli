@@ -14,3 +14,4 @@ description: "Index of artifacts in this directory."
 * [Module authoring](./authoring/index.md) - Module creation, validation, fixture and packaging requirements.
 * [Module lifecycle](./modules/index.md) - Module installation, activation and recovery requirements.
 * [Rust Host](./host/index.md) - Rust host requirements.
+* [Secrets](./secrets/index.md) - Credential resolution, stores, migration, and commands.

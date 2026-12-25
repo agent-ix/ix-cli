@@ -3,21 +3,24 @@
 
 //! Versioned source snapshots and atomic publication under an IX-owned directory (FR-073, FR-074).
 
-use std::fs::{self, File};
+use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use ix_trace_rs::implements;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::index::{encode, index_too_large};
 use crate::{
-    CatalogError, CatalogErrorCode, CatalogIndex, CatalogSource, INDEX_FILENAME, MAX_INDEX_BYTES,
+    CatalogCredentialRef, CatalogError, CatalogErrorCode, CatalogIndex, CatalogSource,
+    CatalogSourceId, INDEX_FILENAME, MAX_INDEX_BYTES, PublisherId, SourceLocation,
 };
 
-const SNAPSHOT_VERSION: u8 = 1;
+const PUBLIC_SNAPSHOT_VERSION: u8 = 1;
+const PRIVATE_SNAPSHOT_VERSION: u8 = 2;
 const MAX_SNAPSHOT_BYTES: usize = MAX_INDEX_BYTES + 16 * 1024;
 
 /// Directory reserved for marketplace snapshots by the host.
@@ -33,7 +36,7 @@ impl CatalogCache {
 
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
     pub(crate) fn read(&self, source: &CatalogSource) -> Result<Option<Snapshot>, CatalogError> {
-        let path = self.path(source);
+        let path = self.path(source.id());
         let file = match open_regular(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -41,12 +44,12 @@ impl CatalogCache {
         };
         let bytes = read_bounded(file, MAX_SNAPSHOT_BYTES).map_err(|_| cache_invalid())?;
         let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| cache_invalid())?;
-        if snapshot.version != SNAPSHOT_VERSION
+        if snapshot.version != snapshot.source.version()
             || snapshot.index.publisher() != snapshot.source.publisher()
         {
             return Err(cache_invalid());
         }
-        if snapshot.source != *source {
+        if snapshot.source != SnapshotSource::bind(source) {
             return Ok(None);
         }
         Ok(Some(snapshot))
@@ -55,12 +58,87 @@ impl CatalogCache {
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
     pub(crate) fn publish(&self, snapshot: &Snapshot) -> Result<(), CatalogError> {
         let bytes = encode(snapshot, MAX_SNAPSHOT_BYTES)?;
-        fs::create_dir_all(&self.0).map_err(|error| write_failed(&error))?;
-        publish_bytes(&self.0, &self.path(&snapshot.source), &bytes)
+        create_private_dir(&self.0)?;
+        publish_bytes(&self.0, &self.path(snapshot.source.id()), &bytes)
     }
 
-    fn path(&self, source: &CatalogSource) -> PathBuf {
-        self.0.join(format!("{}.json", source.id()))
+    fn path(&self, source: &CatalogSourceId) -> PathBuf {
+        self.0.join(format!("{source}.json"))
+    }
+}
+
+/// Creates each missing directory with owner-only access under any umask.
+///
+/// The directory can hold the credential stores, which refuse a root that others can write.
+#[implements("FR-072-AC-6")]
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), CatalogError> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|error| write_failed(&error))
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+enum SnapshotSource {
+    Registered(CatalogSource),
+    Private(PrivateSnapshotSource),
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateSnapshotSource {
+    id: CatalogSourceId,
+    publisher: PublisherId,
+    credential: Option<CatalogCredentialRef>,
+    endpoint_digest: [u8; 32],
+}
+
+impl SnapshotSource {
+    #[implements("FR-083-AC-3")]
+    fn bind(source: &CatalogSource) -> Self {
+        let SourceLocation::Private {
+            endpoint,
+            credential,
+        } = source.location()
+        else {
+            return Self::Registered(source.clone());
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"ix.marketplace.private-cache-endpoint.v1\0");
+        digest.update(endpoint.as_str().as_bytes());
+        Self::Private(PrivateSnapshotSource {
+            id: source.id().clone(),
+            publisher: source.publisher().clone(),
+            credential: credential.clone(),
+            endpoint_digest: digest.finalize().into(),
+        })
+    }
+
+    fn version(&self) -> u8 {
+        match self {
+            Self::Registered(_) => PUBLIC_SNAPSHOT_VERSION,
+            Self::Private(_) => PRIVATE_SNAPSHOT_VERSION,
+        }
+    }
+
+    fn id(&self) -> &CatalogSourceId {
+        match self {
+            Self::Registered(source) => source.id(),
+            Self::Private(source) => &source.id,
+        }
+    }
+
+    fn publisher(&self) -> &PublisherId {
+        match self {
+            Self::Registered(source) => source.publisher(),
+            Self::Private(source) => &source.publisher,
+        }
     }
 }
 
@@ -68,7 +146,7 @@ impl CatalogCache {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
     version: u8,
-    pub(crate) source: CatalogSource,
+    source: SnapshotSource,
     pub(crate) fetched_at: u64,
     #[serde(deserialize_with = "decode_snapshot_index")]
     pub(crate) index: CatalogIndex,
@@ -83,13 +161,18 @@ fn decode_snapshot_index<'de, D: Deserializer<'de>>(
 }
 
 impl Snapshot {
-    pub(crate) fn new(source: CatalogSource, fetched_at: u64, index: CatalogIndex) -> Self {
+    pub(crate) fn new(source: &CatalogSource, fetched_at: u64, index: CatalogIndex) -> Self {
+        let source = SnapshotSource::bind(source);
         Self {
-            version: SNAPSHOT_VERSION,
+            version: source.version(),
             source,
             fetched_at,
             index,
         }
+    }
+
+    pub(crate) fn source_id(&self) -> &CatalogSourceId {
+        self.source.id()
     }
 }
 

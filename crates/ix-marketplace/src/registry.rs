@@ -3,7 +3,7 @@
 
 //! Operator-owned source registrations stored separately from catalog snapshots (FR-072).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 
@@ -11,7 +11,7 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::index::encode;
-use crate::storage::{open_regular, publish_bytes, read_bounded, write_failed};
+use crate::storage::{create_private_dir, open_regular, publish_bytes, read_bounded, write_failed};
 use crate::{CatalogError, CatalogErrorCode, CatalogSource, CatalogSourceId, SourceLocation};
 
 const REGISTRY_FILENAME: &str = "sources.json";
@@ -50,7 +50,7 @@ impl CatalogSources {
                 "official catalog registrations require distribution provenance",
             ));
         }
-        fs::create_dir_all(&self.0).map_err(|error| write_failed(&error))?;
+        create_private_dir(&self.0)?;
         let _lock = self.lock()?;
         let mut registry = self.read()?;
         let search = registry

@@ -17,7 +17,7 @@ mod theme;
 pub use frame::{Completion, FrameStatus};
 pub use ix_cli_kit::streams::{DiagnosticFields, Record, Severity};
 pub use progress::{PhaseRow, PhaseSnapshot, PhaseState, ProgressLog, ProgressSession};
-pub use prompt::{Choice, Key, Prompt, PromptAnswer, PromptKind};
+pub use prompt::{Choice, Key, MaskedInput, Prompt, PromptAnswer, PromptKind};
 pub use report::{Alignment, Column, HelpPage, HelpSection, ListingRow, NamedEntry, Table};
 pub use session::TerminalSession;
 pub use terminal::LiveFrame;
