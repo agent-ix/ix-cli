@@ -76,6 +76,23 @@ impl Client {
         Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
     }
 
+    pub(super) fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub(super) fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Read one path as plain text.
+    pub(super) fn text(&self, path: &str) -> Result<String, Failure> {
+        let mut stream = TcpStream::connect(&self.address)?;
+        stream.write_all(format!("GET {}{path} HTTP/1.1\r\n\r\n", self.base).as_bytes())?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        Ok(reply)
+    }
+
     fn confirmed(&self, method: &str, path: &str, body: &Value) -> Result<Value, Failure> {
         let (status, reply) = self.send(method, path, body)?;
         if (200..300).contains(&status) {

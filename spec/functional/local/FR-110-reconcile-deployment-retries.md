@@ -54,7 +54,9 @@ is evidence of a completed restart. No annotation, or one that names an earlier
 revision or another image, is evidence of a missing restart. A later revision or
 an unreadable value is ambiguous. Restart with the observed UID and resource
 version. A first install needs no restart, because its pods start with the loaded
-image.
+image. IX records the image identity of an apply as a second opaque label on the
+revision Secret. A first revision with the present identity and no annotation is
+evidence of a completed restart.
 
 For a source build, associate the exact verified output image identities with
 the captured build inputs and invocation. Reuse the associated artifact only

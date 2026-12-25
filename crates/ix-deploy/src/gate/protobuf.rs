@@ -168,7 +168,7 @@ fn delete_options(input: &[u8]) -> Option<Value> {
 }
 
 /// Decode one supported message into its JSON form.
-pub(super) fn decode(input: &[u8]) -> Option<Value> {
+pub(crate) fn decode(input: &[u8]) -> Option<Value> {
     let (mut kind, mut content) = (None, &[][..]);
     for (number, field) in fields(input.strip_prefix(MAGIC)?)? {
         match number {

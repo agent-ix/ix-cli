@@ -96,9 +96,11 @@ assignment closes a rule. A line that starts with a Make directive, such as
 colon. A rule that opens inside a conditional branch is not certainly open after
 that branch.
 
-After a proven build, IX itself loads each named image with one
-`kind load docker-image` command per bound node that needs it, and compares the
-image identity of the Docker daemon with the identity in each node. It never
+After a proven build, IX itself saves the named images once and loads that
+archive with one `kind load image-archive` command per bound node that needs it.
+It compares the configuration digest of each image with the identity that the
+runtime of each node reports. A Docker image store can name an image by its
+manifest, so the digest comes from the saved archive when the identities differ. It never
 runs `make kind-load`. `make build` runs in the selected checkout with the bound
 Docker socket. IX refuses the release when the Makefile changed since its
 capture. A recipe that loads an image archive has no comparable identity and is

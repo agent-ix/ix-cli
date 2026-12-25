@@ -5,10 +5,12 @@
 
 mod apply;
 mod binary;
+mod gate;
 mod images;
 mod kube;
 mod live;
 mod preview;
+mod rollout;
 mod source;
 mod synthetic_helm;
 

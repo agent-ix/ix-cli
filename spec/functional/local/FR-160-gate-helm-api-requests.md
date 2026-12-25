@@ -21,9 +21,12 @@ request of that command through an endpoint that the invocation owns.
 ## Behavior
 
 Start one loopback endpoint for each Helm command. Give Helm an owner-only
-kubeconfig that names only this endpoint and a random bearer token of this
-invocation. The kubeconfig holds no credential of the real cluster. Refuse a
-request without that token. Only the endpoint uses the verified cluster client.
+kubeconfig that names only this endpoint with a random token of this invocation
+as its base path. Kubernetes clients send user credentials only to a TLS server,
+so a bearer token would not arrive. The kubeconfig holds no credential of the
+real cluster. Refuse a request without that token. Only the endpoint uses the
+verified cluster client. Keep the discovery cache of Helm in the private
+directory of the kubeconfig, which ends with the command.
 Stop the endpoint after Helm exited, before IX releases the cluster guard.
 
 Admit these reads and refuse every other read:
@@ -32,6 +35,9 @@ Admit these reads and refuse every other read:
 - One object that the release renders or that its current revision contains.
 - A list or watch in one namespace that a field selector limits to the name of
   such an object.
+- A list or watch in one namespace without a selector, for a kind that the
+  release has there. Helm 4 waits for hooks this way. Remove every object of
+  another name from the answer.
 - The revision Secrets of the selected release, by exact name or by a selector
   that names the release and Helm as the owner.
 
@@ -51,8 +57,14 @@ Admit these writes and refuse every other write:
   matches its observed terminal state.
 - Create, replace or delete revision Secrets of the selected release.
 
+Read a revision Secret and its delete options in JSON or in the protobuf form of
+a typed Kubernetes client. Refuse a protobuf message with an unknown field.
+Forward each admitted write in JSON.
+
 Refuse server-side apply. Tell a Helm version that supports it to use the
-client-side form. Refuse a Helm version other than 3 or 4 before the first
+client-side form. Helm 4 has no such option for the hooks of an uninstall. Admit
+that request only as the create of the complete rendered hook, and forward a
+create. Refuse a Helm version other than 3 or 4 before the first
 write of the plan.
 
 Add the observed UID and resource version to each forwarded update and delete,
@@ -85,6 +97,8 @@ success.
 | FR-160-AC-5 | A chart whose live render differs from the admitted render causes a refusal of the first revision Secret and no object write. A replacement of a revision Secret with other rendered objects is refused. | Test |
 | FR-160-AC-6 | Cleanup of a hook name that was observed absent forwards nothing. A successful hook with a matching policy is deleted with the UID of its create. A hook replaced by another writer survives. | Test |
 | FR-160-AC-7 | After Helm exits or is stopped, the endpoint accepts no connection and its threads ended before the cluster guard is released. | Test |
+| FR-160-AC-8 | A list and a watch of a kind without a selector return the hook of the release and no other object of the namespace. The same read for a kind or namespace without a release object is refused. | Test |
+| FR-160-AC-9 | A revision Secret in protobuf form is admitted and forwarded with equal content. A truncated message, an unknown field and another kind are refused. | Test |
 
 ## Dependencies
 

@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 
 use policy::Policy;
 pub(crate) use policy::{Admission, Operation, Verdict};
+#[cfg(test)]
+pub(crate) use protobuf::decode;
 
 use crate::DeployError;
 use crate::error::unavailable;

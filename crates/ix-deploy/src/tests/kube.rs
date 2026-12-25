@@ -208,6 +208,11 @@ impl Api {
             .collect()
     }
 
+    /// Verb and path of every request since the last call.
+    pub(super) fn take_requests(&self) -> Vec<String> {
+        std::mem::take(&mut self.state().requests)
+    }
+
     fn answer(&self, request: &ApiRequest<'_>) -> ApiReply {
         let (path, query) = request.path.split_once('?').unwrap_or((request.path, ""));
         let query = form_urlencoded::parse(query.as_bytes())
