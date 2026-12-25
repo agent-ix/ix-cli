@@ -291,7 +291,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
             .with_context("publisher", index.publisher().as_str())
             .with_context("expected_publisher", source.publisher().as_str()));
         }
-        Ok(Snapshot::new(source.clone(), now, index))
+        Ok(Snapshot::new(source, now, index))
     }
 }
 

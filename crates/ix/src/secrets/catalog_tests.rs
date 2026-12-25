@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ix_marketplace::{CatalogFetcher, CatalogSourceId, HttpsEndpoint, NativeFetcher, PublisherId};
+use ix_marketplace::{
+    CatalogCache, CatalogFetcher, CatalogSourceId, HttpsEndpoint, Marketplace, NativeFetcher,
+    PublisherId, SearchMode, SearchRequest,
+};
 use ix_secrets::{AgeStores, BackendMode, SecretValue, Session, SystemKeyring};
 use ix_trace_rs::trace;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -170,12 +173,34 @@ fn stored_authorization_stays_on_the_registered_tls_request() -> io::Result<()> 
     let lookup = CatalogCredentials::new(&fixture.roots);
     assert!(lookup.session.set(Ok((root, session))).is_ok());
     let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
-    let (result, request) = fixture.exchange("200 OK\r\n", INDEX, || native.fetch(&source))?;
-    assert_eq!(result.expect("approved private read"), INDEX);
+    let cache_dir = fixture.roots.cache().join("marketplace");
+    let cache = CatalogCache::new(&cache_dir);
+    let live =
+        Marketplace::try_new([source.clone()], cache.clone(), native).expect("private marketplace");
+    let (result, request) = fixture.exchange("200 OK\r\n", INDEX, || {
+        live.search(SearchRequest {
+            query: None,
+            source: Some(source.id()),
+            mode: SearchMode::Refresh,
+            now: 1,
+        })
+    })?;
+    let report = result.expect("approved private read");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(
+        report.rows.first().map(|row| row.publisher.as_str()),
+        Some("alpha")
+    );
     assert_authentication(&request);
+    let snapshot = std::fs::read_to_string(cache_dir.join("fixture.json"))?;
+    assert!(!snapshot.contains(TOKEN));
+    assert!(!snapshot.contains(endpoint.as_str()));
+    assert!(snapshot.contains(reference.as_str()));
+    verify_offline_cache(&fixture, &source, cache)?;
 
     let location = fixture.endpoint("/other");
     let redirect = format!("302 Found\r\nLocation: {}\r\n", location.as_str());
+    let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
     let (result, request) = fixture.exchange(&redirect, b"", || native.fetch(&source))?;
     assert_eq!(
         result.expect_err("no redirect").code(),
@@ -194,6 +219,58 @@ fn stored_authorization_stays_on_the_registered_tls_request() -> io::Result<()> 
             .code(),
         CatalogErrorCode::CredentialUnavailable
     );
+    fixture.assert_no_request();
+    Ok(())
+}
+
+fn verify_offline_cache(
+    fixture: &Fixture,
+    source: &CatalogSource,
+    cache: CatalogCache,
+) -> io::Result<()> {
+    let lookup = CatalogCredentials::new(&fixture.roots);
+    let changed = match source.location() {
+        SourceLocation::Private {
+            credential: Some(credential),
+            ..
+        } => private(
+            source.id().as_str(),
+            source.publisher().as_str(),
+            fixture.endpoint("/changed"),
+            credential.clone(),
+        ),
+        _ => return Err(io::Error::other("expected private fixture registration")),
+    };
+    let request = SearchRequest {
+        query: None,
+        source: Some(source.id()),
+        mode: SearchMode::Offline,
+        now: 2,
+    };
+    let offline = Marketplace::try_new(
+        [source.clone()],
+        cache.clone(),
+        NativeFetcher::new().with_credentials(&lookup),
+    )
+    .expect("cached source");
+    let report = offline.search(request).expect("offline read");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert_eq!(
+        report.rows.first().map(|row| row.publisher.as_str()),
+        Some("alpha")
+    );
+    let mismatch = Marketplace::try_new(
+        [changed],
+        cache,
+        NativeFetcher::new().with_credentials(&lookup),
+    )
+    .expect("changed source");
+    let report = mismatch.search(request).expect("offline miss report");
+    assert_eq!(
+        report.failures.first().map(|failure| failure.error.code()),
+        Some(CatalogErrorCode::OfflineCacheMiss)
+    );
+    assert!(lookup.session.get().is_none());
     fixture.assert_no_request();
     Ok(())
 }

@@ -77,6 +77,8 @@ The host revalidates each authorization request against the current user registr
 
 The address prevents source changes from reusing old tokens without operator provisioning. Keeping a stable address for an identical tuple permits re-registration to recover the previous credential. An operator can remove the value with `ix secrets rm <namespace/key>` while the binding is registered. The transport consumes the token only after the host verifies the complete tuple and obtains the matching value. Supported HTTPS reads refuse all redirects and keep authorization inside the transport adapter.
 
+Private catalog snapshots bind the registered source ID, publisher, credential reference and a digest of the canonical HTTPS locator without storing the locator. An older snapshot containing a private locator is a cache miss. The existing public snapshot format remains readable.
+
 ### Verification
 
 Use traced public API tests with counting and fault-injecting port implementations, temp directories, synthetic credentials and a process/network recorder. Validate the checked-in public npm fixture and an isolated multi-namespace fixture through the real age adapter. Assert source bytes, permissions, publication state, reference boundaries and unchanged records after injected failures. Exercise the keyring mapping in provisioned per-platform test stores using the pinned npm binding in both directions. Drive PTY input, assembled routes, and the two-output-stream contract through the native binary. Tests use no real user keyring, private catalog, installed downstream CLI, or live secret.
