@@ -18,9 +18,9 @@ use ix_discovery::{
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher,
-    CatalogSource, CatalogSourceId, ContributionOffer, ContributionSearchReport, InstallScope,
-    LocalCatalogPath, Marketplace, MetadataOrigin, PublisherId, SearchMode, SearchRequest,
-    SourceLocation, TargetPlatform,
+    CatalogSource, CatalogSourceId, ContributionKind, ContributionOffer, ContributionSearchReport,
+    InstallScope, LocalCatalogPath, Marketplace, MetadataOrigin, PublisherId, SearchMode,
+    SearchRequest, SourceLocation, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use tempfile::tempdir;
@@ -251,7 +251,7 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
             (
                 offer.source.as_str(),
                 offer.contribution.module.to_string(),
-                offer.contribution.key.name.as_str(),
+                offer.contribution.name.as_str(),
                 offer.version.to_string(),
                 offer.origin,
             )
@@ -422,8 +422,7 @@ fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
     wrong_source.artifact.source = CatalogSourceId::try_new("another").unwrap();
     check_refusal(&wrong_source, DiscoveryErrorCode::ActivationMismatch);
     let mut wrong_contribution = provider.clone();
-    wrong_contribution.offer.contribution.key.name =
-        ix_marketplace::ContributionName::try_new("another").unwrap();
+    wrong_contribution.offer.contribution.name = "another".to_owned();
     check_refusal(&wrong_contribution, DiscoveryErrorCode::ActivationMismatch);
 }
 
@@ -581,6 +580,21 @@ fn a_source_or_text_filter_cannot_hide_a_short_name_collision() {
         DiscoveryErrorCode::Ambiguous
     );
     let elements = marketplace.search_elements(request).unwrap();
+    assert_ne!(elements.offers(), []);
+    for (report, kind) in [
+        (&complete, ContributionKind::Server),
+        (&elements, ContributionKind::Element),
+    ] {
+        assert_eq!(report.kind(), kind);
+        let offered = |offer: &ContributionOffer| offer.contribution.kind;
+        assert!(
+            report
+                .offers()
+                .iter()
+                .map(offered)
+                .all(|offer| kind == offer.into())
+        );
+    }
     assert_eq!(
         select_discovered(charts, &elements, selector)
             .unwrap_err()

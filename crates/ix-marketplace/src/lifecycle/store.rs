@@ -93,12 +93,14 @@ pub(super) struct Store {
     scope: InstallScope,
 }
 
+/// Directory that holds every lifecycle record of one state root.
+pub(super) fn lifecycle_directory(state_root: &Path) -> PathBuf {
+    state_root.join("module-lifecycle").join("v1")
+}
+
 impl Store {
     pub(super) fn new(scope: InstallScope) -> Result<Self> {
-        Self::new_at(
-            scope.state_root().join("module-lifecycle").join("v1"),
-            scope,
-        )
+        Self::new_at(lifecycle_directory(scope.state_root()), scope)
     }
 
     fn new_at(root: PathBuf, scope: InstallScope) -> Result<Self> {
@@ -661,6 +663,20 @@ impl Store {
     }
 }
 
+/// Whether only the owner may access a record.
+#[cfg(unix)]
+#[expect(clippy::verbose_bit_mask, reason = "the mask names permission bits")]
+pub(super) fn owner_only(path: &Path) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = path.symlink_metadata().map_err(|_| storage())?;
+    Ok(metadata.permissions().mode() & 0o077 == 0)
+}
+
+#[cfg(not(unix))]
+pub(super) fn owner_only(_path: &Path) -> Result<bool> {
+    Err(storage())
+}
+
 fn children(directory: &Path) -> Result<Vec<PathBuf>> {
     let reader = match fs::read_dir(directory) {
         Ok(reader) => reader,
@@ -687,7 +703,7 @@ fn uncertain() -> LifecycleError {
     )
 }
 
-fn ensure_dir(directory: &Path) -> Result<()> {
+pub(super) fn ensure_dir(directory: &Path) -> Result<()> {
     match directory.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -710,7 +726,7 @@ fn ensure_dir(directory: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn open_read(path: &Path) -> io::Result<File> {
+pub(super) fn open_read(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
     let file = File::from(open(
         path,
@@ -725,7 +741,7 @@ fn open_read(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn open_read(_path: &Path) -> io::Result<File> {
+pub(super) fn open_read(_path: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -746,13 +762,13 @@ fn open_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn exclusive(path: &Path) -> Result<File> {
+pub(super) fn exclusive(path: &Path) -> Result<File> {
     let file = open_lock(path)?;
     file.lock().map_err(|_| storage())?;
     Ok(file)
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let file = match open_read(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -785,7 +801,7 @@ fn replace(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(super) fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     replace(path, value)?;
     sync_dir(path.parent().ok_or_else(storage)?)
 }

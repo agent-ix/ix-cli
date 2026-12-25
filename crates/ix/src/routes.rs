@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::builder::{OsStringValueParser, PossibleValuesParser};
-use clap::{Arg, ArgAction, Command, value_parser};
+use clap::{Arg, ArgAction, ArgGroup, Command, value_parser};
 use clap_complete::Shell;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
@@ -66,7 +66,32 @@ pub(crate) fn command() -> Command {
         module(),
         leaf("modules", "List installed modules")
             .args([flag("project").global(true), flag("json").global(true)])
-            .subcommand(leaf("repair", "Recover the selected module scope")),
+            .subcommands([
+                leaf(
+                    "authority",
+                    "List module trust decisions and operation grants",
+                ),
+                leaf("grant", "Permit one operation to an active module command").args([
+                    required("module", "PUBLISHER/NAME"),
+                    required("command", "COMMAND").num_args(1..),
+                    option("operation").required(true),
+                    option("audience").required(true),
+                    option("secret"),
+                ]),
+                leaf("repair", "Recover the selected module scope"),
+                leaf("revoke", "Withdraw module trust or one operation grant")
+                    .args([
+                        option("source"),
+                        option("publisher"),
+                        option("artifact"),
+                        option("grant"),
+                    ])
+                    .group(
+                        ArgGroup::new("selection")
+                            .args(["source", "publisher", "artifact", "grant"])
+                            .required(true),
+                    ),
+            ]),
         lifecycle_mutation("rollback", "Activate selected retained module receipts")
             .arg(receipt_ids()),
         secrets(),
@@ -549,7 +574,10 @@ mod tests {
                 "module package",
                 "module test",
                 "module validate",
+                "modules authority",
+                "modules grant",
                 "modules repair",
+                "modules revoke",
                 "rollback",
                 "search",
                 "secrets age import",

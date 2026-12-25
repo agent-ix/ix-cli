@@ -3,26 +3,14 @@
 
 //! Projection of the canonical module manifest onto catalog release metadata.
 
-use ix_module::manifest::{self, ModuleManifest};
+use ix_module::manifest::ModuleManifest;
 use ix_trace_rs::implements;
 
 use crate::index::index_invalid;
 use crate::release::canonicalize_contributions;
 use crate::{
     CatalogError, ContributionDeclaration, ContributionKey, ContributionKind, ContributionName,
-    ContributionRef, ModuleId, ModuleName, PublisherId,
 };
-
-impl TryFrom<&manifest::ModuleId> for ModuleId {
-    type Error = CatalogError;
-
-    fn try_from(id: &manifest::ModuleId) -> Result<Self, Self::Error> {
-        Ok(Self {
-            publisher: PublisherId::try_new(id.publisher())?,
-            name: ModuleName::try_new(id.name())?,
-        })
-    }
-}
 
 /// Returns the contributions of a manifest in the catalog's canonical order.
 ///
@@ -68,7 +56,7 @@ pub fn manifest_contributions(
         .map(|(kind, name, members)| {
             Ok(ContributionDeclaration {
                 key: key(kind, name)?,
-                members: members.iter().map(member).collect::<Result<_, _>>()?,
+                members: members.to_vec(),
             })
         })
         .collect::<Result<Vec<_>, CatalogError>>()?;
@@ -84,19 +72,6 @@ fn key(kind: ContributionKind, name: &str) -> Result<ContributionKey, CatalogErr
     Ok(ContributionKey {
         kind,
         name: ContributionName::try_new(name)?,
-    })
-}
-
-fn member(member: &manifest::ContributionRef) -> Result<ContributionRef, CatalogError> {
-    let kind = match member.kind {
-        manifest::ContributionKind::Command => ContributionKind::Command,
-        manifest::ContributionKind::Server => ContributionKind::Server,
-        manifest::ContributionKind::Element => ContributionKind::Element,
-        manifest::ContributionKind::Profile => ContributionKind::Profile,
-    };
-    Ok(ContributionRef {
-        module: (&member.module).try_into()?,
-        key: key(kind, &member.name)?,
     })
 }
 
@@ -147,8 +122,7 @@ mod tests {
             root = "abc"
             routes = [{ path = [], help = "Abc", executable = { entrypoint = "bin/zed", mode = "structured" } }]
         "#;
-        let own = json!({"publisher": "acme", "name": "tools"});
-        let member = |module: &serde_json::Value, kind: &str, name: &str| json!({"module": module, "key": {"kind": kind, "name": name}});
+        let member = |module: &str, kind: &str, name: &str| json!({"module": module, "kind": kind, "name": name});
         assert_eq!(
             serde_json::to_value(manifest_contributions(&manifest(source)).unwrap()).unwrap(),
             json!([
@@ -157,18 +131,18 @@ mod tests {
                 {"key": {"kind": "server", "name": "api"}, "members": []},
                 {"key": {"kind": "element", "name": "starter"}, "members": []},
                 {"key": {"kind": "profile", "name": "dev"}, "members": [
-                    member(&own, "element", "starter"),
-                    member(&json!({"publisher": "other", "name": "extra"}), "server", "api"),
+                    member("acme/tools", "element", "starter"),
+                    member("other/extra", "server", "api"),
                 ]},
                 {"key": {"kind": "bundle", "name": "all"}, "members": [
-                    member(&own, "command", "zed"),
-                    member(&own, "profile", "dev"),
+                    member("acme/tools", "command", "zed"),
+                    member("acme/tools", "profile", "dev"),
                 ]},
             ])
         );
     }
 
-    #[trace("FR-136-AC-4")]
+    #[trace("FR-061-AC-5", "FR-136-AC-4")]
     #[test]
     fn a_manifest_without_a_representable_contribution_is_refused() {
         let long = format!(

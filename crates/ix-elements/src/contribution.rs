@@ -8,10 +8,7 @@ use std::path::PathBuf;
 use ix_marketplace::lifecycle::{
     Admission, ArtifactPin, ContributionBinding, Installer, LifecycleCode, LifecycleError,
 };
-use ix_marketplace::{
-    ContributionKey, ContributionKind, ContributionName, ContributionRef, ModuleId, ModuleName,
-    PublisherId,
-};
+use ix_marketplace::{ContributionKey, ContributionKind, ContributionName, ModuleId};
 use ix_module::manifest::{ElementContribution, MANIFEST_FILE, ModuleManifest};
 use ix_trace_rs::implements;
 
@@ -19,23 +16,26 @@ use crate::files;
 use crate::scaffold::{Stage, Template};
 use crate::{ContributionError, ElementError, ElementErrorCode, Project, Tools};
 
+/// One element of a qualified module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElementSelector {
+    /// The module that declares the element.
+    pub module: ModuleId,
+    /// The declared element name.
+    pub element: ContributionName,
+}
+
 /// Reads a `<publisher>/<module>:<element>` selector.
 ///
 /// # Errors
 /// Returns `element_name_invalid` for other text.
-pub fn element_selector(selector: &str) -> Result<ContributionRef, ElementError> {
+pub fn element_selector(selector: &str) -> Result<ElementSelector, ElementError> {
     let parse = || {
         let (module, element) = selector.split_once(':')?;
         let (publisher, name) = module.split_once('/')?;
-        Some(ContributionRef {
-            module: ModuleId {
-                publisher: PublisherId::try_new(publisher).ok()?,
-                name: ModuleName::try_new(name).ok()?,
-            },
-            key: ContributionKey {
-                kind: ContributionKind::Element,
-                name: ContributionName::try_new(element).ok()?,
-            },
+        Some(ElementSelector {
+            module: ModuleId::try_new(publisher, name).ok()?,
+            element: ContributionName::try_new(element).ok()?,
         })
     };
     parse().ok_or_else(|| {
@@ -63,12 +63,16 @@ impl SelectedContribution {
     #[implements("FR-146-AC-4")]
     pub fn select<A: Admission>(
         installer: &Installer<'_, A>,
-        selector: &ContributionRef,
+        selector: &ElementSelector,
     ) -> Result<Self, LifecycleError> {
-        let binding = installer.select(&selector.module, &selector.key)?;
+        let key = ContributionKey {
+            kind: ContributionKind::Element,
+            name: selector.element.clone(),
+        };
+        let binding = installer.select(&selector.module, &key)?;
         let (element, _pin) = installer
             .authorize(&binding)?
-            .start(|pin| declared(pin, &selector.key.name))?;
+            .start(|pin| declared(pin, &selector.element))?;
         Ok(Self { binding, element })
     }
 

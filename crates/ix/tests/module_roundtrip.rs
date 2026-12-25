@@ -32,9 +32,9 @@ use ix_marketplace::lifecycle::{
     LifecycleError, LocalArtifacts, TrustId, Uninterrupted,
 };
 use ix_marketplace::{
-    ArtifactIdentity, CatalogCache, CatalogSource, CatalogSources, ContributionKind,
-    ContributionName, InstallScope, Marketplace, ModuleName, ModuleRequest, NativeFetcher,
-    ResolutionLock, ResolutionRequest, SearchMode, TargetPlatform, manifest_contributions,
+    ArtifactIdentity, CatalogCache, CatalogSource, CatalogSources, ContributionKind, InstallScope,
+    Marketplace, ModuleName, ModuleRequest, NativeFetcher, ResolutionLock, ResolutionRequest,
+    SearchMode, TargetPlatform, manifest_contributions,
 };
 use ix_module::manifest::{self, AdmittedModule, CommandRoute, ModuleManifest, admit_artifact};
 use ix_module::protocol::{BrokerFailure, Operation, PROTOCOL_VERSION, TerminalReport};
@@ -103,6 +103,18 @@ impl Authority for Trust {
 impl AuthorityRead for Trust {
     fn authorization(&self, _request: ArtifactRequest<'_>) -> Result<TrustId, LifecycleError> {
         Ok(TrustId(1))
+    }
+
+    fn grant(
+        &self,
+        _binding: &ContributionBinding,
+        _command: &[String],
+        _operation: &Operation,
+    ) -> Result<OperationGrant, LifecycleError> {
+        Err(LifecycleError::new(
+            LifecycleCode::CapabilityDenied,
+            "The synthetic operator granted no operation.",
+        ))
     }
 }
 
@@ -204,7 +216,7 @@ impl Consumer {
         inspect: impl FnOnce(&Installer<'_, ContractAdmission>, Result<(), LifecycleError>) -> T,
     ) -> T {
         let artifacts = LocalArtifacts::new(&self.sources);
-        let reservations: BTreeSet<ContributionName> = BTreeSet::new();
+        let reservations: BTreeSet<String> = BTreeSet::new();
         let installer = Installer::new(
             self.scope(),
             &artifacts,

@@ -7,12 +7,15 @@ use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use ix_module::manifest::ManifestErrorCode;
+use ix_module::protocol::Operation;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
+use crate::execution::OperationGrant;
 use crate::{
     ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
-    ContributionName, InstallScope, ModuleId,
+    InstallScope, ModuleId,
 };
 
 macro_rules! lifecycle_codes {
@@ -98,18 +101,24 @@ pub enum LifecycleCause {
     DependencyInactive,
     /// Admitted declarations differ from the exact lock or retained manifest.
     LockMismatch,
+    /// The manifest declares another version than the resolved identity.
+    VersionMismatch,
+    /// Canonical module admission refused the manifest.
+    Manifest(ManifestErrorCode),
 }
 
 impl LifecycleCause {
     /// Returns the machine-readable spelling.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ReservedRoute => "reserved_route",
             Self::RouteConflict => "route_conflict",
             Self::ModuleConflict => "module_conflict",
             Self::DependencyInactive => "dependency_inactive",
             Self::LockMismatch => "lock_mismatch",
+            Self::VersionMismatch => "version_mismatch",
+            Self::Manifest(code) => code.as_str(),
         }
     }
 }
@@ -316,16 +325,16 @@ pub trait AuthorityRead {
     /// Denies untrusted or unavailable authority.
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId>;
 
-    /// Checks an operation grant against the entire selected binding before broker work.
+    /// Finds the current grant for one operation on the exact command path.
     ///
     /// # Errors
     /// Denies a missing, stale or mismatched grant.
-    fn broker(&self, _binding: &ContributionBinding, _grant: &str, _operation: &str) -> Result<()> {
-        Err(LifecycleError::new(
-            LifecycleCode::CapabilityDenied,
-            "The operation has no matching grant.",
-        ))
-    }
+    fn grant(
+        &self,
+        binding: &ContributionBinding,
+        command: &[String],
+        operation: &Operation,
+    ) -> Result<OperationGrant>;
 }
 
 /// Static host-owned inputs to canonical admission.
@@ -333,7 +342,7 @@ pub struct AdmissionContext<'a> {
     /// Candidate installation scope.
     pub scope: &'a InstallScope,
     /// Reserved host command roots.
-    pub reserved_roots: &'a BTreeSet<ContributionName>,
+    pub reserved_roots: &'a BTreeSet<String>,
 }
 
 /// Result returned by the host's canonical static admission adapter.

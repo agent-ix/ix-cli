@@ -1533,6 +1533,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "clap_complete",
+ "clap_lex",
  "flate2",
  "getrandom 0.4.4",
  "hex",

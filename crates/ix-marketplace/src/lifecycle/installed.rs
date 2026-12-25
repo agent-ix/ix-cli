@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Command dispatch authority derived from installed receipts.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::rc::Rc;
+
+use ix_module::manifest::{AdmittedModule, CommandRoute, ModuleManifest};
+use ix_module::protocol::{BrokerFailure, Operation};
+use ix_trace_rs::implements;
+
+use super::admission::CanonicalAdmission;
+use super::artifact::{ArtifactLimits, LocalArtifacts};
+use super::authority::AuthorityStore;
+use super::engine::{ActiveModule, ArtifactPin, Installer};
+use super::inputs::{ModuleSecrets, require_inputs};
+use super::model::{ContributionBinding, LifecycleCode, LifecycleError, Result};
+use crate::execution::{
+    ExecutionError, ModuleRegistry, OperationGrant, RetainedArtifact, RouteAuthority,
+};
+use crate::{ContributionKind, InstallScope};
+
+const NO_ARTIFACTS: LocalArtifacts<'static> = LocalArtifacts::new(&[]);
+
+/// Host-owned inputs that revalidate installed modules at every start.
+pub struct ModuleHost {
+    /// Operator authority of the selected state root.
+    pub authority: AuthorityStore,
+    /// Canonical admission for the running host.
+    pub admission: CanonicalAdmission,
+    /// Command roots owned by the host.
+    pub reserved_roots: BTreeSet<String>,
+    /// Bounds applied when retained content is verified.
+    pub limits: ArtifactLimits,
+    /// Presence of declared secrets in each scope.
+    pub secrets: Box<dyn ModuleSecrets>,
+}
+
+impl ModuleHost {
+    fn installer(&self, scope: &InstallScope) -> Result<Installer<'_, CanonicalAdmission>> {
+        Installer::new(
+            scope.clone(),
+            &NO_ARTIFACTS,
+            &self.authority,
+            Some(&self.admission),
+            &self.reserved_roots,
+            self.limits,
+        )
+    }
+}
+
+/// Command roots of every active receipt in the selected scopes.
+#[derive(Default)]
+pub struct InstalledModules {
+    modules: Vec<InstalledModule>,
+    ineligible: Vec<(String, BrokerFailure)>,
+    unavailable: Option<BrokerFailure>,
+}
+
+struct InstalledModule {
+    admitted: AdmittedModule,
+    routes: Vec<InstalledRoute>,
+}
+
+impl InstalledModules {
+    /// Composes the selected scopes without starting a process.
+    ///
+    /// One unreadable scope makes every module unavailable, because it could own
+    /// a root that another scope also declares.
+    #[must_use]
+    #[implements("FR-131-AC-2", "FR-131-AC-3", "FR-131-AC-4")]
+    pub fn compose(host: ModuleHost, scopes: &[InstallScope]) -> Self {
+        let host = Rc::new(host);
+        let mut installed = Self::default();
+        for scope in scopes {
+            match host
+                .installer(scope)
+                .and_then(|installer| installer.active_modules())
+            {
+                Ok(modules) => {
+                    for module in modules {
+                        installed.add(&host, scope, module);
+                    }
+                }
+                Err(error) => return Self::unavailable(denial(error.code())),
+            }
+        }
+        installed
+    }
+
+    /// Records that no module can be selected.
+    #[must_use]
+    pub fn unavailable(reason: BrokerFailure) -> Self {
+        Self {
+            unavailable: Some(reason),
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, host: &Rc<ModuleHost>, scope: &InstallScope, module: ActiveModule) {
+        let roots = module
+            .contributions
+            .iter()
+            .filter(|key| key.kind == ContributionKind::Command);
+        let admitted = module.content.and_then(|content| {
+            host.admission
+                .module(&host.reserved_roots, &module.artifact, &content)
+                .map_err(|error| error.code())
+        });
+        match admitted {
+            Ok(admitted) => {
+                let manifest = Rc::new(admitted.manifest().clone());
+                let routes = roots
+                    .map(|key| InstalledRoute {
+                        host: Rc::clone(host),
+                        manifest: Rc::clone(&manifest),
+                        binding: ContributionBinding {
+                            scope: scope.clone(),
+                            module: module.artifact.module.clone(),
+                            receipt: module.receipt,
+                            activation: module.activation,
+                            contribution: key.clone(),
+                        },
+                    })
+                    .collect();
+                self.modules.push(InstalledModule { admitted, routes });
+            }
+            Err(code) => self
+                .ineligible
+                .extend(roots.map(|key| (key.name.as_str().to_owned(), denial(code)))),
+        }
+    }
+
+    /// Registers every command root with its bound authority.
+    ///
+    /// # Errors
+    /// Returns a conflict if two selected scopes or the host own one root.
+    #[implements("FR-131-AC-1")]
+    pub fn register<'a>(
+        &'a self,
+        registry: &mut ModuleRegistry<'a>,
+    ) -> std::result::Result<(), ExecutionError> {
+        for module in &self.modules {
+            for route in &module.routes {
+                registry.register(
+                    &module.admitted,
+                    route.binding.contribution.name.as_str(),
+                    route,
+                )?;
+            }
+        }
+        for (root, reason) in &self.ineligible {
+            // A newer host may own a root that an older receipt declares.
+            if !registry.reserved_roots().contains(root) {
+                registry.register_ineligible(root, *reason)?;
+            }
+        }
+        if let Some(reason) = self.unavailable {
+            registry.mark_unavailable(reason);
+        }
+        Ok(())
+    }
+}
+
+struct InstalledRoute {
+    host: Rc<ModuleHost>,
+    manifest: Rc<ModuleManifest>,
+    binding: ContributionBinding,
+}
+
+impl RouteAuthority for InstalledRoute {
+    #[implements("FR-064-AC-5", "FR-131-AC-1", "FR-132-AC-1", "FR-132-AC-2")]
+    fn launch(
+        &self,
+        route: &CommandRoute,
+        start: &mut dyn FnMut(&Path),
+    ) -> std::result::Result<Box<dyn RetainedArtifact>, BrokerFailure> {
+        let installer = self.host.installer(&self.binding.scope).map_err(refused)?;
+        let lease = installer.authorize(&self.binding).map_err(refused)?;
+        require_inputs(
+            &self.binding.scope,
+            &self.manifest,
+            route,
+            self.host.secrets.as_ref(),
+        )?;
+        let ((), pin) = lease
+            .start(|pin| {
+                start(pin.content());
+                Ok(())
+            })
+            .map_err(refused)?;
+        Ok(Box::new(pin))
+    }
+
+    #[implements("FR-064-AC-4", "FR-064-AC-6", "FR-131-AC-1")]
+    fn operate(
+        &self,
+        command_path: &[String],
+        operation: &Operation,
+        start: &mut dyn FnMut(&OperationGrant),
+    ) -> std::result::Result<(), BrokerFailure> {
+        let installer = self.host.installer(&self.binding.scope).map_err(refused)?;
+        let (lease, grant) = installer
+            .authorize_broker(&self.binding, command_path, operation)
+            .map_err(refused)?;
+        lease
+            .start(|_| {
+                start(&grant);
+                Ok(())
+            })
+            .map(|_| ())
+            .map_err(refused)
+    }
+}
+
+impl RetainedArtifact for ArtifactPin {}
+
+#[expect(clippy::needless_pass_by_value, reason = "used as an error adapter")]
+fn refused(error: LifecycleError) -> BrokerFailure {
+    denial(error.code())
+}
+
+const fn denial(code: LifecycleCode) -> BrokerFailure {
+    match code {
+        LifecycleCode::TrustDenied => BrokerFailure::TrustDenied,
+        LifecycleCode::ModuleInactive => BrokerFailure::ModuleInactive,
+        LifecycleCode::ActivationStale | LifecycleCode::ReceiptMissing => {
+            BrokerFailure::ActivationStale
+        }
+        LifecycleCode::ArtifactMismatch => BrokerFailure::ArtifactMismatch,
+        LifecycleCode::CapabilityDenied => BrokerFailure::CapabilityDenied,
+        LifecycleCode::PublicationUncertain => BrokerFailure::PublicationUncertain,
+        LifecycleCode::StorageUnavailable => BrokerFailure::StorageUnavailable,
+        _ => BrokerFailure::StateInvalid,
+    }
+}

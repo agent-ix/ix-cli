@@ -13,9 +13,8 @@ use ix_discovery::{
     DeployableRole, DeploymentMetadata, DiscoveryError, GhcrOrganization, pin_active_server,
 };
 use ix_marketplace::{
-    ArtifactDigest, ArtifactIdentity, CatalogError, CatalogSourceId, ContributionKey,
-    ContributionKind, ContributionName, ContributionOffer, ContributionRef, InstallScope,
-    MetadataOrigin, ModuleId, ModuleName, PublisherId, TargetPlatform,
+    ArtifactDigest, ArtifactIdentity, CatalogError, CatalogSourceId, ContributionOffer,
+    ContributionRef, InstallScope, MetadataOrigin, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use tempfile::TempDir;
@@ -540,16 +539,9 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
     let path = root.path().join("server.tgz");
     write(&path, &bytes)?;
     let digest = sha256(&bytes)?;
-    let contribution = ContributionRef {
-        module: ModuleId {
-            publisher: PublisherId::try_new("fixture")?,
-            name: ModuleName::try_new("module")?,
-        },
-        key: ContributionKey {
-            kind: ContributionKind::Server,
-            name: ContributionName::try_new("server")?,
-        },
-    };
+    let contribution: ContributionRef = serde_json::from_value(serde_json::json!({
+        "module": "fixture/module", "kind": "server", "name": "server",
+    }))?;
     let offer = ContributionOffer {
         source: CatalogSourceId::try_new("primary")?,
         contribution: contribution.clone(),

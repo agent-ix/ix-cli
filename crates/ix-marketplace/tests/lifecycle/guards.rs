@@ -23,7 +23,7 @@ use tar::EntryType;
 
 use super::boundaries::{declaration, outside_lifecycle};
 use super::fixture::{
-    ENTRYPOINT, Fixture, FixtureAdmission, Manifest, Package, add, files, receipt_action,
+    ENTRYPOINT, Fixture, FixtureAdmission, Manifest, Package, add, files, operation, receipt_action,
 };
 use super::review_regressions::Recording;
 
@@ -341,9 +341,7 @@ fn a_user_route_blocks_projects_and_independent_projects_may_share_one() {
 #[trace("FR-062-AC-11")]
 fn activation_refusals_name_their_cause_and_preserve_the_active_set() {
     let mut fixture = Fixture::new();
-    fixture
-        .reservations
-        .insert(serde_json::from_value(json!("modules")).unwrap());
+    fixture.reservations.insert("modules".to_owned());
     let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
     let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
     let rival = fixture.publish("rival", "1.0.0", Manifest::command("tool"));
@@ -450,21 +448,25 @@ fn bound(
         .unwrap()
         .into_iter()
         .find(|binding| {
-            binding.module.name.as_str() == module && binding.contribution.name.as_str() == name
+            binding.module.name() == module && binding.contribution.name.as_str() == name
         })
         .unwrap()
+}
+
+/// The path of a command whose only route is its root.
+fn path(binding: &ContributionBinding) -> Vec<String> {
+    vec![binding.contribution.name.as_str().to_owned()]
 }
 
 /// Requests one operation and counts the lookups that authority lets through.
 fn request(
     installer: &Installer<'_, FixtureAdmission>,
     binding: &ContributionBinding,
-    grant: &str,
     lookups: &Cell<usize>,
 ) -> Result<(), LifecycleCode> {
     installer
-        .authorize_broker(binding, grant, "read")
-        .and_then(|lease| {
+        .authorize_broker(binding, &path(binding), &operation("read"))
+        .and_then(|(lease, _)| {
             lease.start(|_| {
                 lookups.set(lookups.get() + 1);
                 Ok(())
@@ -504,7 +506,7 @@ fn replacing_a_module_switches_every_binding_and_invalidates_its_grants() {
         ("other", &unaffected),
     ] {
         fixture.trust.grant(grant, binding, "read");
-        assert_eq!(request(&installer, binding, grant, &lookups), Ok(()));
+        assert_eq!(request(&installer, binding, &lookups), Ok(()));
     }
     assert_eq!(lookups.get(), 3);
 
@@ -513,23 +515,27 @@ fn replacing_a_module_switches_every_binding_and_invalidates_its_grants() {
     assert_eq!(alpha.activation, beta.activation);
     assert_eq!(alpha.activation, template.activation);
     assert_ne!(alpha.activation, old_alpha.activation);
+    for (binding, code) in [
+        (&old_alpha, LifecycleCode::ActivationStale),
+        (&old_beta, LifecycleCode::ActivationStale),
+        (&alpha, LifecycleCode::CapabilityDenied),
+        (&beta, LifecycleCode::CapabilityDenied),
+    ] {
+        assert_eq!(request(&installer, binding, &lookups), Err(code));
+    }
     fixture.trust.grant("alpha", &alpha, "read");
     fixture.trust.grant("template", &template, "read");
-    for (binding, grant, code) in [
-        (&old_alpha, "old-alpha", LifecycleCode::ActivationStale),
-        (&old_beta, "old-beta", LifecycleCode::ActivationStale),
-        (&alpha, "old-alpha", LifecycleCode::CapabilityDenied),
-        (&beta, "old-beta", LifecycleCode::CapabilityDenied),
-        (&beta, "alpha", LifecycleCode::CapabilityDenied),
-        (&template, "template", LifecycleCode::CapabilityDenied),
-    ] {
-        assert_eq!(request(&installer, binding, grant, &lookups), Err(code));
+    for binding in [&beta, &template] {
+        assert_eq!(
+            request(&installer, binding, &lookups),
+            Err(LifecycleCode::CapabilityDenied)
+        );
     }
     assert_eq!(lookups.get(), 3);
-    assert_eq!(request(&installer, &alpha, "alpha", &lookups), Ok(()));
+    assert_eq!(request(&installer, &alpha, &lookups), Ok(()));
 
     assert_eq!(bound(&installer, "other", "other"), unaffected);
-    assert_eq!(request(&installer, &unaffected, "other", &lookups), Ok(()));
+    assert_eq!(request(&installer, &unaffected, &lookups), Ok(()));
     assert_eq!(lookups.get(), 5);
 }
 
@@ -543,23 +549,22 @@ fn revoking_one_grant_denies_the_next_request_and_keeps_the_artifact_eligible() 
     fixture.trust.grant("session", &binding, "read");
     assert_eq!(
         installer
-            .authorize_broker(&binding, "session", "write")
+            .authorize_broker(&binding, &path(&binding), &operation("write"))
             .err()
             .unwrap()
             .code(),
         LifecycleCode::CapabilityDenied
     );
-    let (content, pin) = installer
-        .authorize_broker(&binding, "session", "read")
-        .unwrap()
-        .start(|pin| Ok(pin.content().to_owned()))
+    let (lease, _) = installer
+        .authorize_broker(&binding, &path(&binding), &operation("read"))
         .unwrap();
+    let (content, pin) = lease.start(|pin| Ok(pin.content().to_owned())).unwrap();
 
     // The started operation still holds its artifact pin while the grant is revoked.
     fixture.trust.revoke_grant("session");
     let lookups = Cell::new(0);
     assert_eq!(
-        request(&installer, &binding, "session", &lookups),
+        request(&installer, &binding, &lookups),
         Err(LifecycleCode::CapabilityDenied)
     );
     assert_eq!(lookups.get(), 0);
@@ -607,7 +612,7 @@ fn trust_revocation_stops_waiting_starts_in_every_affected_scope() {
             .map_err(|error| error.code())
     };
     for (installer, command, dependant) in &waiting {
-        assert_eq!(request(installer, command, "session", &lookups), Ok(()));
+        assert_eq!(request(installer, command, &lookups), Ok(()));
         assert_eq!(dispatch(installer, command), Ok(()));
         assert_eq!(dispatch(installer, dependant), Ok(()));
     }
@@ -616,7 +621,7 @@ fn trust_revocation_stops_waiting_starts_in_every_affected_scope() {
     fixture.trust.authorize_module("tool", None);
     let denied = Err(LifecycleCode::TrustDenied);
     for (installer, command, dependant) in &waiting {
-        assert_eq!(request(installer, command, "session", &lookups), denied);
+        assert_eq!(request(installer, command, &lookups), denied);
         assert_eq!(dispatch(installer, command), denied);
         assert_eq!(dispatch(installer, dependant), denied);
         let eligible = installer.bindings().unwrap();
@@ -626,11 +631,88 @@ fn trust_revocation_stops_waiting_starts_in_every_affected_scope() {
 }
 
 #[test]
+#[trace("FR-064-AC-1", "FR-064-AC-5")]
+fn a_superseded_binding_reaches_no_consumer_and_no_provider() {
+    let fixture = Fixture::new();
+    let contributions = || {
+        Manifest::declaring(json!([
+            declaration("command", "run"),
+            declaration("profile", "development"),
+            declaration("server", "docs"),
+        ]))
+    };
+    let first = fixture.publish("tool", "1.0.0", contributions());
+    let second = fixture.publish("tool", "2.0.0", contributions());
+    let installer = fixture.installer();
+    let selected = || ["run", "development", "docs"].map(|name| bound(&installer, "tool", name));
+    let starts = Cell::new(0);
+    let consume = |binding: &ContributionBinding| {
+        installer
+            .authorize(binding)
+            .and_then(|lease| {
+                lease.start(|_| {
+                    starts.set(starts.get() + 1);
+                    Ok(())
+                })
+            })
+            .map(|_| ())
+            .map_err(|error| error.code())
+    };
+    let lookups = Cell::new(0);
+
+    let initial = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    let cached = selected();
+    let [command, ..] = &cached;
+    fixture.trust.grant("session", command, "read");
+    assert_eq!(request(&installer, command, &lookups), Ok(()));
+    for binding in &cached {
+        assert_eq!(consume(binding), Ok(()));
+    }
+    assert_eq!((starts.get(), lookups.get()), (3, 1));
+
+    add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    let current = selected();
+    let stale = || {
+        for (old, new) in cached.iter().zip(&current) {
+            // Neither the old receipt nor the old activation alone confers use.
+            let mixed = [
+                old.clone(),
+                ContributionBinding {
+                    receipt: old.receipt,
+                    ..new.clone()
+                },
+                ContributionBinding {
+                    activation: old.activation,
+                    ..new.clone()
+                },
+            ];
+            for binding in &mixed {
+                assert_eq!(consume(binding), Err(LifecycleCode::ActivationStale));
+            }
+        }
+        assert_eq!(
+            request(&installer, command, &lookups),
+            Err(LifecycleCode::ActivationStale)
+        );
+    };
+    stale();
+    assert_eq!((starts.get(), lookups.get()), (3, 1));
+    for binding in &current {
+        assert_eq!(consume(binding), Ok(()));
+    }
+
+    // Returning to the first receipt does not revive its earlier activation.
+    receipt_action(&installer, ReceiptAction::Rollback, &initial.receipts).unwrap();
+    stale();
+    assert_eq!((starts.get(), lookups.get()), (6, 1));
+}
+
+#[test]
 #[trace("FR-115-AC-2")]
 fn install_approval_covers_the_exact_dependency_closure_and_scope() {
     let fixture = Fixture::new();
     let requirement = json!([
-        {"module":{"publisher":"fixture","name":"tool"},"version":">=1.0.0"}
+        {"module":"fixture/tool","version":">=1.0.0"}
     ]);
     let dependant = fixture.publish_with(
         "dependant",
@@ -648,12 +730,7 @@ fn install_approval_covers_the_exact_dependency_closure_and_scope() {
                 .lock()
                 .artifacts()
                 .iter()
-                .map(|node| {
-                    (
-                        node.identity().module.name.as_str(),
-                        &node.identity().digest,
-                    )
-                })
+                .map(|node| (node.identity().module.name(), &node.identity().digest))
                 .collect();
             assert_eq!(
                 digests,
@@ -865,7 +942,7 @@ fn listing_reports_revoked_trust_and_damaged_content_for_the_selected_receipt() 
             .into_iter()
             .map(|row| {
                 assert!(row.activation.is_some());
-                (row.artifact.module.name.as_str().to_owned(), row.ineligible)
+                (row.artifact.module.name().to_owned(), row.ineligible)
             })
             .collect::<Vec<_>>()
     };

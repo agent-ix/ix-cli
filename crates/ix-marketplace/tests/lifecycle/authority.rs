@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Durable operator trust and grants, read by independent processes (FR-130).
+
+use std::fs;
+use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ix_marketplace::lifecycle::{
+    ActivationId, ArtifactOrigin, ArtifactRequest, Authority, AuthorityListing, AuthorityStore,
+    ContributionBinding, GrantBinding, LifecycleCode, Revocation, TrustId, Uninterrupted,
+};
+use ix_marketplace::{
+    ArtifactDigest, ArtifactIdentity, CatalogSourceId, InstallScope, PublisherId,
+};
+use ix_trace_rs::trace;
+use serde_json::{Value, json};
+
+use super::fixture::{Fixture, Manifest, add, in_child, operation, run_child};
+
+const AUDIENCE: &str = "https://catalog.example";
+const LIMIT: Duration = Duration::from_secs(20);
+
+fn identity(source: &str, module: &str, digit: char) -> ArtifactIdentity {
+    serde_json::from_value(json!({
+        "source": source, "module": module, "version": "1.0.0", "platform": "linux/x86_64",
+        "digest": digest(digit),
+    }))
+    .unwrap()
+}
+
+fn digest(digit: char) -> String {
+    format!("sha256:{}", digit.to_string().repeat(64))
+}
+
+fn catalog<'a>(scope: &'a InstallScope, identity: &'a ArtifactIdentity) -> ArtifactRequest<'a> {
+    ArtifactRequest {
+        scope,
+        identity,
+        origin: &ArtifactOrigin::Catalog,
+    }
+}
+
+fn authorization(
+    store: &AuthorityStore,
+    request: ArtifactRequest<'_>,
+) -> Result<TrustId, LifecycleCode> {
+    store
+        .read()
+        .and_then(|read| read.authorization(request))
+        .map_err(|error| error.code())
+}
+
+fn granted(
+    store: &AuthorityStore,
+    binding: &ContributionBinding,
+    command: &[String],
+    name: &str,
+    version: u32,
+) -> Result<(String, Option<String>), LifecycleCode> {
+    let mut requested = operation(name);
+    requested.version = NonZeroU32::new(version).unwrap();
+    store
+        .read()
+        .and_then(|read| read.grant(binding, command, &requested))
+        .map(|grant| {
+            assert_eq!(grant.operation, requested);
+            (grant.audience, grant.secret)
+        })
+        .map_err(|error| error.code())
+}
+
+/// The grant for the root route of an installed command.
+fn grant_for(binding: &ContributionBinding) -> GrantBinding {
+    GrantBinding {
+        project: binding.scope.project_root().map(Path::to_owned),
+        module: binding.module.clone(),
+        receipt: binding.receipt,
+        activation: binding.activation,
+        command: command(binding),
+        operation: operation("read"),
+        audience: AUDIENCE.to_owned(),
+        secret: Some("api-key".to_owned()),
+    }
+}
+
+fn command(binding: &ContributionBinding) -> Vec<String> {
+    vec![binding.contribution.name.as_str().to_owned()]
+}
+
+/// Installs one version of `tool` and returns its active command binding.
+fn activate(fixture: &Fixture, version: &str) -> ContributionBinding {
+    let package = fixture.publish("tool", version, Manifest::command("tool"));
+    let installer = fixture.installer();
+    add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap();
+    installer.bindings().unwrap().pop().unwrap()
+}
+
+fn record(root: &Path) -> PathBuf {
+    root.join("module-lifecycle/v1/authority.json")
+}
+
+fn ids(listing: &AuthorityListing) -> Vec<u64> {
+    listing.trust.iter().map(|item| item.id.0).collect()
+}
+
+fn wait_for(path: &Path) {
+    let deadline = Instant::now() + LIMIT;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{}", path.display());
+        thread::park_timeout(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[trace("FR-130-AC-1")]
+fn recorded_trust_covers_one_exact_artifact_in_a_new_process() {
+    let fixture = Fixture::new();
+    fixture.project("project");
+    let store = AuthorityStore::new(&fixture.catalog.scope);
+    let tool = identity("fixture", "fixture/tool", 'a');
+    let request = catalog(&fixture.catalog.scope, &tool);
+    let issued = store.trust(&[request]).unwrap();
+    assert_eq!(store.trust(&[request]).unwrap(), issued);
+    run_child("authority::exact_trust_child", &fixture.root);
+}
+
+#[test]
+fn exact_trust_child() {
+    in_child(|root, _| {
+        let user = InstallScope::user(root).unwrap();
+        let project = InstallScope::project(root, &root.with_file_name("project")).unwrap();
+        let store = AuthorityStore::new(&user);
+        let listing = store.listing().unwrap();
+        let [decision] = listing.trust.as_slice() else {
+            panic!("{listing:?}");
+        };
+        let trusted = &decision.artifact;
+        assert_eq!(
+            authorization(&store, catalog(&user, trusted)),
+            Ok(decision.id)
+        );
+
+        let denied = Err(LifecycleCode::TrustDenied);
+        assert_eq!(authorization(&store, catalog(&project, trusted)), denied);
+        let link = ArtifactOrigin::Link {
+            directory: root.to_owned(),
+        };
+        let linked = ArtifactRequest {
+            origin: &link,
+            ..catalog(&user, trusted)
+        };
+        assert_eq!(authorization(&store, linked), denied);
+        for (field, value) in [
+            ("source", json!("mirror")),
+            ("module", json!("fixture/other")),
+            ("version", json!("1.0.1")),
+            ("platform", json!("macos/aarch64")),
+            ("digest", json!(digest('b'))),
+        ] {
+            let mut other = serde_json::to_value(trusted).unwrap();
+            *other.get_mut(field).unwrap() = value;
+            let other = serde_json::from_value(other).unwrap();
+            assert_eq!(
+                authorization(&store, catalog(&user, &other)),
+                denied,
+                "{field}"
+            );
+        }
+    });
+}
+
+#[test]
+#[trace("FR-130-AC-2")]
+fn revocation_covers_every_scope_and_never_reissues_an_id() {
+    let mirror = Revocation::Source(CatalogSourceId::try_new("mirror").unwrap());
+    let partner = Revocation::Publisher(PublisherId::try_new("partner").unwrap());
+    let first = Revocation::Artifact(ArtifactDigest::try_new(&digest('a')).unwrap());
+    for (selection, removed) in [
+        (mirror, &[3, 5][..]),
+        (partner, &[4, 5]),
+        (first, &[1, 2, 3]),
+    ] {
+        let fixture = Fixture::new();
+        let user = &fixture.catalog.scope;
+        let project = fixture.project("project").scope;
+        let store = AuthorityStore::new(user);
+        let tool = identity("fixture", "fixture/tool", 'a');
+        let mirrored = identity("mirror", "fixture/tool", 'a');
+        let other = identity("fixture", "partner/tool", 'b');
+        let extra = identity("mirror", "partner/extra", 'c');
+        let issued = store
+            .trust(&[
+                catalog(user, &tool),
+                catalog(&project, &tool),
+                catalog(user, &mirrored),
+                catalog(user, &other),
+                catalog(user, &extra),
+            ])
+            .unwrap();
+        assert_eq!(issued, [1, 2, 3, 4, 5].map(TrustId));
+
+        let withdrawn = store.revoke(&selection).unwrap();
+        assert_eq!(ids(&withdrawn), removed, "{selection:?}");
+        let kept: Vec<_> = (1..=5).filter(|id| !removed.contains(id)).collect();
+        assert_eq!(ids(&store.listing().unwrap()), kept);
+        assert!(store.revoke(&selection).unwrap().is_empty());
+
+        let again = &withdrawn.trust.last().unwrap().artifact;
+        fs::write(
+            fixture.root.with_file_name("again.json"),
+            serde_json::to_vec(again).unwrap(),
+        )
+        .unwrap();
+        run_child("authority::trust_again_child", &fixture.root);
+        assert_eq!(authorization(&store, catalog(user, again)), Ok(TrustId(6)));
+    }
+}
+
+#[test]
+fn trust_again_child() {
+    in_child(|root, _| {
+        let bytes = fs::read(root.with_file_name("again.json")).unwrap();
+        let again: ArtifactIdentity = serde_json::from_slice(&bytes).unwrap();
+        let user = InstallScope::user(root).unwrap();
+        AuthorityStore::new(&user)
+            .trust(&[catalog(&user, &again)])
+            .unwrap();
+    });
+}
+
+#[test]
+#[trace("FR-130-AC-3")]
+fn a_grant_covers_one_exact_activation_path_and_operation_version() {
+    let fixture = Fixture::new();
+    let binding = activate(&fixture, "1.0.0");
+    let store = AuthorityStore::new(&fixture.catalog.scope);
+    let path = command(&binding);
+    let denied = Err(LifecycleCode::CapabilityDenied);
+    assert_eq!(granted(&store, &binding, &path, "read", 1), denied);
+
+    let issued = store.grant(grant_for(&binding)).unwrap();
+    assert_eq!(store.grant(grant_for(&binding)).unwrap(), issued);
+    assert_eq!(
+        granted(&store, &binding, &path, "read", 1),
+        Ok((
+            AUDIENCE.to_owned(),
+            Some("mod-7-fixture-tool.api-key".to_owned())
+        ))
+    );
+    let nested = [path.clone(), vec!["other".to_owned()]].concat();
+    assert_eq!(granted(&store, &binding, &nested, "read", 1), denied);
+    assert_eq!(granted(&store, &binding, &path, "write", 1), denied);
+    assert_eq!(granted(&store, &binding, &path, "read", 2), denied);
+
+    let later: ActivationId = activate(&fixture, "2.0.0").activation;
+    assert_ne!(later, binding.activation);
+    let reactivated = ContributionBinding {
+        activation: later,
+        ..binding.clone()
+    };
+    assert_eq!(granted(&store, &reactivated, &path, "read", 1), denied);
+
+    let withdrawn = store.revoke(&Revocation::Grant(issued)).unwrap();
+    assert_eq!(withdrawn.grants.len(), 1);
+    assert_eq!(granted(&store, &binding, &path, "read", 1), denied);
+}
+
+#[test]
+#[trace("FR-130-AC-4")]
+fn an_altered_record_authorizes_nothing_and_accepts_no_change() {
+    let fixture = Fixture::new();
+    let binding = activate(&fixture, "1.0.0");
+    let user = &fixture.catalog.scope;
+    let store = AuthorityStore::new(user);
+    let tool = identity("fixture", "fixture/tool", 'a');
+    let read = |store: &AuthorityStore| {
+        (
+            authorization(store, catalog(user, &tool)),
+            granted(store, &binding, &command(&binding), "read", 1).map(|_| ()),
+        )
+    };
+    assert_eq!(
+        read(&store),
+        (
+            Err(LifecycleCode::TrustDenied),
+            Err(LifecycleCode::CapabilityDenied)
+        )
+    );
+    let trust = store.trust(&[catalog(user, &tool)]).unwrap();
+    store.grant(grant_for(&binding)).unwrap();
+    assert_eq!(read(&store), (Ok(*trust.first().unwrap()), Ok(())));
+
+    let path = record(&fixture.root);
+    let valid = fs::read(&path).unwrap();
+    let invalid = || {
+        assert_eq!(
+            read(&store),
+            (
+                Err(LifecycleCode::StateInvalid),
+                Err(LifecycleCode::StateInvalid)
+            )
+        );
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            store.trust(&[catalog(user, &tool)]).unwrap_err().code(),
+            LifecycleCode::StateInvalid
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    };
+    for (pointer, field, value) in [
+        ("", "unknown", json!(true)),
+        ("/grants/0/binding", "unknown", json!(true)),
+        ("", "version", json!(2)),
+        ("/grants/0", "id", json!(1)),
+        ("/grants/0", "id", json!(3)),
+        ("/grants/0/binding", "audience", json!("")),
+    ] {
+        let mut document: Value = serde_json::from_slice(&valid).unwrap();
+        document
+            .pointer_mut(pointer)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert(field.to_owned(), value);
+        fs::write(&path, document.to_string()).unwrap();
+        invalid();
+    }
+    fs::write(&path, &valid).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    invalid();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read(&store), (Ok(*trust.first().unwrap()), Ok(())));
+}
+
+#[test]
+#[trace("FR-130-AC-6")]
+fn a_record_authorizes_nothing_without_its_readable_lock() {
+    let fixture = Fixture::new();
+    let binding = activate(&fixture, "1.0.0");
+    let user = &fixture.catalog.scope;
+    let store = AuthorityStore::new(user);
+    let tool = identity("fixture", "fixture/tool", 'a');
+    let other = identity("fixture", "fixture/other", 'b');
+    let trust = store.trust(&[catalog(user, &tool)]).unwrap();
+    store.grant(grant_for(&binding)).unwrap();
+    let path = record(&fixture.root);
+    let lock = path.with_extension("lock");
+    let valid = fs::read(&path).unwrap();
+    let read = || {
+        (
+            authorization(&store, catalog(user, &tool)),
+            granted(&store, &binding, &command(&binding), "read", 1).map(|_| ()),
+        )
+    };
+    let refused = |code: LifecycleCode| {
+        assert_eq!(read(), (Err(code), Err(code)));
+        let addition = store.trust(&[catalog(user, &other)]);
+        assert_eq!(addition.unwrap_err().code(), code);
+        let withdrawal = store.revoke(&Revocation::Artifact(tool.digest.clone()));
+        assert_eq!(withdrawal.unwrap_err().code(), code);
+    };
+
+    fs::remove_file(&lock).unwrap();
+    refused(LifecycleCode::StateInvalid);
+    assert!(!lock.exists());
+    fs::write(&lock, "").unwrap();
+    for unreadable in [&lock, &path] {
+        fs::set_permissions(unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        refused(LifecycleCode::StorageUnavailable);
+        fs::set_permissions(unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(fs::read(&path).unwrap(), valid);
+    assert_eq!(read(), (Ok(*trust.first().unwrap()), Ok(())));
+}
+
+#[test]
+#[trace("FR-130-AC-5", "FR-064-AC-4")]
+fn a_change_waits_for_a_lease_in_another_process() {
+    let fixture = Fixture::new();
+    let user = &fixture.catalog.scope;
+    let store = AuthorityStore::new(user);
+    let tool = identity("fixture", "fixture/tool", 'a');
+    store.trust(&[catalog(user, &tool)]).unwrap();
+    let selection = Revocation::Artifact(tool.digest.clone());
+    let (done, result) = mpsc::channel();
+    thread::scope(|threads| {
+        let holder = threads.spawn(|| run_child("authority::lease_child", &fixture.root));
+        wait_for(&fixture.root.with_file_name("held"));
+        threads.spawn(|| done.send(store.revoke(&selection)).unwrap());
+        assert!(result.recv_timeout(Duration::from_millis(200)).is_err());
+        fs::write(fixture.root.with_file_name("release"), "").unwrap();
+        let withdrawn = result.recv_timeout(LIMIT).unwrap().unwrap();
+        assert_eq!(withdrawn.trust.len(), 1);
+        holder.join().unwrap();
+    });
+    assert_eq!(
+        authorization(&store, catalog(user, &tool)),
+        Err(LifecycleCode::TrustDenied)
+    );
+}
+
+#[test]
+fn lease_child() {
+    in_child(|root, _| {
+        let user = InstallScope::user(root).unwrap();
+        let store = AuthorityStore::new(&user);
+        let decision = store.listing().unwrap().trust.pop().unwrap();
+        let lease = store.read().unwrap();
+        fs::write(root.with_file_name("held"), "").unwrap();
+        wait_for(&root.with_file_name("release"));
+        assert_eq!(
+            lease
+                .authorization(catalog(&user, &decision.artifact))
+                .unwrap(),
+            decision.id
+        );
+    });
+}
+
+#[test]
+#[trace("FR-130-AC-5")]
+fn an_interrupted_write_keeps_the_previous_record() {
+    let fixture = Fixture::new();
+    let user = &fixture.catalog.scope;
+    let store = AuthorityStore::new(user);
+    let tool = identity("fixture", "fixture/tool", 'a');
+    store.trust(&[catalog(user, &tool)]).unwrap();
+    let path = record(&fixture.root);
+    let before = fs::read(&path).unwrap();
+    let directory = path.parent().unwrap();
+    fs::write(directory.join(".tmpabandoned"), b"{\"version\":1,").unwrap();
+
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = store.revoke(&Revocation::Artifact(tool.digest.clone()));
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        refused.unwrap_err().code(),
+        LifecycleCode::StorageUnavailable
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(authorization(&store, catalog(user, &tool)), Ok(TrustId(1)));
+}

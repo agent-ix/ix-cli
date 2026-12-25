@@ -321,7 +321,7 @@ fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std:
             root.path(),
             &["config", "set", "local", "tunnel.autoStart", value],
         ),
-        &BaseDistribution::new(),
+        &BaseDistribution::new(&[]),
         &mut stdout,
         &mut stderr,
         &Terminal::piped(),

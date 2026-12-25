@@ -444,7 +444,7 @@ mod tests {
         let mut stderr = Vec::new();
         let exit = crate::execute(
             &args,
-            &crate::dispatch::BaseDistribution::new(),
+            &crate::dispatch::BaseDistribution::new(&[]),
             &mut stdout,
             &mut stderr,
             &crate::terminal::Terminal::piped(),
