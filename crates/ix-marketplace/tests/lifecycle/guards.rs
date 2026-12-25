@@ -322,7 +322,7 @@ fn a_user_route_blocks_projects_and_independent_projects_may_share_one() {
 
     for (catalog, project) in catalogs.iter().zip(&projects) {
         conflict(add(project, catalog.lock(&[&tool]), true, &Uninterrupted));
-        assert!(project.bindings().unwrap().is_empty());
+        assert_eq!(project.bindings().unwrap(), [] as [ContributionBinding; 0]);
         assert_eq!(user.bindings().unwrap().len(), 1);
     }
 
@@ -334,7 +334,7 @@ fn a_user_route_blocks_projects_and_independent_projects_may_share_one() {
         assert_eq!(active.receipts, [bindings.first().unwrap().receipt]);
     }
     conflict(add(&user, fixture.lock(&[&tool]), true, &Uninterrupted));
-    assert!(user.bindings().unwrap().is_empty());
+    assert_eq!(user.bindings().unwrap(), [] as [ContributionBinding; 0]);
 }
 
 #[test]

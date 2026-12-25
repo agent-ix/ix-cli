@@ -135,6 +135,73 @@ fn failure(command: &mut Command, outcome: Outcome, kind: &str) -> Value {
 }
 
 #[test]
+#[trace("FR-053-AC-5")]
+fn native_init_refuses_shared_age_before_prompt_or_provider_dispatch() {
+    let fixture = Fixture::new();
+    fixture.npm();
+    let kubeconfig = fixture.root.join("sentinel-kubeconfig");
+    overwrite(&kubeconfig, b"untouched target fixture");
+    let linked = fixture.root.join("root-link");
+    symlink(&fixture.root, &linked).expect("linked config root");
+    for (root, flags) in [
+        (&fixture.root, &["local", "init"][..]),
+        (
+            &fixture.root,
+            &["local", "init", "--reconfigure-credentials"],
+        ),
+        (&linked, &["local", "init"]),
+    ] {
+        let mut command = Fixture::at(root, Command::new(IX), flags);
+        command
+            .arg("--diagnostics-format=json")
+            .env("HOME", &fixture.root)
+            .env("PATH", fixture.root.join("no-providers"))
+            .env("KUBECONFIG", &kubeconfig);
+        if flags.contains(&"--reconfigure-credentials") {
+            command.env("IX_GHCR_TOKEN", SECRET);
+        }
+        let report = failure(
+            &mut command,
+            Outcome::Refused,
+            "secret_shared_age_read_only",
+        );
+        assert_eq!(
+            report.get("subject").and_then(Value::as_str),
+            fixture.root.to_str()
+        );
+        assert_eq!(
+            fs::read(&kubeconfig).expect("kubeconfig marker"),
+            b"untouched target fixture"
+        );
+        assert_eq!(
+            fs::read(fixture.root.join("secrets.key")).expect("shared identity"),
+            FIXTURE_IDENTITY
+        );
+        assert_eq!(
+            fs::read(fixture.root.join("secrets.d/core.age")).expect("shared ciphertext"),
+            FIXTURE_BLOB
+        );
+        assert!(!fixture.root.join("secrets.d/local.age").exists());
+        assert!(!fixture.root.join(".cache/ix/cluster-locks").exists());
+    }
+    let writable = fixture
+        .isolated(&["local", "init", "--reconfigure-credentials"])
+        .env("HOME", &fixture.root)
+        .env("PATH", fixture.root.join("no-providers"))
+        .arg("--diagnostics-format=json")
+        .output()
+        .expect("preflight with an isolated backend");
+    assert_eq!(writable.status.code(), Some(1));
+    assert_eq!(writable.stdout, b"");
+    let report: Value = serde_json::from_slice(&writable.stderr).expect("one diagnostic");
+    assert_eq!(
+        report.get("kind").and_then(Value::as_str),
+        Some("cluster_unavailable")
+    );
+    assert!(!fixture.root.join(ISOLATED).exists());
+}
+
+#[test]
 #[trace("FR-078-AC-4", "FR-078-AC-6", "FR-082-AC-1")]
 fn metadata_commands_report_sources_and_redact_failures() {
     let fixture = Fixture::new();

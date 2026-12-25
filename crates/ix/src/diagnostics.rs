@@ -32,6 +32,7 @@ enum ErrorCode {
     ProviderUnavailable,
     OutputFailed,
     Configuration(ConfigErrorCode),
+    Cluster(ix_cluster::ErrorCode),
     Element(ElementErrorCode),
     Marketplace(CatalogErrorCode),
     Secrets(SecretsErrorCode),
@@ -49,6 +50,7 @@ impl ErrorCode {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
+            Self::Cluster(reason) => cluster_kind(reason),
             Self::Element(reason) => reason.as_str(),
             Self::Marketplace(reason) => reason.as_str(),
             Self::Secrets(reason) => reason.as_str(),
@@ -82,6 +84,8 @@ pub(crate) enum HostError {
     OutputWrite(#[source] io::Error),
     #[error(transparent)]
     Configuration(#[from] ConfigError),
+    #[error(transparent)]
+    Cluster(#[from] ix_cluster::Error),
     #[error(transparent)]
     Element(#[from] ElementError),
     #[error(transparent)]
@@ -132,6 +136,7 @@ impl HostError {
             }
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
+            Self::Cluster(error) => ErrorCode::Cluster(error.code()),
             Self::Element(error) => ErrorCode::Element(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
             Self::Secrets { error, .. } => ErrorCode::Secrets(error.code()),
@@ -158,6 +163,8 @@ impl HostError {
                 Outcome::Internal.into()
             }
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
+            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted) => ExitCode::from(130),
+            ErrorCode::Cluster(_) => ExitCode::from(1),
             ErrorCode::Element(reason) => elements::outcome(reason).into(),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Secrets(reason) => secrets_outcome(reason).into(),
@@ -261,6 +268,25 @@ impl HostError {
             _ => DiagnosticFields::default(),
         };
         write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
+    }
+}
+
+const fn cluster_kind(reason: ix_cluster::ErrorCode) -> &'static str {
+    use ix_cluster::ErrorCode as Cluster;
+
+    match reason {
+        Cluster::Invalid => "cluster_invalid",
+        Cluster::Absent => "cluster_absent",
+        Cluster::Provider => "cluster_provider_failed",
+        Cluster::Target => "cluster_target_unverified",
+        Cluster::ApiDenied => "cluster_api_denied",
+        Cluster::ApiAuthUnsupported => "cluster_api_auth_unsupported",
+        Cluster::Busy => "cluster_busy",
+        Cluster::Interrupted => "cluster_interrupted",
+        Cluster::Timeout => "cluster_timeout",
+        Cluster::Mismatch => "cluster_name_mismatch",
+        Cluster::Unavailable => "cluster_unavailable",
+        Cluster::Failed => "cluster_failed",
     }
 }
 

@@ -19,6 +19,7 @@ use ix_ui::{Renderer, TerminalSession};
 use serde::{Deserialize, Serialize};
 
 use crate::LONG_VERSION;
+use crate::cluster::{self, Route as ClusterRoute};
 use crate::diagnostics::HostError;
 use crate::marketplace;
 use crate::modules::{self, ModuleError, ModuleInvocation, ModuleSelection};
@@ -98,6 +99,16 @@ impl Providers for BaseDistribution {
             ["config", action] => crate::config::run(action, args, output),
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
+            ["local", "init"] => cluster::init(args),
+            ["local", "status"] | ["local", "cluster", "status"] => {
+                cluster::run(ClusterRoute::Status, args, output)
+            }
+            ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
+            ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
+            ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
+            ["local", "cluster", "refresh-cert"] => {
+                cluster::run(ClusterRoute::Refresh, args, output)
+            }
             ["elements", route @ ..] => crate::elements::run(route, args, output),
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
@@ -238,7 +249,7 @@ fn route_token<'a>(args: &mut impl Iterator<Item = &'a OsString>) -> Option<&'a 
 
 /// A canonical path in the native registry, with aliases resolved.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct BuiltinRoute<'a>(Vec<&'a str>);
+pub(crate) struct BuiltinRoute<'a>(pub(crate) Vec<&'a str>);
 
 impl BuiltinRoute<'_> {
     /// Whether a notice or an automatic update may follow this route.
