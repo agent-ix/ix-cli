@@ -496,7 +496,7 @@ fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
     site.approve(&["link", directory.to_str().unwrap()]);
     let kept = site.authority();
     let demo = &["demo", "export", "exit", "6"];
-    let linked = &["linked", "export", "exit", "5"];
+    let linked = &["linked", "export", "exit", "9"];
 
     for (option, member) in [
         ("--source", "/artifact/source"),
@@ -524,7 +524,12 @@ fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
         site.approve(revoke);
         assert_eq!(site.authority(), kept, "{option}");
         assert_eq!(last_kind(&site.refused(demo)), Some("trust_denied"));
-        assert_eq!(site.run(linked).status.code(), Some(5), "{option}");
+        let kept_module = site.run(linked);
+        assert_eq!(
+            kept_module.status.code(),
+            Some(9),
+            "{option}: {kept_module:?}"
+        );
     }
 }
 

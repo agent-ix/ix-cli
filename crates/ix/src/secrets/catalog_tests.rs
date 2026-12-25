@@ -361,9 +361,11 @@ fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() 
     let mut install = assembled_command(root, "install", source.id())?;
     let (installed, requests) = thread::scope(|scope| {
         let server = scope.spawn(|| {
-            let index = serve(&fixture.listener, "200 OK\r\n", &index)?;
-            let package = serve(&fixture.listener, "200 OK\r\n", &package)?;
-            Ok::<_, io::Error>([index, package])
+            // The install reads the current index again before it opens the package.
+            [&index, &index, &package]
+                .map(|body| serve(&fixture.listener, "200 OK\r\n", body))
+                .into_iter()
+                .collect::<io::Result<Vec<_>>>()
         });
         let installed =
             credential_pty::answer(&mut install, "Install and trust", Some(b"y"), TOKEN);
@@ -371,9 +373,12 @@ fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() 
     });
     let installed = installed?;
     assert!(installed.status.success(), "{}", installed.terminal);
-    let [catalog, artifact] = requests?;
-    assert_authenticated_read(&catalog, "/index");
-    assert_authenticated_read(&artifact, "/private-tools-1.0.0.tar");
+    for (request, path) in requests?
+        .iter()
+        .zip(["/index", "/index", "/private-tools-1.0.0.tar"])
+    {
+        assert_authenticated_read(request, path);
+    }
     fixture.assert_no_request();
     Ok(())
 }
