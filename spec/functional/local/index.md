@@ -84,4 +84,5 @@ description: "Index of artifacts in this directory."
 * [FR-129 Reconcile tunnel intent during restart and deployment](./FR-129-reconcile-tunnel-on-restart-and-deploy.md)
 * [FR-181 Plan installed profiles and bundles](./FR-181-plan-installed-profiles.md)
 * [FR-183 Admit tunnel changes from an approved routing profile](./FR-183-admit-tunnel-from-approved-profile.md)
+* [FR-190 Report the running local cluster as JSON](./FR-190-local-inventory-report.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

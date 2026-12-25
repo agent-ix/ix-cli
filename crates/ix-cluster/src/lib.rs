@@ -12,6 +12,7 @@ mod bootstrap_images;
 mod certificates;
 mod cluster;
 mod health;
+mod inventory;
 mod process;
 mod readiness;
 
@@ -27,6 +28,10 @@ pub use cluster::{
     TunnelHook,
 };
 pub use health::{Health, NodeHealth, PodHealth};
+pub use inventory::{
+    Address, App, AppHealth, ClusterReport, ClusterState, Image, ImageDigest, LocalReport,
+    Observed, REPORT_SCHEMA_VERSION, UnreadableReason, Volume,
+};
 pub use process::{
     ApiConnection, ApiReadiness, Cancellation, CommandRequest, CommandResult, Executor, Program,
     ProtectedCommandResult, SystemExecutor,
