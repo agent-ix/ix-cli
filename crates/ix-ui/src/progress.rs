@@ -32,6 +32,8 @@ pub enum PhaseState {
     Failed,
     /// The phase was cancelled.
     Cancelled,
+    /// The operation did not attempt the phase.
+    Skipped,
 }
 
 impl PhaseState {
@@ -43,6 +45,7 @@ impl PhaseState {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Skipped => "skipped",
         }
     }
 }
@@ -180,7 +183,7 @@ impl Renderer {
             PhaseState::Running => (frame, Style::Accent),
             PhaseState::Done => ('•', Style::Accent),
             PhaseState::Failed => ('○', Style::Error),
-            PhaseState::Cancelled => ('○', Style::Dim),
+            PhaseState::Cancelled | PhaseState::Skipped => ('○', Style::Dim),
         };
         let glyph = glyph.to_string();
         format!(
@@ -255,6 +258,7 @@ fn phase_status(row: &PhaseRow<'_>) -> String {
         PhaseState::Pending => String::new(),
         PhaseState::Failed => format!("{} failed", safe(row.phase)),
         PhaseState::Cancelled => "cancelled".to_owned(),
+        PhaseState::Skipped => "skipped".to_owned(),
         PhaseState::Queued => format!("{} queued", safe(row.phase)),
         PhaseState::Running | PhaseState::Done => {
             safe(row.detail.unwrap_or(row.phase)).into_owned()

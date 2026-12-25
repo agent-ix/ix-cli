@@ -23,6 +23,32 @@ Planning validates source paths, dependencies, site values, tag filters, namespa
 
 `local up` and `local refresh` retain canonical targeting and changed output. `local halt` selects existing releases, honors confirmation and source mode, and supports halt-all without deleting the cluster. Retry observes actual release and workload states and applies remaining actions. It does not infer a rollback from an incomplete progress report.
 
+### Deployment during init
+
+`ix local init` runs this sequence. Every step before the first cluster effect
+is a preflight, and a refusal there leaves the cluster and its releases unchanged.
+
+1. Resolve the settings, the mount profile and the registry credential.
+2. Load the chart catalog and select the [default releases](./FR-067-cluster-default-services-and-admin.md)
+   and, unless `--skip-auth` is given, the `auth` chart for the identity stage.
+3. Read the operator values of every selected release, acquire every chart, and
+   render each one locally with those values.
+4. Converge the [infrastructure](./FR-066-cluster-infrastructure-bootstrap.md).
+5. Deploy the default releases as one plan, in plan order, and stop at the first
+   release that does not converge.
+6. Deploy the identity release as its own plan.
+
+The [apply guard](./FR-109-guard-cluster-and-release-apply.md) of both deployment
+steps is a scoped borrow of the exclusion that init already holds. Both steps
+act on the kind instance that init observed after its infrastructure step.
+Recorded tunnel exposures are kept as in `ix local up`.
+
+When the default selection is empty, init SHALL skip step 5 without a Helm call.
+
+After success init prints one dnsmasq rule, `address=/.<host>/<node address>`,
+for each configured LAN suffix. When no node address is observed, init SHALL
+report that the address is unknown and print no rule.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -34,7 +60,7 @@ Planning validates source paths, dependencies, site values, tag filters, namespa
 | FR-054-AC-5 | Native `ix local init` composes the admitted profile mounts and the deployment provider with the [bootstrap controller](./FR-066-cluster-infrastructure-bootstrap.md). Fresh init deploys the default service profile under exact release keys into the namespaces selected by chart annotations and prints the DNS guidance for the observed node address. Invalid selected site values cause zero release writes. After one healthy release and one failed release, retry retains the healthy release and completes the failed release before the identity stage. | fault-injection |
 | FR-054-AC-6 | Native `ix local init --reconfigure-credentials` with a writable backend prompts once through masked input despite an existing environment or backend value and stores the replacement. Nested deployment receives the new secret reference. Process arguments, progress rows and diagnostics contain zero secret material. | bdd-spec-by-example |
 
-[AGE-2351](https://linear.app/agent-ix/issue/AGE-2351) owns FR-054-AC-5 and FR-054-AC-6 and stays open until both hold in the native route. It composes them with the live release provider that [AGE-2352](https://linear.app/agent-ix/issue/AGE-2352) supplies. Until that composition is present, `ix local init` keeps the typed refusal in [FR-066-AC-7](./FR-066-cluster-infrastructure-bootstrap.md).
+[AGE-2351](https://linear.app/agent-ix/issue/AGE-2351) owns FR-054-AC-5 and FR-054-AC-6, which compose the live release provider from [AGE-2352](https://linear.app/agent-ix/issue/AGE-2352).
 
 ## Dependencies
 

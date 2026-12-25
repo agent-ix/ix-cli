@@ -19,7 +19,17 @@ When the operator invokes `ix local init`, the controller SHALL make the selecte
 
 ## Inputs
 
-The controller consumes a verified target, a validated mount profile, an ordered nonempty LAN suffix list and positive provider deadlines. The shipped profile uses `IX_PROFILE` (default `local`) with catalog entries for workspace, GCP credentials, Docker socket, Vault keys, Paperclip data/database and AGE vault. Available local entries honor their corresponding environment path overrides. An entry carries a mount name, source, node path and independent pod mount path. Node bind sources are absolute paths. Only catalog entries designated `DirectoryOrCreate` authorize creation of missing directories.
+The controller consumes a verified target, a validated mount profile, an ordered nonempty LAN suffix list and positive provider deadlines. The shipped profile uses `IX_PROFILE` (default `local`) with catalog entries for workspace, GCP credentials, Docker socket, Vault keys, Paperclip data/database and AGE vault. Available local entries honor their corresponding environment path overrides. An entry carries a mount name, source, node path and independent pod mount path. Node bind sources are absolute paths. Only catalog entries designated `DirectoryOrCreate` authorize creation of missing directories. The other shipped profiles, `demo`, `alpha`, `beta` and `prod`, have no mounts. The charts of the same invocation receive the paths of the same catalog entries.
+
+| Environment | Default | Use |
+|---|---|---|
+| `IX_CERT_MANAGER_VERSION` | `v1.14.5` | cert-manager release |
+| `IX_CERT_MANAGER_TIMEOUT_SECONDS` | `180` | Rollout bound of each cert-manager deployment |
+| `IX_CERT_WAIT_TIMEOUT_SECONDS` | `120` | Bound for issuing both leaf certificates |
+| `IX_INGRESS_NGINX_VERSION` | `v1.15.1` | ingress-nginx controller release |
+| `IX_INGRESS_NGINX_TIMEOUT_SECONDS` | `180` | Bound of each ingress readiness wait |
+
+An empty value selects the default. An invalid version or bound is refused before any provider call.
 
 ## Behavior
 

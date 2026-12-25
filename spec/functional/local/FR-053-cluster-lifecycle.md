@@ -46,9 +46,9 @@ The lifecycle controller reaches credentials, deployment, identity and tunnels t
 | Tunnel reconciliation behind `ix local cluster start` | [FR-055-AC-7](./FR-055-identity-and-tunnel-reconciliation.md) | [AGE-2354](https://linear.app/agent-ix/issue/AGE-2354) |
 | Live two-cluster evidence for every route | [IT-003](../../integration/IT-003-local-environment-lifecycle.md) | [AGE-2360](https://linear.app/agent-ix/issue/AGE-2360) |
 
-[AGE-2352](https://linear.app/agent-ix/issue/AGE-2352) supplies the live release provider that both init compositions consume: guarded Kubernetes writes, credential materialization, workload observation, execution of the default selection and reconciliation of the dedicated `auth/identity` release. It owns none of the init criteria in the table. AGE-2351 and AGE-2353 stay open until their criteria hold in the native route with that provider.
+[AGE-2352](https://linear.app/agent-ix/issue/AGE-2352) supplies the live release provider that both init compositions consume: guarded Kubernetes writes, credential materialization, workload observation, execution of the default selection and reconciliation of the dedicated `auth/identity` release. It owns none of the init criteria in the table.
 
-While a required init provider is absent from the installation, `ix local init` SHALL refuse with a typed unavailable result before cluster effects. While the tunnel provider is absent, an enabled automatic start SHALL report a typed unavailable warning and keep the successful start result.
+The native route supplies every init provider. When an executable that a provider needs is absent, `ix local init` SHALL refuse with that provider's typed failure before cluster effects. While the tunnel provider is absent, an enabled automatic start SHALL report a typed unavailable warning and keep the successful start result.
 
 ## Acceptance Criteria
 

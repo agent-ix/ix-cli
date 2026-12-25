@@ -89,6 +89,11 @@ pub struct Context {
 }
 
 impl Context {
+    /// Whether both contexts reach one API with the same trust and principal.
+    pub(crate) fn same_authority(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint && self.ca_data == other.ca_data && self.user == other.user
+    }
+
     /// Path of the owner-only client configuration.
     #[must_use]
     pub fn kubeconfig(&self) -> &Path {
@@ -191,9 +196,20 @@ impl DeploymentContext {
     }
 }
 
+/// Cluster exclusion that one deployment guard keeps.
+enum Exclusion<'a> {
+    Acquired {
+        _lease: File,
+    },
+    /// Lent by an operation that holds the exclusion for longer than the guard.
+    Lent {
+        _lease: &'a File,
+    },
+}
+
 /// Exclusive native mutation scope for a verified deployment instance.
 pub struct DeploymentGuard<'a> {
-    _lease: File,
+    _exclusion: Exclusion<'a>,
     context: &'a DeploymentContext,
 }
 
@@ -480,19 +496,36 @@ impl<E: Executor> Cluster<'_, E> {
         bound: &'a DeploymentContext,
     ) -> Result<DeploymentGuard<'a>, Error> {
         let lease = self.lease()?;
+        self.reverify(bound)?;
+        Ok(DeploymentGuard {
+            _exclusion: Exclusion::Acquired { _lease: lease },
+            context: bound,
+        })
+    }
+
+    /// Reverify the deployment instance under a lease that this cluster operation holds.
+    #[implements("FR-109-AC-1", "FR-109-AC-2")]
+    pub(crate) fn lend_guard<'a>(
+        &self,
+        lease: &'a File,
+        bound: &'a DeploymentContext,
+    ) -> Result<DeploymentGuard<'a>, Error> {
+        self.reverify(bound)?;
+        Ok(DeploymentGuard {
+            _exclusion: Exclusion::Lent { _lease: lease },
+            context: bound,
+        })
+    }
+
+    fn reverify(&self, bound: &DeploymentContext) -> Result<(), Error> {
         let current = self.deployment_context()?;
         if current.identity != bound.identity
             || !current.instance.same_members(&bound.instance)
-            || current.context.endpoint != bound.context.endpoint
-            || current.context.ca_data != bound.context.ca_data
-            || current.context.user != bound.context.user
+            || !current.context.same_authority(&bound.context)
         {
             return Err(changed());
         }
-        Ok(DeploymentGuard {
-            _lease: lease,
-            context: bound,
-        })
+        Ok(())
     }
 
     fn daemon(&self) -> Result<String, Error> {
@@ -1093,7 +1126,7 @@ fn observation_unavailable(error: &Error) -> bool {
     matches!(error.code(), ErrorCode::Provider | ErrorCode::Timeout)
 }
 
-fn changed() -> Error {
+pub(crate) fn changed() -> Error {
     Error::new(
         ErrorCode::Target,
         "Selected cluster membership or provider identity changed. Retry after checking the target.",

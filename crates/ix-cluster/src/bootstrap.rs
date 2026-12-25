@@ -17,9 +17,10 @@ use serde_json::Value;
 
 use crate::bootstrap_images::Workloads;
 use crate::certificates::{INGRESS, WILDCARD, desired_sans};
-use crate::cluster::{Instance, PROVIDER_LIMIT, argv, malformed, nap, time_left};
+use crate::cluster::{Instance, PROVIDER_LIMIT, argv, changed, malformed, nap, time_left};
 use crate::{
-    Cluster, Context, Error, ErrorCode, Executor, MemberOutcome, Power, Program, Target, health,
+    Cluster, Context, DeploymentGuard, Error, ErrorCode, Executor, MemberOutcome, Power, Program,
+    Target, health,
 };
 
 const CA: &[u8] = include_bytes!("../assets/ca.yaml");
@@ -63,15 +64,26 @@ pub trait BootstrapServices<C: CredentialBroker> {
 
     /// Reconcile the selected service releases, retaining confirmed matching work.
     ///
+    /// The guard borrows the exclusion that init holds, so a provider must not acquire
+    /// another one.
+    ///
     /// # Errors
     /// Returns a typed planning, rollout, or interrupted outcome.
-    fn deploy_defaults(&mut self, plan: &Self::Plan, context: &Context) -> Result<(), Error>;
+    fn deploy_defaults(
+        &mut self,
+        plan: &Self::Plan,
+        guard: &DeploymentGuard<'_>,
+    ) -> Result<(), Error>;
 
     /// Reconcile the dedicated identity release and observe its readiness.
     ///
     /// # Errors
     /// Returns a typed deployment, readiness or interruption error.
-    fn deploy_identity(&mut self, plan: &Self::Plan, context: &Context) -> Result<(), Error>;
+    fn deploy_identity(
+        &mut self,
+        plan: &Self::Plan,
+        guard: &DeploymentGuard<'_>,
+    ) -> Result<(), Error>;
 
     /// Run the explicit in-pod seed and observe its outcome before reporting success.
     ///
@@ -176,6 +188,7 @@ impl BootstrapRequest {
 }
 
 /// Immutable cluster bootstrap bind mount.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Mount {
     path: PathBuf,
     create: bool,
@@ -405,7 +418,8 @@ impl<E: Executor> Cluster<'_, E> {
         "FR-066-AC-5",
         "FR-066-AC-6",
         "FR-067-AC-3",
-        "FR-067-AC-4"
+        "FR-067-AC-4",
+        "FR-109-AC-1"
     )]
     pub fn init<C: CredentialBroker, S: BootstrapServices<C>>(
         &self,
@@ -419,7 +433,7 @@ impl<E: Executor> Cluster<'_, E> {
             credentials,
             services,
         } = capabilities;
-        let _lease = self.lease()?;
+        let lease = self.lease()?;
         let mut progress = Progress(&mut observer);
         let (manager, ingress, offline_evidence, plan) = progress.run(Phase::Preflight, || {
             let manager = config.cert_manager.input(request.offline)?;
@@ -488,9 +502,14 @@ impl<E: Executor> Cluster<'_, E> {
             )?;
             health::internal_ip(&nodes)
         })?;
-        progress.run(Phase::Releases, || {
+        let bound = progress.run(Phase::Releases, || {
             self.executor.check_cancelled()?;
-            services.deploy_defaults(&plan, &context)
+            let bound = self.deployment_context()?;
+            if !bound.context().same_authority(&context) {
+                return Err(changed());
+            }
+            services.deploy_defaults(&plan, &self.lend_guard(&lease, &bound)?)?;
+            Ok(bound)
         })?;
         if request.skip_auth {
             progress.emit(Phase::Identity, PhaseResult::Skipped);
@@ -498,11 +517,11 @@ impl<E: Executor> Cluster<'_, E> {
         } else {
             progress.run(Phase::Identity, || {
                 self.executor.check_cancelled()?;
-                services.deploy_identity(&plan, &context)
+                services.deploy_identity(&plan, &self.lend_guard(&lease, &bound)?)
             })?;
             progress.run(Phase::Administrator, || {
                 self.executor.check_cancelled()?;
-                services.seed_admin(&plan, &context)
+                services.seed_admin(&plan, bound.context())
             })?;
         }
         Ok(InitReport {

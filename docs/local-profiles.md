@@ -20,6 +20,7 @@ Neither one deploys anything. Without them, `ix local up` deploys the servers.
 | Option | Effect |
 |---|---|
 | `--bundle example/stack:full` | Selects a bundle in place of a profile. |
+| `--server example/stack:api` | Selects one server in place of a profile. |
 | `--project` | Uses the modules installed for the current project. |
 | `--include-tag`, `--exclude-tag` | Selects some of the servers by chart tag. |
 | `--namespace`, `--tag` | Overrides the namespace or image tag of the servers. |

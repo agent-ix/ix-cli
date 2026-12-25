@@ -15,9 +15,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{
     ApiConnection, ApiReadiness, BootstrapCapabilities, BootstrapConfig, BootstrapRequest,
     BootstrapServices, CatalogEntry, Cluster, ClusterIdentity, CommandRequest, CommandResult,
-    Context, CredentialBroker, DownReport, Environment, Error, ErrorCode, Executor, ManifestSource,
-    MemberOutcome, Mount, Phase, PhaseResult, Power, Program, PromptReply, Question, RefreshMode,
-    Target, TunnelHook,
+    Context, CredentialBroker, DeploymentGuard, DownReport, Environment, Error, ErrorCode,
+    Executor, ManifestSource, MemberOutcome, Mount, Phase, PhaseResult, Power, Program,
+    PromptReply, Question, RefreshMode, Target, TunnelHook,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -1443,6 +1443,8 @@ struct Services {
     calls: Vec<&'static str>,
     credentials: Vec<Option<Reference>>,
     refused: Option<&'static str>,
+    /// Cluster instance of each deployment guard that init lent.
+    guarded: Vec<String>,
 }
 
 impl Services {
@@ -1481,11 +1483,21 @@ impl BootstrapServices<Broker> for Services {
         self.call("preflight")
     }
 
-    fn deploy_defaults(&mut self, (): &Self::Plan, _context: &Context) -> Result<(), Error> {
+    fn deploy_defaults(
+        &mut self,
+        (): &Self::Plan,
+        guard: &DeploymentGuard<'_>,
+    ) -> Result<(), Error> {
+        self.guarded.push(guard.deployment().identity().to_string());
         self.call("deploy")
     }
 
-    fn deploy_identity(&mut self, (): &Self::Plan, _context: &Context) -> Result<(), Error> {
+    fn deploy_identity(
+        &mut self,
+        (): &Self::Plan,
+        guard: &DeploymentGuard<'_>,
+    ) -> Result<(), Error> {
+        self.guarded.push(guard.deployment().identity().to_string());
         self.call("identity")
     }
 

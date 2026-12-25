@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Explicit in-pod administrator recovery and AGE-2349 bootstrap callback.
+//! Explicit in-pod administrator recovery and the seed of a new cluster.
 
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ix_cluster::{Context, Error, ErrorCode, Executor, ProtectedCommandResult};
+use ix_cluster::{Context, Executor, ProtectedCommandResult};
+use ix_deploy::RenderScope;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::kube::{AUTH, Client, SYSTEM};
+use super::principal::{OpenApi, Opened};
 use super::{Code, Failure, Report, accounts, settings};
 
 const DEPLOYMENT: &str = "deployment/identity";
@@ -355,6 +357,20 @@ fn inherited_public_base(
     settings::read_value(client, PUBLIC_BASE)?.ok_or_else(unavailable)
 }
 
+/// Login page below an admitted public origin.
+fn login_url(base: &str) -> Option<url::Url> {
+    let mut url = url::Url::parse(base).ok().filter(|url| {
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })?;
+    url.path_segments_mut().ok()?.pop_if_empty().push("login");
+    Some(url)
+}
+
 /// What preflight admitted: the public login URL and the container it was read from.
 struct Admission {
     url: url::Url,
@@ -387,21 +403,7 @@ impl Admission {
         } else {
             inherited_public_base(client, target)?
         };
-        let mut url = url::Url::parse(&base)
-            .ok()
-            .filter(|url| {
-                url.scheme() == "https"
-                    && url.has_host()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-            })
-            .ok_or_else(unavailable)?;
-        url.path_segments_mut()
-            .map_err(|()| unavailable())?
-            .pop_if_empty()
-            .push("login");
+        let url = login_url(&base).ok_or_else(unavailable)?;
         Ok(Self {
             url,
             container: container.to_owned(),
@@ -478,23 +480,9 @@ fn admin_email(domain: &str) -> Result<String, Failure> {
 }
 
 /// Confirmed seed output retained until the bootstrap controller reaches success.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the production deployment dependency does not yet consume the bootstrap stage"
-    )
-)]
 pub(crate) struct BootstrapReport(Option<Credential>);
 
 impl BootstrapReport {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the production deployment dependency does not yet consume the bootstrap stage"
-        )
-    )]
     pub(super) fn into_report(self) -> Report {
         self.0.map_or_else(
             || Report::new("Administrator already initialized."),
@@ -561,36 +549,41 @@ fn bootstrap(
     }
 }
 
-/// Identity stage for the selected deployment provider's AGE-2349 bootstrap adapter.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the production deployment dependency does not yet consume the bootstrap stage"
-    )
-)]
+/// Seed the administrator of the healthy identity release.
+///
+/// `open` connects the selected principal, which must not be the operator principal.
 #[implements("FR-096-AC-1", "FR-096-AC-2", "FR-096-AC-4")]
 pub(crate) fn seed_admin(
     executor: &impl Executor,
     context: &Context,
+    open: &OpenApi<'_>,
     domain: &str,
-) -> Result<BootstrapReport, Error> {
+) -> Result<BootstrapReport, Failure> {
     context.require_inline_auth()?;
-    seed_with(&Client::new(executor, context), domain)
+    let principals = Opened { context, open };
+    seed_with(
+        &Client::with_principals(executor, context, &principals),
+        domain,
+    )
 }
 
-fn seed_with(client: &Client<'_, impl Executor>, domain: &str) -> Result<BootstrapReport, Error> {
+fn seed_with(client: &Client<'_, impl Executor>, domain: &str) -> Result<BootstrapReport, Failure> {
     // The deployed CLI returns admin_exists without any generation-bound proof.
-    bootstrap(client, domain, || Ok(None)).map_err(|failure| {
-        Error::new(
-            if failure.code == Code::Interrupted {
-                ErrorCode::Interrupted
-            } else {
-                ErrorCode::Failed
-            },
-            failure.to_string(),
-        )
-    })
+    bootstrap(client, domain, || Ok(None))
+}
+
+/// Refuse a chart whose local render already rules out the seed.
+///
+/// A render without the value in this form is left to the preflight of the deployed container.
+#[implements("FR-096-AC-5")]
+pub(crate) fn admit_render(scope: &RenderScope) -> Result<(), Failure> {
+    match scope.config_value("identity-config", PUBLIC_BASE) {
+        Some(base) if login_url(base).is_none() => Err(Failure::new(
+            Code::Unavailable,
+            "The administrator seed needs an HTTPS public base URL. Set domain.publicBaseUrl in the local settings or IX_PUBLIC_BASE_URL, or use --skip-auth.",
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -602,8 +595,8 @@ mod tests {
     use std::path::Path;
 
     use ix_cluster::{
-        ApiConnection, ApiReadiness, Cluster, CommandRequest, CommandResult, Environment, Program,
-        Target,
+        ApiConnection, ApiReadiness, Cluster, CommandRequest, CommandResult, Environment, Error,
+        ErrorCode, Program, Target,
     };
     use ix_trace_rs::trace;
 
@@ -614,7 +607,7 @@ mod tests {
         fixture: &ExecutorFixture,
         context: &Context,
         domain: &str,
-    ) -> Result<BootstrapReport, Error> {
+    ) -> Result<BootstrapReport, Failure> {
         let elevated = Fake::elevated();
         seed_with(
             &Client::with_principals(fixture, context, &elevated),
@@ -1040,7 +1033,7 @@ mod tests {
             renderer: terminal.stdout,
             terminal: &mut session,
         };
-        super::super::render_bootstrap(report, &mut output)?;
+        super::super::render_bootstrap(Some(report), &[], &mut output)?;
         let stdout = String::from_utf8(stdout)?;
         assert_eq!(stdout.matches(SECRET_SENTINEL).count(), 1);
         assert!(stdout.contains("kubeconfig issue"));

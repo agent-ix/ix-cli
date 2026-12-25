@@ -49,6 +49,26 @@ impl Principals for Context {
     }
 }
 
+/// Connects to the Kubernetes API of a verified context.
+pub(crate) type OpenApi<'a> =
+    dyn Fn(&Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> + 'a;
+
+/// A context whose selected principal is reached through the invocation's API provider.
+pub(super) struct Opened<'a> {
+    pub(super) context: &'a Context,
+    pub(super) open: &'a OpenApi<'a>,
+}
+
+impl Principals for Opened<'_> {
+    fn selected(&self) -> Result<Box<dyn KubernetesApi>, Failure> {
+        Ok((self.open)(self.context)?)
+    }
+
+    fn bearer(&self, token: &str) -> Result<Box<dyn KubernetesApi>, Failure> {
+        self.context.bearer(token)
+    }
+}
+
 /// One reply with its bounded body.
 pub(super) struct Reply {
     pub(super) status: u16,

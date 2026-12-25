@@ -31,7 +31,9 @@ The init controller SHALL resolve an ordered default release set and run only th
 
 ## Behavior
 
-When resolving GHCR credentials in normal mode, the credential service SHALL check `IX_GHCR_TOKEN`, then `GITHUB_TOKEN`, `GH_TOKEN`, `GHCR_TOKEN`, `CR_PAT`, then the active secret backend before prompting. When `--reconfigure-credentials` is set, the controller SHALL obtain a fresh credential via masked input, store it in the active writable backend and bind that value for the entire init, including nested deployments. If the input is refused, cancelled or unusable, then the controller SHALL stop before cluster mutation.
+When resolving GHCR credentials in normal mode, the credential service SHALL check `IX_GHCR_TOKEN`, then `GITHUB_TOKEN`, `GH_TOKEN`, `GHCR_TOKEN`, `CR_PAT`, then the active secret backend before prompting. When `--reconfigure-credentials` is set, the controller SHALL obtain a fresh credential via masked input, store it in the active writable backend and bind that value for the entire init, including nested deployments. If the input is refused, cancelled or unusable, then the controller SHALL stop before cluster mutation. A credential entered because no source supplied one is stored in the same way.
+
+A forced replacement is stored even while a credential variable is set. That variable still ranks first for later commands, so the controller SHALL warn once and name it.
 
 When credential setup would write to a shared legacy age store, the controller SHALL refuse before prompting or mutating the cluster. Read-only shared-store access follows the [settings and credential contract](../host/FR-051-settings-credentials-and-observability.md) and the [shared-age write preflight](../secrets/FR-080-shared-age-store.md).
 
@@ -56,6 +58,7 @@ The controller SHALL report completed, failed, skipped and interrupted stages th
 | FR-067-AC-2 | The controller requests the credential once per invocation with the forced flag and passes the returned reference to deployment preflight. Cancellation, unavailable protected input or a shared legacy age backend causes zero cluster mutations. | Test |
 | FR-067-AC-3 | Even when filters select `auth` with `--skip-auth`, only its normal default deploy runs and in-pod seed is never called. Without the flag and with an empty default set, dedicated deployment runs once, seed runs only after health, and the result requests the scoped handoff. | Test |
 | FR-067-AC-4 | A failed release stage stops init before the identity stage, and retry reconciles the release stage again before identity. A failed administrator seed reports the administrator stage as failed with the provider's recovery diagnostic, and retry reconciles identity before the seed stage. | Test |
+| FR-067-AC-5 | With `IX_GHCR_TOKEN` set, a forced replacement is stored and every registry read and pull Secret of that init uses it. One warning names the variable and no output contains either value. Without a terminal, forced replacement and a missing credential are both refused before a cluster provider effect. | Test |
 
 ## Dependencies
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::{Cluster, Context, DeploymentGuard, Executor, KubernetesApi};
+use ix_cluster::{Cluster, DeploymentGuard, Executor};
 use ix_deploy::{
     ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
     Plan, RenderScope,
@@ -23,7 +23,7 @@ use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use ix_tunnel::Unadmitted;
-use ix_ui::{Completion, FrameStatus};
+use ix_ui::{Completion, FrameStatus, Renderer};
 
 use super::catalog::RegistryTokens;
 use super::exposure::{Exposures, Routes, TunnelRoutes};
@@ -33,9 +33,8 @@ use crate::cluster::{certificate_timeout, has_prompt, positive_seconds};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::identity::OpenApi;
 use crate::secrets::{invocation_session, legacy_ghcr_value};
-
-type OpenApi<'a> = dyn Fn(&Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> + 'a;
 
 /// Providers of one live operation.
 pub(super) struct Providers<'a, 'c, E: Executor> {
@@ -45,7 +44,7 @@ pub(super) struct Providers<'a, 'c, E: Executor> {
     pub(super) api: &'a OpenApi<'a>,
     pub(super) environment: &'a dyn Fn(&str) -> Option<OsString>,
     pub(super) token: &'a dyn Fn() -> Result<Option<SecretValue>, DeployError>,
-    /// Lifecycle of the scope that supplies a selected profile or bundle.
+    /// Lifecycle of the scope that supplies a selected module.
     pub(super) installer: Option<&'a Installer<'a, CanonicalAdmission>>,
     /// Whether an operator can answer a question.
     pub(super) interactive: bool,
@@ -75,10 +74,7 @@ pub(super) fn run(
         json: args.get_flag("json"),
     };
     let session = invocation_session(args)?;
-    let tokens = RegistryTokens {
-        session: &session,
-        compatible: legacy_ghcr_value,
-    };
+    let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
     let charts = systems.charts(&tokens)?;
     let mut start = |installer: Option<&Installer<'_, CanonicalAdmission>>| {
         systems.on_cluster(|executor, cluster| {
@@ -153,7 +149,7 @@ pub(super) fn deploy<E: Executor + Sync>(
     } else {
         inputs.live_plan(selected, bound.identity().to_string(), charts)?
     };
-    let mut plan = Helm::new(executor).resolve_dependencies(plan)?;
+    let plan = Helm::new(executor).resolve_dependencies(plan)?;
     if let Some(error) = cluster.refresh_for_deployment(&inputs.hosts, request.certificates)? {
         warn(
             output,
@@ -164,31 +160,20 @@ pub(super) fn deploy<E: Executor + Sync>(
         )?;
     }
     let guard = cluster.guard_deployment(&bound)?;
-    let mut exposures = Exposures::new(routes, &bound);
-    let applied = exposures.prepare(&mut plan).and_then(|()| {
-        let title = format!("ix local up · {}", selected.title());
-        apply(providers, &guard, plan, title, request, output)
-    });
-    let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
-    for (key, error) in &unconfirmed {
-        let message = format!(
-            "The tunnel exposure of {}/{} is not confirmed: {error}",
-            key.namespace(),
-            key.name().as_str()
-        );
-        warn(output, Record::error(error.code().as_str(), &message))?;
-    }
-    let (plan, reports) = applied?;
-    let deployed = reports.iter().all(|report| report.outcome.succeeded());
+    let title = format!("ix local up · {}", selected.title());
+    let Converged {
+        plan,
+        reports,
+        mut complete,
+    } = converge((providers, routes), &guard, plan, title, request, output)?;
     let mut text = if request.json {
         let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
             .map_err(HostError::OutputEncoding)?;
         json.push('\n');
         json
     } else {
-        report(&plan, &reports, inputs, output)
+        report(&plan, &reports, inputs, output.renderer)
     };
-    let mut complete = deployed && unconfirmed.is_empty();
     if complete && selected.expose {
         for release in plan.releases() {
             match routes.expose(&bound, release.key()) {
@@ -216,6 +201,47 @@ pub(super) fn deploy<E: Executor + Sync>(
         ExitCode::from(1)
     };
     Ok((exit, reports))
+}
+
+/// Observed result of one applied plan.
+pub(super) struct Converged {
+    pub(super) plan: Plan,
+    pub(super) reports: Vec<ApplyReport>,
+    /// Whether every release converged and every recorded exposure is confirmed.
+    pub(super) complete: bool,
+}
+
+/// Apply a plan under the guard and keep the recorded exposures of its releases.
+#[implements("FR-109-AC-1", "FR-129-AC-3")]
+pub(super) fn converge<E: Executor + Sync>(
+    (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
+    guard: &DeploymentGuard<'_>,
+    mut plan: Plan,
+    title: String,
+    request: &Request,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<Converged, HostError> {
+    let mut exposures = Exposures::new(routes, guard.deployment());
+    let applied = exposures
+        .prepare(&mut plan)
+        .and_then(|()| apply(providers, guard, plan, title, request, output));
+    let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
+    for (key, error) in &unconfirmed {
+        let message = format!(
+            "The tunnel exposure of {}/{} is not confirmed: {error}",
+            key.namespace(),
+            key.name().as_str()
+        );
+        warn(output, Record::error(error.code().as_str(), &message))?;
+    }
+    let (plan, reports) = applied?;
+    let complete =
+        unconfirmed.is_empty() && reports.iter().all(|report| report.outcome.succeeded());
+    Ok(Converged {
+        plan,
+        reports,
+        complete,
+    })
 }
 
 fn warn(
@@ -309,11 +335,11 @@ fn preflight(plan: &Plan) -> Result<Vec<String>, DeployError> {
 }
 
 #[implements("FR-162-AC-3")]
-fn report(
+pub(super) fn report(
     plan: &Plan,
     reports: &[ApplyReport],
     inputs: &Inputs,
-    output: &InvocationOutput<'_, '_, impl Write, impl Write>,
+    renderer: Renderer,
 ) -> String {
     let mut text = String::new();
     let mut addresses = Vec::new();
@@ -334,6 +360,6 @@ fn report(
     }
     let urls = addresses.iter().map(String::as_str).collect::<Vec<_>>();
     let hosts = inputs.hosts.iter().map(String::as_str).collect::<Vec<_>>();
-    text.push_str(&output.renderer.ingress(&urls, &hosts));
+    text.push_str(&renderer.ingress(&urls, &hosts));
     text
 }
