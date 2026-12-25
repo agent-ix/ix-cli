@@ -82,7 +82,7 @@ fn private_file(path: &Path, contents: &str) -> io::Result<()> {
         .write_all(contents.as_bytes())
 }
 
-fn same_output(actual: Output, expected: &Output) {
+fn same_output(actual: &Output, expected: &Output) {
     assert_eq!(actual.status, expected.status);
     assert_eq!(actual.stdout, expected.stdout);
     assert_eq!(actual.stderr, expected.stderr);
@@ -122,9 +122,9 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
     assert!(!fixture.record().exists());
     private_file(&fixture.project.join(".ix/config.yaml"), YES)?;
     private_file(&fixture.command_root.join("config.yaml"), YES)?;
-    same_output(fixture.command(&route).output()?, &baseline);
+    same_output(&fixture.command(&route).output()?, &baseline);
     same_output(
-        fixture
+        &fixture
             .command(&route)
             .arg("--config-root")
             .arg(&fixture.command_root)
@@ -143,7 +143,7 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
         "telemetry: {enabled: true}\ntelemetry: {enabled: true}",
     ] {
         private_file(&fixture.consent(), malformed)?;
-        same_output(fixture.command(&route).output()?, &baseline);
+        same_output(&fixture.command(&route).output()?, &baseline);
         assert!(!fixture.record().exists(), "{malformed}");
     }
     private_file(&fixture.consent(), YES)?;
@@ -151,12 +151,12 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
         .write(true)
         .open(fixture.consent())?
         .set_len(1024 * 1024 + 1)?;
-    same_output(fixture.command(&route).output()?, &baseline);
+    same_output(&fixture.command(&route).output()?, &baseline);
     assert!(!fixture.record().exists());
     private_file(&fixture.consent(), YES)?;
     for value in ["false", "", "TRUE", " true", "true "] {
         same_output(
-            fixture
+            &fixture
                 .command(&route)
                 .env("IX_TELEMETRY", value)
                 .output()?,
@@ -165,7 +165,7 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
         assert!(!fixture.record().exists());
     }
     same_output(
-        fixture
+        &fixture
             .command(&route)
             .env("IX_TELEMETRY", std::ffi::OsString::from_vec(vec![0xff]))
             .output()?,
@@ -175,7 +175,7 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
     check_default_root_precedence(&fixture, &route, &baseline)?;
     private_file(&fixture.consent(), NO)?;
     same_output(
-        fixture
+        &fixture
             .command(&route)
             .env("IX_TELEMETRY", "true")
             .output()?,
@@ -185,7 +185,7 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
     fs::remove_file(fixture.record())?;
     fs::remove_file(fixture.consent())?;
     same_output(
-        fixture
+        &fixture
             .command(&route)
             .env("IX_TELEMETRY", "true")
             .output()?,
@@ -201,28 +201,28 @@ fn check_default_root_precedence(
     baseline: &Output,
 ) -> io::Result<()> {
     same_output(
-        fixture.command(route).env_remove("HOME").output()?,
+        &fixture.command(route).env_remove("HOME").output()?,
         baseline,
     );
     let _ = event(&fixture.record(), "config", "ok")?;
     fs::remove_file(fixture.record())?;
     private_file(&fixture.home.join(".config/ix/config.yaml"), YES)?;
     same_output(
-        fixture.command(route).env("XDG_CONFIG_HOME", "").output()?,
+        &fixture.command(route).env("XDG_CONFIG_HOME", "").output()?,
         baseline,
     );
     let home_record = fixture.home.join(".config/ix/telemetry/operation.json");
     let _ = event(&home_record, "config", "ok")?;
     fs::remove_file(&home_record)?;
     same_output(
-        fixture
+        &fixture
             .command(route)
             .env("XDG_CONFIG_HOME", ".")
             .output()?,
         baseline,
     );
     same_output(
-        fixture
+        &fixture
             .command(route)
             .env_remove("XDG_CONFIG_HOME")
             .env("HOME", ".")
@@ -230,7 +230,7 @@ fn check_default_root_precedence(
         baseline,
     );
     same_output(
-        fixture
+        &fixture
             .command(route)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("HOME")
