@@ -55,7 +55,8 @@ another module that it lists as a member. The defaults are public, so put no
 credential in them.
 
 A module chart cannot use the credentials of your host or cluster. IX refuses to
-plan a chart that declares one in `ix-local.secrets.yaml` or that pulls images
-with the `ghcr-creds` Secret.
+plan a chart that declares one in `ix-local.secrets.yaml`, or that names the
+`ghcr-creds` Secret anywhere in a rendered object, for example to pull an image,
+mount a volume or set an environment variable.
 
 `ix module validate` checks the definition.

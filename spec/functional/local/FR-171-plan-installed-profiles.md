@@ -86,9 +86,16 @@ another kind of handoff is refused too.
 
 Installation trusts a module's content. It grants the module's charts no host or
 cluster credential. A selected chart, or a chart bundled in it, that declares a
-managed Secret in `ix-local.secrets.yaml` is refused before Helm starts. One
-whose rendered objects name the managed `ghcr-creds` Secret is refused after the
-local render. Both refusals make the whole plan unavailable. IX offers no
+managed Secret in `ix-local.secrets.yaml` is refused before Helm starts.
+
+A chart that renders an object with a value equal to `ghcr-creds`, the name of
+the managed registry Secret, is refused after the local render. The field that
+holds the value does not matter, so image pulls from any registry, volumes,
+environment references and an object with that name are all refused. The rule
+also covers a hook that the planned operation would not run, because a later
+operation can run it.
+
+Both refusals make the whole plan unavailable. IX offers no
 operator grant for these sources. A later grant must name the exact artifact,
 server, source and destination, as
 [credential preflight](./FR-113-preflight-deployment-credentials.md) requires.
@@ -106,7 +113,7 @@ executable, which a chart deployment does not start.
 | FR-171-AC-4 | Tag filters select servers by chart annotations, and a filter that matches none is refused. `--namespace` and `--tag` apply to the selected servers. Combining a profile with a bundle, a service name or source mode is an invalid invocation. | Test |
 | FR-171-AC-5 | Authorization of a plan returns one lease for each distinct binding while its receipts are current. After the profile's module is replaced or uninstalled, or trust in a member's module is revoked, authorization returns a typed refusal and no lease. A project-scope plan is refused by a user-scope installer. | Test |
 | FR-171-AC-6 | Plan and diff previews of a profile make zero credential lookups and zero writes. The report contains no value from the defaults or the site file. | Test |
-| FR-171-AC-7 | A selected module chart that declares a credential from an environment name, a cluster Secret or a generator, itself or in a bundled chart, is refused with no Helm call and no credential lookup. One that renders a reference to `ghcr-creds` is refused after the render. The same module installs, and a filter that excludes the server plans the others. | Test |
+| FR-171-AC-7 | A selected module chart that declares a credential from an environment name, a cluster Secret or a generator, itself or in a bundled chart, is refused with no Helm call and no credential lookup. One that renders `ghcr-creds` as an image pull secret of a service account or a workload, with an image of any registry, in a Secret or projected volume, in `secretKeyRef` or `envFrom`, as an Ingress TLS secret, as the name of an object, or in a Pod that is an inactive hook is refused after the render. One that names only another Secret of its own is planned. The same module installs, and a filter that excludes the server plans the others. | Test |
 
 ## Dependencies
 
