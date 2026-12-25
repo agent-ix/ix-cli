@@ -21,6 +21,7 @@ use ix_cluster::{
 };
 use ix_discovery::Namespace;
 use ix_marketplace::ArtifactDigest;
+use ix_marketplace::lifecycle::ReceiptLease;
 use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
@@ -36,10 +37,10 @@ use crate::rollout::{self, RolloutDetail};
 use crate::source_image;
 use crate::{
     ApplyReport, ApplySession, Change, CredentialRequirement, CredentialSource, DeployError,
-    DeployErrorCode, DesiredRelease, EffectOwner, EffectSet, HelmUpgrade, ImageChange, ObjectKey,
-    ObjectObservation, Outcome, Plan, PreparedImage, ReleaseKey, ReleaseName, ReleaseObservation,
-    RenderMode, RenderScope, RestartEvidence, Rollout, WorkloadReport, plan_helm_effects,
-    reconcile_workloads,
+    DeployErrorCode, DesiredRelease, EffectOwner, EffectSet, HelmUpgrade, ImageChange,
+    ModulePlanError, ModuleReceipts, ObjectKey, ObjectObservation, Outcome, Plan, PreparedImage,
+    ReleaseKey, ReleaseName, ReleaseObservation, RenderMode, RenderScope, RestartEvidence, Rollout,
+    WorkloadReport, plan_helm_effects, reconcile_workloads,
 };
 
 /// Longest time for one Helm command with all its hooks.
@@ -114,6 +115,9 @@ pub struct LiveSession<'a, 'c, E: Executor> {
     helm: Option<u64>,
     /// Verified image identity of each source release.
     images: BTreeMap<ReleaseKey, String>,
+    receipts: Option<&'a dyn ModuleReceipts>,
+    /// Current receipts of the module releases, until the first Helm command ran.
+    leases: Vec<ReceiptLease<'a>>,
 }
 
 /// Verified objects that a [`LiveSession`] borrows for one operation.
@@ -130,6 +134,8 @@ pub struct LiveParts<'a, 'c, E: Executor> {
     pub credentials: &'a mut dyn CredentialSource,
     /// Receiver of progress events.
     pub progress: &'a mut dyn DeployProgress,
+    /// Receipt authority of the scope that planned the module releases.
+    pub receipts: Option<&'a dyn ModuleReceipts>,
 }
 
 impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
@@ -143,6 +149,7 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             api,
             credentials,
             progress,
+            receipts,
         } = parts;
         Self {
             executor,
@@ -154,7 +161,33 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             options,
             helm: None,
             images: BTreeMap::new(),
+            receipts,
+            leases: Vec::new(),
         }
+    }
+
+    /// Authorize the receipts of every module release again, before any effect.
+    #[implements("FR-181-AC-9")]
+    fn reauthorize(&self, plan: &Plan) -> Result<Vec<ReceiptLease<'a>>, DeployError> {
+        let Some(receipts) = self.receipts else {
+            return if plan
+                .releases()
+                .iter()
+                .any(|release| release.authority.is_some())
+            {
+                Err(unavailable(
+                    "A marketplace deployment requires the reauthorization of its receipt.",
+                ))
+            } else {
+                Ok(Vec::new())
+            };
+        };
+        plan.authorize(receipts).map_err(|error| match error {
+            ModulePlanError::Deployment(error) => error,
+            ModulePlanError::Lifecycle(error) => unavailable(format!(
+                "The receipt of a planned module release is not current: {error}"
+            )),
+        })
     }
 
     /// Refuse a Helm client whose requests the gate does not support.
@@ -494,14 +527,10 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         if plan.cluster() != self.guard.deployment().identity().to_string() {
             return Err(conflict("The plan belongs to another cluster instance."));
         }
+        self.leases = self.reauthorize(plan)?;
         self.check_helm()?;
         for release in plan.releases() {
             let key = release.key();
-            if release.authority.is_some() {
-                return Err(unavailable(
-                    "A marketplace deployment requires the reauthorization of its receipt.",
-                ));
-            }
             if release.requires_local_build() && release.local_build.is_none() {
                 return Err(unavailable(
                     "The load recipe of a source names no comparable image identity.",
@@ -621,7 +650,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         }
         self.progress
             .event(DeployEvent::Phase(key.clone(), DeployPhase::Install));
-        self.guarded(
+        let started = self.guarded(
             Admission {
                 release: key,
                 scope: classified(release)?,
@@ -632,8 +661,10 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
                 operation: Operation::Apply { intent },
             },
             args,
-        )
-        .map(drop)
+        );
+        // The operation has started, so another change of the scope may proceed.
+        self.leases.clear();
+        started.map(drop)
     }
 
     #[implements("FR-107-AC-1", "FR-110-AC-3", "FR-162-AC-1")]

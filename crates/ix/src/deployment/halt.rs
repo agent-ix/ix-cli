@@ -98,6 +98,7 @@ pub(super) fn perform(
             api: &|context| systems.api(context),
             environment: &|_| None,
             token: &|| Ok(None),
+            installer: None,
             interactive: false,
         };
         halt(&providers, &selection, options, output)
@@ -345,6 +346,7 @@ pub(super) fn halt<E: Executor + Sync>(
                 api: &*api,
                 credentials: &mut credentials,
                 progress: &mut progress,
+                receipts: None,
             },
             options,
         )

@@ -82,7 +82,9 @@ holds the scope, receipt and activation. When an operation on the plan starts,
 IX authorizes every binding again and keeps the leases until the operation has
 started. An inactive, replaced, removed or untrusted binding refuses the whole
 plan before any credential lookup or Helm mutation. A release that carries
-another kind of handoff is refused too.
+another kind of handoff is refused too. The operation has started when its first
+Helm command returned. Until then, a change of the scope or of its trust waits.
+Afterwards such a change does not stop the operation.
 
 Installation trusts a module's content. It grants the module's charts no host or
 cluster credential. A selected chart, or a chart bundled in it, that declares a
@@ -95,7 +97,18 @@ environment references and an object with that name are all refused. The rule
 also covers a hook that the planned operation would not run, because a later
 operation can run it.
 
-Both refusals make the whole plan unavailable. IX offers no
+A pod or a service account of a module chart SHALL NOT name any other Secret that
+its release does not create. The namespace can hold Secrets of the operator or of
+another release, and a name is no authority to read them. IX reads each Secret
+name in a key reference, an environment source, a volume, a driver reference and
+a pull Secret list of every rendered object, a hook that the planned operation
+would not run included. A Secret counts as created when the release renders it,
+as a regular object or as a hook of the planned operation, in the namespace of
+the reference. An optional reference and a Secret that does not exist are refused
+too. The TLS Secret of an Ingress stays allowed, because only the ingress
+controller reads it.
+
+These refusals make the whole plan unavailable. IX offers no
 operator grant for these sources. A later grant must name the exact artifact,
 server, source and destination, as
 [credential preflight](./FR-113-preflight-deployment-credentials.md) requires.
@@ -114,6 +127,8 @@ executable, which a chart deployment does not start.
 | FR-181-AC-5 | Authorization of a plan returns one lease for each distinct binding while its receipts are current. After the profile's module is replaced or uninstalled, or trust in a member's module is revoked, authorization returns a typed refusal and no lease. A project-scope plan is refused by a user-scope installer. | Test |
 | FR-181-AC-6 | Plan and diff previews of a profile make zero credential lookups and zero writes. The report contains no value from the defaults or the site file. | Test |
 | FR-181-AC-7 | A selected module chart that declares a credential from an environment name, a cluster Secret or a generator, itself or in a bundled chart, is refused with no Helm call and no credential lookup. One that renders `ghcr-creds` as an image pull secret of a service account or a workload, with an image of any registry, in a Secret or projected volume, in `secretKeyRef` or `envFrom`, as an Ingress TLS secret, as the name of an object, or in a Pod that is an inactive hook is refused after the render. One that names only another Secret of its own is planned. The same module installs, and a filter that excludes the server plans the others. | Test |
+| FR-181-AC-8 | A module chart whose container, init container, Secret, projected or driver volume, pull Secret list, service account, scheduled job or inactive hook names a Secret that the release does not render is refused after the render, and the refusal names that Secret. The same chart is planned when it also renders the Secret. An Ingress TLS secret of another name is planned. | Test |
+| FR-181-AC-9 | `ix local up --profile` deploys the servers of a current profile. When trust in an artifact is revoked after the plan and before the start, the command is refused with zero writes. A revocation that begins after the first write waits for the first Helm command, and the deployment completes. A module release without a receipt authority is refused. | Test |
 
 ## Dependencies
 

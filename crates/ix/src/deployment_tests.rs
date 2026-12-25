@@ -26,8 +26,12 @@ use ix_discovery::{
     DeploymentMetadata, DiscoveryError, DiscoveryErrorCode, DiscoveryMode, GhcrOrganization,
     Namespace, PublicChartSource, RegistryCredentialLookup,
 };
-use ix_marketplace::ArtifactDigest;
 use ix_marketplace::execution::{OperationGrant, OperationProvider as _};
+use ix_marketplace::lifecycle::{
+    ArtifactAccess, ArtifactLimits, AuthorityStore, Installer, LocalArtifacts, Revocation,
+    Uninterrupted,
+};
+use ix_marketplace::{ArtifactDigest, InstallScope, ResolutionLock};
 use ix_module::protocol::{BrokerFailure, JsonObject};
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Keyring, Presence, SecretValue,
@@ -45,6 +49,7 @@ use super::live::{self, Providers, Request};
 use super::{Inputs, Selected, Systems, local_operations};
 use crate::diagnostics::HostError;
 use crate::dispatch::InvocationOutput;
+use crate::module_tests::{package, stack};
 use crate::terminal::Terminal;
 
 /// Result of one operation with its two output streams.
@@ -435,6 +440,7 @@ impl Fixture {
                         (name == "FIRST_PASSWORD").then_some(self.password?.into())
                     },
                     token: &|| Ok(self.token.map(SecretValue::new)),
+                    installer: None,
                     interactive: false,
                 };
                 live::deploy(
@@ -1355,5 +1361,116 @@ fn a_read_operation_returns_only_its_listed_fields() -> Test {
             ],
         }))
     );
+    Ok(())
+}
+
+/// Trust and activate the modules of the profile `development` in the user scope.
+///
+/// Returns the scope and the artifact of its server `api`.
+fn install_profile(fixture: &Fixture) -> Result<(InstallScope, ArtifactDigest), Box<dyn Error>> {
+    let state = fixture.root.path().join("config");
+    fs::create_dir(&state)?;
+    let scope = InstallScope::user(&state)?;
+    let services = stack::publish_services(fixture.root.path(), "1.0.0")?;
+    let profiles = stack::publish_stack(fixture.root.path(), "1.0.0", stack::API_DEFAULTS)?;
+    let sources = [package::source(fixture.root.path())?];
+    let (artifacts, authority) = (LocalArtifacts::new(&sources), AuthorityStore::new(&scope));
+    let (admission, reserved) = (
+        crate::installed::admission()?,
+        crate::routes::reserved_roots(),
+    );
+    let installer = Installer::new(
+        scope.clone(),
+        &artifacts,
+        &authority,
+        Some(&admission),
+        &reserved,
+        ArtifactLimits::default(),
+    )?;
+    let document = json!({
+        "schema_version": 1, "scope": scope, "roots": [stack::STACK],
+        "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+        "artifacts": [profiles.node, services.node],
+    });
+    let lock = ResolutionLock::decode(document.to_string().as_bytes(), &scope)?;
+    let plan = installer.plan(lock, true, None)?;
+    authority.trust(&plan.requests().collect::<Vec<_>>())?;
+    installer.install(
+        &plan,
+        &plan.authorize(|_| true)?,
+        None,
+        ArtifactAccess::Offline,
+        &Uninterrupted,
+    )?;
+    Ok((scope, services.digest))
+}
+
+fn up_profile(fixture: &Fixture) -> Ran {
+    let args = fixture.parse(&["local", "up", "--profile", "agent-ix/stack:development"])?;
+    Ok(Streams::capture(|output| {
+        super::run(fixture, &args, output)
+    }))
+}
+
+#[test]
+#[trace("FR-181-AC-9")]
+fn a_profile_whose_trust_ends_after_its_plan_starts_nothing() -> Test {
+    let fixture = Fixture::new()?;
+    let (scope, digest) = install_profile(&fixture)?;
+    let revoked = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&revoked);
+    // The first API request follows the plan and precedes the start.
+    fixture.api.state().interference = Some(Box::new(move |_, _| {
+        if !done.load(Ordering::Relaxed) {
+            let revocation = Revocation::Artifact(digest.clone());
+            let ended = AuthorityStore::new(&scope).revoke(&revocation).is_ok();
+            done.store(ended, Ordering::Relaxed);
+        }
+    }));
+    let (exit, stdout, _) = up_profile(&fixture)?;
+    let error = exit.err().ok_or("the deployment was not refused")?;
+    assert!(revoked.load(Ordering::Relaxed));
+    assert!(error.to_string().contains("not current"), "{error}");
+    assert_eq!(stdout, "");
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-181-AC-9")]
+fn a_started_profile_deployment_completes_before_its_trust_ends() -> Test {
+    let fixture = Fixture::new()?;
+    let (scope, digest) = install_profile(&fixture)?;
+    let ended = Arc::new(AtomicBool::new(false));
+    let waited = Arc::new(AtomicBool::new(false));
+    let revocation = Arc::new(Mutex::new(None));
+    let (signal, blocked, thread) = (
+        Arc::clone(&ended),
+        Arc::clone(&waited),
+        Arc::clone(&revocation),
+    );
+    fixture.api.state().interference = Some(Box::new(move |line, _| {
+        let mut thread = locked(&thread);
+        if line.starts_with("GET ") || thread.is_some() {
+            return;
+        }
+        let (scope, digest, signal) = (scope.clone(), digest.clone(), Arc::clone(&signal));
+        *thread = Some(std::thread::spawn(move || {
+            let result = AuthorityStore::new(&scope).revoke(&Revocation::Artifact(digest));
+            signal.store(true, Ordering::SeqCst);
+            result.is_ok()
+        }));
+        // Time in which a revocation without a held lease would end.
+        std::thread::sleep(Duration::from_millis(200));
+        blocked.store(!ended.load(Ordering::SeqCst), Ordering::SeqCst);
+    }));
+    let (exit, stdout, stderr) = up_profile(&fixture)?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    place(&stdout, "apps/api: converged")?;
+    place(&stdout, "apps/store: converged")?;
+    let thread = locked(&revocation).take().ok_or("no write was observed")?;
+    assert!(thread.join().is_ok_and(|revoked| revoked));
+    assert!(waited.load(Ordering::SeqCst));
+    assert!(up_profile(&fixture)?.0.is_err());
     Ok(())
 }

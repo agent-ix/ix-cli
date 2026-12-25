@@ -717,6 +717,14 @@ fn registry_references() -> Vec<(&'static str, String)> {
             ),
         ),
         (
+            "driver volume",
+            workload("{volumes: [{name: login, csi: {nodePublishSecretRef: {name: ghcr-creds}}}]}"),
+        ),
+        (
+            "init container",
+            workload("{initContainers: [{envFrom: [{secretRef: {name: ghcr-creds}}]}]}"),
+        ),
+        (
             "envFrom",
             container("envFrom: [{secretRef: {name: ghcr-creds}}]"),
         ),
@@ -758,7 +766,7 @@ fn registry_references() -> Vec<(&'static str, String)> {
 }
 
 #[test]
-#[trace("FR-181-AC-7", "FR-181-AC-3")]
+#[trace("FR-181-AC-7", "FR-181-AC-8", "FR-181-AC-3")]
 fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> Test {
     let root = TempDir::new()?;
     let path = root.path().join("server.tgz");
@@ -847,9 +855,20 @@ fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> 
             .and_then(|error| error.downcast::<DeployError>().ok())
             .map(|error| error.code());
         assert_eq!(refused, Some(DeployErrorCode::Unavailable), "{form}");
-        // The same reference to a Secret of the chart's own needs no grant.
-        let own = render.replace("ghcr-creds", "server-login");
-        assert!(bind(attempt(&[chart])??, &own).is_ok(), "{form}");
+        // The same reference to another Secret needs one unless the release creates it.
+        let other = render.replace("ghcr-creds", "server-login");
+        let read_by_a_pod = !matches!(form, "ingress" | "object name");
+        let foreign = bind(attempt(&[chart])??, &other);
+        assert_eq!(foreign.is_err(), read_by_a_pod, "{form}");
+        if let Err(error) = foreign {
+            assert!(
+                error.to_string().contains("/server-login"),
+                "{form}: {error}"
+            );
+            let created = object("server", "v1", "Secret", "server-login", "");
+            let own = format!("{other}{created}");
+            assert!(bind(attempt(&[chart])??, &own).is_ok(), "{form}");
+        }
     }
     Ok(())
 }

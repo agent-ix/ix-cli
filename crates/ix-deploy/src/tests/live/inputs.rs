@@ -210,171 +210,23 @@ fn credentials_reach_only_their_admitted_secret_keys() -> Test {
 }
 
 #[test]
-#[trace("FR-113-AC-6")]
-fn a_module_chart_reads_no_operator_credential() -> Test {
-    let key = |source: &str| {
-        format!("secrets:\n  - name: demo\n    keys:\n      - secretKey: password\n{source}")
-    };
-    let reference =
-        "        valueFrom:\n          secretKeyRef: {namespace: apps, name: other, key: token}\n";
-    let registry = "secrets:\n  - name: demo\n    type: dockerconfigjson\n    registries:\n      - host: ghcr.io\n        passwordEnv: DEMO_PASSWORD\n        required: false\n";
-    let pull = "secrets:\n  - name: ghcr-creds\n    keys:\n      - secretKey: .dockerconfigjson\n";
-    let own = "secrets:\n  - name: demo\n    keys:\n      - secretKey: id\n        generate: uuidV4\n      - secretKey: password\n        prompt: Password\n";
-    for (contract, pulls, refused) in [
-        (
-            key("        env: DEMO_PASSWORD\n"),
-            false,
-            Some("apps/demo"),
-        ),
-        (
-            key("        env: [DEMO_PASSWORD]\n        required: false\n"),
-            false,
-            Some("apps/demo"),
-        ),
-        (key(reference), false, Some("apps/demo")),
-        (registry.to_owned(), false, Some("apps/demo")),
-        (pull.to_owned(), false, Some("apps/ghcr-creds")),
-        (own.to_owned(), true, Some("apps/ghcr-creds")),
-        (own.to_owned(), false, None),
-    ] {
-        let mut fixture = Fixture::new(None)?;
-        for service in ["first", "demo"] {
-            fixture.chart(service, &[("config", &CONFIG.replace("settings", service))])?;
+#[trace("FR-181-AC-9")]
+fn a_module_release_without_receipts_starts_nothing() -> Test {
+    let mut fixture = Fixture::new(None)?;
+    fixture.chart("demo", &[("main", CONFIG)])?;
+    let (root, api) = (fixture.root.path().to_owned(), fixture.api.clone());
+    let result = fixture.session(|session, host, cluster| {
+        let mut plan = planned_for(cluster, &root, &["demo"], |_| {})?;
+        for release in &mut plan.releases {
+            release.authority = Some(Box::new(()));
         }
-        write(
-            &fixture.root.path().join("dev/demo/ix-local.secrets.yaml"),
-            &contract,
-        )?;
-        fixture.sources.token = Some(TOKEN.to_owned());
-        fixture
-            .sources
-            .environment
-            .insert("DEMO_PASSWORD".to_owned(), "sentinel".to_owned());
-        let (root, api) = (fixture.root.path().to_owned(), fixture.api.clone());
-        let error = fixture
-            .session(|session, host, cluster| {
-                let mut plan = planned_for(cluster, &root, &["first", "demo"], |_| {})?;
-                for release in &mut plan.releases {
-                    if release.key.name().as_str() == "demo" {
-                        release.authority = Some(Box::new(()));
-                        release.pull_secret = pulls;
-                    }
-                }
-                Helm::new(host)
-                    .prepare_apply(&api, plan)?
-                    .apply(session, true)
-            })
-            .err()
-            .ok_or("the module release was applied")?
-            .to_string();
-        match refused {
-            Some(secret) => assert!(
-                error.contains(secret) && error.contains("without a grant"),
-                "{error}"
-            ),
-            // The receipt is the next check, and it is outside this rule.
-            None => assert!(error.contains("receipt"), "{error}"),
-        }
-        assert_eq!(fixture.sources.lookups, [] as [String; 0]);
-        assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
-    }
-    Ok(())
-}
-
-#[test]
-#[trace("FR-113-AC-7")]
-fn a_module_pod_names_only_secrets_of_its_release() -> Test {
-    let pod = |kind: &str, spec: &str| {
-        let (version, head, tail) = match kind {
-            "Deployment" => ("apps/v1", json!({}), "template"),
-            "CronJob" => ("batch/v1", json!({}), "jobTemplate"),
-            _ => (
-                "batch/v1",
-                json!({"helm.sh/hook": "pre-delete"}),
-                "template",
-            ),
-        };
-        let mut spec: Value = yaml_serde::from_str(spec).unwrap_or_default();
-        spec["containers"][0]["name"] = "main".into();
-        spec["containers"][0]["image"] = "demo:1".into();
-        let mut template =
-            json!({"template": {"metadata": {"labels": {"app": "demo"}}, "spec": spec}});
-        if tail == "jobTemplate" {
-            template = json!({"jobTemplate": {"spec": template}});
-        }
-        template["selector"] = json!({"matchLabels": {"app": "demo"}});
-        json!({
-            "apiVersion": version, "kind": kind,
-            "metadata": {"name": "demo", "annotations": head}, "spec": template,
-        })
-        .to_string()
-    };
-    let deployment = |spec: &str| pod("Deployment", spec);
-    let variable = "containers: [{env: [{name: A, valueFrom: {secretKeyRef: {name: NAME, key: a, optional: true}}}]}]";
-    let own = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: own\n";
-    let account = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: demo\n";
-    let ingress = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: demo\nspec:\n  tls:\n    - secretName: other\n";
-    let refused = [
-        deployment(&variable.replace("NAME", "other")),
-        deployment("containers: [{envFrom: [{secretRef: {name: other}}]}]"),
-        deployment(
-            "{initContainers: [{name: a, image: a, envFrom: [{secretRef: {name: other}}]}], containers: [{}]}",
-        ),
-        deployment("{volumes: [{name: a, secret: {secretName: other}}], containers: [{}]}"),
-        deployment(
-            "{volumes: [{name: a, projected: {sources: [{secret: {name: other}}]}}], containers: [{}]}",
-        ),
-        deployment(
-            "{volumes: [{name: a, csi: {driver: a, nodePublishSecretRef: {name: other}}}], containers: [{}]}",
-        ),
-        deployment("{imagePullSecrets: [{name: other}], containers: [{}]}"),
-        pod("CronJob", &variable.replace("NAME", "other")),
-        pod("Job", &variable.replace("NAME", "other")),
-        format!("{account}secrets:\n  - name: other\n"),
-        format!("{account}imagePullSecrets:\n  - name: other\n"),
-    ];
-    let allowed = [
-        deployment(&variable.replace("NAME", "own")),
-        deployment(&variable.replace("NAME", "declared")),
-        ingress.to_owned(),
-    ];
-    let cases = refused
-        .iter()
-        .map(|template| (template, true, Some("names Secret apps/other")))
-        .chain(
-            allowed
-                .iter()
-                .map(|template| (template, true, Some("receipt"))),
-        )
-        .chain(refused.first().map(|template| (template, false, None)));
-    for (template, module, expected) in cases {
-        let mut fixture = Fixture::new(None)?;
-        fixture.chart("demo", &[("own", own), ("main", template)])?;
-        write(
-            &fixture.root.path().join("dev/demo/ix-local.secrets.yaml"),
-            "secrets:\n  - name: declared\n    keys:\n      - secretKey: id\n        generate: uuidV4\n",
-        )?;
-        let (root, api) = (fixture.root.path().to_owned(), fixture.api.clone());
-        let result = fixture.session(|session, host, cluster| {
-            let mut plan = planned_for(cluster, &root, &["demo"], |_| {})?;
-            for release in &mut plan.releases {
-                if module {
-                    release.authority = Some(Box::new(()));
-                }
-            }
-            Helm::new(host)
-                .prepare_apply(&api, plan)?
-                .apply(session, true)
-        });
-        match (result, expected) {
-            (Err(error), Some(expected)) => {
-                assert!(error.to_string().contains(expected), "{error}\n{template}");
-                assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
-            }
-            (Ok(reports), None) => assert_eq!(outcomes(&reports), [Outcome::Converged]),
-            (result, _) => return Err(format!("{result:?}\n{template}").into()),
-        }
-    }
+        Helm::new(host)
+            .prepare_apply(&api, plan)?
+            .apply(session, true)
+    });
+    let error = result.err().ok_or("the plan was not refused")?;
+    assert!(error.to_string().contains("receipt"), "{error}");
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
     Ok(())
 }
 

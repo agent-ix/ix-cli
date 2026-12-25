@@ -15,9 +15,11 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::{Cluster, Context, DeploymentGuard, Executor, KubernetesApi};
 use ix_deploy::{
-    ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, Outcome, Plan, RenderScope,
+    ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
+    Plan, RenderScope,
 };
 use ix_discovery::{ChartSource, PublicChartSource};
+use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use ix_tunnel::Unadmitted;
@@ -26,7 +28,7 @@ use ix_ui::{Completion, FrameStatus};
 use super::catalog::RegistryTokens;
 use super::exposure::{Exposures, Routes, TunnelRoutes};
 use super::progress::{Console, Credentials, Events};
-use super::{Inputs, Selected, Systems, unavailable};
+use super::{Inputs, Selected, Systems, unavailable, with_installer};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
@@ -43,6 +45,8 @@ pub(super) struct Providers<'a, 'c, E: Executor> {
     pub(super) api: &'a OpenApi<'a>,
     pub(super) environment: &'a dyn Fn(&str) -> Option<OsString>,
     pub(super) token: &'a dyn Fn() -> Result<Option<SecretValue>, DeployError>,
+    /// Lifecycle of the scope that supplies a selected profile or bundle.
+    pub(super) installer: Option<&'a Installer<'a, CanonicalAdmission>>,
     /// Whether an operator can answer a question.
     pub(super) interactive: bool,
 }
@@ -76,33 +80,41 @@ pub(super) fn run(
         compatible: legacy_ghcr_value,
     };
     let charts = systems.charts(&tokens)?;
-    systems.on_cluster(|executor, cluster| {
-        let providers = Providers {
-            executor,
-            cluster,
-            api: &|context| systems.api(context),
-            environment: &process_env,
-            token: &|| {
-                tokens.token().map_err(|error| {
-                    unavailable(format!("The registry token cannot be read: {error}"))
-                })
-            },
-            interactive: has_prompt(args) && output.terminal.interactive(),
-        };
-        let routes = TunnelRoutes {
-            executor,
-            roots: &inputs.roots,
-            authority: &Unadmitted,
-        };
-        deploy(
-            (&providers, &routes),
-            inputs,
-            selected,
-            &charts,
-            &request,
-            output,
-        )
-    })
+    let mut start = |installer: Option<&Installer<'_, CanonicalAdmission>>| {
+        systems.on_cluster(|executor, cluster| {
+            let providers = Providers {
+                executor,
+                cluster,
+                api: &|context| systems.api(context),
+                environment: &process_env,
+                token: &|| {
+                    tokens.token().map_err(|error| {
+                        unavailable(format!("The registry token cannot be read: {error}"))
+                    })
+                },
+                installer,
+                interactive: has_prompt(args) && output.terminal.interactive(),
+            };
+            let routes = TunnelRoutes {
+                executor,
+                roots: &inputs.roots,
+                authority: &Unadmitted,
+            };
+            deploy(
+                (&providers, &routes),
+                inputs,
+                selected,
+                &charts,
+                &request,
+                output,
+            )
+        })
+    };
+    if selected.module.is_some() {
+        with_installer(args, &inputs.roots, |installer| start(Some(installer)))
+    } else {
+        start(None)
+    }
 }
 
 /// Bounds and presentation of one deployment.
@@ -131,7 +143,12 @@ pub(super) fn deploy<E: Executor + Sync>(
 ) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
-    let plan = if selected.from_source {
+    let plan = if let Some(module) = &selected.module {
+        let installer = providers.installer.ok_or_else(|| {
+            unavailable("The module lifecycle of the selected scope is unavailable.")
+        })?;
+        inputs.module_plan(selected, bound.identity().to_string(), module, installer)?
+    } else if selected.from_source {
         inputs.source_plan(selected, bound.identity().to_string())?
     } else {
         inputs.live_plan(selected, bound.identity().to_string(), charts)?
@@ -149,7 +166,7 @@ pub(super) fn deploy<E: Executor + Sync>(
     let guard = cluster.guard_deployment(&bound)?;
     let mut exposures = Exposures::new(routes, &bound);
     let applied = exposures.prepare(&mut plan).and_then(|()| {
-        let title = format!("ix local up · {}", selected.names.join(", "));
+        let title = format!("ix local up · {}", selected.title());
         apply(providers, &guard, plan, title, request, output)
     });
     let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
@@ -245,6 +262,9 @@ fn apply<E: Executor + Sync>(
                 api: &*api,
                 credentials: &mut credentials,
                 progress: &mut progress,
+                receipts: providers
+                    .installer
+                    .map(|installer| installer as &dyn ModuleReceipts),
             },
             request.options,
         );

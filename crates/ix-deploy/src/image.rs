@@ -123,14 +123,28 @@ pub(crate) struct PendingImage {
 
 impl PendingImage {
     /// Keep only the child rows and credential contracts of rendered children.
-    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2", "FR-181-AC-7")]
+    #[implements(
+        "FR-107-AC-1",
+        "FR-107-AC-3",
+        "FR-113-AC-2",
+        "FR-181-AC-7",
+        "FR-181-AC-8"
+    )]
     pub(crate) fn bind(
         self,
         release: &mut DesiredRelease,
         rendered: &RenderScope,
     ) -> Result<(), DeployError> {
-        if release.authority.is_some() && rendered.registry_named() {
-            return Err(ungranted(&release.key));
+        if release.authority.is_some() {
+            if rendered.registry_named() {
+                return Err(ungranted(&release.key));
+            }
+            if let Some((namespace, name)) = rendered.foreign_secret() {
+                return Err(unavailable(format!(
+                    "The module chart of {} names Secret {namespace}/{name}, which its release does not create, and no operator grant covers it.",
+                    release.key.name().as_str()
+                )));
+            }
         }
         let children = rendered.children();
         if children

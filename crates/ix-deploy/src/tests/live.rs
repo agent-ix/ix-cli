@@ -130,6 +130,7 @@ impl Fixture {
                 api: &self.api,
                 credentials: &mut self.sources,
                 progress: &mut self.events,
+                receipts: None,
             },
             LiveOptions {
                 watchers: NonZeroUsize::new(4).ok_or("no watcher")?,

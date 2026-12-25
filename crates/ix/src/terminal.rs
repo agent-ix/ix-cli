@@ -11,9 +11,7 @@ use std::io::{self, IsTerminal as _, Write};
 
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
-#[cfg(test)]
-use ix_ui::{Capabilities, Theme};
-use ix_ui::{Renderer, TerminalSession};
+use ix_ui::{Capabilities, Renderer, TerminalSession, Theme};
 
 pub(crate) struct Terminal {
     pub(crate) stdout: Renderer,
