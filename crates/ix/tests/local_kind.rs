@@ -230,6 +230,10 @@ impl Lab {
             .count())
     }
 
+    /// The content of the store volume, read through its pod.
+    ///
+    /// After a node restart the recorded rollout is older than the restart, and the
+    /// kubelet refuses `exec` until it has observed the pod again.
     fn marker(&self) -> Test<String> {
         self.kubectl(
             &self.target,
@@ -242,18 +246,25 @@ impl Lab {
                 "--timeout=180s",
             ],
         )?;
-        self.kubectl(
-            &self.target,
-            &[
-                "exec",
-                "-n",
-                "data",
-                "deployment/store",
-                "--",
-                "cat",
-                "/data/marker",
-            ],
-        )
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let marker = self.kubectl(
+                &self.target,
+                &[
+                    "exec",
+                    "-n",
+                    "data",
+                    "deployment/store",
+                    "--",
+                    "cat",
+                    "/data/marker",
+                ],
+            );
+            if marker.is_ok() || Instant::now() >= deadline {
+                return marker;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
     }
 
     fn login(&self) -> Test<String> {
