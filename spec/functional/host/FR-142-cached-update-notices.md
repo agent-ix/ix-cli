@@ -24,7 +24,7 @@ When an eligible command succeeds, the Rust host shall report an available updat
 - An eligible command is a built-in route that succeeded while stderr is an interactive terminal with human diagnostics and no machine result.
 - The routes `update`, `doctor`, `module test` and every `local` command are not eligible. A module test and a command that reaches the cluster change how the process handles signals, so an interrupt could end the host during an installation or have no effect on a check.
 - Automatic work is inactive when the route selected `--offline`, when `CARGO_NET_OFFLINE` is `true`, and in CI. The host is in CI when `CI` is set to anything other than empty, `0` or `false`.
-- Automatic checks follow the resolved `core.updateCheck` settings. `IX_UPDATE_CHECK` set to `false` or `0` also disables them, because the legacy coercion reads every nonempty value as true.
+- Automatic checks follow the resolved `core.updateCheck` settings. A nonempty `IX_UPDATE_CHECK` other than exact `true` disables them.
 - Only a confirmed, unpinned installation is checked. The host shall read the head of the official repository at most once per `intervalHours`, with a three second limit, and cache the result in `update-check.json` under the selected cache root.
 - The host shall record the attempt before it contacts the source. If that write fails, then it shall skip the check. A failed lookup keeps the earlier candidate and waits for the next interval.
 - A cached record applies only to the commit and repository it was made for. A malformed, oversized, future-dated or foreign record is absent.
