@@ -27,12 +27,10 @@ stored in `Secret system/ix-cli-admin-token` and is the canonical artifact an
 operator switches to after `ix local init` finishes.
 
 This command is **Phase 3** of the Operator Privilege Lifecycle defined in
-auth/[FR-008](./FR-008-ix-core-tag-convention.md). After running it and exporting `KUBECONFIG` to the emitted file,
-the operator is no longer using a cluster-admin kubeconfig for routine
-`ix local auth *` operations: the runtime RBAC boundary collapses to exactly
-what identity [FR-034](ix://agent-ix/identity/FR-034) grants (pods/exec on `auth/identity*`), and every other
-cluster-admin verb (read Secrets in `auth`, exec arbitrary pods, delete
-namespaces, get nodes) becomes a 403.
+auth/[FR-008](ix://agent-ix/auth/FR-008). After exporting `KUBECONFIG` to
+the emitted file, the operator has only the credentials of the named
+ServiceAccount. Rust admits routine routes separately using the
+[operation authority contract](./FR-095-bind-local-identity-authority.md).
 
 This command MUST be reachable using only a cluster-admin kubeconfig — the
 operator-scoped kubeconfig it emits does NOT have `get` on the SA Secret, so
@@ -55,11 +53,9 @@ ix local auth kubeconfig issue --output <path> [--context-name <name>] [--force]
 
 ## Behavior
 
-1. Read the active kubeconfig's cluster `server:` URL and CA data via
-   `kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster}'`.
-   The cluster section of the emitted kubeconfig is a verbatim copy of this
-   block (`server`, `certificate-authority-data`, and any
-   `insecure-skip-tls-verify` flag).
+1. Read the selected cluster's `server:` URL and CA data. The npm baseline
+   used `kubectl config view --raw --minify` to select the active context.
+   Rust uses [the verified cluster context](./FR-065-cluster-target-authority.md).
 2. Read `Secret system/ix-cli-admin-token` via
    `kubectl get secret -n system ix-cli-admin-token -o yaml`. The caller MUST
    have `get` on this Secret — typically the cluster-admin kubeconfig
@@ -69,7 +65,11 @@ ix local auth kubeconfig issue --output <path> [--context-name <name>] [--force]
    in-memory. The decoded token SHALL NOT be assigned to a shell variable,
    passed as a process argument, or written to any file other than the
    `--output` kubeconfig.
-4. Assemble a fresh kubeconfig YAML document with:
+4. In Rust, verify the candidate credential using a non-persisting
+   SelfSubjectReview authenticated with that credential at the verified
+   endpoint. Require the exact returned ServiceAccount principal.
+   Verification failure prevents publication. [FR-102](./FR-102-issue-target-bound-operator-kubeconfig.md)
+5. Assemble a fresh kubeconfig YAML document with:
    - `apiVersion: v1`, `kind: Config`
    - one entry under `clusters` named after the source cluster (preserving
      the source's name where available; defaulting to `ix-local`)
@@ -77,11 +77,11 @@ ix local auth kubeconfig issue --output <path> [--context-name <name>] [--force]
    - one entry under `contexts` named per `--context-name` (default `ix-local`)
      binding the cluster and user
    - `current-context:` set to the same value as the context name
-5. Write the assembled document to `--output` and immediately `chmod 600`.
-   The write SHALL be atomic (temp file in the same directory + rename) so
-   a crash mid-write never leaves a partial kubeconfig on disk.
+6. Publish the assembled document atomically with mode `0600`. Rust
+   creates an owner-only temporary file in the same directory and uses
+   atomic no-clobber unless force was requested.
 
-After step 5, the command prints a single one-line hint to stdout:
+After publication, the command prints a single one-line hint to stdout:
 
 ```
 Wrote operator-scoped kubeconfig to <path>. Switch with: export KUBECONFIG=<path>
@@ -108,17 +108,16 @@ command exits non-zero and writes nothing to `--output` on any error.
 
 - **FR-044-CON-1**: The command SHALL NOT make any HTTP, HTTPS,
   WebSocket, gRPC, or other networked request to identity, auth-service,
-  permission-service, or any other ix service. The only outbound calls
-  permitted are to the K8s API server, via `kubectl get`,
-  `kubectl config view`, and equivalent read-only verbs.
+  permission-service, or any other ix service. Outbound calls are
+  limited to the Kubernetes API. Rust may submit the non-persisting
+  SelfSubjectReview alongside resolved cluster reads and the Secret read.
 - **FR-044-CON-2**: The output file SHALL have permissions `0600`
-  immediately after write. Static analysis SHALL verify the `chmod 600`
-  call follows the rename step.
+  from the moment it becomes visible at the destination.
 - **FR-044-CON-3**: The decoded SA token SHALL NOT appear in stdout,
   stderr, ix-cli log files, telemetry events, audit records, OS-level
-  process arguments (`argv`), or environment variables. The token transits
-  process memory only between the base64 decode and the YAML serialize +
-  write.
+  process arguments (`argv`), or environment variables. Rust uses the
+  decoded token only in protected memory, the bound Kubernetes review's
+  authorization header and the owner-only file.
 - **FR-044-CON-4**: The command SHALL fail closed if `Secret
   system/ix-cli-admin-token` is missing, empty, or contains a `.data.token`
   field that does not base64-decode. Emitting a kubeconfig with a placeholder,
@@ -136,17 +135,17 @@ command exits non-zero and writes nothing to `--output` on any error.
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-044-AC-1 | After a fresh `ix local init`, `ix local auth kubeconfig issue --output /tmp/ix-local.yaml` writes a kubeconfig at `/tmp/ix-local.yaml` and exits 0 | Integration test |
-| FR-044-AC-2 | The emitted kubeconfig authenticates as `system:serviceaccount:system:ix-cli-admin`, verified by `kubectl --kubeconfig=<output> create -f - <<EOF\napiVersion: authentication.k8s.io/v1\nkind: SelfSubjectReview\nEOF` returning the SA's identity (portable across kubectl versions), OR by `kubectl --kubeconfig=<output> auth whoami` on kubectl >=1.30 | Integration test |
+| FR-044-AC-2 | The emitted kubeconfig authenticates as `system:serviceaccount:system:ix-cli-admin`. Rust verifies the candidate principal before publication under [FR-102](./FR-102-issue-target-bound-operator-kubeconfig.md). | Integration test |
 | FR-044-AC-3 | `stat -c '%a' <output>` returns `600` immediately after the command exits | Integration test |
 | FR-044-AC-4 | When `Secret system/ix-cli-admin-token` is missing, the command exits non-zero with the `secret_not_found` envelope, and `<output>` is NOT created | Unit test (mocked kubectl) |
 | FR-044-AC-5 | With an existing file at `<output>`, running without `--force` exits non-zero (`output_exists`) and leaves the existing file untouched. Re-running with `--force` overwrites it | Unit test |
 | FR-044-AC-6 | Grep of the combined stdout + stderr of a successful run for the decoded token value returns zero matches (token never leaks to any output stream) | Unit test (mocked kubectl with a known token sentinel) |
 | FR-044-AC-7 | `--context-name foo` causes both `contexts[0].name` and `current-context` of the emitted kubeconfig to equal `foo` | Unit test (parse emitted YAML) |
-| FR-044-AC-8 | The emitted kubeconfig's `clusters[0].cluster.server` and `clusters[0].cluster.certificate-authority-data` byte-match the values returned by `kubectl config view --raw --minify` against the active kubeconfig | Unit test |
+| FR-044-AC-8 | The emitted kubeconfig's server and CA data byte-match the selected source's values. The npm baseline uses the active context, and Rust uses the verified context. | Unit test |
 | FR-044-AC-9 | A `.data.token` value that fails base64 decode produces a non-zero exit, no file written, no token-shaped string in stdout/stderr | Unit test |
 | FR-044-AC-10 | The command never invokes `fetch`, `http`, `https`, port-forward setup, or any HTTP client for identity (matches `auth.md` FR-046-CON-1 posture extended to kubeconfig issuance) | Static / grep CI gate |
 
-## Test pattern
+## npm baseline test pattern
 
 Vitest in `packages/local/tests/auth-kubeconfig-issue.test.ts`. Mock the
 two kubectl calls (`kubectl config view --raw --minify` and
@@ -176,8 +175,10 @@ sequenceDiagram
     CLI->>K8s: kubectl get secret -n system ix-cli-admin-token -o yaml
     K8s-->>CLI: { data.token: <base64> }
     Note over CLI: base64-decode token in memory only
+    CLI->>K8s: Rust verifies the candidate bearer with SelfSubjectReview
+    K8s-->>CLI: Expected operator ServiceAccount principal
     Note over CLI: assemble kubeconfig YAML in memory
-    CLI->>FS: write tempfile + rename + chmod 600
+    CLI->>FS: publish owner-only kubeconfig atomically
     CLI-->>Op: hint: export KUBECONFIG=<path>
 ```
 

@@ -20,9 +20,11 @@ When the dedicated auth stage is selected for `ix local init`, the controller SH
 
 ## Behavior
 
-Consume the verified `ix_cluster::Context` through `BootstrapServices::seed_admin` after dedicated identity deployment reports ready. Invoke the installed `identity.cli init-admin` command in `auth/identity`. Require elevated seed and Secret publication authority on this route. Validate the typed seed result before writing `system/admin-bootstrap` through protected stdin. A definitive already-initialized outcome is a successful no-op when there is no known incomplete publication. Public registration settings do not control this path.
+Consume the verified `ix_cluster::Context` through `BootstrapServices::seed_admin` after dedicated identity deployment reports ready. Invoke the installed `identity.cli init-admin` command in `auth/identity`. Require elevated seed and Secret publication authority on this route. Validate the typed seed result before writing `system/admin-bootstrap` through protected stdin. Public registration settings do not control this path.
 
-Distinguish seed declined, seed committed, published, publication incomplete and provider outcome unknown. If the seed response is missing or publication is unresolved after a possible seed commit, then the controller SHALL direct the operator to explicit recovery. Retry SHALL preserve any existing administrator and completed credential consumption.
+Distinguish seed declined, seed committed, published, publication incomplete and provider outcome unknown. When identity confirms an existing administrator, a `BootstrapEvidence` result distinguishes confirmed publication, confirmed consumption and unresolved publication. Publication evidence is a record verified against the current credential generation. Consumption evidence is a durable provider observation of rotation for that generation. The host SHALL return a successful no-op for confirmed publication or consumption. If only `admin_exists` and Secret absence are observable, then the controller SHALL return nonzero with publication unresolved. Secret absence also occurs after legitimate consumption. The pinned provider offers no durable confirmation of consumption. The host retains no plaintext credential for retry.
+
+If the seed response is missing or publication is unresolved after a possible seed commit, then the controller SHALL point to the existing administrator access check and explicit recovery when needed. Retry SHALL preserve any existing administrator and completed credential consumption.
 
 ## Acceptance Criteria
 
@@ -30,8 +32,8 @@ Distinguish seed declined, seed committed, published, publication incomplete and
 |----|----------|--------------|
 | FR-096-AC-1 | Fresh init records verified readiness, in-pod seed, then one Secret write with the expected data and metadata. It renders the scoped kubeconfig next step after success. | Test |
 | FR-096-AC-2 | Missing readiness, missing seed/publication authority, or `--skip-auth` yields zero seed calls and bootstrap Secret writes. The skip case retains the default deployment semantics of the existing cluster controller. | Test |
-| FR-096-AC-3 | An active or suspended administrator produces the confirmed already-initialized outcome and causes zero Secret changes. | Test |
-| FR-096-AC-4 | If publication fails after seed or the exec result is lost, the result names the incomplete or unknown stage. A retry observes identity and the permitted bootstrap state before deciding its outcome, performs zero automatic resets and preserves an already-consumed Secret's absence. | Test |
+| FR-096-AC-3 | An active or suspended administrator with confirmed publication or consumption produces the already-initialized result. An existing administrator in any evidence state causes zero Secret changes. | Test |
+| FR-096-AC-4 | If publication fails after seed or the exec result is lost, the result names the incomplete or unknown stage. Across fresh invocations, a failure to publish and a consumed Secret both lead to publication unresolved when the provider returns only `admin_exists` and Secret absence. Both paths make zero automatic resets and zero Secret recreations. | Test |
 
 ## Dependencies
 
