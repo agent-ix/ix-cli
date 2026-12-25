@@ -298,10 +298,10 @@ fn secrets() -> Command {
         leaf("rm", "Remove a stored secret").args([id(), flag("strict")]),
         leaf("set", "Store a secret").arg(id()),
         leaf("which", "Show how a secret is resolved").arg(id()),
-        group("age", "Manage the isolated age store").subcommand(
-            leaf("import", "Import shared age credentials into the isolated Rust store")
-                .after_help("Stop npm age writers before importing. Select the isolated store with IX_AGE_STORE=isolated."),
-        ),
+        group("age", "Manage the isolated age store").subcommand(leaf(
+            "import",
+            "Stop npm age writers, then import with IX_AGE_STORE=isolated",
+        )),
     ])
 }
 

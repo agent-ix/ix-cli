@@ -9,7 +9,7 @@
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 use ix_cli_kit::Outcome;
 use ix_secrets::{AgeStores, BackendMode, Declaration, LegacyId, Session, SystemKeyring};
 use ix_trace_rs::trace;
+use nix::fcntl::{OFlag, open};
 use nix::poll::{PollFd, PollFlags, poll};
-use nix::pty::{Winsize, openpty};
+use nix::pty::{grantpt, posix_openpt, ptsname_r, unlockpt};
+use nix::sys::stat::Mode;
 use nix::sys::termios::tcgetattr;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -483,22 +485,12 @@ struct Capture {
 }
 
 fn prompt(command: &mut Command, input: Option<&[u8]>) -> io::Result<Capture> {
-    let size = Winsize {
-        ws_row: 24,
-        ws_col: 80,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let terminal = openpty(Some(&size), None)?;
-    let (mut master, slave) = (File::from(terminal.master), File::from(terminal.slave));
+    let (mut master, slave) = pty()?;
     let (mut input_handle, input_slave) = if input.is_some() {
         (Some(master.try_clone()?), slave.try_clone()?)
     } else {
-        let terminal = openpty(Some(&size), None)?;
-        (
-            Some(File::from(terminal.master)),
-            File::from(terminal.slave),
-        )
+        let (input_master, input_slave) = pty()?;
+        (Some(input_master), input_slave)
     };
     let before = tcgetattr(&slave)?;
     let mut child = PromptChild(
@@ -555,6 +547,15 @@ fn prompt(command: &mut Command, input: Option<&[u8]>) -> io::Result<Capture> {
         stdout,
         terminal,
     })
+}
+
+fn pty() -> io::Result<(File, File)> {
+    let options = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
+    let master = posix_openpt(options)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let slave = open(ptsname_r(&master)?.as_str(), options, Mode::empty())?;
+    Ok((File::from(OwnedFd::from(master)), File::from(slave)))
 }
 
 fn read_available(
