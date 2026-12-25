@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
-use ix_cluster::{Cluster, Environment, SystemExecutor, Target};
+use ix_cluster::{Cluster, SystemExecutor, Target};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
     Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, ModuleServers, Plan,
@@ -27,6 +27,7 @@ use ix_marketplace::lifecycle::{ArtifactLimits, AuthorityStore, Installer, Local
 use ix_marketplace::{ContributionKey, ContributionKind, ModuleId};
 use ix_trace_rs::implements;
 
+use crate::cluster::Ambient;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 
@@ -60,28 +61,22 @@ pub(crate) fn run(
     }
     let inputs = Inputs::resolve(args)?;
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-    let lock_root = inputs.home.join(".cache/ix/cluster-locks");
-    let docker_context = env::var_os("DOCKER_CONTEXT").filter(|value| !value.is_empty());
-    let docker_host = env::var_os("DOCKER_HOST").filter(|value| !value.is_empty());
-    let kubeconfig = env::var_os("KUBECONFIG").filter(|value| !value.is_empty());
+    let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
-    let cluster = Cluster::connect(
-        &executor,
-        target,
-        Environment {
-            docker_context: docker_context.as_deref(),
-            docker_host: docker_host.as_deref(),
-            kubeconfig: kubeconfig.as_deref(),
-            lock_root: &lock_root,
-        },
-    )?;
+    let cluster = Cluster::connect(&executor, target, ambient.environment())?;
     let bound = cluster.deployment_context()?;
     let plan = if let Some((module, contribution)) = module {
-        inputs.module_plan(args, bound.identity(), &module, &contribution, namespace)?
+        inputs.module_plan(
+            args,
+            bound.identity().to_string(),
+            &module,
+            &contribution,
+            namespace,
+        )?
     } else if from_source {
-        inputs.source_plan(args, bound.identity(), &names, namespace)?
+        inputs.source_plan(args, bound.identity().to_string(), &names, namespace)?
     } else {
-        inputs.image_plan(args, bound.identity(), &names, namespace)?
+        inputs.image_plan(args, bound.identity().to_string(), &names, namespace)?
     };
     let helm = Helm::new(&executor);
     let mode = if args.get_flag("diff") {
@@ -190,7 +185,7 @@ impl Inputs {
             .transpose()
             .map_err(HostError::OutputEncoding)?;
         Ok(Self {
-            settings: helm_values(ingress, &home, &profile),
+            settings: helm_values(&ingress, &home, &profile),
             tags: Tags {
                 include: collected(args, "include-tag"),
                 exclude: collected(args, "exclude-tag"),
@@ -533,30 +528,13 @@ fn child_reporting(
     (excluded, advertised)
 }
 
-fn helm_values(ingress: LocalIngress, home: &Path, profile: &str) -> BTreeMap<String, String> {
+fn helm_values(ingress: &LocalIngress, home: &Path, profile: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert(
         "global.imageRegistry".to_owned(),
         env::var("IX_IMAGE_REGISTRY").unwrap_or_else(|_| "ghcr.io/agent-ix".to_owned()),
     );
-    if let Some((primary, extra)) = ingress.hosts.split_first() {
-        values.insert("global.internalBaseDomain".to_owned(), primary.clone());
-        for (index, hostname) in extra.iter().enumerate() {
-            values.insert(
-                format!("global.extraBaseDomains[{index}]"),
-                hostname.clone(),
-            );
-        }
-    }
-    if ingress.external_host_enabled
-        && let Some(domain) = ingress.external_base_domain
-    {
-        values.insert("global.enableExternalHost".to_owned(), "true".to_owned());
-        values.insert("global.externalBaseDomain".to_owned(), domain);
-    }
-    if let Some(url) = ingress.public_base_url {
-        values.insert("global.publicBaseUrl".to_owned(), url);
-    }
+    values.extend(ingress.chart_values());
     if profile == "local" {
         local_mount_values(&mut values, home);
     }
