@@ -22,8 +22,10 @@ every planned release and relevant workload with its observed outcome.
 
 Report verified changes, already converged releases, failures, blocked or
 unstarted dependents, interrupted actions and indeterminate effects. Carry the
-exact release key, stage and sanitized diagnostic. Count a Helm revision as
-committed only when verified. Fail-fast stops scheduling new release actions
+exact release key, stage and sanitized diagnostic. For an interrupted source
+load, report verified, missing or indeterminate node outcomes separately from
+the unstarted Helm action. Count a Helm revision as committed only when
+verified. Fail-fast stops scheduling new release actions
 after a failure. Continue-on-error may schedule independent eligible releases
 after a failure. A dependency failure blocks its downstream release. An
 umbrella dispatch failure applies to its shared Helm action. A child readiness
@@ -44,6 +46,7 @@ resource cleanup require a separate explicitly authorized operation.
 | FR-111-AC-1 | A fixture with one committed release, one failing release, one dependent and one remaining independent release reports all four. Fail-fast leaves the independent release unstarted. Continue-on-error attempts it and leaves the dependent blocked. Neither mode rolls back the committed release. | Test |
 | FR-111-AC-2 | An umbrella child readiness failure reports the failed child and the healthy sibling under one committed release. A failed umbrella Helm call reports its shared failure and starts no readiness watchers. | Test |
 | FR-111-AC-3 | Cancellation after a write whose result cannot be observed reports its stage as indeterminate and preserves verified earlier results, with no automatic rollback or uninstall. The terminal report and structured output agree on every release outcome. | Test |
+| FR-111-AC-4 | An interrupted source load with one verified node and one unreadable runtime reports each node's outcome, marks Helm unstarted, and retains an earlier release's verified result. | Test |
 
 ## Dependencies
 

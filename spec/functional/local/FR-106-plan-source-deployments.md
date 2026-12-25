@@ -26,6 +26,14 @@ is an error. A source service uses `<root>/<service>/helm`. Apply tag predicates
 to selected services using their own annotations. Include-tag requires a match
 and exclude-tag rejects a match. Preserve an empty matched-set diagnostic.
 
+Use the explicit namespace override for every selected source release,
+including standalone services and app children. If no override is set, use
+each chart's declared namespace or `apps` if it is absent. Bind each release
+key, per-child Secret destinations, workload observations and restart requests
+to that effective namespace. Refuse an inconsistent rendered workload target
+before any deployment effect. An authorized cross-namespace Secret read uses
+its exact declared source reference and grants no additional write scope.
+
 Bind the chart, ordered values and selected build inputs to a captured local
 revision with verified content identity. An explicitly selected development
 checkout may contain local edits. Path validation covers chart and dependency
@@ -39,9 +47,11 @@ that requires remote resolution cannot proceed offline.
 When a source checkout declares both `make build` and `make kind-load`, schedule
 the existing build and load phases against the captured source and verified Docker
 and kind target. When it declares neither or only one, skip the pair. Refuse a
-build or load that cannot honor the exact bound target. After a successful source
-Helm upgrade, restart the matching Deployments, StatefulSets and DaemonSets once
-for that applied revision, then observe those workloads.
+build or load that cannot honor the exact bound target and establish the
+per-node evidence required for [recovery](./FR-110-reconcile-deployment-retries.md).
+After a successful source Helm upgrade or a change of the exact loaded image,
+restart matching Deployments, StatefulSets and DaemonSets when the observed
+workload still requires a restart for that revision and image combination.
 
 ## Acceptance Criteria
 
@@ -50,6 +60,7 @@ for that applied revision, then observe those workloads.
 | FR-106-AC-1 | A source app with standalone and embedded children chooses the standalone when present, applies each child's tag filters, and emits independent child release actions in dependency order. A broken standalone chart, escaping path or symlink, or changed captured input returns a typed refusal before its affected effect. | Test |
 | FR-106-AC-2 | With all dependencies vendored, ordinary source mode skips dependency updates. Missing dependencies or online `--refresh` stage resolved bytes before Helm apply. Offline requirements needing remote resolution fail before a remote or mutating call. | Test |
 | FR-106-AC-3 | A fixture with both make targets records build before load, load before Helm, and an exact target-bound restart for each matched supported workload after upgrade. A Makefile whose load target would fall back to another cluster is refused with no build, load or Helm mutation. A source without both targets skips the pair. | Test |
+| FR-106-AC-4 | A standalone service declared in `apps` and an app child declared in `auth` both select `preview` with `--namespace preview`. Their planned release keys, Secret writes, observations and restarts use `preview` only. A same-named sentinel in each original namespace has no effects. A child that explicitly renders into `auth` causes whole-plan refusal before mutation. | Test |
 
 ## Dependencies
 

@@ -76,11 +76,71 @@ and avoid passing deployment credential material into Helm rendering or values.
 | Concern | Proposed decision and baseline evidence |
 |---|---|
 | Umbrella release and namespace | `runAppInstallPipeline` resolves the declared namespace for Helm, hook Jobs and ingress. `planImageModeUp` puts an override on the child bindings and pull Secrets only. The legacy CLI help says it applies to all installs. Keep the observed release identity. Permit an explicit split only when the validated render supports every affected child namespace. Refuse inconsistency before mutation. A new meaning that moves the umbrella release requires a separate operator migration decision. |
+| Source namespace | `planSourceModeUp` applies the explicit namespace override to all resolved source installs after chart selection. Preserve that precedence for standalone services and app children. Use the effective namespace for the release, per-child credentials, workload observation and restart. Require rendered workloads to agree before effects. A Secret reference may read another namespace only under its separate source authority. |
 | Umbrella children | `runUp` filters the expanded child rows and updates their displayed versions for `--latest`. `runAppInstallPipeline` still upgrades the same bundled umbrella tarball. Keep that boundary and distinguish advertised metadata from actual bundled versions. Render validates enabled dependencies, chart conditions and aliases. Derived workload identity and namespace limit the legacy `app.kubernetes.io/instance` query to the chart's rendered objects. Source can retain `app.kubernetes.io/part-of` observations with the same scope check. |
-| Helm arguments and values | `buildHelmInstallArgs`, `buildUmbrellaInstallArgs` and `buildLocalHelmArgs` preserve `upgrade --install`, file precedence, string-valued overlays, mode-specific image tags, hook behavior and external readiness. Avoid Helm-wide `--wait` and `--atomic` so partial state and per-workload readiness remain visible. Preserve `--create-namespace` only within the admitted namespace scope. Restrict legacy `--take-ownership` to a verified, explicitly admitted migration. Standard apply must refuse ownership collisions. |
+| Helm arguments and values | `buildHelmInstallArgs`, `buildUmbrellaInstallArgs` and `buildLocalHelmArgs` preserve `upgrade --install`, file precedence, string-valued overlays, mode-specific image tags and external readiness. Keep rollout observation outside Helm and automatic rollback disabled. Prepare an explicit namespace action for any required namespace. Admit Helm's implicit effects through the same mechanism as its direct writes. Restrict legacy `--take-ownership` to an explicitly admitted migration. |
 | Dependencies and local builds | `resolveLocalInstalls` prefers standalone source children and derives sources from the app `Chart.yaml`. `shouldDependencyUpdate` probes vendored dependencies and `--refresh` forces reacquisition. Stage validated dependencies before mutation. Helm owns package dependency ordering and release rendering. The planner orders actual inter-release prerequisites and keeps declared order for ties. Local `filament-site` and `filament-docs` Makefiles use `kubectl config current-context` and can fall back to `platform`. Supply verified Docker and kubeconfig inputs, and require the build/load contract to select the bound target. The `ix-relay` chart demonstrates a declared namespace and a chart-local Secret contract. These local reads establish inputs for fixtures without running the Makefiles or charts. |
-| Recovery evidence | Hold the lifecycle guard through provider cleanup and observe state after it returns. Compare the exact staged inputs and effective values to known applied intent and observed Helm status and revision, then check the required workload effects. Prototype an opaque operation ID in Helm release metadata and an owner-only pre-effect entry keyed by operation and release. Verify the matching revision from Helm after a lost reply. Verify source restart with a revision-correlated marker on each exact workload, guarded by UID or equivalent precondition. Local evidence records progress only and conveys neither authority nor provider success. Unknown evidence produces an indeterminate result. |
+| Recovery evidence | Hold the lifecycle guard through provider cleanup and observe state after it returns. Compare the exact staged inputs and effective values to known applied intent and observed Helm status and revision, then check the required workload effects. Prototype an opaque operation ID in Helm release metadata and an owner-only pre-effect entry keyed by operation and release. Verify the matching revision from Helm after a lost reply. Correlate restart evidence to the revision, intended image identity and exact workload, guarded by observed identity and revision. Local records convey progress evidence. Current provider observations establish effects. Unknown evidence produces an indeterminate result. |
 | Nonmutating modes | Use isolated local render with a deterministic capability snapshot, scoped read-only release observation, and structured outcome rendering. Prefer these surfaces over Helm upgrade dry-run modes that can read external state or expose manifests and values. When the chart requires cluster-specific rendering facts or Helm `lookup` that the preview cannot safely supply, report unavailable evidence rather than promising equivalence. Before Helm mutation the adapter must verify the install render's admitted scope, covering hooks and any effects outside the post-renderer path. |
+
+### Helm write enforcement
+
+Build one release effect set from the staged chart, effective values, hook
+policies, current revision and verified resource observations. Include Helm
+release storage, creates and updates, prior-revision pruning, and hook creates
+and deletions. Use `--skip-crds` on the ordinary path and validate templated
+CRDs separately. Validate any ownership transfer or explicit cleanup against
+the same resource identities. Account for Helm's default `before-hook-creation`
+delete when a chart supplies no hook deletion policy. Refuse a hook whose
+same-name preexisting Job cannot be deleted under the release's admission.
+Approved hook execution includes the hook's service account and delegated
+effect scope. Refuse an unbounded hook capability.
+See [Helm chart hook policies](https://v3.helm.sh/docs/topics/charts_hooks/)
+and [Helm upgrade flags](https://helm.sh/docs/v3/helm/helm_upgrade/).
+
+The preferred provider design keeps the supervised Helm executable and gives
+it a derived invocation kubeconfig whose sole API endpoint is an
+invocation-owned request gate. The gate alone uses the verified upstream
+client configuration. Bind allowed reads, exact write verbs and resource
+identities, payload constraints and expected object versions to that
+invocation. The child receives no alternate Kubernetes credentials or
+plugin execution path. The gate constrains create requests to admitted absent
+names and uses server-enforced UID and resource-version preconditions for
+updates and deletions. Advance a write precondition only from verified results
+of an earlier admitted write in that invocation. A hook cleanup for a name observed absent can return an
+absent outcome without forwarding a delete. A later create still conflicts if
+another writer claimed the name. Hook cleanup for an object created by the same
+invocation uses the identity returned by its create. The provider checks the
+gate for unsupported operations before any plan write. A denied or conflicting
+request discovered during dispatch leaves its target intact and the operation
+reports any already verified effects. Preview, a post-renderer, or a pre-write
+read alone cannot enforce this contract.
+See [Kubernetes resource versions and conditional requests](https://kubernetes.io/docs/reference/using-api/api-concepts/)
+and [API preconditions](https://kubernetes.io/docs/reference/kubernetes-api/definitions/preconditions-v1-meta/).
+
+### Local images and credential ownership
+
+Use the source build contract to capture an exact output image in the selected
+Docker daemon or a verified local artifact. Bind the runtime's comparable image
+identity to the selected output and source attempt. Read that identity for the
+effective workload reference on each immutable kind node that can run it.
+Import exact bytes only to nodes where verification proves they are needed.
+Capture approved node selection in the load adapter. An unrestricted
+`kind-load` Makefile target can still describe the legacy workflow but cannot
+simply be rerun for partial recovery. Require a per-node provider and verify
+how rollout will select the local image before starting it. An image-only
+change with equal Helm intent calls for a restart correlated to the new image,
+without creating another Helm revision.
+See [kind local image loading and inspection](https://kind.sigs.k8s.io/docs/user/quick-start/).
+
+Build one destination map for Secret writers under the same cluster guard.
+Each entry has an admitted owner, Secret type and exact key set. Include chart,
+hook and Helm storage Secret targets when rejecting collisions. Coalesce the
+registry owner's `ghcr-creds` declaration once per namespace and agree its
+ownership evidence with the bootstrap provider. A matching name or Secret type
+alone conveys no authority. Use a create-only request for an absent name and
+an identity- and revision-conditional update otherwise. Credentials stay
+in protected inputs through that operation and never enter recovery records.
 
 ### Conformance evidence
 
@@ -91,9 +151,12 @@ roots, synthetic credentials and an isolated kind environment using an OCI
 fixture and a same-name sentinel release in another namespace or cluster.
 Use [IT-003](../integration/IT-003-local-environment-lifecycle.md) scenarios
 02 and 03 for value precedence, whole-plan refusal, reauthorization and retry.
-Add focused cases for the umbrella namespace split, lock contention and a lost
-provider response. Trace focused verification to each criterion during
-implementation.
+Add focused cases for both namespace modes, lock contention and a lost
+provider response. Exercise the whole Helm call against same-name hook,
+CRD and prune sentinels. Use a multi-node source fixture with a partial import
+and continuous observation. Induce a Secret ownership conflict and replace
+a Secret between observation and its conditional write. Trace focused
+verification to each criterion during implementation.
 
 ## Risks
 
@@ -102,6 +165,7 @@ implementation.
 | Neither the current AGE-2349 API nor the current `TunnelHook` provides the public guarded, reentrant-by-borrow authority needed by another controller. | AGE-2349, AGE-2351 and AGE-2354 agree on the smallest shared lease and cluster binding before implementation. AGE-2352 uses the same guard for halt. |
 | The public discovery handoff pins server metadata and a lease, while the admitted chart and authorization grant must come from the host contract. | AGE-2350 and module host ownership confirm the selected admitted chart accessor and current authorization before enabling marketplace apply. GHCR and source work can use their own typed inputs. |
 | The baseline installs with broad `--take-ownership`. Some charts may rely on transitional child release ownership, hard-coded namespaces, or cluster-scoped hooks. | AGE-2351 and AGE-2352 test a genuine transitional fixture before enabling any adoption policy. Require a separate explicit admission for cross-namespace or cluster-scoped effects. Confirm actual chart conditions, aliases and labels in the focused fixture. |
-| A portable Helm metadata marker and a revision-correlated workload restart are design proposals. Helm chart `lookup`, generated template values or hook rendering can defeat a client-only equivalence check. | AGE-2351 and AGE-2352 prove bounded supervised apply can enforce admitted scope and distinguish interrupted success from an unknown effect before selecting the mechanism. Until then the affected action returns a typed refusal or indeterminate outcome. |
+| The supervised Helm request gate and operation marker are design proposals. Helm chart `lookup`, generated template values and hook rendering can change the real write set. Some patch forms may be impossible to enforce using server preconditions. | AGE-2351 and AGE-2352 prove the adapter can enforce the scope and distinguish interrupted success. The provider refuses before plan writes when required guards cannot be implemented. A later unexpected effect is refused at dispatch. Unknown prior effects remain indeterminate. |
+| Legacy source Makefiles and node runtimes can expose different image identifiers or load all nodes at once. | AGE-2351 proves host build output and each node's image reference can be compared for the supported provider. A source action requiring unverifiable targeting or image evidence remains unavailable or indeterminate. |
 | TypeScript umbrella exploration swallows some contract errors and continues when a subchart Secret apply fails. Source defaults an unmatched app-level contract to `apps`. | AGE-2351 treats malformed or determinably unavailable required credentials as whole-plan failures. Review published fixtures for explicitly scoped shared contracts and record this deliberate safety deviation before implementation. |
 | Shipped `--latest` and tag help implies an umbrella content change while the executable only changes child metadata and reporting. | AGE-2351 preserves observed content and makes the limit visible. AGE-2352 owns the route and help wording. |

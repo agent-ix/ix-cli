@@ -32,7 +32,9 @@ provider shall finish supervised cleanup before IX releases the guard.
 
 Bind every Helm, Kubernetes and workload request to the verified immutable
 kubeconfig and exact context, with typed namespace where the operation is
-namespaced. Bind source load to the verified kind and Docker instance. A
+namespaced. The guarded Helm child may use a derived invocation kubeconfig
+whose only API path reaches the same verified target through the write gate.
+Bind source load to the verified kind and Docker instance. A
 kubeconfig alias, ambient current context and human-readable cluster name
 alone supply insufficient identity. The guard coordinates cooperating native
 mutators. Helm and Kubernetes remain authoritative when observing external
