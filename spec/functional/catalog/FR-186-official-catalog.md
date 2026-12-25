@@ -58,7 +58,7 @@ A change that adds or changes a published entry runs `ix module validate` and
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-186-AC-1 | A fresh root searches and installs from the `official` source bound to `agent-ix` with no registration; registering the `official` ID is refused. | Test |
+| FR-186-AC-1 | A fresh root searches and installs from the `official` source bound to `agent-ix` with no registration; registering the `official` ID is refused for every kind of location. | Test |
 | FR-186-AC-2 | A source list yields an index with each published entry's module name, version, group, description and release, and omits entries without a release. A malformed list is refused and preserves the previous index. | Test |
 | FR-186-AC-3 | With no published index and no snapshot, online and offline, a search over all sources returns the rows of the other sources, one note and exit 0. A search that names `official` fails. A 404 with a cached snapshot, a timeout and an invalid index are reported as failures. | Test |
 | FR-186-AC-4 | With `IX_OFFICIAL_CATALOG=off` the source list has only operator registrations and no request reaches the official host. An unknown value is refused. | Test |
