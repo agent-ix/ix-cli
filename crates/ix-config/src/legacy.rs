@@ -90,6 +90,16 @@ pub static CORE: Namespace = Namespace::new(
     None,
 );
 
+/// Update owns the Rust-only installation opt-in, outside the strict file that npm reads.
+pub static UPDATE: Namespace = Namespace::new(
+    NamespaceId::builtin("update"),
+    &[
+        Field::new("autoInstall", Kind::StrictBoolean, Some("false"))
+            .with_env("IX_UPDATE_AUTO_INSTALL"),
+    ],
+    None,
+);
+
 /// Local owns cluster, auth audience, ingress and tunnel intent settings.
 pub static LOCAL: Namespace = Namespace::new(
     NamespaceId::builtin("local"),

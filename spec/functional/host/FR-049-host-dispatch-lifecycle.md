@@ -17,7 +17,7 @@ The Rust IX host shall advance each command-line invocation from parsing to one 
 ## Inputs
 
 - Native arguments retain OS string boundaries until a selected operation requires a typed value.
-- A selected operation is help, version, completion for a supported shell, update in check or install mode, a built-in invocation, or a module invocation.
+- A selected operation is help, version, completion for a supported shell, a built-in invocation, or a module invocation.
 - A built-in invocation carries its canonical route and validated arguments. Alias selection preserves the target's argument values and global settings.
 - A module invocation carries an admitted route, the native arguments that follow the route path, and any explicit configuration root.
 - The module registry is a snapshot of active command roots. Each registration pairs an admitted module with the authority bound to its receipt and activation. It also records ineligible roots with the reason they cannot run.

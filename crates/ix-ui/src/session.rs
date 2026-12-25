@@ -55,6 +55,12 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         self
     }
 
+    /// Whether a person reads this session on a terminal without a machine result.
+    #[must_use]
+    pub const fn interactive(&self) -> bool {
+        self.renderer.capabilities.interactive()
+    }
+
     /// Write one typed diagnostic and flush the diagnostic writer.
     ///
     /// # Errors
@@ -63,6 +69,22 @@ impl<'a, W: Write> TerminalSession<'a, W> {
     #[implements("FR-048-AC-6", "FR-048-AC-12")]
     pub fn diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
         write_diagnostic(self.writer, self.renderer, self.format, record)
+    }
+
+    /// Deliver a user-requested generated credential on the result path.
+    ///
+    /// # Errors
+    /// Returns a writer error or rejects control characters in the label or value.
+    #[implements("FR-104-AC-1")]
+    pub fn explicit_secret(&mut self, label: &str, value: &str) -> io::Result<()> {
+        if label.chars().chain(value.chars()).any(char::is_control) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid secret result.",
+            ));
+        }
+        writeln!(self.writer, "{label}: {value}")?;
+        self.writer.flush()
     }
 
     /// Write a final diagnostic, skipping errors already delivered in this session.

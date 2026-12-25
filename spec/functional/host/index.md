@@ -22,3 +22,8 @@ description: "Requirements for the Rust IX host."
 * [FR-088 Project operations into allowlisted telemetry events](./FR-088-allowlisted-operation-events.md)
 * [FR-089 Deliver telemetry only while consent is active](./FR-089-consent-bound-telemetry-delivery.md)
 * [FR-090 Keep credential failure material out of host observations](./FR-090-credential-failure-telemetry-redaction.md)
+* [FR-139 Prove the update owner of the running binary](./FR-139-prove-update-owner.md)
+* [FR-140 Check and update through the confirmed owner](./FR-140-update-through-owner.md)
+* [FR-141 Restore the previous binary after a failed update](./FR-141-restore-previous-binary.md)
+* [FR-142 Show cached update notices and install only by opt-in](./FR-142-cached-update-notices.md)
+* [FR-143 Diagnose the environment for a command surface](./FR-143-environment-doctor.md)

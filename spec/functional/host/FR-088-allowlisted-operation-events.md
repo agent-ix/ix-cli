@@ -19,7 +19,7 @@ The shared telemetry library shall expose one typed event contract for approved 
 - The event API shall accept a closed operation identifier, a bucket derived from monotonic elapsed time, and a closed outcome. Aliases map to the same identifier as their canonical routes.
 - The encoded event shall have exactly `operation`, `duration_bucket` and `outcome`. The event API excludes extensible fields, arbitrary caller text, timestamps, invocation identifiers, arguments, paths, environment data, identities, content, provider replies and credential material.
 - The shared operation catalog shall own the identifiers for both native host and standalone producers. Adding an identifier requires a reviewed catalog entry bound to a specific operation. The standalone workflow verification operation uses `flow_verify`.
-- While a route has no registered telemetry identifier, the host shall create no event. Help, version, completion, update, module, element and local routes and rejected or unknown invocations have no registration in this delivery.
+- While a route has no registered telemetry identifier, the host shall create no event. Help, version, completion, update, doctor, module, element and local routes and rejected or unknown invocations have no registration in this delivery.
 
 ## Acceptance Criteria
 

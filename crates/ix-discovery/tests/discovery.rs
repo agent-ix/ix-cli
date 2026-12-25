@@ -10,11 +10,11 @@ use std::fs;
 use std::rc::Rc;
 
 use ix_discovery::{
-    ActivatedServerProvider, ActiveServer, Chart, ChartCache, ChartPin, ChartRepository,
-    ChartSource, ChartTag, Deployable, DeployableOrigin, DeployableRole, DeployableSelector,
-    DeploymentMetadata, DiscoveredDeployable, DiscoveryError, DiscoveryErrorCode, DiscoveryMode,
-    GhcrOrganization, Namespace, ProviderIdentity, chart_changes, pin_active_server,
-    select_discovered,
+    ActivatedServerProvider, ActiveServer, Chart, ChartArtifact, ChartCache, ChartPackages,
+    ChartPin, ChartRepository, ChartSource, ChartTag, Deployable, DeployableOrigin, DeployableRole,
+    DeployableSelector, DeploymentMetadata, DiscoveredDeployable, DiscoveryError,
+    DiscoveryErrorCode, DiscoveryMode, GhcrOrganization, Namespace, ProviderIdentity,
+    PublicChartSource, chart_changes, pin_active_server, select_discovered,
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher,
@@ -642,4 +642,186 @@ fn a_source_or_text_filter_cannot_hide_a_short_name_collision() {
     assert_eq!(selected.contribution, offer.contribution);
     assert_eq!(selected.version, offer.version);
     assert_eq!(selected.origin, MetadataOrigin::Cached);
+}
+
+fn sha256(bytes: &[u8]) -> ArtifactDigest {
+    use std::fmt::Write as _;
+    let mut value = "sha256:".to_owned();
+    for byte in aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref() {
+        write!(value, "{byte:02x}").unwrap();
+    }
+    ArtifactDigest::try_new(&value).unwrap()
+}
+
+fn oci_manifest(package: &[u8]) -> Vec<u8> {
+    format!(
+        r#"{{"schemaVersion":2,"config":{{"mediaType":"application/vnd.cncf.helm.config.v1+json"}},"layers":[{{"mediaType":"application/vnd.cncf.helm.chart.content.v1.tar+gzip","digest":"{}","size":{}}}],"annotations":{{"org.agent-ix.deployable":"service","org.agent-ix.namespace":"auth"}}}}"#,
+        sha256(package).as_str(),
+        package.len()
+    )
+    .into_bytes()
+}
+
+/// A public registry whose tag and stored packages can change independently.
+struct Registry {
+    tagged: Vec<u8>,
+    stored: Vec<Vec<u8>>,
+    refusal: Option<DiscoveryErrorCode>,
+    calls: Cell<usize>,
+}
+
+impl Registry {
+    fn call(&self) -> Result<(), DiscoveryError> {
+        self.calls.set(self.calls.get() + 1);
+        match self.refusal {
+            Some(code) => Err(DiscoveryError::new(code, "fixture refusal")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl PublicChartSource for Registry {
+    fn public_chart(
+        &self,
+        organization: &GhcrOrganization,
+        repository: &ChartRepository,
+    ) -> Result<Chart, DiscoveryError> {
+        self.call()?;
+        let digest = sha256(&oci_manifest(&self.tagged));
+        let mut chart = chart(organization, repository.as_str(), digest.as_str());
+        chart.metadata.namespace = Namespace::try_new("unverified")?;
+        Ok(chart)
+    }
+
+    fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
+        self.call()?;
+        let package = self
+            .stored
+            .iter()
+            .find(|package| sha256(&oci_manifest(package)) == pin.digest)
+            .unwrap_or(&self.tagged);
+        ChartArtifact::verify(pin, oci_manifest(package), package.clone())
+    }
+}
+
+#[test]
+#[trace("FR-107-AC-2", "FR-114-AC-1", "FR-114-AC-2")]
+fn stored_packages_keep_the_selected_pin_after_a_tag_change_and_offline() {
+    let directory = tempdir().unwrap();
+    let store = ChartPackages::new(directory.path().join("charts"));
+    let org = GhcrOrganization::try_new("fixture").unwrap();
+    let repository = ChartRepository::try_new("charts/demo").unwrap();
+    let miss = store.select(None, &org, &repository).unwrap_err();
+    assert_eq!(miss.code(), DiscoveryErrorCode::OfflineCacheMiss);
+
+    let mut registry = Registry {
+        tagged: b"first".to_vec(),
+        stored: vec![b"first".to_vec()],
+        refusal: Some(DiscoveryErrorCode::Authentication),
+        calls: Cell::new(0),
+    };
+    let private = store
+        .select(Some(&registry), &org, &repository)
+        .unwrap_err();
+    assert_eq!(private.code(), DiscoveryErrorCode::Authentication);
+    assert!(!directory.path().join("charts").exists());
+
+    registry.refusal = None;
+    let first = store.select(Some(&registry), &org, &repository).unwrap();
+    assert_eq!(fs::read(&first.package).unwrap(), b"first");
+    // The namespace comes from the verified manifest, not from the unverified selection.
+    assert_eq!(first.chart.metadata.namespace.as_str(), "auth");
+
+    registry.tagged = b"second".to_vec();
+    registry.calls.set(0);
+    let offline = store.select(None, &org, &repository).unwrap();
+    assert_eq!(offline.chart, first.chart);
+    let pinned = store
+        .package(Some(&registry), first.chart.pin.clone())
+        .unwrap();
+    assert_eq!(fs::read(&pinned.package).unwrap(), b"first");
+    assert_eq!(registry.calls.get(), 0);
+
+    fs::write(&first.package, b"altered").unwrap();
+    assert_eq!(
+        store.select(None, &org, &repository).unwrap_err().code(),
+        DiscoveryErrorCode::InvalidCache
+    );
+    registry.stored.clear();
+    assert_eq!(
+        store
+            .package(Some(&registry), first.chart.pin)
+            .unwrap_err()
+            .code(),
+        DiscoveryErrorCode::InvalidMetadata
+    );
+    assert_eq!(fs::read(&first.package).unwrap(), b"altered");
+}
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-091-AC-5")]
+fn caches_create_private_directories_and_keep_existing_modes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const FIXTURE: &str = "IX_FIXTURE_CACHE_ROOT";
+    const NAME: &str = "caches_create_private_directories_and_keep_existing_modes";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let cache = PathBuf::from(root).join("cache/deployments");
+        let org = GhcrOrganization::try_new("fixture").unwrap();
+        ChartCache::new(cache.join("metadata"))
+            .load(&ChartFixture::default(), &org, DiscoveryMode::Refresh, 1)
+            .unwrap();
+        let registry = Registry {
+            tagged: b"first".to_vec(),
+            stored: vec![],
+            refusal: None,
+            calls: Cell::new(0),
+        };
+        let repository = ChartRepository::try_new("charts/demo").unwrap();
+        ChartPackages::new(cache.join("charts"))
+            .select(Some(&registry), &org, &repository)
+            .unwrap();
+        return;
+    }
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let directory = tempdir().unwrap();
+    let existing = directory.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o775)).unwrap();
+    for (root, expected) in [
+        (directory.path().join("fresh/config"), 0o700),
+        (existing, 0o775),
+    ] {
+        // The umask belongs to the process, so the cache runs in one of its own.
+        let output = Command::new("/bin/sh")
+            .args(["-c", "umask 0002; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(FIXTURE, &root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+        assert_eq!(mode(&root), expected);
+        let mut pending = vec![root.join("cache")];
+        let mut created = 0;
+        while let Some(path) = pending.pop() {
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+            created += 1;
+            pending.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        assert!(created >= 6, "both caches were written");
+    }
+    assert_eq!(mode(&directory.path().join("fresh")), 0o700);
 }

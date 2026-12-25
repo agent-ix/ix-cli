@@ -80,6 +80,8 @@ pub struct Environment<'a> {
 pub struct Context {
     file: NamedTempFile,
     name: String,
+    cluster_name: String,
+    server: String,
     pub(crate) endpoint: SocketAddr,
     pub(crate) ca_data: String,
     pub(crate) user: serde_json::Value,
@@ -97,6 +99,88 @@ impl Context {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Verified local Kubernetes API URL.
+    #[must_use]
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// Name of the selected cluster in the verified kubeconfig.
+    #[must_use]
+    pub fn cluster_name(&self) -> &str {
+        &self.cluster_name
+    }
+
+    /// Encoded certificate authority of the verified Kubernetes API.
+    #[must_use]
+    pub fn ca_data(&self) -> &str {
+        &self.ca_data
+    }
+
+    /// Require the selected principal to be an inline token or client certificate.
+    ///
+    /// # Errors
+    /// Refuses contexts that depend on a credential subprocess.
+    pub fn require_inline_auth(&self) -> Result<(), Error> {
+        crate::readiness::verify_auth(&self.user)
+    }
+
+    /// Verify the candidate operator credential against this API and CA.
+    ///
+    /// # Errors
+    /// Refuses an unavailable review or a principal other than the operator account.
+    pub fn verify_operator(&self, token: &str, timeout: Duration) -> Result<(), Error> {
+        crate::readiness::verify_operator(self, token, timeout)
+    }
+}
+
+/// An invocation-owned view of one verified kind instance for another controller.
+pub struct DeploymentContext {
+    instance: Instance,
+    daemon: String,
+    target: Target,
+    context: Context,
+}
+
+impl DeploymentContext {
+    /// Immutable kubeconfig and selected context used for scoped observations.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Canonical kind name for operator output.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Opaque in-process cluster instance identity for a deployment plan.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        let members = self
+            .instance
+            .ids()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{}\n{}\n{members}", self.daemon, self.target.name())
+    }
+}
+
+/// Exclusive native mutation scope for a verified deployment instance.
+pub struct DeploymentGuard<'a> {
+    _lease: File,
+    context: &'a DeploymentContext,
+}
+
+impl DeploymentGuard<'_> {
+    /// Original immutable invocation context while mutation exclusion is held.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        self.context.context()
     }
 }
 
@@ -339,6 +423,52 @@ impl<E: Executor> Cluster<'_, E> {
         &self.target
     }
 
+    /// Capture the exact instance and its verified client context without taking a write lease.
+    ///
+    /// # Errors
+    /// Fails if the current instance or local API authority cannot be verified.
+    #[implements("FR-109-AC-2")]
+    pub fn deployment_context(&self) -> Result<DeploymentContext, Error> {
+        let instance = self.existing()?;
+        let context = self.context()?;
+        crate::readiness::verify_auth(&context.user)?;
+        if !self.existing()?.same_members(&instance) {
+            return Err(changed());
+        }
+        Ok(DeploymentContext {
+            instance,
+            daemon: self.daemon_id.clone(),
+            target: self.target.clone(),
+            context,
+        })
+    }
+
+    /// Acquire the lifecycle write lease and reverify the deployment instance.
+    ///
+    /// # Errors
+    /// Fails on contention, replacement or an unverifiable API binding.
+    #[implements("FR-109-AC-1", "FR-109-AC-2")]
+    pub fn guard_deployment<'a>(
+        &self,
+        bound: &'a DeploymentContext,
+    ) -> Result<DeploymentGuard<'a>, Error> {
+        let lease = self.lease()?;
+        let current = self.deployment_context()?;
+        if current.daemon != bound.daemon
+            || current.target != bound.target
+            || !current.instance.same_members(&bound.instance)
+            || current.context.endpoint != bound.context.endpoint
+            || current.context.ca_data != bound.context.ca_data
+            || current.context.user != bound.context.user
+        {
+            return Err(changed());
+        }
+        Ok(DeploymentGuard {
+            _lease: lease,
+            context: bound,
+        })
+    }
+
     fn daemon(&self) -> Result<String, Error> {
         let result = self.provider(
             Program::Docker,
@@ -358,8 +488,12 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(id)
     }
 
-    #[implements("FR-065-AC-4")]
-    pub(crate) fn lease(&self) -> Result<File, Error> {
+    /// Hold the selected cluster's mutation lock for the lifetime of the file.
+    ///
+    /// # Errors
+    /// Refuses a conflicting operation or an unusable lock directory.
+    #[implements("FR-065-AC-4", "FR-103-AC-4")]
+    pub fn lease(&self) -> Result<File, Error> {
         self.executor.check_cancelled()?;
         fs::create_dir_all(self.lock_root).map_err(|_| lock_error())?;
         let id = self.daemon_id.replace(':', ".");
@@ -401,6 +535,7 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Docker => "Docker request",
                 Program::Kind => "kind request",
                 Program::Kubectl => "Kubernetes request",
+                Program::Helm => "Helm request",
             },
         )
     }
@@ -505,7 +640,24 @@ impl<E: Executor> Cluster<'_, E> {
     }
 
     #[implements("FR-065-AC-2", "FR-071-AC-3")]
-    pub(crate) fn context(&self) -> Result<Context, Error> {
+    /// Bind an operation to the selected kind endpoint, trust and kubeconfig principal.
+    ///
+    /// # Errors
+    /// Returns a redacted diagnostic if the authority cannot be verified.
+    pub fn context(&self) -> Result<Context, Error> {
+        self.select_context(false)
+    }
+
+    /// Bind the explicitly selected principal for standalone identity operations.
+    ///
+    /// # Errors
+    /// Refuses a current context that cannot be verified for the selected target.
+    #[implements("FR-095-AC-1")]
+    pub fn identity_context(&self) -> Result<Context, Error> {
+        self.select_context(true)
+    }
+
+    fn select_context(&self, require_current: bool) -> Result<Context, Error> {
         let kind = self
             .provider(
                 Program::Kind,
@@ -544,7 +696,7 @@ impl<E: Executor> Cluster<'_, E> {
         }
         let name = if config.identity(&config.current) == Some(expected) {
             config.current.clone()
-        } else if config.identity(&canonical) == Some(expected) {
+        } else if !require_current && config.identity(&canonical) == Some(expected) {
             canonical
         } else {
             return Err(context_error());
@@ -552,6 +704,7 @@ impl<E: Executor> Cluster<'_, E> {
         config.restrict(&name)?;
         let file = NamedTempFile::new().map_err(|_| context_error())?;
         serde_json::to_writer(file.as_file(), &config).map_err(|_| context_error())?;
+        let cluster_name = config.clusters.pop().ok_or_else(context_error)?.name;
         let user = config.users.pop().ok_or_else(context_error)?.user;
         let namespace = config
             .contexts
@@ -562,6 +715,8 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(Context {
             file,
             name,
+            cluster_name,
+            server: expected.server.clone(),
             endpoint,
             ca_data: expected.certificate_authority_data.clone(),
             user,
