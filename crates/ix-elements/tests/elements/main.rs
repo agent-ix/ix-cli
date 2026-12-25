@@ -32,6 +32,7 @@ use ix_marketplace::SearchMode;
 use repositories::Repositories;
 
 const TOOLS: &str = "element-tools";
+const NO_CALLS: [[&str; 0]; 0] = [];
 
 /// Local origins with an IX cache root and one output directory.
 struct Fixture {

@@ -13,8 +13,8 @@ use ix_module::manifest::{AdmissionContext, ModuleId, admit_artifact};
 use ix_trace_rs::trace;
 use semver::Version;
 
-use super::Fixture;
 use super::repositories::entries;
+use super::{Fixture, NO_CALLS};
 
 const HOST: &str = "0.1.0";
 
@@ -27,7 +27,7 @@ fn the_module_repository_builds_and_passes_admission() {
         module_repository(&project.name, &project.organization, HOST, &BTreeSet::new()).unwrap();
     let path = scaffold(&project, &Template::BuiltIn(repository), &fixture.tools()).unwrap();
     assert_eq!(path, fixture.output().join("sample-tool"));
-    assert!(fixture.repositories.calls("cookiecutter").is_empty());
+    assert_eq!(fixture.repositories.calls("cookiecutter"), NO_CALLS);
     assert_eq!(
         fixture.repositories.git(&path, &["log", "--format=%s"]),
         "feat: scaffold from ix-module (ix-module)"

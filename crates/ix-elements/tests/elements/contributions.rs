@@ -21,8 +21,8 @@ use ix_trace_rs::trace;
 use semver::Version;
 use serde_json::json;
 
-use super::Fixture;
 use super::repositories::{TEMPLATE, entries};
+use super::{Fixture, NO_CALLS};
 
 const REPOSITORY: &str = "vendor/templates";
 const SELECTOR: &str = "fixture/kit:service";
@@ -250,7 +250,7 @@ impl Modules {
         };
         assert_eq!(error.code(), code);
         assert!(!self.fixture.output().exists());
-        assert!(self.fixture.repositories.calls("cookiecutter").is_empty());
+        assert_eq!(self.fixture.repositories.calls("cookiecutter"), NO_CALLS);
     }
 }
 

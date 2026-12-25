@@ -8,8 +8,8 @@ use ix_elements::{
 };
 use ix_trace_rs::trace;
 
-use super::Fixture;
 use super::repositories::{TEMPLATE, entries};
+use super::{Fixture, NO_CALLS};
 
 const SERVICE: &str = "agent-ix/service-cookiecutter";
 
@@ -53,7 +53,7 @@ fn a_project_is_published_alone_with_its_modes() {
         let mode = path.join("README.md").metadata().unwrap().permissions();
         assert_eq!(mode.mode() & 0o111, 0o111);
     }
-    assert!(fixture.repositories.calls("gh").is_empty());
+    assert_eq!(fixture.repositories.calls("gh"), NO_CALLS);
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn a_name_cannot_hold_a_delimiter_that_the_template_sets() {
     let error = scaffold(&project, &template, &fixture.tools()).unwrap_err();
     assert_eq!(error.code(), ElementErrorCode::NameInvalid);
     assert!(!fixture.output().exists());
-    assert!(fixture.repositories.calls("cookiecutter").is_empty());
+    assert_eq!(fixture.repositories.calls("cookiecutter"), NO_CALLS);
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn occupied_destinations_are_never_replaced() {
     };
     fs::create_dir_all(&destination).unwrap();
     refused(&fixture.tools(), "absent");
-    assert!(entries(&destination).is_empty());
+    assert_eq!(entries(&destination), [""; 0]);
     fs::create_dir(destination.join(".git")).unwrap();
     refused(&fixture.tools(), "present");
     fs::remove_dir_all(&destination).unwrap();
@@ -140,7 +140,7 @@ fn occupied_destinations_are_never_replaced() {
         assert!(destination.is_symlink());
         fs::remove_file(&destination).unwrap();
     }
-    assert!(fixture.repositories.calls("cookiecutter").is_empty());
+    assert_eq!(fixture.repositories.calls("cookiecutter"), NO_CALLS);
 
     let racing = fixture.tools().with_environment("IX_TEST_RENDER", "occupy");
     refused(&racing, "absent");
@@ -148,7 +148,7 @@ fn occupied_destinations_are_never_replaced() {
         fs::read_to_string(destination.join("theirs")).unwrap(),
         "kept"
     );
-    assert!(fixture.repositories.calls("gh").is_empty());
+    assert_eq!(fixture.repositories.calls("gh"), NO_CALLS);
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn failed_or_ambiguous_output_leaves_no_project() {
         assert_eq!(error.code(), ElementErrorCode::OutputInvalid, "{output}");
         assert!(entries(&fixture.output()).is_empty(), "{output}");
     }
-    assert!(fixture.repositories.calls("gh").is_empty());
+    assert_eq!(fixture.repositories.calls("gh"), NO_CALLS);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn repository_steps_follow_the_switches() {
     let path = run(&fixture, RepositorySteps::Commit, &fixture.tools()).unwrap();
     assert_eq!(subject(&path), message);
     assert_eq!(fixture.repositories.git(&path, &["status", "--short"]), "");
-    assert!(fixture.repositories.calls("gh").is_empty());
+    assert_eq!(fixture.repositories.calls("gh"), NO_CALLS);
     fs::remove_dir_all(&path).unwrap();
 
     let path = run(&fixture, RepositorySteps::Remote, &fixture.tools()).unwrap();
@@ -210,7 +210,7 @@ fn repository_steps_follow_the_switches() {
         .tools()
         .with_environment("IX_TEST_RENDER", "repository");
     let path = run(&fixture, RepositorySteps::Commit, &tools).unwrap();
-    assert!(entries(&path.join(".git")).is_empty());
+    assert_eq!(entries(&path.join(".git")), [""; 0]);
 }
 
 #[test]
@@ -263,5 +263,31 @@ fn later_failures_keep_and_name_the_published_project() {
     let error = scaffold(&project, &template, &tools).unwrap_err();
     assert_eq!(error.code(), ElementErrorCode::ToolUnavailable);
     assert_eq!(error.context()["tool"], "cookiecutter");
-    assert!(entries(&fixture.output()).is_empty());
+    assert_eq!(entries(&fixture.output()), [""; 0]);
+}
+
+#[test]
+#[trace("FR-147-AC-7")]
+fn an_outer_repository_reaches_no_tool() {
+    let fixture = fixture();
+    let outer = fixture.repositories.origin("agent-ix/outer");
+    let head = fixture
+        .repositories
+        .commit("agent-ix/outer", &[("file", "x")]);
+    let tools = fixture
+        .tools()
+        .with_environment("GIT_DIR", outer.join(".git"))
+        .with_environment("GIT_WORK_TREE", &outer)
+        .with_environment("GIT_INDEX_FILE", outer.join(".git/index"));
+    let path = run(&fixture, RepositorySteps::Remote, &tools).unwrap();
+    for program in ["cookiecutter", "gh"] {
+        let variables = fixture.repositories.variables(program).concat();
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(!variables.contains(&name.to_owned()), "{program} {name}");
+        }
+    }
+    let git = |directory, arguments: &[&str]| fixture.repositories.git(directory, arguments);
+    assert_eq!(git(&path, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(git(&outer, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&outer, &["status", "--short"]), "");
 }

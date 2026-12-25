@@ -93,9 +93,9 @@ fn npm_records_are_shared_until_they_expire() {
         &npm_record(ROOT, "agent-ix/old-cookiecutter", "old", now),
     );
     assert_eq!(types(CacheFirst, now + HOUR), ["old"]);
-    assert!(github.requests.borrow().is_empty());
+    assert_eq!(*github.requests.borrow(), [""; 0]);
     assert_eq!(types(Offline, now + 100 * HOUR), ["old"]);
-    assert!(github.requests.borrow().is_empty());
+    assert_eq!(*github.requests.borrow(), [""; 0]);
 
     assert_eq!(types(CacheFirst, now + HOUR + 1), ["service", "tool"]);
     assert_eq!(github.requests.borrow().len(), 1);
@@ -158,7 +158,7 @@ fn records_for_other_sources_are_not_used() {
             .unwrap_err();
         assert_eq!(error.code(), ElementErrorCode::OfflineMissing, "{record}");
     }
-    assert!(github.requests.borrow().is_empty());
+    assert_eq!(*github.requests.borrow(), [""; 0]);
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn taps_supply_types_in_order_and_an_unread_tap_stops_the_selection() {
     let discovery = elements(&cache, &github, CacheFirst, 1);
     let single = tap("github.com/solo/only-cookiecutter");
     assert_eq!(discovery.list(&single).unwrap()[0].element_type(), "only");
-    assert!(github.requests.borrow().is_empty());
+    assert_eq!(*github.requests.borrow(), [""; 0]);
 
     let taps = [tap(ROOT), tap("github.com/vendor"), single];
     let service = discovery.find(&taps, "service").unwrap();

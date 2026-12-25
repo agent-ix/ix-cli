@@ -260,7 +260,7 @@ fn the_listing_groups_every_source_and_reports_a_failed_one() {
     ordered(&report, &["4 elements available."]);
     assert!(!report.contains("kit:kit"), "{report}");
     ordered(&host.success(&["elements", "list", "--offline"]), &groups);
-    assert!(entries(&host.work()).is_empty());
+    assert_eq!(entries(&host.work()), [""; 0]);
     assert_eq!(
         fs::read(host.root().join("elements-taps.yaml")).unwrap(),
         taps
@@ -484,5 +484,5 @@ fn marketplace_elements_are_denied_without_installed_authority() {
         Outcome::Invalid,
         "invalid_invocation",
     );
-    assert!(entries(&host.work()).is_empty());
+    assert_eq!(entries(&host.work()), [""; 0]);
 }

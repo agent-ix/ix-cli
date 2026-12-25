@@ -10,7 +10,7 @@ use ix_elements::{
 use ix_trace_rs::trace;
 
 use super::repositories::{TEMPLATE, entries};
-use super::{Fixture, element};
+use super::{Fixture, NO_CALLS, element};
 
 const SERVICE: &str = "agent-ix/service-cookiecutter";
 
@@ -206,8 +206,8 @@ fn invalid_templates_never_reach_the_renderer() {
         fixture.repositories.commit_all(&repository);
         refused(&repository);
     }
-    assert!(fixture.repositories.calls("cookiecutter").is_empty());
-    assert!(entries(&fixture.output()).is_empty());
+    assert_eq!(fixture.repositories.calls("cookiecutter"), NO_CALLS);
+    assert_eq!(entries(&fixture.output()), [""; 0]);
 }
 
 #[test]
