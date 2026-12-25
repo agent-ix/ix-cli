@@ -44,6 +44,8 @@ The native host reads backend mode and roots from `ix-config`, admits declaratio
 
 Each invocation starts with no backend selected. Explicit and environment values can resolve in that state. The first storage operation selects the backend and records the probe result. The selection is then fixed through the rest of the invocation. A failed readiness check remains a typed failure for that selection. Storage status and `which` drop secret values within the backend boundary and return presence and source only.
 
+The dependency-free policy takes typed observations and returns a decision. The invocation publishes the first decision once, including a failed readiness check. Pinned age performs zero keyring probes, pinned keyring failure performs zero age validation, and only auto with a failed initial probe can carry a keyring fallback reason. The age mutation boundary requires isolated authority for preflight, entry mutation and import. A private catalog authorization requires both exact equality with a current user registration and equality with its private credential reference. Filesystem validation, registry visibility, synchronization, encryption and network I/O remain adapter responsibilities.
+
 | Failure class | Typed result and repair |
 |---|---|
 | Expected absence | `None` for value lookup, `Absent` for status and `AlreadyAbsent` for delete. |

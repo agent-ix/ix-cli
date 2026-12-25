@@ -31,6 +31,8 @@ The Rust secrets provider shall resolve each declared credential using the invoc
 | FR-078-AC-4 | Help, version, completion and a non-secret route start with failing backend fixtures and complete with zero probes. | Test |
 | FR-078-AC-5 | The provider's source metadata, credential debug representation and typed error text omit the synthetic secret sentinel. | Test |
 | FR-078-AC-6 | Assembled-host output and telemetry omit the synthetic secret sentinel and raw backend failure content when reporting a credential operation. | Test |
+| FR-078-AC-7 | Every initial selection follows the configured mode and the backend-availability result. A pinned age selection performs zero keyring probes. A failed pinned keyring probe returns its failure without validating age. Auto carries the failed initial keyring reason if age validates, or returns the age validation failure. | Test |
+| FR-078-AC-8 | Once an invocation has recorded a backend decision, every subsequent selection returns that decision, including an initial failure. It performs zero backend probes or age validation. | Test |
 
 ## Dependencies
 

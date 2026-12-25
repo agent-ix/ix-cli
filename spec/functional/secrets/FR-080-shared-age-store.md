@@ -28,6 +28,7 @@ The Rust age provider shall open the selected legacy age store with read-only au
 | FR-080-AC-2 | Missing, unreadable, invalid or over-permissioned identities, corrupt binary ciphertext, invalid decrypted YAML, and linked or non-regular objects produce the applicable typed failures. Fixture bytes and permissions are unchanged after the failures. | Test |
 | FR-080-AC-3 | Pinned and fallback shared age reject credential mutation at the backend boundary, including a write preflight for an absent entry. The captured bytes, directory entries and backend selection are unchanged. | Test |
 | FR-080-AC-4 | A consuming domain operation that requires a credential write records zero side effects when the shared age backend refuses write authority. | Test |
+| FR-080-AC-5 | For each age mutation, only isolated authority permits the operation to proceed. Shared entry mutations report a read-only store and shared import reports that explicit isolated selection is required. | Test |
 
 ## Dependencies
 
