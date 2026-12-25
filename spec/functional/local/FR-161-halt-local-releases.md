@@ -23,8 +23,12 @@ releases from the bound cluster and keep the cluster itself.
 Without a service name, or with only `all`, select every known deployable.
 Refuse `all` together with a name. Resolve a service to its release in its
 declared namespace. Resolve an app to its umbrella release and to the older
-separate releases of its children. Use the chart catalog, and in source mode the
-selected checkouts. Use each release and namespace once. Order a complete halt by
+separate releases of its children in the namespace of the umbrella. Read the
+children from the verified chart package. When that package cannot be read, warn
+and halt the umbrella release alone. Use the recorded chart catalog at any age,
+and read the registry only when no valid catalog is recorded. In source mode use
+the selected checkouts, dependents first. Source mode needs explicit names,
+because no checkout defines a complete selection. Use each release and namespace once. Order a complete halt by
 namespace so that application releases stop before identity and platform
 releases.
 
@@ -54,7 +58,7 @@ the observed UID and resource version for each of these writes.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-161-AC-1 | A named app halts its umbrella release and each older child release once. An absent release is reported as absent and starts no uninstall. `all` with a name is refused before cluster access. | Test |
+| FR-161-AC-1 | A named app halts its umbrella release and each older child release once. An absent release is reported as absent and starts no uninstall. `all` with a name, and a source halt without a name, are refused before cluster access. | Test |
 | FR-161-AC-2 | A complete halt lists every release first. A refused confirmation and a missing terminal without `--yes` cause no effect. `--yes` starts the halt without a question. | Test |
 | FR-161-AC-3 | Uninstall removes the owned objects and revision Secrets of the selected release. A foreign object with a recorded name, a sibling release and the cluster survive. | Test |
 | FR-161-AC-4 | When one of two releases fails, the other release is removed, the report names both, the command fails, and the claims in the namespace of the failed release survive. | Test |

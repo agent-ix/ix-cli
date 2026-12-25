@@ -36,7 +36,8 @@ pub use effects::{
 pub use error::{DeployError, DeployErrorCode};
 pub use helm::{Helm, HelmUpgrade, PreviewMode};
 pub use image::{
-    AdmittedChart, ImageOptions, ImagePackage, ServerPackage, plan_image, plan_server,
+    AdmittedChart, ImageOptions, ImagePackage, ServerPackage, bundled_releases, plan_image,
+    plan_server,
 };
 pub use live::{
     DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, LiveOptions,
@@ -59,5 +60,8 @@ pub use workload::{
     WorkloadState, reconcile_workloads,
 };
 
+#[cfg(any(test, feature = "synthetic"))]
+#[doc(hidden)]
+pub mod synthetic;
 #[cfg(test)]
 mod tests;

@@ -123,7 +123,7 @@ pub(crate) fn preflight_cluster_init(args: &ArgMatches) -> Result<(), HostError>
         &session,
         &GHCR.declaration()?,
         args.get_flag("reconfigure-credentials"),
-        legacy_ghcr_override,
+        || Ok(legacy_ghcr_value()?.is_some()),
     )
     .map_err(|error| in_store(error, &root))
 }
@@ -144,16 +144,17 @@ fn preflight_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
     session.preflight_write(declaration)
 }
 
-fn legacy_ghcr_override() -> Result<bool, SecretsError> {
+/// The first nonblank compatible registry variable.
+pub(crate) fn legacy_ghcr_value() -> Result<Option<SecretValue>, SecretsError> {
     for name in ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"] {
         if let Some(value) = process_env(name) {
             let value = value.to_str().ok_or(SecretsErrorCode::EnvironmentInvalid)?;
             if !value.trim().is_empty() {
-                return Ok(true);
+                return Ok(Some(SecretValue::new(value)));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn session_for<K: Keyring>(

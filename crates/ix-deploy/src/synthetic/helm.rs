@@ -22,13 +22,13 @@ use crate::effects::KINDS;
 type Failure = Box<dyn std::error::Error>;
 
 /// Requests of one client process to one API endpoint.
-pub(super) struct Client {
+pub struct Client {
     address: String,
     base: String,
 }
 
 impl Client {
-    pub(super) fn open(kubeconfig: &Path) -> Result<Self, Failure> {
+    pub fn open(kubeconfig: &Path) -> Result<Self, Failure> {
         let config: Value = serde_json::from_slice(&fs::read(kubeconfig)?)?;
         let server = config
             .pointer("/clusters/0/cluster/server")
@@ -42,12 +42,7 @@ impl Client {
         })
     }
 
-    pub(super) fn send(
-        &self,
-        method: &str,
-        path: &str,
-        body: &Value,
-    ) -> Result<(u16, Value), Failure> {
+    pub fn send(&self, method: &str, path: &str, body: &Value) -> Result<(u16, Value), Failure> {
         let format = if method == "PATCH" {
             "application/strategic-merge-patch+json"
         } else {
@@ -66,7 +61,7 @@ impl Client {
     }
 
     /// Send exact bytes and read the status and the JSON body.
-    pub(super) fn raw(&self, request: &str) -> Result<(u16, Value), Failure> {
+    pub fn raw(&self, request: &str) -> Result<(u16, Value), Failure> {
         let mut stream = TcpStream::connect(&self.address)?;
         stream.write_all(request.as_bytes())?;
         let mut reply = String::new();
@@ -76,16 +71,16 @@ impl Client {
         Ok((status, serde_json::from_str(body).unwrap_or(Value::Null)))
     }
 
-    pub(super) fn base(&self) -> &str {
+    pub fn base(&self) -> &str {
         &self.base
     }
 
-    pub(super) fn address(&self) -> &str {
+    pub fn address(&self) -> &str {
         &self.address
     }
 
     /// Read one path as plain text.
-    pub(super) fn text(&self, path: &str) -> Result<String, Failure> {
+    pub fn text(&self, path: &str) -> Result<String, Failure> {
         let mut stream = TcpStream::connect(&self.address)?;
         stream.write_all(format!("GET {}{path} HTTP/1.1\r\n\r\n", self.base).as_bytes())?;
         let mut reply = String::new();
@@ -220,7 +215,7 @@ fn number(secret: &Value) -> u64 {
 }
 
 /// Set the state of a recorded revision in its labels and in its payload.
-pub(super) fn with_state(secret: &Value, state: &str) -> Result<Value, Failure> {
+pub fn with_state(secret: &Value, state: &str) -> Result<Value, Failure> {
     let mut secret = secret.clone();
     let packed = secret
         .pointer("/data/release")

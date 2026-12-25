@@ -1,109 +1,171 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Host composition for target-bound deployment planning.
+//! Host composition for target-bound deployment planning and operations.
+
+mod catalog;
+mod halt;
+mod live;
+mod progress;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "deployment_tests.rs"]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
-use ix_cluster::{Cluster, Environment, SystemExecutor, Target};
+use ix_cluster::{Cluster, SystemExecutor, Target};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
     Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, Plan, Preview,
     PreviewMode, ReleaseName, SourceOptions, SourceRequest, plan_image, plan_source, read_values,
 };
 use ix_discovery::{
-    Chart, ChartCache, ChartPackages, ChartRepository, ChartSource, ChartTag, DeployableRole,
-    DiscoveryError, DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization, Namespace,
-    PublicChartSource, StoredChart,
+    Chart, ChartRepository, ChartSource, ChartTag, DeployableRole, DiscoveryErrorCode,
+    DiscoveryMode, Ghcr, GhcrOrganization, Namespace, PublicChartSource, StoredChart,
 };
 use ix_trace_rs::implements;
 
+pub(crate) use catalog::{list, refresh};
+pub(crate) use halt::run as halt;
+
+use crate::cluster::Ambient;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use catalog::{Catalog, OfflineCharts};
+
+/// Selection and overrides of one local operation.
+struct Selected<'a> {
+    names: Vec<String>,
+    from_source: bool,
+    namespace: Option<Namespace>,
+    tags: Tags,
+    image_tag: Option<&'a str>,
+    latest: bool,
+    refresh: bool,
+    offline: bool,
+}
+
+impl<'a> Selected<'a> {
+    /// Read only the arguments that every operation on services accepts.
+    fn named(args: &ArgMatches) -> Self {
+        Self {
+            names: collected(args, "services"),
+            from_source: args.get_flag("from-source") || args.get_flag("src"),
+            namespace: None,
+            tags: Tags::default(),
+            image_tag: None,
+            latest: false,
+            refresh: false,
+            offline: false,
+        }
+    }
+
+    fn deployment(args: &'a ArgMatches) -> Result<Self, DeployError> {
+        Ok(Self {
+            namespace: args
+                .get_one::<String>("namespace")
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+                .map(Namespace::try_new)
+                .transpose()
+                .map_err(|_| invalid("Invalid requested deployment namespace."))?,
+            tags: Tags {
+                include: collected(args, "include-tag"),
+                exclude: collected(args, "exclude-tag"),
+            },
+            image_tag: args.get_one::<String>("tag").map(String::as_str),
+            latest: args.get_flag("latest"),
+            refresh: args.get_flag("refresh"),
+            offline: args.get_flag("offline"),
+            ..Self::named(args)
+        })
+    }
+
+    /// Whether no name restricts the selection.
+    #[implements("FR-161-AC-1")]
+    fn is_complete(&self) -> Result<bool, DeployError> {
+        let all = self.names.iter().any(|name| name == "all");
+        if all && self.names.iter().any(|name| name != "all") {
+            return Err(halt::mixed());
+        }
+        Ok(all || self.names.is_empty())
+    }
+}
+
+/// Run work on the cluster that the environment selects.
+fn connect<T>(
+    work: impl FnOnce(&SystemExecutor, &Cluster<'_, SystemExecutor>) -> Result<T, HostError>,
+) -> Result<T, HostError> {
+    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+    let ambient = Ambient::capture()?;
+    let executor = SystemExecutor::process()?;
+    let cluster = Cluster::connect(&executor, target, ambient.environment())?;
+    work(&executor, &cluster)
+}
 
 #[implements("FR-105-AC-1", "FR-106-AC-4", "FR-114-AC-1", "FR-114-AC-2")]
 pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let namespace = args
-        .get_one::<String>("namespace")
-        .map(|name| name.trim())
-        .filter(|name| !name.is_empty())
-        .map(Namespace::try_new)
-        .transpose()
-        .map_err(|_| invalid("Invalid requested deployment namespace."))?;
-    let names = collected(args, "services");
-    let from_source = args.get_flag("from-source") || args.get_flag("src");
-    let all = names.is_empty() || names.iter().any(|name| name == "all");
-    if all && !from_source {
-        return Err(invalid(
-            "Image deployment requires explicitly named releases. 'all' requires --from-source.",
-        )
+    let selected = Selected::deployment(args)?;
+    if selected.is_complete()? {
+        return Err(if selected.from_source {
+            unavailable("Source deployment requires explicitly named checkouts.")
+        } else {
+            invalid(
+                "Image deployment requires explicitly named releases. ix local list shows them.",
+            )
+        }
         .into());
     }
-    if !(args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run")) {
-        return Err(HostError::BuiltinUnavailable("local up".to_owned()));
-    }
-    if all {
-        return Err(unavailable("Source previews require explicitly named checkouts.").into());
+    if args.get_flag("expose") {
+        return Err(unavailable("Tunnel exposure requires the separate tunnel provider.").into());
     }
     let inputs = Inputs::resolve(args)?;
-    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-    let lock_root = inputs.home.join(".cache/ix/cluster-locks");
-    let docker_context = env::var_os("DOCKER_CONTEXT").filter(|value| !value.is_empty());
-    let docker_host = env::var_os("DOCKER_HOST").filter(|value| !value.is_empty());
-    let kubeconfig = env::var_os("KUBECONFIG").filter(|value| !value.is_empty());
-    let executor = SystemExecutor::process()?;
-    let cluster = Cluster::connect(
-        &executor,
-        target,
-        Environment {
-            docker_context: docker_context.as_deref(),
-            docker_host: docker_host.as_deref(),
-            kubeconfig: kubeconfig.as_deref(),
-            lock_root: &lock_root,
-        },
-    )?;
-    let bound = cluster.deployment_context()?;
-    let plan = if from_source {
-        inputs.source_plan(args, bound.identity(), &names, namespace)?
-    } else {
-        inputs.image_plan(args, bound.identity(), &names, namespace)?
-    };
-    let helm = Helm::new(&executor);
-    let mode = if args.get_flag("diff") {
+    let mode = if args.get_flag("plan") {
+        PreviewMode::Plan
+    } else if args.get_flag("diff") {
         PreviewMode::Diff
     } else if args.get_flag("dry-run") {
         PreviewMode::DryRun
     } else {
-        PreviewMode::Plan
+        return live::run(&inputs, &selected, args, output);
     };
-    let plan = if mode == PreviewMode::Plan {
-        plan
-    } else {
-        helm.resolve_dependencies(plan)?
-    };
-    let preview = helm.preview(bound.context(), plan, mode)?;
-    if args.get_flag("expose") {
-        return Err(unavailable("Tunnel exposure requires the separate tunnel provider.").into());
-    }
-    if args.get_flag("json") {
-        let mut json = ix_cli_kit::json::encode_canonical(&preview, false)
-            .map_err(HostError::OutputEncoding)?;
-        json.push('\n');
-        return write_output(output.stdout, json.as_bytes());
-    }
-    write_output(
-        output.stdout,
-        describe(bound.target().name(), preview).as_bytes(),
-    )
+    connect(|executor, cluster| {
+        let bound = cluster.deployment_context()?;
+        let plan = if selected.from_source {
+            inputs.source_plan(&selected, bound.identity())?
+        } else {
+            // A preview has no authority to read the operator's registry credential.
+            let registry = Ghcr::anonymous()?;
+            inputs.preview_plan(&selected, bound.identity(), &registry)?
+        };
+        let helm = Helm::new(executor);
+        let plan = if mode == PreviewMode::Plan {
+            plan
+        } else {
+            helm.resolve_dependencies(plan)?
+        };
+        let preview = helm.preview(bound.context(), plan, mode)?;
+        if args.get_flag("json") {
+            let mut json = ix_cli_kit::json::encode_canonical(&preview, false)
+                .map_err(HostError::OutputEncoding)?;
+            json.push('\n');
+            return write_output(output.stdout, json.as_bytes());
+        }
+        write_output(
+            output.stdout,
+            describe(bound.target().name(), preview).as_bytes(),
+        )
+    })
 }
 
 fn describe(cluster: &str, preview: Vec<Preview>) -> String {
@@ -154,11 +216,14 @@ struct Inputs {
     profile: String,
     settings: BTreeMap<String, String>,
     auth_audience: Option<String>,
-    tags: Tags,
+    /// Configured cluster hosts, canonical first.
+    hosts: Vec<String>,
+    /// Workloads that one operation observes at the same time.
+    watchers: NonZeroUsize,
 }
 
 impl Inputs {
-    #[implements("FR-108-AC-1", "FR-108-AC-3")]
+    #[implements("FR-107-AC-1", "FR-108-AC-1", "FR-108-AC-3")]
     fn resolve(args: &ArgMatches) -> Result<Self, HostError> {
         let roots = crate::config::invocation_roots(args)?;
         let snapshot = ConfigStore::new(roots.clone(), &[LOCAL])?.snapshot(
@@ -183,27 +248,27 @@ impl Inputs {
             .map(|value| ix_cli_kit::json::encode_canonical(value, false))
             .transpose()
             .map_err(HostError::OutputEncoding)?;
+        let watchers = snapshot
+            .get("concurrency.kubectlWatch")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|bound| usize::try_from(bound).ok())
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| invalid("local.concurrency.kubectlWatch must be a positive integer."))?;
+        let hosts = ingress.hosts.clone();
         Ok(Self {
             settings: helm_values(ingress, &home, &profile),
-            tags: Tags {
-                include: collected(args, "include-tag"),
-                exclude: collected(args, "exclude-tag"),
-            },
             roots,
             home,
             profile,
             auth_audience,
+            hosts,
+            watchers,
         })
     }
 
-    fn source_plan(
-        &self,
-        args: &ArgMatches,
-        cluster: String,
-        names: &[String],
-        namespace: Option<Namespace>,
-    ) -> Result<Plan, HostError> {
-        let names = names
+    fn source_plan(&self, selected: &Selected<'_>, cluster: String) -> Result<Plan, HostError> {
+        let names = selected
+            .names
             .iter()
             .map(|name| ReleaseName::try_new(name))
             .collect::<Result<Vec<_>, _>>()?;
@@ -216,48 +281,164 @@ impl Inputs {
             config_root: self.roots.user(),
             names: &names,
             options: SourceOptions {
-                namespace,
-                include_tags: &self.tags.include,
-                exclude_tags: &self.tags.exclude,
+                namespace: selected.namespace.clone(),
+                include_tags: &selected.tags.include,
+                exclude_tags: &selected.tags.exclude,
                 profile: &self.profile,
-                image_tag: args
-                    .get_one::<String>("tag")
-                    .map_or(configured_tag.as_str(), String::as_str),
+                image_tag: selected.image_tag.unwrap_or(&configured_tag),
                 settings: &self.settings,
                 auth_audience: self.auth_audience.as_deref(),
-                refresh: args.get_flag("refresh"),
-                offline: args.get_flag("offline"),
+                refresh: selected.refresh,
+                offline: selected.offline,
             },
         })?)
     }
 
-    fn image_plan(
+    /// Plan image charts from cached metadata and, unless offline, public packages.
+    #[implements("FR-114-AC-1", "FR-114-AC-2")]
+    fn preview_plan(
         &self,
-        args: &ArgMatches,
+        selected: &Selected<'_>,
         cluster: String,
-        names: &[String],
-        namespace: Option<Namespace>,
+        packages: &dyn PublicChartSource,
     ) -> Result<Plan, HostError> {
-        // A preview has no authority to read the operator's registry credential.
-        let registry = Ghcr::anonymous()?;
-        let source: Option<&dyn PublicChartSource> =
-            (!args.get_flag("offline")).then_some(&registry);
-        plan_images(
-            &self.roots,
-            source,
+        let catalog = Catalog::open(&self.roots)?;
+        let charts =
+            self.catalog_charts(&catalog, selected, &OfflineCharts, DiscoveryMode::Offline)?;
+        self.plan_images(&catalog, &charts, selected, cluster, packages)
+    }
+
+    /// Plan image charts from metadata that may be read from the registry again.
+    #[implements("FR-162-AC-7")]
+    fn live_plan(
+        &self,
+        selected: &Selected<'_>,
+        cluster: String,
+        registry: &(impl ChartSource + PublicChartSource),
+    ) -> Result<Plan, HostError> {
+        let catalog = Catalog::open(&self.roots)?;
+        let public = selected.names.iter().all(|name| name.starts_with("oci://"));
+        let mode = if selected.offline || public {
+            DiscoveryMode::Offline
+        } else if selected.refresh {
+            DiscoveryMode::Refresh
+        } else {
+            DiscoveryMode::CacheFirst
+        };
+        let charts = self.catalog_charts(&catalog, selected, registry, mode)?;
+        self.plan_images(&catalog, &charts, selected, cluster, registry)
+    }
+
+    /// Cataloged charts. A selection of explicit repositories needs none.
+    fn catalog_charts(
+        &self,
+        catalog: &Catalog,
+        selected: &Selected<'_>,
+        source: &impl ChartSource,
+        mode: DiscoveryMode,
+    ) -> Result<Vec<Chart>, HostError> {
+        for name in &selected.names {
+            explicit_repository(name)?;
+        }
+        match catalog.load(source, mode) {
+            Ok(discovery) => Ok(discovery.charts),
+            Err(error)
+                if error.code() == DiscoveryErrorCode::OfflineCacheMiss
+                    && selected.names.iter().all(|name| name.starts_with("oci://")) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Select, acquire and plan image charts. Remote reads need `registry`.
+    #[implements("FR-107-AC-2", "FR-107-AC-3", "FR-108-AC-2", "FR-114-AC-1")]
+    fn plan_images(
+        &self,
+        catalog: &Catalog,
+        charts: &[Chart],
+        selected: &Selected<'_>,
+        cluster: String,
+        registry: &dyn PublicChartSource,
+    ) -> Result<Plan, HostError> {
+        let source = (!selected.offline).then_some(registry);
+        let tags = &selected.tags;
+        let mut selections = Vec::new();
+        for name in &selected.names {
+            let selection = match explicit_repository(name)? {
+                Some((organization, repository)) => Selection::Public(organization, repository),
+                None => Selection::Cataloged(cataloged(charts, name)?),
+            };
+            let release = match &selection {
+                Selection::Public(_, repository) => repository.name(),
+                Selection::Cataloged(chart) => chart.pin.repository.name(),
+            };
+            let path = self
+                .roots
+                .user()
+                .join("values.d")
+                .join(format!("{}.yaml", ReleaseName::try_new(release)?.as_str()));
+            let site = read_values(&path)?.map(|values| (path, values));
+            selections.push((selection, site));
+        }
+        let mut stored = Vec::new();
+        for (selection, site) in selections {
+            let package: StoredChart = match selection {
+                Selection::Public(organization, repository) => {
+                    catalog
+                        .packages
+                        .select(source, &organization, &repository)?
+                }
+                Selection::Cataloged(chart) => {
+                    catalog.packages.package(source, chart.pin.clone())?
+                }
+            };
+            let metadata = &package.chart.metadata;
+            if metadata.role == DeployableRole::Service && !tags.matches(&metadata.tags) {
+                return Err(invalid(
+                    "A selected image service does not match the requested tag filters.",
+                )
+                .into());
+            }
+            stored.push((package, site));
+        }
+        let packages = stored
+            .iter_mut()
+            .map(|(package, site)| ImagePackage {
+                chart: &package.chart,
+                manifest: &package.manifest,
+                archive: &package.package,
+                site: site.take(),
+            })
+            .collect();
+        let (excluded_children, advertised_versions) =
+            child_reporting(charts, tags, selected.latest);
+        Ok(plan_image(
             cluster,
-            names,
-            &self.tags,
-            args.get_flag("latest"),
-            ImageOptions {
-                namespace,
-                image_tag: args.get_one::<String>("tag").map(String::as_str),
+            packages,
+            &ImageOptions {
+                namespace: selected.namespace.clone(),
+                image_tag: selected.image_tag,
                 settings: &self.settings,
                 auth_audience: self.auth_audience.as_deref(),
-                excluded_children: &BTreeSet::new(),
-                advertised_versions: &BTreeMap::new(),
+                excluded_children: &excluded_children,
+                advertised_versions: &advertised_versions,
             },
-        )
+        )?)
+    }
+}
+
+/// Find the one cataloged chart with this release name.
+fn cataloged<'c>(charts: &'c [Chart], name: &str) -> Result<&'c Chart, DeployError> {
+    let mut matching = charts
+        .iter()
+        .filter(|chart| name == chart.pin.repository.name());
+    match (matching.next(), matching.next()) {
+        (Some(chart), None) => Ok(chart),
+        _ => Err(invalid(
+            "A chart selection is missing or ambiguous in the catalog. ix local list shows it.",
+        )),
     }
 }
 
@@ -269,6 +450,7 @@ fn collected(args: &ArgMatches, name: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
 struct Tags {
     include: Vec<String>,
     exclude: Vec<String>,
@@ -278,17 +460,6 @@ impl Tags {
     fn matches(&self, tags: &[String]) -> bool {
         self.include.iter().all(|tag| tags.contains(tag))
             && self.exclude.iter().all(|tag| !tags.contains(tag))
-    }
-}
-
-struct OfflineCharts;
-
-impl ChartSource for OfflineCharts {
-    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
-        Err(DiscoveryError::new(
-            DiscoveryErrorCode::OfflineCacheMiss,
-            "The deployment preview uses cached chart metadata.",
-        ))
     }
 }
 
@@ -320,110 +491,6 @@ fn explicit_repository(
                 "An OCI chart selection has the form oci://ghcr.io/<organization>/<repository>.",
             )
         })
-}
-
-/// Select, acquire and plan image charts. Remote reads need `source`.
-#[implements("FR-107-AC-2", "FR-107-AC-3", "FR-108-AC-2", "FR-114-AC-1")]
-fn plan_images(
-    roots: &ConfigRoots,
-    source: Option<&dyn PublicChartSource>,
-    cluster: String,
-    names: &[String],
-    tags: &Tags,
-    latest: bool,
-    options: ImageOptions<'_>,
-) -> Result<Plan, HostError> {
-    let organization = env::var("IX_ORG").unwrap_or_else(|_| "agent-ix".to_owned());
-    let organization = GhcrOrganization::try_new(&organization)
-        .map_err(|_| invalid("Invalid GHCR organization."))?;
-    let explicit = names
-        .iter()
-        .map(|name| explicit_repository(name))
-        .collect::<Result<Vec<_>, _>>()?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| unavailable("The current time cannot validate a chart cache."))?
-        .as_secs();
-    let cache = roots.cache().join("deployments");
-    let catalog = match ChartCache::new(cache.join("metadata")).load(
-        &OfflineCharts,
-        &organization,
-        DiscoveryMode::Offline,
-        now,
-    ) {
-        Ok(discovery) => discovery.charts,
-        Err(error)
-            if error.code() == DiscoveryErrorCode::OfflineCacheMiss
-                && explicit.iter().all(Option::is_some) =>
-        {
-            Vec::new()
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let mut selections = Vec::new();
-    for (name, explicit) in names.iter().zip(explicit) {
-        let selection = if let Some((organization, repository)) = explicit {
-            Selection::Public(organization, repository)
-        } else {
-            let mut matching = catalog
-                .iter()
-                .filter(|chart| name == chart.pin.repository.name());
-            let (Some(chart), None) = (matching.next(), matching.next()) else {
-                return Err(invalid(
-                    "An image chart selection is missing or ambiguous in the cached catalog.",
-                )
-                .into());
-            };
-            Selection::Cataloged(chart)
-        };
-        let release = match &selection {
-            Selection::Public(_, repository) => repository.name(),
-            Selection::Cataloged(chart) => chart.pin.repository.name(),
-        };
-        let path = roots
-            .user()
-            .join("values.d")
-            .join(format!("{}.yaml", ReleaseName::try_new(release)?.as_str()));
-        let site = read_values(&path)?.map(|values| (path, values));
-        selections.push((selection, site));
-    }
-    let store = ChartPackages::new(cache.join("charts"));
-    let mut stored = Vec::new();
-    for (selection, site) in selections {
-        let package: StoredChart = match selection {
-            Selection::Public(organization, repository) => {
-                store.select(source, &organization, &repository)?
-            }
-            Selection::Cataloged(chart) => store.package(source, chart.pin.clone())?,
-        };
-        let metadata = &package.chart.metadata;
-        if metadata.role == DeployableRole::Service && !tags.matches(&metadata.tags) {
-            return Err(invalid(
-                "A selected image service does not match the requested tag filters.",
-            )
-            .into());
-        }
-        stored.push((package, site));
-    }
-    let packages = stored
-        .iter_mut()
-        .map(|(package, site)| ImagePackage {
-            chart: &package.chart,
-            manifest: &package.manifest,
-            archive: &package.package,
-            site: site.take(),
-        })
-        .collect();
-    let (excluded_children, advertised_versions) = child_reporting(&catalog, tags, latest);
-    Ok(plan_image(
-        cluster,
-        packages,
-        &ImageOptions {
-            excluded_children: &excluded_children,
-            advertised_versions: &advertised_versions,
-            ..options
-        },
-    )?)
 }
 
 /// Derive child reporting from unambiguous catalog rows only.

@@ -7,12 +7,11 @@ mod apply;
 mod binary;
 mod gate;
 mod images;
-mod kube;
+
 mod live;
 mod preview;
 mod rollout;
 mod source;
-mod synthetic_helm;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -29,6 +28,7 @@ use ix_cluster::{
 use ix_discovery::Namespace;
 use serde_json::json;
 
+use crate::synthetic::cluster_reply;
 use crate::*;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
@@ -345,38 +345,6 @@ impl Provider {
                 self.calls.borrow().len()
             ),
         )
-    }
-}
-
-fn kubeconfig() -> serde_json::Value {
-    json!({
-        "apiVersion": "v1", "kind": "Config", "current-context": "kind-example",
-        "clusters": [{"name": "example", "cluster": {
-            "server": "https://127.0.0.1:54321", "certificate-authority-data": "VEFSR0VU",
-        }}],
-        "contexts": [{"name": "kind-example", "context": {"cluster": "example", "user": "admin"}}],
-        "users": [{"name": "admin", "user": {"token": SENTINEL}}],
-    })
-}
-
-/// What Docker, kind and kubectl report about one synthetic cluster.
-fn cluster_reply(program: Program, args: &[&str]) -> Option<String> {
-    match (program, args) {
-        (Program::Docker, ["info", ..]) => Some("fixture-daemon".to_owned()),
-        (Program::Docker, ["inspect", ..]) => Some(
-            json!([{
-                "Id": "a".repeat(64), "Name": "/example-control-plane",
-                "Config": {"Labels": {"io.x-k8s.kind.cluster": "example"}},
-                "State": {"Running": true}, "Mounts": [],
-            }])
-            .to_string(),
-        ),
-        (Program::Kind, ["get", "clusters"]) => Some("example".to_owned()),
-        (Program::Kind, ["get", "nodes", ..]) => Some("example-control-plane".to_owned()),
-        (Program::Kind, ["get", "kubeconfig", ..]) | (Program::Kubectl, ["config", ..]) => {
-            Some(kubeconfig().to_string())
-        }
-        _ => None,
     }
 }
 

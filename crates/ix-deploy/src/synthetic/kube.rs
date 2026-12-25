@@ -26,20 +26,20 @@ const WATCH_LIMIT: Duration = Duration::from_millis(500);
 type Interference = Box<dyn FnMut(&str, &mut State) + Send>;
 
 #[derive(Default)]
-pub(super) struct State {
+pub struct State {
     version: u64,
     objects: BTreeMap<String, Value>,
     events: Vec<Event>,
     /// Verb and path of every request, in order.
     requests: Vec<String>,
     /// Updates and deletes without a complete precondition.
-    pub(super) unguarded: Vec<String>,
+    pub unguarded: Vec<String>,
     /// Terminal condition of a Job, `Complete` unless named here.
-    pub(super) jobs: BTreeMap<String, &'static str>,
+    pub jobs: BTreeMap<String, &'static str>,
     /// Workloads whose controller never finishes a rollout.
-    pub(super) stalled: BTreeSet<String>,
+    pub stalled: BTreeSet<String>,
     /// Runs before each request with its verb and path.
-    pub(super) interference: Option<Interference>,
+    pub interference: Option<Interference>,
 }
 
 #[derive(Clone)]
@@ -68,7 +68,7 @@ impl State {
     }
 
     /// Store a new object as another writer, or as an admitted create.
-    pub(super) fn insert(&mut self, path: &str, mut object: Value) -> Value {
+    pub fn insert(&mut self, path: &str, mut object: Value) -> Value {
         let uid = format!("uid-{}", self.version + 1);
         if let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) {
             metadata.insert("uid".to_owned(), uid.into());
@@ -90,7 +90,7 @@ impl State {
     }
 
     /// Change a stored object under its present identity.
-    pub(super) fn update(&mut self, path: &str, change: impl FnOnce(&mut Value)) {
+    pub fn update(&mut self, path: &str, change: impl FnOnce(&mut Value)) {
         if let Some(mut object) = self.objects.remove(path) {
             change(&mut object);
             self.stamp(path, &mut object, "MODIFIED");
@@ -98,18 +98,18 @@ impl State {
         }
     }
 
-    pub(super) fn remove(&mut self, path: &str) -> Option<Value> {
+    pub fn remove(&mut self, path: &str) -> Option<Value> {
         let mut object = self.objects.remove(path)?;
         self.stamp(path, &mut object, "DELETED");
         Some(object)
     }
 
-    pub(super) fn get(&self, path: &str) -> Option<&Value> {
+    pub fn get(&self, path: &str) -> Option<&Value> {
         self.objects.get(path)
     }
 
     /// Paths of the stored objects outside Helm's revision storage.
-    pub(super) fn paths(&self) -> Vec<&str> {
+    pub fn paths(&self) -> Vec<&str> {
         self.objects
             .keys()
             .map(String::as_str)
@@ -165,7 +165,7 @@ struct Shared {
 
 /// Synthetic API server.
 #[derive(Clone)]
-pub(super) struct Api(Arc<Shared>);
+pub struct Api(Arc<Shared>);
 
 struct Selection {
     collection: String,
@@ -189,19 +189,19 @@ impl Selection {
 }
 
 impl Api {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self(Arc::new(Shared {
             state: Mutex::default(),
             changed: Condvar::new(),
         }))
     }
 
-    pub(super) fn state(&self) -> MutexGuard<'_, State> {
+    pub fn state(&self) -> MutexGuard<'_, State> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Verb and path of the writes since the last call.
-    pub(super) fn take_writes(&self) -> Vec<String> {
+    pub fn take_writes(&self) -> Vec<String> {
         std::mem::take(&mut self.state().requests)
             .into_iter()
             .filter(|request| !request.starts_with("GET "))
@@ -209,7 +209,7 @@ impl Api {
     }
 
     /// Verb and path of every request since the last call.
-    pub(super) fn take_requests(&self) -> Vec<String> {
+    pub fn take_requests(&self) -> Vec<String> {
         std::mem::take(&mut self.state().requests)
     }
 

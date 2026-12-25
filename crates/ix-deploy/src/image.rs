@@ -449,6 +449,17 @@ fn matches_digest(bytes: &[u8], expected: &ArtifactDigest) -> bool {
     actual == expected.as_str()
 }
 
+/// Release names under which a verified chart package bundles its dependencies.
+///
+/// # Errors
+/// Refuses an unreadable or malformed archive and an invalid dependency name.
+#[implements("FR-161-AC-1")]
+pub fn bundled_releases(archive: &Path) -> Result<Vec<ReleaseName>, DeployError> {
+    let bytes = read_bounded(archive)?;
+    let metadata = inspect(&bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?.metadata;
+    Ok(declared_children(&metadata)?.into_keys().collect())
+}
+
 /// Name and version that a packaged chart declares for itself.
 pub(crate) fn packaged_chart(bytes: &[u8]) -> Result<(String, String), DeployError> {
     let metadata = inspect(bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?.metadata;

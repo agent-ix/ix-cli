@@ -127,6 +127,9 @@ impl Providers for BaseDistribution<'_> {
             ["doctor"] => crate::doctor::run(args, output),
             ["local", "init"] => cluster::init(args),
             ["local", "up"] => crate::deployment::run(args, output),
+            ["local", "halt"] => crate::deployment::halt(args, output),
+            ["local", "list"] => crate::deployment::list(args, output),
+            ["local", "refresh"] => crate::deployment::refresh(args, output),
             ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
             ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
             ["local", "status"] | ["local", "cluster", "status"] => {

@@ -6,6 +6,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -49,6 +50,42 @@ impl Route {
     }
 }
 
+/// Provider selection captured from the process environment.
+pub(crate) struct Ambient {
+    docker_context: Option<OsString>,
+    docker_host: Option<OsString>,
+    kubeconfig: Option<OsString>,
+    lock_root: PathBuf,
+}
+
+impl Ambient {
+    pub(crate) fn capture() -> Result<Self, Error> {
+        let set = |name| env::var_os(name).filter(|value| !value.is_empty());
+        Ok(Self {
+            docker_context: set("DOCKER_CONTEXT"),
+            docker_host: set("DOCKER_HOST"),
+            kubeconfig: set("KUBECONFIG"),
+            lock_root: home::home_dir()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "Could not resolve the cluster lock directory.",
+                    )
+                })?
+                .join(".cache/ix/cluster-locks"),
+        })
+    }
+
+    pub(crate) fn environment(&self) -> Environment<'_> {
+        Environment {
+            docker_context: self.docker_context.as_deref(),
+            docker_host: self.docker_host.as_deref(),
+            kubeconfig: self.kubeconfig.as_deref(),
+            lock_root: &self.lock_root,
+        }
+    }
+}
+
 #[implements("FR-066-AC-7")]
 pub(crate) fn init(args: &ArgMatches) -> Result<ExitCode, HostError> {
     crate::secrets::preflight_cluster_init(args)?;
@@ -73,28 +110,9 @@ pub(crate) fn run(
         .into());
     }
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-    let lock_root = home::home_dir()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Could not resolve the cluster lock directory.",
-            )
-        })?
-        .join(".cache/ix/cluster-locks");
-    let docker_context = env::var_os("DOCKER_CONTEXT").filter(|value| !value.is_empty());
-    let docker_host = env::var_os("DOCKER_HOST").filter(|value| !value.is_empty());
-    let kubeconfig = env::var_os("KUBECONFIG").filter(|value| !value.is_empty());
+    let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
-    let bound = Cluster::connect(
-        &executor,
-        target,
-        Environment {
-            docker_context: docker_context.as_deref(),
-            docker_host: docker_host.as_deref(),
-            kubeconfig: kubeconfig.as_deref(),
-            lock_root: &lock_root,
-        },
-    )?;
+    let bound = Cluster::connect(&executor, target, ambient.environment())?;
     perform(route, args, output, &bound, &executor)
 }
 
@@ -185,30 +203,29 @@ pub(crate) fn snapshot(args: &ArgMatches) -> Result<ConfigSnapshot, HostError> {
     Ok(store.snapshot("local", &process_env, &[])?)
 }
 
-fn certificate_timeout() -> Result<Duration, Error> {
-    match env::var("IX_CERT_WAIT_TIMEOUT_SECONDS") {
-        Ok(text) if !text.is_empty() => {
-            let secs: u32 = text
-                .parse()
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Invalid,
-                        "IX_CERT_WAIT_TIMEOUT_SECONDS must be a positive integer.",
-                    )
-                })?;
-            Ok(Duration::from_secs(u64::from(secs)))
-        }
-        Ok(_) | Err(env::VarError::NotPresent) => Ok(Duration::from_secs(120)),
-        Err(env::VarError::NotUnicode(_)) => Err(Error::new(
-            ErrorCode::Invalid,
-            "IX_CERT_WAIT_TIMEOUT_SECONDS must be a positive integer.",
-        )),
-    }
+pub(crate) fn certificate_timeout() -> Result<Duration, Error> {
+    positive_seconds("IX_CERT_WAIT_TIMEOUT_SECONDS", 120)
 }
 
-fn has_prompt(args: &ArgMatches) -> bool {
+/// Read a limit from the environment. An empty value selects the default.
+pub(crate) fn positive_seconds(name: &str, default: u32) -> Result<Duration, Error> {
+    let seconds = match env::var(name) {
+        Ok(text) if text.is_empty() => Some(default),
+        Ok(text) => text.parse().ok().filter(|value| *value > 0),
+        Err(env::VarError::NotPresent) => Some(default),
+        Err(env::VarError::NotUnicode(_)) => None,
+    };
+    seconds
+        .map(|seconds| Duration::from_secs(u64::from(seconds)))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                format!("{name} must be a positive integer."),
+            )
+        })
+}
+
+pub(crate) fn has_prompt(args: &ArgMatches) -> bool {
     io::stdin().is_terminal()
         && io::stderr().is_terminal()
         && env::var_os("TERM").is_none_or(|term| term != "dumb")

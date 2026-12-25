@@ -27,5 +27,9 @@ thiserror = "2.0.20"
 yaml_serde = "0.10.7"
 zeroize = "1.8.2"
 
+[features]
+# Test doubles for the crates that compose this provider.
+synthetic = []
+
 [lints]
 workspace = true

@@ -47,6 +47,7 @@ nix = { version = "0.31", default-features = false, features = ["poll"] }
 ix-cli-kit.workspace = true
 
 [dev-dependencies]
+ix-deploy = { path = "../ix-deploy", features = ["synthetic"] }
 aws-lc-rs = { version = "1.20.0", default-features = false }
 flate2 = "1.1.11"
 hex = "0.4.3"

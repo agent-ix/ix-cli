@@ -157,6 +157,30 @@ impl RenderScope {
             .map(|(key, object)| (key, object.child.as_ref()))
     }
 
+    /// Address of each concrete host that a rendered Ingress declares, once.
+    #[must_use]
+    #[implements("FR-162-AC-3")]
+    pub fn addresses(&self) -> Vec<String> {
+        let mut addresses = Vec::new();
+        for (key, object) in &self.objects {
+            if key.kind() != "Ingress" || object.hook.is_some() {
+                continue;
+            }
+            for host in ingress_hosts(&object.body) {
+                let scheme = if is_encrypted(&object.body, host) {
+                    "https"
+                } else {
+                    "http"
+                };
+                let address = format!("{scheme}://{host}");
+                if !addresses.contains(&address) {
+                    addresses.push(address);
+                }
+            }
+        }
+        addresses
+    }
+
     pub(crate) fn children(&self) -> BTreeSet<&ReleaseName> {
         self.objects
             .values()
@@ -344,6 +368,35 @@ fn hook_for(annotations: &BTreeMap<String, String>, mode: RenderMode) -> Result<
         })
         .collect::<Result<_, _>>()?;
     Ok(Hook::Active(deletion))
+}
+
+fn ingress_hosts(ingress: &serde_json::Value) -> impl Iterator<Item = &str> {
+    ingress
+        .pointer("/spec/rules")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| rule.get("host")?.as_str())
+        .filter(|host| !host.is_empty() && !host.contains('*'))
+}
+
+/// Whether a TLS entry of this Ingress covers a host, directly or with a wildcard.
+fn is_encrypted(ingress: &serde_json::Value, host: &str) -> bool {
+    ingress
+        .pointer("/spec/tls")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.get("hosts")?.as_array())
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .any(|covered| {
+            covered == host
+                || covered.strip_prefix("*.").is_some_and(|domain| {
+                    host.split_once('.')
+                        .is_some_and(|(_, parent)| parent == domain)
+                })
+        })
 }
 
 /// Whether an object pulls GHCR images with, or grants pods, the managed registry Secret.

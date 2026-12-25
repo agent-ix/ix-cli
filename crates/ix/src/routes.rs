@@ -324,7 +324,7 @@ fn local() -> Command {
                 .conflicts_with("dry-run"),
             flag("dry-run").help("Render and validate charts without writes"),
             flag("offline").help("Use only locally available deployment inputs"),
-            flag("json").help("Write the preview as JSON"),
+            flag("json").help("Write the preview or the deployment result as JSON"),
         ]),
     ])
 }

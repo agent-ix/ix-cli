@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Chart catalog, registry credential and inventory routes (FR-091 and FR-162).
+
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsString;
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clap::ArgMatches;
+use ix_cli_kit::streams::Record;
+use ix_config::ConfigRoots;
+use ix_discovery::{
+    AuthorizedCharts, Chart, ChartCache, ChartChange, ChartDiscovery, ChartPackages, ChartSource,
+    DeployableRole, DiscoveryError, DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization,
+    RegistryCredential, RegistryCredentialLookup,
+};
+use ix_secrets::{Keyring, SecretValue, SecretsError, Session};
+use ix_trace_rs::implements;
+use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Table};
+
+use super::{invalid, unavailable};
+use crate::diagnostics::HostError;
+use crate::dispatch::{InvocationOutput, write_output};
+use crate::secrets::{GHCR, invocation_session, legacy_ghcr_value};
+
+const UNCATEGORIZED: &str = "uncategorized";
+
+/// Registry token of one invocation, looked up only when an operation needs it.
+pub(super) struct RegistryTokens<'a, K, E> {
+    pub(super) session: &'a Session<K, E>,
+    /// Compatible variables that rank below `IX_GHCR_TOKEN` and above the stored token.
+    pub(super) compatible: fn() -> Result<Option<SecretValue>, SecretsError>,
+}
+
+impl<K: Keyring, E: Fn(&str) -> Option<OsString>> RegistryTokens<'_, K, E> {
+    #[implements("FR-162-AC-7")]
+    pub(super) fn token(&self) -> Result<Option<SecretValue>, SecretsError> {
+        let declaration = GHCR.declaration()?;
+        let value = if self.session.environment_overrides(&declaration)? {
+            None
+        } else {
+            (self.compatible)()?
+        };
+        let value = match value {
+            Some(value) => Some(value),
+            None => self
+                .session
+                .resolve(&declaration, None)?
+                .map(|found| found.value),
+        };
+        Ok(value
+            .filter(|value| !value.expose_secret().trim().is_empty())
+            .map(|value| SecretValue::new(value.expose_secret().trim())))
+    }
+}
+
+impl<K: Keyring, E: Fn(&str) -> Option<OsString>> RegistryCredentialLookup
+    for RegistryTokens<'_, K, E>
+{
+    fn registry_credential(
+        &self,
+        _: &GhcrOrganization,
+    ) -> Result<RegistryCredential, DiscoveryError> {
+        let refuse = |message: String| {
+            DiscoveryError::new(DiscoveryErrorCode::CredentialUnavailable, message)
+        };
+        let token = self
+            .token()
+            .map_err(|error| refuse(format!("The registry token cannot be read: {error}")))?
+            .ok_or_else(|| {
+                refuse(
+                    "No registry token is available. Set IX_GHCR_TOKEN or run \
+                     ix secrets set local.ghcr-token."
+                        .to_owned(),
+                )
+            })?;
+        RegistryCredential::try_new(token.expose_secret().to_owned())
+    }
+}
+
+/// Chart metadata and packages of the selected organization.
+pub(super) struct Catalog {
+    organization: GhcrOrganization,
+    cache: ChartCache,
+    pub(super) packages: ChartPackages,
+    now: u64,
+}
+
+impl Catalog {
+    pub(super) fn open(roots: &ConfigRoots) -> Result<Self, HostError> {
+        let organization = env::var("IX_ORG").unwrap_or_else(|_| "agent-ix".to_owned());
+        let organization = GhcrOrganization::try_new(&organization)
+            .map_err(|_| invalid("Invalid GHCR organization."))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| unavailable("The current time cannot validate a chart cache."))?
+            .as_secs();
+        let directory = roots.cache().join("deployments");
+        Ok(Self {
+            organization,
+            cache: ChartCache::new(directory.join("metadata")),
+            packages: ChartPackages::new(directory.join("charts")),
+            now,
+        })
+    }
+
+    pub(super) fn load(
+        &self,
+        source: &impl ChartSource,
+        mode: DiscoveryMode,
+    ) -> Result<ChartDiscovery, DiscoveryError> {
+        self.cache.load(source, &self.organization, mode, self.now)
+    }
+}
+
+/// Source for reads that must not leave the local cache.
+pub(super) struct OfflineCharts;
+
+impl ChartSource for OfflineCharts {
+    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
+        Err(DiscoveryError::new(
+            DiscoveryErrorCode::OfflineCacheMiss,
+            "The operation uses cached chart metadata.",
+        ))
+    }
+}
+
+/// Requested catalog view.
+struct Filters<'a> {
+    role: Option<DeployableRole>,
+    category: Option<&'a str>,
+    tag: Option<&'a str>,
+}
+
+impl Filters<'_> {
+    fn admits(&self, chart: &Chart) -> bool {
+        self.role.is_none_or(|role| role == chart.metadata.role)
+            && self.category.is_none_or(|name| name == category(chart))
+            && self
+                .tag
+                .is_none_or(|tag| chart.metadata.tags.iter().any(|own| own == tag))
+    }
+}
+
+fn category(chart: &Chart) -> &str {
+    chart.metadata.category.as_deref().unwrap_or(UNCATEGORIZED)
+}
+
+const fn role(role: DeployableRole) -> &'static str {
+    match role {
+        DeployableRole::App => "app",
+        DeployableRole::Service => "service",
+    }
+}
+
+#[implements("FR-162-AC-4", "FR-162-AC-6")]
+pub(crate) fn list(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let text = |name| args.get_one::<String>(name).map(String::as_str);
+    let filters = Filters {
+        role: text("role").map(|name| match name {
+            "app" => DeployableRole::App,
+            _ => DeployableRole::Service,
+        }),
+        category: text("category"),
+        tag: text("tag"),
+    };
+    let mode = if args.get_flag("refresh") {
+        DiscoveryMode::Refresh
+    } else {
+        DiscoveryMode::CacheFirst
+    };
+    let found = discover(args, mode)?;
+    show(&found, &filters, output)
+}
+
+#[implements("FR-162-AC-5")]
+pub(crate) fn refresh(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    show_changes(&discover(args, DiscoveryMode::Refresh)?, output)
+}
+
+fn discover(args: &ArgMatches, mode: DiscoveryMode) -> Result<ChartDiscovery, HostError> {
+    let session = invocation_session(args)?;
+    let tokens = RegistryTokens {
+        session: &session,
+        compatible: legacy_ghcr_value,
+    };
+    let source = AuthorizedCharts::new(Ghcr::new(&tokens)?);
+    let roots = crate::config::invocation_roots(args)?;
+    Ok(Catalog::open(&roots)?.load(&source, mode)?)
+}
+
+#[implements("FR-162-AC-4")]
+fn show(
+    found: &ChartDiscovery,
+    filters: &Filters<'_>,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let mut groups = BTreeMap::<&str, Vec<&Chart>>::new();
+    for chart in found.charts.iter().filter(|chart| filters.admits(chart)) {
+        groups.entry(category(chart)).or_default().push(chart);
+    }
+    let mut cells = Vec::new();
+    for (name, charts) in &mut groups {
+        charts.sort_by(|left, right| {
+            (left.pin.repository.name(), &left.pin.repository)
+                .cmp(&(right.pin.repository.name(), &right.pin.repository))
+        });
+        cells.extend(charts.iter().map(|chart| {
+            [
+                (*name).to_owned(),
+                chart.pin.repository.name().to_owned(),
+                role(chart.metadata.role).to_owned(),
+                chart.pin.version.as_str().to_owned(),
+                chart.metadata.title.clone().unwrap_or_default(),
+                chart.metadata.tags.join(", "),
+            ]
+        }));
+    }
+    let cells = cells
+        .iter()
+        .map(|row| row.each_ref().map(String::as_str))
+        .collect::<Vec<_>>();
+    let rows = cells.iter().map(<[_; 6]>::as_slice).collect::<Vec<_>>();
+    let columns = ["CATEGORY", "NAME", "TYPE", "VERSION", "TITLE", "TAGS"].map(|name| Column {
+        name,
+        alignment: Alignment::Left,
+    });
+    let summary = format!("{} deployable(s). {}", rows.len(), age(found));
+    let (tables, completion) = if rows.is_empty() {
+        (
+            Vec::new(),
+            Completion::Diagnostic(Record::warning("catalog_empty", "No deployables found.")),
+        )
+    } else {
+        (
+            vec![Table {
+                columns: &columns,
+                rows: &rows,
+            }],
+            Completion::Success(&summary),
+        )
+    };
+    let text = output
+        .renderer
+        .table_report("ix local list", &tables, Some(completion));
+    write_output(output.stdout, text.as_bytes())
+}
+
+fn age(found: &ChartDiscovery) -> String {
+    match found.age_seconds {
+        0..60 => "The catalog is current.".to_owned(),
+        seconds @ 60..7_200 => format!("The catalog is {} min old.", seconds / 60),
+        seconds => format!("The catalog is {} h old.", seconds / 3_600),
+    }
+}
+
+#[implements("FR-162-AC-5")]
+fn show_changes(
+    found: &ChartDiscovery,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let changes = found
+        .changes
+        .iter()
+        .map(|change| {
+            let chart = &change.current;
+            (
+                format!(
+                    "{}:{}",
+                    role(chart.metadata.role),
+                    chart.pin.repository.name()
+                ),
+                describe(change),
+            )
+        })
+        .collect::<Vec<_>>();
+    let rows = changes
+        .iter()
+        .map(|(name, detail)| ListingRow::Item(name, Some(detail)))
+        .collect::<Vec<_>>();
+    let summary = if changes.is_empty() {
+        format!("Registry up to date. {} deployable(s).", found.charts.len())
+    } else {
+        format!("Refreshed: {} chart(s) updated.", changes.len())
+    };
+    let text = output.renderer.listing(
+        "ix local refresh",
+        FrameStatus::Passed,
+        &[],
+        &rows,
+        Some(Completion::Success(&summary)),
+    );
+    write_output(output.stdout, text.as_bytes())
+}
+
+fn describe(change: &ChartChange) -> String {
+    let current = change.current.pin.version.as_str();
+    match &change.previous {
+        None => format!("(new) {current}"),
+        Some(former) if former.version.as_str() == current => {
+            format!("{current}, published again with other content")
+        }
+        Some(former) => format!("{} -> {current}", former.version.as_str()),
+    }
+}

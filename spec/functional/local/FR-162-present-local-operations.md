@@ -24,7 +24,14 @@ item, and IX shall end the operation with one result that agrees with its report
 umbrella release. A row moves through image pull, secrets, install and readiness.
 A release that waits for its turn is queued. Helm commands run one at a time
 under one cluster guard. The workloads of a release are observed at the same
-time, up to the configured bound, and each workload changes its own row.
+time, up to the configured `concurrency.kubectlWatch` bound, and each workload
+changes only the row of its child or release. `IX_ROLLOUT_TIMEOUT_SECONDS` limits
+the rollout of one workload and has the default 300.
+
+Prepare the plan before the first effect. Before a deployment, reconcile the
+cluster certificates when they do not cover the configured hosts. A failure of
+that step is a warning, and the deployment continues. Refuse `--expose` before an
+effect while no tunnel provider is installed.
 
 Derive a readiness detail only from an observed controller state. No pod is
 scheduled, an init container runs, a container starts, or all containers are
@@ -33,14 +40,14 @@ with the ready and total counts. A terminal waiting reason ends the observation 
 that workload as failed.
 
 After a successful apply, print the hosts of the Ingress objects that this
-invocation rendered, each once and with its observed scheme. Print no host that
-no rendered object declares. With `--json` the result is the outcome record of
+invocation rendered for the successful releases, each once and with its observed
+scheme. Print no host that no rendered object declares and no wildcard host. With `--json` the result is the outcome record of
 [FR-111](./FR-111-report-partial-deployments.md), and progress goes only to the
 diagnostic stream. The command succeeds only when every release converged or was
 unchanged.
 
 `ix local list` shows the known deployables by category in name order, with the
-role, version, title and tags. The role, category and tag filters combine. An
+role, version, title and tags. It also shows the age of the catalog. The role, category and tag filters combine. An
 empty selection is a warning and not a failure.
 
 `ix local refresh` reads the registry again and shows the catalog changes. A new

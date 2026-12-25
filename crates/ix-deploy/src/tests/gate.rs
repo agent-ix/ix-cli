@@ -14,10 +14,9 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
 use super::Test;
-use super::kube::Api;
-use super::synthetic_helm::Client;
 use crate::gate::{self, Admission, Operation, Verdict, decode};
 use crate::render::Binding;
+use crate::synthetic::{Api, Client};
 use crate::*;
 
 const JOBS: &str = "/apis/batch/v1/namespaces/apps/jobs";
