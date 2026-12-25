@@ -208,11 +208,11 @@ fn which(
 ) -> Result<ExitCode, HostError> {
     let source = session.which(declaration)?;
     let mut report = format!("{}\n", source.as_str());
-    if source != CredentialSource::Environment {
-        if let Some(fallback) = fallback_notice(session.selected_backend()?) {
-            report.push_str(&fallback);
-            report.push('\n');
-        }
+    if source != CredentialSource::Environment
+        && let Some(fallback) = fallback_notice(session.selected_backend()?)
+    {
+        report.push_str(&fallback);
+        report.push('\n');
     }
     write_output(stdout, report.as_bytes())
 }
@@ -242,7 +242,7 @@ fn set(
             hint: None,
             kind: PromptKind::Text { masked: true },
         })
-        .map_err(prompt_error)?;
+        .map_err(|error| prompt_error(error.kind()))?;
     let PromptAnswer::Text(value) = answer else {
         return Err(SecretsError::from(SecretsErrorCode::Interrupted).into());
     };
@@ -280,8 +280,8 @@ fn remove(
     write_output(output.stdout, message.as_bytes())
 }
 
-fn prompt_error(error: io::Error) -> SecretsError {
-    match error.kind() {
+fn prompt_error(kind: io::ErrorKind) -> SecretsError {
+    match kind {
         io::ErrorKind::Interrupted | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe => {
             SecretsErrorCode::Interrupted
         }
