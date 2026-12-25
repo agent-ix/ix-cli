@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod config;
 mod diagnostics;
 mod dispatch;
 mod help;
