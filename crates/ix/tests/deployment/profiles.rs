@@ -182,8 +182,10 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
     let selection = ["--profile", &profile];
     let rows = site.preview(&[&selection[..], &["--plan"]].concat())?;
     assert_eq!(names(&rows), ["api", "store"]);
-    // Rendering an image chart for the plan also writes the values files.
-    fs::remove_file(site.0.path("values"))?;
+    // The plan renders each chart too. Keep only the calls of the comparison.
+    for log in ["values", "calls"] {
+        fs::remove_file(site.0.path(log))?;
+    }
 
     let options = ["--diff", "--tag", "v9", "--namespace", "preview"];
     let rows = site.preview(&[&selection[..], &options].concat())?;
