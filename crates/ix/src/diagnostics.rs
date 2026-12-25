@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
+use ix_authoring::{AuthoringError, AuthoringErrorCode};
 use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
@@ -33,6 +34,7 @@ enum ErrorCode {
     Secrets(SecretsErrorCode),
     Lifecycle(LifecycleCode),
     Module(&'static str),
+    Authoring(AuthoringErrorCode),
 }
 
 impl ErrorCode {
@@ -48,6 +50,7 @@ impl ErrorCode {
             Self::Secrets(reason) => reason.as_str(),
             Self::Lifecycle(reason) => reason.as_str(),
             Self::Module(kind) => kind,
+            Self::Authoring(reason) => reason.as_str(),
         }
     }
 }
@@ -88,6 +91,8 @@ pub(crate) enum HostError {
     Lifecycle(#[from] LifecycleError),
     #[error(transparent)]
     Module(#[from] ModuleError),
+    #[error(transparent)]
+    Authoring(#[from] AuthoringError),
 }
 
 impl From<SecretsError> for HostError {
@@ -126,6 +131,7 @@ impl HostError {
             Self::Secrets { error, .. } => ErrorCode::Secrets(error.code()),
             Self::Lifecycle(error) => ErrorCode::Lifecycle(error.code()),
             Self::Module(error) => ErrorCode::Module(error.kind()),
+            Self::Authoring(error) => ErrorCode::Authoring(error.code()),
         }
     }
 
@@ -145,6 +151,7 @@ impl HostError {
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Secrets(reason) => secrets_outcome(reason).into(),
             ErrorCode::Lifecycle(reason) => crate::lifecycle::outcome(reason).into(),
+            ErrorCode::Authoring(reason) => crate::authoring::outcome(reason).into(),
         }
     }
 
@@ -167,10 +174,13 @@ impl HostError {
             }
             Self::Secrets { error, store } => {
                 let subject = store.as_ref().map(|path| path.display().to_string());
+                let path = error.path().map(|path| path.display().to_string());
                 return write(
                     Record::error(error.code().as_str(), &error.to_string()).with_fields(
                         DiagnosticFields {
                             subject: subject.as_deref(),
+                            path: path.as_deref(),
+                            reason: error.filesystem(),
                             ..DiagnosticFields::default()
                         },
                     ),
@@ -208,6 +218,11 @@ impl HostError {
                 ));
             }
             Self::Module(error) => return error.with_record(write),
+            Self::Authoring(error) => DiagnosticFields {
+                subject: error.subject(),
+                reason: error.reason(),
+                ..DiagnosticFields::default()
+            },
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),
                 remedy: Some(activation),

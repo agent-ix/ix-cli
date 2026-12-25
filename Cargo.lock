@@ -91,6 +91,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "asn1-rs"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1501,6 +1507,7 @@ dependencies = [
  "clap_complete",
  "hex",
  "home",
+ "ix-authoring",
  "ix-cli-kit",
  "ix-cluster",
  "ix-config",
@@ -1520,6 +1527,20 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "ix-authoring"
+version = "0.1.0"
+dependencies = [
+ "ix-marketplace",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
+ "semver",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -1636,9 +1657,9 @@ dependencies = [
  "ix-trace-rs 0.1.2",
  "keyring",
  "rustix",
+ "saphyr-parser",
  "security-framework 3.7.0",
- "serde",
- "serde_yaml_ng",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
@@ -2688,6 +2709,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2860,19 +2891,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "serde_yaml_ng"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
-dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
 ]
 
 [[package]]
@@ -3444,12 +3462,6 @@ dependencies = [
  "crypto-common 0.1.7",
  "subtle",
 ]
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

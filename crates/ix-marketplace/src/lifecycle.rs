@@ -4,11 +4,13 @@
 //! Scoped installation, recovery and contribution authority.
 
 mod artifact;
+mod candidate;
 mod engine;
 mod model;
 mod store;
 
 pub use artifact::{ArtifactLimits, LocalArtifacts};
+pub use candidate::{ModuleCandidate, ModulePackage};
 pub use engine::{
     ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, ReceiptAction,
     ReceiptApproval, ReceiptEffect, ReceiptLease, ReceiptPlan, ScopePlan,

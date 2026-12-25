@@ -100,6 +100,7 @@ impl Providers for BaseDistribution {
             }
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
+            ["module", action] => crate::authoring::run(action, args, self, output),
             ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
                 crate::lifecycle::run(&route.0, args, output)
             }
@@ -185,7 +186,8 @@ impl Selection<'_> {
             Operation::Builtin(invocation) => {
                 marketplace::Route::from_path(&invocation.route.0)
                     .is_some_and(|route| route.machine_result(invocation.args))
-                    || crate::lifecycle::selected(&invocation.route.0)
+                    || (crate::lifecycle::selected(&invocation.route.0)
+                        || matches!(*invocation.route.0, ["module", "validate" | "package"]))
                         && invocation.args.get_flag("json")
             }
             _ => false,
@@ -200,6 +202,7 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
         Some("version" | "search" | "modules" | "install" | "link" | "rollback" | "uninstall") => {
             true
         }
+        Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
         }

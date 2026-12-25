@@ -325,6 +325,21 @@ fn structured() -> Result<ExitCode> {
             let reply = module.reply()?;
             module.ok(&reply.to_string())?;
         }
+        "broker-denied" => {
+            module.ready()?;
+            module.request("fixture.lookup", 1, &json!({"name": "alpha"}))?;
+            let reply = module.reply()?;
+            let report = if reply == "capability_denied" {
+                TerminalReport::Refused {
+                    message: "the operation was denied".to_owned(),
+                }
+            } else {
+                TerminalReport::Internal {
+                    message: reply.to_string(),
+                }
+            };
+            module.finish(report)?;
+        }
         "broker-concurrent" => {
             module.ready()?;
             module.request("fixture.lookup", 1, &json!({"name": "alpha"}))?;
