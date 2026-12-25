@@ -384,7 +384,12 @@ fn a_check_reports_the_head_without_changing_anything() {
     let output = fixture.ix(&["update", "--check"]);
     succeeded(&output);
     let report = words(&output);
-    for expected in [INSTALLED, NEXT, REPOSITORY, "An update is available."] {
+    for expected in [
+        INSTALLED,
+        NEXT,
+        "track the git default branch",
+        "An update is available.",
+    ] {
         assert!(report.contains(expected), "{expected}: {report}");
     }
 
@@ -890,5 +895,5 @@ fn the_doctor_reports_the_owner_and_the_update_policy() {
     let output = fixture.ix(&["doctor", "update"]);
     let record = failure(&output, Outcome::Partial, "config_invalid");
     assert_eq!(text(&record, "subject"), "update");
-    assert!(words(&output).contains("Automatic installation off"));
+    assert!(words(&output).contains("Automatic installation — off"));
 }
