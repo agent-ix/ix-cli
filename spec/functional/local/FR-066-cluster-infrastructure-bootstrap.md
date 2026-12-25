@@ -56,6 +56,7 @@ If validation, a provider action or its readiness bound fails, then init SHALL r
 | FR-066-AC-4 | An API, webhook, or certificate deadline yields a named failure and leaves later stages unattempted. Cancellation during an in-flight write yields an interrupted or unknown effect and retry observes its actual outcome. | Test |
 | FR-066-AC-5 | Both the installed narrow bootstrap role and deny-ingress policy match their declared subjects and scope. DNS guidance is printed when a node IP is available and host DNS files and trust stores receive no writes. | Test |
 | FR-066-AC-6 | Offline init with a missing required manifest or release artifact reports the missing input before cluster mutation and makes zero remote calls. | Test |
+| FR-066-AC-7 | Init with a missing required deployment, identity or credential capability reports unavailability before starting a cluster provider or creating host bind directories. | Test |
 
 ## Dependencies
 
