@@ -11,6 +11,8 @@ mod authority;
 mod boundaries;
 #[path = "lifecycle/canonical.rs"]
 mod canonical;
+#[path = "lifecycle/deployments.rs"]
+mod deployments;
 #[path = "lifecycle/fixture.rs"]
 mod fixture;
 #[path = "lifecycle/guards.rs"]

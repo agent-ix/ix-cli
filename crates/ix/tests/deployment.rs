@@ -6,6 +6,20 @@
 #![cfg(unix)]
 #![forbid(unsafe_code)]
 
+#[path = "support/approval.rs"]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "the terminal driver stops the test on a broken terminal"
+)]
+mod approval;
+#[path = "support/package.rs"]
+mod package;
+#[path = "deployment/profiles.rs"]
+mod profiles;
+#[path = "support/stack.rs"]
+mod stack;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;

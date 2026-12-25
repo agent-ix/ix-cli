@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Plans from installed profiles and bundles, and their reauthorization (FR-171).
+#![cfg(unix)]
+#![forbid(unsafe_code)]
+
+#[path = "../../ix/tests/support/package.rs"]
+mod package;
+#[path = "../../ix/tests/support/stack.rs"]
+mod stack;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env::consts::{ARCH, OS};
+use std::fs;
+
+use ix_deploy::{
+    DeployError, DeployErrorCode, ImageOptions, ModuleAuthority, ModulePlanError, ModuleServers,
+    Plan,
+};
+use ix_discovery::PinnedServer;
+use ix_marketplace::lifecycle::{
+    ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, Installer, LifecycleCode,
+    LocalArtifacts, Revocation, Uninterrupted,
+};
+use ix_marketplace::{
+    CatalogSource, ContributionKey, ContributionKind, InstallScope, ResolutionLock, TargetPlatform,
+};
+use ix_trace_rs::trace;
+use semver::Version;
+use serde_json::json;
+use tempfile::TempDir;
+
+use package::Published;
+use stack::{API_DEFAULTS, STACK, publish_services, publish_stack};
+
+type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// A local catalog and an operator state root.
+struct Modules {
+    root: TempDir,
+    sources: [CatalogSource; 1],
+    admission: CanonicalAdmission,
+    reservations: BTreeSet<String>,
+}
+
+impl Modules {
+    fn new() -> Test<Self> {
+        let root = TempDir::new()?;
+        fs::create_dir(root.path().join("state"))?;
+        fs::create_dir(root.path().join("project"))?;
+        Ok(Self {
+            sources: [package::source(root.path())?],
+            admission: CanonicalAdmission::new(
+                Version::new(1, 0, 0),
+                TargetPlatform::try_new(&format!("{OS}/{ARCH}"))?,
+                BTreeSet::new(),
+            ),
+            reservations: BTreeSet::new(),
+            root,
+        })
+    }
+
+    fn scope(&self) -> Test<InstallScope> {
+        Ok(InstallScope::user(&self.root.path().join("state"))?)
+    }
+
+    fn project(&self) -> Test<InstallScope> {
+        let state = self.root.path().join("state");
+        Ok(InstallScope::project(
+            &state,
+            &self.root.path().join("project"),
+        )?)
+    }
+
+    /// Run `test` with an installer for one scope.
+    fn with<T>(
+        &self,
+        scope: &InstallScope,
+        test: impl FnOnce(&Installer<'_, CanonicalAdmission>, &AuthorityStore) -> Test<T>,
+    ) -> Test<T> {
+        let artifacts = LocalArtifacts::new(&self.sources);
+        let authority = AuthorityStore::new(scope);
+        let installer = Installer::new(
+            scope.clone(),
+            &artifacts,
+            &authority,
+            Some(&self.admission),
+            &self.reservations,
+            ArtifactLimits::default(),
+        )?;
+        test(&installer, &authority)
+    }
+
+    /// Trust and activate the first package and its dependencies.
+    fn install(
+        &self,
+        installer: &Installer<'_, CanonicalAdmission>,
+        authority: &AuthorityStore,
+        packages: &[&Published],
+        activate: bool,
+    ) -> Test {
+        let nodes: Vec<_> = packages.iter().map(|package| &package.node).collect();
+        let root = nodes
+            .first()
+            .and_then(|node| node.pointer("/artifact/module"));
+        let plan = installer.scope_plan()?;
+        let document = json!({
+            "schema_version": 1, "scope": plan.scope(), "platform": format!("{OS}/{ARCH}"),
+            "roots": [root], "artifacts": nodes,
+        });
+        let lock = ResolutionLock::decode(document.to_string().as_bytes(), plan.scope())?;
+        let plan = installer.plan(lock, activate, None)?;
+        authority.trust(&plan.requests().collect::<Vec<_>>())?;
+        installer.install(
+            &plan,
+            &plan.authorize(|_| true)?,
+            None,
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )?;
+        Ok(())
+    }
+}
+
+fn select(
+    installer: &Installer<'_, CanonicalAdmission>,
+    kind: ContributionKind,
+    name: &str,
+) -> Result<ModuleServers, ModulePlanError> {
+    let (module, contribution) = ContributionKey::qualified(kind, &format!("{STACK}:{name}"))
+        .ok_or_else(|| DeployError::new(DeployErrorCode::Interrupted, "Invalid fixture name."))?;
+    ModuleServers::select(installer, &module, &contribution)
+}
+
+fn plan(
+    installer: &Installer<'_, CanonicalAdmission>,
+    servers: &ModuleServers,
+) -> Result<Plan, ModulePlanError> {
+    servers.plan(
+        installer,
+        "fixture".to_owned(),
+        &BTreeMap::new(),
+        &|_| true,
+        &ImageOptions {
+            namespace: None,
+            image_tag: None,
+            settings: &BTreeMap::new(),
+            auth_audience: None,
+            excluded_children: &BTreeSet::new(),
+            advertised_versions: &BTreeMap::new(),
+        },
+    )
+}
+
+fn names(plan: &Plan) -> Vec<&str> {
+    plan.releases()
+        .iter()
+        .map(|release| release.key().name().as_str())
+        .collect()
+}
+
+fn deployment<T>(result: Result<T, ModulePlanError>) -> Option<DeployErrorCode> {
+    match result {
+        Err(ModulePlanError::Deployment(error)) => Some(error.code()),
+        _ => None,
+    }
+}
+
+fn lifecycle<T>(result: Result<T, ModulePlanError>) -> Option<LifecycleCode> {
+    match result {
+        Err(ModulePlanError::Lifecycle(error)) => Some(error.code()),
+        _ => None,
+    }
+}
+
+#[test]
+#[trace("FR-171-AC-2", "FR-171-AC-3", "FR-170-AC-1", "FR-056-AC-2")]
+fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
+    let modules = Modules::new()?;
+    let directory = modules.root.path();
+    let newer = publish_services(directory, "2.0.0")?;
+    let services = publish_services(directory, "1.0.0")?;
+    let stack = publish_stack(directory, "1.0.0", API_DEFAULTS)?;
+    modules.with(&modules.scope()?, |installer, authority| {
+        modules.install(installer, authority, &[&stack, &services], true)?;
+        // Another retained version of the member's module is never selected.
+        modules.install(installer, authority, &[&newer], false)?;
+
+        let profile = plan(
+            installer,
+            &select(installer, ContributionKind::Profile, "development")?,
+        )?;
+        assert_eq!(names(&profile), ["api", "store"]);
+        let artifacts: Vec<_> = profile
+            .preview(None)?
+            .into_iter()
+            .map(|row| row.provenance)
+            .collect();
+        for (provenance, package) in artifacts.iter().zip([&services, &stack]) {
+            assert!(
+                provenance.ends_with(package.digest.as_str()),
+                "{provenance}"
+            );
+        }
+        let bundle = plan(
+            installer,
+            &select(installer, ContributionKind::Bundle, "full")?,
+        )?;
+        assert_eq!(names(&bundle), ["api", "web", "store"]);
+        // The direct member adds nothing to the server that the profile configures.
+        for release in profile.releases() {
+            let same = bundle
+                .releases()
+                .iter()
+                .find(|other| other.key() == release.key())
+                .ok_or("the bundle omits a profile server")?;
+            assert!(release.intent()? == same.intent()?);
+        }
+
+        for (kind, name, expected) in [
+            (ContributionKind::Profile, "tools", DeployErrorCode::Invalid),
+            (
+                ContributionKind::Profile,
+                "bare",
+                DeployErrorCode::Unavailable,
+            ),
+            (
+                ContributionKind::Profile,
+                "broken",
+                DeployErrorCode::Invalid,
+            ),
+            (ContributionKind::Bundle, "clash", DeployErrorCode::Conflict),
+        ] {
+            let result =
+                select(installer, kind, name).and_then(|servers| plan(installer, &servers));
+            assert_eq!(deployment(result), Some(expected), "{name}");
+        }
+        assert_eq!(
+            lifecycle(select(installer, ContributionKind::Bundle, "development")),
+            Some(LifecycleCode::ReceiptMissing)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+#[trace("FR-171-AC-5", "FR-064-AC-1")]
+fn a_plan_is_authorized_only_by_the_current_receipts_that_produced_it() -> Test {
+    let modules = Modules::new()?;
+    let directory = modules.root.path();
+    let services = publish_services(directory, "1.0.0")?;
+    let stack = publish_stack(directory, "1.0.0", API_DEFAULTS)?;
+    let upgrade = publish_stack(directory, "1.1.0", "layer: upgraded\n")?;
+    modules.with(&modules.scope()?, |installer, authority| {
+        let planned = || -> Test<_> {
+            let servers = select(installer, ContributionKind::Bundle, "full")?;
+            Ok((plan(installer, &servers)?, servers))
+        };
+        modules.install(installer, authority, &[&stack, &services], true)?;
+        let (current, servers) = planned()?;
+        let bindings = current
+            .releases()
+            .iter()
+            .filter_map(|release| release.authority::<PinnedServer<ModuleAuthority>>())
+            .map(|handoff| {
+                handoff
+                    .lease()
+                    .bindings()
+                    .iter()
+                    .map(|binding| binding.contribution.name.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bindings,
+            [
+                &["full", "development", "api"][..],
+                &["full", "web"],
+                &["full", "development", "store"],
+            ]
+        );
+        assert_eq!(current.authorize(installer)?.len(), 5);
+        modules.with(&modules.project()?, |other, _| {
+            assert_eq!(
+                lifecycle(current.authorize(other)),
+                Some(LifecycleCode::ActivationStale)
+            );
+            Ok(())
+        })?;
+
+        modules.install(installer, authority, &[&upgrade, &services], true)?;
+        assert_eq!(
+            lifecycle(current.authorize(installer)),
+            Some(LifecycleCode::ActivationStale)
+        );
+        assert_eq!(
+            lifecycle(plan(installer, &servers)),
+            Some(LifecycleCode::ActivationStale)
+        );
+
+        let (upgraded, _) = planned()?;
+        assert_eq!(upgraded.authorize(installer)?.len(), 5);
+        authority.revoke(&Revocation::Artifact(services.digest.clone()))?;
+        assert_eq!(
+            lifecycle(upgraded.authorize(installer)),
+            Some(LifecycleCode::TrustDenied)
+        );
+        assert_eq!(
+            lifecycle(select(installer, ContributionKind::Bundle, "full")),
+            Some(LifecycleCode::TrustDenied)
+        );
+        Ok(())
+    })
+}

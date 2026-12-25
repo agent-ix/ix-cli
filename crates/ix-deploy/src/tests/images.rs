@@ -12,6 +12,7 @@ use ix_discovery::{
     ActivatedServerProvider, ActiveServer, Chart, ChartPin, ChartRepository, ChartTag,
     DeployableRole, DeploymentMetadata, DiscoveryError, GhcrOrganization, pin_active_server,
 };
+use ix_marketplace::lifecycle::{ContributionBinding, LifecycleCode, LifecycleError, ReceiptLease};
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogError, CatalogSourceId, ContributionOffer,
     ContributionRef, InstallScope, MetadataOrigin, TargetPlatform,
@@ -508,6 +509,17 @@ impl Drop for Lease {
     }
 }
 
+struct NoReceipts;
+
+impl ModuleReceipts for NoReceipts {
+    fn lease(&self, _: &ContributionBinding) -> Result<ReceiptLease<'_>, LifecycleError> {
+        Err(LifecycleError::new(
+            LifecycleCode::ActivationStale,
+            "The fixture has no receipts.",
+        ))
+    }
+}
+
 struct Activation {
     artifact: ArtifactIdentity,
     released: Rc<Cell<bool>>,
@@ -532,7 +544,7 @@ impl ActivatedServerProvider for Activation {
 }
 
 #[test]
-#[trace("FR-105-AC-1")]
+#[trace("FR-105-AC-1", "FR-171-AC-5")]
 fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Test {
     let root = TempDir::new()?;
     let bytes = archive(&[("server/Chart.yaml", b"name: server\n")])?;
@@ -594,6 +606,11 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
         .authority::<ix_discovery::PinnedServer<Lease>>()
         .ok_or_else(|| io::Error::other("the exact handoff was dropped"))?;
     assert!(!handoff.lease().0.get());
+    // A handoff without receipt bindings cannot start an operation.
+    assert!(matches!(
+        plan.authorize(&NoReceipts),
+        Err(ModulePlanError::Deployment(error)) if error.code() == DeployErrorCode::Unavailable
+    ));
     let plan = bind(plan, &deployment("server", "server"))?;
     assert!(!released.get(), "a bound plan still holds the lease");
     drop(plan);
