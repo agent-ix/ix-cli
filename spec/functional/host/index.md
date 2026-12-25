@@ -30,3 +30,4 @@ description: "Requirements for the Rust IX host."
 * [FR-190 Package one binary as a native archive and an npm candidate](./FR-190-package-native-candidate.md)
 * [FR-191 Verify a staged candidate by clean installation](./FR-191-verify-staged-candidate.md)
 * [FR-192 Restore the supported previous binary over a candidate](./FR-192-restore-supported-previous-binary.md)
+* [FR-193 Stamp a build with the source it was built from](./FR-193-stamp-built-source.md)

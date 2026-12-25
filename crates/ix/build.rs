@@ -5,9 +5,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::PathBuf;
+
+#[path = "build-support/stamp.rs"]
+mod stamp;
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let _identity = ix_cli_kit::version::build::emit_source_provenance("IX", &root);
+    // Read at run time: Cargo can run a script that it compiled for another checkout.
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    stamp::emit(&manifest.join("../.."));
 }

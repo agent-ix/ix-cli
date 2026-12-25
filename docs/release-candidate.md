@@ -17,8 +17,8 @@ Requirements: [packaging](../spec/functional/host/FR-190-package-native-candidat
   tree is refused.
 - The revision of the previous Rust build that operators can return to.
 - A build directory for each build that no other checkout or revision uses. Leave
-  `CARGO_TARGET_DIR` unset for `cargo install`. A shared directory can stamp one
-  revision into another build, and `pack` then refuses the previous binary.
+  `CARGO_TARGET_DIR` unset for `cargo install`. Cargo judges freshness by file
+  times, so a shared directory can reuse code compiled from another checkout.
 
 ## Build, pack and verify
 

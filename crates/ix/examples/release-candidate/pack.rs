@@ -63,10 +63,10 @@ fn stage(request: &Request) -> Result<(), Refusal> {
         let binary = request.binary.display().to_string();
         return Err(Refusal::NotClean(binary));
     }
-    // `cargo install` adds a file to its checkout, so its builds report a modified tree.
+    // Previous builds older than FR-193 report a modified tree after `cargo install`.
     let previous_sha256 = file_digest(&request.previous)?;
     let previous = Version::of(&request.previous)?;
-    // A build directory shared between checkouts can stamp one revision into both builds.
+    // Such a "previous" build holds nothing that a rollback could return to.
     if previous.revision == version.revision {
         return Err(Refusal::PreviousIsCandidate(previous.revision));
     }

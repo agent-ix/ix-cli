@@ -33,7 +33,7 @@ impl Fixture {
     fn new() -> Self {
         let fixture = Self(tempfile::tempdir().unwrap());
         fixture.host("candidate", REVISION, "clean");
-        // As a `cargo install` build reports itself.
+        // As an older `cargo install` build reports itself.
         fixture.host("previous", PREVIOUS, "dirty");
         fixture
     }

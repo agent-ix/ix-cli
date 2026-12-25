@@ -73,7 +73,7 @@ impl Sandbox {
     fn new() -> Result<Self, Refusal> {
         let root = tempfile::tempdir().map_err(Refusal::io(&std::env::temp_dir()))?;
         let sandbox = Self { root };
-        for name in ["home", "work", "bin", "state"] {
+        for name in ["home", "work", "bin", "state", "tmp"] {
             sandbox.directory(name)?;
         }
         Ok(sandbox)
@@ -96,6 +96,7 @@ impl Sandbox {
             .env_clear()
             .env("PATH", self.path("bin"))
             .env("HOME", self.path("home"))
+            .env("TMPDIR", self.path("tmp"))
             .env("NO_COLOR", "1")
             .env("IX_SECRETS_BACKEND", "age-file")
             .env("IX_AGE_STORE", "isolated")

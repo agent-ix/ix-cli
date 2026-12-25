@@ -194,7 +194,11 @@ pub(crate) fn output(mut command: Command) -> Result<Output, Refusal> {
 
 /// Run a command that must succeed.
 pub(crate) fn succeed(command: Command) -> Result<Output, Refusal> {
-    let program = command.get_program().to_string_lossy().into_owned();
+    let program = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(std::ffi::OsStr::to_string_lossy)
+        .collect::<Vec<_>>()
+        .join(" ");
     let output = output(command)?;
     if output.status.success() {
         Ok(output)

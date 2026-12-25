@@ -16,7 +16,7 @@ When the release owner packs a built `ix` binary, the candidate tool shall write
 ## Behavior
 
 - The archive and the npm package shall hold the same bytes of the one built binary. The tool shall not rebuild or modify it.
-- The tool shall read the source revision and state from the binary's `version --json` report and refuse a binary whose state is not clean. It shall refuse a previous binary whose revision is the candidate's. It shall not require a clean state of the previous binary, because a `cargo install` build reports a modified tree. It shall identify that binary by its digest.
+- The tool shall read the source revision and state from the binary's `version --json` report and refuse a binary whose state is not clean. It shall refuse a previous binary whose revision is the candidate's. It shall not require a clean state of the previous binary, because a `cargo install` build made without [the source stamp](./FR-193-stamp-built-source.md) reports a modified tree. It shall identify that binary by its digest.
 - The tool shall read `Cargo.lock` and `LICENSE` from the source repository at the binary's revision. It shall refuse a revision that the repository does not hold.
 - The candidate record `candidate.json` shall hold the version, target, license identifier, source revision, the SHA-256 of `Cargo.lock`, every Git dependency of the lock, the packaging toolchain, the binary digest, each artifact digest, the supported previous version, revision and binary digest, the persistence formats, the staging location and the publication state.
 - The publication state shall be `private-staging`. The record shall hold the release owner's source-availability decision when one is given and an empty decision otherwise.
