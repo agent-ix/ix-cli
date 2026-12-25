@@ -506,3 +506,101 @@ fn an_approved_rollback_activates_a_retained_receipt_under_its_recorded_trust() 
     assert_eq!(site.run(run).status.code(), Some(4));
     assert_eq!(site.authority(), authority);
 }
+
+#[test]
+#[trace("FR-133-AC-6", "FR-130-AC-7")]
+fn repair_restores_a_lost_authority_lock_and_revocation_works_again() {
+    let site = Site::new();
+    site.publish(DEMO, "demo", &[]);
+    site.approve(&["install", DEMO]);
+    let run = &["demo", "export", "exit", "6"];
+    let revoke = &["modules", "revoke", "--publisher", "agent-ix"];
+    let lock = site.record().with_extension("lock");
+    let valid = fs::read(site.record()).unwrap();
+
+    let lose = || {
+        fs::remove_file(&lock).unwrap();
+        let refusal = site.refused(run).pop().unwrap();
+        assert_eq!(refusal.get("kind"), Some(&json!("state_invalid")));
+        let remedy = refusal.get("remedy").and_then(Value::as_str);
+        assert!(
+            remedy.is_some_and(|text| text.contains("ix modules repair")),
+            "{refusal}"
+        );
+        for command in [&["modules", "authority"][..], revoke] {
+            let records = site.refused(command);
+            let [refusal] = records.as_slice() else {
+                panic!("{records:?}");
+            };
+            assert_eq!(refusal.get("kind"), Some(&json!("state_invalid")));
+            assert_eq!(
+                refusal.get("reason"),
+                Some(&json!("authority_lock_missing"))
+            );
+            let remedy = refusal.get("remedy").and_then(Value::as_str).unwrap();
+            assert!(remedy.contains("ix modules repair"), "{remedy}");
+        }
+    };
+    let repair = || {
+        let output = site.run(&["--diagnostics-format", "json", "modules", "repair"]);
+        let kinds: Vec<_> = String::from_utf8(output.stderr)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|record| {
+                record
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        (output.status.success(), kinds)
+    };
+
+    lose();
+    assert_eq!(
+        repair(),
+        (true, vec!["module_authority_repaired".to_owned()])
+    );
+    assert_eq!(repair(), (true, Vec::new()));
+    assert_eq!(fs::read(site.record()).unwrap(), valid);
+    assert_eq!(site.run(run).status.code(), Some(6));
+
+    // A scope that cannot be recovered does not hold back the authority lock.
+    let scopes = site.state().join("module-lifecycle/v1/scopes");
+    let scope = fs::read_dir(scopes).unwrap().next().unwrap().unwrap();
+    let pointer = scope.path().join("current.json");
+    let current = fs::read(&pointer).unwrap();
+    lose();
+    fs::write(&pointer, b"{}").unwrap();
+    let kinds = ["module_authority_repaired", "state_invalid"].map(str::to_owned);
+    assert_eq!(repair(), (false, kinds.to_vec()));
+    assert!(lock.exists());
+    fs::write(&pointer, current).unwrap();
+
+    site.approve(revoke);
+    assert_eq!(last_kind(&site.refused(run)), Some("trust_denied"));
+}
+
+#[test]
+#[trace("FR-130-AC-9", "FR-133-AC-1", "FR-133-AC-6")]
+fn a_removed_damaged_record_is_replaced_by_a_new_approval() {
+    let site = Site::new();
+    site.publish(DEMO, "demo", &[]);
+    let install = &["install", DEMO];
+    let run = &["demo", "export", "exit", "6"];
+    site.approve(install);
+    fs::write(site.record(), b"{}").unwrap();
+    for command in ["authority", "repair"] {
+        let records = site.refused(&["modules", command]);
+        assert_eq!(last_kind(&records), Some("state_invalid"), "{command}");
+    }
+    assert_eq!(last_kind(&site.refused(run)), Some("state_invalid"));
+
+    fs::remove_file(site.record()).unwrap();
+    assert_eq!(last_kind(&site.refused(run)), Some("trust_denied"));
+    site.approve(install);
+    assert_eq!(trust_ids(&site.authority()), [2]);
+    assert_eq!(site.run(run).status.code(), Some(6));
+}
