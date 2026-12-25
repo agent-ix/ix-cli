@@ -22,7 +22,9 @@ The distribution supplies one `official` source: publisher `agent-ix`, index
 `https://raw.githubusercontent.com/agent-ix/agent-plugins/HEAD/ix-index.json`.
 Search, element discovery and install read it ahead of operator registrations.
 It is never persisted, and an operator cannot register or remove the `official`
-ID. The index must assert publisher `agent-ix`.
+ID. The top-level publisher of the index must be `agent-ix`. It names who
+operates the catalog. A module of another publisher carries its own publisher,
+as [FR-072](./FR-072-catalog-sources.md) defines.
 
 The index is published later than this host. If the source answers that the
 index does not exist (HTTP 404) and no snapshot of it is cached, then the host
@@ -44,7 +46,10 @@ object carries a `published` release; name and digests come from that object,
 group and description from the entry itself, and contribution kinds from the
 release. `plugins` entries and `modules` entries (modules that are not agent
 plugins) are read alike. Other keys belong to the agent catalog generator and
-are ignored. No digest is ever supplied by the generator.
+are ignored. No digest is ever supplied by the generator. The `publisher` of the
+`ix` object, the `review` of its `published` release and the top-level
+`publishers` and `withdrawals` of the list go into the index unchanged. The
+generator refuses `assignments`, because the official index cannot carry them.
 
 A change that adds or changes a published entry runs `ix module validate` and
 `ix module test` on the exact artifact it names before merge.
@@ -57,6 +62,7 @@ A change that adds or changes a published entry runs `ix module validate` and
 | FR-186-AC-2 | A source list yields an index with each published entry's module name, version, group, description and release, and omits entries without a release. A malformed list is refused and preserves the previous index. | Test |
 | FR-186-AC-3 | With no published index and no snapshot, online and offline, a search over all sources returns the rows of the other sources, one note and exit 0. A search that names `official` fails. A 404 with a cached snapshot, a timeout and an invalid index are reported as failures. | Test |
 | FR-186-AC-4 | With `IX_OFFICIAL_CATALOG=off` the source list has only operator registrations and no request reaches the official host. An unknown value is refused. | Test |
+| FR-186-AC-5 | A source list with a second publisher, a review and a withdrawal yields an index that carries them. A list with `assignments` is refused. | Test |
 
 ## Dependencies
 

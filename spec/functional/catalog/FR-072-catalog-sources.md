@@ -52,7 +52,33 @@ Each entry has `name`, a SemVer `version`, and a nonempty distinct list of
 beginning with a letter and followed by letters, digits or hyphens, up to 64
 bytes each. Catalog decoding rejects unknown fields or values, unsupported
 versions and duplicate `(name, version)` pairs. The catalog encoded size limit is
-1 MiB. The declared publisher must equal the operator's registered publisher
+1 MiB.
+
+The format also has members for publishers, reviews, withdrawals and root
+assignments. A released host refuses an unknown member, so the format holds
+them before the host acts on them. Each one is optional.
+
+| Member | Value |
+|---|---|
+| `publishers` | A list of `name` and `repository` (an HTTPS URL): the other publishers whose modules the index lists |
+| `publisher` in an entry | One of the listed publishers. An entry without it belongs to the publisher of the catalog. |
+| `review` in an entry | `reviewer` and `date` (`YYYY-MM-DD`) of the accepted change |
+| `withdrawals` | A list of `module`, `version`, `digests`, `status` (`advisory`, `blocked` or `lifted`), `reason`, `revision` (a positive integer) and an optional `replacement` version |
+| `assignments` | A list of `root`, `module` and `environment`: a command root for a listed `agent-ix` module, with the names of additional variables. A name can be a prefix that ends in `_*`. |
+
+Names in `publishers`, pairs of module and version in `withdrawals` and roots in
+`assignments` are distinct. The list of publishers does not contain the
+publisher of the catalog. A withdrawal names a module of a publisher that the
+index can list and at least one digest. Only the official index can carry
+`publishers`. Only the index of a private registration can carry `assignments`.
+If an index breaks one of these rules, then the marketplace shall refuse it with
+`catalog_index_invalid`.
+
+Until the host shows who published and who reviewed a module, search and
+resolution shall leave out each entry of another publisher. The host reads
+withdrawals and assignments and does not act on them yet.
+
+The declared publisher must equal the operator's registered publisher
 for that source, including when a cache entry is reopened. Discovery metadata
 carries no authority for installation, activation or execution. The installer
 owns artifact trust and verification under the module lifecycle contract.
@@ -85,6 +111,7 @@ ineligible for search under the remaining configuration.
 | FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate, malformed, and operator-supplied official inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
 | FR-072-AC-5 | A private registration persists its credential reference. Lookup receives the exact private source binding, and a missing lookup refuses before sending a request. Listing, cached offline search and non-private sources make no credential lookup. | Test |
 | FR-072-AC-6 | Under umask `0002`, `ix marketplace add` on an absent root creates the root and registry directory with mode `0700`, and an age credential operation then succeeds in that root. The same command on an existing `0775` root succeeds and leaves its mode unchanged. | Test |
+| FR-072-AC-7 | An index with every optional member decodes, and encodes again to the same members. Each broken rule for these members is refused with `catalog_index_invalid`. `publishers` outside the official source and `assignments` outside a private source are refused. An entry of another publisher appears in no search and no resolution. | Test |
 
 ## Dependencies
 
