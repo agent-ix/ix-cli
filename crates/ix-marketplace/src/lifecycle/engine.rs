@@ -408,9 +408,14 @@ impl<'a, A: Admission> Installer<'a, A> {
             let bound_lock =
                 ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
                     .map_err(|_| invalid())?;
+            let bound_node = bound_lock
+                .artifacts()
+                .iter()
+                .find(|item| item.identity() == &receipt.artifact)
+                .ok_or_else(invalid)?;
             if receipt.artifact != *node.identity()
                 || receipt.origin != *origin
-                || bound_lock != plan.lock
+                || bound_node != node
                 || self.check_activation(snapshot, activation, trust).is_err()
             {
                 return Ok(None);
@@ -456,12 +461,16 @@ impl<'a, A: Admission> Installer<'a, A> {
                 None => {
                     let release = self.artifacts.release(request, access)?;
                     validate_release(&plan.lock, node, &release)?;
-                    Sealed::Package(Stage::package(
-                        &self.store.stage_directory()?,
-                        self.artifacts.open(request, access)?,
-                        &node.identity().digest,
-                        self.limits,
-                    )?)
+                    if let Some(retained) = self.retained_candidate(request)? {
+                        retained
+                    } else {
+                        Sealed::Package(Stage::package(
+                            &self.store.stage_directory()?,
+                            self.artifacts.open(request, access)?,
+                            &node.identity().digest,
+                            self.limits,
+                        )?)
+                    }
                 }
             };
             control
@@ -473,7 +482,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                     reserved_roots: self.reservations,
                 },
                 node.identity(),
-                &stage.get().content(),
+                &stage.content(),
             )?;
             if !canonicalize_contributions(&mut admitted.contributions)
                 || admitted.contributions != node.contributions()
@@ -491,6 +500,24 @@ impl<'a, A: Admission> Installer<'a, A> {
             });
         }
         Ok(prepared)
+    }
+
+    fn retained_candidate(&self, request: ArtifactRequest<'_>) -> Result<Option<Sealed<'static>>> {
+        let gate = self.store.read_guard()?;
+        let snapshot = self.snapshot(gate.is_some())?;
+        let Some(receipt) = snapshot.receipts.iter().find(|receipt| {
+            receipt.artifact == *request.identity && receipt.origin == *request.origin
+        }) else {
+            return Ok(None);
+        };
+        let (guard, path) = self.store.pin(&receipt.seal, self.limits)?;
+        Ok(Some(Sealed::Retained {
+            pin: ArtifactPin {
+                _guard: guard,
+                path,
+            },
+            seal: receipt.seal.clone(),
+        }))
     }
 
     fn install_receipts(
@@ -568,9 +595,8 @@ impl<'a, A: Admission> Installer<'a, A> {
             receipt.artifact == *item.node.identity()
                 && receipt.origin == *item.origin
                 && receipt.dependencies == dependencies
-                && receipt.seal == item.stage.get().seal
+                && &receipt.seal == item.stage.seal()
                 && receipt.manifest == item.manifest
-                && receipt.lock.get() == lock.get()
         }) {
             self.store.verify(&receipt.seal, self.limits)?;
             return Ok(receipt.id);
@@ -579,7 +605,11 @@ impl<'a, A: Admission> Installer<'a, A> {
             snapshot.id = self.store.allocate(snapshot.id)?;
         }
         let verification = trust.authorization(self.request(item.node.identity(), item.origin))?;
-        self.store.promote(item.stage.get(), self.limits)?;
+        if let Some(stage) = item.stage.private_stage() {
+            self.store.promote(stage, self.limits)?;
+        } else {
+            self.store.verify(item.stage.seal(), self.limits)?;
+        }
         let id = ReceiptId {
             scope: scope_key(self.store.scope())?,
             generation: snapshot.id,
@@ -590,7 +620,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             artifact: item.node.identity().clone(),
             origin: item.origin.clone(),
             verification,
-            seal: item.stage.get().seal.clone(),
+            seal: item.stage.seal().clone(),
             manifest: item.manifest.clone(),
             lock: lock.to_owned(),
             dependencies,
@@ -1118,13 +1148,34 @@ struct Prepared<'a, M> {
 enum Sealed<'a> {
     Package(Stage),
     Link(&'a Stage),
+    Retained {
+        pin: ArtifactPin,
+        seal: ArtifactDigest,
+    },
 }
 
 impl Sealed<'_> {
-    fn get(&self) -> &Stage {
+    fn private_stage(&self) -> Option<&Stage> {
         match self {
-            Self::Package(stage) => stage,
-            Self::Link(stage) => stage,
+            Self::Package(stage) => Some(stage),
+            Self::Link(stage) => Some(stage),
+            Self::Retained { .. } => None,
+        }
+    }
+
+    fn content(&self) -> PathBuf {
+        match self {
+            Self::Package(stage) => stage.content(),
+            Self::Link(stage) => stage.content(),
+            Self::Retained { pin, .. } => pin.content().to_owned(),
+        }
+    }
+
+    fn seal(&self) -> &ArtifactDigest {
+        match self {
+            Self::Package(stage) => &stage.seal,
+            Self::Link(stage) => &stage.seal,
+            Self::Retained { seal, .. } => seal,
         }
     }
 }

@@ -374,6 +374,8 @@ fn release_constraints_include_ordinary_edges_and_member_only_edges() {
     assert!(installer.list().unwrap().is_empty());
 
     let profile = fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
+    let retained = add(&installer, fixture.lock(&[&child]), false, &Uninterrupted).unwrap();
+    fs::remove_file(&child.path).unwrap();
     let selection = fixture.lock_with_edges(&[&profile, &child], &["tool"]);
     add(&installer, selection, true, &Uninterrupted).unwrap();
     let rows = installer.list().unwrap();
@@ -382,6 +384,7 @@ fn release_constraints_include_ordinary_edges_and_member_only_edges() {
         .find(|row| row.artifact.module.name.as_str() == "tool")
         .unwrap()
         .receipt;
+    assert_eq!(&retained.receipts, &[id]);
     assert_eq!(
         installer
             .uninstall(
