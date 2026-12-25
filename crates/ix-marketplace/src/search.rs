@@ -14,7 +14,8 @@ use crate::resolve;
 use crate::storage::Snapshot;
 use crate::{
     CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource,
-    CatalogSourceId, ContributionKind, ModuleName, PublisherId, Resolution, ResolutionRequest,
+    CatalogSourceId, ContributionKind, ContributionRef, ModuleId, ModuleName, PublisherId,
+    Resolution, ResolutionRequest,
 };
 
 /// Controls whether search can obtain a new catalog snapshot.
@@ -86,6 +87,62 @@ pub struct SearchReport {
     pub rows: Vec<CatalogRow>,
     /// Failures in source-ID order, including in a partial search.
     pub failures: Vec<SearchFailure>,
+}
+
+/// An advertised server contribution for one exact module release.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ServerOffer {
+    /// Registered catalog source ID.
+    pub source: CatalogSourceId,
+    /// Qualified module and named server.
+    pub contribution: ContributionRef,
+    /// Full version as advertised by the index.
+    pub version: Version,
+    /// Snapshot provenance, independent of installation or activation.
+    pub origin: MetadataOrigin,
+    /// Age of the validated snapshot in seconds.
+    pub age_seconds: u64,
+}
+
+/// Named server offers and any source-specific discovery failures.
+#[derive(Debug)]
+pub struct ServerSearchReport {
+    offers: Vec<ServerOffer>,
+    failures: Vec<SearchFailure>,
+    source: Option<CatalogSourceId>,
+    has_query: bool,
+}
+
+impl ServerSearchReport {
+    /// Returns offers in qualified provider order, newest release first per provider.
+    #[must_use]
+    pub fn offers(&self) -> &[ServerOffer] {
+        &self.offers
+    }
+
+    /// Returns unavailable sources in source-ID order.
+    #[must_use]
+    pub fn failures(&self) -> &[SearchFailure] {
+        &self.failures
+    }
+
+    /// Reports whether selection has a complete view for the given source.
+    ///
+    /// Passing no source requires coverage of every source registered in the marketplace.
+    /// A text-filtered search cannot establish coverage.
+    #[must_use]
+    #[implements("FR-092-AC-3")]
+    pub fn covers(&self, required_source: Option<&CatalogSourceId>) -> bool {
+        !self.has_query
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|selected| Some(selected) == required_source)
+            && self
+                .failures
+                .iter()
+                .all(|failure| required_source.is_some_and(|source| source != &failure.source))
+    }
 }
 
 /// Catalog search over immutable operator registrations and a selected cache directory.
@@ -161,28 +218,93 @@ impl<F: CatalogFetcher> Marketplace<F> {
     /// Fetch, cache and publisher failures appear in the returned report.
     #[implements("FR-073-AC-1", "FR-073-AC-3")]
     pub fn search(&self, request: SearchRequest<'_>) -> Result<SearchReport, CatalogError> {
-        let mut report = SearchReport {
-            rows: Vec::new(),
-            failures: Vec::new(),
-        };
+        let mut rows = Vec::new();
         let query = request.query.map(str::to_ascii_lowercase);
-        if let Some(id) = request.source {
-            let source = self.sources.get(id).ok_or_else(|| {
-                CatalogError::new(CatalogErrorCode::SourceUnknown, "unknown catalog source")
-                    .with_context("source", id.as_str())
-            })?;
-            self.collect(source, request, query.as_deref(), &mut report);
-        } else {
-            for source in self.sources.values() {
-                self.collect(source, request, query.as_deref(), &mut report);
+        let failures = self.visit_sources(request, |source, snapshot, origin| {
+            let publisher = snapshot.index.publisher();
+            for entry in snapshot.index.entries() {
+                if let Some(query) = &query
+                    && !entry.name().as_str().contains(query)
+                    && !format!("{publisher}/{}", entry.name()).contains(query)
+                {
+                    continue;
+                }
+                rows.push(CatalogRow {
+                    source: source.id().clone(),
+                    publisher: publisher.clone(),
+                    name: entry.name().clone(),
+                    version: entry.version().clone(),
+                    contributions: entry.contributions().to_vec(),
+                    origin,
+                    age_seconds: request.now.saturating_sub(snapshot.fetched_at),
+                });
             }
-        }
-        report.rows.sort_unstable_by(|left, right| {
+        })?;
+        rows.sort_unstable_by(|left, right| {
             (&left.name, &left.publisher, &left.source)
                 .cmp(&(&right.name, &right.publisher, &right.source))
                 .then_with(|| newest_first(&left.version, &right.version))
         });
-        Ok(report)
+        Ok(SearchReport { rows, failures })
+    }
+
+    /// Lists named server offers without reading any artifact or activation state.
+    ///
+    /// The optional query matches the server name or its qualified module.
+    ///
+    /// # Errors
+    /// Returns an unknown-source diagnostic for an unregistered source. Source-specific
+    /// cache and fetch failures are reported with the offers.
+    #[implements("FR-092-AC-1")]
+    pub fn search_servers(
+        &self,
+        request: SearchRequest<'_>,
+    ) -> Result<ServerSearchReport, CatalogError> {
+        let mut offers = Vec::new();
+        let query = request.query.map(str::to_ascii_lowercase);
+        let failures = self.visit_sources(request, |source, snapshot, origin| {
+            let publisher = snapshot.index.publisher();
+            for entry in snapshot.index.entries() {
+                let Some(release) = entry.release() else {
+                    continue;
+                };
+                let module = ModuleId {
+                    publisher: publisher.clone(),
+                    name: entry.name().clone(),
+                };
+                for declaration in &release.contributions {
+                    if declaration.key.kind != ContributionKind::Server
+                        || query.as_ref().is_some_and(|query| {
+                            !declaration.key.name.as_str().contains(query)
+                                && !module.to_string().contains(query)
+                        })
+                    {
+                        continue;
+                    }
+                    offers.push(ServerOffer {
+                        source: source.id().clone(),
+                        contribution: ContributionRef {
+                            module: module.clone(),
+                            key: declaration.key.clone(),
+                        },
+                        version: entry.version().clone(),
+                        origin,
+                        age_seconds: request.now.saturating_sub(snapshot.fetched_at),
+                    });
+                }
+            }
+        })?;
+        offers.sort_unstable_by(|left, right| {
+            (&left.source, &left.contribution)
+                .cmp(&(&right.source, &right.contribution))
+                .then_with(|| newest_first(&left.version, &right.version))
+        });
+        Ok(ServerSearchReport {
+            offers,
+            failures,
+            source: request.source.cloned(),
+            has_query: request.query.is_some(),
+        })
     }
 
     /// Finds versions for one exact module after refusing ambiguity or incomplete results.
@@ -248,41 +370,32 @@ impl<F: CatalogFetcher> Marketplace<F> {
         Ok(matches)
     }
 
-    fn collect(
+    fn visit_sources(
         &self,
-        source: &CatalogSource,
         request: SearchRequest<'_>,
-        query: Option<&str>,
-        report: &mut SearchReport,
-    ) {
-        let (snapshot, origin) = match self.snapshot(source, request.mode, request.now) {
-            Ok(result) => result,
-            Err(error) => {
-                report.failures.push(SearchFailure {
+        mut visit: impl FnMut(&CatalogSource, Snapshot, MetadataOrigin),
+    ) -> Result<Vec<SearchFailure>, CatalogError> {
+        let mut failures = Vec::new();
+        let mut collect =
+            |source: &CatalogSource| match self.snapshot(source, request.mode, request.now) {
+                Ok((snapshot, origin)) => visit(source, snapshot, origin),
+                Err(error) => failures.push(SearchFailure {
                     source: source.id().clone(),
                     error: error.with_context("source", source.id().as_str()),
-                });
-                return;
+                }),
+            };
+        if let Some(id) = request.source {
+            let source = self.sources.get(id).ok_or_else(|| {
+                CatalogError::new(CatalogErrorCode::SourceUnknown, "unknown catalog source")
+                    .with_context("source", id.as_str())
+            })?;
+            collect(source);
+        } else {
+            for source in self.sources.values() {
+                collect(source);
             }
-        };
-        let publisher = snapshot.index.publisher();
-        for entry in snapshot.index.entries() {
-            if let Some(query) = query
-                && !entry.name().as_str().contains(query)
-                && !format!("{publisher}/{}", entry.name()).contains(query)
-            {
-                continue;
-            }
-            report.rows.push(CatalogRow {
-                source: source.id().clone(),
-                publisher: publisher.clone(),
-                name: entry.name().clone(),
-                version: entry.version().clone(),
-                contributions: entry.contributions().to_vec(),
-                origin,
-                age_seconds: request.now.saturating_sub(snapshot.fetched_at),
-            });
         }
+        Ok(failures)
     }
 
     #[implements("FR-073-AC-1", "FR-073-AC-2", "FR-073-AC-4")]
