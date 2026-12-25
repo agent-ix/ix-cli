@@ -20,8 +20,8 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::{
     BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
-    Cluster, Context, CredentialBroker, DeploymentGuard, Error, ErrorCode, Executor, InitProgress,
-    InitReport, ManifestSource, Mount, Target,
+    Cluster, Context, CredentialBroker, DeploymentGuard, Error, ErrorCode, Executor, HostPorts,
+    InitProgress, InitReport, ManifestSource, Mount, Target,
 };
 use ix_config::ConfigSnapshot;
 use ix_deploy::{DeployError, DeployErrorCode, Helm, Plan, RenderMode, RenderScope};
@@ -76,6 +76,7 @@ impl Settings {
         let config = BootstrapConfig {
             mounts: node_mounts(&inputs)?,
             hosts: inputs.hosts.clone(),
+            ports: host_ports(args)?,
             cert_manager: ManifestSource::cert_manager(&version(
                 "IX_CERT_MANAGER_VERSION",
                 "v1.14.5",
@@ -107,6 +108,19 @@ impl Settings {
             domain,
         })
     }
+}
+
+/// Host ports of this cluster: the flag, then the variable, then 80 and 443.
+#[implements("FR-184-AC-1")]
+fn host_ports(args: &ArgMatches) -> Result<HostPorts, Error> {
+    let selected = |flag, variable| {
+        args.get_one::<String>(flag)
+            .cloned()
+            .or_else(|| env::var(variable).ok().filter(|value| !value.is_empty()))
+    };
+    let http = selected("http-port", "IX_CLUSTER_HTTP_PORT");
+    let https = selected("https-port", "IX_CLUSTER_HTTPS_PORT");
+    HostPorts::resolve(http.as_deref(), https.as_deref())
 }
 
 fn strings(local: &ConfigSnapshot, key: &str) -> Result<Vec<String>, DeployError> {
@@ -590,7 +604,20 @@ fn publish(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     write_output(output.stdout, observed.releases.as_bytes())?;
-    let rules = dns_rules(&settings.inputs.hosts, result?.node_ip);
+    let report = result?;
+    let node_ip = report.node_ip;
+    if let Some(ports) = report
+        .published
+        .filter(|ports| *ports != HostPorts::default())
+    {
+        let addresses = format!(
+            "HTTP: http://127.0.0.1:{}\nHTTPS: https://127.0.0.1:{}\n",
+            ports.http(),
+            ports.https()
+        );
+        write_output(output.stdout, addresses.as_bytes())?;
+    }
+    let rules = dns_rules(&settings.inputs.hosts, node_ip);
     render_bootstrap(observed.seed, &rules, output)
 }
 

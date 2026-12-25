@@ -1540,6 +1540,7 @@ fn bootstrap_config(root: &Path) -> Result<BootstrapConfig, Error> {
     Ok(BootstrapConfig {
         mounts: vec![Mount::try_new(root.join("mounted"), true)?],
         hosts: vec!["dev.ix".into()],
+        ports: ix_cluster::HostPorts::default(),
         cert_manager: ManifestSource::cert_manager("v1.14.5")?,
         ingress: ManifestSource::ingress_nginx("v1.15.1")?,
         cert_manager_timeout: TIMEOUT,

@@ -12,6 +12,7 @@ mod bootstrap_images;
 mod certificates;
 mod cluster;
 mod health;
+mod ports;
 mod process;
 mod readiness;
 
@@ -27,6 +28,7 @@ pub use cluster::{
     TunnelHook,
 };
 pub use health::{Health, NodeHealth, PodHealth};
+pub use ports::HostPorts;
 pub use process::{
     ApiConnection, ApiReadiness, Cancellation, CommandRequest, CommandResult, Executor, Program,
     ProtectedCommandResult, SystemExecutor,

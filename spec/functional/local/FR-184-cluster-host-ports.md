@@ -1,0 +1,30 @@
+---
+id: FR-184
+title: "Choose the host ports of each local cluster"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-066"
+    type: requires
+---
+# FR-184: Choose the host ports of each local cluster
+
+## Description
+
+When init creates a cluster, the controller SHALL publish the node's HTTP and HTTPS ports on the host ports selected for that cluster, so that several named clusters can run at once.
+
+## Behavior
+
+`ix local init` takes `--http-port` and `--https-port`. Without a flag it reads `IX_CLUSTER_HTTP_PORT` and `IX_CLUSTER_HTTPS_PORT`. Without either it uses 80 and 443. A value is a port number from 1 to 65535 or `auto`. `auto` picks a free host port. The two ports differ.
+
+Ports apply when the cluster is created. An existing cluster keeps the ports it was created with. When init creates a cluster on a port that is not the default, it prints the addresses. Init of an existing cluster prints none.
+
+A named cluster has its own kubeconfig context `kind-<name>` and its own in-cluster secrets. A cluster other than `platform` whose ports are chosen at init keeps the host data that it would share under `~/.ix` in `~/.ix/clusters/<name>` instead, so that two running clusters never write one database. An explicit data directory variable still applies.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|----|----------|--------------|
+| FR-184-AC-1 | With no flag and no variable the node publishes 80 and 443. A flag takes precedence over the variable. | Test |
+| FR-184-AC-2 | `auto` yields two different non-zero ports. Zero, a non-number, a number above 65535 and two equal ports are refused before any provider effect. | Test |
+| FR-184-AC-3 | The kind node configuration maps node ports 80 and 443 to the selected host ports. | Test |
+| FR-184-AC-4 | A named cluster with chosen ports keeps its host data under `~/.ix/clusters/<name>`. The `platform` cluster and existing clusters without chosen ports keep the shared directories. | Test |
