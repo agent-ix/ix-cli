@@ -171,7 +171,7 @@ fn denied_registrations_leave_the_host_session_uninitialized() -> io::Result<()>
 struct LockedKeyring<'a>(&'a Cell<u32>);
 
 impl LockedKeyring<'_> {
-    fn count(&self) {
+    fn count(self) {
         self.0.set(self.0.get() + 1);
     }
 }
