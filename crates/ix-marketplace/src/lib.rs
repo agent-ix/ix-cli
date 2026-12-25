@@ -27,7 +27,8 @@ pub use release::{
 };
 pub use resolve::{ModuleRequest, Resolution, ResolutionRequest};
 pub use search::{
-    CatalogRow, Marketplace, MetadataOrigin, SearchFailure, SearchMode, SearchReport, SearchRequest,
+    CatalogRow, Marketplace, MetadataOrigin, SearchFailure, SearchMode, SearchReport,
+    SearchRequest, ServerOffer, ServerSearchReport,
 };
 pub use source::{
     CatalogCredentialRef, CatalogSource, CatalogSourceId, ContributionName, GitRevision,
