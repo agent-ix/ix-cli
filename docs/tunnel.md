@@ -95,6 +95,42 @@ the per-deploy security gate: chart defaults are `false`, the gate
 flips only on releases the operator has explicitly exposed, and only
 on their entry subchart.
 
+## Native routing profile
+
+The native `ix` starts the connector and publishes a route only under a profile
+that you write and approve. Place it at `tunnel/routing-profile.yaml` in the IX
+user root, `~/.config/ix` by default, with mode `600`. IX never creates or edits
+it.
+
+```yaml
+version: 1
+connector:
+  organization: example-org
+  repository: charts/cloudflared
+  version: 1.2.3
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+edge:
+  hosts: exact
+  host_header: unchanged
+routes:
+  - host: portal.example.dev
+    cluster: ix
+    namespace: apps
+    release: portal
+    entry: portal-web        # umbrella charts only
+```
+
+- `connector` is the OCI manifest digest of a `cloudflared` chart that reads its
+  token from a Secret and forwards only `routing.hosts`.
+- `edge` is your statement about Cloudflare: it publishes exactly these hosts,
+  without a wildcard, and leaves the `Host` header unchanged. IX cannot check it.
+- `routes` lists every public host. For a derived name, use
+  `<entry full name>.<tunnel.baseDomain>`.
+
+Run `ix tunnel up` after you change the list, so that the connector forwards the
+new hosts. An app that you installed from source or with the npm `ix` has no
+verified chart package. Install it with the native `ix local up <app>` first.
+
 ## Required chart annotations (umbrella authors)
 
 For an umbrella chart, declare which subchart is the entry so

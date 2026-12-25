@@ -295,8 +295,8 @@ fn local() -> Command {
         ]),
         leaf("init", "Bootstrap the local cluster").args([
             flag("reconfigure-credentials"),
-            option("include-tag").action(ArgAction::Append),
-            option("exclude-tag").action(ArgAction::Append),
+            option("include-tag"),
+            option("exclude-tag"),
             flag("skip-auth"),
         ]),
         leaf("list", "List deployable services").args([
@@ -313,13 +313,24 @@ fn local() -> Command {
                 option("profile")
                     .value_name("PUBLISHER/MODULE:NAME")
                     .help("Deploy the servers of an installed profile")
-                    .conflicts_with_all(["bundle", "services", "from-source", "src", "latest"]),
+                    .conflicts_with_all([
+                        "bundle",
+                        "server",
+                        "services",
+                        "from-source",
+                        "src",
+                        "latest",
+                    ]),
                 option("bundle")
                     .value_name("PUBLISHER/MODULE:NAME")
                     .help("Deploy the servers of an installed bundle")
+                    .conflicts_with_all(["server", "services", "from-source", "src", "latest"]),
+                option("server")
+                    .value_name("PUBLISHER/MODULE:NAME")
+                    .help("Deploy one server of an installed module")
                     .conflicts_with_all(["services", "from-source", "src", "latest"]),
                 flag("project")
-                    .help("Select the profile or bundle from the project scope")
+                    .help("Select the profile, bundle or server from the project scope")
                     .requires("module"),
                 flag("from-source"),
                 flag("src"),
@@ -341,7 +352,7 @@ fn local() -> Command {
                 flag("offline").help("Use only locally available deployment inputs"),
                 flag("json").help("Write the preview or the deployment result as JSON"),
             ])
-            .group(ArgGroup::new("module").args(["profile", "bundle"])),
+            .group(ArgGroup::new("module").args(["profile", "bundle", "server"])),
     ])
 }
 
@@ -453,14 +464,18 @@ fn auth_config() -> Command {
 fn secrets() -> Command {
     group("secrets", "Manage IX credentials").subcommands([
         leaf("list", "List registered secret names"),
-        leaf("rm", "Remove a stored secret").args([id(), flag("strict")]),
-        leaf("set", "Store a secret").arg(id()),
-        leaf("which", "Show how a secret is resolved").arg(id()),
+        leaf("rm", "Remove a stored secret").args([id(), flag("strict"), module_scope()]),
+        leaf("set", "Store a secret").args([id(), module_scope()]),
+        leaf("which", "Show how a secret is resolved").args([id(), module_scope()]),
         group("age", "Manage the isolated age store").subcommand(leaf(
             "import",
             "Stop npm age writers, then import with IX_AGE_STORE=isolated",
         )),
     ])
+}
+
+fn module_scope() -> Arg {
+    flag("project").help("Select a module secret of the current project")
 }
 
 fn tunnel() -> Command {

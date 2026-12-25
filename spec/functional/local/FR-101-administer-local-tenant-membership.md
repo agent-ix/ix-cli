@@ -20,7 +20,7 @@ User lookup accepts the existing email or username argument. Set-default and rem
 
 For a tenant-scoped actor, the admitted provider SHALL constrain lookup and list to the grant's tenant. The result can contain only membership data from that tenant, including when the selected user belongs to several tenants. The unrestricted upstream membership GET cannot serve as the scoped provider.
 
-[AGE-2369](https://linear.app/agent-ix/issue/AGE-2369) owns the direct add in FR-101-AC-1 and stays open until it holds in the native route. The current Rust controller still looks the user up before an add. The live route refuses before any request, because no provider is admitted.
+The native route adds in one request, without a lookup. It runs only against a provider that [FR-152](./FR-152-admit-scoped-identity-provider.md) admits.
 
 ## Acceptance Criteria
 

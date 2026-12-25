@@ -50,13 +50,28 @@ Lookup returns `account_state` as `pending` or `claimed` with the user and tenan
 
 `rotate-password` uses the same transport. It sends the password grant to `/api/v1/token` on auth-service. It then sends the returned rotate token in the operator header to `POST /users/me/password` on identity. Neither request uses the exchange. `config email test` has no operation in this contract and keeps its typed refusal.
 
+### Reply shapes
+
+The grant reply is closed. `scopes` is an array of strings. `reset_expiry_hours` is the closed object `{"minimum": n, "maximum": n}`. The host reads the fields below from the other replies and ignores additional ones.
+
+| Request | Reply fields |
+|---|---|
+| Lookup | `user_id`, `tenant_id`, `account_state` |
+| Invite | `invite_url`, `expires_at`, `email_sent`, and `invite_token` when the token is not the `token` query value of `invite_url` |
+| Acceptance | `user_id`, `tenant_id` |
+| Reset | `reset_url`, `expires_at` |
+| Membership list | `memberships`, each with `tenant_id`, `role`, `status`, `is_default` |
+| Password grant | `rotate_token`, absent when no rotation is required |
+
+A refusal names a stable code in `error`, `code` or `detail`. The host reports these codes distinctly and never renders other provider text: `user_not_found`, `membership_exists`, `membership_not_found`, `tenant_not_found`, `suspended_cannot_set_default`, `would_violate_default_invariant`, `cross_tenant_admin_forbidden`, `admin_target_forbidden`, `account_exists`, `invalid_groups`, `registration_closed`, `password_reset_disabled`, `reset_expiry_unsupported`, `password_policy`, `invite_expired`, `invite_used`, `invite_invalid`.
+
 Request paths and query strings carry UUIDs only. Email addresses, usernames and tokens travel in bodies or the operator header, because the API server records request URIs.
 
 ### Provider obligations
 
 A provider that reports `ix-operator/1` guarantees the constraints below. [IT-005](../../integration/IT-005-scoped-operator-identity.md) verifies them against the real services.
 
-[AGE-2369](https://linear.app/agent-ix/issue/AGE-2369) owns this requirement and stays open until every criterion holds in the native route and IT-005 passes. Until then the routes above keep their typed refusal.
+Against any other provider the routes above end in a typed refusal. Live acceptance needs [IT-005](../../integration/IT-005-scoped-operator-identity.md) to pass.
 
 ## Constraints
 

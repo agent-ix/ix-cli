@@ -246,6 +246,49 @@ fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
 }
 
 #[test]
+#[trace("FR-181-AC-10", "FR-181-AC-5")]
+fn a_selected_server_is_planned_alone_without_profile_defaults() -> Test {
+    let modules = Modules::new()?;
+    let directory = modules.root.path();
+    let services = publish_services(directory, "1.0.0")?;
+    let stack = publish_stack(directory, "1.0.0", API_DEFAULTS)?;
+    modules.with(&modules.scope()?, |installer, authority| {
+        let selected = || {
+            select(installer, ContributionKind::Server, "store")
+                .and_then(|servers| plan(installer, &servers))
+        };
+        install(installer, authority, &[&stack, &services], false)?;
+        assert_eq!(lifecycle(selected()), Some(LifecycleCode::ModuleInactive));
+        install(installer, authority, &[&stack, &services], true)?;
+        let server = selected()?;
+        assert_eq!(names(&server), ["store"]);
+        let [release] = server.releases() else {
+            return Err("one release is expected".into());
+        };
+        let bindings = release
+            .authority::<PinnedServer<ModuleAuthority>>()
+            .ok_or("the release has no receipt authority")?
+            .lease()
+            .bindings()
+            .iter()
+            .map(|binding| {
+                (
+                    binding.contribution.kind,
+                    binding.contribution.name.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bindings, [(ContributionKind::Server, "store")]);
+        assert_eq!(server.authorize(installer)?.len(), 1);
+        assert_eq!(
+            lifecycle(select(installer, ContributionKind::Server, "development")),
+            Some(LifecycleCode::ReceiptMissing)
+        );
+        Ok(())
+    })
+}
+
+#[test]
 #[trace("FR-181-AC-5", "FR-064-AC-1")]
 fn a_plan_is_authorized_only_by_the_current_receipts_that_produced_it() -> Test {
     let modules = Modules::new()?;

@@ -433,22 +433,23 @@ pub(crate) fn run(
                 output,
             )
             .map_err(|error| fail(error.into()))?;
-            let (payload, exit) = match outcome {
-                StructuredOutcome::Report(TerminalReport::Ok { payload }) => (payload, Outcome::Ok),
-                StructuredOutcome::Report(TerminalReport::Partial { payload }) => {
-                    (payload, Outcome::Partial)
-                }
-                StructuredOutcome::Report(TerminalReport::Refused { message }) => {
-                    return Err(fail(report("module_refused", Outcome::Refused, message)));
-                }
-                StructuredOutcome::Report(TerminalReport::Invalid { message }) => {
-                    return Err(fail(report("module_invalid", Outcome::Invalid, message)));
-                }
-                StructuredOutcome::Report(TerminalReport::Internal { message }) => {
-                    return Err(fail(report("module_failed", Outcome::Internal, message)));
-                }
+            let terminal = match outcome {
+                StructuredOutcome::Report(terminal) => terminal,
                 StructuredOutcome::Cancelled(signal) => {
                     return Err(fail(Failure::Cancelled(signal)));
+                }
+            };
+            let exit = ix_telemetry::report_outcome(&terminal);
+            let payload = match terminal {
+                TerminalReport::Ok { payload } | TerminalReport::Partial { payload } => payload,
+                TerminalReport::Refused { message } => {
+                    return Err(fail(report("module_refused", exit, message)));
+                }
+                TerminalReport::Invalid { message } => {
+                    return Err(fail(report("module_invalid", exit, message)));
+                }
+                TerminalReport::Internal { message } => {
+                    return Err(fail(report("module_failed", exit, message)));
                 }
             };
             result_line(output.stdout, payload.as_str())?;

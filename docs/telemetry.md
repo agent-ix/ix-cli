@@ -2,7 +2,7 @@
 
 `ix` can record its last operation in a file on your computer. Telemetry is off
 until you turn it on, and `ix` never sends the record over a network. Recording
-works on Linux.
+works on Linux and macOS.
 
 ## Turn it on
 
@@ -24,6 +24,19 @@ quotes.
 If you set `IX_CONFIG_ROOT`, `ix config set` changes that other location. Prefix
 the command with `env -u IX_CONFIG_ROOT` to turn telemetry on or off.
 
+## Check the setting if you used the npm `ix`
+
+The npm `ix` reads every text you type as true. There, `ix config set
+telemetry.enabled false` stored `true`, and the Rust `ix` cannot tell that value
+from one you chose. Set it again with the Rust `ix`, which stores `false`:
+
+```sh
+ix config set telemetry.enabled false
+```
+
+[Settings the npm `ix` stored as true](./compatibility.md#settings-the-npm-ix-stored-as-true)
+lists the other two settings that have the same fault.
+
 ## Read the record
 
 ```sh
@@ -38,8 +51,10 @@ The record holds the kind of operation, a duration range and the outcome. It
 contains no arguments, paths, names or credentials. Each recorded operation
 replaces the previous one.
 
-`ix` records the `config`, `secrets`, `marketplace` and `search` commands. A
-command with `--offline` leaves the record unchanged.
+`ix` records every command that does work, including commands that installed
+modules add. It does not record help, version or completion. A command with
+`--offline` leaves the record unchanged, and so does a command that ends with a
+status `ix` does not define, such as the exit code of a program it runs for you.
 
 ## Turn it off and remove the record
 
@@ -54,15 +69,17 @@ Turning telemetry off keeps the last record until you remove the directory.
 
 A command gives no message when `ix` cannot record it. Check these conditions:
 
-- The path to the configuration directory is on ext4, Btrfs or tmpfs. `ix`
-  records nothing on XFS, OverlayFS or another filesystem. A container's root is
-  often OverlayFS.
+- On Linux, the path to the configuration directory is on ext4, Btrfs or tmpfs.
+  `ix` records nothing on XFS, OverlayFS or another filesystem. A container's root
+  is often OverlayFS.
+- On macOS, the path is on APFS or HFS, and no access control list entry allows
+  access to it. `ls -lde` shows the entries of a directory.
 - The path contains no symbolic links.
 - You or root own each directory on the path, and no group or other user can
   write to it. A shared directory with the sticky bit, such as `/tmp`, is accepted.
 - You own `config.yaml`, and its mode is `600`.
 
-These commands show the filesystem and correct the modes:
+These commands show the filesystem on Linux and correct the modes:
 
 ```sh
 findmnt -T ~/.config/ix -o FSTYPE

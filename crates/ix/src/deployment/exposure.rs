@@ -14,12 +14,9 @@ use super::{Selected, invalid};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
 
-/// Refuse an exposure that cannot follow the deployment, before any effect.
+/// Refuse a requested exposure that cannot follow the deployment, before any effect.
 #[implements("FR-162-AC-8", "FR-123-AC-4")]
 pub(super) fn admit(selected: &Selected<'_>, authority: &impl Authority) -> Result<(), HostError> {
-    if !selected.expose {
-        return Ok(());
-    }
     if selected.from_source {
         return Err(invalid("--expose applies only to image releases.").into());
     }

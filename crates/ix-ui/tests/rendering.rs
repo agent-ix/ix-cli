@@ -497,6 +497,27 @@ fn final_errors_compare_typed_records_across_progress_and_direct_reports() -> io
 }
 
 #[test]
+#[trace("FR-048-AC-12")]
+fn a_shared_session_writes_in_turn_and_remembers_delivered_errors() -> io::Result<()> {
+    let nested_failure = Record::error("fixture", "The nested operation failed.");
+    let mut sink = Vec::new();
+    let mut session = TerminalSession::new(&mut sink, plain(80), DiagnosticsFormat::Json, false);
+    session.share(|outer, nested| -> io::Result<()> {
+        outer.diagnostic(Record::warning("first", "The operation started."))?;
+        nested.final_diagnostic(nested_failure)?;
+        outer.diagnostic(Record::warning("last", "The operation ended."))
+    })?;
+    session.final_diagnostic(nested_failure)?;
+    let text = String::from_utf8(sink).map_err(io::Error::other)?;
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3, "{text}");
+    for (line, expected) in lines.iter().zip(["first", "fixture", "last"]) {
+        assert!(line.contains(expected), "{line}");
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-048-AC-11")]
 fn progress_session_replaces_its_frame_and_restores_the_cursor() -> io::Result<()> {
     let active = [row("auth", PhaseState::Running, None)];

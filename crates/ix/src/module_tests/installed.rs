@@ -237,6 +237,14 @@ impl State {
 
     /// Compose the active modules as a new invocation does.
     fn host(&self, scopes: &[InstallScope]) -> Result<InstalledHost> {
+        self.host_with(scopes, Box::new(self.secrets.clone()))
+    }
+
+    fn host_with(
+        &self,
+        scopes: &[InstallScope],
+        secrets: Box<dyn ModuleSecrets>,
+    ) -> Result<InstalledHost> {
         Ok(InstalledHost {
             modules: InstalledModules::compose(
                 ModuleHost {
@@ -244,7 +252,7 @@ impl State {
                     admission: Self::admission()?,
                     reserved_roots: routes::reserved_roots(),
                     limits: ArtifactLimits::default(),
-                    secrets: Box::new(self.secrets.clone()),
+                    secrets,
                 },
                 scopes,
             ),
@@ -611,6 +619,70 @@ fn required_secrets_must_exist_in_the_scope_of_the_receipt() -> Result {
     assert_eq!(questions, 4);
     assert_starts(&host, &["demo", "inspect"], &file)?;
     assert_eq!(state.secrets.questions.get(), questions);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[trace("FR-132-AC-2", "FR-182-AC-3", "FR-182-AC-4")]
+#[test]
+fn a_stored_module_secret_admits_the_route_of_its_scope_only() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+
+    use ix_secrets::{
+        AgeStores, BackendMode, Declaration, LegacyId, ModuleAddress, SecretValue, Session,
+        SystemKeyring, admitted_root,
+    };
+
+    use crate::secrets::module::{ScopedModuleSecrets, require_declared};
+
+    // The build directory can be on a filesystem that age refuses.
+    let owner = tempfile::tempdir()?;
+    let user = owner.path().join("state");
+    fs::create_dir(&user)?;
+    fs::set_permissions(&user, fs::Permissions::from_mode(0o700))?;
+    let config = user.join("config.yaml");
+    fs::write(&config, "secretsBackend: age-file\n")?;
+    // A file with wider access contributes no value, which would select the real keyring.
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let state = State::open(owner.path())?;
+    let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
+    let project = state.project("project")?;
+    state.install(&project, &[&demo])?;
+
+    let roots = crate::config::resolve_roots(Some(user.as_os_str()), true)?;
+    let selector = Some(OsString::from("isolated"));
+    let secrets = ScopedModuleSecrets::new(roots, SystemKeyring, selector.clone());
+    let host = state.host_with(std::slice::from_ref(&project), Box::new(secrets))?;
+    let file = state.scratch("pid");
+    let route = &["demo", "authenticated"];
+    let id = LegacyId::try_new(&format!("{DEMO_STORAGE}.service-token"))?;
+    let store = |scope: &InstallScope| -> Result {
+        let root = admitted_root(scope.state_root());
+        let address = ModuleAddress::for_scope(&root, scope.project_root(), &id)?;
+        let session = Session::new(
+            BackendMode::AgeFile,
+            SystemKeyring,
+            AgeStores::new(root, selector.clone()),
+            |_: &str| None,
+        );
+        session.set(
+            &Declaration::module(address),
+            &SecretValue::new("synthetic-module-value"),
+            &|| false,
+        )?;
+        Ok(())
+    };
+    let denied = BrokerFailure::CapabilityDenied;
+    assert_refused(&host, route, &file, denied);
+    store(&state.user)?;
+    assert_refused(&host, route, &file, denied);
+    store(&project)?;
+    assert_starts(&host, route, &file)?;
+
+    require_declared(&host.modules, &project, &id)?;
+    assert!(require_declared(&host.modules, &state.user, &id).is_err());
+    let other = LegacyId::try_new(&format!("{DEMO_STORAGE}.other-token"))?;
+    assert!(require_declared(&host.modules, &project, &other).is_err());
     Ok(())
 }
 

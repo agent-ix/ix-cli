@@ -19,16 +19,16 @@ relationships:
 
 ## Description
 
-When the operator selects an installed profile or bundle for local deployment,
-IX shall plan its pinned servers with the contributed defaults below the
+When the operator selects an installed profile, bundle or server for local
+deployment, IX shall plan its pinned servers with the contributed defaults below the
 operator settings.
 
 ## Behavior
 
 ### Selection
 
-`ix local up --profile <publisher>/<module>:<name>` selects a profile, and
-`--bundle` selects a bundle. An invocation has one such selection, and it
+`ix local up --profile <publisher>/<module>:<name>` selects a profile,
+`--bundle` selects a bundle and `--server` selects one server. An invocation has one such selection, and it
 excludes service names, source mode and `--latest`. The module must be
 installed and active in the selected scope. The user scope is the default, and
 `--project` selects the scope of the current project. Installing, linking,
@@ -46,6 +46,9 @@ module and name. One that is named more than once is planned once. Two servers
 of different modules that share a name are a conflict, and the selection is
 refused before IX reads a values file or a chart. They would share one
 `values.d/<server>.yaml` and one release name.
+
+A selected server is its own only member. No profile supplies defaults to it, so
+its values start from the chart defaults.
 
 Members that are not servers are active after installation and have no
 deployment. A selection without a server is invalid.
@@ -108,6 +111,14 @@ the reference. An optional reference and a Secret that does not exist are refuse
 too. The TLS Secret of an Ingress stays allowed, because only the ingress
 controller reads it.
 
+A pod of a module chart SHALL NOT run as a service account that its release does
+not create. A service account carries the permissions and Secrets that others
+bound to it, and a name is no authority to use them. IX reads
+`serviceAccountName` and `serviceAccount` of every rendered pod specification, a
+hook that the planned operation would not run included. A service account counts
+as created under the same rule as a Secret. A pod that names no service account,
+or names `default`, is allowed, because both select the namespace default.
+
 These refusals make the whole plan unavailable. IX offers no
 operator grant for these sources. A later grant must name the exact artifact,
 server, source and destination, as
@@ -127,8 +138,9 @@ executable, which a chart deployment does not start.
 | FR-181-AC-5 | Authorization of a plan returns one lease for each distinct binding while its receipts are current. After the profile's module is replaced or uninstalled, or trust in a member's module is revoked, authorization returns a typed refusal and no lease. A project-scope plan is refused by a user-scope installer. | Test |
 | FR-181-AC-6 | Plan and diff previews of a profile make zero credential lookups and zero writes. The report contains no value from the defaults or the site file. | Test |
 | FR-181-AC-7 | A selected module chart that declares a credential from an environment name, a cluster Secret or a generator, itself or in a bundled chart, is refused with no Helm call and no credential lookup. One that renders `ghcr-creds` as an image pull secret of a service account or a workload, with an image of any registry, in a Secret or projected volume, in `secretKeyRef` or `envFrom`, as an Ingress TLS secret, as the name of an object, or in a Pod that is an inactive hook is refused after the render. One that names only another Secret of its own is planned. The same module installs, and a filter that excludes the server plans the others. | Test |
-| FR-181-AC-8 | A module chart whose container, init container, Secret, projected or driver volume, pull Secret list, service account, scheduled job or inactive hook names a Secret that the release does not render is refused after the render, and the refusal names that Secret. The same chart is planned when it also renders the Secret. An Ingress TLS secret of another name is planned. | Test |
+| FR-181-AC-8 | A module chart whose container, init container, Secret, projected or driver volume, pull Secret list, service account, scheduled job or inactive hook names a Secret that the release does not render is refused after the render, and the refusal names that Secret. The same chart is planned when it also renders the Secret. An Ingress TLS secret of another name is planned. A workload, scheduled job or inactive hook pod that runs as a service account that the release does not render in that namespace is refused after the render, and the refusal names the account. The same chart is planned when it renders the account, names `default` or names none. | Test |
 | FR-181-AC-9 | `ix local up --profile` deploys the servers of a current profile. When trust in an artifact is revoked after the plan and before the start, the command is refused with zero writes. A revocation that begins after the first write waits for the first Helm command, and the deployment completes. A module release without a receipt authority is refused. | Test |
+| FR-181-AC-10 | `ix local up --server` deploys the one named server of an active module from its pinned receipt, without defaults from a profile that also names it. An inactive or unknown server is refused with no Helm call. Combining `--server` with a profile, a bundle, a service name or source mode is an invalid invocation. | Test |
 
 ## Dependencies
 

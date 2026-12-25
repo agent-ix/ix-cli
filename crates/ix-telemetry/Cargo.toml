@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 ix-cli-kit.workspace = true
+ix-module.workspace = true
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.20"

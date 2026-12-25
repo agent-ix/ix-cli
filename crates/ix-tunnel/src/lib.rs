@@ -5,8 +5,8 @@
 //!
 //! Every operation works on one verified cluster instance. State under the selected IX root
 //! records what an exposure added, so that later runs remove or replace exactly that. Charts and
-//! public routing need admissions from an [`Authority`]. [`Unadmitted`] is the distribution's
-//! authority and refuses all of them.
+//! public routing need admissions from an [`Authority`]. [`ProfileAuthority`] is the
+//! distribution's authority and admits only what the operator's routing profile approves.
 
 #![forbid(unsafe_code)]
 
@@ -15,6 +15,7 @@ mod connector;
 mod controller;
 mod error;
 mod host;
+mod profile;
 mod projection;
 mod provider;
 mod release;
@@ -22,7 +23,7 @@ mod settings;
 mod state;
 mod status;
 
-pub use authority::{AdmittedChart, Authority, Route, RoutingAdmission, Unadmitted};
+pub use authority::{AdmittedChart, Authority, Route, RoutingAdmission};
 pub use connector::{
     ChartOrigin, ConnectorChart, ConnectorOutcome, ConnectorRemoval, Credentials, DeferredCleanup,
 };
@@ -32,6 +33,7 @@ pub use controller::{
 };
 pub use error::{Error, ErrorCode};
 pub use host::{DesiredHost, Hostname, TunnelDomain};
+pub use profile::ProfileAuthority;
 pub use projection::{Classification, Projection, RoutePart};
 pub use release::{FailedRevision, InstalledRelease, LegacyScope, ReleaseKey};
 pub use settings::{LegacyEntry, Settings};

@@ -137,7 +137,7 @@ impl Providers for BaseDistribution<'_> {
             ["config", action] => crate::config::run(action, args, output),
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
-            ["local", "init"] => cluster::init(args),
+            ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),
             ["local", "halt"] => crate::deployment::halt(&Process, args, output),
             ["local", "list"] => crate::deployment::list(&Process, args, output),
@@ -210,16 +210,39 @@ impl VersionFormat {
 pub(crate) struct Selection<'a>(Operation<'a>);
 
 impl Selection<'_> {
-    #[implements("FR-088-AC-1", "FR-089-AC-1")]
+    #[implements("FR-088-AC-1", "FR-088-AC-5", "FR-089-AC-1")]
     pub(crate) fn telemetry_operation(&self) -> Option<ix_telemetry::Operation> {
-        let Operation::Builtin(invocation) = &self.0 else {
-            return None;
+        use ix_telemetry::Operation as Observed;
+
+        let invocation = match &self.0 {
+            Operation::Builtin(invocation) => invocation,
+            Operation::Module { .. } => return Some(Observed::ModuleCommand),
+            Operation::Help(_) | Operation::Version(_) | Operation::Completion(_) => return None,
         };
-        match invocation.route.0.as_slice() {
-            ["config", _] => Some(ix_telemetry::Operation::Config),
-            ["secrets", _] | ["secrets", "age", "import"] => Some(ix_telemetry::Operation::Secrets),
-            route => marketplace::Route::from_path(route)?.telemetry_operation(invocation.args),
+        // Not every route defines the flag.
+        if matches!(
+            invocation.args.try_get_one::<bool>("offline"),
+            Ok(Some(true))
+        ) {
+            return None;
         }
+        Some(match invocation.route.0.as_slice() {
+            ["config", _] => Observed::Config,
+            ["secrets", ..] => Observed::Secrets,
+            ["update"] => Observed::Update,
+            ["doctor"] => Observed::Doctor,
+            ["elements", ..] => Observed::Elements,
+            ["tunnel", _] => Observed::Tunnel,
+            ["module", _] => Observed::ModuleAuthoring,
+            ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
+            ["install" | "link" | "uninstall" | "rollback" | "modules"] | ["modules", "repair"] => {
+                Observed::ModuleLifecycle
+            }
+            ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
+            ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
+            ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
+            route => marketplace::Route::from_path(route)?.telemetry_operation(invocation.args),
+        })
     }
 
     pub(crate) fn machine_result(&self) -> bool {
@@ -490,6 +513,64 @@ mod tests {
 
     use super::{BuiltinRoute, HostError, InvocationOutput, Providers};
     use crate::terminal::Terminal;
+
+    #[trace("FR-088-AC-1", "FR-088-AC-5")]
+    #[test]
+    #[allow(clippy::panic)]
+    fn every_native_operation_route_selects_its_catalog_identifier() {
+        use ix_telemetry::Operation as Observed;
+
+        let command = crate::routes::command();
+        let selected = |line: &str| {
+            let matches = command
+                .clone()
+                .try_get_matches_from(std::iter::once("ix").chain(line.split(' ')))
+                .unwrap_or_else(|error| panic!("{line}: {error}"));
+            let registry =
+                ix_marketplace::execution::ModuleRegistry::new(crate::routes::reserved_roots());
+            super::select(&command, &matches, || &registry)
+                .unwrap_or_else(|_| panic!("{line}: not selected"))
+                .telemetry_operation()
+        };
+        for (line, expected) in [
+            ("update", Some(Observed::Update)),
+            ("update --check", Some(Observed::Update)),
+            ("update --offline", None),
+            ("doctor", Some(Observed::Doctor)),
+            ("elements tap list", Some(Observed::Elements)),
+            ("elements list", Some(Observed::Elements)),
+            ("elements list --offline", None),
+            ("module new a/b", Some(Observed::ModuleAuthoring)),
+            ("module validate .", Some(Observed::ModuleAuthoring)),
+            ("modules", Some(Observed::ModuleLifecycle)),
+            ("modules repair", Some(Observed::ModuleLifecycle)),
+            ("install a/b", Some(Observed::ModuleLifecycle)),
+            ("install a/b --offline", None),
+            ("link .", Some(Observed::ModuleLifecycle)),
+            ("uninstall a", Some(Observed::ModuleLifecycle)),
+            ("rollback a", Some(Observed::ModuleLifecycle)),
+            ("modules authority", Some(Observed::ModuleAuthority)),
+            (
+                "modules grant a/b c --operation d --audience e",
+                Some(Observed::ModuleAuthority),
+            ),
+            ("modules revoke --grant g", Some(Observed::ModuleAuthority)),
+            ("up", Some(Observed::LocalDeployment)),
+            ("down", Some(Observed::LocalDeployment)),
+            ("list", Some(Observed::LocalDeployment)),
+            ("local init", Some(Observed::LocalDeployment)),
+            ("local refresh", Some(Observed::LocalDeployment)),
+            ("local status", Some(Observed::LocalCluster)),
+            ("local cluster stop", Some(Observed::LocalCluster)),
+            ("local admin-reset", Some(Observed::LocalIdentity)),
+            ("local auth tenant list a@b", Some(Observed::LocalIdentity)),
+            ("tunnel status", Some(Observed::Tunnel)),
+            ("version", None),
+            ("completion bash", None),
+        ] {
+            assert_eq!(selected(line), expected, "{line}");
+        }
+    }
 
     #[trace("FR-142-AC-2")]
     #[test]

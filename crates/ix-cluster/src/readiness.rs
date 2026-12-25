@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::{ApiReadiness, Context, Error, ErrorCode};
+use crate::{ApiReadiness, Error, ErrorCode};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -93,12 +93,17 @@ pub(crate) fn probe(
             }
         }
         StatusCode::INTERNAL_SERVER_ERROR => Ok(ApiReadiness::Pending),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::new(
-            ErrorCode::ApiDenied,
-            "The verified Kubernetes API denied readiness for the selected principal.",
-        )),
+        StatusCode::FORBIDDEN => Ok(ApiReadiness::Forbidden),
+        StatusCode::UNAUTHORIZED => Err(denied()),
         _ => Err(invalid_reply()),
     }
+}
+
+pub(crate) fn denied() -> Error {
+    Error::new(
+        ErrorCode::ApiDenied,
+        "The verified Kubernetes API denied readiness for the selected principal.",
+    )
 }
 
 /// Client for the inline principal, with the header that a bearer principal needs.
@@ -121,6 +126,18 @@ pub(crate) fn authorized_client(
         }
     }
     Ok((client.build().map_err(|_| trust_failed())?, authorization))
+}
+
+/// Client whose only principal is the supplied bearer token.
+pub(crate) fn bearer_client(
+    ca_data: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<(Client, HeaderValue), Error> {
+    let client = trusted_client(ca_data, timeout)?
+        .build()
+        .map_err(|_| trust_failed())?;
+    Ok((client, bearer(token)?))
 }
 
 fn trusted_client(
@@ -147,89 +164,6 @@ fn bearer(token: &str) -> Result<HeaderValue, Error> {
     let mut header = HeaderValue::from_str(&value).map_err(|_| auth_unsupported())?;
     header.set_sensitive(true);
     Ok(header)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct SubjectReview {
-    api_version: String,
-    kind: String,
-    #[serde(default, rename = "metadata")]
-    _metadata: std::collections::BTreeMap<String, Value>,
-    status: SubjectStatus,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct SubjectStatus {
-    user_info: SubjectUser,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SubjectUser {
-    username: String,
-    #[serde(default, rename = "uid")]
-    _uid: Option<String>,
-    #[serde(default, rename = "groups")]
-    _groups: Vec<String>,
-    #[serde(default, rename = "extra")]
-    _extra: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-#[implements("FR-102-AC-1", "FR-102-AC-4")]
-pub(crate) fn verify_operator(
-    context: &Context,
-    token: &str,
-    timeout: Duration,
-) -> Result<(), Error> {
-    review_operator(context.server(), context.ca_data(), token, timeout)
-}
-
-fn review_operator(
-    server: &str,
-    ca_data: &str,
-    token: &str,
-    timeout: Duration,
-) -> Result<(), Error> {
-    const VERSION: &str = "authentication.k8s.io/v1";
-    const KIND: &str = "SelfSubjectReview";
-    const LIMIT: u64 = 16 * 1024;
-    let denied = || {
-        Error::new(
-            ErrorCode::ApiDenied,
-            "The verified API could not authenticate the operator credential.",
-        )
-    };
-    let client = trusted_client(ca_data, timeout)?
-        .build()
-        .map_err(|_| trust_failed())?;
-    let response = client
-        .post(format!("{server}/apis/{VERSION}/selfsubjectreviews"))
-        .header(AUTHORIZATION, bearer(token)?)
-        .header("content-type", "application/json")
-        .body(r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#)
-        .send()
-        .map_err(|_| denied())?;
-    if !response.status().is_success() {
-        return Err(denied());
-    }
-    let mut body = Vec::new();
-    response
-        .take(LIMIT + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| denied())?;
-    if u64::try_from(body.len()).map_err(|_| denied())? > LIMIT {
-        return Err(denied());
-    }
-    let review: SubjectReview = serde_json::from_slice(&body).map_err(|_| denied())?;
-    if review.api_version != VERSION
-        || review.kind != KIND
-        || review.status.user_info.username != "system:serviceaccount:system:ix-cli-admin"
-    {
-        return Err(denied());
-    }
-    Ok(())
 }
 
 fn request_failed(error: &reqwest::Error) -> Error {
@@ -350,7 +284,7 @@ mod tests {
                 "403 Forbidden",
                 "",
                 "fixture-selected",
-                Err(ErrorCode::ApiDenied),
+                Ok(ApiReadiness::Forbidden),
             ),
             (
                 "302 Found",
@@ -477,58 +411,39 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-102-AC-1", "FR-102-AC-4")]
-    fn operator_review_uses_candidate_bearer_on_the_bound_api() -> Result<(), Box<dyn StdError>> {
+    #[trace("FR-102-AC-1", "FR-151-CON-1", "FR-152-AC-1")]
+    fn bearer_and_operator_requests_use_only_their_own_headers() -> Result<(), Box<dyn StdError>> {
         let listener = loopback()?;
         let server = format!("https://{}", listener.local_addr()?);
         let config = server_config()?;
-        let ca = ca_data(CA);
-        for (status, principal, allowed) in [
-            (
-                "201 Created",
-                "system:serviceaccount:system:ix-cli-admin",
-                true,
-            ),
-            (
-                "201 Created",
-                "system:serviceaccount:other:ix-cli-admin",
-                false,
-            ),
-            (
-                "401 Unauthorized",
-                "system:serviceaccount:system:ix-cli-admin",
-                false,
-            ),
-            (
-                "302 Found",
-                "system:serviceaccount:system:ix-cli-admin",
-                false,
-            ),
-        ] {
-            let body = json!({
-                "apiVersion":"authentication.k8s.io/v1",
-                "kind":"SelfSubjectReview",
-                "status":{"userInfo":{"username": principal}}
-            })
-            .to_string();
+        let client = ApiClient::bearer(&server, &ca_data(CA), "fixture-candidate", TIMEOUT)?;
+        for operator in [None, Some("fixture-operator")] {
             let request = thread::scope(|scope| {
                 let fixture =
-                    scope.spawn(|| respond(&listener, Arc::clone(&config), status, "", &body));
-                let result = review_operator(&server, &ca, "fixture-candidate", TIMEOUT);
-                assert_eq!(result.is_ok(), allowed);
-                assert!(
-                    result
-                        .err()
-                        .is_none_or(|error| !error.to_string().contains("fixture-candidate"))
-                );
-                fixture
-                    .join()
-                    .map_err(|_| io::Error::other("TLS fixture panicked"))?
+                    scope.spawn(|| respond(&listener, Arc::clone(&config), "200 OK", "", "{}"));
+                let request = ApiRequest::get("/api/v1/namespaces");
+                match operator {
+                    Some(token) => client.send_as_operator(request, token),
+                    None => client.send(request),
+                }?;
+                Ok::<_, Box<dyn StdError>>(
+                    fixture
+                        .join()
+                        .map_err(|_| io::Error::other("TLS fixture panicked"))??,
+                )
             })?;
-            assert!(request.starts_with(
-                "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n"
-            ));
             assert!(request.contains("\r\nauthorization: Bearer fixture-candidate\r\n"));
+            assert_eq!(
+                request.contains("\r\nx-ix-operator-authorization: Bearer fixture-operator\r\n"),
+                operator.is_some()
+            );
+            assert!(
+                !request
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .contains("fixture-")
+            );
         }
         Ok(())
     }

@@ -304,10 +304,11 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     #[implements("FR-129-AC-2", "FR-129-AC-3")]
     pub fn up(&self, credentials: &Credentials) -> Result<StartReport, Error> {
         let chart = self.authority.connector_chart()?;
+        let hosts = self.authority.connector_hosts(self.identity)?;
         let state = self.store.load()?;
         let releases = self.provider.releases()?;
         let mut rows = self.reconcile(&state, &releases, true)?;
-        let connector = self.start_connector(&chart, credentials)?;
+        let connector = self.start_connector(&chart, &hosts, credentials)?;
         rows.extend(self.reconcile(&state, &releases, false)?);
         rows.extend(self.unresolved_legacy(&state).map(|(name, _)| ReconcileRow {
             name: name.to_owned(),
@@ -595,6 +596,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 "Another Helm operation on this release has not finished.",
             ));
         }
+        self.provider.prove_origin(release, &chart.path)?;
         Ok(chart)
     }
 

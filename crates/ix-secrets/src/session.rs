@@ -167,7 +167,7 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         explicit: Option<SecretValue>,
     ) -> Result<Option<Resolved>, SecretsError> {
         if let Some(value) = explicit {
-            if matches!(declaration.address(), CredentialAddress::Catalog(_)) {
+            if !matches!(declaration.address(), CredentialAddress::Legacy(_)) {
                 return Err(SecretsErrorCode::IdInvalid.into());
             }
             return Ok(Some(Resolved {
@@ -255,10 +255,29 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         value: &SecretValue,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), SecretsError> {
+        if self.environment_overrides(declaration)? {
+            return Err(SecretsErrorCode::EnvironmentOverride.into());
+        }
+        self.replace(declaration, value, cancelled)
+    }
+
+    /// Stores a value even while an environment override is set.
+    ///
+    /// The override still ranks first when a later operation resolves the declaration.
+    ///
+    /// # Errors
+    /// Returns a validation, policy, interruption or selected-backend error.
+    #[implements("FR-067-AC-5")]
+    pub fn replace(
+        &self,
+        declaration: &Declaration,
+        value: &SecretValue,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), SecretsError> {
         if value.expose_secret().is_empty() {
             return Err(SecretsErrorCode::EmptyValue.into());
         }
-        self.preflight_set(declaration)?;
+        self.preflight_write(declaration)?;
         let address = declaration.address();
         match self.selected_backend()?.backend() {
             Backend::Keyring if cancelled() => Err(SecretsErrorCode::Interrupted.into()),

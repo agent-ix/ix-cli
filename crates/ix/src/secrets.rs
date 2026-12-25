@@ -4,6 +4,7 @@
 //! Native credential commands and invocation composition.
 
 pub(crate) mod catalog;
+pub(crate) mod module;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "secrets/cluster_tests.rs"]
@@ -20,7 +21,8 @@ use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
 use ix_marketplace::CatalogCredentialRef;
 use ix_secrets::{
     AgeStores, BackendMode, BackendSelection, CredentialSource, Declaration, DeleteStatus, Keyring,
-    LegacyId, SecretValue, SecretsError, SecretsErrorCode, Session, SystemKeyring, admitted_root,
+    LegacyId, ModuleAddress, SecretValue, SecretsError, SecretsErrorCode, Session, SystemKeyring,
+    admitted_root,
 };
 use ix_trace_rs::implements;
 use ix_ui::{FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
@@ -131,6 +133,35 @@ fn preflight_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
     session.preflight_write(declaration)
 }
 
+/// Registry variables that rank below `IX_GHCR_TOKEN`, in order.
+const COMPATIBLE_GHCR: [&str; 4] = ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"];
+
+/// The variable that outranks a stored registry credential, if one is set.
+#[implements("FR-067-AC-5")]
+pub(crate) fn overriding_ghcr_variable(
+    environment: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<&'static str> {
+    GHCR.environment
+        .into_iter()
+        .chain(COMPATIBLE_GHCR)
+        .find(|name| {
+            environment(name).is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        })
+}
+
+/// Store a registry credential that the operator entered during init.
+#[implements("FR-054-AC-6", "FR-067-AC-5")]
+pub(crate) fn replace_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
+    session: &Session<K, E>,
+    roots: &ConfigRoots,
+    value: &SecretValue,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), HostError> {
+    session
+        .replace(&GHCR.declaration()?, value, cancelled)
+        .map_err(|error| in_store(error, &admitted_root(roots.user())))
+}
+
 /// The first nonblank compatible registry variable.
 pub(crate) fn legacy_ghcr_value() -> Result<Option<SecretValue>, SecretsError> {
     compatible_ghcr_value(process_env)
@@ -140,7 +171,7 @@ pub(crate) fn legacy_ghcr_value() -> Result<Option<SecretValue>, SecretsError> {
 pub(crate) fn compatible_ghcr_value(
     environment: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<SecretValue>, SecretsError> {
-    for name in ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"] {
+    for name in COMPATIBLE_GHCR {
         if let Some(value) = environment(name) {
             let value = value.to_str().ok_or(SecretsErrorCode::EnvironmentInvalid)?;
             if !value.trim().is_empty() {
@@ -156,6 +187,14 @@ fn session_for<K: Keyring>(
     storage_root: PathBuf,
     keyring: K,
 ) -> Result<InvocationSecrets<K>, HostError> {
+    session_with_age(roots, keyring, age_stores(storage_root))
+}
+
+fn session_with_age<K: Keyring>(
+    roots: &ConfigRoots,
+    keyring: K,
+    age: AgeStores,
+) -> Result<InvocationSecrets<K>, HostError> {
     let config = ConfigStore::new(roots.clone(), &CORE_SETTINGS)?;
     let snapshot = config.snapshot("core", &process_env, &[])?;
     let backend = snapshot
@@ -166,7 +205,7 @@ fn session_for<K: Keyring>(
     Ok(Session::new(
         BackendMode::try_from(backend)?,
         keyring,
-        age_stores(storage_root),
+        age,
         process_env as fn(&str) -> Option<OsString>,
     ))
 }
@@ -178,6 +217,7 @@ fn age_stores(root: PathBuf) -> AgeStores {
 enum Reference {
     Legacy(BuiltinSecret),
     Catalog(CatalogCredentialRef),
+    Module(LegacyId),
 }
 
 impl Reference {
@@ -188,6 +228,9 @@ impl Reference {
             ));
         }
         let legacy = LegacyId::try_new(raw)?;
+        if ModuleAddress::is_module_id(&legacy) {
+            return Ok(Self::Module(legacy));
+        }
         DECLARED
             .iter()
             .find(|entry| entry.id == legacy.as_str())
@@ -196,10 +239,25 @@ impl Reference {
             .ok_or_else(|| SecretsErrorCode::Undeclared.into())
     }
 
-    fn bind(self, roots: &ConfigRoots) -> Result<(Declaration, PathBuf), SecretsError> {
+    /// Returns the declaration and the user root that holds its age state.
+    ///
+    /// `removing` admits a module ID that no active module declares.
+    #[implements("FR-182-AC-4")]
+    fn bind(
+        self,
+        roots: &ConfigRoots,
+        args: &ArgMatches,
+        removing: bool,
+    ) -> Result<(Declaration, PathBuf), HostError> {
+        if !matches!(self, Self::Module(_)) && args.get_flag("project") {
+            return Err(HostError::InvalidInvocation(
+                "--project applies only to a module secret.",
+            ));
+        }
         match self {
             Self::Legacy(secret) => Ok((secret.declaration()?, admitted_root(roots.user()))),
-            Self::Catalog(reference) => catalog::management_declaration(roots, &reference),
+            Self::Catalog(reference) => Ok(catalog::management_declaration(roots, &reference)?),
+            Self::Module(id) => module::management_declaration(roots, args, &id, removing),
         }
     }
 }
@@ -218,7 +276,7 @@ pub(crate) fn run(
         .ok_or(HostError::InvalidInvocation("A credential ID is required."))?;
     let reference = Reference::parse(raw)?;
     let roots = invocation_roots(args)?;
-    let (declaration, root) = reference.bind(&roots)?;
+    let (declaration, root) = reference.bind(&roots, args, action == "rm")?;
     let session = session_for(&roots, root.clone(), SystemKeyring)?;
     match action {
         "which" => which(&session, &declaration, output.stdout),

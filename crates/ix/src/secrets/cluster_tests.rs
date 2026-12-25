@@ -11,7 +11,8 @@ use std::time::Duration;
 use ix_cluster::{
     ApiConnection, ApiReadiness, BootstrapCapabilities, BootstrapConfig, BootstrapRequest,
     BootstrapServices, Cluster, CommandRequest, CommandResult, Context, CredentialBroker,
-    Environment, Error, ErrorCode, Executor, ManifestSource, Mount, Program, Target,
+    DeploymentGuard, Environment, Error, ErrorCode, Executor, ManifestSource, Mount, Program,
+    Target,
 };
 use ix_secrets::{AgeStores, BackendMode, SecretsErrorCode, Session, SystemKeyring};
 use ix_trace_rs::trace;
@@ -105,12 +106,20 @@ impl BootstrapServices<SharedBroker<'_>> for RecordingServices {
         Ok(())
     }
 
-    fn deploy_defaults(&mut self, (): &Self::Plan, _context: &Context) -> Result<(), Error> {
+    fn deploy_defaults(
+        &mut self,
+        (): &Self::Plan,
+        _guard: &DeploymentGuard<'_>,
+    ) -> Result<(), Error> {
         self.0.push("release deployment");
         Ok(())
     }
 
-    fn deploy_identity(&mut self, (): &Self::Plan, _context: &Context) -> Result<(), Error> {
+    fn deploy_identity(
+        &mut self,
+        (): &Self::Plan,
+        _guard: &DeploymentGuard<'_>,
+    ) -> Result<(), Error> {
         self.0.push("identity deployment");
         Ok(())
     }

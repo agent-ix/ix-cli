@@ -9,7 +9,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false }
 base64 = "0.22.1"
+hex = "0.4.3"
 ix-cluster = { path = "../ix-cluster" }
 ix-config = { path = "../ix-config" }
 ix-deploy = { path = "../ix-deploy" }
@@ -22,6 +24,10 @@ tempfile = "3.27.0"
 thiserror = "2.0.20"
 yaml_serde = "0.10.7"
 zeroize = "1.8.2"
+
+[dev-dependencies]
+flate2 = "1.1.11"
+tar = "0.4.46"
 
 [lints]
 workspace = true

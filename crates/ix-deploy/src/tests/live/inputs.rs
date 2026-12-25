@@ -231,6 +231,39 @@ fn a_module_release_without_receipts_starts_nothing() -> Test {
 }
 
 #[test]
+#[trace("FR-181-AC-9", "FR-113-AC-3")]
+fn a_refused_module_release_looks_up_no_credential() -> Test {
+    let pulled = workload("demo", "ghcr.io/agent-ix/demo:1").replace(
+        "      containers:\n",
+        "      imagePullSecrets:\n        - name: ghcr-creds\n      containers:\n",
+    );
+    // The same plan without a module release reads the registry token.
+    for module in [true, false] {
+        let mut fixture = Fixture::new(None)?;
+        fixture.chart("demo", &[("workload", &pulled)])?;
+        fixture.sources.token = Some(TOKEN.to_owned());
+        let (root, api) = (fixture.root.path().to_owned(), fixture.api.clone());
+        let result = fixture.session(|session, host, cluster| {
+            let mut plan = planned_for(cluster, &root, &["demo"], |_| {})?;
+            for release in &mut plan.releases {
+                release.pull_secret = true;
+                if module {
+                    release.authority = Some(Box::new(()));
+                }
+            }
+            Helm::new(host)
+                .prepare_apply(&api, plan)?
+                .apply(session, true)
+        });
+        assert_eq!(result.is_err(), module);
+        let lookups = &fixture.sources.lookups;
+        assert_eq!(lookups.is_empty(), module, "{lookups:?}");
+        assert!(lookups.iter().all(|name| name == "registry"), "{lookups:?}");
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-113-AC-3", "FR-162-AC-7")]
 fn the_pull_secret_holds_the_registry_token_and_nothing_else_does() -> Test {
     let mut fixture = Fixture::new(None)?;

@@ -184,21 +184,38 @@ fn native_init_refuses_shared_age_before_prompt_or_provider_dispatch() {
         assert!(!fixture.root.join("secrets.d/local.age").exists());
         assert!(!fixture.root.join(".cache/ix/cluster-locks").exists());
     }
-    let writable = fixture
-        .isolated(&["local", "init", "--reconfigure-credentials"])
-        .env("HOME", &fixture.root)
-        .env("PATH", fixture.root.join("no-providers"))
-        .arg("--diagnostics-format=json")
-        .output()
-        .expect("preflight with an isolated backend");
-    assert_eq!(writable.status.code(), Some(1));
-    assert_eq!(writable.stdout, b"");
-    let report: Value = serde_json::from_slice(&writable.stderr).expect("one diagnostic");
-    assert_eq!(
-        report.get("kind").and_then(Value::as_str),
-        Some("cluster_unavailable")
-    );
-    assert!(!fixture.root.join(ISOLATED).exists());
+}
+
+#[test]
+#[trace("FR-054-AC-6", "FR-067-AC-2")]
+fn native_init_without_a_terminal_names_the_credential_setup_before_providers() {
+    let fixture = Fixture::new();
+    for route in [
+        &["local", "init"][..],
+        &["local", "init", "--reconfigure-credentials"],
+    ] {
+        let output = fixture
+            .isolated(route)
+            .env("HOME", &fixture.root)
+            .env("PATH", fixture.root.join("no-providers"))
+            .arg("--diagnostics-format=json")
+            .output()
+            .expect("preflight with an isolated backend");
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"");
+        let report: Value = serde_json::from_slice(&output.stderr).expect("one diagnostic");
+        assert_eq!(
+            report.get("kind").and_then(Value::as_str),
+            Some("cluster_unavailable")
+        );
+        let message = report.get("message").and_then(Value::as_str);
+        assert!(
+            message.is_some_and(|text| text.contains("IX_GHCR_TOKEN")),
+            "{message:?}"
+        );
+        assert!(!fixture.root.join(ISOLATED).exists());
+        assert!(!fixture.root.join(".cache/ix/cluster-locks").exists());
+    }
 }
 
 #[test]
@@ -333,6 +350,30 @@ fn remove_respects_shared_authority_and_reports_retained_environment() {
             FIXTURE_BLOB
         );
     }
+}
+
+#[test]
+#[trace("FR-182-AC-4")]
+fn module_ids_need_a_declaration_except_for_removal() {
+    let fixture = Fixture::new();
+    let id = "mod-4-acme-tools.service-token";
+    for action in ["which", "set"] {
+        failure(
+            &mut fixture.json(&["secrets", action, id]),
+            Outcome::Invalid,
+            "secret_undeclared",
+        );
+    }
+    assert_eq!(
+        ok(&mut fixture.isolated(&["secrets", "rm", id])),
+        "Stored credential already absent.\n"
+    );
+    failure(
+        &mut fixture.json(&["secrets", "which", "core.github-token", "--project"]),
+        Outcome::Invalid,
+        "invalid_invocation",
+    );
+    assert!(!fixture.root.join("rust-state/age/module").exists());
 }
 
 #[test]

@@ -661,6 +661,43 @@ fn values_expand_aliases_only_within_the_limit() {
     }
 }
 
+/// One rendered pod for each way in which a chart can run as the account `operator`.
+fn account_references() -> Vec<(&'static str, String)> {
+    let deployment = |pod: &str| {
+        object(
+            "server",
+            "apps/v1",
+            "Deployment",
+            "server",
+            &format!("spec:\n  template:\n    spec: {pod}\n"),
+        )
+    };
+    vec![
+        ("workload", deployment("{serviceAccountName: operator}")),
+        ("legacy field", deployment("{serviceAccount: operator}")),
+        (
+            "scheduled job",
+            object(
+                "server",
+                "batch/v1",
+                "CronJob",
+                "server",
+                "spec: {jobTemplate: {spec: {template: {spec: {serviceAccountName: operator}}}}}\n",
+            ),
+        ),
+        (
+            "inactive hook Pod",
+            object(
+                "server",
+                "v1",
+                "Pod",
+                "server",
+                "  annotations: {helm.sh/hook: test}\nspec: {serviceAccountName: operator}\n",
+            ),
+        ),
+    ]
+}
+
 /// One rendered object for each way in which a chart can name the managed registry Secret.
 fn registry_references() -> Vec<(&'static str, String)> {
     let workload = |pod: &str| {
@@ -765,6 +802,32 @@ fn registry_references() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Every form of a pod account is refused unless the release creates it or it is the default.
+fn refuses_foreign_accounts(plan: &dyn Fn() -> Result<Plan, Box<dyn std::error::Error>>) -> Test {
+    for (form, render) in account_references() {
+        let error = bind(plan()?, &render)
+            .err()
+            .ok_or_else(|| format!("{form} was planned"))?;
+        assert!(
+            error.to_string().contains("ServiceAccount apps/operator"),
+            "{form}: {error}"
+        );
+        let created = object("server", "v1", "ServiceAccount", "operator", "");
+        let own = format!("{render}{created}");
+        assert!(bind(plan()?, &own).is_ok(), "{form}");
+        // A same-named account of another namespace is not the one the pod uses.
+        let elsewhere = created.replace("metadata:\n", "metadata:\n  namespace: other\n");
+        assert_ne!(elsewhere, created, "{form}");
+        assert!(
+            bind(plan()?, &format!("{render}{elsewhere}")).is_err(),
+            "{form}"
+        );
+        let default = render.replace("operator", "default");
+        assert!(bind(plan()?, &default).is_ok(), "{form}");
+    }
+    Ok(())
+}
+
 #[test]
 #[trace("FR-181-AC-7", "FR-181-AC-8", "FR-181-AC-3")]
 fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> Test {
@@ -848,6 +911,8 @@ fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> 
     ] {
         assert_eq!(code(attempt(files)?), Some(DeployErrorCode::Invalid));
     }
+
+    refuses_foreign_accounts(&|| Ok(attempt(&[chart])??))?;
 
     for (form, render) in registry_references() {
         let refused = bind(attempt(&[chart])??, &render)

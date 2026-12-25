@@ -89,7 +89,7 @@ Each command's `--help` writes to stdout and exits `0`. Listings generally use s
 - Preserve the IX terminal layout from [NFR-001](../spec/non-functional/local/NFR-001-output-via-ix-ui-cli.md), including Listing status glyphs, PhaseTable progress and prompts. The piped tap-list fixture records legacy ANSI even with `NO_COLOR=1`. The Rust color contract governs plain piped results.
 - Use the [ix-cli-kit self-update contract](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-018-self-update.md) to classify `update` by the Rust binary's installation channel.
 - Return nonzero on tunnel reconciliation errors in Rust. The npm implementation exits `0` for per-release failures it catches and reports. An installation failure that propagates still exits `1` in npm. [FR-129-AC-2](../spec/functional/local/FR-129-reconcile-tunnel-on-restart-and-deploy.md#acceptance-criteria)
-- Native tunnel planning binds the exact release and its verified cluster, records pending effects, and keeps LAN and public routing separate. `ix tunnel up`, `expose`, route removal and automatic start refuse in the current distribution, because no connector chart and no routing profile is admitted. Legacy intent requires explicit target resolution. [Tunnel design](../plan/age-2354-local-ingress-and-tunnels.md), [LAN projection](../spec/functional/local/FR-120-project-multi-host-lan-ingress.md), [intent authority](../spec/functional/local/FR-126-bind-tunnel-intent-to-release.md)
+- Native tunnel planning binds the exact release and its verified cluster, records pending effects, and keeps LAN and public routing separate. `ix tunnel up`, `expose` and automatic start refuse until the operator places a [routing profile](tunnel.md#native-routing-profile). Route removal needs the stored package of the installed chart. Legacy intent requires explicit target resolution. [Tunnel design](../plan/age-2354-local-ingress-and-tunnels.md), [LAN projection](../spec/functional/local/FR-120-project-multi-host-lan-ingress.md), [intent authority](../spec/functional/local/FR-126-bind-tunnel-intent-to-release.md)
 - `ix up <app> --expose` refuses before any effect while the distribution admits no connector chart, and refuses source mode. The npm command skips the exposure in source mode and exits `0`. [FR-162](../spec/functional/local/FR-162-present-local-operations.md)
 - A structured module may request `ix.local.list`, `ix.local.refresh`, `ix.local.status`, `ix.local.up` and `ix.local.halt` with the audience `ix-local`, after the operator permits each operation with `ix modules grant`. A module cannot start a complete halt or a source build. The npm CLI has no such operations. [FR-163](../spec/functional/local/FR-163-provide-local-operations.md)
 - `ix local halt <name>` keeps the persistent volume claims of the namespace, because another release may use them. The npm command deletes every claim in the namespace of a named release. A complete halt deletes the claims in both, whoever owns them. [FR-161](../spec/functional/local/FR-161-halt-local-releases.md)
@@ -97,6 +97,30 @@ Each command's `--help` writes to stdout and exits `0`. Listings generally use s
 - Source mode refuses `all` for `up` and `halt`. The npm command delegates it to the Makefile of the `local` checkout, which IX cannot bind to the selected cluster. [FR-161](../spec/functional/local/FR-161-halt-local-releases.md)
 
 The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-5](../spec/functional/core/FR-020-core-plugin-schema.md#acceptance-criteria). The npm teardown exits `0` after a name mismatch. [FR-006](../spec/functional/local/FR-006-cluster-down.md) specifies a nonzero exit.
+
+## Settings the npm `ix` stored as true
+
+The baseline reads any nonempty text as true for three settings. A user who
+typed `false` there has `true` in the file. Rust IX reads the same files and
+honours that value, because nothing records what was typed.
+
+| Setting | Effect of a stored `true` |
+| --- | --- |
+| `telemetry.enabled` | Rust IX records the last operation in a [local file](./telemetry.md). |
+| `updateCheck.enabled` | Rust IX looks for a newer version. |
+| `local domain.enableExternal` | Deployments add the external hostname. Without `domain.external`, they are refused. |
+
+After you move from the npm `ix`, set each one you want off again. Rust IX stores
+`false`, under [FR-075](../spec/functional/host/FR-075-config-snapshot.md):
+
+```sh
+ix config set telemetry.enabled false
+ix config set updateCheck.enabled false
+ix config set local domain.enableExternal false
+```
+
+The npm `ix` stores `true` for each of these again if you repeat the command
+there.
 
 ## Elements migration
 
@@ -143,7 +167,7 @@ The default config root is `$XDG_CONFIG_HOME/ix` or `$HOME/.config/ix`. `IX_CONF
 
 ## Usage
 
-Run from the repository root on Linux with Node 22, pnpm 10.33.4, Rust, util-linux `script` and GNU `timeout`. Build the npm reference from an archive of the pinned commit. Point `IX_BASELINE_LAUNCHER` at that build's `apps/ix/bin/ix.js`, or use an existing build from the same commit.
+Run from the repository root on Linux with Node 22, pnpm 10.33.4, Rust, util-linux `script` and GNU `timeout`. Build the npm reference from an archive of the pinned commit. Build the Rust host with `cargo build -p ix` and point `IX_CANDIDATE` at it. The comparison checks that it accepts every baseline route and flag, that both hosts read each other's settings, and records their startup times. Point `IX_BASELINE_LAUNCHER` at that build's `apps/ix/bin/ix.js`, or use an existing build from the same commit.
 
 ```sh
 baseline_dir=$(mktemp -d)
@@ -153,12 +177,24 @@ make -C "$baseline_dir" build
 pnpm --dir "$baseline_dir" --filter @agent-ix/ix exec oclif manifest
 IX_BASELINE_NODE=$(command -v node) \
 IX_BASELINE_LAUNCHER="$baseline_dir/apps/ix/bin/ix.js" \
-IX_BUILD_PASS_ENV=IX_BASELINE_NODE,IX_BASELINE_LAUNCHER \
+IX_CANDIDATE="$PWD/target/debug/ix" \
+IX_BUILD_PASS_ENV=IX_BASELINE_NODE,IX_BASELINE_LAUNCHER,IX_CANDIDATE \
   ix-build run --ticket AGE-2335 --class point -- \
   cargo test --locked --manifest-path tests/compatibility/Cargo.toml -j 4 -- --test-threads=4
 ```
 
 The replay uses a temporary home, isolated XDG roots and the `age-file` backend. It verifies help and selected runtime paths with piped streams. A bounded pseudo-terminal run confirms the first cluster teardown prompt, submits a mismatched name to the second prompt and asserts the legacy exit `0` and absence of a `kind` call. The isolated search path contains only an inert `kind` double for that run. The checked-in age identity and blob form a public test pair generated by the pinned `ix secrets set` with a synthetic value.
+
+## Local cluster run
+
+The [kind suite](../crates/ix/tests/local_kind.rs) runs source deployment, halt,
+power and teardown of [IT-003](../spec/integration/IT-003-local-environment-lifecycle.md)
+against two disposable clusters that it creates and deletes. It needs Docker,
+`kind`, `kubectl` and Helm on `PATH`.
+
+```sh
+cargo test --locked -p ix --test local_kind -- --ignored
+```
 
 ## Examples
 
