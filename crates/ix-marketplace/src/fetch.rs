@@ -67,7 +67,7 @@ pub struct NativeFetcher<'a> {
     credentials: Option<&'a dyn CatalogCredentialLookup>,
 }
 
-impl<'a> NativeFetcher<'a> {
+impl NativeFetcher<'_> {
     /// Creates a TLS-only reader with no redirects, proxy or ambient authorization.
     #[must_use]
     pub fn new() -> Self {
@@ -99,10 +99,7 @@ impl<'a> NativeFetcher<'a> {
 
     /// Installs the host-provided private catalog credential lookup port.
     #[must_use]
-    pub fn with_credentials<'credentials>(
-        self,
-        credentials: &'credentials dyn CatalogCredentialLookup,
-    ) -> NativeFetcher<'credentials> {
+    pub fn with_credentials(self, credentials: &dyn CatalogCredentialLookup) -> NativeFetcher<'_> {
         NativeFetcher {
             https: self.https,
             credentials: Some(credentials),

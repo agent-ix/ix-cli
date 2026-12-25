@@ -3,9 +3,10 @@
 
 //! Shared confirm, text, masked and choice prompts.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, poll, read};
 use ix_trace_rs::implements;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -426,8 +427,15 @@ fn frozen(kind: PromptKind<'_>, answer: &PromptAnswer) -> String {
     }
 }
 
+#[implements("FR-082-AC-2")]
 fn terminal_key() -> io::Result<Key> {
     loop {
+        if !io::stdin().is_terminal() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if !poll(Duration::from_millis(100))? {
+            continue;
+        }
         let Event::Key(event) = read()? else {
             continue;
         };

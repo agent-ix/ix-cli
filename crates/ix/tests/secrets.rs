@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use ix_cli_kit::Outcome;
 use ix_secrets::{AgeStores, BackendMode, Declaration, LegacyId, Session, SystemKeyring};
 use ix_trace_rs::trace;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::poll::{PollFd, PollFlags, poll};
 use nix::pty::{Winsize, openpty};
 use nix::sys::termios::tcgetattr;
 use serde_json::Value;
@@ -405,6 +405,24 @@ fn catalog_commands_bind_storage_and_refuse_missing_or_changed_authority() -> io
         "[]"
     );
     let set = ["secrets", "set", reference];
+    assert!(
+        prompt(&mut fixture.isolated(&set), Some(b" \r"))?
+            .status
+            .success()
+    );
+    let invalid = failure(
+        fixture.json(&refresh).env("IX_AGE_STORE", "isolated"),
+        Outcome::Refused,
+        "catalog_credential_unavailable",
+    );
+    assert!(!invalid.to_string().contains(&origin));
+    assert_eq!(
+        listener
+            .accept()
+            .expect_err("invalid header has no request")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
     assert!(
         prompt(
             &mut fixture.isolated(&set),
