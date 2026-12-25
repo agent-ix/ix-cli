@@ -4,7 +4,8 @@
 //! Durable operator trust decisions and operation grants.
 //!
 //! A lease holds the shared lock on `authority.lock`. Every change takes it
-//! exclusively before any other lifecycle lock.
+//! exclusively before any other lifecycle lock. A lease whose lock file was lost
+//! authorizes nothing, and [`AuthorityStore::repair`] restores the file.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -17,10 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{
     ActivationId, ArtifactOrigin, ArtifactRequest, Authority, AuthorityRead, ContributionBinding,
-    LifecycleCode, LifecycleError, ReceiptId, Result, TrustId, invalid, storage,
+    LifecycleCause, LifecycleCode, LifecycleError, ReceiptId, Result, TrustId, invalid, storage,
 };
 use super::store::{
-    ensure_dir, exclusive, lifecycle_directory, open_read, owner_only, read, write,
+    create_lock, ensure_dir, highest_trust, is_current, lifecycle_directory, open_read, owner_only,
+    quiesced, read, write,
 };
 use crate::execution::OperationGrant;
 use crate::{
@@ -238,38 +240,82 @@ impl AuthorityStore {
     ///
     /// The first change creates the lock before the record. An absent record
     /// authorizes nothing and needs no lock, and a record without a lock is damaged.
-    #[implements("FR-130-AC-5", "FR-130-AC-6")]
+    #[implements("FR-130-AC-5", "FR-130-AC-6", "FR-130-AC-7")]
     fn lease(&self) -> Result<AuthorityLease> {
         if !exists(&self.record())? {
             return Ok(AuthorityLease {
                 record: AuthorityRecord::empty(&self.root),
-                _guard: None,
+                lock: None,
             });
         }
-        let guard = open_read(&self.lock()).map_err(|error| match error.kind() {
-            ErrorKind::NotFound | ErrorKind::InvalidData => invalid(),
-            _ => storage(),
-        })?;
+        let guard = self.open_lock()?;
         guard.lock_shared().map_err(|_| storage())?;
         Ok(AuthorityLease {
             record: self.load()?,
-            _guard: Some(guard),
+            lock: Some((guard, self.lock())),
         })
     }
 
-    #[implements("FR-130-AC-5", "FR-130-AC-6")]
+    /// Creates the lock if it is still missing, and returns whether it was.
+    ///
+    /// A new lock does not exclude a lease that holds a lost one, so no operation
+    /// may be about to start when the new lock appears.
+    #[implements("FR-130-AC-8")]
+    fn create_lock(&self) -> Result<bool> {
+        quiesced(&self.directory, || {
+            let missing = !exists(&self.lock())?;
+            if missing {
+                create_lock(&self.lock())?;
+            }
+            Ok(missing)
+        })
+    }
+
+    /// Opens the lock that must exist beside a record.
+    fn open_lock(&self) -> Result<File> {
+        open_read(&self.lock()).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => lock_missing(),
+            ErrorKind::InvalidData => invalid(),
+            _ => storage(),
+        })
+    }
+
+    #[implements("FR-130-AC-5", "FR-130-AC-6", "FR-130-AC-7", "FR-130-AC-9")]
     fn change<T>(&self, edit: impl FnOnce(&mut AuthorityRecord) -> Result<T>) -> Result<T> {
         ensure_dir(&self.directory)?;
-        // A new lock would not exclude a lease that still holds the missing one.
-        if exists(&self.record())? && !exists(&self.lock())? {
-            return Err(invalid());
+        if !exists(&self.record())? && !exists(&self.lock())? {
+            self.create_lock()?;
         }
-        let _guard = exclusive(&self.lock())?;
+        let guard = self.open_lock()?;
+        guard.lock().map_err(|_| storage())?;
+        if !is_current(&guard, &self.lock())? {
+            return Err(lock_missing());
+        }
         let mut record = self.load()?;
+        if !exists(&self.record())? {
+            // A lost record forgot its serial, but retained activations still name its IDs.
+            record.serial = highest_trust(&self.directory)?.0;
+        }
         let result = edit(&mut record)?;
         record.validate(&self.root)?;
         write(&self.record(), &record)?;
         Ok(result)
+    }
+
+    /// Restores the lock file of a valid record and returns whether it was missing.
+    ///
+    /// Waits for every publication and operation start in progress. A lease from
+    /// before the loss authorizes nothing afterwards.
+    ///
+    /// # Errors
+    /// Returns a typed failure without creating a lock if the record is invalid.
+    #[implements("FR-130-AC-7", "FR-130-AC-8")]
+    pub fn repair(&self) -> Result<bool> {
+        if !exists(&self.record())? || exists(&self.lock())? {
+            return Ok(false);
+        }
+        self.load()?;
+        self.create_lock()
     }
 
     /// Returns every recorded decision.
@@ -375,7 +421,21 @@ fn exists(path: &Path) -> Result<bool> {
 
 struct AuthorityLease {
     record: AuthorityRecord,
-    _guard: Option<File>,
+    /// The held lock and its path, or `None` without a record.
+    lock: Option<(File, PathBuf)>,
+}
+
+impl AuthorityLease {
+    /// Refuses a lease whose lock no longer excludes a change.
+    ///
+    /// The caller holds a scope gate, which repair of the lock waits for.
+    #[implements("FR-130-AC-8")]
+    fn confirm(&self) -> Result<()> {
+        match &self.lock {
+            Some((guard, path)) if !is_current(guard, path)? => Err(lock_missing()),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Authority for AuthorityStore {
@@ -386,6 +446,7 @@ impl Authority for AuthorityStore {
 
 impl AuthorityRead for AuthorityLease {
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId> {
+        self.confirm()?;
         if request.scope.state_root() != self.record.root {
             return Err(untrusted());
         }
@@ -399,6 +460,7 @@ impl AuthorityRead for AuthorityLease {
         command: &[String],
         operation: &Operation,
     ) -> Result<OperationGrant> {
+        self.confirm()?;
         self.record
             .grants
             .iter()
@@ -425,6 +487,14 @@ impl AuthorityRead for AuthorityLease {
             })
             .ok_or_else(ungranted)
     }
+}
+
+fn lock_missing() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::StateInvalid,
+        "The lock file of the module authority record is missing.",
+    )
+    .with_cause(LifecycleCause::AuthorityLockMissing)
 }
 
 fn untrusted() -> LifecycleError {

@@ -242,11 +242,16 @@ impl HostError {
                         )
                     },
                 );
-                let remedy = matches!(
-                    error.code(),
-                    LifecycleCode::PublicationUncertain | LifecycleCode::RetirementUnconfirmed
-                )
-                .then_some("Run ix modules repair for the affected scope.");
+                let remedy = match (error.code(), error.cause()) {
+                    (_, Some(LifecycleCause::AuthorityLockMissing)) => {
+                        Some("Run ix modules repair to restore the lock.")
+                    }
+                    (
+                        LifecycleCode::PublicationUncertain | LifecycleCode::RetirementUnconfirmed,
+                        _,
+                    ) => Some("Run ix modules repair for the affected scope."),
+                    _ => None,
+                };
                 return write(Record::error(error.code().as_str(), &message).with_fields(
                     DiagnosticFields {
                         subject: Some("modules"),

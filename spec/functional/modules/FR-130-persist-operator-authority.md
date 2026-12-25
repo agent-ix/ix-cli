@@ -62,7 +62,7 @@ no change.
 | A damaged record | The operator removes the record, which withdraws every decision, and approves each artifact and grant again. |
 
 A lease taken before the loss still holds the missing lock, so a new lock
-does not exclude it. When repairing, the marketplace shall hold the root
+does not exclude it. When creating a lock file, the marketplace shall hold the root
 publication guard and the exclusive publication gate of every scope in the
 state root until the new lock is durable. This waits for every publication
 and operation start in progress. A lease shall authorize nothing if its lock

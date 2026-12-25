@@ -3,7 +3,10 @@
 
 //! Resolution and lockfile tests through marketplace registrations and real local catalog files.
 
-#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used)]
+
+#[path = "resolution/properties.rs"]
+mod properties;
 
 use std::fs;
 use std::path::PathBuf;

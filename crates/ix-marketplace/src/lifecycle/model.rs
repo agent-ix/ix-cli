@@ -101,6 +101,8 @@ pub enum LifecycleCause {
     DependencyInactive,
     /// Admitted declarations differ from the exact lock or retained manifest.
     LockMismatch,
+    /// The authority record has no lock file, so no change can exclude a lease.
+    AuthorityLockMissing,
     /// The manifest declares another version than the resolved identity.
     VersionMismatch,
     /// Canonical module admission refused the manifest.
@@ -117,6 +119,7 @@ impl LifecycleCause {
             Self::ModuleConflict => "module_conflict",
             Self::DependencyInactive => "dependency_inactive",
             Self::LockMismatch => "lock_mismatch",
+            Self::AuthorityLockMissing => "authority_lock_missing",
             Self::VersionMismatch => "version_mismatch",
             Self::Manifest(code) => code.as_str(),
         }
