@@ -41,7 +41,9 @@ and contribution member references use qualified identities. Source restrictions
 from roots, dependencies and pins must agree in a single resolution.
 
 Select one release per qualified module. The resolver shall search module
-identities in canonical order, trying candidate versions by descending SemVer
+identities with a unique source in canonical order, deferring identities
+listed by multiple sources while another choice can introduce an explicit
+source restriction. It tries candidate versions by descending SemVer
 precedence and by ascending build metadata when precedence ties. Every chosen
 release shall satisfy the target platform, all incoming version requirements,
 and any pin, including its exact digest. A bundle or profile binds each named
