@@ -13,7 +13,7 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_config::{
     CORE, ConfigError, ConfigRoots, ConfigSnapshot, ConfigStore, FileState, LOCAL, Namespace,
-    Origin,
+    Origin, UPDATE,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow};
@@ -21,7 +21,7 @@ use ix_ui::{Completion, FrameStatus, ListingRow};
 use crate::diagnostics::{HostError, configuration_record};
 use crate::dispatch::{InvocationOutput, write_output};
 
-const NAMESPACES: [Namespace; 2] = [CORE, LOCAL];
+const NAMESPACES: [Namespace; 3] = [CORE, LOCAL, UPDATE];
 
 /// Resolve shared IX roots only for routes that consume them.
 pub(crate) fn invocation_roots(args: &ArgMatches) -> Result<ConfigRoots, HostError> {
@@ -40,7 +40,7 @@ pub(crate) fn invocation_roots(args: &ArgMatches) -> Result<ConfigRoots, HostErr
     .map_err(HostError::from)
 }
 
-fn process_env(name: &str) -> Option<OsString> {
+pub(crate) fn process_env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
@@ -320,7 +320,7 @@ fn print_collection(
     write_output(output.stdout, report.as_bytes())
 }
 
-fn print_listing(
+pub(crate) fn print_listing(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     title: &str,
     status: FrameStatus,

@@ -3,6 +3,7 @@
 
 //! Dispatch parsed routes and preserve executable provider outcomes (FR-047).
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -15,7 +16,7 @@ use ix_cli_kit::streams::write_result;
 use ix_marketplace::execution::{ModuleRegistry, Supervision};
 use ix_trace_rs::implements;
 use ix_ui::{Renderer, TerminalSession};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::LONG_VERSION;
 use crate::diagnostics::HostError;
@@ -38,6 +39,14 @@ pub(crate) trait Providers {
         _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
         Err(HostError::BuiltinUnavailable(route.0.join(" ")))
+    }
+
+    /// Follow a successful built-in command without changing its result.
+    fn completed(
+        &self,
+        _args: &ArgMatches,
+        _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
     }
 
     /// Read one snapshot of the active installation set.
@@ -70,6 +79,8 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["update"] => crate::update::run(args, output),
+            ["doctor"] => crate::doctor::run(args, output),
             ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
                 crate::lifecycle::run(&route.0, args, output)
             }
@@ -79,6 +90,14 @@ impl Providers for BaseDistribution {
                 marketplace::Invocation::bind(selected, args)?.run(output)
             }
         }
+    }
+
+    fn completed(
+        &self,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+        crate::update::automatic(args, output);
     }
 }
 
@@ -122,7 +141,6 @@ enum Operation<'a> {
     Help(Box<Command>),
     Version(VersionFormat),
     Completion(Shell),
-    Update(UpdateMode),
     Builtin(BuiltinInvocation<'a>),
     Module {
         invocation: ModuleInvocation<'a>,
@@ -195,12 +213,6 @@ fn route_token<'a>(args: &mut impl Iterator<Item = &'a OsString>) -> Option<&'a 
     None
 }
 
-#[derive(Clone, Copy)]
-enum UpdateMode {
-    Check,
-    Install,
-}
-
 /// A canonical path in the native registry, with aliases resolved.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct BuiltinRoute<'a>(Vec<&'a str>);
@@ -231,9 +243,13 @@ pub(crate) fn run<'modules>(
         }
         Operation::Version(format) => version(format, output.stdout),
         Operation::Completion(shell) => completion(shell, modules(), output.stdout),
-        Operation::Update(mode) => update(mode, output.stdout),
         Operation::Builtin(invocation) => {
-            providers.builtin(invocation.route, invocation.args, output)
+            let followed = !matches!(invocation.route.0.as_slice(), ["update" | "doctor"]);
+            let exit = providers.builtin(invocation.route, invocation.args, output)?;
+            if followed && exit == ExitCode::SUCCESS {
+                providers.completed(invocation.args, output);
+            }
+            Ok(exit)
         }
         Operation::Module {
             invocation,
@@ -284,11 +300,6 @@ pub(crate) fn select<'a>(
             HostError::InvalidInvocation("A completion shell is required."),
         )?),
         ["update"] if parsed.contains_id("registry") => return Err(HostError::UnsupportedRegistry),
-        ["update"] => Operation::Update(if parsed.get_flag("check") {
-            UpdateMode::Check
-        } else {
-            UpdateMode::Install
-        }),
         _ if definition.has_subcommands() && path.as_slice() != ["modules"] => {
             Operation::Help(Box::new(definition.clone()))
         }
@@ -342,19 +353,23 @@ fn canonical_route(path: Vec<&str>) -> BuiltinRoute<'_> {
     BuiltinRoute(path)
 }
 
-#[derive(Serialize)]
-struct VersionReport {
-    version: &'static str,
-    revision: &'static str,
-    source_state: &'static str,
+/// The `version --json` result.
+///
+/// A host also reads this report from the binary that replaces it, so a later
+/// release may add members.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct VersionReport {
+    pub(crate) version: Cow<'static, str>,
+    pub(crate) revision: Cow<'static, str>,
+    pub(crate) source_state: Cow<'static, str>,
 }
 
 fn version(format: VersionFormat, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
     if matches!(format, VersionFormat::Json) {
         let version = VersionReport {
-            version: env!("CARGO_PKG_VERSION"),
-            revision: env!("IX_SOURCE_REVISION"),
-            source_state: env!("IX_SOURCE_STATE"),
+            version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
+            revision: Cow::Borrowed(env!("IX_SOURCE_REVISION")),
+            source_state: Cow::Borrowed(env!("IX_SOURCE_STATE")),
         };
         let output = ix_cli_kit::json::encode_canonical(&version, false)
             .map_err(HostError::OutputEncoding)?;
@@ -372,19 +387,6 @@ fn completion(
     let mut definition = modules::inert(modules::extend(routes::command(), modules));
     clap_complete::generate(shell, &mut definition, "ix", &mut output);
     write_output(stdout, &output)
-}
-
-fn update(mode: UpdateMode, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
-    let action = match mode {
-        UpdateMode::Check => "check for a newer Rust IX release",
-        UpdateMode::Install => "update Rust IX",
-    };
-    result_line(
-        stdout,
-        &format!(
-            "To {action}, visit https://github.com/agent-ix/ix-cli/releases or use your installation manager."
-        ),
-    )
 }
 
 pub(crate) fn result_line(stdout: &mut impl Write, message: &str) -> Result<ExitCode, HostError> {
