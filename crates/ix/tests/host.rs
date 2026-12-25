@@ -55,10 +55,7 @@ fn unavailable_init_and_unconfirmed_down_refuse_before_provider_dispatch()
     let root = tempfile::tempdir()?;
     let config = root.path().join("sentinel-kubeconfig");
     std::fs::write(&config, b"do not touch this fixture")?;
-    for args in [
-        &["local", "init", "--reconfigure-credentials"][..],
-        &["local", "cluster", "down"],
-    ] {
+    for args in [&["local", "init"][..], &["local", "cluster", "down"]] {
         let output = Command::new(BIN)
             .env_clear()
             .arg("--diagnostics-format=json")
@@ -68,8 +65,7 @@ fn unavailable_init_and_unconfirmed_down_refuse_before_provider_dispatch()
             .env("HOME", root.path())
             .env("KUBECONFIG", &config)
             .env("PATH", root.path().join("no-provider-in-this-path"))
-            .env("IX_SECRETS_BACKEND", "age-file")
-            .env("IX_AGE_STORE", "isolated")
+            .env("IX_GHCR_TOKEN", "fixture-registry-credential")
             .output()?;
         diagnostic(&output, 1, "cluster_unavailable");
         assert_eq!(std::fs::read(&config)?, b"do not touch this fixture");

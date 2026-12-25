@@ -161,6 +161,21 @@ fn native_init_refuses_shared_age_before_prompt_or_provider_dispatch() {
         assert!(!fixture.root.join("secrets.d/local.age").exists());
         assert!(!fixture.root.join(".cache/ix/cluster-locks").exists());
     }
+    let writable = fixture
+        .isolated(&["local", "init", "--reconfigure-credentials"])
+        .env("HOME", &fixture.root)
+        .env("PATH", fixture.root.join("no-providers"))
+        .arg("--diagnostics-format=json")
+        .output()
+        .expect("preflight with an isolated backend");
+    assert_eq!(writable.status.code(), Some(1));
+    assert_eq!(writable.stdout, b"");
+    let report: Value = serde_json::from_slice(&writable.stderr).expect("one diagnostic");
+    assert_eq!(
+        report.get("kind").and_then(Value::as_str),
+        Some("cluster_unavailable")
+    );
+    assert!(!fixture.root.join(ISOLATED).exists());
 }
 
 #[test]
