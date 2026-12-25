@@ -74,6 +74,13 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
         read_until(&mut master, &mut transcript, "Fixture complete.")?;
         let status = child.0.wait()?;
         assert!(status.success(), "{mode} child status: {status}");
+        assert_restored_mode(&before, &tcgetattr(&slave)?, mode);
+        drop(slave);
+        match master.read_to_end(&mut transcript) {
+            Ok(_) => {}
+            Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => {}
+            Err(error) => return Err(error),
+        }
         let captured = String::from_utf8_lossy(&transcript);
         assert!(captured.contains(ending), "{mode}: {captured:?}");
         assert!(!captured.contains("private-fixture"));
@@ -83,7 +90,10 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
             assert!(captured.contains("\x1b[?25h"));
         }
         assert_eq!(captured.matches("Fixture complete.").count(), 1);
-        assert!(!captured.contains("The command arguments are invalid."));
+        assert_eq!(
+            captured.matches("Could not write the IX result.").count(),
+            usize::from(mode == "output-error"),
+        );
         if !matches!(mode, "output-error" | "interrupt") {
             assert_eq!(captured.matches("latest phase").count(), 1, "{captured}");
             assert!(captured.find(ending) < captured.find("latest phase"));
@@ -104,7 +114,6 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
             !matches!(mode, "interrupt" | "output-error"),
         );
         assert!(!stdout.contains(&0x1b));
-        assert_restored_mode(&before, &tcgetattr(&slave)?, mode);
     }
     Ok(())
 }
@@ -306,20 +315,18 @@ impl Providers for ProgressFixture<'_> {
             _ => return Err(HostError::InvalidInvocation("Unexpected prompt answer.")),
         }
         if mode == "interrupt" {
-            progress
-                .finish(PhaseSnapshot {
-                    status: FrameStatus::Failed,
-                    rows: &[],
-                    completion: Some(Completion::Diagnostic(Record::error(
-                        "fixture",
-                        "1 service failed. Fixture complete.",
-                    ))),
-                    ..latest
+            let error = HostError::InvalidInvocation("1 service failed. Fixture complete.");
+            error
+                .with_record(|record| {
+                    progress.finish(PhaseSnapshot {
+                        status: FrameStatus::Failed,
+                        rows: &[],
+                        completion: Some(Completion::Diagnostic(record)),
+                        ..latest
+                    })
                 })
                 .map_err(HostError::OutputWrite)?;
-            return Err(HostError::InvalidInvocation(
-                "The command arguments are invalid.",
-            ));
+            return Err(error);
         }
         if matches!(mode, "pipe" | "machine") {
             progress.update(latest).map_err(HostError::OutputWrite)?;

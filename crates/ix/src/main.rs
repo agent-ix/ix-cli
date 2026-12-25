@@ -127,7 +127,7 @@ fn execute(
     match result {
         Ok(exit) => exit,
         Err(error) => {
-            if !output.terminal.error_reported() && error.write(output.terminal).is_err() {
+            if error.write(output.terminal).is_err() {
                 return Outcome::Internal.into();
             }
             error.exit_code()

@@ -3,7 +3,7 @@
 
 //! Terminal phase snapshots, piped progress, and ingress results.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
@@ -13,9 +13,9 @@ use ix_trace_rs::implements;
 use url::Url;
 
 use crate::layout::{cells, hanging, line, safe};
-use crate::session::write_diagnostic;
+use crate::session::{final_error_key, write_diagnostic};
 use crate::theme::Style;
-use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Renderer, Severity};
+use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Renderer};
 
 /// The current phase state supplied by a controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -328,7 +328,7 @@ pub struct ProgressSession<'a, W: Write> {
     output: ProgressOutput<'a, W>,
     input_terminal: bool,
     format: DiagnosticsFormat,
-    error_reported: Option<&'a mut bool>,
+    final_errors: Option<&'a mut HashSet<String>>,
 }
 
 impl<'a, W: Write> ProgressSession<'a, W> {
@@ -349,7 +349,7 @@ impl<'a, W: Write> ProgressSession<'a, W> {
             output,
             input_terminal: false,
             format: DiagnosticsFormat::Human,
-            error_reported: None,
+            final_errors: None,
         }
     }
 
@@ -357,11 +357,11 @@ impl<'a, W: Write> ProgressSession<'a, W> {
         mut self,
         input_terminal: bool,
         format: DiagnosticsFormat,
-        error_reported: &'a mut bool,
+        final_errors: &'a mut HashSet<String>,
     ) -> Self {
         self.input_terminal = input_terminal;
         self.format = format;
-        self.error_reported = Some(error_reported);
+        self.final_errors = Some(final_errors);
         self
     }
 
@@ -418,7 +418,18 @@ impl<'a, W: Write> ProgressSession<'a, W> {
     ///
     /// Returns a diagnostic-writer I/O error.
     #[implements("FR-048-AC-11")]
-    pub fn finish(mut self, snapshot: PhaseSnapshot<'_>) -> io::Result<()> {
+    pub fn finish(mut self, mut snapshot: PhaseSnapshot<'_>) -> io::Result<()> {
+        let key = match snapshot.completion {
+            Some(Completion::Diagnostic(record)) if self.final_errors.is_some() => {
+                final_error_key(record)
+            }
+            _ => None,
+        };
+        if let (Some(reported), Some(key)) = (&self.final_errors, &key)
+            && reported.contains(key)
+        {
+            snapshot.completion = None;
+        }
         self.update(snapshot)?;
         match self.output {
             ProgressOutput::Terminal(frame) => frame.finish(),
@@ -429,10 +440,8 @@ impl<'a, W: Write> ProgressSession<'a, W> {
                 writer.flush()
             }
         }?;
-        if let Some(reported) = self.error_reported
-            && matches!(snapshot.completion, Some(Completion::Diagnostic(record)) if record.severity == Severity::Error)
-        {
-            *reported = true;
+        if let (Some(reported), Some(key)) = (self.final_errors, key) {
+            reported.insert(key);
         }
         Ok(())
     }

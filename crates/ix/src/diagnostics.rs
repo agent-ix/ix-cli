@@ -117,6 +117,10 @@ impl HostError {
 
     #[implements("FR-047-AC-5", "FR-048-AC-6")]
     pub(crate) fn write(&self, terminal: &mut TerminalSession<'_, impl Write>) -> io::Result<()> {
+        self.with_record(|record| terminal.final_diagnostic(record))
+    }
+
+    pub(crate) fn with_record<T>(&self, write: impl FnOnce(Record<'_>) -> T) -> T {
         let fields = match self {
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),
@@ -152,9 +156,7 @@ impl HostError {
             },
             _ => DiagnosticFields::default(),
         };
-        terminal.final_diagnostic(
-            Record::error(self.code().as_str(), &self.to_string()).with_fields(fields),
-        )
+        write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
     }
 }
 

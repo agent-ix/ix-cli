@@ -9,11 +9,13 @@
 use std::io::{self, Write};
 use std::time::Duration;
 
+use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::trace;
 use ix_ui::{
     Alignment, Background, Capabilities, Choice, Column, Completion, DiagnosticFields, FrameStatus,
     HelpPage, HelpSection, Key, ListingRow, NamedEntry, PhaseRow, PhaseSnapshot, PhaseState,
-    ProgressLog, ProgressSession, Prompt, PromptAnswer, PromptKind, Record, Renderer, Table, Theme,
+    ProgressLog, ProgressSession, Prompt, PromptAnswer, PromptKind, Record, Renderer, Table,
+    TerminalSession, Theme,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -459,6 +461,38 @@ fn plain_progress_emits_each_transition_once() -> io::Result<()> {
         sink,
         b"[T+1.2s] auth: install running\n[T+1.2s] auth: install done\n"
     );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-048-AC-12")]
+fn final_errors_compare_typed_records_across_progress_and_direct_reports() -> io::Result<()> {
+    let first = Record::error("fixture", "Service unavailable.").with_fields(DiagnosticFields {
+        subject: Some("first-service"),
+        ..DiagnosticFields::default()
+    });
+    let second = first.with_fields(DiagnosticFields {
+        subject: Some("second-service"),
+        ..first.fields
+    });
+    let mut sink = Vec::new();
+    let mut session = TerminalSession::new(&mut sink, plain(80), DiagnosticsFormat::Json, false);
+    let finish = PhaseSnapshot {
+        title: "ix up",
+        status: FrameStatus::Failed,
+        preflight: &[],
+        rows: &[],
+        elapsed: Duration::ZERO,
+        completion: Some(Completion::Diagnostic(first)),
+    };
+    session.progress().finish(finish)?;
+    session.final_diagnostic(first)?;
+    session.final_diagnostic(second)?;
+    session.progress().finish(finish)?;
+    let text = String::from_utf8(sink).map_err(io::Error::other)?;
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.matches("\"subject\":\"first-service\"").count(), 1);
+    assert_eq!(text.matches("\"subject\":\"second-service\"").count(), 1);
     Ok(())
 }
 

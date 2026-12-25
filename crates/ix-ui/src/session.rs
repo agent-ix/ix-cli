@@ -3,6 +3,7 @@
 
 //! Invocation-scoped ownership of the diagnostic writer.
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 
 use ix_cli_kit::streams::{ColorDecision, Diagnostics, DiagnosticsFormat};
@@ -19,7 +20,7 @@ pub struct TerminalSession<'a, W: Write> {
     renderer: Renderer,
     format: DiagnosticsFormat,
     input_terminal: bool,
-    error_reported: bool,
+    final_errors: HashSet<String>,
 }
 
 impl<'a, W: Write> TerminalSession<'a, W> {
@@ -42,7 +43,7 @@ impl<'a, W: Write> TerminalSession<'a, W> {
             renderer,
             format,
             input_terminal,
-            error_reported: false,
+            final_errors: HashSet::new(),
         }
     }
 
@@ -64,22 +65,25 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         write_diagnostic(self.writer, self.renderer, self.format, record)
     }
 
-    /// Write the handler's final diagnostic and record delivery of an error.
+    /// Write a final diagnostic, skipping errors already delivered in this session.
     ///
     /// # Errors
     ///
     /// Returns the caller's writer error or a serialization error.
     #[implements("FR-048-AC-12")]
     pub fn final_diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
+        let key = final_error_key(record);
+        if key
+            .as_ref()
+            .is_some_and(|key| self.final_errors.contains(key))
+        {
+            return Ok(());
+        }
         self.diagnostic(record)?;
-        self.error_reported |= record.severity == Severity::Error;
+        if let Some(key) = key {
+            self.final_errors.insert(key);
+        }
         Ok(())
-    }
-
-    /// Whether the handler has already rendered the invocation's final error.
-    #[must_use]
-    pub const fn error_reported(&self) -> bool {
-        self.error_reported
     }
 
     /// Borrow the diagnostic writer for one progress presentation.
@@ -89,7 +93,7 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         ProgressSession::new(self.renderer, self.writer).with_session_policy(
             self.input_terminal,
             self.format,
-            &mut self.error_reported,
+            &mut self.final_errors,
         )
     }
 
@@ -103,6 +107,14 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         self.renderer
             .terminal_prompt(self.writer, self.input_terminal, prompt)
     }
+}
+
+pub(crate) fn final_error_key(record: Record<'_>) -> Option<String> {
+    // The kit encoding includes the typed fields even on a human output surface.
+    if record.severity == Severity::Error {
+        return record.render_json().ok();
+    }
+    None
 }
 
 pub(crate) fn write_diagnostic(
