@@ -7,6 +7,7 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::rc::Rc;
 
 use ix_discovery::{
     ActivatedServerProvider, ActiveServer, Chart, ChartCache, ChartPin, ChartRepository,
@@ -157,16 +158,16 @@ fn refresh_changes_are_keyed_by_complete_repository_and_digest() {
     );
     assert_eq!(changes.len(), 2);
     let mut changes = changes.into_iter();
-    let changed = changes.next().unwrap();
-    assert_eq!(changed.current, updated);
-    assert_eq!(changed.previous, Some(repository_b.pin));
+    let update = changes.next().unwrap();
+    assert_eq!(update.current, updated);
+    assert_eq!(update.previous, Some(repository_b.pin));
     let new = changes.next().unwrap();
     assert_eq!(new.current, added);
     assert_eq!(new.previous, None);
 }
 
 struct CatalogFixture {
-    reads: Cell<usize>,
+    reads: Rc<Cell<usize>>,
 }
 impl CatalogFetcher for CatalogFixture {
     fn fetch(&self, _source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
@@ -175,7 +176,10 @@ impl CatalogFetcher for CatalogFixture {
     }
 }
 
-fn namespace_fixture(directory: &std::path::Path, names: &[&str]) -> Marketplace<CatalogFixture> {
+fn marketplace_fixture(
+    directory: &std::path::Path,
+    names: &[&str],
+) -> (Marketplace<CatalogFixture>, Rc<Cell<usize>>) {
     let sources = names.iter().map(|id| {
         CatalogSource::new(
             CatalogSourceId::try_new(id).unwrap(),
@@ -185,21 +189,23 @@ fn namespace_fixture(directory: &std::path::Path, names: &[&str]) -> Marketplace
             },
         )
     });
-    Marketplace::try_new(
+    let reads = Rc::new(Cell::new(0));
+    let marketplace = Marketplace::try_new(
         sources,
         CatalogCache::new(directory),
         CatalogFixture {
-            reads: Cell::new(0),
+            reads: reads.clone(),
         },
     )
-    .unwrap()
+    .unwrap();
+    (marketplace, reads)
 }
 
 #[test]
 #[trace("FR-092-AC-1")]
 fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_origin() {
     let directory = tempdir().unwrap();
-    let marketplace = namespace_fixture(directory.path(), &["secondary", "primary"]);
+    let (marketplace, reads) = marketplace_fixture(directory.path(), &["secondary", "primary"]);
     let request = SearchRequest {
         query: Some("server"),
         source: None,
@@ -207,7 +213,8 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
         now: 30,
     };
     let cold = marketplace.search_servers(request).unwrap();
-    assert!(cold.offers.is_empty());
+    assert_eq!(cold.offers.as_slice(), &[]);
+    assert_eq!(reads.get(), 0);
     assert_eq!(cold.failures.len(), 2);
     assert!(
         cold.failures
@@ -222,6 +229,7 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
         })
         .unwrap();
     assert!(fresh.failures.is_empty());
+    assert_eq!(reads.get(), 2);
     let offers = fresh
         .offers
         .iter()
@@ -282,6 +290,7 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
         .collect::<Vec<_>>();
     assert_eq!(cached.offers, expected);
     assert!(cached.failures.is_empty());
+    assert_eq!(reads.get(), 2);
 }
 
 #[derive(Clone)]
@@ -290,6 +299,36 @@ struct ServerFixture {
     artifact: ArtifactIdentity,
     offer: ServerOffer,
     refusal: Option<DiscoveryErrorCode>,
+}
+
+impl ServerFixture {
+    fn new(directory: &std::path::Path) -> Self {
+        let (marketplace, _) = marketplace_fixture(directory, &["primary"]);
+        let offer = marketplace
+            .search_servers(SearchRequest {
+                query: None,
+                source: None,
+                mode: SearchMode::CacheFirst,
+                now: 0,
+            })
+            .unwrap()
+            .offers
+            .into_iter()
+            .next()
+            .unwrap();
+        Self {
+            scope: InstallScope::user(directory).unwrap(),
+            artifact: ArtifactIdentity {
+                source: offer.source.clone(),
+                module: offer.contribution.module.clone(),
+                version: offer.version.clone(),
+                platform: TargetPlatform::try_new("linux/x86_64").unwrap(),
+                digest: ArtifactDigest::try_new(OLD).unwrap(),
+            },
+            offer,
+            refusal: None,
+        }
+    }
 }
 
 impl ActivatedServerProvider for ServerFixture {
@@ -314,59 +353,81 @@ impl ActivatedServerProvider for ServerFixture {
 }
 
 #[test]
-#[trace("FR-092-AC-2", "FR-092-AC-3")]
-fn active_server_handoff_matches_exact_offer_and_qualified_selection() {
+#[trace("FR-092-AC-2")]
+fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
     let directory = tempdir().unwrap();
-    let marketplace = namespace_fixture(directory.path(), &["primary"]);
-    let offer = marketplace
-        .search_servers(SearchRequest {
-            query: None,
-            source: None,
-            mode: SearchMode::CacheFirst,
-            now: 0,
-        })
-        .unwrap()
-        .offers
-        .into_iter()
-        .next()
-        .unwrap();
-    let scope = InstallScope::user(directory.path()).unwrap();
-    let artifact = ArtifactIdentity {
-        source: offer.source.clone(),
-        module: offer.contribution.module.clone(),
-        version: offer.version.clone(),
-        platform: TargetPlatform::try_new("linux/x86_64").unwrap(),
-        digest: ArtifactDigest::try_new(OLD).unwrap(),
-    };
-    let provider = ServerFixture {
-        scope: scope.clone(),
-        artifact: artifact.clone(),
-        offer: offer.clone(),
-        refusal: None,
-    };
-    let server = pin_active_server(&provider, &scope, &offer).unwrap();
+    let provider = ServerFixture::new(directory.path());
+    let server = pin_active_server(&provider, &provider.scope, &provider.offer).unwrap();
     assert_eq!(server.lease(), &17);
     assert_eq!(
         server.deployable().origin,
         DeployableOrigin::Marketplace {
-            artifact,
-            contribution: offer.contribution.clone(),
-            scope: scope.clone(),
+            artifact: provider.artifact.clone(),
+            contribution: provider.offer.contribution.clone(),
+            scope: provider.scope.clone(),
         }
     );
 
     let org = GhcrOrganization::try_new("fixture").unwrap();
+    assert_eq!(
+        server.deployable().metadata,
+        chart(&org, "alpha/server", OLD).metadata
+    );
+    let check_refusal = |candidate: &ServerFixture, code| {
+        let Err(error) = pin_active_server(candidate, &provider.scope, &provider.offer) else {
+            unreachable!("mismatching activation returned a lease");
+        };
+        assert_eq!(error.code(), code);
+    };
+    for code in [
+        DiscoveryErrorCode::Inactive,
+        DiscoveryErrorCode::ActivationMismatch,
+    ] {
+        check_refusal(
+            &ServerFixture {
+                refusal: Some(code),
+                ..provider.clone()
+            },
+            code,
+        );
+    }
+    let wrong_scope = InstallScope::project(directory.path(), directory.path()).unwrap();
+    check_refusal(
+        &ServerFixture {
+            scope: wrong_scope,
+            ..provider.clone()
+        },
+        DiscoveryErrorCode::ActivationMismatch,
+    );
+    let mut wrong_version = provider.clone();
+    wrong_version.artifact.version.major += 1;
+    check_refusal(&wrong_version, DiscoveryErrorCode::ActivationMismatch);
+    let mut wrong_source = provider.clone();
+    wrong_source.artifact.source = CatalogSourceId::try_new("another").unwrap();
+    check_refusal(&wrong_source, DiscoveryErrorCode::ActivationMismatch);
+    let mut wrong_contribution = provider.clone();
+    wrong_contribution.offer.contribution.key.name =
+        ix_marketplace::ContributionName::try_new("another").unwrap();
+    check_refusal(&wrong_contribution, DiscoveryErrorCode::ActivationMismatch);
+}
+
+#[test]
+#[trace("FR-092-AC-3")]
+fn qualified_selection_distinguishes_same_named_charts_and_marketplace_servers() {
+    let directory = tempdir().unwrap();
+    let provider = ServerFixture::new(directory.path());
+    let server = pin_active_server(&provider, &provider.scope, &provider.offer).unwrap();
+    let org = GhcrOrganization::try_new("fixture").unwrap();
     let chart_a = Deployable::from(chart(&org, "alpha/server", OLD));
     let chart_b = Deployable::from(chart(&org, "beta/server", OLD));
-    assert_eq!(server.deployable().metadata, chart_a.metadata);
     let mut entries = vec![
         chart_a.clone(),
         server.deployable().clone(),
         chart_b.clone(),
     ];
     let qualified = ProviderIdentity::Marketplace {
-        source: offer.source.clone(),
-        contribution: offer.contribution.clone(),
+        source: provider.offer.source.clone(),
+        contribution: provider.offer.contribution.clone(),
     };
     for reverse in [false, true] {
         if reverse {
@@ -399,36 +460,4 @@ fn active_server_handoff_matches_exact_offer_and_qualified_selection() {
             );
         }
     }
-    let check_refusal = |provider: &ServerFixture, code| {
-        let Err(error) = pin_active_server(provider, &scope, &offer) else {
-            unreachable!("mismatching activation returned a lease");
-        };
-        assert_eq!(error.code(), code);
-    };
-    for code in [
-        DiscoveryErrorCode::Inactive,
-        DiscoveryErrorCode::ActivationMismatch,
-    ] {
-        check_refusal(
-            &ServerFixture {
-                refusal: Some(code),
-                ..provider.clone()
-            },
-            code,
-        );
-    }
-    let wrong_scope = InstallScope::project(directory.path(), directory.path()).unwrap();
-    check_refusal(
-        &ServerFixture {
-            scope: wrong_scope,
-            ..provider.clone()
-        },
-        DiscoveryErrorCode::ActivationMismatch,
-    );
-    let mut wrong_version = provider.clone();
-    wrong_version.artifact.version.major += 1;
-    check_refusal(&wrong_version, DiscoveryErrorCode::ActivationMismatch);
-    let mut wrong_source = provider;
-    wrong_source.artifact.source = CatalogSourceId::try_new("another").unwrap();
-    check_refusal(&wrong_source, DiscoveryErrorCode::ActivationMismatch);
 }

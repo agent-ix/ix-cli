@@ -26,7 +26,12 @@ use crate::{
     DiscoveryErrorCode, GhcrOrganization, Namespace,
 };
 
-const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const MANIFESTS: &str = concat!(
+    "application/vnd.oci.image.manifest.v1+json, ",
+    "application/vnd.oci.image.index.v1+json, ",
+    "application/vnd.docker.distribution.manifest.v2+json, ",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+);
 const HELM_CONFIG: &str = "application/vnd.cncf.helm.config.v1+json";
 const GH_API: &str = "application/vnd.github+json";
 const MAX_CREDENTIAL_BYTES: usize = 4_096;
@@ -234,7 +239,7 @@ impl Ghcr<'_> {
             .map_err(|()| fetch_failed())?
             .extend(chart.repository.as_str().split('/'))
             .extend(["manifests", chart.digest.as_str()]);
-        let (bytes, _) = self.get(&url, MANIFEST, &registry, start)?;
+        let (bytes, _) = self.get(&url, MANIFESTS, &registry, start)?;
         let mut actual = String::from("sha256:");
         for byte in digest(&SHA256, &bytes).as_ref() {
             write!(actual, "{byte:02x}").map_err(|_| fetch_failed())?;
@@ -347,7 +352,7 @@ struct TokenResponse {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema_version: u8,
-    config: ManifestConfig,
+    config: Option<ManifestConfig>,
     #[serde(default)]
     annotations: Annotations,
 }
@@ -412,7 +417,10 @@ fn chart_metadata(manifest: Manifest) -> Result<Option<DeploymentMetadata>, Disc
     if manifest.schema_version != 2 {
         return Err(invalid("unsupported OCI manifest version"));
     }
-    if manifest.config.media_type != HELM_CONFIG {
+    if manifest
+        .config
+        .is_none_or(|config| config.media_type != HELM_CONFIG)
+    {
         return Ok(None);
     }
     let annotations = manifest.annotations;

@@ -36,20 +36,19 @@ impl DiscoveryErrorCode {
     /// Returns all stable discovery codes.
     #[must_use]
     pub const fn all() -> &'static [Self] {
-        use DiscoveryErrorCode::*;
         &[
-            InvalidMetadata,
-            OfflineCacheMiss,
-            InvalidCache,
-            CacheWrite,
-            CredentialUnavailable,
-            Authentication,
-            FetchFailed,
-            DiscoveryLimit,
-            Missing,
-            Ambiguous,
-            Inactive,
-            ActivationMismatch,
+            Self::InvalidMetadata,
+            Self::OfflineCacheMiss,
+            Self::InvalidCache,
+            Self::CacheWrite,
+            Self::CredentialUnavailable,
+            Self::Authentication,
+            Self::FetchFailed,
+            Self::DiscoveryLimit,
+            Self::Missing,
+            Self::Ambiguous,
+            Self::Inactive,
+            Self::ActivationMismatch,
         ]
     }
 

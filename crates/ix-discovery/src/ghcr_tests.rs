@@ -28,7 +28,7 @@ const TLS_CERT: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loop
 const TLS_KEY: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-test-key.der");
 const APP: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.cncf.helm.config.v1+json","size":33},"layers":[],"annotations":{"org.agent-ix.deployable":"app","org.agent-ix.namespace":" auth ","org.agent-ix.title":"Fixture App","org.agent-ix.category":"infra","org.agent-ix.entry":"primary","org.agent-ix.tags":"core, ix-core, , core","org.opencontainers.image.source":"https://example.test/chart","other":"annotation"}}"#;
 const SERVICE: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.cncf.helm.config.v1+json"},"annotations":{"org.agent-ix.deployable":"service","org.agent-ix.namespace":" ","org.agent-ix.entry":"ignored"}}"#;
-const IMAGE: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.oci.image.config.v1+json"},"annotations":{"org.agent-ix.deployable":"app"}}"#;
+const IMAGE: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[],"annotations":{"org.agent-ix.deployable":"app"}}"#;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -179,6 +179,43 @@ fn native_discovery_rejects_redirects_and_redacts_endpoint_failures() {
             io::ErrorKind::WouldBlock
         );
     }
+}
+
+#[test]
+#[trace("FR-091-AC-1")]
+fn digest_mismatch_refuses_the_entire_snapshot() {
+    let api = listener();
+    let registry = listener();
+    let lookup = Lookup::default();
+    let native = native(&lookup, &api, &registry);
+    let org = GhcrOrganization::try_new("fixture").unwrap();
+    let github = [
+        Reply::github(
+            "/orgs/fixture/packages?package_type=container&per_page=100&page=1",
+            r#"[{"name":"alpha/server"}]"#,
+        ),
+        versions("alpha%2Fserver", json!([package_version(APP, &["1.0.0"])])),
+    ];
+    let registry_replies = [
+        token("alpha%2Fserver", "alpha-token"),
+        Reply::ok(
+            format!(
+                "/v2/fixture/alpha/server/manifests/{}",
+                manifest_digest(APP)
+            ),
+            "Bearer alpha-token",
+            SERVICE,
+        ),
+    ];
+    let error = thread::scope(|scope| {
+        let api_fixture = scope.spawn(|| serve(&api, &github));
+        let registry_fixture = scope.spawn(|| serve(&registry, &registry_replies));
+        let result = native.discover(&org);
+        api_fixture.join().unwrap();
+        registry_fixture.join().unwrap();
+        result.unwrap_err()
+    });
+    assert_eq!(error.code(), DiscoveryErrorCode::InvalidMetadata);
 }
 
 #[test]
