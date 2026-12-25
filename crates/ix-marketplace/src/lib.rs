@@ -6,21 +6,26 @@
 
 #![forbid(unsafe_code)]
 
+mod approval;
 mod error;
 pub mod execution;
 mod fetch;
 mod index;
 pub mod lifecycle;
 mod lock;
+mod official;
 mod projection;
 mod registry;
 mod release;
 mod resolve;
 mod search;
 mod source;
+mod source_list;
 mod storage;
 
 pub use ix_module::manifest::{ContributionRef, ModuleId};
+
+pub use approval::ApprovedRelease;
 
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
@@ -29,6 +34,7 @@ pub use fetch::{
 };
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
+pub use official::{OFFICIAL_INDEX_URL, OFFICIAL_PUBLISHER, OFFICIAL_SOURCE_ID};
 pub use projection::manifest_contributions;
 pub use registry::CatalogSources;
 pub use release::{

@@ -63,6 +63,18 @@ pub struct CatalogEntry {
     name: ModuleName,
     version: Version,
     contributions: Vec<ContributionKind>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    group: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    description: Option<String>,
 }
 
 impl CatalogEntry {
@@ -74,7 +86,29 @@ impl CatalogEntry {
             name,
             version,
             contributions,
+            group: None,
+            description: None,
         }
+    }
+
+    /// Attaches the group and description shared with the agent plugin catalogs.
+    #[must_use]
+    pub fn with_listing(mut self, group: String, description: String) -> Self {
+        self.group = Some(group);
+        self.description = Some(description);
+        self
+    }
+
+    /// Returns the listing group, if the publisher supplied one.
+    #[must_use]
+    pub fn group(&self) -> Option<&str> {
+        self.group.as_deref()
+    }
+
+    /// Returns the listing description, if the publisher supplied one.
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
     }
 
     /// Attaches release metadata for validation by the enclosing index.

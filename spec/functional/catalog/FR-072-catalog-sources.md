@@ -48,7 +48,7 @@ backend and its resolution policy are owned by AGE-2340.
 A V1 catalog is UTF-8 JSON with `schema_version: 1`, `publisher` and `entries`.
 Each entry has `name`, a SemVer `version`, and a nonempty distinct list of
 `contributions` chosen from `command`, `server`, `element`, `profile` and
-`bundle`. Source IDs, publishers and module names use lowercase ASCII identifiers
+`bundle`. An entry can also carry a `group` and a `description`. Source IDs, publishers and module names use lowercase ASCII identifiers
 beginning with a letter and followed by letters, digits or hyphens, up to 64
 bytes each. Catalog decoding rejects unknown fields or values, unsupported
 versions and duplicate `(name, version)` pairs. The catalog encoded size limit is

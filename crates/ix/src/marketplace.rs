@@ -24,7 +24,7 @@ use serde::Serialize;
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::secrets::catalog::{CatalogCredentials, registry};
+use crate::secrets::catalog::{CatalogCredentials, configured_sources, registry};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -158,7 +158,14 @@ impl<'a> Invocation<'a> {
     ) -> Result<ExitCode, HostError> {
         match self.action {
             Action::Index { input, directory } => {
-                let index = CatalogIndex::read_file(input)?;
+                let index = if self.args.get_flag("from-source-list") {
+                    CatalogIndex::read_source_list(
+                        CatalogSource::official()?.publisher().clone(),
+                        input,
+                    )?
+                } else {
+                    CatalogIndex::read_file(input)?
+                };
                 write_index(directory, &index)?;
                 line(output.stdout, &format!("Generated {INDEX_FILENAME}"))
             }
@@ -183,7 +190,7 @@ impl RegistryAction<'_> {
                 line(output.stdout, &message)
             }
             Self::List { json } => {
-                let sources = registry.list()?;
+                let sources = configured_sources(roots.user())?;
                 if json {
                     return machine(output.stdout, &sources);
                 }
@@ -208,7 +215,7 @@ impl RegistryAction<'_> {
                 let cache = CatalogCache::new(roots.cache().join("marketplace"));
                 let credentials = CatalogCredentials::new(&roots);
                 let marketplace = Marketplace::try_new(
-                    registry.list()?,
+                    configured_sources(roots.user())?,
                     cache,
                     fetcher().with_credentials(&credentials),
                 )?;

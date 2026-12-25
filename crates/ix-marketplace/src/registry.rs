@@ -44,7 +44,9 @@ impl CatalogSources {
     /// Returns a typed registry, write or duplicate-source error.
     #[implements("FR-072-AC-4")]
     pub fn add(&self, source: CatalogSource) -> Result<(), CatalogError> {
-        if matches!(source.location(), SourceLocation::Official { .. }) {
+        if matches!(source.location(), SourceLocation::Official { .. })
+            || source.id().as_str() == crate::OFFICIAL_SOURCE_ID
+        {
             return Err(CatalogError::new(
                 CatalogErrorCode::SourceInvalid,
                 "official catalog registrations require distribution provenance",

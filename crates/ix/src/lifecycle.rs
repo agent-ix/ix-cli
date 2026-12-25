@@ -3,6 +3,7 @@
 
 //! Built-in module administration for the base distribution.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,8 +21,9 @@ use ix_marketplace::lifecycle::{
     ReceiptId, ReceiptPlan, ScopePlan, Uninterrupted,
 };
 use ix_marketplace::{
-    CatalogCache, InstallScope, Marketplace, ModuleName, ModuleRequest, NativeFetcher, PublisherId,
-    ResolutionLock, ResolutionRequest, SearchMode, TargetPlatform,
+    ApprovedRelease, CatalogCache, ContributionKind, InstallScope, Marketplace, ModuleName,
+    ModuleRequest, NativeFetcher, PublisherId, ResolutionLock, ResolutionRequest, SearchMode,
+    TargetPlatform,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Prompt, PromptAnswer, PromptKind};
@@ -29,7 +31,9 @@ use semver::VersionReq;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::secrets::catalog::{CatalogCredentials, registry};
+use crate::secrets::catalog::{CatalogCredentials, configured_sources};
+
+const APPROVED_RELEASE_VARIABLE: &str = "IX_APPROVED_RELEASE";
 
 pub(crate) fn selected(path: &[&str]) -> bool {
     matches!(
@@ -169,7 +173,7 @@ fn change(
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install"]) {
-        registry(roots.user()).list()?
+        configured_sources(roots.user())?
     } else {
         Vec::new()
     };
@@ -214,7 +218,8 @@ fn change(
                 resolve(args, scope, admission.platform(), &marketplace, access)?
             };
             let plan = installer.plan(lock, activate(), None)?;
-            let approval = confirm_install(output, &plan, &authority)?;
+            let approval =
+                confirm_install(output, &plan, &authority, approved_release()?.as_ref())?;
             installer.install(&plan, &approval, None, access, &Uninterrupted)?
         }
         ["link"] => {
@@ -228,7 +233,8 @@ fn change(
             let link = installer.capture_link(directory, &Uninterrupted)?;
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
-            let approval = confirm_install(output, &plan, &authority)?;
+            let approval =
+                confirm_install(output, &plan, &authority, approved_release()?.as_ref())?;
             installer.install(
                 &plan,
                 &approval,
@@ -309,6 +315,7 @@ fn confirm_install(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &InstallPlan,
     store: &AuthorityStore,
+    preapproved: Option<&ApprovedRelease>,
 ) -> Result<InstallApproval, HostError> {
     let mut untrusted = Vec::new();
     let mut report = format!(
@@ -346,17 +353,62 @@ fn confirm_install(
             );
         }
     }
-    let approved = approve(
-        output,
-        "module_install_plan",
-        &report,
-        "Install and trust the listed artifacts?",
-    )?;
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    for (name, found) in standalone_commands(plan.lock(), &search_path) {
+        let _ = write!(
+            report,
+            " {name} is already installed at {} and is left unchanged.",
+            found.display()
+        );
+    }
+    let approved = if preapproved.is_some_and(|release| release.covers(plan.lock())) {
+        output
+            .terminal
+            .diagnostic(Record::warning("module_install_preapproved", &report))
+            .map_err(HostError::OutputWrite)?;
+        true
+    } else {
+        approve(
+            output,
+            "module_install_plan",
+            &report,
+            "Install and trust the listed artifacts?",
+        )?
+    };
     let approval = plan.authorize(|_| approved)?;
     if !untrusted.is_empty() {
         store.trust(&untrusted)?;
     }
     Ok(approval)
+}
+
+/// The release approved in advance for unattended machines.
+#[implements("FR-185-AC-2")]
+fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
+    let Some(value) = std::env::var_os(APPROVED_RELEASE_VARIABLE) else {
+        return Ok(None);
+    };
+    let value = value.to_str().ok_or(HostError::InvalidInvocation(
+        "IX_APPROVED_RELEASE must be publisher/name@version.",
+    ))?;
+    Ok(Some(value.parse()?))
+}
+
+/// Planned command roots that `PATH` already provides outside `ix`.
+#[implements("FR-185-AC-4")]
+fn standalone_commands(lock: &ResolutionLock, search_path: &OsStr) -> Vec<(String, PathBuf)> {
+    lock.artifacts()
+        .iter()
+        .flat_map(|locked| locked.contributions())
+        .filter(|declaration| declaration.key.kind == ContributionKind::Command)
+        .filter_map(|declaration| {
+            let name = declaration.key.name.to_string();
+            std::env::split_paths(search_path)
+                .map(|directory| directory.join(&name))
+                .find(|candidate| candidate.is_file())
+                .map(|found| (name, found))
+        })
+        .collect()
 }
 
 fn scope_directory(plan: &ScopePlan) -> &Path {
