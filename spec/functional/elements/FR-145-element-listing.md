@@ -9,6 +9,8 @@ relationships:
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-084"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/secrets/FR-083"
+    type: requires
 ---
 
 # List elements from taps, catalogs and IX
@@ -44,7 +46,9 @@ Rust IX keeps an expired record for offline use.
 
 The listing groups tap elements by tap in tap order, then built-in templates,
 then catalog offers by source. Catalog offers follow the catalog cache and the
-same two flags. An offer shows its qualified selector
+same two flags. A private source is read with the
+authorization bound to its registration (FR-083), as catalog search and
+install read it. An offer shows its qualified selector
 `<publisher>/<module>:<element>`, version and snapshot age. An offer is
 metadata. Listing installs, activates and scaffolds nothing.
 
@@ -61,9 +65,11 @@ tap supplies an element, the listing tells the operator how to add a tap.
 | FR-145-AC-3 | A record whose entries name another tap or an unrelated repository is not used. Offline use without a usable record returns a typed missing-cache refusal and makes no request. | Test |
 | FR-145-AC-4 | The native listing groups the root tap first, then other taps, the built-in `ix-module` template and catalog offers with their selector and version. The listing leaves the project directory, tap file and module state unchanged. | Test |
 | FR-145-AC-5 | One failing source yields the remaining groups, one diagnostic for that source and the Partial outcome. | Test |
+| FR-145-AC-6 | An assembled listing reads a registered private catalog with exactly one request that carries the stored authorization and shows its element offers. Without a stored authorization it sends no request, reports that source and returns the Partial outcome. A listing from the cached catalog sends no request. | Test |
 
 ## Dependencies
 
 - [npm listing requirements](./FR-010-elements-list.md)
 - [Catalog release metadata](../catalog/FR-084-catalog-release-metadata.md)
 - [Catalog search and cache](../catalog/FR-073-catalog-search-and-cache.md)
+- [Source-bound catalog credentials](../secrets/FR-083-source-bound-catalog-credentials.md)
