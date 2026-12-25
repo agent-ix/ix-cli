@@ -46,7 +46,7 @@ executable cannot start, then the adapter exits Internal with
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-173-AC-1 | Through the installed module, a fixture `ix-flow` receives the exact arguments, including empty, option-like and non-UTF-8 ones, and the working directory and standard input of the invocation. | Test |
-| FR-173-AC-2 | The fixture's exit status and terminating signal become the host's status. | Test |
+| FR-173-AC-2 | The fixture's permitted exit status and terminating signal become the host's status. The reserved command-not-found status ends Internal under [FR-049](../host/FR-049-host-dispatch-lifecycle.md). | Test |
 | FR-173-AC-3 | Root help and `ix flow --help` show the module's static help and start nothing. `ix flow run --help` reaches the fixture. | Test |
 | FR-173-AC-4 | Without `ix-flow`, and with one only in the working directory or without execute permission, the adapter refuses with `provider_unavailable`. No file is created. An executable that cannot start returns `provider_failed`. | Test |
 

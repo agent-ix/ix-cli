@@ -1,0 +1,68 @@
+# Optional modules
+
+`ix login`, `ix logout`, `ix whoami` and `ix flow` come from two optional
+modules. The base installation contains neither. Until you install a module,
+its commands exit with `provider_unavailable` and name the install command.
+
+| Module | Commands | Source |
+|---|---|---|
+| `agent-ix/auth` | `ix login`, `ix logout`, `ix whoami` | [`crates/ix-auth`](../crates/ix-auth) |
+| `agent-ix/flow` | `ix flow` | [`crates/ix-flow-adapter`](../crates/ix-flow-adapter) |
+
+Both modules support Linux and macOS. No other module can claim these commands.
+
+## Usage
+
+Install a module from a configured marketplace that carries it:
+
+```sh
+ix install agent-ix/auth
+ix install agent-ix/flow
+```
+
+### Service login
+
+```sh
+ix login service.example          # HTTPS
+ix login service.example:8443     # another port is another session
+ix whoami
+ix logout --host service.example  # keep the other sessions
+ix logout                         # remove every session
+```
+
+`ix login` prints a code and an approval page on stderr and waits for the
+approval. In a desktop session it also opens the page. `--no-browser`,
+`IX_NO_BROWSER` or `NO_BROWSER` prevents that. An `http://` host outside
+`dev.ix` requires `--insecure`.
+
+Tokens go to the selected [secret store](../spec/functional/secrets/index.md).
+Expiry and audience go to the user configuration. An expired session stays
+listed until you log in again or log out. Removing the module keeps the stored
+sessions, so log out first if you no longer need them.
+
+### Flow
+
+`ix flow` runs the `ix-flow` executable from `PATH` and forwards every
+argument. Install `ix-flow` separately. `ix flow --help` shows the module's
+help. `ix-flow --help` shows the help of `ix-flow`.
+
+The exit status is that of `ix-flow`. The exception is status 5, which `ix`
+reserves for an unknown command and reports as 4.
+
+## Package the modules
+
+Put the manifest and the built executables in one directory:
+
+```sh
+cargo build --release -p ix-auth
+mkdir -p build/auth/bin
+cp crates/ix-auth/module/*.toml build/auth/
+cp target/release/ix-auth-{login,logout,whoami} build/auth/bin/
+ix module validate build/auth
+ix module test build/auth
+ix module package build/auth --output-dir build/catalog
+```
+
+For the flow module use `-p ix-flow-adapter`, `crates/ix-flow-adapter/module`
+and the executable `ix-flow-adapter`. Its module test needs `ix-flow` on
+`PATH`.

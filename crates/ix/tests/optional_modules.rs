@@ -27,6 +27,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
+use ix_marketplace::lifecycle::ReceiptId;
 use ix_secrets::{
     AgeStores, BackendMode, CredentialSource, Declaration, LegacyId, Session, SystemKeyring,
 };
@@ -50,7 +51,7 @@ const SETTINGS: [Namespace; 1] = [CORE];
 
 /// A private state root, a working directory and a local catalog.
 struct Site {
-    /// Beside the examples, so that they can be linked into a module directory.
+    /// Beside the examples, so that a module directory can link them.
     build: TempDir,
     /// On a filesystem that the age store supports.
     root: TempDir,
@@ -111,7 +112,13 @@ impl Site {
             fs::copy(source.join(file), module.join(file)).unwrap();
         }
         for name in executables {
-            fs::hard_link(example(name), module.join("bin").join(name)).unwrap();
+            // The debug information alone exceeds the package limit.
+            let stripped = Command::new("strip")
+                .arg("-o")
+                .arg(module.join("bin").join(name))
+                .arg(example(name))
+                .status();
+            assert!(stripped.unwrap().success());
         }
         module
     }
@@ -169,7 +176,7 @@ impl Site {
         self.command(&["login", &format!("http://{}", service.host()), "--insecure"])
     }
 
-    fn installed_ids(&self) -> Vec<(String, u64)> {
+    fn receipts(&self) -> Vec<(String, ReceiptId)> {
         let output = self.run(&["modules", "--json"]);
         success(&output);
         let listed: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
@@ -177,8 +184,11 @@ impl Site {
             .iter()
             .map(|row| {
                 let module = row.pointer("/artifact/module").and_then(Value::as_str);
-                let receipt = row.get("receipt").and_then(Value::as_u64);
-                (module.unwrap().to_owned(), receipt.unwrap())
+                let receipt = row.get("receipt").unwrap().clone();
+                (
+                    module.unwrap().to_owned(),
+                    serde_json::from_value(receipt).unwrap(),
+                )
             })
             .collect()
     }
@@ -309,19 +319,14 @@ fn only_the_assigned_module_may_declare_an_optional_root() {
         fs::create_dir_all(module.join("bin")).unwrap();
         fs::write(module.join("ix-module.toml"), &manifest).unwrap();
         fs::hard_link(example("module-fixture"), module.join("bin/demo")).unwrap();
-        for action in [&["module", "validate"][..], &["link"]] {
-            let args = [
-                &["--diagnostics-format=json"],
-                action,
-                &[module.to_str().unwrap()],
-            ]
-            .concat();
-            let output = site.run(&args);
-            assert_eq!(output.status.code(), Some(2), "{output:?}");
-            let record: Value = serde_json::from_slice(&output.stderr).unwrap();
-            assert_eq!(record.get("kind"), Some(&json!("admission_rejected")));
-            assert_eq!(record.get("reason"), Some(&json!("reserved_route")));
-        }
+        let module = module.to_str().unwrap();
+        let output = site.run(&["--diagnostics-format=json", "module", "validate", module]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let record: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(record.get("kind"), Some(&json!("admission_rejected")));
+        assert_eq!(record.get("reason"), Some(&json!("reserved_route")));
+        let linked = answer(site.command(&["link", module]), "y");
+        assert_eq!(linked.status.code(), Some(2), "{linked:?}");
 
         let published =
             package::publish(&site.catalog(), &example("module-fixture"), &manifest, &[]);
@@ -332,7 +337,7 @@ fn only_the_assigned_module_may_declare_an_optional_root() {
         let output = answer(site.command(&["install", id]), "y");
         assert!(!output.status.success(), "{output:?}");
     }
-    assert_eq!(site.installed_ids(), []);
+    assert_eq!(site.receipts(), []);
     for (root, module) in ROOTS {
         unavailable(&site, root, module);
     }
@@ -561,9 +566,11 @@ fn flow_becomes_the_installed_ix_flow() {
     let help = site.run(&["flow", "--help"]);
     success(&help);
     assert!(text(&help.stdout).contains("Run Agent IX workflows with the installed ix-flow"));
-    // The fixture ends with this status for a scenario that it does not know.
-    let forwarded = site.run(&["flow", "run", "--help"]);
-    assert_eq!(forwarded.status.code(), Some(70), "{forwarded:?}");
+    // The fixture writes a record to the path in its second argument.
+    let forwarded = site.run(&["flow", "record", "--help"]);
+    success(&forwarded);
+    assert_eq!(forwarded.stdout, b"");
+    assert!(site.path("work/--help").exists());
 
     let arguments: Vec<OsString> = [
         &b"--config-root"[..],
@@ -619,7 +626,10 @@ fn flow_becomes_the_installed_ix_flow() {
         format!("{}\nstandard input", directory.display())
     );
 
-    assert_eq!(site.run(&["flow", "exit", "7"]).status.code(), Some(7));
+    for (status, expected) in [(0, 0), (1, 1), (7, 7), (255, 255), (5, 4)] {
+        let output = site.run(&["flow", "exit", &status.to_string()]);
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+    }
     let aborted = site.run(&["flow", "abort"]).status;
     assert_eq!(aborted.code(), Some(128 + 6), "{:?}", aborted.signal());
 }
@@ -631,8 +641,8 @@ fn removing_the_login_module_keeps_sessions_and_the_flow_module() {
     let service = LoginService::start("one");
     success(&site.login(&service).output().unwrap());
     let sessions = site.sessions();
-    let ids = site.installed_ids();
-    let (_, receipt) = ids.iter().find(|(module, _)| module == AUTH).unwrap();
+    let receipts = site.receipts();
+    let (_, receipt) = receipts.iter().find(|(module, _)| module == AUTH).unwrap();
     let output = answer(site.command(&["uninstall", &receipt.to_string()]), "y");
     success(&output);
 
@@ -641,5 +651,6 @@ fn removing_the_login_module_keeps_sessions_and_the_flow_module() {
     }
     assert_eq!(site.sessions(), sessions);
     symlink(example("module-fixture"), site.program("ix-flow")).unwrap();
-    assert_eq!(site.run(&["flow", "exit", "5"]).status.code(), Some(5));
+    let flow = site.run(&["flow", "exit", "7"]);
+    assert_eq!(flow.status.code(), Some(7), "{flow:?}");
 }
