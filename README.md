@@ -38,6 +38,11 @@ external tools. See [docs/update.md](docs/update.md).
 `ix modules repair` recovers an interrupted module operation and a lost trust lock.
 See [docs/module-recovery.md](docs/module-recovery.md).
 
+## Telemetry
+
+`ix` records nothing about your commands unless you turn telemetry on. The
+record stays on your computer. See [docs/telemetry.md](docs/telemetry.md).
+
 ## Local auth
 
 `ix local auth` manages the identity service on your local `ix-local`
