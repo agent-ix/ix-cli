@@ -126,6 +126,7 @@ impl Providers for BaseDistribution<'_> {
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
             ["local", "init"] => cluster::init(args),
+            ["local", "up"] => crate::deployment::run(args, output),
             ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
             ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
             ["local", "status"] | ["local", "cluster", "status"] => {
@@ -234,7 +235,10 @@ impl Selection<'_> {
                 marketplace::Route::from_path(&invocation.route.0)
                     .is_some_and(|route| route.machine_result(invocation.args))
                     || (crate::lifecycle::selected(&invocation.route.0)
-                        || matches!(*invocation.route.0, ["module", "validate" | "package"]))
+                        || matches!(
+                            *invocation.route.0,
+                            ["module", "validate" | "package"] | ["local", "up"]
+                        ))
                         && invocation.args.get_flag("json")
             }
             _ => false,
@@ -246,9 +250,10 @@ impl Selection<'_> {
 pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
     let mut args = args.iter().skip(1);
     let supports_json = match route_token(&mut args) {
-        Some("version" | "search" | "modules" | "install" | "link" | "rollback" | "uninstall") => {
-            true
-        }
+        Some(
+            "version" | "search" | "up" | "modules" | "install" | "link" | "rollback" | "uninstall",
+        ) => true,
+        Some("local") => matches!(route_token(&mut args), Some("up")),
         Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))

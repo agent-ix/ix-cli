@@ -9,14 +9,19 @@ mod cache;
 mod error;
 mod ghcr;
 mod model;
+mod packages;
 mod server;
 
 pub use cache::{ChartCache, ChartChange, ChartDiscovery, DiscoveryMode, chart_changes};
 pub use error::{DiscoveryError, DiscoveryErrorCode};
-pub use ghcr::{ChartSource, Ghcr, RegistryCredential, RegistryCredentialLookup};
+pub use ghcr::{
+    ChartArtifact, ChartSource, Ghcr, PublicChartSource, RegistryCredential,
+    RegistryCredentialLookup,
+};
 pub use model::{
     Chart, ChartPin, ChartRepository, ChartTag, Deployable, DeployableOrigin, DeployableRole,
     DeployableSelector, DeploymentMetadata, DiscoveredDeployable, GhcrOrganization, Namespace,
     ProviderIdentity, select_discovered,
 };
+pub use packages::{ChartPackages, StoredChart};
 pub use server::{ActivatedServerProvider, ActiveServer, PinnedServer, pin_active_server};

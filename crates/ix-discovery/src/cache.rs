@@ -4,7 +4,7 @@
 //! Atomic organization-bound chart snapshots and refresh changes (FR-091).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -172,7 +172,7 @@ impl ChartCache {
                 "chart snapshot exceeds the cache size limit",
             ));
         }
-        fs::create_dir_all(&self.0).map_err(|_| cache_write())?;
+        create_private_dir(&self.0)?;
         let mut file = NamedTempFile::new_in(&self.0).map_err(|_| cache_write())?;
         file.write_all(&encoded).map_err(|_| cache_write())?;
         file.as_file().sync_all().map_err(|_| cache_write())?;
@@ -237,7 +237,24 @@ pub fn chart_changes(prior: &[Chart], fresh: &[Chart]) -> Vec<ChartChange> {
     changes
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
+/// Create each missing directory with owner-only access under any umask.
+///
+/// The IX root above it also holds the credential stores, which refuse a root that
+/// others can write.
+#[implements("FR-091-AC-5")]
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), DiscoveryError> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|_| cache_write())
+}
+
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     let file = {
         use rustix::fs::{Mode, OFlags, open};
@@ -259,11 +276,11 @@ fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn cache_invalid() -> DiscoveryError {
+pub(crate) fn cache_invalid() -> DiscoveryError {
     DiscoveryError::new(DiscoveryErrorCode::InvalidCache, "invalid chart cache")
 }
 
-fn cache_write() -> DiscoveryError {
+pub(crate) fn cache_write() -> DiscoveryError {
     DiscoveryError::new(
         DiscoveryErrorCode::CacheWrite,
         "could not publish chart cache",

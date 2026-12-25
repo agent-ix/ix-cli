@@ -18,6 +18,8 @@ home = "0.5.12"
 ix-authoring = { path = "../ix-authoring" }
 ix-cli-kit = { workspace = true, features = ["self-update"] }
 ix-config = { path = "../ix-config" }
+ix-deploy = { path = "../ix-deploy" }
+ix-discovery = { path = "../ix-discovery" }
 ix-cluster = { path = "../ix-cluster" }
 ix-elements = { path = "../ix-elements" }
 ix-marketplace = { path = "../ix-marketplace" }
@@ -44,6 +46,8 @@ nix = { version = "0.31", default-features = false, features = ["poll"] }
 ix-cli-kit.workspace = true
 
 [dev-dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false }
+flate2 = "1.1.11"
 hex = "0.4.3"
 sha2 = "0.11.3"
 tar = "0.4.46"
