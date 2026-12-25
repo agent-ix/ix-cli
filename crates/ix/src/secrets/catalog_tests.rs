@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ix_cli_kit::Outcome;
 use ix_marketplace::{
@@ -37,6 +37,12 @@ use crate::module_tests::package;
 mod credential_pty;
 
 const INDEX: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/alpha.json");
+const ELEMENT_INDEX: &[u8] = br#"{"schema_version":1,"publisher":"alpha","entries":[{
+    "name":"kit","version":"1.0.0","contributions":["element"],"release":{
+    "artifacts":[{"platform":"linux/x86_64",
+    "digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "location":"kit.tar"}],"dependencies":[],
+    "contributions":[{"key":{"kind":"element","name":"worker"},"members":[]}]}}]}"#;
 const TLS_CA: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-ca.der");
 const TLS_CERT: &[u8] =
     include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-server.der");
@@ -383,6 +389,62 @@ fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() 
     Ok(())
 }
 
+#[test]
+#[trace("FR-145-AC-6", "FR-083-AC-1", "FR-083-AC-2")]
+fn an_assembled_element_listing_reads_a_private_catalog_with_its_stored_authorization()
+-> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.roots.user();
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let source = private("fixture", "alpha", fixture.endpoint("/index"), reference);
+    registry(root)
+        .add(source.clone())
+        .expect("register fixture");
+    // A fresh record keeps the root tap off the network.
+    let taps = fixture.roots.cache().join("elements");
+    std::fs::create_dir_all(&taps)?;
+    let cached_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis();
+    std::fs::write(
+        taps.join("github_com_agent-ix.json"),
+        format!(r#"{{"cachedAt":{cached_at},"elements":[]}}"#),
+    )?;
+
+    let refused = assembled_command(root, "elements", source.id())?.output()?;
+    assert_eq!(
+        refused.status.code(),
+        Some(i32::from(Outcome::Partial.code()))
+    );
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        diagnostic.contains("catalog_credential_unavailable"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains(&fixture.listener.local_addr()?.to_string()));
+    fixture.assert_no_request();
+
+    let input = format!("{TOKEN}\r");
+    let mut set = assembled_command(root, "set", source.id())?;
+    let provisioned = credential_pty::prompt(&mut set, Some(input.as_bytes()), TOKEN)?;
+    assert!(provisioned.status.success(), "{}", provisioned.terminal);
+
+    let (listed, request) = fixture.exchange("200 OK\r\n", ELEMENT_INDEX, || {
+        assembled_command(root, "elements", source.id())?.output()
+    })?;
+    assert_authentication(&request);
+    let cached = assembled_command(root, "elements", source.id())?.output()?;
+    for listed in [listed?, cached] {
+        let report = String::from_utf8_lossy(&listed.stdout);
+        assert!(listed.status.success(), "{listed:?}");
+        assert!(report.contains("alpha/kit:worker"), "{report}");
+        assert!(!report.contains(TOKEN));
+    }
+    fixture.assert_no_request();
+    Ok(())
+}
+
 fn verify_assembled_refusal(
     fixture: &Fixture,
     root: &Path,
@@ -428,6 +490,7 @@ fn assembled_catalog_fixture_driver() {
     let words: &[&str] = match action.as_str() {
         "set" => &["ix", "secrets", "set", REFERENCE],
         "install" => &["ix", "install", MODULE],
+        "elements" => &["ix", "elements", "list", "--diagnostics-format=json"],
         "refresh" => &[
             "ix",
             "marketplace",
@@ -455,6 +518,7 @@ fn assembled_catalog_fixture_driver() {
     );
     let outcome = [
         Outcome::Ok,
+        Outcome::Partial,
         Outcome::Invalid,
         Outcome::Refused,
         Outcome::Internal,
