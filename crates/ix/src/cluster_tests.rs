@@ -474,10 +474,11 @@ fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result
             "{}",
             outcome.stdout
         );
+        // The warning wraps, and a long temporary path moves the line breaks.
+        let unwrapped: String = outcome.stderr.split_whitespace().collect();
         assert_eq!(
-            outcome
-                .stderr
-                .matches("tunnel/routing-profile.yaml does not exist")
+            unwrapped
+                .matches("tunnel/routing-profile.yamldoesnotexist")
                 .count(),
             usize::from(auto_start),
             "{}",
