@@ -14,6 +14,7 @@ clap_complete = "4.6.12"
 ix-authoring = { path = "../ix-authoring" }
 ix-cli-kit = { workspace = true, features = ["self-update"] }
 ix-config = { path = "../ix-config" }
+ix-elements = { path = "../ix-elements" }
 ix-marketplace = { path = "../ix-marketplace" }
 ix-module.workspace = true
 ix-secrets = { path = "../ix-secrets" }
@@ -42,6 +43,10 @@ signal-hook = { version = "0.3.18", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[[example]]
+name = "host-element-tools"
+path = "../ix-elements/tests/support/tools.rs"
 
 [lints]
 workspace = true

@@ -98,6 +98,7 @@ impl Providers for BaseDistribution {
             ["config", action] => crate::config::run(action, args, output),
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
+            ["elements", route @ ..] => crate::elements::run(route, args, output),
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
             ["module", action] => crate::authoring::run(action, args, self, output),

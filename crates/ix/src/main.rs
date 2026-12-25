@@ -10,6 +10,7 @@ mod config;
 mod diagnostics;
 mod dispatch;
 mod doctor;
+mod elements;
 mod help;
 mod lifecycle;
 mod marketplace;
