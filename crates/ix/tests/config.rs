@@ -158,7 +158,7 @@ fn config_get_and_set_keep_native_value_and_failure_semantics() -> Result<(), Bo
     Ok(())
 }
 
-#[trace("FR-077-AC-3", "FR-051-AC-1")]
+#[trace("FR-075-AC-1", "FR-077-AC-3", "FR-051-AC-1")]
 #[test]
 fn config_doctor_and_get_report_the_same_origins_and_sanitized_incidents()
 -> Result<(), Box<dyn Error>> {
@@ -191,6 +191,24 @@ fn config_doctor_and_get_report_the_same_origins_and_sanitized_incidents()
         assert!(success(&doctor).contains("unregistered file"));
         assert!(!success(&doctor).contains("UNREADABLE-UNKNOWN"));
     }
+    let alternate = fixture.path("explicit configuration root");
+    file(&alternate.join("config.yaml"), "theme: dark\n")?;
+    let overridden = fixture
+        .command()
+        .args([
+            "config",
+            "get",
+            "theme",
+            "--no-project-config",
+            "--config-root",
+        ])
+        .arg(alternate)
+        .output()?;
+    assert!(
+        success(&overridden)
+            .lines()
+            .any(|line| line.contains("core.theme") && line.contains("dark"))
+    );
     let original = "extra: CREDENTIAL-SENTINEL\n";
     let core = fixture.user_file("config.yaml", original)?;
     let rejected = fixture.ix(&["config", "set", "theme", "auto", "--no-project-config"])?;
@@ -272,6 +290,8 @@ fn config_yaml_round_trips_with_the_pinned_npm_binary() -> Result<(), Box<dyn Er
         ("concurrency.helmInstall", "14"),
         ("concurrency.dockerPull", "17"),
     ] {
+        let native = fixture.ix(&["config", "get", "local", key])?;
+        assert!(success(&native).contains(expected));
         let read_back = npm(&["config", "get", "local", key])?;
         assert!(read_back.status.success(), "{}", text(&read_back.stderr));
         assert!(text(&read_back.stdout).contains(expected));
