@@ -12,26 +12,36 @@ mod helm;
 mod image;
 mod local_image;
 mod plan;
+mod render;
 mod source;
 mod values;
+mod workload;
 
 pub use credentials::SecretContract;
 pub use effects::{
-    Effect, EffectKind, EffectOwner, EffectSet, ObjectKey, ObjectObservation, ObjectVersion,
-    SecretDestination, WritePrecondition, admit_effects, admit_secrets, plan_helm_effects,
+    ConditionalApi, Effect, EffectKind, EffectOwner, EffectSet, ObjectKey, ObjectObservation,
+    ObjectVersion, SecretDestination, WritePrecondition, admit_effects, admit_secrets,
+    plan_helm_effects,
 };
 pub use error::{DeployError, DeployErrorCode};
-pub use helm::{Helm, HelmUpgrade, RenderScope};
-pub use image::{ImageOptions, ImagePackage, plan_image};
+pub use helm::{Helm, HelmUpgrade, PreviewMode};
+pub use image::{
+    AdmittedChart, ImageOptions, ImagePackage, ServerPackage, plan_image, plan_server,
+};
 pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
 pub use plan::{
     ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
-    Plan, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,
+    Plan, PreparedImage, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,
 };
+pub use render::{Content, HookDeletion, RenderMode, RenderScope};
 pub use source::{SourceOptions, SourceRequest, plan_source};
 pub use values::{Values, read_values};
+pub use workload::{
+    Readiness, RestartEvidence, WorkloadObservation, WorkloadReport, WorkloadRuntime,
+    WorkloadState, reconcile_workloads,
+};
 
 #[cfg(test)]
 mod tests;

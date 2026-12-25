@@ -13,7 +13,7 @@ use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use crate::error::{conflict, invalid, unavailable};
-use crate::plan::add_part;
+use crate::plan::{SourceBuild, add_part};
 use crate::values::{MAX_INPUT, read_bounded};
 use crate::{DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, Values, read_values};
 
@@ -70,6 +70,8 @@ struct ChartMetadata {
 struct Dependency {
     name: String,
     version: String,
+    #[serde(default)]
+    repository: String,
 }
 
 /// Resolve and capture source charts without retrieving secrets or touching the selected cluster.
@@ -120,8 +122,9 @@ pub fn plan_source(request: SourceRequest<'_>) -> Result<Plan, DeployError> {
             let app = chart
                 .parent()
                 .ok_or_else(|| invalid("Invalid source app chart path."))?;
-            let metadata = chart_metadata(app)?;
-            let overlay = app_overlay(app, request.options.profile)?;
+            let app = stage_chart(app)?;
+            let metadata = chart_metadata(&app.chart)?;
+            let overlay = app_overlay(&app.chart, request.options.profile)?;
             for dependency in metadata.dependencies {
                 let child = ReleaseName::try_new(&dependency.name)?;
                 if let Some(release) = prepare(
@@ -174,7 +177,33 @@ fn prepare(
             name.as_str()
         )));
     };
-    let metadata = chart_metadata(&chart)?;
+    let captured = CapturedSource {
+        chart: stage_chart(&chart)?,
+        makefile: optional(&checked(&checkout, Path::new("Makefile"))?)?,
+        contract: optional(&checked(&checkout, Path::new("ix-local.secrets.yaml"))?)?,
+        provenance: chart.display().to_string(),
+    };
+    release(name, captured, overlay, site, options)
+}
+
+/// One capture of every checkout input that decides a release.
+struct CapturedSource {
+    chart: StagedSource,
+    makefile: Option<Vec<u8>>,
+    contract: Option<Vec<u8>>,
+    provenance: String,
+}
+
+/// Derive a release from captured inputs only.
+fn release(
+    name: &ReleaseName,
+    captured: CapturedSource,
+    overlay: Option<&Values>,
+    site: Option<&(PathBuf, Values)>,
+    options: &SourceOptions<'_>,
+) -> Result<Option<DesiredRelease>, DeployError> {
+    let staged = captured.chart;
+    let metadata = chart_metadata(&staged.chart)?;
     let tags = metadata
         .annotations
         .get("org.agent-ix.tags")
@@ -193,7 +222,7 @@ fn prepare(
         return Ok(None);
     }
     let namespace = effective_namespace(options.namespace.as_ref(), &metadata)?;
-    let values = required_values(&checked(&chart, Path::new("values.yaml"))?)?;
+    let values = required_values(&staged.chart.join("values.yaml"))?;
     let mut layers = vec![values];
     if let Some(overlay) = overlay
         .and_then(|layer| layer.child(name.as_str()).transpose())
@@ -213,46 +242,31 @@ fn prepare(
             site_path = Some(path.clone());
         }
     }
-    let refresh_dependencies = options.refresh || needs_dependencies(&chart, &metadata)?;
+    let refresh_dependencies = options.refresh || needs_dependencies(&staged.chart, &metadata)?;
     if refresh_dependencies && options.offline {
         return Err(unavailable(
             "A source chart requires dependency resolution in offline mode.",
         ));
     }
-    let makefile = checked(&checkout, Path::new("Makefile"))?;
-    let source_build = makefile.is_file() && has_build_targets(&read_bounded(&makefile)?);
-    let staging = tempfile::tempdir().map_err(|_| unavailable("Cannot stage the source chart."))?;
-    let staged = staging.path().join("chart");
-    fs::create_dir(&staged).map_err(|_| unavailable("Cannot stage the source chart."))?;
-    let mut snapshot = Capture {
-        remaining_files: MAX_FILES,
-        remaining_bytes: MAX_CHART_BYTES,
-        digest: Context::new(&SHA256),
-    };
-    snapshot.directory(&chart, &staged, Path::new(""), 0)?;
-    let mut chart_identity = [0; 32];
-    chart_identity.copy_from_slice(snapshot.digest.finish().as_ref());
+    let source_build = captured
+        .makefile
+        .as_deref()
+        .map_or(SourceBuild::None, source_build);
     let mut settings = options.settings.clone();
     settings.insert("global.imageTag".to_owned(), options.image_tag.to_owned());
     if name.as_str() == "auth-service" {
         crate::values::auth_service(&mut settings, "", options.auth_audience);
     }
     let key = ReleaseKey::new(name.clone(), namespace.clone());
-    let packaged_contract = staged.join("ix-local.secrets.yaml");
-    let contract = if packaged_contract.is_file() {
-        packaged_contract
-    } else {
-        checked(&checkout, Path::new("ix-local.secrets.yaml"))?
-    };
-    let secrets = if contract.is_file() {
-        crate::credentials::parse(&read_bounded(&contract)?, &key, &namespace)?
-    } else {
-        Vec::new()
-    };
+    let contract = optional(&staged.chart.join("ix-local.secrets.yaml"))?.or(captured.contract);
+    let secrets = contract.map_or_else(
+        || Ok(Vec::new()),
+        |contract| crate::credentials::parse(&contract, &key, &namespace),
+    )?;
     Ok(Some(DesiredRelease {
         key,
-        chart: staged,
-        staging,
+        chart: staged.chart,
+        staging: staged.directory,
         layers,
         settings,
         prerequisites: Vec::new(),
@@ -260,13 +274,82 @@ fn prepare(
         source_build,
         refresh_dependencies,
         source: true,
-        provenance: chart.display().to_string(),
+        provenance: captured.provenance,
         workload_namespace: namespace,
         child_rows: Vec::new(),
-        chart_identity,
+        chart_identity: staged.identity,
         secrets,
         pull_secret: false,
+        pending_image: None,
+        scope: None,
+        authority: None,
     }))
+}
+
+struct StagedSource {
+    chart: PathBuf,
+    directory: tempfile::TempDir,
+    identity: [u8; 32],
+}
+
+fn stage_chart(source: &Path) -> Result<StagedSource, DeployError> {
+    let directory =
+        tempfile::tempdir().map_err(|_| unavailable("Cannot stage the source chart."))?;
+    let chart = directory.path().join("chart");
+    fs::create_dir(&chart).map_err(|_| unavailable("Cannot stage the source chart."))?;
+    let mut snapshot = Capture {
+        remaining_files: MAX_FILES,
+        remaining_bytes: MAX_CHART_BYTES,
+        digest: Context::new(&SHA256),
+    };
+    snapshot.directory(source, &chart, Path::new(""), 0)?;
+    let mut identity = [0; 32];
+    identity.copy_from_slice(snapshot.digest.finish().as_ref());
+    Ok(StagedSource {
+        chart,
+        directory,
+        identity,
+    })
+}
+
+fn optional(path: &Path) -> Result<Option<Vec<u8>>, DeployError> {
+    if path.is_file() {
+        read_bounded(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Refuse a dependency set that Helm could read from outside the admitted remotes.
+pub(crate) fn check_repositories(chart: &Path) -> Result<(), DeployError> {
+    for dependency in chart_metadata(chart)?.dependencies {
+        let host = ["https://", "oci://"]
+            .iter()
+            .find_map(|scheme| dependency.repository.strip_prefix(scheme))
+            .and_then(|rest| rest.split('/').next());
+        if host.is_none_or(|host| host.is_empty() || host.contains('@')) {
+            return Err(unavailable(
+                "A source chart dependency needs an https or oci repository without credentials.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Capture a chart again after Helm resolved its dependencies in private staging.
+#[implements("FR-106-AC-2")]
+pub(crate) fn recapture(mut release: DesiredRelease) -> Result<DesiredRelease, DeployError> {
+    let staged = stage_chart(&release.chart)?;
+    if needs_dependencies(&staged.chart, &chart_metadata(&staged.chart)?)? {
+        return Err(unavailable(
+            "The chart dependency resolution did not supply every declared dependency.",
+        ));
+    }
+    release.chart = staged.chart;
+    release.staging = staged.directory;
+    release.chart_identity = staged.identity;
+    release.refresh_dependencies = false;
+    Ok(release)
 }
 
 fn chart_metadata(chart: &Path) -> Result<ChartMetadata, DeployError> {
@@ -342,16 +425,55 @@ fn app_overlay(app: &Path, profile: &str) -> Result<Values, DeployError> {
     required_values(&checked(app, Path::new("values.yaml"))?)
 }
 
-fn has_build_targets(bytes: &[u8]) -> bool {
+/// Classify the build and load pair of one captured Makefile.
+#[implements("FR-106-AC-3")]
+fn source_build(bytes: &[u8]) -> SourceBuild {
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
+        return SourceBuild::None;
     };
-    ["build", "kind-load"].iter().all(|target| {
+    let declares = |target: &str| {
         text.lines().any(|line| {
             line.split_once(':')
-                .is_some_and(|(name, _)| name.trim_end() == *target)
+                .is_some_and(|(name, _)| name.trim_end() == target)
         })
-    })
+    };
+    if !declares("build") || !declares("kind-load") {
+        return SourceBuild::None;
+    }
+    let mut commands = text
+        .lines()
+        .skip_while(|line| {
+            line.split_once(':')
+                .is_none_or(|(name, _)| name.trim_end() != "kind-load")
+        })
+        .skip(1)
+        .take_while(|line| line.starts_with('\t'))
+        .peekable();
+    if commands.peek().is_some() && commands.all(selects_bound_target) {
+        SourceBuild::Bound
+    } else {
+        SourceBuild::Unbound
+    }
+}
+
+/// Whether a recipe line is one `kind load` whose only cluster is the bound target.
+fn selects_bound_target(line: &str) -> bool {
+    const TARGET: &str = "$(IX_KIND_CLUSTER_NAME)";
+    let command = line.trim().trim_start_matches('@');
+    let words = command.split_whitespace().collect::<Vec<_>>();
+    matches!(
+        words.as_slice(),
+        ["kind", "load", "docker-image" | "image-archive", ..]
+    ) && !command.contains("$$")
+        && !command.contains(|c: char| ";|&<>`\\\"'#".contains(c))
+        && words
+            .iter()
+            .filter(|word| word.starts_with("--name") || word.starts_with("-n"))
+            .count()
+            == 1
+        && words
+            .windows(2)
+            .any(|pair| matches!(pair, ["--name", TARGET]))
 }
 
 fn checked(base: &Path, relative: &Path) -> Result<PathBuf, DeployError> {

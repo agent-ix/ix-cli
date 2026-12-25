@@ -29,6 +29,7 @@ enum ErrorCode {
     Configuration(ConfigErrorCode),
     Cluster(ix_cluster::ErrorCode),
     Deployment(ix_deploy::DeployErrorCode),
+    Discovery(ix_discovery::DiscoveryErrorCode),
     Marketplace(CatalogErrorCode),
     Secrets(SecretsErrorCode),
 }
@@ -44,6 +45,7 @@ impl ErrorCode {
             Self::Configuration(reason) => configuration_kind(reason),
             Self::Cluster(reason) => cluster_kind(reason),
             Self::Deployment(reason) => reason.as_str(),
+            Self::Discovery(reason) => reason.as_str(),
             Self::Marketplace(reason) => reason.as_str(),
             Self::Secrets(reason) => reason.as_str(),
         }
@@ -94,6 +96,8 @@ pub(crate) enum HostError {
     #[error(transparent)]
     Deployment(#[from] ix_deploy::DeployError),
     #[error(transparent)]
+    Discovery(#[from] ix_discovery::DiscoveryError),
+    #[error(transparent)]
     Marketplace(#[from] CatalogError),
     #[error("{error}")]
     Secrets {
@@ -139,6 +143,7 @@ impl HostError {
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
             Self::Cluster(error) => ErrorCode::Cluster(error.code()),
             Self::Deployment(error) => ErrorCode::Deployment(error.code()),
+            Self::Discovery(error) => ErrorCode::Discovery(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
             Self::Secrets { error, .. } => ErrorCode::Secrets(error.code()),
         }
@@ -148,14 +153,16 @@ impl HostError {
     pub(crate) fn exit_code(&self) -> ExitCode {
         match self.code() {
             ErrorCode::CommandNotFound => ExitCode::from(RESERVED_COMMAND_NOT_FOUND),
-            ErrorCode::InvalidInvocation => Outcome::Invalid.into(),
+            ErrorCode::InvalidInvocation
+            | ErrorCode::Deployment(ix_deploy::DeployErrorCode::Invalid) => Outcome::Invalid.into(),
             ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
             ErrorCode::ProviderFailed | ErrorCode::OutputFailed => Outcome::Internal.into(),
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
-            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted) => ExitCode::from(130),
-            ErrorCode::Cluster(_) => ExitCode::from(1),
-            ErrorCode::Deployment(ix_deploy::DeployErrorCode::Invalid) => Outcome::Invalid.into(),
-            ErrorCode::Deployment(_) => ExitCode::from(1),
+            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted)
+            | ErrorCode::Deployment(ix_deploy::DeployErrorCode::Interrupted) => ExitCode::from(130),
+            ErrorCode::Cluster(_) | ErrorCode::Deployment(_) | ErrorCode::Discovery(_) => {
+                ExitCode::from(1)
+            }
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Secrets(reason) => secrets_outcome(reason).into(),
         }

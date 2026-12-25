@@ -10,7 +10,10 @@ use ix_trace_rs::implements;
 use serde::Serialize;
 
 use crate::error::{conflict, invalid};
-use crate::{DeployError, ReleaseKey};
+use crate::{Content, DeployError, ReleaseKey};
+
+/// Name prefix of the Secrets in which Helm records release revisions.
+const HELM_STORAGE: &str = "sh.helm.release.v1.";
 
 /// Exact namespaced API object exposed by deployment rendering.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -165,6 +168,8 @@ pub struct Effect {
     pub precondition: WritePrecondition,
     /// Whether a preexisting hook was observed failed.
     pub failed_hook: bool,
+    /// Rendered payload of a create or update.
+    pub content: Option<Content>,
 }
 
 /// Read result for an object in a chart's complete Helm write set.
@@ -210,6 +215,7 @@ pub fn plan_helm_effects(
         live_owner: None,
         precondition: WritePrecondition::Absent,
         failed_hook: false,
+        content: desired.content(key),
     };
     let mut effects = Vec::new();
     for key in desired.objects() {
@@ -220,7 +226,14 @@ pub fn plan_helm_effects(
                 version,
                 failed_hook,
             } => {
-                let hook = desired.hooks().contains(key);
+                let hook = desired.hook(key);
+                if hook.is_some_and(|policy| !policy.contains(&crate::HookDeletion::BeforeCreation))
+                {
+                    return Err(conflict(
+                        "The selected Helm hook cannot replace its existing object.",
+                    ));
+                }
+                let hook = hook.is_some();
                 effects.push(Effect {
                     key: key.clone(),
                     kind: if hook {
@@ -232,6 +245,7 @@ pub fn plan_helm_effects(
                     live_owner: live_owner.clone(),
                     precondition: WritePrecondition::Exact(version.clone()),
                     failed_hook: *failed_hook,
+                    content: if hook { None } else { desired.content(key) },
                 });
                 if hook {
                     effects.push(create(key));
@@ -240,8 +254,8 @@ pub fn plan_helm_effects(
         }
     }
     if let Some(previous) = previous {
-        for key in previous.objects().difference(desired.objects()) {
-            if previous.hooks().contains(key) {
+        for key in previous.objects().filter(|key| !desired.contains(key)) {
+            if previous.hook(key).is_some() {
                 continue;
             }
             if let ObjectObservation::Present {
@@ -257,6 +271,7 @@ pub fn plan_helm_effects(
                     live_owner: live_owner.clone(),
                     precondition: WritePrecondition::Exact(version.clone()),
                     failed_hook: false,
+                    content: None,
                 });
             }
         }
@@ -264,12 +279,33 @@ pub fn plan_helm_effects(
     admit_effects(effects)
 }
 
-/// Admitted writes for exact targets and versions. Payloads stay with the provider.
+/// API writes that the server applies only under the given precondition.
+pub trait ConditionalApi {
+    /// Issue one admitted write.
+    ///
+    /// # Errors
+    /// Returns a conflict when the live object no longer satisfies the precondition.
+    fn write(
+        &mut self,
+        key: &ObjectKey,
+        kind: EffectKind,
+        expected: &WritePrecondition,
+        body: Option<&[u8]>,
+    ) -> Result<(), DeployError>;
+}
+
+/// Admitted writes for exact targets, payloads and versions.
 pub struct EffectSet(BTreeMap<ObjectKey, EffectPermit>);
 
 struct EffectPermit {
     owner: EffectOwner,
-    steps: VecDeque<(EffectKind, WritePrecondition)>,
+    steps: VecDeque<Step>,
+}
+
+struct Step {
+    kind: EffectKind,
+    expected: WritePrecondition,
+    content: Option<Content>,
 }
 
 impl EffectSet {
@@ -280,7 +316,42 @@ impl EffectSet {
             .get(key)?
             .steps
             .front()
-            .and_then(|(known, expected)| (*known == kind).then_some(expected))
+            .and_then(|step| (step.kind == kind).then_some(&step.expected))
+    }
+
+    /// Issue one requested write only when its target, verb, order and payload are admitted.
+    ///
+    /// # Errors
+    /// Refuses a write outside admission without calling the API, or returns its conflict.
+    #[implements("FR-112-AC-3", "FR-112-AC-4", "FR-112-AC-5")]
+    pub fn dispatch(
+        &mut self,
+        api: &mut impl ConditionalApi,
+        key: &ObjectKey,
+        kind: EffectKind,
+        body: Option<&[u8]>,
+    ) -> Result<(), DeployError> {
+        let refused = || conflict("The deployment write is outside its admitted effects.");
+        let step = self
+            .0
+            .get(key)
+            .and_then(|permit| permit.steps.front())
+            .filter(|step| step.kind == kind)
+            .ok_or_else(refused)?;
+        let content = body
+            .map(|body| Content::parse(body, key.namespace()))
+            .transpose()?;
+        if content != step.content {
+            return Err(refused());
+        }
+        api.write(key, kind, &step.expected, body)?;
+        self.confirm(key, kind)
+    }
+
+    /// Whether every admitted write was confirmed.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.0.values().all(|permit| permit.steps.is_empty())
     }
 
     /// Advance a target after its conditional write is verified by the server.
@@ -328,7 +399,10 @@ pub fn admit_effects(effects: Vec<Effect>) -> Result<EffectSet, DeployError> {
         });
         let follows_cleanup = matches!(
             permit.steps.front(),
-            Some((EffectKind::DeleteFailedHook, _))
+            Some(Step {
+                kind: EffectKind::DeleteFailedHook,
+                ..
+            })
         ) && permit.steps.len() == 1
             && effect.kind == EffectKind::Create
             && permit.owner == effect.owner;
@@ -337,7 +411,11 @@ pub fn admit_effects(effects: Vec<Effect>) -> Result<EffectSet, DeployError> {
                 "Multiple deployment writes target the same object during preflight.",
             ));
         }
-        permit.steps.push_back((effect.kind, effect.precondition));
+        permit.steps.push_back(Step {
+            kind: effect.kind,
+            expected: effect.precondition,
+            content: effect.content,
+        });
     }
     Ok(EffectSet(allowed))
 }
@@ -371,6 +449,7 @@ pub fn admit_secrets(
         if destination.key.kind != "Secret"
             || destination.keys.is_empty()
             || reserved.contains(&destination.key)
+            || destination.key.name.starts_with(HELM_STORAGE)
             || !registry_valid
         {
             return Err(conflict(

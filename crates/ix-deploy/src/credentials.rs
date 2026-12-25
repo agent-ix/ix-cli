@@ -3,7 +3,7 @@
 
 //! Parse chart Secret declarations without obtaining credential values (FR-113).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
@@ -16,6 +16,7 @@ use crate::{DeployError, EffectOwner, ObjectKey, ReleaseKey, SecretDestination};
 pub struct SecretContract {
     destination: SecretDestination,
     sources: Vec<ClusterSecretSource>,
+    generated: BTreeSet<String>,
 }
 
 impl SecretContract {
@@ -23,6 +24,17 @@ impl SecretContract {
     #[must_use]
     pub const fn destination(&self) -> &SecretDestination {
         &self.destination
+    }
+
+    /// Declared generator keys that the observed Secret does not already hold.
+    ///
+    /// An existing key keeps its value, so a retry never regenerates it.
+    #[implements("FR-110-AC-3")]
+    pub fn keys_to_generate<'a>(
+        &'a self,
+        existing: &'a BTreeSet<String>,
+    ) -> impl Iterator<Item = &'a str> {
+        self.generated.difference(existing).map(String::as_str)
     }
 
     pub(crate) fn cluster_sources(&self) -> &[ClusterSecretSource] {
@@ -79,7 +91,8 @@ enum SecretKind {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Key {
-    secret_key: String,
+    #[serde(rename = "secretKey")]
+    name: String,
     env: Option<EnvironmentNames>,
     prompt: Option<String>,
     required: Option<bool>,
@@ -157,7 +170,7 @@ pub(crate) fn parse(
 ) -> Result<Vec<SecretContract>, DeployError> {
     let failure = || invalid("A chart Secret contract is malformed.");
     let parsed: File = yaml_serde::from_slice(bytes).map_err(|_| failure())?;
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     parsed
         .secrets
         .into_iter()
@@ -178,12 +191,13 @@ pub(crate) fn parse(
             }
             let mut keys = BTreeMap::new();
             let mut sources = Vec::new();
+            let mut generated = BTreeSet::new();
             match declaration.kind {
                 SecretKind::Opaque
                     if !declaration.keys.is_empty() && declaration.registries.is_empty() =>
                 {
                     for key in declaration.keys {
-                        if !key_is_valid(&key.secret_key)
+                        if !key_is_valid(&key.name)
                             || key.env.as_ref().is_some_and(|env| !env.valid())
                         {
                             return Err(failure());
@@ -197,8 +211,11 @@ pub(crate) fn parse(
                                 sources.push(source.secret_key_ref.clone());
                             }
                         }
+                        if key.generate.is_some() {
+                            generated.insert(key.name.clone());
+                        }
                         let identity = serde_json::to_string(&key).map_err(|_| failure())?;
-                        if keys.insert(key.secret_key, identity).is_some() {
+                        if keys.insert(key.name, identity).is_some() {
                             return Err(conflict(
                                 "A chart declares multiple sources for one Secret key.",
                             ));
@@ -228,6 +245,7 @@ pub(crate) fn parse(
                     keys,
                 },
                 sources,
+                generated,
             })
         })
         .collect()

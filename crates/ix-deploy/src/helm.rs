@@ -3,42 +3,35 @@
 
 //! Scoped Helm rendering and observations (FR-107, FR-112 and FR-114).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::time::Duration;
 
-use ix_cluster::{CommandRequest, Context, Executor, Program};
-use ix_discovery::Namespace;
+use ix_cluster::{CommandRequest, Context, ErrorCode, Executor, Program};
 use ix_trace_rs::implements;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
-use crate::error::{conflict, invalid, unavailable};
+use crate::error::unavailable;
 use crate::values::strings;
-use crate::{DeployError, DeployErrorCode, DesiredRelease, ObjectKey, ReleaseObservation};
+use crate::{
+    Change, DeployError, DeployErrorCode, DesiredRelease, Plan, Preview, ReleaseKey, RenderMode,
+    RenderScope,
+};
 
 const HELM_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RESOURCES: usize = 2048;
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Redacted scope of a locally rendered chart.
-pub struct RenderScope {
-    objects: BTreeSet<ObjectKey>,
-    hooks: BTreeSet<ObjectKey>,
-}
-
-impl RenderScope {
-    /// All classified objects the render would write.
-    #[must_use]
-    pub const fn objects(&self) -> &BTreeSet<ObjectKey> {
-        &self.objects
-    }
-
-    /// Hook objects needing additional live effect admission.
-    #[must_use]
-    pub const fn hooks(&self) -> &BTreeSet<ObjectKey> {
-        &self.hooks
-    }
+/// Read-only deployment command selection.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum PreviewMode {
+    /// Describe selected inputs without comparing releases.
+    Plan,
+    /// Compare exact staged content against the observed Helm revision.
+    Diff,
+    /// Validate chart effects in the observed install or upgrade context.
+    DryRun,
 }
 
 /// Native supervised Helm read adapter.
@@ -60,16 +53,12 @@ impl HelmUpgrade {
     }
 }
 
-pub(crate) fn upgrade(release: &DesiredRelease) -> Result<HelmUpgrade, DeployError> {
-    if release.requires_dependency_resolution() {
-        return Err(unavailable(
-            "The staged chart requires a verified dependency resolution.",
-        ));
-    }
+pub(crate) fn upgrade(release: &DesiredRelease, context: &str) -> Result<HelmUpgrade, DeployError> {
+    check_dependencies(release)?;
     let mut command = args(["upgrade", "--install", release.key.name().as_str()]);
     command.push(release.chart.as_os_str().to_owned());
     command.extend(options(release));
-    command.push(OsString::from("--skip-crds"));
+    command.extend(args(["--kube-context", context, "--skip-crds"]));
     let values = stage_values(release, &mut command)?;
     Ok(HelmUpgrade {
         arguments: command,
@@ -84,7 +73,108 @@ impl<'a, E: Executor> Helm<'a, E> {
         Self { executor }
     }
 
-    /// Render the exact staged chart with no cluster credentials or writes.
+    /// Resolve missing or refreshed source dependencies in private staging.
+    ///
+    /// Helm receives empty, invocation-owned registry and repository configuration.
+    ///
+    /// # Errors
+    /// Refuses other repository kinds and an incomplete resolution.
+    #[implements("FR-106-AC-2")]
+    pub fn resolve_dependencies(&self, plan: Plan) -> Result<Plan, DeployError> {
+        plan.map_releases(|release| {
+            if !release.requires_dependency_resolution() {
+                return Ok(release);
+            }
+            crate::source::check_repositories(&release.chart)?;
+            let mut command = args(["dependency", "update"]);
+            command.push(release.chart.as_os_str().to_owned());
+            command.extend(registry_options(&release));
+            let config = client_configuration(&release)?;
+            self.run(&command, config.path().as_os_str(), RESOLVE_TIMEOUT)?;
+            crate::source::recapture(release)
+        })
+    }
+
+    /// Produce the host's redacted preview through the read-only Helm boundary.
+    ///
+    /// # Errors
+    /// Rejects an invalid planned render, or preserves interruptions and unknown dry-run modes.
+    #[implements(
+        "FR-107-AC-1",
+        "FR-107-AC-3",
+        "FR-114-AC-1",
+        "FR-114-AC-2",
+        "FR-114-AC-3"
+    )]
+    pub fn preview(
+        &self,
+        context: &Context,
+        plan: Plan,
+        mode: PreviewMode,
+    ) -> Result<Vec<Preview>, DeployError> {
+        let (plan, changes) = self.prepare(context, plan, mode)?;
+        plan.preview((mode != PreviewMode::Plan).then_some(&changes))
+    }
+
+    /// Bind a classified render to each release that the observed state lets Helm render.
+    #[implements("FR-112-AC-1", "FR-114-AC-1")]
+    pub(crate) fn prepare(
+        &self,
+        context: &Context,
+        plan: Plan,
+        mode: PreviewMode,
+    ) -> Result<(Plan, BTreeMap<ReleaseKey, Change>), DeployError> {
+        let mut scopes = BTreeMap::new();
+        let mut changes = BTreeMap::new();
+        for release in plan.releases() {
+            if mode == PreviewMode::Plan {
+                if release.pending_image.is_some() {
+                    scopes.insert(
+                        release.key().clone(),
+                        self.render(release, RenderMode::Install)?,
+                    );
+                }
+                continue;
+            }
+            let state =
+                optional_evidence(self.observe(context, release))?.unwrap_or(ReleaseState::Unknown);
+            let (scope, change) = match state {
+                ReleaseState::Absent => {
+                    (self.render(release, RenderMode::Install)?, Change::Install)
+                }
+                ReleaseState::Deployed(revision) => {
+                    let scope = self.render(release, RenderMode::Upgrade)?;
+                    let change = if mode == PreviewMode::Diff {
+                        match optional_evidence(self.stored(context, release, revision))? {
+                            Some(observed) if scope.same_effective_content(&observed) => {
+                                Change::Unchanged
+                            }
+                            Some(_) => Change::Upgrade,
+                            None => Change::Indeterminate,
+                        }
+                    } else {
+                        Change::Upgrade
+                    };
+                    (scope, change)
+                }
+                ReleaseState::Unknown if mode == PreviewMode::Diff => {
+                    changes.insert(release.key().clone(), Change::Indeterminate);
+                    continue;
+                }
+                ReleaseState::Unknown => {
+                    return Err(DeployError::new(
+                        DeployErrorCode::Indeterminate,
+                        "Cannot validate an install or upgrade without observing the selected Helm release.",
+                    ));
+                }
+            };
+            scopes.insert(release.key().clone(), scope);
+            changes.insert(release.key().clone(), change);
+        }
+        Ok((plan.bind_renders(scopes)?, changes))
+    }
+
+    /// Render the staged chart in the selected release context with no credentials or writes.
     ///
     /// # Errors
     /// Refuses unresolved dependencies, malformed template output and inadmissible targets.
@@ -95,46 +185,39 @@ impl<'a, E: Executor> Helm<'a, E> {
         "FR-114-AC-2",
         "FR-114-AC-3"
     )]
-    pub fn render(&self, release: &DesiredRelease) -> Result<RenderScope, DeployError> {
-        if release.requires_dependency_resolution() {
-            return Err(unavailable(
-                "The staged chart requires a verified dependency resolution.",
-            ));
-        }
+    pub fn render(
+        &self,
+        release: &DesiredRelease,
+        mode: RenderMode,
+    ) -> Result<RenderScope, DeployError> {
+        check_dependencies(release)?;
         let mut args = args(["template", release.key.name().as_str()]);
         args.push(release.chart.as_os_str().to_owned());
         let _values = stage_values(release, &mut args)?;
         args.extend(options(release));
         args.push(OsString::from("--include-crds"));
-        let mut empty_config = NamedTempFile::new_in(release.staging.path())
-            .map_err(|_| unavailable("Cannot stage the render client configuration."))?;
-        empty_config
-            .write_all(b"apiVersion: v1\nkind: Config\n")
-            .map_err(|_| unavailable("Cannot stage the render client configuration."))?;
-        let output = self.read(&args, Some(empty_config.path().as_os_str()))?;
-        render_scope(release, &output)
+        if mode == RenderMode::Upgrade {
+            args.push(OsString::from("--is-upgrade"));
+        }
+        let config = client_configuration(release)?;
+        let output = self.read(&args, config.path().as_os_str())?;
+        let mut scope = RenderScope::new(mode);
+        scope.collect(release, &output)?;
+        Ok(scope)
     }
 
-    /// Observe the selected namespaced release using the verified client config.
-    ///
-    /// # Errors
-    /// Returns a sanitized provider error when the exact release could not be queried.
     #[implements("FR-109-AC-2", "FR-114-AC-1")]
-    pub fn observe(
+    fn observe(
         &self,
         context: &Context,
         release: &DesiredRelease,
-    ) -> Result<ReleaseObservation, DeployError> {
+    ) -> Result<ReleaseState, DeployError> {
         let pattern = format!("^{}$", release.key.name().as_str());
-        let mut args = args([
+        let mut command = args([
             "list", "--all", "--max", "2", "--output", "json", "--filter", &pattern,
         ]);
-        args.extend(options(release));
-        args.extend([
-            OsString::from("--kube-context"),
-            OsString::from(context.name()),
-        ]);
-        let output = self.read(&args, Some(context.kubeconfig().as_os_str()))?;
+        command.extend(bound_options(context, release));
+        let output = self.read(&command, context.kubeconfig().as_os_str())?;
         let rows: Vec<ListRow> = serde_json::from_slice(&output).map_err(|_| {
             DeployError::new(
                 DeployErrorCode::Indeterminate,
@@ -142,28 +225,56 @@ impl<'a, E: Executor> Helm<'a, E> {
             )
         })?;
         match rows.as_slice() {
-            [] => Ok(ReleaseObservation::Absent),
+            [] => Ok(ReleaseState::Absent),
             [row]
                 if row.name == release.key.name().as_str()
                     && row.namespace == release.key.namespace().as_str()
                     && row.status == "deployed" =>
             {
-                Ok(ReleaseObservation::Deployed {
-                    revision: row.revision.parse().map_err(|_| {
-                        DeployError::new(
-                            DeployErrorCode::Indeterminate,
-                            "Helm release revision is invalid.",
-                        )
-                    })?,
-                    intent: None,
-                    ready: false,
-                })
+                Ok(row
+                    .revision
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|revision| *revision > 0)
+                    .map_or(ReleaseState::Unknown, ReleaseState::Deployed))
             }
-            _ => Ok(ReleaseObservation::Unknown),
+            _ => Ok(ReleaseState::Unknown),
         }
     }
 
-    fn read(&self, args: &[OsString], config: Option<&OsStr>) -> Result<Vec<u8>, DeployError> {
+    fn stored(
+        &self,
+        context: &Context,
+        release: &DesiredRelease,
+        revision: u64,
+    ) -> Result<RenderScope, DeployError> {
+        let mut scope = RenderScope::new(RenderMode::Upgrade);
+        let revision = revision.to_string();
+        for kind in ["manifest", "hooks"] {
+            let mut command = args([
+                "get",
+                kind,
+                release.key.name().as_str(),
+                "--revision",
+                &revision,
+            ]);
+            command.extend(bound_options(context, release));
+            let output = self.read(&command, context.kubeconfig().as_os_str())?;
+            scope.collect(release, &output)?;
+        }
+        Ok(scope)
+    }
+
+    fn read(&self, args: &[OsString], config: &OsStr) -> Result<Vec<u8>, DeployError> {
+        self.run(args, config, HELM_TIMEOUT)
+    }
+
+    fn run(
+        &self,
+        args: &[OsString],
+        config: &OsStr,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, DeployError> {
         let output = self
             .executor
             .execute(CommandRequest {
@@ -171,14 +282,21 @@ impl<'a, E: Executor> Helm<'a, E> {
                 args,
                 input: &[],
                 docker_host: None,
-                kubeconfig: config,
-                timeout: HELM_TIMEOUT,
+                kubeconfig: Some(config),
+                timeout,
             })
-            .map_err(|_| {
-                DeployError::new(
-                    DeployErrorCode::Provider,
-                    "The supervised Helm read failed.",
-                )
+            .map_err(|error| {
+                if error.code() == ErrorCode::Interrupted {
+                    DeployError::new(
+                        DeployErrorCode::Interrupted,
+                        "The Helm observation was interrupted.",
+                    )
+                } else {
+                    DeployError::new(
+                        DeployErrorCode::Provider,
+                        "The supervised Helm read failed.",
+                    )
+                }
             })?;
         if output.code != Some(0) {
             return Err(DeployError::new(
@@ -190,16 +308,54 @@ impl<'a, E: Executor> Helm<'a, E> {
     }
 }
 
+fn optional_evidence<T>(result: Result<T, DeployError>) -> Result<Option<T>, DeployError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.code() == DeployErrorCode::Interrupted => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn check_dependencies(release: &DesiredRelease) -> Result<(), DeployError> {
+    if release.requires_dependency_resolution() {
+        Err(unavailable(
+            "The staged chart requires a verified dependency resolution.",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn bound_options(context: &Context, release: &DesiredRelease) -> Vec<OsString> {
+    let mut arguments = options(release);
+    arguments.extend(args(["--kube-context", context.name()]));
+    arguments
+}
+
+/// A client configuration that names no cluster.
+fn client_configuration(release: &DesiredRelease) -> Result<NamedTempFile, DeployError> {
+    let failure = || unavailable("Cannot stage the Helm client configuration.");
+    let mut config = NamedTempFile::new_in(release.staging.path()).map_err(|_| failure())?;
+    config
+        .write_all(b"apiVersion: v1\nkind: Config\n")
+        .map_err(|_| failure())?;
+    Ok(config)
+}
+
 fn options(release: &DesiredRelease) -> Vec<OsString> {
-    let state = release.staging.path();
-    let dirs = ["registry.json", "repositories.yaml", "repositories"];
-    let flags = [
-        "--registry-config",
-        "--repository-config",
-        "--repository-cache",
-    ];
     let mut args = args(["--namespace", release.key.namespace().as_str()]);
-    for (flag, name) in flags.into_iter().zip(dirs) {
+    args.extend(registry_options(release));
+    args
+}
+
+fn registry_options(release: &DesiredRelease) -> Vec<OsString> {
+    let state = release.staging.path();
+    let mut args = Vec::new();
+    for (flag, name) in [
+        ("--registry-config", "registry.json"),
+        ("--repository-config", "repositories.yaml"),
+        ("--repository-cache", "repositories"),
+    ] {
         args.push(OsString::from(flag));
         args.push(state.join(name).into_os_string());
     }
@@ -225,66 +381,18 @@ fn stage_values(
     Ok(files)
 }
 
+enum ReleaseState {
+    Absent,
+    Deployed(u64),
+    Unknown,
+}
+
 #[derive(Deserialize)]
 struct ListRow {
     name: String,
     namespace: String,
     revision: String,
     status: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ManifestObject {
-    api_version: String,
-    kind: String,
-    metadata: Metadata,
-}
-
-#[derive(Deserialize)]
-struct Metadata {
-    name: String,
-    namespace: Option<String>,
-    #[serde(default)]
-    annotations: BTreeMap<String, String>,
-}
-
-fn render_scope(release: &DesiredRelease, rendered: &[u8]) -> Result<RenderScope, DeployError> {
-    let mut objects = BTreeSet::new();
-    let mut hooks = BTreeSet::new();
-    for (index, doc) in yaml_serde::Deserializer::from_slice(rendered).enumerate() {
-        if index == MAX_RESOURCES {
-            return Err(invalid("A Helm chart exceeds the rendered resource limit."));
-        }
-        let object = Option::<ManifestObject>::deserialize(doc)
-            .map_err(|_| invalid("Helm rendered an invalid Kubernetes object."))?;
-        let Some(object) = object else { continue };
-        let namespace = match object.metadata.namespace {
-            Some(namespace) => Namespace::try_new(&namespace)
-                .map_err(|_| invalid("Invalid rendered Kubernetes namespace."))?,
-            None => release.key.namespace().clone(),
-        };
-        if namespace != release.workload_namespace {
-            return Err(conflict(
-                "A rendered object is outside the admitted workload namespace.",
-            ));
-        }
-        let key = ObjectKey::try_new(
-            &object.api_version,
-            &object.kind,
-            namespace,
-            &object.metadata.name,
-        )?;
-        if object.metadata.annotations.contains_key("helm.sh/hook") {
-            hooks.insert(key.clone());
-        }
-        if !objects.insert(key) {
-            return Err(conflict(
-                "A chart renders multiple objects with the same identity.",
-            ));
-        }
-    }
-    Ok(RenderScope { objects, hooks })
 }
 
 fn args<const N: usize>(args: [&str; N]) -> Vec<OsString> {

@@ -3,7 +3,9 @@
 
 //! Ordered intent and observation-led recovery (FR-105, FR-109 through FR-111, FR-114).
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest::{Context, SHA256};
@@ -12,10 +14,11 @@ use ix_trace_rs::implements;
 use serde::Serialize;
 use tempfile::TempDir;
 
-use crate::error::{conflict, invalid};
+use crate::error::{conflict, invalid, unavailable};
 use crate::{
-    DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, ObjectKey, SecretContract,
-    SecretDestination, Values, admit_secrets,
+    DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad, NodeLoadReport, ObjectKey,
+    RenderMode, RenderScope, SecretContract, SecretDestination, Values, WorkloadReport,
+    WorkloadState, admit_secrets,
 };
 
 /// A DNS-compatible Helm release name validated against Helm's length limit.
@@ -69,6 +72,17 @@ impl ReleaseKey {
     }
 }
 
+/// Whether the selected source builds and loads its own images.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceBuild {
+    /// The source declares no complete build and load pair.
+    None,
+    /// The load recipe names only the bound kind target.
+    Bound,
+    /// The load recipe could reach another cluster.
+    Unbound,
+}
+
 /// Exact staged chart inputs, validated values, and inter-release prerequisites.
 pub struct DesiredRelease {
     pub(crate) key: ReleaseKey,
@@ -78,7 +92,7 @@ pub struct DesiredRelease {
     pub(crate) settings: BTreeMap<String, String>,
     pub(crate) prerequisites: Vec<ReleaseKey>,
     pub(crate) site_path: Option<PathBuf>,
-    pub(crate) source_build: bool,
+    pub(crate) source_build: SourceBuild,
     pub(crate) refresh_dependencies: bool,
     pub(crate) source: bool,
     pub(crate) provenance: String,
@@ -87,6 +101,9 @@ pub struct DesiredRelease {
     pub(crate) chart_identity: [u8; 32],
     pub(crate) secrets: Vec<SecretContract>,
     pub(crate) pull_secret: bool,
+    pub(crate) pending_image: Option<crate::image::PendingImage>,
+    pub(crate) scope: Option<RenderScope>,
+    pub(crate) authority: Option<Box<dyn Any>>,
 }
 
 impl DesiredRelease {
@@ -111,7 +128,19 @@ impl DesiredRelease {
     /// Whether the selected source requires a verified local build and load.
     #[must_use]
     pub const fn requires_local_build(&self) -> bool {
-        self.source_build
+        !matches!(self.source_build, SourceBuild::None)
+    }
+
+    /// Classified render bound to this release, once the plan was prepared.
+    #[must_use]
+    pub const fn scope(&self) -> Option<&RenderScope> {
+        self.scope.as_ref()
+    }
+
+    /// The host's exact marketplace handoff, for reauthorization at operation start.
+    #[must_use]
+    pub fn authority<T: 'static>(&self) -> Option<&T> {
+        self.authority.as_deref()?.downcast_ref()
     }
 
     /// Whether selected source dependencies require resolution before rendering.
@@ -152,7 +181,7 @@ impl DesiredRelease {
         }
         add_part(
             &mut digest,
-            &[u8::from(self.source), u8::from(self.source_build)],
+            &[u8::from(self.source), u8::from(self.requires_local_build())],
         );
         let mut bytes = [0; 32];
         bytes.copy_from_slice(digest.finish().as_ref());
@@ -238,7 +267,7 @@ pub struct Preview {
 /// An exact cluster selection and dependency-ordered invocation.
 pub struct Plan {
     cluster: String,
-    releases: Vec<DesiredRelease>,
+    pub(crate) releases: Vec<DesiredRelease>,
 }
 
 impl Plan {
@@ -346,19 +375,18 @@ impl Plan {
     #[implements("FR-114-AC-1", "FR-114-AC-2", "FR-114-AC-3")]
     pub fn preview(
         &self,
-        mut observe: Option<&mut dyn FnMut(&DesiredRelease) -> ReleaseObservation>,
+        changes: Option<&BTreeMap<ReleaseKey, Change>>,
     ) -> Result<Vec<Preview>, DeployError> {
         self.releases
             .iter()
             .map(|release| {
-                let change = if let Some(observe) = &mut observe {
-                    Some(classify(release.intent()?, observe(release)))
-                } else {
-                    None
-                };
+                let change = changes.and_then(|changes| changes.get(&release.key).copied());
                 let mut prerequisites = Vec::new();
-                if release.source_build {
+                if release.requires_local_build() {
                     prerequisites.push("verified_local_build");
+                }
+                if release.source_build == SourceBuild::Unbound {
+                    prerequisites.push("target_bound_image_load");
                 }
                 if release.refresh_dependencies {
                     prerequisites.push("resolved_chart_dependencies");
@@ -366,17 +394,62 @@ impl Plan {
                 if release.pull_secret || !release.secrets.is_empty() {
                     prerequisites.push("scoped_deployment_credentials");
                 }
+                if release.pending_image.is_some() {
+                    prerequisites.push("verified_helm_render");
+                }
                 Ok(Preview {
                     key: release.key.clone(),
                     change,
                     site_path: release.site_path.clone(),
                     provenance: release.provenance.clone(),
                     workload_namespace: release.workload_namespace.clone(),
-                    children: release.child_rows.clone(),
+                    children: if release.pending_image.is_none() {
+                        release.child_rows.clone()
+                    } else {
+                        Vec::new()
+                    },
                     prerequisites,
                 })
             })
             .collect()
+    }
+
+    /// Bind each classified render to its release and derive the work it requires.
+    pub(crate) fn bind_renders(
+        mut self,
+        mut rendered: BTreeMap<ReleaseKey, RenderScope>,
+    ) -> Result<Self, DeployError> {
+        let mut reserved = BTreeSet::new();
+        for release in &mut self.releases {
+            let Some(scope) = rendered.remove(&release.key) else {
+                continue;
+            };
+            for object in scope.objects() {
+                if !reserved.insert(object.clone()) {
+                    return Err(conflict("Two releases render writes to the same resource."));
+                }
+            }
+            if let Some(image) = release.pending_image.take() {
+                image.bind(release, &scope)?;
+            }
+            release.scope = Some(scope);
+        }
+        self.secret_destinations(&reserved)?;
+        Self::new(self.cluster, self.releases)
+    }
+
+    pub(crate) fn map_releases(
+        self,
+        change: impl FnMut(DesiredRelease) -> Result<DesiredRelease, DeployError>,
+    ) -> Result<Self, DeployError> {
+        Ok(Self {
+            cluster: self.cluster,
+            releases: self
+                .releases
+                .into_iter()
+                .map(change)
+                .collect::<Result<_, _>>()?,
+        })
     }
 
     /// Apply admitted actions through one bound provider session.
@@ -397,10 +470,29 @@ impl Plan {
         provider: &mut impl ApplySession,
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
+        if self.releases.iter().any(|release| release.scope.is_none()) {
+            return Err(unavailable(
+                "Every release requires a classified render before apply.",
+            ));
+        }
+        if self
+            .releases
+            .iter()
+            .any(|release| release.source_build == SourceBuild::Unbound)
+        {
+            return Err(unavailable(
+                "A source image load does not select the bound cluster.",
+            ));
+        }
         let prepared = self
             .releases
             .iter()
-            .map(|release| Ok((release.intent()?, crate::helm::upgrade(release)?)))
+            .map(|release| {
+                Ok((
+                    release.intent()?,
+                    crate::helm::upgrade(release, provider.context())?,
+                ))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         provider.preflight(self)?;
         let mut outcomes = BTreeMap::new();
@@ -422,7 +514,8 @@ impl Plan {
             if report.outcome == Outcome::Unchanged {
                 report.stage = Stage::Complete;
             }
-            stopped |= !continue_on_error && !report.outcome.succeeded();
+            stopped |= report.diagnostic == Some(DeployErrorCode::Interrupted.as_str())
+                || !continue_on_error && !report.outcome.succeeded();
             outcomes.insert(release.key.clone(), report.outcome);
             reports.push(report);
         }
@@ -490,29 +583,39 @@ fn apply_release(
     let current = match provider.observe(release) {
         Ok(current) => current,
         Err(error) => {
-            return ApplyReport::diagnostic(release, Stage::Observe, error, Outcome::Indeterminate);
+            return ApplyReport::diagnostic(
+                release,
+                Stage::Observe,
+                &error,
+                Outcome::Indeterminate,
+            );
         }
     };
     let change = classify(intent, current);
     if change == Change::Indeterminate {
         return ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate);
     }
-    let images = if release.requires_local_build() {
-        match provider.prepare_image(release) {
-            Ok(images) => images,
-            Err(error) => {
-                return ApplyReport::diagnostic(
-                    release,
-                    Stage::BuildLoad,
-                    error,
-                    Outcome::Indeterminate,
-                );
-            }
-        }
-    } else {
-        ImageChange::Unchanged
+    let mode = release.scope.as_ref().map(RenderScope::mode);
+    if matches!(change, Change::Install | Change::Upgrade)
+        && mode
+            != Some(if change == Change::Install {
+                RenderMode::Install
+            } else {
+                RenderMode::Upgrade
+            })
+    {
+        return ApplyReport::diagnostic(
+            release,
+            Stage::Observe,
+            &conflict("The release changed between absent and deployed after its render."),
+            Outcome::Failed,
+        );
+    }
+    let (images, nodes) = match load_images(provider, release) {
+        Ok(loaded) => loaded,
+        Err(report) => return *report,
     };
-    match change {
+    let mut report = match change {
         Change::Unchanged if images == ImageChange::Unchanged => {
             ApplyReport::new(release, Stage::Complete, Outcome::Unchanged)
         }
@@ -520,22 +623,93 @@ fn apply_release(
         Change::Indeterminate => ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate),
         change @ (Change::Install | Change::Upgrade) => {
             let sent = provider.dispatch(release, change, current, command);
-            match (provider.observe(release), sent) {
-                (
-                    Ok(
-                        observed @ ReleaseObservation::Deployed {
-                            intent: Some(applied),
-                            ..
-                        },
-                    ),
-                    _,
-                ) if applied == intent => finish(provider, release, observed, images),
-                (Ok(ReleaseObservation::Absent | ReleaseObservation::Failed), Err(error)) => {
-                    ApplyReport::diagnostic(release, Stage::Helm, error, Outcome::Failed)
-                }
-                _ => ApplyReport::new(release, Stage::Helm, Outcome::Indeterminate),
+            ApplyReport {
+                helm_started: true,
+                ..settle(provider, release, intent, sent, images)
             }
         }
+    };
+    report.nodes = nodes;
+    report
+}
+
+/// Build and load a source image, or report why Helm must not start.
+fn load_images(
+    provider: &mut impl ApplySession,
+    release: &DesiredRelease,
+) -> Result<(ImageChange, Vec<NodeLoadReport>), Box<ApplyReport>> {
+    if !release.requires_local_build() {
+        return Ok((ImageChange::Unchanged, Vec::new()));
+    }
+    let prepared = provider.prepare_image(release).map_err(|error| {
+        Box::new(ApplyReport::diagnostic(
+            release,
+            Stage::BuildLoad,
+            &error,
+            Outcome::Indeterminate,
+        ))
+    })?;
+    let loaded = !prepared.nodes.is_empty()
+        && prepared
+            .nodes
+            .iter()
+            .all(|node| node.state == NodeLoad::Verified);
+    if loaded {
+        Ok((prepared.change, prepared.nodes))
+    } else {
+        Err(Box::new(ApplyReport {
+            nodes: prepared.nodes,
+            diagnostic: Some(DeployErrorCode::Indeterminate.as_str()),
+            ..ApplyReport::new(release, Stage::BuildLoad, Outcome::Indeterminate)
+        }))
+    }
+}
+
+/// Decide a dispatched release from observed state, never from its reply alone.
+#[implements("FR-109-AC-3", "FR-110-AC-1", "FR-110-AC-2")]
+fn settle(
+    provider: &mut impl ApplySession,
+    release: &DesiredRelease,
+    intent: Intent,
+    sent: Result<(), DeployError>,
+    images: ImageChange,
+) -> ApplyReport {
+    let observed = provider.observe(release);
+    if let Ok(
+        deployed @ ReleaseObservation::Deployed {
+            revision,
+            intent: Some(applied),
+            ready,
+        },
+    ) = observed
+        && applied == intent
+    {
+        return match sent {
+            Err(error) if error.code() == DeployErrorCode::Interrupted => {
+                // An interruption permits no more work, so a restart may still be missing.
+                let outcome = if ready && images == ImageChange::Unchanged {
+                    Outcome::Converged
+                } else {
+                    Outcome::Indeterminate
+                };
+                ApplyReport {
+                    revision: Some(revision),
+                    ..ApplyReport::diagnostic(release, Stage::Helm, &error, outcome)
+                }
+            }
+            _ => finish(provider, release, deployed, images),
+        };
+    }
+    match (observed, sent) {
+        (Ok(ReleaseObservation::Absent | ReleaseObservation::Failed), Err(error))
+            if !error.code().uncertain() =>
+        {
+            ApplyReport::diagnostic(release, Stage::Helm, &error, Outcome::Failed)
+        }
+        (_, Err(error)) | (Err(error), Ok(())) => {
+            ApplyReport::diagnostic(release, Stage::Helm, &error, Outcome::Indeterminate)
+        }
+        _ => ApplyReport::new(release, Stage::Helm, Outcome::Indeterminate),
     }
 }
 
@@ -555,19 +729,47 @@ fn finish(
         ApplyReport::new(release, Stage::Complete, Outcome::Converged)
     } else {
         match provider.finish(release, revision, images) {
-            Ok(()) => ApplyReport::new(release, Stage::Complete, Outcome::Converged),
+            Ok(workloads) => {
+                let outcome = readiness(release, &workloads);
+                let stage = if outcome == Outcome::Converged {
+                    Stage::Complete
+                } else {
+                    Stage::Readiness
+                };
+                ApplyReport {
+                    workloads,
+                    ..ApplyReport::new(release, stage, outcome)
+                }
+            }
             Err(error) => {
-                let outcome = if error.code() == DeployErrorCode::Indeterminate {
+                let outcome = if error.code().uncertain() {
                     Outcome::Indeterminate
                 } else {
                     Outcome::Failed
                 };
-                ApplyReport::diagnostic(release, Stage::Readiness, error, outcome)
+                ApplyReport::diagnostic(release, Stage::Readiness, &error, outcome)
             }
         }
     };
     report.revision = Some(revision);
     report
+}
+
+/// Combine workload rows, treating a rendered workload without a row as unverified.
+fn readiness(release: &DesiredRelease, reports: &[WorkloadReport]) -> Outcome {
+    let state = |state| reports.iter().any(|report| report.state == state);
+    let complete = release.scope.as_ref().is_some_and(|scope| {
+        scope
+            .workloads()
+            .all(|(workload, _)| reports.iter().any(|report| report.workload == *workload))
+    });
+    if state(WorkloadState::Failed) {
+        Outcome::Failed
+    } else if !complete || state(WorkloadState::Indeterminate) {
+        Outcome::Indeterminate
+    } else {
+        Outcome::Converged
+    }
 }
 
 /// Whether a newly verified local image requires workload reconciliation.
@@ -579,8 +781,19 @@ pub enum ImageChange {
     Changed,
 }
 
+/// Evidence of source image preparation for the observed target nodes.
+pub struct PreparedImage {
+    /// Whether the intended image differs from the release's observed image.
+    pub change: ImageChange,
+    /// Observation of each node that may run the workload.
+    pub nodes: Vec<NodeLoadReport>,
+}
+
 /// Contract for an invocation that can guard live mutations and report authoritative observations.
 pub trait ApplySession {
+    /// Name of the only context in the provider's guarded client configuration.
+    fn context(&self) -> &str;
+
     /// Reobserve the bound target, verify all admitted effects and resolve determinable credentials.
     ///
     /// # Errors
@@ -597,8 +810,8 @@ pub trait ApplySession {
     ///
     /// # Errors
     /// Returns a typed refusal when the image or node observations are incomplete.
-    fn prepare_image(&mut self, _release: &DesiredRelease) -> Result<ImageChange, DeployError> {
-        Err(crate::error::unavailable(
+    fn prepare_image(&mut self, _release: &DesiredRelease) -> Result<PreparedImage, DeployError> {
+        Err(unavailable(
             "The guarded source image provider is unavailable.",
         ))
     }
@@ -617,6 +830,8 @@ pub trait ApplySession {
 
     /// Verify remaining workload effects for one confirmed Helm revision.
     ///
+    /// Return one row for every rendered workload.
+    ///
     /// # Errors
     /// Returns the failure without undoing verified effects.
     fn finish(
@@ -624,7 +839,7 @@ pub trait ApplySession {
         release: &DesiredRelease,
         revision: u64,
         images: ImageChange,
-    ) -> Result<(), DeployError>;
+    ) -> Result<Vec<WorkloadReport>, DeployError>;
 }
 
 /// Stage that owns a deployment outcome.
@@ -684,6 +899,57 @@ pub struct ApplyReport {
     pub revision: Option<u64>,
     /// Stable diagnostic code, when available.
     pub diagnostic: Option<&'static str>,
+    /// Whether Helm dispatch started during this invocation.
+    pub helm_started: bool,
+    /// Exact node outcomes when the release required local image preparation.
+    pub nodes: Vec<NodeLoadReport>,
+    /// Workload outcomes under the committed revision.
+    pub workloads: Vec<WorkloadReport>,
+}
+
+impl fmt::Display for ApplyReport {
+    #[implements("FR-111-AC-2", "FR-111-AC-3", "FR-111-AC-4")]
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}/{}: {} at {}",
+            self.key.namespace,
+            self.key.name.as_str(),
+            label(&self.outcome)?,
+            label(&self.stage)?
+        )?;
+        if let Some(revision) = self.revision {
+            write!(formatter, ", revision {revision}")?;
+        }
+        if let Some(diagnostic) = self.diagnostic {
+            write!(formatter, ", {diagnostic}")?;
+        }
+        if !self.helm_started {
+            formatter.write_str(", Helm not started")?;
+        }
+        for node in &self.nodes {
+            write!(formatter, "\n  Node {}: {}", node.node, label(&node.state)?)?;
+        }
+        for row in &self.workloads {
+            write!(
+                formatter,
+                "\n  {} {}/{}: {}",
+                row.workload.kind(),
+                row.workload.namespace(),
+                row.workload.name(),
+                label(&row.state)?
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Structured spelling of a unit enum, shared with the terminal report.
+fn label(value: &impl Serialize) -> Result<String, fmt::Error> {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(name)) => Ok(name),
+        _ => Err(fmt::Error),
+    }
 }
 
 impl ApplyReport {
@@ -694,13 +960,16 @@ impl ApplyReport {
             outcome,
             revision: None,
             diagnostic: None,
+            helm_started: false,
+            nodes: Vec::new(),
+            workloads: Vec::new(),
         }
     }
 
     fn diagnostic(
         release: &DesiredRelease,
         stage: Stage,
-        error: DeployError,
+        error: &DeployError,
         outcome: Outcome,
     ) -> Self {
         Self {

@@ -14,6 +14,8 @@ pub enum DeployErrorCode {
     Unavailable,
     /// A live provider state cannot authorize or confirm the next effect.
     Indeterminate,
+    /// The invocation was interrupted.
+    Interrupted,
     /// A provider failed before confirming the operation.
     Provider,
 }
@@ -27,6 +29,7 @@ impl DeployErrorCode {
             Self::Conflict => "deploy_conflict",
             Self::Unavailable => "deploy_unavailable",
             Self::Indeterminate => "deploy_indeterminate",
+            Self::Interrupted => "deploy_interrupted",
             Self::Provider => "deploy_provider_failed",
         }
     }
@@ -39,6 +42,7 @@ impl DeployErrorCode {
             Self::Conflict,
             Self::Unavailable,
             Self::Indeterminate,
+            Self::Interrupted,
             Self::Provider,
         ]
     }
@@ -50,6 +54,10 @@ impl DeployErrorCode {
             .iter()
             .copied()
             .find(|kind| kind.as_str() == code)
+    }
+
+    pub(crate) const fn uncertain(self) -> bool {
+        matches!(self, Self::Indeterminate | Self::Interrupted)
     }
 }
 
