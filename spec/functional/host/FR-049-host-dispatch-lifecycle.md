@@ -51,7 +51,7 @@ The host shall validate the arguments that follow the route path against the adm
 
 Write an offline result to stdout. A write failure returns `output_failed` with the kit Internal outcome.
 
-The user's shell evaluates a completion script, so no admitted text may run as code there. The host shall omit from the script each completion value that contains a character other than an ASCII letter, a digit or one of `_-./:,`. Such a value stays in the route's help and remains accepted as an argument. The host shall quote admitted help text for the selected shell.
+The user's shell evaluates a completion script, so no admitted text may run as code there. The host shall omit from the script each completion value that contains a character other than an ASCII letter, a digit or one of `_-./:@+,`. Such a value stays in the route's help and remains accepted as an argument. The host shall quote admitted help text for the selected shell.
 
 ### start
 
