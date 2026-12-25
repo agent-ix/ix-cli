@@ -57,37 +57,34 @@ impl ConfigRoots {
             None,
             None,
         );
-        let (user, user_origin, cache) = match selected.value {
-            Some(path) => {
-                let user = resolve_path(cwd, &path);
-                let cache = user.join("cache");
-                let origin = if selected.source == Source::Flag {
-                    Origin::Flag
-                } else {
-                    Origin::Environment("IX_CONFIG_ROOT")
-                };
-                (user, origin, cache)
-            }
-            None => {
-                let config_home = nonempty_path(env, "XDG_CONFIG_HOME");
-                let cache_home = nonempty_path(env, "XDG_CACHE_HOME");
-                let home = if config_home.is_none() || cache_home.is_none() {
-                    nonempty_path(env, if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                        .or_else(home::home_dir)
-                } else {
-                    None
-                };
-                let origin = if config_home.is_some() {
-                    Origin::Environment("XDG_CONFIG_HOME")
-                } else {
-                    Origin::Default
-                };
-                let user = base(config_home, home.as_deref(), ".config")
-                    .ok_or(ConfigError::RootUnavailable("configuration"))?;
-                let cache = base(cache_home, home.as_deref(), ".cache")
-                    .ok_or(ConfigError::RootUnavailable("cache"))?;
-                (resolve_path(cwd, &user), origin, resolve_path(cwd, &cache))
-            }
+        let (user, user_origin, cache) = if let Some(path) = selected.value {
+            let user = resolve_path(cwd, &path);
+            let cache = user.join("cache");
+            let origin = if selected.source == Source::Flag {
+                Origin::Flag
+            } else {
+                Origin::Environment("IX_CONFIG_ROOT")
+            };
+            (user, origin, cache)
+        } else {
+            let config_home = nonempty_path(env, "XDG_CONFIG_HOME");
+            let cache_home = nonempty_path(env, "XDG_CACHE_HOME");
+            let home = if config_home.is_none() || cache_home.is_none() {
+                nonempty_path(env, if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .or_else(home::home_dir)
+            } else {
+                None
+            };
+            let origin = if config_home.is_some() {
+                Origin::Environment("XDG_CONFIG_HOME")
+            } else {
+                Origin::Default
+            };
+            let user = base(config_home, home.as_deref(), ".config")
+                .ok_or(ConfigError::RootUnavailable("configuration"))?;
+            let cache = base(cache_home, home.as_deref(), ".cache")
+                .ok_or(ConfigError::RootUnavailable("cache"))?;
+            (resolve_path(cwd, &user), origin, resolve_path(cwd, &cache))
         };
         Ok(Self {
             user,
