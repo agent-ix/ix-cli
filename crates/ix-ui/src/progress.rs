@@ -15,7 +15,7 @@ use url::Url;
 use crate::layout::{cells, hanging, line, safe};
 use crate::session::{final_error_key, write_diagnostic};
 use crate::theme::Style;
-use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Renderer};
+use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Record, Renderer};
 
 /// The current phase state supplied by a controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -388,6 +388,26 @@ impl<'a, W: Write> ProgressSession<'a, W> {
         let answer = frame.pause(|writer| self.renderer.terminal_prompt(writer, true, prompt))?;
         frame.draw(&self.renderer.phases(latest))?;
         Ok(answer)
+    }
+
+    /// Write a diagnostic above the live view, or in arrival order on a pipe.
+    ///
+    /// Update the session afterwards to resume the live view.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's writer error or a serialization error.
+    #[implements("FR-048-AC-11")]
+    pub fn diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
+        let (renderer, format) = (self.renderer, self.format);
+        match &mut self.output {
+            ProgressOutput::Terminal(frame) => {
+                frame.pause(|writer| write_diagnostic(writer, renderer, format, record))
+            }
+            ProgressOutput::Plain { writer, .. } => {
+                write_diagnostic(*writer, renderer, format, record)
+            }
+        }
     }
 
     /// Present the current snapshot as a redraw or a sequence of transitions.

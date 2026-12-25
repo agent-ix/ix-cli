@@ -11,9 +11,13 @@ mod dispatch;
 mod help;
 mod lifecycle;
 mod marketplace;
+#[cfg(all(test, unix))]
+mod module_tests;
+mod modules;
 mod routes;
 mod terminal;
 
+use std::cell::{LazyCell, OnceCell};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -72,10 +76,14 @@ fn execute(
     stderr: &mut impl Write,
     terminal: &Terminal,
 ) -> ExitCode {
+    // Only help, completion and roots outside the built-in tree read the registry.
+    let modules = LazyCell::new(|| providers.modules());
+    // Dropped after the last write, so that a signal can end a blocked host.
+    let supervision = OnceCell::new();
     let mut command = routes::command();
     let parsed = command.try_get_matches_from_mut(args);
     let plan = match &parsed {
-        Ok(matches) => match dispatch::select(&command, matches) {
+        Ok(matches) => match dispatch::select(&command, matches, || &*modules) {
             Ok(selected) => Plan::Dispatch(selected),
             Err(error) => Plan::Rejected(error),
         },
@@ -113,17 +121,21 @@ fn execute(
         terminal: &mut diagnostics,
     };
     let result = match plan {
-        Plan::Dispatch(selected) => dispatch::run(selected, providers, &mut output),
+        Plan::Dispatch(selected) => {
+            dispatch::run(selected, providers, || &*modules, &supervision, &mut output)
+        }
         Plan::Rejected(error) => Err(error),
         Plan::Parser(error) => match error.kind() {
-            ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                help::requested(args, output.renderer)
+            ErrorKind::DisplayHelp
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            // `ix help <root>` can name a module that the built-in parser does not know.
+            | ErrorKind::InvalidSubcommand => {
+                help::requested(args, output.renderer, &modules)
                     .and_then(|help| dispatch::write_output(output.stdout, help.as_bytes()))
             }
             ErrorKind::DisplayVersion => {
                 dispatch::write_output(output.stdout, error.to_string().as_bytes())
             }
-            ErrorKind::InvalidSubcommand => Err(HostError::UnknownCommand),
             kind => Err(HostError::invalid_invocation(kind)),
         },
     };
@@ -143,36 +155,32 @@ mod tests {
     use std::cell::Cell;
     use std::ffi::OsString;
     use std::io::{self, Write};
-    use std::path::Path;
     use std::process::ExitCode;
 
     use ix_cli_kit::Outcome;
     use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
+    use ix_marketplace::execution::ModuleRegistry;
+    use ix_module::protocol::BrokerFailure;
     use ix_trace_rs::trace;
 
     use super::{Terminal, execute};
-    use crate::dispatch::{OptionalRoute, Providers};
+    use crate::dispatch::Providers;
+    use crate::routes;
 
+    /// Counts reads of an empty installation set.
     #[derive(Default)]
-    struct Resolver<'a> {
-        calls: Cell<usize>,
-        route: Cell<Option<OptionalRoute>>,
-        path: Option<&'a Path>,
+    struct Resolver {
+        reads: Cell<usize>,
     }
 
-    impl Providers for Resolver<'_> {
-        fn entrypoint(&self, route: OptionalRoute) -> Option<&Path> {
-            self.calls.set(self.calls.get() + 1);
-            self.route.set(Some(route));
-            self.path
+    impl Providers for Resolver {
+        fn modules(&self) -> ModuleRegistry<'_> {
+            self.reads.set(self.reads.get() + 1);
+            ModuleRegistry::new(routes::reserved_roots())
         }
     }
 
-    fn invoke(
-        args: &[&str],
-        resolver: &Resolver<'_>,
-        stdout: &mut impl Write,
-    ) -> (ExitCode, Vec<u8>) {
+    fn invoke(args: &[&str], resolver: &Resolver, stdout: &mut impl Write) -> (ExitCode, Vec<u8>) {
         let args = ["ix", "--diagnostics-format=json"]
             .into_iter()
             .chain(args.iter().copied())
@@ -185,14 +193,19 @@ mod tests {
 
     #[trace("FR-049-AC-1", "FR-049-AC-2")]
     #[test]
-    fn offline_and_rejected_requests_skip_provider_resolution() {
+    fn only_help_and_completion_read_static_module_metadata() {
         let resolver = Resolver::default();
-        for args in [&["--help"][..], &["version"], &["completion", "bash"]] {
+        for (args, reads) in [
+            (&["version"][..], 0),
+            (&["--help"], 1),
+            (&["completion", "bash"], 2),
+        ] {
             let mut output = Vec::new();
             let (exit, diagnostics) = invoke(args, &resolver, &mut output);
             assert_eq!(exit, ExitCode::SUCCESS, "{args:?}: {diagnostics:?}");
             assert!(!output.is_empty(), "{args:?}");
             assert!(diagnostics.is_empty(), "{args:?}");
+            assert_eq!(resolver.reads.get(), reads, "{args:?}");
         }
         for (args, expected) in [
             (
@@ -207,12 +220,27 @@ mod tests {
             assert!(output.is_empty(), "{args:?}");
             assert!(!diagnostics.is_empty(), "{args:?}");
         }
-        assert_eq!(resolver.calls.get(), 0);
+        assert_eq!(resolver.reads.get(), 2);
     }
 
-    #[trace("FR-048-AC-5")]
+    /// Supplies an installation set in which `flow` cannot run.
+    struct Ineligible;
+
+    impl Providers for Ineligible {
+        fn modules(&self) -> ModuleRegistry<'_> {
+            let mut registry = ModuleRegistry::new(routes::reserved_roots());
+            assert!(
+                registry
+                    .register_ineligible("flow", BrokerFailure::TrustDenied)
+                    .is_ok()
+            );
+            registry
+        }
+    }
+
+    #[trace("FR-048-AC-5", "FR-049-AC-8")]
     #[test]
-    fn help_ignores_an_invalid_optional_provider_at_both_widths() {
+    fn help_omits_an_ineligible_module_at_both_widths() {
         use ix_ui::{Capabilities, Renderer, Theme};
 
         for width in [40, 80] {
@@ -234,102 +262,51 @@ mod tests {
                 let mut baseline = Vec::new();
                 let mut present = Vec::new();
                 let mut stderr = Vec::new();
-                let absent = Resolver::default();
-                let invalid = Resolver {
-                    path: Some(Path::new("invalid-relative-provider")),
-                    ..Resolver::default()
-                };
                 assert_eq!(
-                    execute(&args, &absent, &mut baseline, &mut stderr, &terminal),
+                    execute(
+                        &args,
+                        &Resolver::default(),
+                        &mut baseline,
+                        &mut stderr,
+                        &terminal
+                    ),
                     ExitCode::SUCCESS
                 );
                 assert_eq!(
-                    execute(&args, &invalid, &mut present, &mut stderr, &terminal),
+                    execute(&args, &Ineligible, &mut present, &mut stderr, &terminal),
                     ExitCode::SUCCESS
                 );
                 assert!(!baseline.is_empty());
                 assert_eq!(baseline, present);
-                assert_eq!(
-                    crate::help::requested(&args, terminal.stdout)
-                        .ok()
-                        .as_deref()
-                        .map(str::as_bytes),
-                    Some(baseline.as_slice()),
-                );
                 assert!(stderr.is_empty());
-                assert_eq!(absent.calls.get(), 0);
-                assert_eq!(invalid.calls.get(), 0);
             }
         }
-    }
-
-    #[trace("FR-049-AC-3", "FR-049-AC-4")]
-    #[test]
-    fn provider_resolution_distinguishes_absence_invalid_path_and_spawn_failure()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let executable = std::env::current_exe()?;
-        let impossible_path = executable.join("ix-provider");
-        for (path, outcome, kind, reason) in [
-            (None, Outcome::Refused, "provider_unavailable", None),
-            (
-                Some(Path::new("relative-provider")),
-                Outcome::Internal,
-                "provider_failed",
-                None,
-            ),
-            (
-                Some(impossible_path.as_path()),
-                Outcome::Internal,
-                "provider_failed",
-                Some("spawn"),
-            ),
-        ] {
-            let resolver = Resolver {
-                path,
-                ..Resolver::default()
-            };
-            let mut output = Vec::new();
-            let (exit, diagnostics) = invoke(&["flow"], &resolver, &mut output);
-            assert_eq!(exit, outcome.into(), "{path:?}");
-            assert_eq!(resolver.route.get(), Some(OptionalRoute::Flow));
-            assert_eq!(resolver.calls.get(), 1);
-            assert!(output.is_empty());
-            let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
-            assert_eq!(
-                record.get("kind").and_then(serde_json::Value::as_str),
-                Some(kind)
-            );
-            assert_eq!(
-                record.get("reason").and_then(serde_json::Value::as_str),
-                reason
-            );
-            if path.is_none() {
-                assert_eq!(
-                    record.get("remedy").and_then(serde_json::Value::as_str),
-                    Some("Install and enable the ix-flow provider.")
-                );
-            }
-        }
-        Ok(())
     }
 
     #[trace("FR-049-AC-3")]
     #[test]
-    fn inactive_login_refuses_before_provider_argument_validation() -> Result<(), serde_json::Error>
-    {
-        for args in [&["login"][..], &["login", "--unknown-provider-flag"]] {
+    fn inactive_reservations_refuse_before_argument_validation() -> Result<(), serde_json::Error> {
+        for (args, remedy) in [
+            (&["login"][..], "Enable the IX service login provider."),
+            (
+                &["login", "--unknown-provider-flag"],
+                "Enable the IX service login provider.",
+            ),
+            (&["flow"], "Install and enable the ix-flow provider."),
+        ] {
             let resolver = Resolver::default();
             let mut output = Vec::new();
             let (exit, diagnostics) = invoke(args, &resolver, &mut output);
             assert_eq!(exit, Outcome::Refused.into());
-            assert_eq!(resolver.route.get(), Some(OptionalRoute::Login));
-            assert_eq!(resolver.calls.get(), 1);
+            assert_eq!(resolver.reads.get(), 1);
             assert!(output.is_empty());
             let record: serde_json::Value = serde_json::from_slice(&diagnostics)?;
-            assert_eq!(
-                record.get("kind").and_then(serde_json::Value::as_str),
-                Some("provider_unavailable")
-            );
+            for (field, expected) in [("kind", "provider_unavailable"), ("remedy", remedy)] {
+                assert_eq!(
+                    record.get(field).and_then(serde_json::Value::as_str),
+                    Some(expected)
+                );
+            }
         }
         Ok(())
     }
@@ -357,7 +334,7 @@ mod tests {
             record.get("kind").and_then(serde_json::Value::as_str),
             Some("output_failed")
         );
-        assert_eq!(resolver.calls.get(), 0);
+        assert_eq!(resolver.reads.get(), 0);
         Ok(())
     }
 }

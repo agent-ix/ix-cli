@@ -6,18 +6,23 @@
 use std::ffi::OsString;
 
 use clap::{Arg, Command};
+use ix_marketplace::execution::ModuleRegistry;
 use ix_trace_rs::implements;
 use ix_ui::{HelpPage, HelpSection, NamedEntry, Renderer};
 
 use crate::diagnostics::HostError;
 
 #[implements("FR-048-AC-5")]
-pub(crate) fn requested(args: &[OsString], renderer: Renderer) -> Result<String, HostError> {
+pub(crate) fn requested(
+    args: &[OsString],
+    renderer: Renderer,
+    modules: &ModuleRegistry<'_>,
+) -> Result<String, HostError> {
     // Clap selects the requested command again using the same static registry.
     // Rendering its definitions avoids a second parser for help or native argv.
     let mut root = crate::routes::command();
     root.build();
-    let mut decorated = decorate(root, renderer);
+    let mut decorated = decorate(crate::modules::extend(root, modules), renderer);
     match decorated.try_get_matches_from_mut(args) {
         Err(error)
             if matches!(
@@ -27,6 +32,9 @@ pub(crate) fn requested(args: &[OsString], renderer: Renderer) -> Result<String,
             ) =>
         {
             Ok(error.to_string())
+        }
+        Err(error) if error.kind() == clap::error::ErrorKind::InvalidSubcommand => {
+            Err(HostError::UnknownCommand)
         }
         Err(error) => Err(HostError::invalid_invocation(error.kind())),
         Ok(_) => Ok(render(&mut decorated, renderer)),
