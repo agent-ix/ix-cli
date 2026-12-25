@@ -11,7 +11,7 @@ use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use crate::error::{conflict, invalid};
-use crate::{DeployError, DesiredRelease, ObjectKey, ReleaseName};
+use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
 
 const MAX_RESOURCES: usize = 2048;
 
@@ -22,6 +22,8 @@ pub enum RenderMode {
     Install,
     /// Upgrade of an existing release.
     Upgrade,
+    /// Removal of an existing release.
+    Uninstall,
 }
 
 /// Declared deletion points for a Helm hook.
@@ -52,11 +54,8 @@ impl Content {
         Self::bind(body, namespace)
     }
 
-    fn bind(mut body: serde_json::Value, namespace: &Namespace) -> Result<Self, DeployError> {
-        body.get_mut("metadata")
-            .and_then(serde_json::Value::as_object_mut)
-            .ok_or_else(malformed)?
-            .insert("namespace".to_owned(), namespace.as_str().into());
+    fn bind(body: serde_json::Value, namespace: &Namespace) -> Result<Self, DeployError> {
+        let mut body = bound(body, namespace)?;
         body.sort_all_objects();
         let bytes = serde_json::to_vec(&body).map_err(|_| malformed())?;
         let mut content = [0; 32];
@@ -65,23 +64,48 @@ impl Content {
     }
 }
 
-#[derive(Eq, PartialEq)]
+/// Write the effective namespace into an object that may omit it.
+fn bound(
+    mut body: serde_json::Value,
+    namespace: &Namespace,
+) -> Result<serde_json::Value, DeployError> {
+    body.get_mut("metadata")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(malformed)?
+        .insert("namespace".to_owned(), namespace.as_str().into());
+    Ok(body)
+}
+
 struct Rendered {
     content: Content,
+    body: serde_json::Value,
     hook: Option<BTreeSet<HookDeletion>>,
     child: Option<ReleaseName>,
 }
 
+/// Release authority under which rendered documents are classified.
+#[derive(Clone)]
+pub(crate) struct Binding {
+    /// Release that renders or recorded the documents.
+    pub(crate) release: ReleaseKey,
+    /// Only admitted namespace, or any namespace for a recorded release.
+    pub(crate) workload: Option<Namespace>,
+    /// Whether each document names the bundled child that renders it.
+    pub(crate) bundled: bool,
+}
+
 /// Redacted scope of a rendered chart in a specific Helm operation mode.
 pub struct RenderScope {
+    binding: Binding,
     mode: RenderMode,
     objects: BTreeMap<ObjectKey, Rendered>,
     registry_pull: bool,
 }
 
 impl RenderScope {
-    pub(crate) const fn new(mode: RenderMode) -> Self {
+    pub(crate) const fn new(binding: Binding, mode: RenderMode) -> Self {
         Self {
+            binding,
             mode,
             objects: BTreeMap::new(),
             registry_pull: false,
@@ -109,6 +133,11 @@ impl RenderScope {
     #[must_use]
     pub fn content(&self, key: &ObjectKey) -> Option<Content> {
         self.objects.get(key).map(|object| object.content)
+    }
+
+    /// Rendered payload, which may contain protected values.
+    pub(crate) fn body(&self, key: &ObjectKey) -> Option<&serde_json::Value> {
+        self.objects.get(key).map(|object| &object.body)
     }
 
     /// Deletion points for the applicable hook on this object.
@@ -140,14 +169,24 @@ impl RenderScope {
     }
 
     pub(crate) fn same_effective_content(&self, observed: &Self) -> bool {
-        self.mode == observed.mode && self.objects == observed.objects
+        self.mode == observed.mode
+            && self.objects.len() == observed.objects.len()
+            && self.objects.iter().all(|(key, object)| {
+                observed.objects.get(key).is_some_and(|other| {
+                    object.content == other.content
+                        && object.hook == other.hook
+                        && object.child == other.child
+                })
+            })
     }
 
-    pub(crate) fn collect(
-        &mut self,
-        release: &DesiredRelease,
-        rendered: &[u8],
-    ) -> Result<(), DeployError> {
+    /// Whether documents of the same release and operation have exactly this content.
+    pub(crate) fn matches_documents(&self, documents: &str) -> bool {
+        let mut other = Self::new(self.binding.clone(), self.mode);
+        other.collect(documents.as_bytes()).is_ok() && self.same_effective_content(&other)
+    }
+
+    pub(crate) fn collect(&mut self, rendered: &[u8]) -> Result<(), DeployError> {
         let text =
             std::str::from_utf8(rendered).map_err(|_| invalid("Helm rendered invalid UTF-8."))?;
         let mut offset = 0;
@@ -155,20 +194,15 @@ impl RenderScope {
         let mut count = 0;
         for line in text.split_inclusive('\n') {
             if line.trim_end_matches(['\n', '\r', ' ']) == "---" {
-                self.collect_document(release, &text[start..offset], &mut count)?;
+                self.collect_document(&text[start..offset], &mut count)?;
                 start = offset + line.len();
             }
             offset += line.len();
         }
-        self.collect_document(release, &text[start..], &mut count)
+        self.collect_document(&text[start..], &mut count)
     }
 
-    fn collect_document(
-        &mut self,
-        release: &DesiredRelease,
-        document: &str,
-        count: &mut usize,
-    ) -> Result<(), DeployError> {
+    fn collect_document(&mut self, document: &str, count: &mut usize) -> Result<(), DeployError> {
         *count += 1;
         if *count > MAX_RESOURCES + 1 {
             return Err(invalid("A Helm chart exceeds the rendered resource limit."));
@@ -190,9 +224,14 @@ impl RenderScope {
         let namespace = match object.metadata.namespace {
             Some(namespace) => Namespace::try_new(&namespace)
                 .map_err(|_| invalid("Invalid rendered Kubernetes namespace."))?,
-            None => release.key.namespace().clone(),
+            None => self.binding.release.namespace().clone(),
         };
-        if namespace != release.workload_namespace {
+        if self
+            .binding
+            .workload
+            .as_ref()
+            .is_some_and(|admitted| *admitted != namespace)
+        {
             return Err(conflict(
                 "A rendered object is outside the admitted workload namespace.",
             ));
@@ -203,14 +242,15 @@ impl RenderScope {
             namespace,
             &object.metadata.name,
         )?;
-        let child = if release.source {
-            None
+        let child = if self.binding.bundled {
+            bundled_child(&self.binding.release, document)?
         } else {
-            bundled_child(release, document)?
+            None
         };
         self.registry_pull |= references_registry_secret(&body);
         let rendered = Rendered {
-            content: Content::bind(body, key.namespace())?,
+            content: Content::bind(body.clone(), key.namespace())?,
+            body: bound(body, key.namespace())?,
             hook,
             child,
         };
@@ -228,17 +268,14 @@ fn malformed() -> DeployError {
 }
 
 /// Read the subchart named by Helm's own source comment.
-fn bundled_child(
-    release: &DesiredRelease,
-    document: &str,
-) -> Result<Option<ReleaseName>, DeployError> {
+fn bundled_child(release: &ReleaseKey, document: &str) -> Result<Option<ReleaseName>, DeployError> {
     let origin = document
         .lines()
         .find(|line| !line.trim().is_empty())
         .and_then(|line| line.strip_prefix("# Source: "))
         .ok_or_else(|| invalid("A rendered object lacks Helm chart provenance."))?;
     let mut segments = origin.split('/');
-    if segments.next() != Some(release.key.name().as_str()) {
+    if segments.next() != Some(release.name().as_str()) {
         return Err(conflict("A rendered object identifies another chart."));
     }
     if segments.next() != Some("charts") {
@@ -283,8 +320,8 @@ fn hook_for(annotations: &BTreeMap<String, String>, mode: RenderMode) -> Result<
         applicable |= match phase {
             "pre-install" | "post-install" => mode == RenderMode::Install,
             "pre-upgrade" | "post-upgrade" => mode == RenderMode::Upgrade,
-            "pre-delete" | "post-delete" | "pre-rollback" | "post-rollback" | "test"
-            | "test-success" | "test-failure" => false,
+            "pre-delete" | "post-delete" => mode == RenderMode::Uninstall,
+            "pre-rollback" | "post-rollback" | "test" | "test-success" | "test-failure" => false,
             _ => return Err(invalid("Helm rendered an unclassified hook phase.")),
         };
     }

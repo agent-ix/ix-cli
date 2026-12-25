@@ -69,19 +69,10 @@ pub(crate) fn probe(
     user: &Value,
     timeout: Duration,
 ) -> Result<ApiReadiness, Error> {
-    let principal = Principal::read(user)?;
-    let mut client = trusted_client(ca_data, timeout)?;
-    if let Principal::Certificate { chain, key } = principal {
-        let mut pem = Zeroizing::new(STANDARD.decode(chain).map_err(|_| auth_unsupported())?);
-        let key = Zeroizing::new(STANDARD.decode(key).map_err(|_| auth_unsupported())?);
-        pem.push(b'\n');
-        pem.extend_from_slice(&key);
-        client = client.identity(Identity::from_pem(&pem).map_err(|_| auth_unsupported())?);
-    }
-    let client = client.build().map_err(|_| trust_failed())?;
+    let (client, authorization) = authorized_client(ca_data, user, timeout)?;
     let mut request = client.get(format!("https://{endpoint}/readyz"));
-    if let Principal::Bearer(token) = principal {
-        request = request.header(AUTHORIZATION, bearer(token)?);
+    if let Some(value) = authorization {
+        request = request.header(AUTHORIZATION, value);
     }
     let response = match request.send() {
         Ok(response) => response,
@@ -108,6 +99,28 @@ pub(crate) fn probe(
         )),
         _ => Err(invalid_reply()),
     }
+}
+
+/// Client for the inline principal, with the header that a bearer principal needs.
+pub(crate) fn authorized_client(
+    ca_data: &str,
+    user: &Value,
+    timeout: Duration,
+) -> Result<(Client, Option<HeaderValue>), Error> {
+    let principal = Principal::read(user)?;
+    let mut client = trusted_client(ca_data, timeout)?;
+    let mut authorization = None;
+    match principal {
+        Principal::Bearer(token) => authorization = Some(bearer(token)?),
+        Principal::Certificate { chain, key } => {
+            let mut pem = Zeroizing::new(STANDARD.decode(chain).map_err(|_| auth_unsupported())?);
+            let key = Zeroizing::new(STANDARD.decode(key).map_err(|_| auth_unsupported())?);
+            pem.push(b'\n');
+            pem.extend_from_slice(&key);
+            client = client.identity(Identity::from_pem(&pem).map_err(|_| auth_unsupported())?);
+        }
+    }
+    Ok((client.build().map_err(|_| trust_failed())?, authorization))
 }
 
 fn trusted_client(
@@ -300,7 +313,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{ApiConnection, Cancellation, Executor as _, SystemExecutor};
+    use crate::{
+        ApiClient, ApiConnection, ApiRequest, Cancellation, Executor as _, KubernetesApi as _,
+        SystemExecutor,
+    };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const CA: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-ca.der");
@@ -513,6 +529,50 @@ mod tests {
                 "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n"
             ));
             assert!(request.contains("\r\nauthorization: Bearer fixture-candidate\r\n"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-160-AC-1", "FR-109-AC-2")]
+    fn api_requests_keep_their_path_principal_and_trust() -> Result<(), Box<dyn StdError>> {
+        let listener = loopback()?;
+        let server = format!("https://{}", listener.local_addr()?);
+        let config = server_config()?;
+        let user = json!({"token":"fixture-selected"});
+        let client = ApiClient::new(&server, &ca_data(CA), &user, TIMEOUT)?;
+        // A redirect is a reply for the caller and is never followed.
+        for (status, code) in [("200 OK", 200), ("409 Conflict", 409), ("302 Found", 302)] {
+            let (request, reply) = thread::scope(|scope| {
+                let fixture = scope.spawn(|| {
+                    respond(
+                        &listener,
+                        Arc::clone(&config),
+                        status,
+                        "Location: /other\r\n",
+                        "{}",
+                    )
+                });
+                let reply = client.send(ApiRequest::get("/api/v1/namespaces?limit=1"));
+                fixture
+                    .join()
+                    .map_err(|_| io::Error::other("TLS fixture panicked"))?
+                    .map(|request| (request, reply))
+            })?;
+            let mut reply = reply?;
+            let mut body = String::new();
+            reply.body.read_to_string(&mut body)?;
+            assert_eq!((reply.status, body.as_str()), (code, "{}"));
+            assert!(request.starts_with("GET /api/v1/namespaces?limit=1 HTTP/1.1\r\n"));
+            assert!(request.contains("\r\nauthorization: Bearer fixture-selected\r\n"));
+        }
+        for path in ["api", "/api/../apis", ".invalid/api", "/api v1"] {
+            let refused = client.send(ApiRequest::get(path)).err();
+            assert_eq!(
+                refused.map(|error| error.code()),
+                Some(ErrorCode::Invalid),
+                "{path}"
+            );
         }
         Ok(())
     }

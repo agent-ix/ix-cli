@@ -16,6 +16,7 @@ use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
 use crate::makefile::LoadedImages;
+use crate::render::Binding;
 use crate::{
     CredentialRequirement, DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad,
     NodeLoadReport, ObjectKey, RenderMode, RenderScope, SecretContract, SecretDestination, Values,
@@ -152,6 +153,15 @@ impl DesiredRelease {
         self.authority.as_deref()?.downcast_ref()
     }
 
+    /// Authority for the documents that this release renders or recorded.
+    pub(crate) fn binding(&self) -> Binding {
+        Binding {
+            release: self.key.clone(),
+            workload: Some(self.workload_namespace.clone()),
+            bundled: !self.source,
+        }
+    }
+
     /// Whether selected source dependencies require resolution before rendering.
     #[must_use]
     pub const fn requires_dependency_resolution(&self) -> bool {
@@ -206,6 +216,26 @@ pub(crate) fn add_part(digest: &mut Context, bytes: &[u8]) {
 /// Opaque equality evidence for desired intent. Reports never serialize it.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Intent([u8; 32]);
+
+impl Intent {
+    pub(crate) const fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Intent of a record that names none. It never equals a selected intent.
+    pub(crate) fn of_record(record: &[u8]) -> Self {
+        let mut digest = Context::new(&SHA256);
+        add_part(&mut digest, b"recorded release");
+        add_part(&mut digest, record);
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(digest.finish().as_ref());
+        Self(bytes)
+    }
+}
 
 /// Provider-confirmed release state. A present release without matching intent is indeterminate.
 #[derive(Clone, Copy)]

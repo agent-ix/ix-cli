@@ -14,7 +14,29 @@ use crate::error::{conflict, invalid};
 use crate::{Content, DeployError, ReleaseKey};
 
 /// Name prefix of the Secrets in which Helm records release revisions.
-const HELM_STORAGE: &str = "sh.helm.release.v1.";
+pub(crate) const HELM_STORAGE: &str = "sh.helm.release.v1.";
+
+/// Supported API version, kind and plural of each admitted object.
+const KINDS: [(&str, &str, &str); 14] = [
+    ("v1", "ConfigMap", "configmaps"),
+    ("v1", "Secret", "secrets"),
+    ("v1", "Service", "services"),
+    ("v1", "ServiceAccount", "serviceaccounts"),
+    ("v1", "PersistentVolumeClaim", "persistentvolumeclaims"),
+    ("apps/v1", "Deployment", "deployments"),
+    ("apps/v1", "DaemonSet", "daemonsets"),
+    ("apps/v1", "StatefulSet", "statefulsets"),
+    ("batch/v1", "Job", "jobs"),
+    ("batch/v1", "CronJob", "cronjobs"),
+    ("networking.k8s.io/v1", "Ingress", "ingresses"),
+    ("networking.k8s.io/v1", "NetworkPolicy", "networkpolicies"),
+    ("policy/v1", "PodDisruptionBudget", "poddisruptionbudgets"),
+    (
+        "autoscaling/v2",
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+    ),
+];
 
 /// Exact namespaced API object exposed by deployment rendering.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -36,17 +58,9 @@ impl ObjectKey {
         namespace: Namespace,
         name: &str,
     ) -> Result<Self, DeployError> {
-        let supported = matches!(
-            (api_version, kind),
-            (
-                "v1",
-                "ConfigMap" | "Secret" | "Service" | "ServiceAccount" | "PersistentVolumeClaim"
-            ) | ("apps/v1", "Deployment" | "DaemonSet" | "StatefulSet")
-                | ("batch/v1", "Job" | "CronJob")
-                | ("networking.k8s.io/v1", "Ingress" | "NetworkPolicy")
-                | ("policy/v1", "PodDisruptionBudget")
-                | ("autoscaling/v2", "HorizontalPodAutoscaler")
-        );
+        let supported = KINDS
+            .iter()
+            .any(|(version, served, _)| *version == api_version && *served == kind);
         if !supported || !dns_subdomain(name) {
             return Err(invalid(
                 "Chart requests a resource outside the admitted namespaced API.",
@@ -76,6 +90,49 @@ impl ObjectKey {
     #[must_use]
     pub fn kind(&self) -> &str {
         &self.kind
+    }
+
+    /// Collection path of this kind in one namespace of the Kubernetes API.
+    pub(crate) fn collection(&self) -> String {
+        let root = if self.api_version == "v1" {
+            "api"
+        } else {
+            "apis"
+        };
+        let plural = KINDS
+            .iter()
+            .find(|(_, kind, _)| *kind == self.kind)
+            .map_or("", |(_, _, plural)| *plural);
+        format!(
+            "/{root}/{}/namespaces/{}/{plural}",
+            self.api_version, self.namespace
+        )
+    }
+
+    /// The object of the same kind and namespace with another name.
+    pub(crate) fn named(&self, name: &str) -> Option<Self> {
+        dns_subdomain(name).then(|| Self {
+            name: name.to_owned(),
+            ..self.clone()
+        })
+    }
+
+    /// Path of this object in the Kubernetes API.
+    pub(crate) fn path(&self) -> String {
+        format!("{}/{}", self.collection(), self.name)
+    }
+
+    /// Bind a name to the kind that an API group serves under one plural.
+    pub(crate) fn from_plural(
+        api_version: &str,
+        plural: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Option<Self> {
+        let (_, kind, _) = KINDS
+            .iter()
+            .find(|(version, _, served)| *version == api_version && *served == plural)?;
+        Self::try_new(api_version, kind, Namespace::try_new(namespace).ok()?, name).ok()
     }
 }
 
@@ -313,6 +370,7 @@ pub trait ConditionalApi {
 }
 
 /// Admitted writes for exact targets, payloads and versions.
+#[derive(Default)]
 pub struct EffectSet(BTreeMap<ObjectKey, EffectPermit>);
 
 struct EffectPermit {

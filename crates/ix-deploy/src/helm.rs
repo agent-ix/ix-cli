@@ -214,8 +214,8 @@ impl<'a, E: Executor> Helm<'a, E> {
         }
         let config = client_configuration(release)?;
         let output = self.read(&args, config.path().as_os_str())?;
-        let mut scope = RenderScope::new(mode);
-        scope.collect(release, &output)?;
+        let mut scope = RenderScope::new(release.binding(), mode);
+        scope.collect(&output)?;
         Ok(scope)
     }
 
@@ -262,7 +262,7 @@ impl<'a, E: Executor> Helm<'a, E> {
         release: &DesiredRelease,
         revision: u64,
     ) -> Result<RenderScope, DeployError> {
-        let mut scope = RenderScope::new(RenderMode::Upgrade);
+        let mut scope = RenderScope::new(release.binding(), RenderMode::Upgrade);
         let revision = revision.to_string();
         for kind in ["manifest", "hooks"] {
             let mut command = args([
@@ -274,7 +274,7 @@ impl<'a, E: Executor> Helm<'a, E> {
             ]);
             command.extend(bound_options(context, release)?);
             let output = self.read(&command, context.kubeconfig().as_os_str())?;
-            scope.collect(release, &output)?;
+            scope.collect(&output)?;
         }
         Ok(scope)
     }
