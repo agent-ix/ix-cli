@@ -388,6 +388,17 @@ fn render_sources(
     )
 }
 
+pub(crate) const fn kind_name(kind: ContributionKind) -> &'static str {
+    match kind {
+        ContributionKind::Command => "command",
+        ContributionKind::Server => "server",
+        ContributionKind::Element => "element",
+        ContributionKind::Profile => "profile",
+        ContributionKind::Bundle => "bundle",
+        _ => "unrecognized",
+    }
+}
+
 fn render_rows(
     stdout: &mut impl Write,
     renderer: Renderer,
@@ -406,14 +417,7 @@ fn render_rows(
             let kinds: Vec<_> = row
                 .contributions
                 .iter()
-                .map(|kind| match kind {
-                    ContributionKind::Command => "command",
-                    ContributionKind::Server => "server",
-                    ContributionKind::Element => "element",
-                    ContributionKind::Profile => "profile",
-                    ContributionKind::Bundle => "bundle",
-                    _ => "unrecognized",
-                })
+                .map(|kind| kind_name(*kind))
                 .collect();
             [
                 row.source.to_string(),

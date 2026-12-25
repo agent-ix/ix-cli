@@ -221,7 +221,7 @@ fn listings(
     write_output(stdout, report.as_bytes())
 }
 
-fn write_json(
+pub(crate) fn write_json(
     value: &impl serde::Serialize,
     stdout: &mut impl Write,
 ) -> Result<ExitCode, HostError> {

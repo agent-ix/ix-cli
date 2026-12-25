@@ -21,7 +21,7 @@ When an eligible command succeeds, the Rust host shall report an available updat
 
 ## Behavior
 
-- An eligible command is a built-in route other than `update` and `doctor` that succeeded while stderr is an interactive terminal with human diagnostics and no machine result.
+- An eligible command is a built-in route other than `update`, `doctor` and `module test` that succeeded while stderr is an interactive terminal with human diagnostics and no machine result.
 - Automatic work is inactive when the route selected `--offline`, when `CARGO_NET_OFFLINE` is `true`, and in CI. The host is in CI when `CI` is set to anything other than empty, `0` or `false`.
 - Automatic checks follow the resolved `core.updateCheck` settings. `IX_UPDATE_CHECK` set to `false` or `0` also disables them, because the legacy coercion reads every nonempty value as true.
 - Only a confirmed, unpinned installation is checked. The host shall read the head of the official repository at most once per `intervalHours`, with a three second limit, and cache the result in `update-check.json` under the selected cache root.
@@ -45,7 +45,7 @@ When an eligible command succeeds, the Rust host shall report an available updat
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-142-AC-1 | The first eligible command makes one source call and shows the notice. A second within the interval shows it with zero source calls. An expired record causes one new call. | Test |
-| FR-142-AC-2 | Zero source calls and no notice occur for help, version, completion, failed commands, piped stderr, JSON diagnostics, machine results, `--offline`, `CARGO_NET_OFFLINE`, CI, a disabled check, a pinned installation and an unconfirmed installation. | Test |
+| FR-142-AC-2 | Zero source calls and no notice occur for help, version, completion, module tests, failed commands, piped stderr, JSON diagnostics, machine results, `--offline`, `CARGO_NET_OFFLINE`, CI, a disabled check, a pinned installation and an unconfirmed installation. | Test |
 | FR-142-AC-3 | With a failing source, the command keeps its status and stdout, shows nothing, and makes zero source calls within the interval. An unwritable cache causes zero source calls. | Test |
 | FR-142-AC-4 | A record that is malformed, future-dated or bound to another commit or repository gives no notice from its contents. | Test |
 | FR-142-AC-5 | Without the opt-in, and with it only in a project file or an overridden root, zero manager calls occur. With it in the default root, a fresh lookup installs once and a cached candidate installs nothing. When the default root disables checks, a project file or an overridden root that enables them causes zero manager calls. | Test |

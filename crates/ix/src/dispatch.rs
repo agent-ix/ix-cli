@@ -81,6 +81,7 @@ impl Providers for BaseDistribution {
             ["config", action] => crate::config::run(action, args, output),
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
+            ["module", action] => crate::authoring::run(action, args, self, output),
             ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
                 crate::lifecycle::run(&route.0, args, output)
             }
@@ -173,7 +174,8 @@ impl Selection<'_> {
             Operation::Builtin(invocation) => {
                 marketplace::Route::from_path(&invocation.route.0)
                     .is_some_and(|route| route.machine_result(invocation.args))
-                    || crate::lifecycle::selected(&invocation.route.0)
+                    || (crate::lifecycle::selected(&invocation.route.0)
+                        || matches!(*invocation.route.0, ["module", "validate" | "package"]))
                         && invocation.args.get_flag("json")
             }
             _ => false,
@@ -188,6 +190,7 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
         Some("version" | "search" | "modules" | "install" | "link" | "rollback" | "uninstall") => {
             true
         }
+        Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
         }
@@ -217,6 +220,20 @@ fn route_token<'a>(args: &mut impl Iterator<Item = &'a OsString>) -> Option<&'a 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct BuiltinRoute<'a>(Vec<&'a str>);
 
+impl BuiltinRoute<'_> {
+    /// Whether a notice or an automatic update may follow this route.
+    ///
+    /// A module test supervises children. It leaves signal actions that would end
+    /// the host in the middle of an installation.
+    #[implements("FR-142-AC-2")]
+    fn allows_automatic_work(&self) -> bool {
+        !matches!(
+            self.0.as_slice(),
+            ["update" | "doctor"] | ["module", "test"]
+        )
+    }
+}
+
 struct BuiltinInvocation<'a> {
     route: BuiltinRoute<'a>,
     args: &'a ArgMatches,
@@ -244,7 +261,7 @@ pub(crate) fn run<'modules>(
         Operation::Version(format) => version(format, output.stdout),
         Operation::Completion(shell) => completion(shell, modules(), output.stdout),
         Operation::Builtin(invocation) => {
-            let followed = !matches!(invocation.route.0.as_slice(), ["update" | "doctor"]);
+            let followed = invocation.route.allows_automatic_work();
             let exit = providers.builtin(invocation.route, invocation.args, output)?;
             if followed && exit == ExitCode::SUCCESS {
                 providers.completed(invocation.args, output);
@@ -415,6 +432,24 @@ mod tests {
 
     use super::{BuiltinRoute, HostError, InvocationOutput, Providers};
     use crate::terminal::Terminal;
+
+    #[trace("FR-142-AC-2")]
+    #[test]
+    fn automatic_work_follows_no_update_doctor_or_module_test() {
+        for (route, allowed) in [
+            (vec!["update"], false),
+            (vec!["doctor"], false),
+            (vec!["module", "test"], false),
+            (vec!["module", "validate"], true),
+            (vec!["marketplace", "list"], true),
+        ] {
+            assert_eq!(
+                BuiltinRoute(route.clone()).allows_automatic_work(),
+                allowed,
+                "{route:?}"
+            );
+        }
+    }
 
     struct HaltFixture;
 

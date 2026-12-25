@@ -1,0 +1,22 @@
+[package]
+name = "ix-authoring"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Create, validate, fixture-test and package IX modules"
+publish = false
+
+[dependencies]
+ix-marketplace = { path = "../ix-marketplace" }
+ix-module.workspace = true
+ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
+semver = "1.0.28"
+serde = { version = "1.0.228", features = ["derive"] }
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+toml = "1.2"
+
+[lints]
+workspace = true

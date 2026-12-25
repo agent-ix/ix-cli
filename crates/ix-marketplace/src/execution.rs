@@ -23,4 +23,4 @@ pub use environment::child_environment;
 pub use error::{ExecutionError, ExecutionErrorCode, denial_reason};
 pub use registry::{ModuleCommand, ModuleRegistry, ModuleRoute};
 pub use structured::{ModuleEvent, StructuredOutcome};
-pub use supervise::{ChildScope, Deferral, Interrupts, Supervision};
+pub use supervise::{ChildScope, Deferral, Interruption, Interrupts, Supervision};

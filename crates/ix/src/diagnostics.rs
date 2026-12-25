@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
+use ix_authoring::{AuthoringError, AuthoringErrorCode};
 use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
@@ -32,6 +33,7 @@ enum ErrorCode {
     Lifecycle(LifecycleCode),
     Module(&'static str),
     Update(&'static str),
+    Authoring(AuthoringErrorCode),
 }
 
 impl ErrorCode {
@@ -45,6 +47,7 @@ impl ErrorCode {
             Self::Marketplace(reason) => reason.as_str(),
             Self::Lifecycle(reason) => reason.as_str(),
             Self::Module(kind) | Self::Update(kind) => kind,
+            Self::Authoring(reason) => reason.as_str(),
         }
     }
 }
@@ -80,6 +83,8 @@ pub(crate) enum HostError {
     Module(#[from] ModuleError),
     #[error(transparent)]
     Update(#[from] UpdateError),
+    #[error(transparent)]
+    Authoring(#[from] AuthoringError),
 }
 
 impl HostError {
@@ -111,6 +116,7 @@ impl HostError {
             Self::Lifecycle(error) => ErrorCode::Lifecycle(error.code()),
             Self::Module(error) => ErrorCode::Module(error.kind()),
             Self::Update(error) => ErrorCode::Update(error.kind()),
+            Self::Authoring(error) => ErrorCode::Authoring(error.code()),
         }
     }
 
@@ -132,6 +138,7 @@ impl HostError {
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Lifecycle(reason) => crate::lifecycle::outcome(reason).into(),
+            ErrorCode::Authoring(reason) => crate::authoring::outcome(reason).into(),
         }
     }
 
@@ -185,6 +192,11 @@ impl HostError {
             }
             Self::Module(error) => return error.with_record(write),
             Self::Update(error) => return error.with_record(Severity::Error, write),
+            Self::Authoring(error) => DiagnosticFields {
+                subject: error.subject(),
+                reason: error.reason(),
+                ..DiagnosticFields::default()
+            },
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),
                 remedy: Some(activation),

@@ -3,6 +3,7 @@
 
 //! Ownership of a started child, its process tree and the host's signals.
 
+use std::cell::Cell;
 use std::io;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -81,6 +82,17 @@ pub struct Interrupts {
     leaving: Arc<AtomicUsize>,
     finished: Arc<AtomicBool>,
     target: Arc<Mutex<Option<Target>>>,
+    deadline: Cell<Option<Instant>>,
+    interruption: Cell<Option<Interruption>>,
+}
+
+/// Why the host asked a child to stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Interruption {
+    /// The host received this signal.
+    Signal(i32),
+    /// The child used up the limit set by [`Interrupts::limit`].
+    TimeLimit,
 }
 
 /// The child that a blocked host still has to stop.
@@ -133,12 +145,39 @@ impl Interrupts {
             leaving: Arc::default(),
             finished: Arc::default(),
             target: Arc::default(),
+            deadline: Cell::default(),
+            interruption: Cell::default(),
         }
+    }
+
+    /// Terminate a child that still runs after `limit`, as a termination signal would.
+    ///
+    /// The limit starts now, replaces an earlier one and applies once.
+    #[implements("FR-137-AC-3")]
+    pub fn limit(&self, limit: Duration) {
+        self.deadline.set(Some(Instant::now() + limit));
+    }
+
+    /// Return the first reason for which a child was asked to stop.
+    #[must_use]
+    pub fn interruption(&self) -> Option<Interruption> {
+        self.interruption.get()
     }
 
     pub(super) fn take(&self) -> Option<i32> {
         let signal = self.pending.swap(0, Ordering::SeqCst);
-        i32::try_from(signal).ok().filter(|signal| *signal != 0)
+        let signal = i32::try_from(signal).ok().filter(|signal| *signal != 0);
+        let (signal, interruption) = if let Some(signal) = signal {
+            (signal, Interruption::Signal(signal))
+        } else if self.deadline.get().is_some_and(|end| Instant::now() >= end) {
+            self.deadline.set(None);
+            (TERMINATE, Interruption::TimeLimit)
+        } else {
+            return None;
+        };
+        self.interruption
+            .set(self.interruption.get().or(Some(interruption)));
+        Some(signal)
     }
 
     /// Record that `signal` ends this invocation, so the host must exit soon.
