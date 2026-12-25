@@ -264,11 +264,16 @@ fn an_unwritable_backend_or_refused_input_changes_nothing() -> TestResult {
     let store = ConfigStore::new(setup.roots()?, &namespaces)?;
     let mut operator = Operator::new(Some(TOKEN_SENTINEL), Some("example.dev"));
     let refused = vault.start_credentials(&chart(local()), &store, Some(&mut operator));
-    assert!(matches!(
-        refused.err(),
-        Some(HostError::Secrets { error, .. })
-            if error.code() == SecretsErrorCode::SharedAgeReadOnly
-    ));
+    let Some(HostError::Secrets { error, .. }) = refused.err() else {
+        return Err("the age backend accepted the setup".into());
+    };
+    // Only Linux has an age store. Elsewhere the first read of it already refuses.
+    let expected = if cfg!(target_os = "linux") {
+        SecretsErrorCode::SharedAgeReadOnly
+    } else {
+        SecretsErrorCode::AgeUnavailable
+    };
+    assert_eq!(error.code(), expected);
     assert_eq!(operator.prompts, 0);
     assert!(!user.exists());
 
