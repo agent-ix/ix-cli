@@ -357,6 +357,7 @@ fn assembled_catalog_fixture_driver() {
     let source = std::env::var("IX_CATALOG_TEST_SOURCE").expect("fixture source");
     let words: &[&str] = match action.as_str() {
         "set" => &["ix", "secrets", "set", REFERENCE],
+        "refresh-human" => &["ix", "marketplace", "refresh", "--source", &source],
         "refresh" => &[
             "ix",
             "marketplace",
@@ -390,6 +391,104 @@ fn assembled_catalog_fixture_driver() {
     .into_iter()
     .find(|outcome| exit == (*outcome).into());
     std::process::exit(outcome.map_or(255, |value| i32::from(value.code())));
+}
+
+#[test]
+#[trace("FR-083-AC-3", "FR-090-AC-2")]
+fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -> io::Result<()> {
+    const RESPONSE: &[u8] = b"synthetic-http-refusal-body";
+    let fixture = Fixture::new()?;
+    let endpoint = fixture.endpoint("/synthetic-private-locator");
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let source = private(
+        "private-fixture",
+        "alpha",
+        endpoint.clone(),
+        reference.clone(),
+    );
+    registry(fixture.roots.user())
+        .add(source.clone())
+        .expect("register source");
+    let (declaration, root) =
+        management_declaration(&fixture.roots, &reference).expect("admit source");
+    let session = Session::new(
+        BackendMode::AgeFile,
+        SystemKeyring,
+        AgeStores::new(root.clone(), Some("isolated".into())),
+        no_env as fn(&str) -> Option<OsString>,
+    );
+    session
+        .set(&declaration, &SecretValue::new(TOKEN.to_owned()), &|| false)
+        .expect("store synthetic authorization");
+    let snapshot = fixture
+        .roots
+        .cache()
+        .join("marketplace/private-fixture.json");
+    let telemetry_root = root.join("telemetry-xdg");
+    let record = telemetry_root.join("ix/telemetry/operation.json");
+    for (mode, warm) in [("refresh", false), ("refresh-human", true)] {
+        if warm {
+            let mut seed = assembled_command(&root, "refresh", source.id())?;
+            let (output, request) = fixture.exchange("200 OK\r\n", INDEX, || seed.output())?;
+            assert!(output?.status.success());
+            assert_authentication(&request);
+        }
+        let previous = warm.then(|| std::fs::read(&snapshot)).transpose()?;
+        let mut command = assembled_command(&root, mode, source.id())?;
+        command
+            .env("IX_TELEMETRY", "true")
+            .env("XDG_CONFIG_HOME", &telemetry_root);
+        let (output, request) =
+            fixture.exchange("403 Forbidden\r\n", RESPONSE, || command.output())?;
+        let output = output?;
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(Outcome::Refused.code())),
+            "{output:?}"
+        );
+        assert!(
+            request.starts_with("GET /synthetic-private-locator HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_authentication(&request);
+        fixture.assert_no_request();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if mode == "refresh" {
+            assert!(stderr.contains("catalog_fetch_failed"), "{stderr}");
+        } else {
+            assert!(stderr.contains("could not read HTTPS catalog"), "{stderr}");
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let raw_event = std::fs::read_to_string(&record)?;
+        let event: serde_json::Value = serde_json::from_str(&raw_event)?;
+        assert_eq!(
+            event.get("operation").and_then(serde_json::Value::as_str),
+            Some("marketplace_refresh")
+        );
+        assert_eq!(
+            event.get("outcome").and_then(serde_json::Value::as_str),
+            Some("refused")
+        );
+        assert!(!raw_event.contains(source.id().as_str()));
+        for sentinel in [
+            TOKEN,
+            endpoint.as_str(),
+            "/synthetic-private-locator",
+            "alpha",
+            str::from_utf8(RESPONSE).expect("fixture body"),
+        ] {
+            assert!(!stdout.contains(sentinel));
+            assert!(!stderr.contains(sentinel));
+            assert!(!raw_event.contains(sentinel));
+        }
+        if let Some(previous) = previous {
+            assert_eq!(std::fs::read(&snapshot)?, previous);
+        } else {
+            assert!(!snapshot.exists());
+        }
+        std::fs::remove_file(&record)?;
+    }
+    Ok(())
 }
 
 #[test]

@@ -12,6 +12,7 @@ mod help;
 mod marketplace;
 mod routes;
 mod secrets;
+mod telemetry;
 mod terminal;
 
 use std::ffi::OsString;
@@ -56,6 +57,23 @@ fn main() -> ExitCode {
     )
 }
 
+fn execute(
+    args: &[OsString],
+    providers: &impl dispatch::Providers,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    terminal: &Terminal,
+) -> ExitCode {
+    execute_with_telemetry(
+        args,
+        providers,
+        stdout,
+        stderr,
+        terminal,
+        &telemetry::Telemetry::process(),
+    )
+}
+
 #[implements(
     "FR-047-AC-2",
     "FR-047-AC-5",
@@ -65,12 +83,13 @@ fn main() -> ExitCode {
     "FR-049-AC-2",
     "FR-049-AC-6"
 )]
-fn execute(
+fn execute_with_telemetry(
     args: &[OsString],
     providers: &impl dispatch::Providers,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     terminal: &Terminal,
+    telemetry: &telemetry::Telemetry<'_>,
 ) -> ExitCode {
     let mut command = routes::command();
     let parsed = command.try_get_matches_from_mut(args);
@@ -103,6 +122,12 @@ fn execute(
         Plan::Parser(_) => dispatch::machine_result_on_parse_error(args),
         Plan::Rejected(_) => false,
     };
+    let observation = match &plan {
+        Plan::Dispatch(selected) => selected
+            .telemetry_operation()
+            .and_then(|id| telemetry.start(id)),
+        _ => None,
+    };
     let mut diagnostics = terminal.diagnostic_session(stderr, format);
     if machine_result {
         diagnostics = diagnostics.with_machine_result();
@@ -127,15 +152,20 @@ fn execute(
             kind => Err(HostError::invalid_invocation(kind)),
         },
     };
-    match result {
+    let exit = match result {
         Ok(exit) => exit,
         Err(error) => {
             if error.write(output.terminal).is_err() {
-                return Outcome::Internal.into();
+                Outcome::Internal.into()
+            } else {
+                error.exit_code()
             }
-            error.exit_code()
         }
+    };
+    if let Some(observation) = observation {
+        observation.finish(exit);
     }
+    exit
 }
 
 #[cfg(test)]

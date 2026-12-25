@@ -1299,13 +1299,16 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "dbus",
  "ix-cli-kit",
  "ix-config",
  "ix-marketplace",
  "ix-secrets",
+ "ix-telemetry",
  "ix-trace-rs",
  "ix-ui",
  "nix 0.31.4",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -1377,6 +1380,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "zeroize",
+]
+
+[[package]]
+name = "ix-telemetry"
+version = "0.1.0"
+dependencies = [
+ "ix-cli-kit",
+ "ix-trace-rs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
