@@ -22,8 +22,6 @@ To construct a `VerifiedOperatorToken`, authenticate to the verified Kubernetes 
 
 Create an owner-only temporary file in the destination directory, write and synchronize it, and commit it atomically. Refuse an existing destination without force even when it appears after initial validation. With force, replace only the named admissible destination without following a final symlink. Missing authority, missing or malformed Secret and a failed write leave any previous file intact before commit. An uncertain final durability result identifies the destination and actual observed state.
 
-The profile check is not built yet. Until it is, the Rust route publishes after the SelfSubjectReview alone. [AGE-2369](https://linear.app/agent-ix/issue/AGE-2369) owns the check through [FR-150](./FR-150-verify-operator-kubernetes-profile.md).
-
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
