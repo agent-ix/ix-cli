@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Bounded exact-byte verification, package extraction and link snapshots.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use ix_trace_rs::implements;
+use sha2::{Digest, Sha256};
+use tempfile::{NamedTempFile, TempDir};
+
+use super::model::{
+    ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, LifecycleCode,
+    LifecycleError, Result, storage,
+};
+use crate::{ArtifactDigest, CatalogIndex, CatalogRelease, CatalogSource, SourceLocation};
+
+/// Materialization and package limits enforced before accepting a candidate.
+#[derive(Clone, Copy, Debug)]
+pub struct ArtifactLimits {
+    /// Maximum raw package bytes.
+    pub package_bytes: u64,
+    /// Maximum expanded regular-file bytes.
+    pub expanded_bytes: u64,
+    /// Maximum individual archive or directory entries.
+    pub entries: usize,
+}
+
+impl Default for ArtifactLimits {
+    fn default() -> Self {
+        Self {
+            package_bytes: 64 * 1024 * 1024,
+            expanded_bytes: 256 * 1024 * 1024,
+            entries: 16_384,
+        }
+    }
+}
+
+/// Exact artifact reads from explicitly configured local catalog indexes.
+pub struct LocalArtifacts<'a> {
+    sources: &'a [CatalogSource],
+}
+
+impl<'a> LocalArtifacts<'a> {
+    /// Binds local retrieval to the supplied configured source view.
+    #[must_use]
+    pub const fn new(sources: &'a [CatalogSource]) -> Self {
+        Self { sources }
+    }
+
+    #[implements("FR-116-AC-2")]
+    fn entry(&self, request: ArtifactRequest<'_>) -> Result<(PathBuf, CatalogRelease)> {
+        let missing = || {
+            LifecycleError::new(
+                LifecycleCode::ReleaseMetadataUnavailable,
+                "Exact release metadata is unavailable.",
+            )
+        };
+        if *request.origin != ArtifactOrigin::Catalog {
+            return Err(missing());
+        }
+        let identity = request.identity;
+        let source = self
+            .sources
+            .iter()
+            .find(|item| {
+                item.id() == &identity.source && item.publisher() == &identity.module.publisher
+            })
+            .ok_or_else(missing)?;
+        let SourceLocation::Local { path } = source.location() else {
+            return Err(missing());
+        };
+        // Only the locator below the configured directory must be free of symlinks.
+        let directory = path
+            .as_path()
+            .parent()
+            .ok_or_else(missing)?
+            .canonicalize()
+            .map_err(|_| missing())?;
+        let file = crate::storage::open_regular(path.as_path()).map_err(|_| missing())?;
+        let bytes =
+            crate::storage::read_bounded(file, crate::MAX_INDEX_BYTES).map_err(|_| missing())?;
+        let index = CatalogIndex::decode(&bytes).map_err(|_| missing())?;
+        if index.publisher() != source.publisher() {
+            return Err(missing());
+        }
+        let release = index
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.name() == &identity.module.name && entry.version() == &identity.version
+            })
+            .and_then(crate::CatalogEntry::release)
+            .filter(|release| {
+                release.artifacts.iter().any(|artifact| {
+                    artifact.platform == identity.platform && artifact.digest == identity.digest
+                })
+            })
+            .ok_or_else(missing)?;
+        Ok((directory, release.clone()))
+    }
+}
+
+impl ArtifactProvider for LocalArtifacts<'_> {
+    fn release(
+        &self,
+        request: ArtifactRequest<'_>,
+        _access: ArtifactAccess,
+    ) -> Result<CatalogRelease> {
+        self.entry(request).map(|(_, release)| release)
+    }
+
+    #[implements("FR-116-AC-2", "FR-116-AC-3")]
+    fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
+        let missing = || match access {
+            ArtifactAccess::Offline => LifecycleError::new(
+                LifecycleCode::OfflineArtifactMissing,
+                "The locked package is unavailable offline.",
+            ),
+            ArtifactAccess::Online => LifecycleError::new(
+                LifecycleCode::ArtifactUnavailable,
+                "The locked package is unavailable.",
+            ),
+        };
+        let (directory, release) = self.entry(request).map_err(|_| missing())?;
+        let locator = release
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.platform == request.identity.platform)
+            .and_then(|artifact| artifact.location.as_ref())
+            .ok_or_else(missing)?;
+        let file = contained_file(&directory, locator.as_str()).map_err(|_| missing())?;
+        Ok(Box::new(file))
+    }
+}
+
+#[cfg(unix)]
+fn contained_file(directory: &Path, path: &str) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let base = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut parent = open(directory, base | OFlags::DIRECTORY, Mode::empty())?;
+    let mut segments = path.split('/').peekable();
+    while let Some(component) = segments.next() {
+        if matches!(component, "" | "." | "..") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let flags = if segments.peek().is_some() {
+            base | OFlags::DIRECTORY
+        } else {
+            base | OFlags::NONBLOCK
+        };
+        parent = openat(&parent, component, flags, Mode::empty())?;
+    }
+    let file = File::from(parent);
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
+#[cfg(not(unix))]
+fn contained_file(_directory: &Path, _path: &str) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(super) fn digest(bytes: &[u8]) -> Result<ArtifactDigest> {
+    finish_hash(Sha256::new_with_prefix(bytes))
+}
+
+fn finish_hash(hash: Sha256) -> Result<ArtifactDigest> {
+    ArtifactDigest::try_new(&format!("sha256:{}", hex::encode(hash.finalize())))
+        .map_err(|_| storage())
+}
+
+pub(super) fn hash_key(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+pub(super) fn unsafe_artifact() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::UnsafeArtifact,
+        "An artifact member has an unsafe path or kind.",
+    )
+}
+
+pub(super) fn mismatch() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::ArtifactMismatch,
+        "The artifact differs from the verified content.",
+    )
+}
+
+fn too_large() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::ArtifactLimitExceeded,
+        "An artifact exceeds its size or entry budget.",
+    )
+}
+
+pub(super) struct Stage {
+    pub(super) directory: TempDir,
+    _owner: File,
+    pub(super) seal: ArtifactDigest,
+}
+
+impl Stage {
+    fn owned(staging: &Path) -> Result<(TempDir, File)> {
+        let directory = tempfile::Builder::new()
+            .prefix("candidate-")
+            .tempdir_in(staging)
+            .map_err(|_| storage())?;
+        let marker = NamedTempFile::new_in(directory.path()).map_err(|_| storage())?;
+        marker.as_file().lock().map_err(|_| storage())?;
+        let owner = marker
+            .persist(directory.path().join("owner.lock"))
+            .map_err(|_| storage())?;
+        Ok((directory, owner))
+    }
+
+    pub(super) fn content(&self) -> PathBuf {
+        self.directory.path().join("tree")
+    }
+
+    #[implements("FR-061-AC-3", "FR-061-AC-4", "FR-063-AC-7")]
+    pub(super) fn package(
+        staging: &Path,
+        input: Box<dyn Read>,
+        expected: &ArtifactDigest,
+        limits: ArtifactLimits,
+    ) -> Result<Self> {
+        let mut bytes = Vec::new();
+        let count = input
+            .take(limits.package_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| {
+                LifecycleError::new(
+                    LifecycleCode::ArtifactUnavailable,
+                    "Could not read the package.",
+                )
+            })?;
+        if u64::try_from(count).map_err(|_| too_large())? > limits.package_bytes {
+            return Err(too_large());
+        }
+        if digest(&bytes)? != *expected {
+            return Err(mismatch());
+        }
+        let (directory, owner) = Self::owned(staging)?;
+        let root = directory.path().join("tree");
+        fs::create_dir(&root).map_err(|_| storage())?;
+        extract(&root, &bytes, limits)?;
+        let seal = seal_tree(&root, limits)?;
+        sync_tree(&root)?;
+        Ok(Self {
+            directory,
+            _owner: owner,
+            seal,
+        })
+    }
+
+    #[implements("FR-118-AC-1", "FR-118-AC-2", "FR-063-AC-7")]
+    pub(super) fn link(staging: &Path, source: &Path, limits: ArtifactLimits) -> Result<Self> {
+        let (directory, owner) = Self::owned(staging)?;
+        let root = directory.path().join("tree");
+        fs::create_dir(&root).map_err(|_| storage())?;
+        let entries = enumerate(source, limits)?;
+        for entry in entries {
+            let target = root.join(&entry.name);
+            if entry.directory {
+                fs::create_dir_all(&target).map_err(|_| storage())?;
+            } else {
+                let file = contained_file(source, &entry.name).map_err(|_| unsafe_artifact())?;
+                let executable = executable(&file.metadata().map_err(|_| unsafe_artifact())?);
+                copy_member(file, &target, entry.size, executable)?;
+            }
+        }
+        let seal = seal_tree(&root, limits)?;
+        sync_tree(&root)?;
+        Ok(Self {
+            directory,
+            _owner: owner,
+            seal,
+        })
+    }
+}
+
+fn validate_member(name: &str) -> Result<()> {
+    if name.len() > 1024
+        || name.split('/').count() > 64
+        || !name.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && !part.ends_with('.')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
+    {
+        return Err(unsafe_artifact());
+    }
+    Ok(())
+}
+
+fn extract(root: &Path, bytes: &[u8], limits: ArtifactLimits) -> Result<()> {
+    let mut archive = tar::Archive::new(bytes);
+    let mut paths = BTreeSet::new();
+    let mut expanded: u64 = 0;
+    for (index, entry) in archive
+        .entries()
+        .map_err(|_| unsafe_artifact())?
+        .raw(true)
+        .enumerate()
+    {
+        let mut entry = entry.map_err(|_| unsafe_artifact())?;
+        let kind = entry.header().entry_type();
+        if index >= limits.entries {
+            return Err(too_large());
+        }
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(unsafe_artifact());
+        }
+        let name = entry.path_bytes();
+        let name = std::str::from_utf8(name.as_ref()).map_err(|_| unsafe_artifact())?;
+        let name = if kind.is_dir() {
+            name.strip_suffix('/').unwrap_or(name)
+        } else {
+            name
+        };
+        validate_member(name)?;
+        if !paths.insert(name.to_owned()) {
+            return Err(unsafe_artifact());
+        }
+        let target = root.join(name);
+        if kind.is_dir() {
+            fs::create_dir_all(&target).map_err(|_| unsafe_artifact())?;
+        } else {
+            let size = entry.size();
+            expanded = expanded
+                .checked_add(size)
+                .filter(|sum| *sum <= limits.expanded_bytes)
+                .ok_or_else(too_large)?;
+            let execute = entry.header().mode().map_err(|_| unsafe_artifact())? & 0o111 != 0;
+            copy_member(&mut entry, &target, size, execute)?;
+        }
+    }
+    // Also catches normalized aliases among implicit paths on the target filesystem.
+    let entries = enumerate(root, limits)?;
+    let written: BTreeSet<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    if paths.iter().any(|path| !written.contains(path.as_str())) {
+        return Err(unsafe_artifact());
+    }
+    Ok(())
+}
+
+fn copy_member(input: impl Read, target: &Path, expected: u64, execute: bool) -> Result<()> {
+    let parent = target.parent().ok_or_else(unsafe_artifact)?;
+    fs::create_dir_all(parent).map_err(|_| unsafe_artifact())?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|_| unsafe_artifact())?;
+    let actual = io::copy(&mut input.take(expected.saturating_add(1)), &mut output)
+        .map_err(|_| unsafe_artifact())?;
+    if actual != expected {
+        return Err(unsafe_artifact());
+    }
+    set_mode(&output, execute)?;
+    output.sync_all().map_err(|_| storage())
+}
+
+#[cfg(unix)]
+fn set_mode(file: &File, execute: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(if execute {
+        0o500
+    } else {
+        0o400
+    }))
+    .map_err(|_| storage())
+}
+
+#[cfg(not(unix))]
+fn set_mode(_file: &File, _execute: bool) -> Result<()> {
+    Err(storage())
+}
+
+#[cfg(unix)]
+fn executable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+struct Member {
+    name: String,
+    directory: bool,
+    size: u64,
+}
+
+fn enumerate(root: &Path, limits: ArtifactLimits) -> Result<Vec<Member>> {
+    let mut member_list = Vec::new();
+    let mut pending = vec![String::new()];
+    let mut expanded: u64 = 0;
+    while let Some(prefix) = pending.pop() {
+        for entry in fs::read_dir(root.join(&prefix)).map_err(|_| unsafe_artifact())? {
+            let entry = entry.map_err(|_| unsafe_artifact())?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| unsafe_artifact())?;
+            let name = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            validate_member(&name)?;
+            if member_list.len() == limits.entries {
+                return Err(too_large());
+            }
+            let metadata = entry
+                .path()
+                .symlink_metadata()
+                .map_err(|_| unsafe_artifact())?;
+            let directory = metadata.is_dir();
+            if directory {
+                pending.push(name.clone());
+            } else if !metadata.is_file() {
+                return Err(unsafe_artifact());
+            }
+            let size = if directory { 0 } else { metadata.len() };
+            expanded = expanded
+                .checked_add(size)
+                .filter(|size| *size <= limits.expanded_bytes)
+                .ok_or_else(too_large)?;
+            member_list.push(Member {
+                name,
+                directory,
+                size,
+            });
+        }
+    }
+    member_list.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    Ok(member_list)
+}
+
+pub(super) fn seal_tree(root: &Path, limits: ArtifactLimits) -> Result<ArtifactDigest> {
+    if !root
+        .symlink_metadata()
+        .map_err(|_| unsafe_artifact())?
+        .is_dir()
+    {
+        return Err(unsafe_artifact());
+    }
+    let mut hash = Sha256::new_with_prefix(b"ix-module-tree-v1\0");
+    for member in enumerate(root, limits)? {
+        let length = u32::try_from(member.name.len()).map_err(|_| too_large())?;
+        hash.update(length.to_be_bytes());
+        hash.update(member.name.as_bytes());
+        if member.directory {
+            hash.update([0]);
+        } else {
+            let file = contained_file(root, &member.name).map_err(|_| unsafe_artifact())?;
+            let metadata = file.metadata().map_err(|_| unsafe_artifact())?;
+            hash.update([if executable(&metadata) { 2 } else { 1 }]);
+            hash.update(member.size.to_be_bytes());
+            let count = io::copy(
+                &mut file.take(member.size.saturating_add(1)),
+                &mut HashWriter(&mut hash),
+            )
+            .map_err(|_| unsafe_artifact())?;
+            if count != member.size {
+                return Err(unsafe_artifact());
+            }
+        }
+    }
+    finish_hash(hash)
+}
+
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl Write for HashWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sync_tree(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root).map_err(|_| storage())? {
+        let entry = entry.map_err(|_| storage())?;
+        if entry.file_type().map_err(|_| storage())?.is_dir() {
+            sync_tree(&entry.path())?;
+        }
+    }
+    sync_dir(root)
+}
+
+pub(super) fn sync_dir(root: &Path) -> Result<()> {
+    File::open(root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| storage())
+}

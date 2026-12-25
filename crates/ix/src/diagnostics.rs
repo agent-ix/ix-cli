@@ -12,6 +12,7 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
 use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
+use ix_marketplace::lifecycle::{LifecycleCause, LifecycleCode, LifecycleError};
 use ix_marketplace::{CatalogError, CatalogErrorCode};
 use ix_secrets::{SecretsError, SecretsErrorCode};
 use ix_trace_rs::implements;
@@ -30,6 +31,7 @@ enum ErrorCode {
     Cluster(ix_cluster::ErrorCode),
     Marketplace(CatalogErrorCode),
     Secrets(SecretsErrorCode),
+    Lifecycle(LifecycleCode),
 }
 
 impl ErrorCode {
@@ -44,6 +46,7 @@ impl ErrorCode {
             Self::Cluster(reason) => cluster_kind(reason),
             Self::Marketplace(reason) => reason.as_str(),
             Self::Secrets(reason) => reason.as_str(),
+            Self::Lifecycle(reason) => reason.as_str(),
         }
     }
 }
@@ -96,6 +99,8 @@ pub(crate) enum HostError {
         error: SecretsError,
         store: Option<std::path::PathBuf>,
     },
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
 }
 
 impl From<SecretsError> for HostError {
@@ -136,6 +141,7 @@ impl HostError {
             Self::Cluster(error) => ErrorCode::Cluster(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
             Self::Secrets { error, .. } => ErrorCode::Secrets(error.code()),
+            Self::Lifecycle(error) => ErrorCode::Lifecycle(error.code()),
         }
     }
 
@@ -151,6 +157,7 @@ impl HostError {
             ErrorCode::Cluster(_) => ExitCode::from(1),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Secrets(reason) => secrets_outcome(reason).into(),
+            ErrorCode::Lifecycle(reason) => crate::lifecycle::outcome(reason).into(),
         }
     }
 
@@ -181,6 +188,37 @@ impl HostError {
                         },
                     ),
                 );
+            }
+            Self::Lifecycle(error) => {
+                let message = error.committed().map_or_else(
+                    || error.to_string(),
+                    |phase| {
+                        let receipts = phase
+                            .receipts
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>();
+                        format!(
+                            "{error} Committed {:?} in generation {}. Receipts {}.",
+                            phase.phase,
+                            phase.generation,
+                            receipts.join(", ")
+                        )
+                    },
+                );
+                let remedy = matches!(
+                    error.code(),
+                    LifecycleCode::PublicationUncertain | LifecycleCode::RetirementUnconfirmed
+                )
+                .then_some("Run ix modules repair for the affected scope.");
+                return write(Record::error(error.code().as_str(), &message).with_fields(
+                    DiagnosticFields {
+                        subject: Some("modules"),
+                        reason: error.cause().map(LifecycleCause::as_str),
+                        remedy,
+                        ..DiagnosticFields::default()
+                    },
+                ));
             }
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),
@@ -343,4 +381,37 @@ pub(crate) fn format_for_parse_error(args: &[OsString]) -> DiagnosticsFormat {
         }
     }
     format
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-062-AC-11", "FR-117-AC-2")]
+    fn lifecycle_records_carry_the_typed_cause() {
+        for (code, cause) in [
+            (
+                LifecycleCode::ActivationRejected,
+                LifecycleCause::RouteConflict,
+            ),
+            (
+                LifecycleCode::ActivationRejected,
+                LifecycleCause::DependencyInactive,
+            ),
+            (
+                LifecycleCode::AdmissionRejected,
+                LifecycleCause::LockMismatch,
+            ),
+        ] {
+            let refusal = HostError::from(LifecycleError::new(code, "Refused.").with_cause(cause));
+            let record = refusal.with_record(|record| record.render_json()).unwrap();
+            let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+            assert_eq!(record.get("kind").unwrap(), code.as_str());
+            assert_eq!(record.get("reason").unwrap(), cause.as_str());
+        }
+    }
 }
