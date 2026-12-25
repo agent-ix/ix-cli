@@ -32,10 +32,13 @@ dependency module IDs, and its named contribution declarations and member
 references. Dependency and member references name the corresponding exact
 artifact by its unique module ID in this lock. A lock represents intended
 content. Install approval and current verification remain separate authority.
+The V1 format admits at most 128 artifacts.
 
 The encoder shall emit the canonical order for roots, modules, dependency IDs,
 contributions and members. The decoder shall validate the supported schema,
-closed field sets, identity grammar, expected scope, unique module selection,
+closed field sets, identity grammar and the qualified storage namespace in
+[ADR-001](../../architecture/ADR-001-rust-ix-host.md#module-storage-identity),
+expected scope, unique module selection,
 target platform, reachability from roots, complete dependency and contribution
 references, and an acyclic dependency graph. It shall normalize order on read.
 Documents larger than 1 MiB return `resolution_lock_too_large`. Other malformed
@@ -50,7 +53,7 @@ checks under [module activation](../modules/FR-062-publish-module-activations.md
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-086-AC-1 | Round-trip user scope and distinct project scope locks. A directory alias selects the same scope. Cross-root, cross-project and user-versus-project reads refuse. Reading a valid project lock changes neither project nor marketplace install state. | Test |
-| FR-086-AC-2 | A reordered lock reencodes identically. Unknown fields, unsupported schema, malformed identities, platform mismatch, duplicates, cycles, missing or unreachable nodes, invalid member references and oversized input refuse with their documented code. | Test |
+| FR-086-AC-2 | A reordered lock reencodes identically. Unknown fields, unsupported schema, malformed or oversized qualified identities, platform mismatch, duplicates, cycles, missing or unreachable nodes, invalid member references and oversized input refuse with their documented code. A lock with 128 artifacts decodes. The same graph extended to 129 otherwise valid artifacts returns `resolution_lock_invalid`. | Test |
 
 ## Dependencies
 

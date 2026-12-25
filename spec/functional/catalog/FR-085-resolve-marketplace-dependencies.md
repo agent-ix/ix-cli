@@ -44,36 +44,43 @@ Select one release per qualified module. The resolver shall search module
 identities with a unique source in canonical order, deferring identities
 listed by multiple sources while another choice can introduce an explicit
 source restriction. It tries candidate versions by descending SemVer
-precedence and by ascending build metadata when precedence ties. Every chosen
+precedence. Releases at equal precedence use ascending build metadata order.
+The absent build string sorts first. Compare dot-separated identifiers in
+sequence. Numeric identifiers precede other identifiers and sort by numeric
+value, then by digit count for equal values. Other identifiers sort by ASCII
+text. A sequence that prefixes another sorts first. Every chosen
 release shall satisfy the target platform, all incoming version requirements,
 and any pin, including its exact digest. A bundle or profile binds each named
 member to a contribution on the selected artifact that owns it. Member
 references to other modules add dependency edges. A member in the same module
 uses the selected artifact without introducing a module dependency edge.
-The resolver shall try another release after a failed choice when a satisfying
-acyclic solution may exist. If no solution exists, report the first failed
+When selected dependency edges establish a cycle, the resolver shall discard
+that branch before exploring further release choices in it. The resolver shall
+try another release after a failed choice when a satisfying acyclic solution may
+exist. If no solution exists, report the first failed
 choice in canonical search order. Conflicting sources, pins or jointly
-unsatisfiable requirements that have individually compatible candidates
+unsatisfiable version or contribution requirements that have individually compatible candidates
 return `resolution_conflict`. A module absent from the selected view returns
 `module_missing`. A missing compatible release, exact artifact or named
 contribution returns `incompatible_candidate`. A cyclic chosen graph returns
 `dependency_cycle`.
 
-A request with no roots returns `resolution_request_invalid`. If an explored
+A request with no roots or with a root or pinned module whose qualified identity
+exceeds the storage namespace limit returns `resolution_request_invalid`. If an explored
 closure exceeds 128 modules, or selection exceeds 4,096 candidate choices, the
 resolver shall return `resolution_limit`. Resolutions read only source metadata
 and may populate the existing catalog cache according to its fetch policy.
 They create no install state and perform no artifact fetch, admission,
-execution, deployment, project configuration change or activation.
+module execution, deployment, project configuration change or activation.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-085-AC-1 | Permuting registered sources, entries, request roots and requirement lists yields byte-identical locks. A shared dependency constrains the search to an older compatible release when the latest release conflicts. SemVer build ties resolve deterministically. | Test |
-| FR-085-AC-2 | Qualified and unqualified roots, explicit sources and exact pins select the expected identity. Ambiguous publishers, conflicting sources or pins, missing modules, and an incomplete offline source view return their respective codes. | Test |
-| FR-085-AC-3 | An unsupported platform, unsatisfied version requirement, missing pin digest, conflicting dependency requirements, cyclic closure, empty request and limit exceedance return their documented codes. A lower release can avoid a cycle. | Test |
-| FR-085-AC-4 | A bundle pins a named profile or service from another selected artifact. A missing member causes candidate refusal. A same-module member introduces no module dependency edge. | Test |
+| FR-085-AC-1 | Permuting registered sources, entries, request roots and requirement lists yields byte-identical locks. A shared dependency constrains the search to an older compatible release when the latest release conflicts. Equal-precedence releases with absent, numeric, zero-padded, textual and multi-part build metadata use the declared total order. | Test |
+| FR-085-AC-2 | Qualified and unqualified roots, explicit sources and exact pins select the expected identity. Ambiguous publishers, conflicting sources or pins, missing modules, oversized qualified namespace requests and an incomplete offline source view return their respective codes. | Test |
+| FR-085-AC-3 | An unsupported platform, unsatisfied version requirement, missing pin digest, conflicting dependency requirements, cyclic closure, empty request and limit exceedance return their documented codes. A 128-module closure succeeds and a 129-module closure exceeds the limit. A lower release avoids an established cycle even when unrelated choices would exhaust the search budget. | Test |
+| FR-085-AC-4 | A bundle pins a named profile or service from another selected artifact. An absent member returns `incompatible_candidate`. Members available individually on separate releases return `resolution_conflict` when no release has them all. A same-module member introduces no module dependency edge. | Test |
 
 ## Dependencies
 

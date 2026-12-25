@@ -29,6 +29,12 @@ A V1 entry can include a `release` object with the following fields.
 The named contribution kinds shall equal the advertised contribution kinds.
 Member references shall be distinct within each declaration. Entries without
 the optional release object remain discoverable and have no resolvable artifact.
+The qualified release identity and each dependency or member identity shall
+fit the 64-byte storage namespace specified by
+[ADR-001](../../architecture/ADR-001-rust-ix-host.md#module-storage-identity).
+The marketplace applies that public constraint to release metadata while the
+canonical shared module type awaits the public contract handover described in
+[AD-001](../../assurance/AD-001-ix-application.md).
 The existing strict index decoder, source/publisher check and size limit apply
 to extended entries. The index writer shall sort artifacts, requirements,
 contributions and member references by their typed identities.
@@ -41,7 +47,7 @@ the operator-controlled trust policy in
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-084-AC-1 | A V1 index combines a discovery-only entry with a release entry. Both appear in search, and reordered release fields produce identical encoded indexes. | Test |
-| FR-084-AC-2 | Unknown fields, repeated identification keys, unsupported member kinds, inconsistent advertised kinds, invalid digests or platforms, malformed requirements and empty artifact lists return `catalog_index_invalid`. | Test |
+| FR-084-AC-2 | Unknown fields, repeated identification keys, unsupported member kinds, inconsistent advertised kinds, invalid digests or platforms, malformed requirements, empty artifact lists and qualified release or reference identities exceeding the storage namespace limit return `catalog_index_invalid`. Discovery-only entries retain their existing identifier grammar. | Test |
 
 ## Dependencies
 
