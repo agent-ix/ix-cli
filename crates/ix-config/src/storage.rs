@@ -277,7 +277,7 @@ impl OwnerFile {
         ensure_parent(&self.0)?;
         let _lock = WriterLock::acquire(&self.0)?;
         let contents = change(self.read()?)?;
-        if u64::try_from(contents.len()).map_or(true, |length| length > MAX_FILE_BYTES) {
+        if u64::try_from(contents.len()).map_or(true, |length| length > MAX_CONFIG_FILE_BYTES) {
             return Err(ConfigError::FileTooLarge(self.0.clone()).into());
         }
         publish(&self.0, &contents)?;
