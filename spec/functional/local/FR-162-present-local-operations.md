@@ -7,6 +7,8 @@ relationships:
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-091"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-129"
+    type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-054"
     type: derives_from
 ---
@@ -28,10 +30,20 @@ time, up to the configured `concurrency.kubectlWatch` bound, and each workload
 changes only the row of its child or release. `IX_ROLLOUT_TIMEOUT_SECONDS` limits
 the rollout of one workload and has the default 300.
 
-Prepare the plan before the first effect. Before a deployment, reconcile the
+Read and verify every selected chart before the first effect. Then reconcile the
 cluster certificates when they do not cover the configured hosts. A failure of
-that step is a warning, and the deployment continues. Refuse `--expose` before an
-effect while no tunnel provider is installed.
+that step is a warning, and the deployment continues.
+
+Under the cluster guard, add the recorded tunnel exposure of each release to its
+values before the render, and confirm the observed exposure after Helm, as
+[FR-129](./FR-129-reconcile-tunnel-on-restart-and-deploy.md) requires. An exposure
+that is not confirmed makes the command fail and does not change the outcome of
+the release.
+
+`--expose` publishes each named image release. It needs an admitted connector chart.
+Refuse it before an effect in source mode or without that admission. Expose the
+releases only after all of them converged or were unchanged. When an exposure
+fails, the release stays deployed and the command fails.
 
 Derive a readiness detail only from an observed controller state. No pod is
 scheduled, an init container runs, a container starts, or all containers are
@@ -41,14 +53,16 @@ that workload as failed.
 
 After a successful apply, print the hosts of the Ingress objects that this
 invocation rendered for the successful releases, each once and with its observed
-scheme. Print no host that no rendered object declares and no wildcard host. With `--json` the result is the outcome record of
+scheme. Print no host that no rendered object declares and no wildcard host. With
+`--json` the result is the outcome record of
 [FR-111](./FR-111-report-partial-deployments.md), and progress goes only to the
 diagnostic stream. The command succeeds only when every release converged or was
 unchanged.
 
 `ix local list` shows the known deployables by category in name order, with the
-role, version, title and tags. It also shows the age of the catalog. The role, category and tag filters combine. An
-empty selection is a warning and not a failure.
+role, version, title and tags. It also shows the age of the catalog. The role,
+category and tag filters combine. An empty selection is a warning and not a
+failure.
 
 `ix local refresh` reads the registry again and shows the catalog changes. A new
 deployable shows its version. A changed deployable shows its former and its
@@ -74,8 +88,10 @@ registry read or a pull Secret.
 | FR-162-AC-5 | Refresh shows a new and a changed deployable with versions, shows no change for an equal catalog, and keeps the former catalog after a failed read. | Test |
 | FR-162-AC-6 | `ix up`, `ix down` and `ix list` select the canonical handler with identical validated arguments. | Test |
 | FR-162-AC-7 | The registry token comes from the first declared source that is set. A list from the cache and an offline preview look up no token. No output contains the token. | Test |
+| FR-162-AC-8 | `--expose` with source mode or without an admitted connector chart is refused before cluster access. With an admission, each deployed release is exposed once, and a failed deployment exposes none. A failed exposure keeps the deployment and fails the command. | Test |
 
 ## Dependencies
 
 - [Deployment outcomes](./FR-111-report-partial-deployments.md)
 - [Catalog discovery](./FR-091-ghcr-deployable-discovery.md)
+- [Tunnel reconciliation](./FR-129-reconcile-tunnel-on-restart-and-deploy.md)

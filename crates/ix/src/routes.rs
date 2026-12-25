@@ -452,11 +452,23 @@ fn tunnel() -> Command {
         leaf("domain", "Read or set the tunnel domain").arg(positional("domain", "VALUE")),
         leaf("down", "Stop the tunnel"),
         leaf("expose", "Expose an app through the tunnel")
-            .args([required("app", "APP"), option("hostname")]),
+            .args([required("app", "APP"), option("hostname")])
+            .args(tunnel_selection()),
         leaf("status", "Show tunnel status"),
-        leaf("unexpose", "Stop exposing an app through the tunnel").arg(required("app", "APP")),
+        leaf("unexpose", "Stop exposing an app through the tunnel")
+            .arg(required("app", "APP"))
+            .args(tunnel_selection()),
         leaf("up", "Start the tunnel"),
     ])
+}
+
+fn tunnel_selection() -> [Arg; 2] {
+    [
+        option("namespace").help("Namespace, if several releases share the name"),
+        option("resolve-legacy")
+            .value_name("CLUSTER/NAMESPACE")
+            .help("Bind the name-only entry of the npm command to this release"),
+    ]
 }
 
 fn leaf(name: &'static str, description: &'static str) -> Command {

@@ -4,6 +4,7 @@
 //! Host composition for target-bound deployment planning and operations.
 
 mod catalog;
+mod exposure;
 mod halt;
 mod live;
 mod progress;
@@ -50,6 +51,7 @@ struct Selected<'a> {
     latest: bool,
     refresh: bool,
     offline: bool,
+    expose: bool,
 }
 
 impl<'a> Selected<'a> {
@@ -64,6 +66,7 @@ impl<'a> Selected<'a> {
             latest: false,
             refresh: false,
             offline: false,
+            expose: false,
         }
     }
 
@@ -84,6 +87,7 @@ impl<'a> Selected<'a> {
             latest: args.get_flag("latest"),
             refresh: args.get_flag("refresh"),
             offline: args.get_flag("offline"),
+            expose: args.get_flag("expose"),
             ..Self::named(args)
         })
     }
@@ -126,9 +130,7 @@ pub(crate) fn run(
         }
         .into());
     }
-    if args.get_flag("expose") {
-        return Err(unavailable("Tunnel exposure requires the separate tunnel provider.").into());
-    }
+    exposure::admit(&selected, &ix_tunnel::Unadmitted)?;
     let inputs = Inputs::resolve(args)?;
     let mode = if args.get_flag("plan") {
         PreviewMode::Plan
@@ -142,11 +144,11 @@ pub(crate) fn run(
     connect(|executor, cluster| {
         let bound = cluster.deployment_context()?;
         let plan = if selected.from_source {
-            inputs.source_plan(&selected, bound.identity())?
+            inputs.source_plan(&selected, bound.identity().to_string())?
         } else {
             // A preview has no authority to read the operator's registry credential.
             let registry = Ghcr::anonymous()?;
-            inputs.preview_plan(&selected, bound.identity(), &registry)?
+            inputs.preview_plan(&selected, bound.identity().to_string(), &registry)?
         };
         let helm = Helm::new(executor);
         let plan = if mode == PreviewMode::Plan {
@@ -258,7 +260,7 @@ impl Inputs {
         let development_root =
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
         Ok(Self {
-            settings: helm_values(ingress, &home, &profile),
+            settings: helm_values(&ingress, &home, &profile),
             roots,
             development_root,
             profile,
@@ -522,30 +524,13 @@ fn child_reporting(
     (excluded, advertised)
 }
 
-fn helm_values(ingress: LocalIngress, home: &Path, profile: &str) -> BTreeMap<String, String> {
+fn helm_values(ingress: &LocalIngress, home: &Path, profile: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert(
         "global.imageRegistry".to_owned(),
         env::var("IX_IMAGE_REGISTRY").unwrap_or_else(|_| "ghcr.io/agent-ix".to_owned()),
     );
-    if let Some((primary, extra)) = ingress.hosts.split_first() {
-        values.insert("global.internalBaseDomain".to_owned(), primary.clone());
-        for (index, hostname) in extra.iter().enumerate() {
-            values.insert(
-                format!("global.extraBaseDomains[{index}]"),
-                hostname.clone(),
-            );
-        }
-    }
-    if ingress.external_host_enabled
-        && let Some(domain) = ingress.external_base_domain
-    {
-        values.insert("global.enableExternalHost".to_owned(), "true".to_owned());
-        values.insert("global.externalBaseDomain".to_owned(), domain);
-    }
-    if let Some(url) = ingress.public_base_url {
-        values.insert("global.publicBaseUrl".to_owned(), url);
-    }
+    values.extend(ingress.chart_values());
     if profile == "local" {
         local_mount_values(&mut values, home);
     }

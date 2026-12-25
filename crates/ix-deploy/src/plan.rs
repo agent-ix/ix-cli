@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use aws_lc_rs::digest::{Context, SHA256};
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
@@ -24,8 +24,8 @@ use crate::{
 };
 
 /// A DNS-compatible Helm release name validated against Helm's length limit.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(try_from = "String")]
 pub struct ReleaseName(String);
 
 impl ReleaseName {
@@ -34,16 +34,24 @@ impl ReleaseName {
     /// # Errors
     /// Returns an invalid-input diagnostic for a name outside the supported grammar.
     pub fn try_new(name: &str) -> Result<Self, DeployError> {
-        if name.len() > 53 || Namespace::try_new(name).is_err() {
-            return Err(invalid("Invalid Helm release name."));
-        }
-        Ok(Self(name.to_owned()))
+        Self::try_from(name.to_owned())
     }
 
     /// The native release name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for ReleaseName {
+    type Error = DeployError;
+
+    fn try_from(name: String) -> Result<Self, DeployError> {
+        if name.len() > 53 || Namespace::try_new(&name).is_err() {
+            return Err(invalid("Invalid Helm release name."));
+        }
+        Ok(Self(name))
     }
 }
 
@@ -532,6 +540,27 @@ impl Plan {
         }
         self.secret_destinations(&reserved)?;
         Self::new(self.cluster, self.releases)
+    }
+
+    /// Add the last value layer of one release, before the plan is rendered.
+    ///
+    /// # Errors
+    /// Refuses a release outside the plan, a rendered plan and a value that is not a mapping.
+    #[implements("FR-129-AC-3")]
+    pub fn add_values(
+        &mut self,
+        key: &ReleaseKey,
+        values: &serde_json::Value,
+    ) -> Result<(), DeployError> {
+        let release = self
+            .releases
+            .iter_mut()
+            .find(|release| release.key == *key && release.scope.is_none())
+            .ok_or_else(|| invalid("The values name no release that can still change."))?;
+        release
+            .layers
+            .push(Values::parse(values.to_string().as_bytes())?);
+        Ok(())
     }
 
     pub(crate) fn map_releases(

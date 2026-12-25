@@ -4,6 +4,7 @@
 //! Local operations against a synthetic cluster and a synthetic registry.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
@@ -15,7 +16,7 @@ use clap::ArgMatches;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use ix_cli_kit::streams::DiagnosticsFormat;
-use ix_cluster::{Cluster, Environment, Target};
+use ix_cluster::{Cluster, DeploymentContext, Environment, Target};
 use ix_deploy::synthetic::{Api, Host};
 use ix_deploy::{DeployErrorCode, ReleaseKey};
 use ix_discovery::{
@@ -34,6 +35,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
 use super::catalog::{self, Catalog, Filters, RegistryTokens};
+use super::exposure::Routes;
 use super::halt::{self, Selection};
 use super::live::{self, Providers, Request};
 use super::{Inputs, Selected};
@@ -182,12 +184,63 @@ fn chart(entry: &str, digest: &str) -> Result<Chart, Box<dyn Error>> {
     })
 }
 
+/// Tunnel controller double that records its calls.
+#[derive(Default)]
+struct TunnelDouble {
+    /// Recorded exposure values by release.
+    values: BTreeMap<&'static str, Value>,
+    /// Call and release that fails.
+    failing: Option<&'static str>,
+    calls: RefCell<Vec<String>>,
+}
+
+impl TunnelDouble {
+    fn call(&self, name: &str, key: &ReleaseKey) -> Result<(), ix_tunnel::Error> {
+        let call = format!("{name} {}", key.name().as_str());
+        let failing = self.failing == Some(call.as_str());
+        self.calls.borrow_mut().push(call);
+        if failing {
+            Err(ix_tunnel::Error::new(
+                ix_tunnel::ErrorCode::Unresolved,
+                "synthetic tunnel refusal",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Routes for TunnelDouble {
+    fn prepare(
+        &self,
+        _: &DeploymentContext,
+        key: &ReleaseKey,
+    ) -> Result<Option<Value>, ix_tunnel::Error> {
+        self.call("prepare", key)?;
+        Ok(self.values.get(key.name().as_str()).cloned())
+    }
+
+    fn finish(&self, _: &DeploymentContext, key: &ReleaseKey) -> Result<(), ix_tunnel::Error> {
+        self.call("finish", key)
+    }
+
+    fn expose(
+        &self,
+        _: &DeploymentContext,
+        key: &ReleaseKey,
+    ) -> Result<ix_tunnel::Hostname, ix_tunnel::Error> {
+        self.call("expose", key)?;
+        ix_tunnel::Hostname::try_new(&format!("{}.public.test", key.name().as_str()))
+    }
+}
+
 /// One operator host with source checkouts, a cluster and a chart registry.
 struct Fixture {
     root: TempDir,
     host: Host,
     api: Api,
     registry: Registry,
+    tunnel: TunnelDouble,
     password: Option<&'static str>,
 }
 
@@ -198,6 +251,7 @@ impl Fixture {
             host: Host::new(None),
             api: Api::new(),
             registry: Registry::default(),
+            tunnel: TunnelDouble::default(),
             password: None,
         })
     }
@@ -291,7 +345,7 @@ impl Fixture {
         Ok(Streams::capture(|output| {
             self.on_cluster(|providers| {
                 live::deploy(
-                    providers,
+                    (providers, &self.tunnel),
                     &inputs,
                     &selected,
                     &self.registry,
@@ -792,5 +846,124 @@ fn a_chart_secret_comes_from_the_environment_and_is_never_shown() -> Test {
             .is_some()
     );
     assert!(!stdout.contains(SENTINEL) && !stderr.contains(SENTINEL));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-129-AC-3", "FR-129-AC-4")]
+fn a_deployment_carries_and_confirms_only_the_recorded_exposure() -> Test {
+    let mut fixture = Fixture::new()?;
+    fixture.checkout("first", &[CONFIG])?;
+    fixture.checkout("second", &[CONFIG])?;
+    let revisions = |fixture: &Fixture, name: &str| {
+        let prefix = format!("/api/v1/namespaces/apps/secrets/sh.helm.release.v1.{name}.");
+        let state = fixture.api.state();
+        state
+            .paths()
+            .iter()
+            .filter(|path| path.starts_with(&prefix))
+            .count()
+    };
+    let calls = |fixture: &Fixture| std::mem::take(&mut *fixture.tunnel.calls.borrow_mut());
+    assert_eq!(fixture.up(&["first", "second"])?.0?, ExitCode::SUCCESS);
+    assert_eq!(
+        calls(&fixture),
+        [
+            "prepare first",
+            "prepare second",
+            "finish first",
+            "finish second"
+        ]
+    );
+
+    // A refused route stops the deployment before Helm and confirms what was prepared.
+    fixture.api.take_writes();
+    let values = json!({"ix-service": {"ingress": {"exposeOnTunnel": true}}});
+    fixture.tunnel.values.insert("first", values);
+    fixture.tunnel.failing = Some("prepare second");
+    let (exit, stdout, _) = fixture.up(&["first", "second"])?;
+    let refused = exit.err().ok_or("the deployment was not refused")?;
+    assert!(matches!(refused, HostError::Tunnel(_)), "{refused}");
+    assert_eq!(stdout, "");
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    assert_eq!(
+        calls(&fixture),
+        ["prepare first", "prepare second", "finish first"]
+    );
+
+    // The exposure values reach only their release and stay part of its intent.
+    fixture.tunnel.failing = None;
+    for _ in 0..2 {
+        assert_eq!(fixture.up(&["first", "second"])?.0?, ExitCode::SUCCESS);
+        assert_eq!(revisions(&fixture, "first"), 2);
+        assert_eq!(revisions(&fixture, "second"), 1);
+    }
+    fixture.tunnel.failing = Some("finish first");
+    let (exit, stdout, stderr) = fixture.up(&["first"])?;
+    assert_eq!(exit?, ExitCode::from(1));
+    place(&stdout, "apps/first: unchanged")?;
+    place(
+        &stderr,
+        "The tunnel exposure of apps/first is not confirmed",
+    )?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-162-AC-8")]
+fn an_exposure_follows_only_a_complete_deployment() -> Test {
+    let mut fixture = Fixture::new()?;
+    fixture.checkout("first", &[CONFIG])?;
+    fixture.checkout("second", &[WORKLOAD])?;
+    let exposed = |fixture: &Fixture| {
+        let calls = std::mem::take(&mut *fixture.tunnel.calls.borrow_mut());
+        calls
+            .into_iter()
+            .filter(|call| call.starts_with("expose"))
+            .collect::<Vec<_>>()
+    };
+    fixture.api.state().stalled.insert("second".to_owned());
+    let (exit, stdout, _) = fixture.up(&["first", "second", "--expose"])?;
+    assert_eq!(exit?, ExitCode::from(1));
+    assert!(!stdout.contains("public.test"));
+    assert_eq!(exposed(&fixture), [] as [String; 0]);
+
+    let (exit, stdout, _) = fixture.up(&["first", "--expose"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS);
+    place(&stdout, "https://first.public.test")?;
+    assert_eq!(exposed(&fixture), ["expose first"]);
+
+    fixture.tunnel.failing = Some("expose first");
+    let (exit, stdout, stderr) = fixture.up(&["first", "--expose"])?;
+    assert_eq!(exit?, ExitCode::from(1));
+    place(&stdout, "apps/first: unchanged")?;
+    place(&stderr, "The release is deployed but not exposed")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-162-AC-8", "FR-123-AC-4")]
+fn this_distribution_refuses_an_exposure_before_cluster_access() -> Test {
+    let fixture = Fixture::new()?;
+    for (route, unadmitted) in [
+        (&["up", "first", "--expose"][..], true),
+        (&["up", "first", "second", "--expose"], true),
+        (&["up", "first", "--expose", "--src"], false),
+    ] {
+        let args = fixture.parse(route)?;
+        let (result, stdout, _) = Streams::capture(|output| super::run(&args, output));
+        match result {
+            Err(HostError::Tunnel(error)) => {
+                assert!(unadmitted);
+                assert_eq!(error.code(), ix_tunnel::ErrorCode::Unadmitted);
+            }
+            Err(HostError::Deployment(error)) => {
+                assert!(!unadmitted);
+                assert_eq!(error.code(), DeployErrorCode::Invalid);
+            }
+            other => return Err(format!("unexpected result: {other:?}").into()),
+        }
+        assert_eq!(stdout, "");
+    }
     Ok(())
 }

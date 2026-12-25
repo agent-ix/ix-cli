@@ -28,9 +28,9 @@ children from the verified chart package. When that package cannot be read, warn
 and halt the umbrella release alone. Use the recorded chart catalog at any age,
 and read the registry only when no valid catalog is recorded. In source mode use
 the selected checkouts, dependents first. Source mode needs explicit names,
-because no checkout defines a complete selection. Use each release and namespace once. Order a complete halt by
-namespace so that application releases stop before identity and platform
-releases.
+because no checkout defines a complete selection. Use each release and namespace
+once. Order a complete halt by namespace so that application releases stop before
+identity and platform releases.
 
 Before a complete halt, list every selected release and ask for confirmation
 with the default answer no. A refused or canceled confirmation ends the command

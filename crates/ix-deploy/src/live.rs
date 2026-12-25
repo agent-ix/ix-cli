@@ -455,7 +455,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         "FR-113-AC-4"
     )]
     fn preflight(&mut self, plan: &Plan) -> Result<(), DeployError> {
-        if plan.cluster() != self.guard.deployment().identity() {
+        if plan.cluster() != self.guard.deployment().identity().to_string() {
             return Err(conflict("The plan belongs to another cluster instance."));
         }
         self.check_helm()?;

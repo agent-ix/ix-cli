@@ -136,10 +136,45 @@ impl Context {
     }
 }
 
+/// Identity of one kind instance.
+///
+/// Stopping and starting the nodes keeps it. Recreating the cluster changes it, even under the
+/// same name. No kubeconfig context name takes part in it.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterIdentity {
+    daemon: String,
+    name: String,
+    nodes: BTreeSet<String>,
+}
+
+impl ClusterIdentity {
+    /// Exact kind name of the instance.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether this instance took the place of `earlier` on the same daemon under the same name.
+    #[must_use]
+    pub fn replaces(&self, earlier: &Self) -> bool {
+        self.daemon == earlier.daemon && self.name == earlier.name && self.nodes != earlier.nodes
+    }
+}
+
+impl std::fmt::Display for ClusterIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}\n{}", self.daemon, self.name)?;
+        self.nodes
+            .iter()
+            .try_for_each(|node| write!(formatter, "\n{node}"))
+    }
+}
+
 /// An invocation-owned view of one verified kind instance for another controller.
 pub struct DeploymentContext {
     instance: Instance,
-    daemon: String,
+    identity: ClusterIdentity,
     target: Target,
     context: Context,
 }
@@ -157,16 +192,10 @@ impl DeploymentContext {
         &self.target
     }
 
-    /// Opaque in-process cluster instance identity for a deployment plan.
+    /// Identity of the exact instance.
     #[must_use]
-    pub fn identity(&self) -> String {
-        let members = self
-            .instance
-            .ids()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("{}\n{}\n{members}", self.daemon, self.target.name())
+    pub const fn identity(&self) -> &ClusterIdentity {
+        &self.identity
     }
 }
 
@@ -196,7 +225,7 @@ pub trait TunnelHook {
     ///
     /// # Errors
     /// Returns a safe warning diagnostic on reconciliation failure.
-    fn reconcile(&mut self, target: &Target, context: &Context) -> Result<(), Error>;
+    fn reconcile(&mut self, identity: &ClusterIdentity, context: &Context) -> Result<(), Error>;
 }
 
 /// Bound authority for one kind lifecycle invocation.
@@ -433,17 +462,17 @@ impl<E: Executor> Cluster<'_, E> {
     ///
     /// # Errors
     /// Fails if the current instance or local API authority cannot be verified.
-    #[implements("FR-109-AC-2")]
+    #[implements("FR-109-AC-2", "FR-126-AC-1")]
     pub fn deployment_context(&self) -> Result<DeploymentContext, Error> {
         let instance = self.existing()?;
         let context = self.context()?;
-        crate::readiness::verify_auth(&context.user)?;
+        context.require_inline_auth()?;
         if !self.existing()?.same_members(&instance) {
             return Err(changed());
         }
         Ok(DeploymentContext {
+            identity: self.identity(&instance),
             instance,
-            daemon: self.daemon_id.clone(),
             target: self.target.clone(),
             context,
         })
@@ -460,8 +489,7 @@ impl<E: Executor> Cluster<'_, E> {
     ) -> Result<DeploymentGuard<'a>, Error> {
         let lease = self.lease()?;
         let current = self.deployment_context()?;
-        if current.daemon != bound.daemon
-            || current.target != bound.target
+        if current.identity != bound.identity
             || !current.instance.same_members(&bound.instance)
             || current.context.endpoint != bound.context.endpoint
             || current.context.ca_data != bound.context.ca_data
@@ -661,6 +689,14 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(Some(instance))
     }
 
+    fn identity(&self, instance: &Instance) -> ClusterIdentity {
+        ClusterIdentity {
+            daemon: self.daemon_id.clone(),
+            name: self.target.name().to_owned(),
+            nodes: instance.ids().into_iter().map(str::to_owned).collect(),
+        }
+    }
+
     pub(crate) fn existing(&self) -> Result<Instance, Error> {
         self.observe()?.ok_or_else(|| {
             Error::new(
@@ -823,16 +859,16 @@ impl<E: Executor> Cluster<'_, E> {
         report.api_ready = Some(ready);
         if ready && let Some(hook) = optional_hook {
             self.executor.check_cancelled()?;
-            match self.existing() {
-                Ok(current) if current.same_members(initial) => {}
+            let identity = match self.existing() {
+                Ok(current) if current.same_members(initial) => self.identity(&current),
                 Ok(_) => return Err(changed()),
                 Err(error) if observation_unavailable(&error) => {
                     report.tunnel_warning = Some(error.to_string());
                     return Ok(());
                 }
                 Err(error) => return Err(error),
-            }
-            match hook.reconcile(&self.target, &context) {
+            };
+            match hook.reconcile(&identity, &context) {
                 Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
                 Err(error) => report.tunnel_warning = Some(error.to_string()),
                 Ok(()) => {}

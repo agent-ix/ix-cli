@@ -145,7 +145,8 @@ recorded intent before installing the app) are reported as
 - **US-011-AC-7**: `ix up cloud-manager --expose` performs the
   install AND the exposure in one step, equivalent to the two-
   command form. Skipped under `--from-source` (source mode is for
-  dev loops, not external demos).
+  dev loops, not external demos). The native command refuses the flag
+  until its deployment path (AGE-2352) wires it.
 - **US-011-AC-8**: `ix tunnel status` reports the cloudflared pod
   phase and lists every host in the cluster whose Ingress rule ends
   with `.<tunnel.baseDomain>`.

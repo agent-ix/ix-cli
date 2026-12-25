@@ -146,6 +146,7 @@ impl Providers for BaseDistribution<'_> {
             }
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
+            ["tunnel", route] => crate::tunnel::run(route, args, output),
             ["module", action] => crate::authoring::run(action, args, self, output),
             path if crate::lifecycle::selected(path) => {
                 crate::lifecycle::run(path, args, self.catalog_fetcher, output)

@@ -65,6 +65,13 @@ pub(crate) const GHCR: BuiltinSecret = BuiltinSecret::new(
     Some("IX_GHCR_TOKEN"),
 );
 
+/// The tunnel token that the cloudflared connector uses.
+pub(crate) const CLOUDFLARE_TUNNEL: BuiltinSecret = BuiltinSecret::new(
+    "local.cloudflare-tunnel-token",
+    "Cloudflare Tunnel token",
+    Some("IX_CF_TUNNEL_TOKEN"),
+);
+
 const DECLARED: [BuiltinSecret; 5] = [
     BuiltinSecret::new(
         "core.auth-access-token",
@@ -81,11 +88,7 @@ const DECLARED: [BuiltinSecret; 5] = [
         "GitHub OAuth access token",
         Some("IX_GITHUB_TOKEN"),
     ),
-    BuiltinSecret::new(
-        "local.cloudflare-tunnel-token",
-        "Cloudflare Tunnel token",
-        Some("IX_CF_TUNNEL_TOKEN"),
-    ),
+    CLOUDFLARE_TUNNEL,
     GHCR,
 ];
 
@@ -358,7 +361,7 @@ fn remove(
     write_output(output.stdout, message.as_bytes())
 }
 
-fn prompt_error(kind: io::ErrorKind) -> SecretsError {
+pub(crate) fn prompt_error(kind: io::ErrorKind) -> SecretsError {
     match kind {
         io::ErrorKind::Interrupted | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe => {
             SecretsErrorCode::Interrupted

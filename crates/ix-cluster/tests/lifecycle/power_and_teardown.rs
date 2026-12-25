@@ -8,7 +8,7 @@ use super::*;
 struct CountingHook(usize);
 
 impl TunnelHook for CountingHook {
-    fn reconcile(&mut self, _target: &Target, _context: &Context) -> Result<(), Error> {
+    fn reconcile(&mut self, _identity: &ClusterIdentity, _context: &Context) -> Result<(), Error> {
         self.0 += 1;
         Ok(())
     }

@@ -28,6 +28,7 @@ pub(crate) mod tests;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::tunnel::AutoStart;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -132,7 +133,9 @@ fn perform<E: Executor>(
             let auto_start = local
                 .get("tunnel.autoStart")
                 .is_some_and(|value| value.as_bool() == Some(true));
-            let mut tunnel = MissingTunnel;
+            let credentials = |chart: &_| crate::tunnel::stored_credentials(args, chart);
+            let roots = crate::config::invocation_roots(args)?;
+            let mut tunnel = AutoStart::new(roots, executor, &credentials);
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
             render_power(output, route, bound.power(Power::Start, hook))
         }
@@ -179,17 +182,6 @@ fn perform<E: Executor>(
             };
             render_listing(output, route, &rows, Completion::Success(&summary))
         }
-    }
-}
-
-struct MissingTunnel;
-
-impl ix_cluster::TunnelHook for MissingTunnel {
-    fn reconcile(&mut self, _target: &Target, _context: &ix_cluster::Context) -> Result<(), Error> {
-        Err(Error::new(
-            ErrorCode::Unavailable,
-            "Tunnel auto-start is unavailable in this installation.",
-        ))
     }
 }
 

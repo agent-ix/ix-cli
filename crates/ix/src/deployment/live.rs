@@ -12,16 +12,18 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::{Cluster, Context, ErrorCode, Executor, KubernetesApi, RefreshMode};
+use ix_cluster::{Cluster, Context, DeploymentGuard, Executor, KubernetesApi};
 use ix_deploy::{
     ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, Outcome, Plan,
 };
 use ix_discovery::{AuthorizedCharts, ChartSource, Ghcr, PublicChartSource};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
+use ix_tunnel::Unadmitted;
 use ix_ui::{Completion, FrameStatus};
 
 use super::catalog::RegistryTokens;
+use super::exposure::{Exposures, Routes, TunnelRoutes};
 use super::progress::{Console, Credentials, Events};
 use super::{Inputs, Selected, connect, unavailable};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds};
@@ -89,7 +91,19 @@ pub(super) fn run(
             },
             interactive: has_prompt(args) && output.terminal.interactive(),
         };
-        deploy(&providers, inputs, selected, &charts, &request, output)
+        let routes = TunnelRoutes {
+            executor,
+            roots: &inputs.roots,
+            authority: &Unadmitted,
+        };
+        deploy(
+            (&providers, &routes),
+            inputs,
+            selected,
+            &charts,
+            &request,
+            output,
+        )
     })
 }
 
@@ -105,12 +119,12 @@ pub(super) struct Request {
 #[implements(
     "FR-105-AC-1",
     "FR-109-AC-2",
-    "FR-111-AC-1",
-    "FR-162-AC-1",
-    "FR-162-AC-3"
+    "FR-129-AC-3",
+    "FR-162-AC-3",
+    "FR-162-AC-8"
 )]
 pub(super) fn deploy<E: Executor + Sync>(
-    providers: &Providers<'_, '_, E>,
+    (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
     inputs: &Inputs,
     selected: &Selected<'_>,
     charts: &(impl ChartSource + PublicChartSource),
@@ -120,19 +134,97 @@ pub(super) fn deploy<E: Executor + Sync>(
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
     let plan = if selected.from_source {
-        inputs.source_plan(selected, bound.identity())?
+        inputs.source_plan(selected, bound.identity().to_string())?
     } else {
-        inputs.live_plan(selected, bound.identity(), charts)?
+        inputs.live_plan(selected, bound.identity().to_string(), charts)?
     };
-    let helm = Helm::new(executor);
-    let plan = helm.resolve_dependencies(plan)?;
-    refresh_certificates(cluster, inputs, request.certificates, output)?;
+    let mut plan = Helm::new(executor).resolve_dependencies(plan)?;
+    if let Some(error) = cluster.refresh_for_deployment(&inputs.hosts, request.certificates)? {
+        warn(
+            output,
+            Record::warning(
+                "cluster_certificates",
+                &format!("The cluster certificates are not verified: {error}"),
+            ),
+        )?;
+    }
     let guard = cluster.guard_deployment(&bound)?;
+    let mut exposures = Exposures::new(routes, &bound);
+    let applied = exposures.prepare(&mut plan).and_then(|()| {
+        let title = format!("ix local up · {}", selected.names.join(", "));
+        apply(providers, &guard, plan, title, request, output)
+    });
+    let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
+    for (key, error) in &unconfirmed {
+        let message = format!(
+            "The tunnel exposure of {}/{} is not confirmed: {error}",
+            key.namespace(),
+            key.name().as_str()
+        );
+        warn(output, Record::error(error.code().as_str(), &message))?;
+    }
+    let (plan, reports) = applied?;
+    let deployed = reports.iter().all(|report| report.outcome.succeeded());
+    let mut text = if request.json {
+        let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
+            .map_err(HostError::OutputEncoding)?;
+        json.push('\n');
+        json
+    } else {
+        report(&plan, &reports, inputs, output)
+    };
+    let mut complete = deployed && unconfirmed.is_empty();
+    if complete && selected.expose {
+        for release in plan.releases() {
+            match routes.expose(&bound, release.key()) {
+                Ok(host) if request.json => drop(host),
+                Ok(host) => text.push_str(&format!(
+                    "The tunnel routes https://{host}. Cloudflare DNS and edge routing are \
+                     separate.\n"
+                )),
+                Err(error) => {
+                    complete = false;
+                    let message = format!("The release is deployed but not exposed: {error}");
+                    warn(output, Record::error(error.code().as_str(), &message))?;
+                }
+            }
+        }
+    }
+    write_output(output.stdout, text.as_bytes())?;
+    Ok(if complete {
+        ExitCode::SUCCESS
+    } else if executor.check_cancelled().is_err() {
+        ExitCode::from(130)
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn warn(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    record: Record<'_>,
+) -> Result<(), HostError> {
+    output
+        .terminal
+        .diagnostic(record)
+        .map_err(HostError::OutputWrite)
+}
+
+/// Verify the render of every release, then apply them with live progress.
+#[implements("FR-111-AC-1", "FR-162-AC-1")]
+fn apply<E: Executor + Sync>(
+    providers: &Providers<'_, '_, E>,
+    guard: &DeploymentGuard<'_>,
+    plan: Plan,
+    title: String,
+    request: &Request,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<(Plan, Vec<ApplyReport>), HostError> {
     let api = (providers.api)(guard.context())?;
-    let plan = helm.prepare_apply(&*api, plan)?;
+    let plan = Helm::new(providers.executor).prepare_apply(&*api, plan)?;
     let console = RefCell::new(Console::deployment(
         output.terminal.progress(),
-        format!("ix local up · {}", selected.names.join(", ")),
+        title,
         preflight(&plan)?,
         &plan,
     )?);
@@ -146,9 +238,9 @@ pub(super) fn deploy<E: Executor + Sync>(
         let mut progress = Events(&console);
         let mut session = LiveSession::new(
             LiveParts {
-                executor,
-                cluster,
-                guard: &guard,
+                executor: providers.executor,
+                cluster: providers.cluster,
+                guard,
                 api: &*api,
                 credentials: &mut credentials,
                 progress: &mut progress,
@@ -169,56 +261,18 @@ pub(super) fn deploy<E: Executor + Sync>(
         .iter()
         .filter(|report| !report.outcome.succeeded())
         .count();
-    let summary = if failed == 0 {
-        format!("Deployed {} release(s).", reports.len())
-    } else {
-        format!(
-            "{failed} of {} release(s) did not converge. Run the same command again to continue.",
-            reports.len()
-        )
-    };
     if failed == 0 {
+        let summary = format!("Deployed {} release(s).", reports.len());
         console.finish(FrameStatus::Passed, Some(Completion::Success(&summary)));
     } else {
+        let summary = format!(
+            "{failed} of {} release(s) did not converge. Run the same command again to continue.",
+            reports.len()
+        );
         let record = Record::error("deploy_incomplete", &summary);
         console.finish(FrameStatus::Failed, Some(Completion::Diagnostic(record)));
     }
-    let text = if request.json {
-        let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
-            .map_err(HostError::OutputEncoding)?;
-        json.push('\n');
-        json
-    } else {
-        report(&plan, &reports, inputs, output)
-    };
-    write_output(output.stdout, text.as_bytes())?;
-    Ok(if failed == 0 {
-        ExitCode::SUCCESS
-    } else if executor.check_cancelled().is_err() {
-        ExitCode::from(130)
-    } else {
-        ExitCode::from(1)
-    })
-}
-
-/// Reconcile uncovered certificates. Only an interruption ends the deployment.
-fn refresh_certificates<E: Executor>(
-    cluster: &Cluster<'_, E>,
-    inputs: &Inputs,
-    timeout: Duration,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<(), HostError> {
-    match cluster.refresh(RefreshMode::IfNeeded, &inputs.hosts, timeout) {
-        Ok(_) => Ok(()),
-        Err(error) if error.code() == ErrorCode::Interrupted => Err(error.into()),
-        Err(error) => output
-            .terminal
-            .diagnostic(Record::warning(
-                "cluster_certificates",
-                &format!("The cluster certificates are not verified: {error}"),
-            ))
-            .map_err(HostError::OutputWrite),
-    }
+    Ok((plan, reports))
 }
 
 fn preflight(plan: &Plan) -> Result<Vec<String>, DeployError> {
