@@ -62,6 +62,9 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
+                crate::lifecycle::run(&route.0, args, output)
+            }
             path => {
                 let selected = marketplace::Route::from_path(path)
                     .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;
@@ -142,8 +145,12 @@ impl Selection<'_> {
     pub(crate) fn machine_result(&self) -> bool {
         match &self.0 {
             Operation::Version(VersionFormat::Json) => true,
-            Operation::Builtin(invocation) => marketplace::Route::from_path(&invocation.route.0)
-                .is_some_and(|route| route.machine_result(invocation.args)),
+            Operation::Builtin(invocation) => {
+                marketplace::Route::from_path(&invocation.route.0)
+                    .is_some_and(|route| route.machine_result(invocation.args))
+                    || crate::lifecycle::selected(&invocation.route.0)
+                        && invocation.args.get_flag("json")
+            }
             _ => false,
         }
     }
@@ -153,7 +160,9 @@ impl Selection<'_> {
 pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
     let mut args = args.iter().skip(1);
     let supports_json = match route_token(&mut args) {
-        Some("version" | "search") => true,
+        Some("version" | "search" | "modules" | "install" | "link" | "rollback" | "uninstall") => {
+            true
+        }
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
         }
@@ -274,7 +283,9 @@ pub(crate) fn select<'a>(
         } else {
             UpdateMode::Install
         }),
-        _ if definition.has_subcommands() => Operation::Help(definition),
+        _ if definition.has_subcommands() && path.as_slice() != ["modules"] => {
+            Operation::Help(definition)
+        }
         _ => Operation::Builtin(BuiltinInvocation {
             route: canonical_route(path),
             args: parsed,
