@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::slice::from_ref;
 
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogEntry, CatalogError, CatalogErrorCode,
@@ -184,10 +185,7 @@ fn pin(source: &str, publisher: &str, name: &str, version: &str, digit: char) ->
     }
 }
 
-#[trace("FR-084-AC-1", "FR-084-AC-2")]
-#[test]
-fn strict_release_metadata_extends_discovery_without_changing_legacy_entries() {
-    let f = Fixture::new();
+fn named_release() -> CatalogRelease {
     let mut named = release(vec![
         dependency("tools", "zeta", "^2"),
         dependency("tools", "alpha", "^1"),
@@ -202,11 +200,23 @@ fn strict_release_metadata_extends_discovery_without_changing_legacy_entries() {
         })
         .collect();
     named.contributions.push(bundle);
-    let legacy = CatalogEntry::new(
+    named
+}
+
+fn legacy_entry() -> CatalogEntry {
+    CatalogEntry::new(
         module_name("legacy"),
         "1.0.0".parse().unwrap(),
         vec![ContributionKind::Command],
-    );
+    )
+}
+
+#[trace("FR-084-AC-1")]
+#[test]
+fn optional_release_metadata_extends_discovery_without_changing_legacy_entries() {
+    let f = Fixture::new();
+    let mut named = named_release();
+    let legacy = legacy_entry();
     let original = entry("new", "1.0.0", named.clone());
     let source = f.catalog("local", "tools", vec![original.clone(), legacy.clone()]);
     let report = f
@@ -243,8 +253,17 @@ fn strict_release_metadata_extends_discovery_without_changing_legacy_entries() {
     assert_eq!(bytes, serde_json::to_vec(&permuted).unwrap());
     assert_eq!(CatalogIndex::decode(&bytes).unwrap(), canonical);
     assert!(canonical.entries()[0].release().is_none());
+}
 
-    let baseline: Value = serde_json::from_slice(&bytes).unwrap();
+#[trace("FR-084-AC-2")]
+#[test]
+fn strict_catalog_release_decode_refuses_invalid_metadata() {
+    let index = CatalogIndex::try_new(
+        publisher_id("tools"),
+        vec![legacy_entry(), entry("new", "1.0.0", named_release())],
+    )
+    .unwrap();
+    let baseline = serde_json::to_value(index).unwrap();
     let invalid = [
         ("/entries/1/release", Value::Null),
         ("/entries/1/release/artifacts", json!([])),
@@ -431,7 +450,7 @@ fn source_and_pin_constraints_precede_version_selection() {
         source_id("second")
     );
     assert_eq!(
-        f.resolve(&sources, &[request.clone()], &[exact.clone()])
+        f.resolve(&sources, from_ref(&request), from_ref(&exact))
             .unwrap_err()
             .code(),
         CatalogErrorCode::ResolutionConflict,
@@ -675,11 +694,11 @@ fn bundle_members_bind_to_named_contributions_in_exact_artifacts() {
     let f = Fixture::new();
     let source = bundle_fixture(&f);
     let roots = [root(None, "app", "*")];
-    let lock = f.resolve(&[source.clone()], &roots, &[]).unwrap();
+    let lock = f.resolve(from_ref(&source), &roots, &[]).unwrap();
     let app = &lock.artifacts()[0];
     let service = &lock.artifacts()[1];
     assert_eq!(app.dependencies(), &[id("team", "service")]);
-    assert!(service.dependencies().is_empty());
+    assert_eq!(service.dependencies(), []);
     assert_eq!(service.identity().version, Version::new(1, 0, 0));
     assert_eq!(
         app.contributions()[1].members[1].module,
