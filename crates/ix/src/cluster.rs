@@ -96,8 +96,7 @@ pub(crate) fn run(
             let local = snapshot(args)?;
             let auto_start = local
                 .get("tunnel.autoStart")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
+                .is_some_and(|value| value.as_bool() == Some(true));
             let mut tunnel = MissingTunnel;
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
             render_power(output, route, &bound.power(Power::Start, hook)?)

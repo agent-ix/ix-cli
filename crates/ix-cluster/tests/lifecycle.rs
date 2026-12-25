@@ -321,9 +321,8 @@ impl Executor for Fixture {
 )]
 fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult, Error> {
     match args {
-        ["get", "--raw=/readyz", ..]
+        ["get", "--raw=/readyz" | "job" | "clusterissuer", ..]
         | ["rollout", ..]
-        | ["get", "job" | "clusterissuer", ..]
         | ["get", "certificate", "ix-ca", ..]
         | ["apply", "--dry-run=server", ..] => Ok(ok("")),
         ["get", "nodes", "-o", "json"] => json_result(&json!({"items":[{
