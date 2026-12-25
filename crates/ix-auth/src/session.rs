@@ -193,6 +193,9 @@ pub(crate) enum Cleared {
     TokensMissing,
 }
 
+/// Label of a recorded host and the result of clearing its session.
+pub(crate) type ClearedHost = (String, Result<Cleared, AuthError>);
+
 /// Login sessions of every host.
 pub(crate) struct Sessions<M, K> {
     metadata: M,
@@ -294,7 +297,7 @@ impl<M: Metadata, K: Keyring> Sessions<M, K> {
 
     /// Clears every recorded session in key order and continues after a failure.
     #[implements("FR-172-AC-4")]
-    pub(crate) fn clear_all(&self) -> Result<Vec<(String, Result<Cleared, AuthError>)>, AuthError> {
+    pub(crate) fn clear_all(&self) -> Result<Vec<ClearedHost>, AuthError> {
         Ok(self
             .records()?
             .iter()

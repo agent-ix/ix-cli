@@ -183,7 +183,7 @@ impl Service {
             let reply = transport
                 .post(&self.token, &request)
                 .map_err(|Unanswered| AuthError::TokenFailed(Status(None)))?;
-            match decide(reply)? {
+            match decide(&reply)? {
                 Decision::Approved(tokens) => return Ok(tokens),
                 Decision::Pending => {}
                 Decision::SlowDown => interval = interval.saturating_add(SLOW_DOWN),
@@ -231,7 +231,7 @@ struct TokenReply {
     error: Option<String>,
 }
 
-fn decide(reply: Reply) -> Result<Decision, AuthError> {
+fn decide(reply: &Reply) -> Result<Decision, AuthError> {
     // An intermediary can answer without a JSON body.
     let answer: TokenReply = serde_json::from_slice(&reply.body).unwrap_or_default();
     if reply.is_success() && !answer.access_token.is_empty() {
