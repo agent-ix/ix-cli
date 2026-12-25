@@ -12,13 +12,13 @@ use crate::{
     CredentialAddress, DeleteStatus, Presence, SecretValue, SecretsError, SecretsErrorCode,
 };
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod format;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod fs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod platform;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 #[path = "unsupported.rs"]
 mod platform;
 
@@ -38,7 +38,7 @@ pub struct AgeStores {
 }
 
 impl AgeStores {
-    /// Records the selected user root and operator-only `IX_AGE_STORE` value.
+    /// Records the admitted absolute user root and operator-only `IX_AGE_STORE` value.
     ///
     /// Construction has no I/O and does not apply the selector to other backends.
     #[must_use]
@@ -73,22 +73,30 @@ impl AgeStores {
         &self,
         address: &CredentialAddress,
     ) -> Result<Option<SecretValue>, SecretsError> {
-        let file = match self.selection()? {
+        let Some(file) = self.read_target(address)? else {
+            return Ok(None);
+        };
+        platform::get(&self.user_root, &file)
+    }
+
+    pub(crate) fn status(&self, address: &CredentialAddress) -> Result<Presence, SecretsError> {
+        let Some(file) = self.read_target(address)? else {
+            return Ok(Presence::Absent);
+        };
+        platform::status(&self.user_root, &file)
+    }
+
+    fn read_target<'a>(
+        &self,
+        address: &'a CredentialAddress,
+    ) -> Result<Option<SecretFile<'a>>, SecretsError> {
+        Ok(Some(match self.selection()? {
             AgeSelection::Shared => match address {
                 CredentialAddress::Legacy(id) => file(Store::Shared, id.parts()),
                 CredentialAddress::Catalog(_) => return Ok(None),
             },
             AgeSelection::Isolated => isolated(address),
-        };
-        platform::read(&self.user_root, &file)
-    }
-
-    pub(crate) fn status(&self, address: &CredentialAddress) -> Result<Presence, SecretsError> {
-        Ok(if self.get(address)?.is_some() {
-            Presence::Present
-        } else {
-            Presence::Absent
-        })
+        }))
     }
 
     #[implements("FR-080-AC-3", "FR-081-AC-1")]
@@ -142,6 +150,7 @@ enum Store {
     Catalog,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct SecretFile<'a> {
     store: Store,
     namespace: &'a str,

@@ -3,7 +3,7 @@
 
 //! Synthetic verified-file and transaction tests against the real age backend.
 
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)]
 
 use std::ffi::OsString;
@@ -364,6 +364,94 @@ fn refused_initial_publication_leaves_recoverable_private_staging() {
             .expect_err("isolated path as user root")
             .code(),
         Code::AgeAlias
+    );
+}
+
+#[test]
+#[trace("FR-081-AC-3")]
+fn an_observed_legacy_write_refuses_import_before_publication() {
+    use std::cell::Cell;
+
+    let tmp = tempfile::tempdir().expect("temporary area");
+    let root = root(&tmp);
+    seed_npm(&root);
+    let identity: Identity = std::str::from_utf8(NPM_IDENTITY)
+        .expect("fixture text")
+        .trim()
+        .parse()
+        .expect("fixture identity");
+    let updated_blob = encrypt_fixture(&identity, b"github-token: fixture-updated-by-npm\n");
+    let source = root.join("secrets.d/core.age");
+    let staged = root.join("rust-state/age/.legacy-stage/secrets.d/core.age");
+    let updated = Cell::new(false);
+    let simulate_legacy_write = || {
+        if staged.is_file() && !updated.replace(true) {
+            fixture_file(&source, &updated_blob);
+        }
+        false
+    };
+    let session = age(&root, true);
+    assert_eq!(
+        session
+            .import_age(&simulate_legacy_write)
+            .expect_err("source changed during validation")
+            .code(),
+        Code::AgeSourceChanged
+    );
+    assert!(updated.get());
+    assert_eq!(fs::read(&source).expect("source bytes"), updated_blob);
+    assert!(!root.join(ISOLATED).exists());
+    session.import_age(&|| false).expect("quiescent retry");
+    assert_eq!(
+        session
+            .resolve(&declaration("core.github-token"), None)
+            .expect("lookup")
+            .expect("newly imported value")
+            .value
+            .expose_secret(),
+        "fixture-updated-by-npm"
+    );
+}
+
+#[test]
+#[trace("FR-081-AC-2")]
+fn a_busy_store_refuses_then_recovers_when_the_writer_releases() {
+    use rustix::fs::{self as sys, FlockOperation, Mode, OFlags};
+
+    let tmp = tempfile::tempdir().expect("temporary area");
+    let root = root(&tmp);
+    let parent = root.join("rust-state/age");
+    fs::create_dir_all(&parent).expect("fixture state parent");
+    protected(&root.join("rust-state"), 0o700);
+    protected(&parent, 0o700);
+    let lock = sys::open(
+        parent.join(".legacy.lock"),
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .expect("fixture lock");
+    sys::flock(&lock, FlockOperation::LockExclusive).expect("held by another open description");
+    let session = age(&root, true);
+    let declaration = declaration("core.token");
+    let value = SecretValue::new("fixture-locked-value");
+    assert_eq!(
+        session
+            .set(&declaration, &value, &|| false)
+            .expect_err("bounded wait")
+            .code(),
+        Code::AgeBusy
+    );
+    assert!(!root.join(ISOLATED).exists());
+    drop(lock);
+    session
+        .set(&declaration, &value, &|| false)
+        .expect("write allowed after release");
+    assert_eq!(
+        session
+            .which(&declaration)
+            .expect("published credentials")
+            .as_str(),
+        "age-file"
     );
 }
 

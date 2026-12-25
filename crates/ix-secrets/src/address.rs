@@ -3,7 +3,7 @@
 
 //! Validated legacy identities and opaque source-bound storage addresses.
 
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 use ix_trace_rs::implements;
 use sha2::{Digest, Sha256};
@@ -24,11 +24,11 @@ impl LegacyId {
     /// Returns [`SecretsErrorCode::IdInvalid`] for malformed IDs.
     #[implements("FR-078-AC-1")]
     pub fn try_new(qualified: &str) -> Result<Self, SecretsError> {
-        let (namespace, name) = qualified
+        let (namespace, _) = qualified
             .split_once('.')
             .filter(|(namespace, name)| valid_component(namespace) && valid_component(name))
             .ok_or(SecretsErrorCode::IdInvalid)?;
-        if name.len() > 255 || namespace.len() > 251 || qualified.len() > 255 {
+        if namespace.len() > 251 || qualified.len() > 255 {
             return Err(SecretsErrorCode::IdInvalid.into());
         }
         Ok(Self {
@@ -81,8 +81,9 @@ impl CatalogAddress {
         }
         let mut hash = Sha256::new();
         hash.update(b"ix-private-catalog-credential-v1\0");
+        let root_bytes = root_bytes(user_root);
         for component in [
-            user_root.as_os_str().as_encoded_bytes(),
+            root_bytes.as_ref(),
             source.as_bytes(),
             publisher.as_bytes(),
             endpoint.as_bytes(),
@@ -98,6 +99,30 @@ impl CatalogAddress {
     pub(crate) fn key(&self) -> &str {
         &self.0
     }
+}
+
+#[cfg(unix)]
+fn root_bytes(path: &Path) -> Cow<'_, [u8]> {
+    use std::os::unix::ffi::OsStrExt;
+
+    Cow::Borrowed(path.as_os_str().as_bytes())
+}
+
+#[cfg(windows)]
+fn root_bytes(path: &Path) -> Cow<'_, [u8]> {
+    use std::os::windows::ffi::OsStrExt;
+
+    Cow::Owned(
+        path.as_os_str()
+            .encode_wide()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+fn root_bytes(path: &Path) -> Cow<'_, [u8]> {
+    Cow::Borrowed(path.as_os_str().as_encoded_bytes())
 }
 
 /// The destination for one stored credential.

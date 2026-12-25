@@ -5,12 +5,18 @@
 
 use std::path::Path;
 
-use super::{DeleteStatus, SecretFile, SecretValue, SecretsError, SecretsErrorCode, Store};
+use super::{
+    DeleteStatus, Presence, SecretFile, SecretValue, SecretsError, SecretsErrorCode, Store,
+};
 
-pub(super) fn read(
+pub(super) fn get(
     _root: &Path,
     _file: &SecretFile<'_>,
 ) -> Result<Option<SecretValue>, SecretsError> {
+    Err(SecretsErrorCode::AgeUnavailable.into())
+}
+
+pub(super) fn status(_root: &Path, _file: &SecretFile<'_>) -> Result<Presence, SecretsError> {
     Err(SecretsErrorCode::AgeUnavailable.into())
 }
 

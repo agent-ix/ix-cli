@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::address::valid_component;
-use crate::{DeleteStatus, SecretValue, SecretsError, SecretsErrorCode as Code};
+use crate::{DeleteStatus, Presence, SecretValue, SecretsError, SecretsErrorCode as Code};
 
 use super::format::{self, MAX_BLOB, MAX_IDENTITY, Secrets};
 use super::{SecretFile, Store, fs};
@@ -48,11 +48,23 @@ fn layout(store: Store) -> Result<&'static Layout, SecretsError> {
     }
 }
 
-#[implements("FR-080-AC-1", "FR-080-AC-2", "FR-081-AC-1")]
-pub(super) fn read(
+pub(super) fn get(
     root: &Path,
     request: &SecretFile<'_>,
 ) -> Result<Option<SecretValue>, SecretsError> {
+    Ok(read(root, request)?.map(|value| SecretValue::new(value.as_str())))
+}
+
+pub(super) fn status(root: &Path, request: &SecretFile<'_>) -> Result<Presence, SecretsError> {
+    Ok(if read(root, request)?.is_some() {
+        Presence::Present
+    } else {
+        Presence::Absent
+    })
+}
+
+#[implements("FR-080-AC-1", "FR-080-AC-2", "FR-081-AC-1")]
+fn read(root: &Path, request: &SecretFile<'_>) -> Result<Option<Zeroizing<String>>, SecretsError> {
     let Some(directory) = open_store(root, request.store)? else {
         return Ok(None);
     };
@@ -76,10 +88,7 @@ pub(super) fn read(
     let (_, identity) = identity(&directory)?;
     let data = fs::read(blob, MAX_BLOB, Code::AgeReadFailed)?;
     let mut values = format::decrypt(&data, &identity)?;
-    Ok(values
-        .0
-        .remove(request.name)
-        .map(|value| SecretValue::new(value.as_str())))
+    Ok(values.0.remove(request.name))
 }
 
 pub(super) fn preflight(root: &Path, store: Store) -> Result<(), SecretsError> {
@@ -122,7 +131,9 @@ pub(super) fn set(
     );
     let (stage, blobs) = prepare_stage(&parent, target, &identity)?;
     fs::write(&blobs, &name, &format::encrypt(&values, &identity)?)?;
-    publish_store(&parent, target, &stage, &blobs, cancelled)
+    publish_store(&parent, target, &stage, &blobs, cancelled, || {
+        rustix::fs::fsync(&parent)
+    })
 }
 
 #[implements("FR-081-AC-2", "FR-081-AC-4")]
@@ -184,7 +195,9 @@ pub(super) fn import(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), Se
         Err(error) if error.code() == Code::AgeInterrupted => return Err(error),
         _ => return Err(Code::AgeSourceChanged.into()),
     }
-    publish_store(&parent, &LEGACY, &stage, &blobs, cancelled)
+    publish_store(&parent, &LEGACY, &stage, &blobs, cancelled, || {
+        rustix::fs::fsync(&parent)
+    })
 }
 
 #[derive(Eq, PartialEq)]
@@ -368,10 +381,44 @@ fn publish_store(
     stage: &OwnedFd,
     blobs: &OwnedFd,
     cancelled: &dyn Fn() -> bool,
+    confirm: impl FnOnce() -> rustix::io::Result<()>,
 ) -> Result<(), SecretsError> {
     fs::sync_before_publish(blobs)?;
     fs::sync_before_publish(stage)?;
     fs::check_cancelled(cancelled)?;
     fs::publish(parent, target.stage, target.published)?;
-    fs::sync_after_publish(parent)
+    confirm().map_err(|_| Code::AgeCommitUnconfirmed.into())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use ix_trace_rs::trace;
+
+    use super::{Code, Identity, LEGACY, fs, prepare_stage, publish_store, state_parent};
+
+    #[test]
+    #[trace("FR-081-AC-4")]
+    fn a_post_publication_sync_failure_reports_the_visible_commit() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let root_path = root.path().canonicalize().expect("canonical fixture root");
+        let parent = state_parent(&root_path, true)
+            .expect("private age parent")
+            .expect("created parent");
+        let _lock = fs::lock(&parent, LEGACY.lock, &|| false).expect("writer lock");
+        let (stage, blobs) = prepare_stage(&parent, &LEGACY, &Identity::generate())
+            .expect("complete unpublished store");
+        let failure = publish_store(&parent, &LEGACY, &stage, &blobs, &|| false, || {
+            Err(rustix::io::Errno::IO)
+        })
+        .expect_err("durability check failed after the publish point");
+        assert_eq!(failure.code(), Code::AgeCommitUnconfirmed);
+        assert!(
+            root_path
+                .join("rust-state/age/legacy/secrets.key")
+                .is_file()
+        );
+        assert!(!root_path.join("rust-state/age/.legacy-stage").exists());
+    }
 }
