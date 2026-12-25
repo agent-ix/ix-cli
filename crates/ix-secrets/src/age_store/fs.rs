@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
 use rustix::fd::OwnedFd;
-use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags};
+use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, IFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
@@ -158,21 +158,28 @@ fn filesystem_type(fd: &OwnedFd) -> Result<u32, SecretsError> {
 fn require_local_permissions(fd: &OwnedFd) -> Result<(), SecretsError> {
     // Local POSIX ACLs carry their effective mask in the group mode bits.
     match filesystem_type(fd)? {
-        EXT_SUPER_MAGIC
-        | XFS_SUPER_MAGIC
-        | BTRFS_SUPER_MAGIC
-        | TMPFS_MAGIC
-        | OVERLAYFS_SUPER_MAGIC => Ok(()),
+        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC | OVERLAYFS_SUPER_MAGIC => Ok(()),
         _ => Err(Code::AgeUnavailable.into()),
     }
 }
 
-#[implements("FR-080-AC-6")]
+#[implements("FR-080-AC-6", "FR-080-AC-7")]
 fn require_case_sensitive_directory(fd: &OwnedFd) -> Result<(), SecretsError> {
-    match fs::ioctl_getflags(fd) {
+    require_case_sensitive_filesystem(filesystem_type(fd)?, || fs::ioctl_getflags(fd))
+}
+
+fn require_case_sensitive_filesystem(
+    filesystem: u32,
+    flags: impl FnOnce() -> rustix::io::Result<IFlags>,
+) -> Result<(), SecretsError> {
+    // Older XFS kernels do not expose the ASCIICI volume feature as an inode flag.
+    if filesystem == XFS_SUPER_MAGIC {
+        return Err(Code::AgeUnavailable.into());
+    }
+    match flags() {
         Ok(flags) if flags.bits() & FS_CASEFOLD_FL != 0 => Err(Code::AgeAlias.into()),
         Ok(_) => Ok(()),
-        Err(Errno::NOTTY | Errno::OPNOTSUPP) => match filesystem_type(fd)? {
+        Err(Errno::NOTTY | Errno::OPNOTSUPP) => match filesystem {
             EXT_SUPER_MAGIC | F2FS_SUPER_MAGIC => Err(Code::AgeUnavailable.into()),
             _ => Ok(()),
         },
@@ -298,4 +305,33 @@ fn read_error(source: Errno, fallback: Code) -> SecretsError {
         _ => fallback,
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use ix_trace_rs::trace;
+
+    use super::{
+        Code, EXT_SUPER_MAGIC, Errno, IFlags, XFS_SUPER_MAGIC, require_case_sensitive_filesystem,
+    };
+
+    #[test]
+    #[trace("FR-080-AC-7")]
+    fn xfs_admission_refuses_without_relying_on_inode_flags() {
+        for result in [Ok(IFlags::empty()), Err(Errno::OPNOTSUPP)] {
+            let probed = Cell::new(false);
+            let decision = require_case_sensitive_filesystem(XFS_SUPER_MAGIC, || {
+                probed.set(true);
+                result
+            });
+            assert_eq!(
+                decision.err().map(crate::SecretsError::code),
+                Some(Code::AgeUnavailable)
+            );
+            assert!(!probed.get());
+        }
+        assert!(require_case_sensitive_filesystem(EXT_SUPER_MAGIC, || Ok(IFlags::empty())).is_ok());
+    }
 }
