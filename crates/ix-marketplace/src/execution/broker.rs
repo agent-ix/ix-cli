@@ -26,7 +26,8 @@ pub struct OperationGrant {
     pub secret: Option<String>,
 }
 
-/// The remainder of a started operation. It may outlive the child that asked.
+/// The remainder of a started operation. It may outlive the child that asked, but
+/// ends with the host process.
 pub type OperationCompletion = Box<dyn FnOnce() -> Result<JsonObject, BrokerFailure> + Send>;
 
 /// Host-registered implementation of one versioned operation.

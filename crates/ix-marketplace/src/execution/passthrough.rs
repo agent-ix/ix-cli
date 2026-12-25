@@ -37,10 +37,10 @@ impl ModuleRoute<'_> {
         supervision: &Supervision,
     ) -> Result<ExitStatus, ExecutionError> {
         let scope = supervision.passthrough;
-        let (mut child, _artifact) = self.launch(|entrypoint| {
+        let mut child = self.launch(|entrypoint| {
             let mut command = Command::new(entrypoint);
             command.args(args).env_clear().envs(environment);
-            Supervised::spawn(command, scope)
+            Supervised::spawn(command, scope, &supervision.interrupts)
         })?;
         let mut deadline = None;
         loop {

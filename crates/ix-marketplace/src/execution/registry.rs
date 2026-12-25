@@ -13,9 +13,10 @@ use ix_module::manifest::{
 use ix_module::protocol::{BrokerFailure, Operation};
 use ix_trace_rs::implements;
 
-use super::authority::{self, RetainedArtifact, RouteAuthority};
+use super::authority::{self, RouteAuthority};
 use super::broker::OperationProvider;
 use super::error::ExecutionError;
+use super::supervise::Supervised;
 
 /// Active command roots, roots that cannot run, and mediated operations.
 ///
@@ -218,10 +219,10 @@ impl<'a> ModuleRoute<'a> {
     }
 
     /// Start the route's executable under the authority's lease.
-    pub(super) fn launch<T>(
+    pub(super) fn launch(
         &self,
-        spawn: impl FnOnce(&Path) -> Result<T, ExecutionError>,
-    ) -> Result<(T, Box<dyn RetainedArtifact>), ExecutionError> {
+        spawn: impl FnOnce(&Path) -> Result<Supervised, ExecutionError>,
+    ) -> Result<Supervised, ExecutionError> {
         let entrypoint = self
             .command
             .module

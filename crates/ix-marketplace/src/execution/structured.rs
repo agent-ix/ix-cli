@@ -29,6 +29,8 @@ use super::supervise::{ChildScope, POLL, Supervised, Supervision};
 const PENDING_EVENTS: usize = 16;
 /// Host frames waiting for a child that has stopped reading its input.
 const PENDING_FRAMES: usize = 8;
+/// Time in which a child's exit and the end of its stdout must both be seen.
+const SETTLE: Duration = CANCEL_GRACE;
 /// Time allowed to flush the cancel frame before the tree is signalled.
 const CANCEL_FLUSH: Duration = Duration::from_millis(100);
 
@@ -114,7 +116,7 @@ impl ModuleRoute<'_> {
             _ => before_negotiation(error),
         })?;
 
-        let (mut child, _artifact) = self.launch(|entrypoint| {
+        let mut child = self.launch(|entrypoint| {
             let mut command = Command::new(entrypoint);
             command
                 .env_clear()
@@ -122,7 +124,7 @@ impl ModuleRoute<'_> {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            Supervised::spawn(command, ChildScope::Owned)
+            Supervised::spawn(command, ChildScope::Owned, &supervision.interrupts)
         })?;
         let (session, invoke) = HostSession::start(request_id, invocation, Instant::now());
         let pipes = Pipes::connect(&mut child).map_err(ExecutionError::Wait)?;
@@ -133,7 +135,7 @@ impl ModuleRoute<'_> {
             session,
             child,
             pipes,
-            exited: false,
+            ending: Ending::default(),
         };
         let result = exchange
             .send(&invoke)
@@ -153,7 +155,26 @@ struct Exchange<'run, 'a> {
     session: HostSession,
     child: Supervised,
     pipes: Pipes,
+    ending: Ending,
+}
+
+/// Signs that the child has ended, held until the exchange can weigh them together.
+///
+/// The child's exit, the end of its stdout and a refused write race one another.
+#[derive(Default)]
+struct Ending {
+    since: Option<Instant>,
     exited: bool,
+    closed: bool,
+    input_failed: bool,
+    unreported: Vec<ProcessEvent>,
+}
+
+impl Ending {
+    fn note(&mut self, event: ProcessEvent) {
+        self.since.get_or_insert_with(Instant::now);
+        self.unreported.push(event);
+    }
 }
 
 impl Exchange<'_, '_> {
@@ -164,22 +185,23 @@ impl Exchange<'_, '_> {
     ) -> Result<StructuredOutcome, ExecutionError> {
         loop {
             if let Some(signal) = supervision.interrupts.take() {
+                supervision.interrupts.leave(signal);
                 self.cancel();
                 return Ok(StructuredOutcome::Cancelled(signal));
             }
-            self.observe_exit()?;
+            self.settle()?;
             let now = Instant::now();
             let report = self.session.take_report(now);
             if let Some(report) = self.checked(report)? {
                 return Ok(StructuredOutcome::Report(report));
             }
-            let wait = self
-                .session
-                .remaining(now)
-                .map_or(POLL, |left| left.min(POLL));
+            let deadline = self.session.remaining(now);
+            let wait = deadline.map_or(POLL, |left| left.min(POLL));
             match self.pipes.next(wait) {
                 Some(event) => self.handle(event, display)?,
-                None => display(ModuleEvent::Idle),
+                // The display can block, which must not delay a running deadline.
+                None if deadline.is_none() => display(ModuleEvent::Idle),
+                None => {}
             }
         }
     }
@@ -201,14 +223,18 @@ impl Exchange<'_, '_> {
                 }
                 Ok(())
             }
-            PipeEvent::Frame(Ok(None)) => self.session.observe(ProcessEvent::StdoutEof, now),
+            PipeEvent::Frame(Ok(None)) => {
+                self.ending.closed = true;
+                self.ending.note(ProcessEvent::StdoutEof);
+                Ok(())
+            }
             PipeEvent::Frame(Err(error)) => Err(self.session.fail(error)),
             PipeEvent::StderrEof => self.session.observe(ProcessEvent::StderrEof, now),
             PipeEvent::StderrFailed => Err(self.session.fail(ProtocolError::transport())),
             PipeEvent::InputFailed => {
-                // An exit explains a closed input better than the failed write does.
-                self.observe_exit()?;
-                Err(self.session.fail(ProtocolError::transport()))
+                self.ending.input_failed = true;
+                self.ending.since.get_or_insert(now);
+                Ok(())
             }
             PipeEvent::InputClosed => Ok(()),
             PipeEvent::Reply(call, result) => return self.reply(call, result),
@@ -216,27 +242,53 @@ impl Exchange<'_, '_> {
         self.checked(accepted)
     }
 
-    fn observe_exit(&mut self) -> Result<(), ExecutionError> {
-        if self.exited {
+    /// Report how the child ended once no later event can change the reason.
+    #[implements("FR-049-AC-11")]
+    fn settle(&mut self) -> Result<(), ExecutionError> {
+        self.poll_exit()?;
+        let ending = &mut self.ending;
+        let complete = ending.exited && ending.closed;
+        if !complete && ending.since.is_none_or(|since| since.elapsed() < SETTLE) {
             return Ok(());
         }
-        let Some(status) = self.child.poll()? else {
-            return Ok(());
-        };
-        self.exited = true;
-        let event = if status.success() {
-            ProcessEvent::CleanExit
-        } else {
-            ProcessEvent::UncleanExit
-        };
-        let observed = self.session.observe(event, Instant::now());
-        self.checked(observed)
+        // An unsuccessful exit explains a missing report, so it is reported first.
+        ending
+            .unreported
+            .sort_by_key(|event| *event == ProcessEvent::StdoutEof);
+        let events = std::mem::take(&mut ending.unreported);
+        let input_failed = ending.input_failed && !ending.exited;
+        for event in events {
+            let observed = self.session.observe(event, Instant::now());
+            self.checked(observed)?;
+        }
+        if input_failed {
+            let error = self.session.fail(ProtocolError::transport());
+            return self.checked(Err(error));
+        }
+        Ok(())
+    }
+
+    fn poll_exit(&mut self) -> Result<(), ExecutionError> {
+        if !self.ending.exited
+            && let Some(status) = self.child.poll()?
+        {
+            self.ending.exited = true;
+            self.ending.note(if status.success() {
+                ProcessEvent::CleanExit
+            } else {
+                ProcessEvent::UncleanExit
+            });
+        }
+        Ok(())
     }
 
     #[implements("FR-049-AC-14")]
     fn broker(&mut self, request: &BrokerRequest) -> Result<(), ExecutionError> {
         // An operation may start only while its requester still runs.
-        self.observe_exit()?;
+        self.poll_exit()?;
+        if self.ending.exited {
+            return Ok(());
+        }
         let started = broker::start(
             self.registry,
             self.route.authority(),
@@ -268,6 +320,10 @@ impl Exchange<'_, '_> {
         call: CallId,
         result: Result<JsonObject, BrokerFailure>,
     ) -> Result<(), ExecutionError> {
+        if self.ending.exited {
+            // The exit decides the outcome, and nothing remains to read a reply.
+            return Ok(());
+        }
         let reply = self
             .session
             .broker_reply(call, broker::reply(result), Instant::now());
@@ -276,10 +332,13 @@ impl Exchange<'_, '_> {
     }
 
     fn send(&mut self, frame: &HostFrame) -> Result<(), ExecutionError> {
-        let sent = encode(frame)
-            .and_then(|bytes| self.pipes.write(bytes))
-            .map_err(|error| self.session.fail(error));
-        self.checked(sent)
+        let encoded = encode(frame).map_err(|error| self.session.fail(error));
+        let bytes = self.checked(encoded)?;
+        if self.pipes.write(bytes).is_err() {
+            self.ending.input_failed = true;
+            self.ending.since.get_or_insert_with(Instant::now);
+        }
+        Ok(())
     }
 
     fn cancel(&mut self) {

@@ -11,6 +11,7 @@ use ix_trace_rs::implements;
 
 use super::broker::OperationGrant;
 use super::error::ExecutionError;
+use super::supervise::Supervised;
 
 /// Current authority for one registered command root.
 ///
@@ -56,13 +57,15 @@ pub trait RouteAuthority {
 pub trait RetainedArtifact {}
 
 /// Run `spawn` for an admitted entrypoint under the authority's lease.
+///
+/// The returned child holds the artifact pin.
 #[implements("FR-049-AC-13", "FR-064-AC-5")]
-pub(super) fn launch<T>(
+pub(super) fn launch(
     authority: &dyn RouteAuthority,
     route: &CommandRoute,
     entrypoint: &Path,
-    spawn: impl FnOnce(&Path) -> Result<T, ExecutionError>,
-) -> Result<(T, Box<dyn RetainedArtifact>), ExecutionError> {
+    spawn: impl FnOnce(&Path) -> Result<Supervised, ExecutionError>,
+) -> Result<Supervised, ExecutionError> {
     let mut spawn = Some(spawn);
     let mut started = None;
     let retained = authority.launch(route, &mut |artifact| {
@@ -76,7 +79,7 @@ pub(super) fn launch<T>(
     });
     let started = started.transpose()?;
     match (retained, started) {
-        (Ok(retained), Some(started)) => Ok((started, retained)),
+        (Ok(artifact), Some(started)) => Ok(started.retaining(artifact)),
         (Ok(_), None) => Err(ExecutionError::Denied(BrokerFailure::StateInvalid)),
         // Dropping a started child kills it.
         (Err(reason), _) => Err(ExecutionError::Denied(reason)),
