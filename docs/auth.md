@@ -50,7 +50,9 @@ trust zone. Four phases:
    matching RoleBinding). Run under your cluster-admin kubeconfig.
 2. **Seed** — `ix local init` execs `identity.cli init-admin` in-pod and
    writes the temp credential to `system/admin-bootstrap`. Still
-   cluster-admin.
+   cluster-admin. The seed needs an HTTPS login URL, so set
+   `domain.publicBaseUrl` or `IX_PUBLIC_BASE_URL` first, or use
+   `--skip-auth` to bring up the cluster without an administrator.
 3. **Downgrade** — `ix local auth kubeconfig issue` mints an
    operator-scoped kubeconfig bound to the `ix-cli-admin` ServiceAccount.
    Switch to it; archive or destroy the cluster-admin kubeconfig.
