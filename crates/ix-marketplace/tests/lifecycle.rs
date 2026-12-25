@@ -5,6 +5,8 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
+#[path = "lifecycle/boundaries.rs"]
+mod boundaries;
 #[path = "lifecycle/fixture.rs"]
 mod fixture;
 #[path = "lifecycle/review_regressions.rs"]

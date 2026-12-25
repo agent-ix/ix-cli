@@ -63,33 +63,16 @@ fn base_distribution_reserves_routes_and_refuses_missing_admission() {
 #[path = "../../ix-marketplace/tests/lifecycle/fixture.rs"]
 mod marketplace_fixture;
 
-/// Every persisted lifecycle file with its bytes.
-#[cfg(unix)]
-fn state(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-    let mut files = std::collections::BTreeMap::new();
-    let mut pending = vec![root.to_owned()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                let bytes = std::fs::read(&path).unwrap();
-                files.insert(path, bytes);
-            }
-        }
-    }
-    files
-}
-
 /// Requires a refused listing that leaves every persisted byte unchanged.
 #[cfg(unix)]
 fn refused_listing(root: &std::path::Path) -> serde_json::Value {
-    let before = state(root);
+    use marketplace_fixture::files;
+
+    let before = files(root);
     let listing = ix(root, &["--diagnostics-format", "json", "modules"]);
     assert!(!listing.status.success());
     assert!(listing.stdout.is_empty());
-    assert_eq!(state(root), before);
+    assert_eq!(files(root), before);
     serde_json::from_slice(&listing.stderr).unwrap()
 }
 
@@ -98,7 +81,7 @@ fn refused_listing(root: &std::path::Path) -> serde_json::Value {
 #[trace("FR-063-AC-8", "FR-119-AC-1", "FR-119-AC-3")]
 fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
     use ix_marketplace::lifecycle::{FailurePoint, LifecycleCode, Uninterrupted};
-    use marketplace_fixture::{Fault, Fixture, Manifest, add};
+    use marketplace_fixture::{Fault, Fixture, Manifest, add, files};
     use serde_json::{Value, json};
     use std::fs;
 
@@ -106,7 +89,7 @@ fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
         let fixture = Fixture::new();
         for command in [&["modules", "--json"][..], &["modules", "repair", "--json"]] {
             assert!(ix(&fixture.root, command).status.success());
-            assert!(state(&fixture.root).is_empty());
+            assert!(files(&fixture.root).is_empty());
         }
         let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
         let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
@@ -139,7 +122,7 @@ fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
         let remedy = error.get("remedy").unwrap().as_str().unwrap();
         assert!(remedy.contains("ix modules repair"), "{remedy}");
 
-        let mut expected = state(&fixture.root);
+        let mut expected = files(&fixture.root);
         let repaired = ix(&fixture.root, &["modules", "repair", "--json"]);
         assert!(
             repaired.status.success(),
@@ -147,7 +130,7 @@ fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
             String::from_utf8_lossy(&repaired.stderr)
         );
         expected.remove(&marker).unwrap();
-        assert_eq!(state(&fixture.root), expected);
+        assert_eq!(files(&fixture.root), expected);
 
         let listed = ix(&fixture.root, &["modules", "--json"]);
         assert!(

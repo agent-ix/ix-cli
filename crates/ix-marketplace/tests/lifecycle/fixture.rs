@@ -29,6 +29,10 @@ use tempfile::TempDir;
 
 const CHILD_ROOT: &str = "IX_INSTALLER_TEST_ROOT";
 
+/// Packaged script that records its own execution beside itself.
+pub(super) const ENTRYPOINT: &str = "bin/run";
+pub(super) const STARTED: &str = "started";
+
 pub(super) struct Fixture {
     temporary: TempDir,
     pub(super) root: PathBuf,
@@ -91,9 +95,13 @@ impl Fixture {
         let bytes = archive(&manifest, false);
         fs::write(&path, &bytes).unwrap();
         let digest = sha(&bytes);
-        let kind = manifest.contributions.first().unwrap().key.kind;
+        let kinds: BTreeSet<_> = manifest
+            .contributions
+            .iter()
+            .map(|item| item.key.kind)
+            .collect();
         let entry = json!({
-            "name":name,"version":version,"contributions":[kind],
+            "name":name,"version":version,"contributions":kinds,
             "release":{
                 "artifacts":[{"platform":"linux/x86_64","digest":digest,"location":location}],
                 "dependencies":dependencies,"contributions":manifest.contributions,
@@ -144,14 +152,20 @@ impl Fixture {
     }
 
     pub(super) fn link_dir(&self, name: &str) -> PathBuf {
+        self.link_dir_with(name, &Manifest::command("linked"))
+    }
+
+    pub(super) fn link_dir_with(&self, name: &str, manifest: &Manifest) -> PathBuf {
         let dir = self.temporary.path().join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(
             dir.join("manifest.json"),
-            serde_json::to_vec(&Manifest::command("linked")).unwrap(),
+            serde_json::to_vec(manifest).unwrap(),
         )
         .unwrap();
         fs::write(dir.join("payload.txt"), "approved fixture").unwrap();
+        fs::create_dir(dir.join("bin")).unwrap();
+        fs::write(dir.join(ENTRYPOINT), entrypoint()).unwrap();
         dir
     }
 }
@@ -271,12 +285,16 @@ pub(super) struct Package {
 
 impl Package {
     pub(super) fn linked(digest: &ArtifactDigest) -> Self {
+        Self::linked_with(digest, Manifest::command("linked"))
+    }
+
+    pub(super) fn linked_with(digest: &ArtifactDigest, manifest: Manifest) -> Self {
         Self {
             name: "linked".to_owned(),
             version: "1.0.0".to_owned(),
             digest: digest.clone(),
             path: PathBuf::new(),
-            manifest: Manifest::command("linked"),
+            manifest,
             index: PathBuf::new(),
         }
     }
@@ -319,6 +337,13 @@ impl Manifest {
             json!({"contributions":[{"key":{"kind":"command","name":name},"members":[]}]}),
         )
         .unwrap()
+    }
+
+    /// Keeps the supplied declaration order, which need not be canonical.
+    pub(super) fn declaring(contributions: Value) -> Self {
+        Self {
+            contributions: serde_json::from_value(contributions).unwrap(),
+        }
     }
 
     pub(super) fn profile(owner: &str) -> Self {
@@ -494,6 +519,28 @@ fn sha(bytes: &[u8]) -> ArtifactDigest {
     ArtifactDigest::try_new(&format!("sha256:{}", hex::encode(Sha256::digest(bytes)))).unwrap()
 }
 
+fn entrypoint() -> String {
+    format!("#!/bin/sh\n: > \"$(dirname \"$0\")/{STARTED}\"\n")
+}
+
+/// Every file under a directory with its bytes.
+pub(super) fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
 fn archive(manifest: &Manifest, symlink: bool) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     let bytes = serde_json::to_vec(manifest).unwrap();
@@ -501,6 +548,12 @@ fn archive(manifest: &Manifest, symlink: bool) -> Vec<u8> {
     header.set_size(u64::try_from(bytes.len()).unwrap());
     header.set_mode(0o400);
     tar.append_data(&mut header, "manifest.json", bytes.as_slice())
+        .unwrap();
+    let script = entrypoint();
+    let mut header = tar::Header::new_ustar();
+    header.set_size(u64::try_from(script.len()).unwrap());
+    header.set_mode(0o500);
+    tar.append_data(&mut header, ENTRYPOINT, script.as_bytes())
         .unwrap();
     if symlink {
         let mut header = tar::Header::new_ustar();
