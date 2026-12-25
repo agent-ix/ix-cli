@@ -66,13 +66,31 @@ fn offline_local_install_verifies_raw_bytes_and_rejects_unsafe_packages() {
     assert!(installer.list().unwrap().is_empty());
 
     let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let result = add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap();
+    let lock = fixture.lock(&[&package]);
+    add(&installer, lock.clone(), false, &Uninterrupted).unwrap();
+    let node = lock.artifacts().first().unwrap();
+    let key = &node.contributions().first().unwrap().key;
+    assert_eq!(
+        installer
+            .select(&node.identity().module, key)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ModuleInactive
+    );
+    let result = add(&installer, lock.clone(), true, &Uninterrupted).unwrap();
     assert_eq!(result.phase, CommitPhase::Active);
     let rows = installer.list().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows.first().unwrap().receipt,
         *result.receipts.first().unwrap()
+    );
+    assert_eq!(
+        installer
+            .select(&node.identity().module, key)
+            .unwrap()
+            .receipt,
+        rows.first().unwrap().receipt
     );
 }
 

@@ -20,8 +20,8 @@ use super::model::{
 use super::store::{Snapshot, Store, scope_key};
 use crate::release::canonicalize_contributions;
 use crate::{
-    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionKind, ContributionName,
-    InstallScope, LockedArtifact, ModuleId, ResolutionLock,
+    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionKey, ContributionKind,
+    ContributionName, InstallScope, LockedArtifact, ModuleId, ResolutionLock,
 };
 
 /// Exact scope and predecessor selected before operator approval.
@@ -927,6 +927,55 @@ impl<'a, A: Admission> Installer<'a, A> {
         Ok(bindings)
     }
 
+    /// Selects an exact contribution from the current scope's static registry.
+    ///
+    /// # Errors
+    /// Reports an installed inactive contribution, absent receipt or current authority failure.
+    #[implements("FR-064-AC-1")]
+    pub fn select(
+        &self,
+        module: &ModuleId,
+        contribution: &ContributionKey,
+    ) -> Result<ContributionBinding> {
+        self.require_admission()?;
+        let authority = self.authority.read()?;
+        let gate = self.store.read_guard()?;
+        let snapshot = self.snapshot(gate.is_some())?;
+        let mut installed = false;
+        for receipt in snapshot
+            .receipts
+            .iter()
+            .filter(|receipt| receipt.artifact.module == *module)
+        {
+            if !declares(receipt, self.store.scope(), contribution)? {
+                continue;
+            }
+            installed = true;
+            if let Some(activation) = snapshot
+                .active
+                .iter()
+                .find(|activation| activation.receipt == receipt.id)
+            {
+                self.check_activation(&snapshot, activation, authority.as_ref())?;
+                return Ok(ContributionBinding {
+                    scope: self.store.scope().clone(),
+                    module: module.clone(),
+                    receipt: receipt.id,
+                    activation: activation.id,
+                    contribution: contribution.clone(),
+                });
+            }
+        }
+        if installed {
+            Err(LifecycleError::new(
+                LifecycleCode::ModuleInactive,
+                "The installed contribution requires explicit activation.",
+            ))
+        } else {
+            Err(receipt_missing())
+        }
+    }
+
     /// Acquires final authority for a selected executable or data contribution.
     ///
     /// # Errors
@@ -975,18 +1024,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         let receipt = snapshot
             .receipt(binding.receipt)
             .ok_or_else(stale_binding)?;
-        let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
-            .map_err(|_| invalid())?;
-        if !lock
-            .artifacts()
-            .iter()
-            .find(|node| node.identity() == &receipt.artifact)
-            .is_some_and(|node| {
-                node.contributions()
-                    .iter()
-                    .any(|declaration| declaration.key == binding.contribution)
-            })
-        {
+        if !declares(receipt, self.store.scope(), &binding.contribution)? {
             return Err(stale_binding());
         }
         if let Some((grant, operation)) = broker {
@@ -1045,6 +1083,24 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
         Ok(())
     }
+}
+
+fn declares<M>(
+    receipt: &Receipt<M>,
+    scope: &InstallScope,
+    contribution: &ContributionKey,
+) -> Result<bool> {
+    let lock =
+        ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
+    let node = lock
+        .artifacts()
+        .iter()
+        .find(|node| node.identity() == &receipt.artifact)
+        .ok_or_else(invalid)?;
+    Ok(node
+        .contributions()
+        .iter()
+        .any(|item| item.key == *contribution))
 }
 
 struct Installation {
