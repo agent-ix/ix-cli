@@ -28,8 +28,8 @@ remain usable after a rollback. A project receipt reads no user value.
 If a required value is absent or has another type, then the host shall
 refuse the launch with `capability_denied`. If the file is malformed, is not
 a regular file or exceeds 1 MiB, then the host shall refuse with
-`state_invalid`. If it cannot be read, then the host shall refuse with
-`storage_unavailable`.
+`state_invalid`. A symbolic link is not a regular file. If the file cannot be
+opened or read, then the host shall refuse with `storage_unavailable`.
 
 The host shall ask the scope's secret store whether each required secret
 exists under its qualified ID. This check reads no secret value. If a secret
@@ -46,7 +46,8 @@ and asks no secret store.
 |---|---|---|
 | FR-132-AC-1 | A route with a required value starts when each supported kind matches. An absent file, an absent member and a wrong type each refuse with `capability_denied` and zero child starts. | Test |
 | FR-132-AC-2 | A route with a required secret refuses with `capability_denied` and zero child starts when the store lacks it or no store exists. It starts when the store reports the qualified ID in the receipt's scope. | Test |
-| FR-132-AC-3 | A malformed, oversized or non-regular configuration file refuses with `state_invalid`. A route without requirements starts with that file present and makes no secret request. | Test |
+| FR-132-AC-3 | A malformed file, an oversized file, a directory and a symbolic link in place of the configuration file each refuse with `state_invalid`. A route without requirements starts in each of these cases and makes no secret request. | Test |
+| FR-132-AC-4 | A configuration file that cannot be opened and one that fails during reading each refuse with `storage_unavailable` and zero child starts. | Test |
 
 ## Dependencies
 

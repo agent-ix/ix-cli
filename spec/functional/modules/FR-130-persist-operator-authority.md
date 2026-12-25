@@ -41,15 +41,17 @@ A holder of a [receipt lease](./FR-064-authorize-module-use.md) reads the
 record under a shared cross-process lock. A change takes the exclusive lock,
 validates the complete record, writes the replacement durably and then
 releases the lock. The authority lock precedes every other lifecycle lock.
-If the host stops during a change, then a later process sees the complete
-old record or the complete new record.
+The first change creates the lock file before the record. If the host stops
+during a change, then a later process sees the complete old record or the
+complete new record.
 
 If the record is absent, then no trust or grant exists. If the record has an
 unsupported version, an unknown field, a duplicate ID, an ID above the stored
-serial, a malformed value or access permissions for another user, then the
-marketplace shall return `state_invalid` and authorize nothing. If the record
-or its lock cannot be read, then the marketplace shall return
-`storage_unavailable`.
+serial, a malformed value, access permissions for another user or no lock
+file, then the marketplace shall return `state_invalid`, authorize nothing
+and accept no change. If the record or its lock cannot be read, then the
+marketplace shall return `storage_unavailable`, authorize nothing and accept
+no change.
 
 ## Acceptance Criteria
 
@@ -60,6 +62,7 @@ or its lock cannot be read, then the marketplace shall return
 | FR-130-AC-3 | A grant authorizes its exact activation, command path, operation name and operation version, and returns its audience and qualified secret ID. Changing any one of those request fields returns `capability_denied`. | Test |
 | FR-130-AC-4 | An unknown field, an unsupported version, a duplicate ID, an ID above the serial and permissions for another user each return `state_invalid` for trust and grant requests. An absent record denies both. | Test |
 | FR-130-AC-5 | A change blocks while another process holds a lease and completes after its release. An interrupted write leaves the previous complete record in force. | Test |
+| FR-130-AC-6 | A record without its lock file returns `state_invalid` for trust and grant requests. An unreadable record and an unreadable lock each return `storage_unavailable` for both. In each case a change fails with the same code and preserves the record. | Test |
 
 ## Dependencies
 

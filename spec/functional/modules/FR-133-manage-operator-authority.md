@@ -42,6 +42,7 @@ revocation that matches nothing reports zero removals and changes nothing.
 | FR-133-AC-2 | An approved grant appears in the listing with its exact binding and authorizes the command's next operation. Revoking its ID denies the following operation and keeps the module's trust. | Test |
 | FR-133-AC-3 | A grant for an inactive module, an undeclared command path or an undeclared secret changes nothing. | Test |
 | FR-133-AC-4 | Noninteractive grant and revocation requests present the change, return `approval_required` and preserve the record. | Test |
+| FR-133-AC-5 | An approved revocation by source, by publisher and by artifact digest each withdraws the matching trust. The module's next command returns `trust_denied`. A module from another source and publisher keeps its trust and starts. | Test |
 
 ## Dependencies
 
