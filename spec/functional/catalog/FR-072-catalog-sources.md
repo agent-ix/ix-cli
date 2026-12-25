@@ -32,6 +32,13 @@ an isolated temporary repository and prohibits ambient credentials, repository
 checkout and execution of publisher content. The Git adapter stops acquisition
 if the staging pack grows past 64 MiB.
 
+A private HTTPS registration can carry a qualified `namespace/key` reference
+supplied with `--credential-ref`. The marketplace resolves the reference only
+when fetching that exact private source. If the credential lookup is unavailable,
+then transport fails with `catalog_credential_unavailable` before a network
+request. Registry and cache records store the reference alone. The real secret
+backend and its resolution policy are owned by AGE-2340.
+
 A V1 catalog is UTF-8 JSON with `schema_version: 1`, `publisher` and `entries`.
 Each entry has `name`, a SemVer `version`, and a nonempty distinct list of
 `contributions` chosen from `command`, `server`, `element`, `profile` and
@@ -67,6 +74,7 @@ ineligible for search under the remaining configuration.
 | FR-072-AC-2 | Unknown fields or contribution kinds, unsupported versions, malformed identities or SemVer, duplicate entries or contribution kinds, empty contribution lists and oversized inputs are refused before they produce discovery records. | Test |
 | FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure supplies a typed error. | Test |
 | FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate and malformed inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
+| FR-072-AC-5 | A private registration persists its credential reference. Lookup receives the exact private source binding, and a missing lookup refuses before sending a request. Listing, cached offline search and non-private sources make no credential lookup. | Test |
 
 ## Dependencies
 
