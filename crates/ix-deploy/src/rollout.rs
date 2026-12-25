@@ -190,12 +190,12 @@ pub(crate) fn current_pods<'v>(
     replica_sets: &[Value],
     pods: &'v [Value],
 ) -> Vec<&'v Value> {
+    const HASH: &str = "/metadata/labels/pod-template-hash";
+    const REVISION: &str = "/metadata/annotations/deployment.kubernetes.io~1revision";
     if !is_observed(workload) {
         // These pods belong to the former specification.
         return Vec::new();
     }
-    const HASH: &str = "/metadata/labels/pod-template-hash";
-    const REVISION: &str = "/metadata/annotations/deployment.kubernetes.io~1revision";
     let wanted = match text(workload, "/kind") {
         Some("Deployment") => replica_sets
             .iter()

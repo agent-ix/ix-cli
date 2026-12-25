@@ -23,8 +23,8 @@ use crate::{
     reconcile_local_image,
 };
 
-const BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
-const TRANSFER_LIMIT: Duration = Duration::from_secs(15 * 60);
+const BUILD_LIMIT: Duration = Duration::from_hours(1);
+const TRANSFER_LIMIT: Duration = Duration::from_mins(15);
 const READ_LIMIT: Duration = Duration::from_secs(60);
 
 /// Image identities by normalized reference.
@@ -49,7 +49,9 @@ pub(crate) fn build_and_load<E: Executor>(
     if fs::read(build.checkout.join("Makefile")).ok().as_deref() != Some(&*build.makefile) {
         return Err(conflict("The source Makefile changed after its capture."));
     }
-    let nodes = cluster.deployment_nodes(bound).map_err(provider)?;
+    let nodes = cluster
+        .deployment_nodes(bound)
+        .map_err(|error| provider(&error))?;
     make(cluster, build)?;
     let references = build
         .images
@@ -82,7 +84,7 @@ pub(crate) fn build_and_load<E: Executor>(
     })
 }
 
-fn provider(error: ix_cluster::Error) -> DeployError {
+fn provider(error: &ix_cluster::Error) -> DeployError {
     match error.code() {
         ErrorCode::Interrupted => DeployError::new(
             DeployErrorCode::Interrupted,
@@ -103,7 +105,9 @@ fn run<E: Executor>(
     limit: Duration,
     message: &'static str,
 ) -> Result<Vec<u8>, DeployError> {
-    let output = cluster.command(program, args, limit).map_err(provider)?;
+    let output = cluster
+        .command(program, args, limit)
+        .map_err(|error| provider(&error))?;
     if output.code == Some(0) {
         Ok(output.stdout)
     } else {
@@ -277,7 +281,9 @@ struct Nodes<'a, 'c, E: Executor> {
 
 impl<E: Executor> LocalImageRuntime for Nodes<'_, '_, E> {
     fn nodes(&mut self) -> Result<BTreeSet<String>, DeployError> {
-        self.cluster.deployment_nodes(self.bound).map_err(provider)
+        self.cluster
+            .deployment_nodes(self.bound)
+            .map_err(|error| provider(&error))
     }
 
     fn observe(&mut self, node: &str) -> Result<NodeImage, DeployError> {

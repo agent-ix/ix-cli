@@ -147,10 +147,10 @@ fn aliases_use_the_same_native_route_and_validation() -> Result<(), Box<dyn std:
             .env("PATH", root.path().join("no-provider-in-this-path"))
             .env("IX_ORG", "not a registry organization")
             .output()?;
-        let code = match kind {
-            "deploy_invalid" => Outcome::Invalid.code(),
-            "deploy_unavailable" => Outcome::Refused.code(),
-            _ => 1,
+        let code = if kind == "deploy_invalid" {
+            Outcome::Invalid.code()
+        } else {
+            1
         };
         Ok(diagnostic(&output, code, kind))
     };

@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
@@ -14,7 +15,7 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::{Cluster, Context, DeploymentGuard, Executor, KubernetesApi};
 use ix_deploy::{
-    ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, Outcome, Plan,
+    ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, Outcome, Plan, RenderScope,
 };
 use ix_discovery::{AuthorizedCharts, ChartSource, Ghcr, PublicChartSource};
 use ix_secrets::SecretValue;
@@ -178,10 +179,12 @@ pub(super) fn deploy<E: Executor + Sync>(
         for release in plan.releases() {
             match routes.expose(&bound, release.key()) {
                 Ok(host) if request.json => drop(host),
-                Ok(host) => text.push_str(&format!(
-                    "The tunnel routes https://{host}. Cloudflare DNS and edge routing are \
-                     separate.\n"
-                )),
+                Ok(host) => {
+                    let _ = writeln!(
+                        text,
+                        "The tunnel routes https://{host}. Cloudflare DNS and edge routing are separate."
+                    );
+                }
                 Err(error) => {
                     complete = false;
                     let message = format!("The release is deployed but not exposed: {error}");
@@ -297,13 +300,13 @@ fn report(
     let mut text = String::new();
     let mut addresses = Vec::new();
     for (release, report) in plan.releases().iter().zip(reports) {
-        text.push_str(&format!("{report}\n"));
+        let _ = writeln!(text, "{report}");
         if !matches!(report.outcome, Outcome::Converged | Outcome::Unchanged) {
             continue;
         }
         for address in release
             .scope()
-            .map(|scope| scope.addresses())
+            .map(RenderScope::addresses)
             .unwrap_or_default()
         {
             if !addresses.contains(&address) {

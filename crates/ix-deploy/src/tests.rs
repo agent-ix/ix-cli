@@ -3,11 +3,15 @@
 
 //! Synthetic planning, render, admission and interrupted apply evidence.
 
+#![allow(
+    clippy::indexing_slicing,
+    reason = "a missing fixture member is a test failure"
+)]
+
 mod apply;
 mod binary;
 mod gate;
 mod images;
-
 mod live;
 mod preview;
 mod rollout;

@@ -210,11 +210,13 @@ fn is_discovery(path: &str) -> bool {
         && !path.contains("..");
     let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
     plain
-        && match parts.as_slice() {
-            ["version" | "api" | "apis"] | ["api", _] | ["apis", _] | ["apis", _, _] => true,
-            ["openapi", "v2" | "v3", ..] => true,
-            _ => false,
-        }
+        && matches!(
+            parts.as_slice(),
+            ["version" | "api" | "apis"]
+                | ["api" | "apis", _]
+                | ["apis", _, _]
+                | ["openapi", "v2" | "v3", ..]
+        )
 }
 
 /// Answer one authenticated request.
@@ -422,7 +424,7 @@ impl<'a> Policy<'a> {
                     .ok_or(OUTSIDE)?;
                 let key = key.named(name).ok_or(OUTSIDE)?;
                 if self.is_revision(&key) {
-                    self.record(&key, body)
+                    self.record(&key, &body)
                 } else {
                     self.create(&key, &body)
                 }
@@ -482,11 +484,11 @@ impl<'a> Policy<'a> {
     }
 
     #[implements("FR-160-AC-5")]
-    fn record(&mut self, key: &ObjectKey, body: Value) -> Result<Answer, &'static str> {
+    fn record(&mut self, key: &ObjectKey, body: &Value) -> Result<Answer, &'static str> {
         let Operation::Apply { intent } = self.operation else {
             return Err(REVISION);
         };
-        let proposed = revision::proposed(self.release, &body).ok_or(REVISION)?;
+        let proposed = revision::proposed(self.release, body).ok_or(REVISION)?;
         if self.recorded
             || proposed.number != self.next
             || proposed.intent != Some(intent)
@@ -494,12 +496,7 @@ impl<'a> Policy<'a> {
         {
             return Err(REVISION);
         }
-        let forwarded = self.forward(
-            ApiMethod::Post,
-            &key.collection(),
-            "application/json",
-            &body,
-        );
+        let forwarded = self.forward(ApiMethod::Post, &key.collection(), "application/json", body);
         if let Some(version) = forwarded.version() {
             self.recorded = true;
             self.revisions.insert(

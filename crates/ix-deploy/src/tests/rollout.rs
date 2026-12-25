@@ -59,10 +59,10 @@ fn each_snapshot_has_its_own_detail() {
         RolloutDetail::Ready
     );
     // Healthy pods of the former specification are no evidence.
-    let mut stale = complete;
-    stale["observedGeneration"] = 1.into();
+    let mut former = complete;
+    former["observedGeneration"] = 1.into();
     assert_eq!(
-        rollout(&controller(&stale), &[]).detail,
+        rollout(&controller(&former), &[]).detail,
         RolloutDetail::Scheduling
     );
     let expired = controller(&json!({"observedGeneration": 2,
@@ -92,7 +92,10 @@ fn only_pods_of_the_current_revision_count() {
     let current = current_pods(&workload, &[set("4", "old"), set("5", "new")], &pods);
     assert_eq!(current, [&pods[1]]);
     let unread = controller(&json!({"observedGeneration": 1}));
-    assert!(current_pods(&unread, &[set("5", "old")], &pods).is_empty());
+    assert_eq!(
+        current_pods(&unread, &[set("5", "old")], &pods),
+        [] as [&Value; 0]
+    );
 }
 
 #[test]

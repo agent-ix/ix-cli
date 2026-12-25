@@ -284,17 +284,19 @@ fn generated(generator: &Generator) -> Result<SecretValue, DeployError> {
     Ok(SecretValue::new(match generator {
         Generator::RandomHex => hex(bytes.as_slice()),
         Generator::Uuid => {
-            let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ..] = *bytes;
+            let head = bytes
+                .first_chunk()
+                .ok_or_else(|| unavailable("Cannot generate a Secret value."))?;
             // Version and variant bits of a random UUID.
-            let (g, i) = (g & 0x0f | 0x40, i & 0x3f | 0x80);
-            [
-                hex(&[a, b, c, d]),
-                hex(&[e, f]),
-                hex(&[g, h]),
-                hex(&[i, j]),
-                hex(&[k, l, m, n, o, p]),
-            ]
-            .join("-")
+            let id = u128::from_be_bytes(*head) & !(0xf << 76 | 0x3 << 62) | 0x4 << 76 | 0x2 << 62;
+            format!(
+                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+                id >> 96,
+                id >> 80 & 0xffff,
+                id >> 64 & 0xffff,
+                id >> 48 & 0xffff,
+                id & 0xffff_ffff_ffff
+            )
         }
     }))
 }

@@ -43,7 +43,7 @@ use crate::{
 };
 
 /// Longest time for one Helm command with all its hooks.
-const HELM_LIMIT: Duration = Duration::from_secs(30 * 60);
+const HELM_LIMIT: Duration = Duration::from_mins(30);
 /// Longest time that Helm waits for one hook.
 const HOOK_LIMIT: &str = "10m";
 const TICK: Duration = Duration::from_millis(80);
@@ -136,13 +136,21 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
     /// Bind the live providers to one held guard.
     #[must_use]
     pub fn new(parts: LiveParts<'a, 'c, E>, options: LiveOptions) -> Self {
+        let LiveParts {
+            executor,
+            cluster,
+            guard,
+            api,
+            credentials,
+            progress,
+        } = parts;
         Self {
-            executor: parts.executor,
-            cluster: parts.cluster,
-            guard: parts.guard,
-            kube: Kube::new(parts.api),
-            credentials: Credentials::new(parts.credentials),
-            progress: parts.progress,
+            executor,
+            cluster,
+            guard,
+            kube: Kube::new(api),
+            credentials: Credentials::new(credentials),
+            progress,
             options,
             helm: None,
             images: BTreeMap::new(),

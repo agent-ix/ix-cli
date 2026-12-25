@@ -3,6 +3,12 @@
 
 //! Synthetic cluster, Helm client and providers for the tests of this workspace.
 
+#![allow(
+    clippy::must_use_candidate,
+    clippy::new_without_default,
+    reason = "tests drive these doubles for their effects"
+)]
+
 mod helm;
 mod kube;
 

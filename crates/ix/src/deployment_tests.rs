@@ -43,6 +43,8 @@ use crate::diagnostics::HostError;
 use crate::dispatch::InvocationOutput;
 use crate::terminal::Terminal;
 
+/// Result of one operation with its two output streams.
+type Ran = Result<(Result<ExitCode, HostError>, String, String), Box<dyn Error>>;
 type Test = Result<(), Box<dyn Error>>;
 
 const CONFIG: &str =
@@ -145,7 +147,9 @@ fn manifest(archive: &[u8]) -> Vec<u8> {
 fn umbrella(children: &[&str]) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut text = "apiVersion: v2\nname: suite\nversion: 1.0.0\ndependencies:\n".to_owned();
     for child in children {
-        text.push_str(&format!("  - name: {child}\n    version: 1.0.0\n"));
+        text.push_str("  - name: ");
+        text.push_str(child);
+        text.push_str("\n    version: 1.0.0\n");
     }
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     let mut header = tar::Header::new_gnu();
@@ -326,10 +330,7 @@ impl Fixture {
         })
     }
 
-    fn up(
-        &self,
-        options: &[&str],
-    ) -> Result<(Result<ExitCode, HostError>, String, String), Box<dyn Error>> {
+    fn up(&self, options: &[&str]) -> Ran {
         let args = self.parse(&[&["local", "up", "--from-source"], options].concat())?;
         let selected = Selected::deployment(&args)?;
         let inputs = self.inputs(&args)?;
@@ -356,10 +357,7 @@ impl Fixture {
         }))
     }
 
-    fn halt(
-        &self,
-        names: &[&str],
-    ) -> Result<(Result<ExitCode, HostError>, String, String), Box<dyn Error>> {
+    fn halt(&self, names: &[&str]) -> Ran {
         let args = self.parse(&["local", "halt"])?;
         let watchers = self.inputs(&args)?.watchers;
         let catalog = self.catalog()?;
@@ -796,7 +794,7 @@ fn the_registry_token_comes_from_the_first_set_source() -> Test {
             .token()?
             .map(|token| token.expose_secret().to_owned()))
     };
-    assert_eq!(resolve(Some("own"), || unread())?.as_deref(), Some("own"));
+    assert_eq!(resolve(Some("own"), unread)?.as_deref(), Some("own"));
     assert_eq!(
         resolve(None, || Ok(Some(SecretValue::new(" compatible \n"))))?.as_deref(),
         Some("compatible")

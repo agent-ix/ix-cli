@@ -269,15 +269,14 @@ impl Api {
             }
             ApiMethod::Delete => {
                 let guard = body.get("preconditions").cloned().unwrap_or(Value::Null);
-                match guarded(&mut state, &line, path, &guard) {
-                    Some(reply) => reply,
-                    None => {
-                        state.remove(path);
-                        json_reply(
-                            200,
-                            &json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Success"}),
-                        )
-                    }
+                if let Some(reply) = guarded(&mut state, &line, path, &guard) {
+                    reply
+                } else {
+                    state.remove(path);
+                    json_reply(
+                        200,
+                        &json!({"apiVersion": "v1", "kind": "Status", "metadata": {}, "status": "Success"}),
+                    )
                 }
             }
         };

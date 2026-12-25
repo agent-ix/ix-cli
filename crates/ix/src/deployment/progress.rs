@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ix_deploy::{
     CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployPhase, DeployProgress,
-    ObjectKey, Outcome, Plan, ReleaseKey, ReleaseName, Rollout, RolloutDetail,
+    ObjectKey, Outcome, Plan, ReleaseKey, ReleaseName, RenderScope, Rollout, RolloutDetail,
 };
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
@@ -156,11 +156,7 @@ impl<'t, W: Write> Console<'t, W> {
                 .into_iter()
                 .map(|child| Row::new(release.key().clone(), Some(child.name), PHASE))
                 .collect::<Vec<_>>();
-            for (workload, child) in release
-                .scope()
-                .into_iter()
-                .flat_map(|scope| scope.workloads())
-            {
+            for (workload, child) in release.scope().into_iter().flat_map(RenderScope::workloads) {
                 let row = match child {
                     None => Some(&mut own),
                     Some(_) => children.iter_mut().find(|row| row.child.as_ref() == child),

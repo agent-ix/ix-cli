@@ -415,10 +415,10 @@ fn runs_and_cleans_up_hooks(helm: Option<&Path>) -> Test {
     let replaced = target.clone();
     fixture.api.state().interference = Some(Box::new(move |line, state| {
         // The endpoint reads the hook again before it admits the deletion.
-        if line == format!("GET {replaced}") {
-            if let Some(object) = state.remove(&replaced) {
-                state.insert(&replaced, object);
-            }
+        if line == format!("GET {replaced}")
+            && let Some(object) = state.remove(&replaced)
+        {
+            state.insert(&replaced, object);
         }
     }));
     assert_eq!(outcomes(&fixture.apply(&["demo"])?), [Outcome::Failed]);
@@ -445,6 +445,10 @@ fn runs_and_cleans_up_hooks(helm: Option<&Path>) -> Test {
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario runs with the synthetic and the real Helm client"
+)]
 fn halts_only_owned_objects(helm: Option<&Path>) -> Test {
     let mut fixture = Fixture::new(helm)?;
     fixture.chart(

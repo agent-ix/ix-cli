@@ -85,12 +85,12 @@ impl<'a> Kube<'a> {
     pub(crate) fn merge(
         self,
         path: &str,
-        patch: Value,
+        change: Value,
         observed: &ObjectVersion,
     ) -> Result<Value, DeployError> {
-        let patch = with_version(patch, observed)
+        let change = with_version(change, observed)
             .ok_or_else(|| conflict("The conditional write has no object payload."))?;
-        self.write(ApiMethod::Patch, path, MERGE, &patch)
+        self.write(ApiMethod::Patch, path, MERGE, &change)
     }
 
     /// Delete exactly the observed object.

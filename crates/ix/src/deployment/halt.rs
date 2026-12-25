@@ -356,7 +356,7 @@ fn show(
         (failed, _) => format!("{failed} release(s) could not be halted."),
     };
     let (status, completion) = if report.succeeded() {
-        (FrameStatus::Passed, Completion::Success(&*summary))
+        (FrameStatus::Passed, Completion::Success(&summary))
     } else {
         (
             FrameStatus::Failed,

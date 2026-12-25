@@ -42,6 +42,10 @@ use crate::dispatch::{InvocationOutput, write_output};
 use catalog::{Catalog, OfflineCharts};
 
 /// Selection and overrides of one local operation.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent command option"
+)]
 struct Selected<'a> {
     names: Vec<String>,
     from_source: bool,
@@ -305,8 +309,7 @@ impl Inputs {
         packages: &dyn PublicChartSource,
     ) -> Result<Plan, HostError> {
         let catalog = Catalog::open(&self.roots)?;
-        let charts =
-            self.catalog_charts(&catalog, selected, &OfflineCharts, DiscoveryMode::Offline)?;
+        let charts = catalog_charts(&catalog, selected, &OfflineCharts, DiscoveryMode::Offline)?;
         self.plan_images(&catalog, &charts, selected, cluster, packages)
     }
 
@@ -327,31 +330,8 @@ impl Inputs {
         } else {
             DiscoveryMode::CacheFirst
         };
-        let charts = self.catalog_charts(&catalog, selected, registry, mode)?;
+        let charts = catalog_charts(&catalog, selected, registry, mode)?;
         self.plan_images(&catalog, &charts, selected, cluster, registry)
-    }
-
-    /// Cataloged charts. A selection of explicit repositories needs none.
-    fn catalog_charts(
-        &self,
-        catalog: &Catalog,
-        selected: &Selected<'_>,
-        source: &impl ChartSource,
-        mode: DiscoveryMode,
-    ) -> Result<Vec<Chart>, HostError> {
-        for name in &selected.names {
-            explicit_repository(name)?;
-        }
-        match catalog.load(source, mode) {
-            Ok(discovery) => Ok(discovery.charts),
-            Err(error)
-                if error.code() == DiscoveryErrorCode::OfflineCacheMiss
-                    && selected.names.iter().all(|name| name.starts_with("oci://")) =>
-            {
-                Ok(Vec::new())
-            }
-            Err(error) => Err(error.into()),
-        }
     }
 
     /// Select, acquire and plan image charts. Remote reads need `registry`.
@@ -428,6 +408,28 @@ impl Inputs {
                 advertised_versions: &advertised_versions,
             },
         )?)
+    }
+}
+
+/// Cataloged charts. A selection of explicit repositories needs none.
+fn catalog_charts(
+    catalog: &Catalog,
+    selected: &Selected<'_>,
+    source: &impl ChartSource,
+    mode: DiscoveryMode,
+) -> Result<Vec<Chart>, HostError> {
+    for name in &selected.names {
+        explicit_repository(name)?;
+    }
+    match catalog.load(source, mode) {
+        Ok(discovery) => Ok(discovery.charts),
+        Err(error)
+            if error.code() == DiscoveryErrorCode::OfflineCacheMiss
+                && selected.names.iter().all(|name| name.starts_with("oci://")) =>
+        {
+            Ok(Vec::new())
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
