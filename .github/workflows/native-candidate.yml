@@ -1,0 +1,42 @@
+name: Native candidate
+
+# Builds, packs and verifies a private candidate. Manual dispatch only. It publishes
+# nothing and uploads only the two records, never a binary or a package.
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: Revision of the supported previous Rust build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    name: candidate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      PREVIOUS: ${{ inputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the previous build
+        run: cargo install --git https://github.com/agent-ix/ix-cli --rev "$PREVIOUS" --locked --root "$RUNNER_TEMP/previous" ix
+      - name: Build
+        run: cargo build --release --locked -p ix --bin ix --examples
+      - name: Pack
+        run: target/release/examples/release-candidate pack --binary target/release/ix --previous "$RUNNER_TEMP/previous/bin/ix" --out "$RUNNER_TEMP/candidate"
+      - name: Verify
+        run: target/release/examples/release-candidate verify --candidate "$RUNNER_TEMP/candidate" --previous "$RUNNER_TEMP/previous/bin/ix" --modules target/release/examples
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-record-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/candidate/candidate.json
+            ${{ runner.temp }}/candidate/verification.json
