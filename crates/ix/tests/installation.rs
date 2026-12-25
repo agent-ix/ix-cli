@@ -249,6 +249,17 @@ impl Fixture {
         files
     }
 
+    /// Files that were added, removed or modified.
+    fn changed_since(&self, before: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<PathBuf> {
+        let after = self.snapshot();
+        before
+            .keys()
+            .chain(after.keys())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .cloned()
+            .collect()
+    }
+
     fn keeps_installed_binary(&self) -> bool {
         fs::read(self.installed()).unwrap() == fs::read(BIN).unwrap()
             && fs::metadata(self.installed()).unwrap().permissions().mode() & 0o111 != 0
@@ -369,7 +380,7 @@ fn pinned_and_unconfirmed_installations_only_report_the_manual_command() {
                 "cargo install --git {REPOSITORY} --locked --force ix"
             )));
         }
-        assert!(fixture.snapshot() == before);
+        assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
     }
     assert!(fixture.calls("cargo").is_empty());
     assert!(fixture.calls("git").is_empty());
@@ -402,7 +413,7 @@ fn a_check_reports_the_head_without_changing_anything() {
     assert!(words(&output).contains(INSTALLED));
 
     assert!(fixture.calls("cargo").is_empty());
-    assert!(fixture.snapshot() == before);
+    assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
 }
 
 #[trace("FR-140-AC-3", "FR-141-AC-3", "FR-047-AC-13", "FR-057-AC-1")]
@@ -475,12 +486,12 @@ fn a_failing_or_missing_cargo_keeps_the_installation() {
     let output = fixture.ix(&["update"]);
     failure(&output, Outcome::Internal, "update_failed");
     assert_eq!(fixture.calls("cargo"), [CARGO_CALL]);
-    assert!(fixture.snapshot() == before);
+    assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
 
     fs::remove_file(fixture.path("tools/cargo")).unwrap();
     let output = fixture.ix(&["update"]);
     failure(&output, Outcome::Internal, "update_failed");
-    assert!(fixture.snapshot() == before);
+    assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
 }
 
 #[trace("FR-141-AC-1", "FR-141-AC-2", "FR-141-AC-4")]
@@ -797,7 +808,7 @@ fn the_doctor_runs_only_local_version_commands_for_the_selected_surfaces() {
     for (name, count) in TOOLS.into_iter().zip([1, 1, 1, 1, 2, 2]) {
         assert_eq!(fixture.calls(name).len(), count, "{name}");
     }
-    assert!(fixture.snapshot() == before);
+    assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
     diagnostics(&fixture.ix(&["doctor", "unknown"]), Outcome::Invalid);
 }
 
