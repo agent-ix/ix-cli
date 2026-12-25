@@ -13,8 +13,8 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::Record;
 use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactLimits, Authority, AuthorityRead, Installer,
-    LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, Publication, ReceiptId,
-    ScopePlan, Uninterrupted,
+    LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, Publication, ReceiptAction,
+    ReceiptId, ReceiptPlan, Uninterrupted,
 };
 use ix_marketplace::{ArtifactIdentity, InstallScope};
 use ix_trace_rs::implements;
@@ -109,9 +109,12 @@ pub(crate) fn run(
                         .map_err(|_| HostError::InvalidInvocation("Invalid receipt ID."))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let plan = installer.scope_plan()?;
-            let confirmed = confirm_removal(output, &plan, &ids).map_err(HostError::OutputWrite)?;
-            let result = installer.uninstall(&plan, &ids, |_, _| confirmed, &Uninterrupted)?;
+            let plan = installer
+                .scope_plan()?
+                .receipts(ReceiptAction::Uninstall, &ids);
+            let confirmed = confirm_removal(output, &plan).map_err(HostError::OutputWrite)?;
+            let approval = plan.authorize(|_| confirmed)?;
+            let result = installer.uninstall(&plan, &approval, &Uninterrupted)?;
             publication(&result, json, output.stdout)
         }
         _ => Err(HostError::UnknownCommand),
@@ -120,14 +123,15 @@ pub(crate) fn run(
 
 fn confirm_removal(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-    plan: &ScopePlan,
-    ids: &[ReceiptId],
+    plan: &ReceiptPlan,
 ) -> io::Result<bool> {
     let scope = plan
         .scope()
+        .scope()
         .project_root()
-        .unwrap_or(plan.scope().state_root());
-    let selection = ids
+        .unwrap_or(plan.scope().scope().state_root());
+    let selection = plan
+        .ids()
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
@@ -135,7 +139,7 @@ fn confirm_removal(
     let report = format!(
         "Remove receipts {selection} from {} at generation {}.",
         scope.display(),
-        plan.generation()
+        plan.scope().generation()
     );
     output
         .terminal

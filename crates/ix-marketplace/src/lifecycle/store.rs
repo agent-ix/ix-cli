@@ -44,15 +44,15 @@ impl From<&InstallScope> for ScopeRecord {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Snapshot<M> {
+pub(super) struct Snapshot {
     version: u8,
     scope: ScopeRecord,
     pub(super) id: GenerationId,
-    pub(super) receipts: Vec<Receipt<M>>,
+    pub(super) receipts: Vec<Receipt>,
     pub(super) active: Vec<Activation>,
 }
 
-impl<M> Snapshot<M> {
+impl Snapshot {
     fn empty(scope: &InstallScope) -> Self {
         Self {
             version: FORMAT,
@@ -63,7 +63,7 @@ impl<M> Snapshot<M> {
         }
     }
 
-    pub(super) fn receipt(&self, id: ReceiptId) -> Option<&Receipt<M>> {
+    pub(super) fn receipt(&self, id: ReceiptId) -> Option<&Receipt> {
         self.receipts.iter().find(|receipt| receipt.id == id)
     }
 }
@@ -206,8 +206,8 @@ impl Store {
             .transpose()
     }
 
-    fn generation<M: DeserializeOwned>(&self, id: GenerationId) -> Result<Snapshot<M>> {
-        let snapshot: Snapshot<M> = read(&self.generation_path(id))?.ok_or_else(invalid)?;
+    fn generation(&self, id: GenerationId) -> Result<Snapshot> {
+        let snapshot: Snapshot = read(&self.generation_path(id))?.ok_or_else(invalid)?;
         if snapshot.version != FORMAT
             || snapshot.id != id
             || snapshot.scope != ScopeRecord::from(&self.scope)
@@ -219,7 +219,7 @@ impl Store {
     }
 
     #[implements("FR-060-AC-4", "FR-063-AC-5", "FR-119-AC-3")]
-    pub(super) fn snapshot<M: DeserializeOwned>(&self, gate_exists: bool) -> Result<Snapshot<M>> {
+    pub(super) fn snapshot(&self, gate_exists: bool) -> Result<Snapshot> {
         if !gate_exists {
             return Ok(Snapshot::empty(&self.scope));
         }
@@ -234,22 +234,24 @@ impl Store {
         }
     }
 
-    #[implements("FR-063-AC-5")]
-    pub(super) fn enroll<M: Serialize + DeserializeOwned>(&self) -> Result<()> {
+    #[implements("FR-063-AC-5", "FR-063-AC-10")]
+    pub(super) fn enroll(&self, control: &dyn LifecycleControl) -> Result<()> {
         let _gate = self.publication_guard()?;
-        let snapshot = self.snapshot::<M>(true)?;
-        if !self.check_enrollment()? {
+        let snapshot = self.snapshot(true)?;
+        let enrolled = self.check_enrollment()?;
+        if snapshot.id == GenerationId(0) {
             if self.authoritative()?.is_none() {
                 if self
                     .generation_path(snapshot.id)
                     .try_exists()
                     .map_err(|_| storage())?
                 {
-                    self.generation::<M>(snapshot.id)?;
+                    self.generation(snapshot.id)?;
                 } else {
                     self.write_generation(&snapshot)?;
                 }
-                write(
+                confirm_path(&self.generation_path(snapshot.id))?;
+                replace(
                     &self.pointer(),
                     &Pointer {
                         version: FORMAT,
@@ -257,7 +259,17 @@ impl Store {
                     },
                 )?;
             }
-            write(&self.enrollment, &ScopeRecord::from(&self.scope))?;
+            control
+                .checkpoint(FailurePoint::GenesisReferenceSync)
+                .map_err(|_| storage())?;
+            confirm_path(&self.pointer())?;
+            if !enrolled {
+                replace(&self.enrollment, &ScopeRecord::from(&self.scope))?;
+            }
+            control
+                .checkpoint(FailurePoint::EnrollmentSync)
+                .map_err(|_| storage())?;
+            confirm_path(&self.enrollment)?;
         }
         Ok(())
     }
@@ -281,7 +293,7 @@ impl Store {
         Ok(id)
     }
 
-    fn write_generation<M: Serialize>(&self, snapshot: &Snapshot<M>) -> Result<()> {
+    fn write_generation(&self, snapshot: &Snapshot) -> Result<()> {
         let path = self.generation_path(snapshot.id);
         if path.try_exists().map_err(|_| storage())? {
             return Err(invalid());
@@ -290,10 +302,10 @@ impl Store {
     }
 
     #[implements("FR-062-AC-2", "FR-063-AC-1", "FR-063-AC-3", "FR-063-AC-9")]
-    pub(super) fn commit<M: Serialize>(
+    pub(super) fn commit(
         &self,
         predecessor: GenerationId,
-        candidate: &Snapshot<M>,
+        candidate: &Snapshot,
         publication: Publication,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
@@ -366,10 +378,10 @@ impl Store {
     }
 
     #[implements("FR-063-AC-3", "FR-063-AC-8", "FR-063-AC-9")]
-    pub(super) fn repair<M: DeserializeOwned>(
+    pub(super) fn repair(
         &self,
         control: &dyn LifecycleControl,
-        validate: impl FnOnce(&Snapshot<M>) -> Result<()>,
+        validate: impl FnOnce(&Snapshot) -> Result<()>,
     ) -> Result<Publication> {
         let empty = Publication {
             generation: GenerationId(0),
@@ -502,9 +514,9 @@ impl Store {
     }
 
     #[implements("FR-063-AC-6", "FR-063-AC-7")]
-    pub(super) fn reclaim<M: DeserializeOwned>(
+    pub(super) fn reclaim(
         &self,
-        validate: impl Fn(&Snapshot<M>, &InstallScope) -> Result<()>,
+        validate: impl Fn(&Snapshot, &InstallScope) -> Result<()>,
     ) -> Result<()> {
         self.checked_root()?;
         if !self.root.try_exists().map_err(|_| storage())? {
@@ -540,7 +552,7 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         for store in scopes {
             let gate = store.read_guard()?;
-            let snapshot: Snapshot<M> = store.snapshot(gate.is_some())?;
+            let snapshot: Snapshot = store.snapshot(gate.is_some())?;
             validate(&snapshot, store.scope())?;
             reachable.extend(snapshot.receipts.into_iter().map(|receipt| {
                 receipt
@@ -572,20 +584,42 @@ impl Store {
             .join(seal.as_str().trim_start_matches("sha256:"))
     }
 
-    pub(super) fn promote(&self, stage: &Stage, limits: ArtifactLimits) -> Result<()> {
+    #[implements("FR-063-AC-10")]
+    pub(super) fn promote(
+        &self,
+        stage: &Stage,
+        limits: ArtifactLimits,
+        control: &dyn LifecycleControl,
+    ) -> Result<()> {
         let target = self.content(&stage.seal);
         let pin = self.pin_path(&stage.seal);
-        open_lock(&pin)?.sync_all().map_err(|_| storage())?;
+        let pin_guard = open_lock(&pin)?;
+        pin_guard.sync_all().map_err(|_| storage())?;
         sync_dir(pin.parent().ok_or_else(storage)?)?;
         if target.try_exists().map_err(|_| storage())? {
-            return self.verify(&stage.seal, limits).map(|_| ());
+            if self.verify(&stage.seal, limits).is_ok() {
+                return self.confirm_content(&stage.seal, control);
+            }
+            pin_guard.try_lock().map_err(|_| mismatch())?;
+            fs::rename(&target, stage.directory.path().join("damaged")).map_err(|_| storage())?;
         }
         if seal_tree(&stage.content(), limits)? != stage.seal {
             return Err(mismatch());
         }
         fs::rename(stage.content(), &target).map_err(|_| storage())?;
         sync_dir(stage.directory.path())?;
-        sync_dir(target.parent().ok_or_else(storage)?)
+        self.confirm_content(&stage.seal, control)
+    }
+
+    pub(super) fn confirm_content(
+        &self,
+        seal: &ArtifactDigest,
+        control: &dyn LifecycleControl,
+    ) -> Result<()> {
+        control
+            .checkpoint(FailurePoint::ContentSync)
+            .map_err(|_| storage())?;
+        sync_dir(self.content(seal).parent().ok_or_else(storage)?)
     }
 
     pub(super) fn verify(&self, seal: &ArtifactDigest, limits: ArtifactLimits) -> Result<PathBuf> {
@@ -740,5 +774,12 @@ fn replace(path: &Path, value: &impl Serialize) -> Result<()> {
 
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     replace(path, value)?;
+    sync_dir(path.parent().ok_or_else(storage)?)
+}
+
+fn confirm_path(path: &Path) -> Result<()> {
+    open_read(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| storage())?;
     sync_dir(path.parent().ok_or_else(storage)?)
 }

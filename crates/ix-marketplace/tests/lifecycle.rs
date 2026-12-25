@@ -15,12 +15,13 @@ use std::sync::Barrier;
 
 use ix_marketplace::InstallScope;
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, CommitPhase, FailurePoint, LifecycleCode, LifecycleControl, Uninterrupted,
+    ArtifactAccess, CommitPhase, FailurePoint, LifecycleCode, LifecycleControl, ReceiptAction,
+    Uninterrupted,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
 
-use fixture::{Fault, Fixture, Manifest, Package, add};
+use fixture::{Fault, Fixture, Manifest, Package, add, receipt_action};
 
 #[test]
 #[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
@@ -145,14 +146,7 @@ fn exact_approval_upgrade_rollback_and_removal() {
     let retry = add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
     assert_eq!(retry.phase, CommitPhase::Unchanged);
     assert_eq!(retry.generation, upgraded.generation);
-    let backed = installer
-        .rollback(
-            &installer.scope_plan().unwrap(),
-            &initial.receipts,
-            |_, _| true,
-            &Uninterrupted,
-        )
-        .unwrap();
+    let backed = receipt_action(&installer, ReceiptAction::Rollback, &initial.receipts).unwrap();
     assert_eq!(backed.phase, CommitPhase::Active);
     assert_ne!(
         installer
@@ -164,22 +158,8 @@ fn exact_approval_upgrade_rollback_and_removal() {
             .activation,
         bound.activation
     );
-    let removed = installer
-        .uninstall(
-            &installer.scope_plan().unwrap(),
-            &upgraded.receipts,
-            |_, _| true,
-            &Uninterrupted,
-        )
-        .unwrap();
-    let absent = installer
-        .uninstall(
-            &installer.scope_plan().unwrap(),
-            &upgraded.receipts,
-            |_, _| true,
-            &Uninterrupted,
-        )
-        .unwrap();
+    let removed = receipt_action(&installer, ReceiptAction::Uninstall, &upgraded.receipts).unwrap();
+    let absent = receipt_action(&installer, ReceiptAction::Uninstall, &upgraded.receipts).unwrap();
     assert_eq!(absent.phase, CommitPhase::Unchanged);
     assert_eq!(removed.generation, absent.generation);
 }
@@ -386,13 +366,7 @@ fn release_constraints_include_ordinary_edges_and_member_only_edges() {
         .receipt;
     assert_eq!(&retained.receipts, &[id]);
     assert_eq!(
-        installer
-            .uninstall(
-                &installer.scope_plan().unwrap(),
-                &[id],
-                |_, _| true,
-                &Uninterrupted
-            )
+        receipt_action(&installer, ReceiptAction::Uninstall, &[id])
             .unwrap_err()
             .code(),
         LifecycleCode::DependencyInUse
@@ -442,13 +416,7 @@ fn local_links_capture_bytes_and_track_provenance_independently() {
     assert_ne!(first.receipts, second.receipts);
     fixture.trust.revoke(&one);
     assert_eq!(
-        installer
-            .rollback(
-                &installer.scope_plan().unwrap(),
-                &first.receipts,
-                |_, _| true,
-                &Uninterrupted
-            )
+        receipt_action(&installer, ReceiptAction::Rollback, &first.receipts)
             .unwrap_err()
             .code(),
         LifecycleCode::TrustDenied
@@ -533,14 +501,7 @@ fn reclamation_preserves_staging_and_live_objects() {
         .unwrap()
         .start(|artifact| Ok(artifact.content().to_owned()))
         .unwrap();
-    installer
-        .uninstall(
-            &installer.scope_plan().unwrap(),
-            &result.receipts,
-            |_, _| true,
-            &Uninterrupted,
-        )
-        .unwrap();
+    receipt_action(&installer, ReceiptAction::Uninstall, &result.receipts).unwrap();
     fixture.installer().reclaim().unwrap();
     assert!(pinned.join("payload.txt").is_file());
     drop(pin);
@@ -613,12 +574,13 @@ fn repair_child() {
     let scope = InstallScope::user(std::path::Path::new(&root)).unwrap();
     let artifacts = ix_marketplace::lifecycle::LocalArtifacts::new(&[]);
     let trust = fixture::Trust::default();
+    let admission = fixture::FixtureAdmission::default();
     let reservations = std::collections::BTreeSet::new();
     let installer = ix_marketplace::lifecycle::Installer::new(
         scope,
         &artifacts,
         &trust,
-        Some(&fixture::FixtureAdmission),
+        Some(&admission),
         &reservations,
         ix_marketplace::lifecycle::ArtifactLimits::default(),
     )

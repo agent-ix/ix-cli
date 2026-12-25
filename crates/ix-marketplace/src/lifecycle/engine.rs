@@ -43,7 +43,71 @@ impl ScopePlan {
     pub const fn generation(&self) -> GenerationId {
         self.generation
     }
+
+    /// Binds exact receipt IDs and action to this generation for approval.
+    #[must_use]
+    pub fn receipts(&self, action: ReceiptAction, ids: &[ReceiptId]) -> ReceiptPlan {
+        let mut ids = ids.to_owned();
+        ids.sort_unstable();
+        ids.dedup();
+        ReceiptPlan {
+            scope: self.clone(),
+            action,
+            ids,
+        }
+    }
 }
+
+/// Lifecycle action requested against previously retained receipts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiptAction {
+    /// Explicitly reactivate the selected receipts.
+    Rollback,
+    /// Remove the selected receipts.
+    Uninstall,
+}
+
+/// Exact receipt operation presented to the host's approval provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReceiptPlan {
+    scope: ScopePlan,
+    action: ReceiptAction,
+    ids: Vec<ReceiptId>,
+}
+
+impl ReceiptPlan {
+    /// Returns the approved scope and expected predecessor.
+    #[must_use]
+    pub fn scope(&self) -> &ScopePlan {
+        &self.scope
+    }
+
+    /// Returns the exact requested action.
+    #[must_use]
+    pub fn action(&self) -> ReceiptAction {
+        self.action
+    }
+
+    /// Returns the canonical exact receipt selection.
+    #[must_use]
+    pub fn ids(&self) -> &[ReceiptId] {
+        &self.ids
+    }
+
+    /// Records the operator's decision after presentation by the host.
+    ///
+    /// # Errors
+    /// Returns `approval_required` when selection is empty or approval is declined.
+    pub fn authorize(&self, approve: impl FnOnce(&Self) -> bool) -> Result<ReceiptApproval> {
+        if self.ids.is_empty() || !approve(self) {
+            return Err(approval_required());
+        }
+        Ok(ReceiptApproval(self.clone()))
+    }
+}
+
+/// Approval bound to one retained-receipt action, scope, generation and selection.
+pub struct ReceiptApproval(ReceiptPlan);
 
 /// Exact install or link selection presented to the host's approval provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -332,7 +396,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             trust.authorization(self.request(item.node.identity(), item.origin))?;
         }
         cancellation(control)?;
-        self.store.enroll::<A::Manifest>()?;
+        self.store.enroll(control)?;
         let installation = self.install_receipts(
             &mut snapshot,
             &prepared,
@@ -374,16 +438,25 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
     }
 
-    fn snapshot(&self, gate: bool) -> Result<Snapshot<A::Manifest>> {
+    fn snapshot(&self, gate: bool) -> Result<Snapshot> {
         let snapshot = self.store.snapshot(gate)?;
         validate_snapshot(&snapshot, self.store.scope())?;
+        if self.admission.is_some() {
+            for receipt in &snapshot.receipts {
+                self.stored_manifest(receipt)?;
+            }
+        }
         Ok(snapshot)
+    }
+
+    fn stored_manifest(&self, receipt: &Receipt) -> Result<A::Manifest> {
+        serde_json::from_str(receipt.manifest.get()).map_err(|_| invalid())
     }
 
     fn install_retry(
         &self,
         plan: &InstallPlan,
-        snapshot: &Snapshot<A::Manifest>,
+        snapshot: &Snapshot,
         link: Option<&ModuleId>,
         trust: &dyn AuthorityRead,
     ) -> Result<Option<Publication>> {
@@ -487,10 +560,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             if !canonicalize_contributions(&mut admitted.contributions)
                 || admitted.contributions != node.contributions()
             {
-                return Err(LifecycleError::new(
-                    LifecycleCode::AdmissionRejected,
-                    "Admitted contributions differ from the exact lock.",
-                ));
+                return Err(admission_mismatch());
             }
             prepared.push(Prepared {
                 node,
@@ -510,7 +580,11 @@ impl<'a, A: Admission> Installer<'a, A> {
         }) else {
             return Ok(None);
         };
-        let (guard, path) = self.store.pin(&receipt.seal, self.limits)?;
+        let (guard, path) = match self.store.pin(&receipt.seal, self.limits) {
+            Ok(pinned) => pinned,
+            Err(error) if error.code() == LifecycleCode::ArtifactMismatch => return Ok(None),
+            Err(error) => return Err(error),
+        };
         Ok(Some(Sealed::Retained {
             pin: ArtifactPin {
                 _guard: guard,
@@ -522,7 +596,7 @@ impl<'a, A: Admission> Installer<'a, A> {
 
     fn install_receipts(
         &self,
-        snapshot: &mut Snapshot<A::Manifest>,
+        snapshot: &mut Snapshot,
         prepared: &[Prepared<'_, A::Manifest>],
         lock: &ResolutionLock,
         trust: &dyn AuthorityRead,
@@ -551,6 +625,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                         dependencies,
                         &lock,
                         trust,
+                        control,
                     )?;
                     selected.insert(item.node.identity().module.clone(), id);
                 } else {
@@ -584,32 +659,34 @@ impl<'a, A: Admission> Installer<'a, A> {
 
     fn select_receipt(
         &self,
-        snapshot: &mut Snapshot<A::Manifest>,
+        snapshot: &mut Snapshot,
         predecessor: GenerationId,
         item: &Prepared<'_, A::Manifest>,
         dependencies: Vec<(ModuleId, ReceiptId)>,
         lock: &RawValue,
         trust: &dyn AuthorityRead,
+        control: &dyn LifecycleControl,
     ) -> Result<ReceiptId> {
+        if let Some(stage) = item.stage.private_stage() {
+            self.store.promote(stage, self.limits, control)?;
+        } else {
+            self.store.verify(item.stage.seal(), self.limits)?;
+            self.store.confirm_content(item.stage.seal(), control)?;
+        }
         if let Some(receipt) = snapshot.receipts.iter().find(|receipt| {
             receipt.artifact == *item.node.identity()
                 && receipt.origin == *item.origin
                 && receipt.dependencies == dependencies
                 && &receipt.seal == item.stage.seal()
-                && receipt.manifest == item.manifest
+                && serde_json::from_str::<A::Manifest>(receipt.manifest.get())
+                    .is_ok_and(|manifest| manifest == item.manifest)
         }) {
-            self.store.verify(&receipt.seal, self.limits)?;
             return Ok(receipt.id);
         }
         if snapshot.id == predecessor {
             snapshot.id = self.store.allocate(snapshot.id)?;
         }
         let verification = trust.authorization(self.request(item.node.identity(), item.origin))?;
-        if let Some(stage) = item.stage.private_stage() {
-            self.store.promote(stage, self.limits)?;
-        } else {
-            self.store.verify(item.stage.seal(), self.limits)?;
-        }
         let id = ReceiptId {
             scope: scope_key(self.store.scope())?,
             generation: snapshot.id,
@@ -621,7 +698,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             origin: item.origin.clone(),
             verification,
             seal: item.stage.seal().clone(),
-            manifest: item.manifest.clone(),
+            manifest: serde_json::value::to_raw_value(&item.manifest).map_err(|_| invalid())?,
             lock: lock.to_owned(),
             dependencies,
         });
@@ -630,7 +707,7 @@ impl<'a, A: Admission> Installer<'a, A> {
 
     fn activate(
         &self,
-        mut snapshot: Snapshot<A::Manifest>,
+        mut snapshot: Snapshot,
         ids: &[ReceiptId],
         authority: &dyn AuthorityRead,
         force: bool,
@@ -665,6 +742,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             });
         }
         if proposed.is_empty() {
+            self.check_selected_trust(&snapshot, ids, authority)?;
             return Ok(Publication {
                 generation: predecessor,
                 phase: CommitPhase::Unchanged,
@@ -686,6 +764,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         snapshot.id = id;
         validate_active(&snapshot, scope_key(self.store.scope())?)
             .map_err(|_| activation_rejected())?;
+        self.check_selected_trust(&snapshot, ids, authority)?;
         self.check_registries(&snapshot)?;
         self.store.commit(
             predecessor,
@@ -700,14 +779,14 @@ impl<'a, A: Admission> Installer<'a, A> {
     }
 
     #[implements("FR-062-AC-8")]
-    fn check_registries(&self, snapshot: &Snapshot<A::Manifest>) -> Result<()> {
+    fn check_registries(&self, snapshot: &Snapshot) -> Result<()> {
         let own = route_owners(snapshot, self.store.scope())?;
         if own.iter().any(|root| self.reservations.contains(root)) {
             return Err(activation_rejected());
         }
         for store in self.store.related()? {
             let gate = store.read_guard()?;
-            let related: Snapshot<A::Manifest> = store.snapshot(gate.is_some())?;
+            let related: Snapshot = store.snapshot(gate.is_some())?;
             validate_snapshot(&related, store.scope())?;
             if route_owners(&related, store.scope())?
                 .iter()
@@ -726,12 +805,11 @@ impl<'a, A: Admission> Installer<'a, A> {
     #[implements("FR-062-AC-4", "FR-062-AC-5", "FR-062-AC-9")]
     pub fn rollback(
         &self,
-        plan: &ScopePlan,
-        ids: &[ReceiptId],
-        authorize: impl FnOnce(&ScopePlan, &[ReceiptId]) -> bool,
+        plan: &ReceiptPlan,
+        approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.selected(plan, ids, authorize)?;
+        let ids = self.selected(plan, approval, ReceiptAction::Rollback)?;
         let adapter = self.require_admission()?;
         let trust = self.authority.read()?;
         self.store.initialize()?;
@@ -741,7 +819,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             let gate = self.store.read_guard()?;
             self.snapshot(gate.is_some())?
         };
-        stale(snapshot.id, plan)?;
+        stale(snapshot.id, &plan.scope)?;
         let mut closure = BTreeSet::new();
         for id in ids {
             closure.extend(receipt_closure(&snapshot, *id)?);
@@ -758,7 +836,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             })
             .collect::<Result<_>>()?;
         for (receipt, content) in verified {
-            adapter.admit(
+            let mut admitted = adapter.admit(
                 AdmissionContext {
                     scope: self.store.scope(),
                     reserved_roots: self.reservations,
@@ -766,6 +844,19 @@ impl<'a, A: Admission> Installer<'a, A> {
                 &receipt.artifact,
                 &content,
             )?;
+            let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
+                .map_err(|_| invalid())?;
+            let node = lock
+                .artifacts()
+                .iter()
+                .find(|node| node.identity() == &receipt.artifact)
+                .ok_or_else(invalid)?;
+            if admitted.manifest != self.stored_manifest(receipt)?
+                || !canonicalize_contributions(&mut admitted.contributions)
+                || admitted.contributions != node.contributions()
+            {
+                return Err(admission_mismatch());
+            }
         }
         self.activate(snapshot, ids, trust.as_ref(), true, control)
     }
@@ -777,17 +868,16 @@ impl<'a, A: Admission> Installer<'a, A> {
     #[implements("FR-062-AC-6", "FR-115-AC-4")]
     pub fn uninstall(
         &self,
-        plan: &ScopePlan,
-        ids: &[ReceiptId],
-        authorize: impl FnOnce(&ScopePlan, &[ReceiptId]) -> bool,
+        plan: &ReceiptPlan,
+        approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.selected(plan, ids, authorize)?;
+        let ids = self.selected(plan, approval, ReceiptAction::Uninstall)?;
         let visible = {
             let gate = self.store.read_guard()?;
             self.snapshot(gate.is_some())?
         };
-        stale(visible.id, plan)?;
+        stale(visible.id, &plan.scope)?;
         if !visible
             .receipts
             .iter()
@@ -806,7 +896,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             let gate = self.store.read_guard()?;
             self.snapshot(gate.is_some())?
         };
-        stale(snapshot.id, plan)?;
+        stale(snapshot.id, &plan.scope)?;
         if snapshot.receipts.iter().any(|receipt| {
             !ids.contains(&receipt.id)
                 && receipt
@@ -846,16 +936,16 @@ impl<'a, A: Admission> Installer<'a, A> {
         )
     }
 
-    fn selected(
+    fn selected<'b>(
         &self,
-        plan: &ScopePlan,
-        ids: &[ReceiptId],
-        authorize: impl FnOnce(&ScopePlan, &[ReceiptId]) -> bool,
-    ) -> Result<()> {
-        if plan.scope != *self.store.scope() || ids.is_empty() || !authorize(plan, ids) {
+        plan: &'b ReceiptPlan,
+        approval: &ReceiptApproval,
+        action: ReceiptAction,
+    ) -> Result<&'b [ReceiptId]> {
+        if plan.scope.scope != *self.store.scope() || plan.action != action || &approval.0 != plan {
             return Err(approval_required());
         }
-        Ok(())
+        Ok(&plan.ids)
     }
 
     /// Repairs only the existing authoritative generation and pending publication.
@@ -864,10 +954,9 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed reference, retirement or storage failure.
     #[implements("FR-063-AC-8")]
     pub fn repair(&self, control: &dyn LifecycleControl) -> Result<Publication> {
-        self.store
-            .repair(control, |snapshot: &Snapshot<A::Manifest>| {
-                validate_snapshot(snapshot, self.store.scope())
-            })
+        self.store.repair(control, |snapshot: &Snapshot| {
+            validate_snapshot(snapshot, self.store.scope())
+        })
     }
 
     /// Reclaims unreachable content and abandoned staging under publication guards.
@@ -875,7 +964,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// # Errors
     /// Refuses to reclaim shared content if any enrolled scope cannot be read safely.
     pub fn reclaim(&self) -> Result<()> {
-        self.store.reclaim(validate_snapshot::<A::Manifest>)
+        self.store.reclaim(validate_snapshot)
     }
 
     /// Lists retained receipts from one committed generation without repair or remote I/O.
@@ -1079,7 +1168,7 @@ impl<'a, A: Admission> Installer<'a, A> {
 
     fn activation_trust(
         &self,
-        snapshot: &Snapshot<A::Manifest>,
+        snapshot: &Snapshot,
         id: ReceiptId,
         authority: &dyn AuthorityRead,
     ) -> Result<Vec<(ReceiptId, TrustId)>> {
@@ -1097,26 +1186,62 @@ impl<'a, A: Admission> Installer<'a, A> {
 
     fn check_activation(
         &self,
-        snapshot: &Snapshot<A::Manifest>,
+        snapshot: &Snapshot,
         activation: &Activation,
         authority: &dyn AuthorityRead,
     ) -> Result<()> {
-        if self.activation_trust(snapshot, activation.receipt, authority)? != activation.trust {
-            return Err(LifecycleError::new(
-                LifecycleCode::TrustDenied,
-                "The activation's original trust authorization is no longer current.",
-            ));
-        }
+        self.check_selected_trust(snapshot, &[activation.receipt], authority)?;
         for (id, _) in &activation.trust {
             let receipt = snapshot.receipt(*id).ok_or_else(invalid)?;
             self.store.verify(&receipt.seal, self.limits)?;
         }
         Ok(())
     }
+
+    #[implements("FR-064-AC-7")]
+    fn check_selected_trust(
+        &self,
+        snapshot: &Snapshot,
+        ids: &[ReceiptId],
+        authority: &dyn AuthorityRead,
+    ) -> Result<()> {
+        let mut required = BTreeSet::new();
+        for id in ids {
+            required.extend(receipt_closure(snapshot, *id)?);
+        }
+        let current: BTreeMap<_, _> = required
+            .iter()
+            .map(|id| {
+                let receipt = snapshot.receipt(*id).ok_or_else(invalid)?;
+                Ok((
+                    *id,
+                    authority.authorization(self.request(&receipt.artifact, &receipt.origin))?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        for id in required {
+            let selected = snapshot
+                .active
+                .iter()
+                .find(|activation| activation.receipt == id)
+                .ok_or_else(activation_rejected)?;
+            if selected
+                .trust
+                .iter()
+                .any(|(dependency, trust)| current.get(dependency) != Some(trust))
+            {
+                return Err(LifecycleError::new(
+                    LifecycleCode::TrustDenied,
+                    "The selected activation or a pinned dependency requires explicit reactivation under current trust.",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
-fn declares<M>(
-    receipt: &Receipt<M>,
+fn declares(
+    receipt: &Receipt,
     scope: &InstallScope,
     contribution: &ContributionKey,
 ) -> Result<bool> {
@@ -1264,6 +1389,13 @@ fn activation_rejected() -> LifecycleError {
     )
 }
 
+fn admission_mismatch() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::AdmissionRejected,
+        "Admitted declarations differ from the exact lock or retained manifest.",
+    )
+}
+
 fn stale(current: GenerationId, plan: &ScopePlan) -> Result<()> {
     if current == plan.generation {
         Ok(())
@@ -1286,7 +1418,7 @@ fn cancellation(control: &dyn LifecycleControl) -> Result<()> {
     }
 }
 
-fn receipt_closure<M>(snapshot: &Snapshot<M>, root: ReceiptId) -> Result<BTreeSet<ReceiptId>> {
+fn receipt_closure(snapshot: &Snapshot, root: ReceiptId) -> Result<BTreeSet<ReceiptId>> {
     let mut closure = BTreeSet::new();
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
@@ -1298,7 +1430,7 @@ fn receipt_closure<M>(snapshot: &Snapshot<M>, root: ReceiptId) -> Result<BTreeSe
     Ok(closure)
 }
 
-fn validate_active<M>(snapshot: &Snapshot<M>, key: [u8; 32]) -> Result<()> {
+fn validate_active(snapshot: &Snapshot, key: [u8; 32]) -> Result<()> {
     let mut modules = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let selected: BTreeSet<_> = snapshot.active.iter().map(|item| item.receipt).collect();
@@ -1322,7 +1454,7 @@ fn validate_active<M>(snapshot: &Snapshot<M>, key: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
-fn validate_snapshot<M>(snapshot: &Snapshot<M>, scope: &InstallScope) -> Result<()> {
+fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Result<()> {
     let key = scope_key(scope)?;
     let mut ids = BTreeSet::new();
     for receipt in &snapshot.receipts {
@@ -1360,10 +1492,7 @@ fn validate_snapshot<M>(snapshot: &Snapshot<M>, scope: &InstallScope) -> Result<
     validate_active(snapshot, key)
 }
 
-fn route_owners<M>(
-    snapshot: &Snapshot<M>,
-    scope: &InstallScope,
-) -> Result<BTreeSet<ContributionName>> {
+fn route_owners(snapshot: &Snapshot, scope: &InstallScope) -> Result<BTreeSet<ContributionName>> {
     let mut result = BTreeSet::new();
     for activation in &snapshot.active {
         let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;

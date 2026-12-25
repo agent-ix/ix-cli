@@ -376,6 +376,12 @@ pub struct Publication {
 pub enum FailurePoint {
     /// An inert candidate is protected in private staging.
     Staged,
+    /// Genesis reference is visible and its parent has yet to be synced.
+    GenesisReferenceSync,
+    /// Scope enrollment is visible and its parent has yet to be synced.
+    EnrollmentSync,
+    /// Verified content is visible and its parent has yet to be synced.
+    ContentSync,
     /// The complete proposed generation is durable and no intent has been written.
     Prepared,
     /// A reference is visible and its directory has yet to be synced.
@@ -413,13 +419,13 @@ impl LifecycleControl for Uninterrupted {}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Receipt<M> {
+pub(super) struct Receipt {
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,
     pub(super) origin: ArtifactOrigin,
     pub(super) verification: TrustId,
     pub(super) seal: ArtifactDigest,
-    pub(super) manifest: M,
+    pub(super) manifest: Box<serde_json::value::RawValue>,
     pub(super) lock: Box<serde_json::value::RawValue>,
     pub(super) dependencies: Vec<(ModuleId, ReceiptId)>,
 }

@@ -3,20 +3,23 @@
 
 //! Inert synthetic manifests and operator authority for lifecycle integration tests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 
 use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, FailurePoint, Installer,
-    LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, Publication, TrustId,
+    LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, Publication, ReceiptAction,
+    ReceiptId, TrustId, Uninterrupted,
 };
 use ix_marketplace::{
-    ArtifactDigest, ArtifactIdentity, CatalogRelease, CatalogSource, ContributionDeclaration,
-    ContributionName, InstallScope, ResolutionLock,
+    ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogRelease, CatalogSource,
+    ContributionDeclaration, ContributionName, InstallScope, Marketplace, ModuleName,
+    ModuleRequest, NativeFetcher, ResolutionLock, ResolutionRequest, SearchMode, TargetPlatform,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,7 +62,7 @@ impl Fixture {
                 scope,
             },
             trust: Trust::default(),
-            admission: FixtureAdmission,
+            admission: FixtureAdmission::default(),
             reservations: BTreeSet::new(),
         }
     }
@@ -134,12 +137,37 @@ impl Fixture {
 
 #[derive(Clone)]
 pub(super) struct Catalog {
-    index: PathBuf,
+    pub(super) index: PathBuf,
     source: CatalogSource,
     pub(super) scope: InstallScope,
 }
 
 impl Catalog {
+    pub(super) fn resolve(&self, root: &str) -> ResolutionLock {
+        let cache = CatalogCache::new(self.index.with_extension("cache"));
+        let fetcher = NativeFetcher::new();
+        let marketplace = Marketplace::try_new([self.source.clone()], cache, fetcher).unwrap();
+        let selector = ModuleRequest {
+            name: ModuleName::try_new(root).unwrap(),
+            publisher: Some(self.source.publisher().clone()),
+            version: "*".parse().unwrap(),
+            source: Some(self.source.id().clone()),
+        };
+        marketplace
+            .resolve(
+                ResolutionRequest {
+                    scope: &self.scope,
+                    platform: &TargetPlatform::try_new("linux/x86_64").unwrap(),
+                    roots: &[selector],
+                    pins: &[],
+                },
+                SearchMode::Refresh,
+                1,
+            )
+            .unwrap()
+            .into_lock()
+    }
+
     pub(super) fn for_scope(&self, scope: InstallScope) -> Self {
         Self {
             scope,
@@ -278,7 +306,17 @@ impl Manifest {
     }
 }
 
-pub(super) struct FixtureAdmission;
+#[derive(Default)]
+pub(super) struct FixtureAdmission(AtomicU8);
+
+impl FixtureAdmission {
+    pub(super) fn change_projection(&self) {
+        self.0.store(1, Ordering::Relaxed);
+    }
+    pub(super) fn incompatible(&self) {
+        self.0.store(2, Ordering::Relaxed);
+    }
+}
 
 impl Admission for FixtureAdmission {
     type Manifest = Manifest;
@@ -291,19 +329,47 @@ impl Admission for FixtureAdmission {
     ) -> Result<Admitted<Self::Manifest>, LifecycleError> {
         let bytes = fs::read(seal.join("manifest.json")).unwrap();
         let manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
+        let contributions = match self.0.load(Ordering::Relaxed) {
+            1 => Manifest::command("changed").contributions,
+            2 => {
+                return Err(LifecycleError::new(
+                    LifecycleCode::IncompatibleCandidate,
+                    "Synthetic host incompatibility.",
+                ));
+            }
+            _ => manifest.contributions.clone(),
+        };
         Ok(Admitted {
-            contributions: manifest.contributions.clone(),
+            contributions,
             manifest,
         })
     }
 }
 
 #[derive(Default)]
-pub(super) struct Trust(RwLock<BTreeSet<PathBuf>>);
+pub(super) struct Trust(RwLock<TrustState>);
+
+#[derive(Default)]
+struct TrustState {
+    denied_directories: BTreeSet<PathBuf>,
+    catalog: BTreeMap<String, Option<TrustId>>,
+}
 
 impl Trust {
     pub(super) fn revoke(&self, directory: &Path) {
-        self.0.write().unwrap().insert(directory.to_path_buf());
+        self.0
+            .write()
+            .unwrap()
+            .denied_directories
+            .insert(directory.to_path_buf());
+    }
+
+    pub(super) fn authorize_module(&self, module: &str, authorization: Option<TrustId>) {
+        self.0
+            .write()
+            .unwrap()
+            .catalog
+            .insert(module.to_owned(), authorization);
     }
 }
 
@@ -313,15 +379,26 @@ impl Authority for Trust {
     }
 }
 
-struct TrustRead<'a>(RwLockReadGuard<'a, BTreeSet<PathBuf>>);
+struct TrustRead<'a>(RwLockReadGuard<'a, TrustState>);
 
 impl AuthorityRead for TrustRead<'_> {
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId, LifecycleError> {
         match request.origin {
-            ArtifactOrigin::Catalog => Ok(TrustId(1)),
-            ArtifactOrigin::Link { directory } if self.0.contains(directory) => Err(
-                LifecycleError::new(LifecycleCode::TrustDenied, "Synthetic trust was revoked."),
-            ),
+            ArtifactOrigin::Catalog => self
+                .0
+                .catalog
+                .get(request.identity.module.name.as_str())
+                .copied()
+                .unwrap_or(Some(TrustId(1)))
+                .ok_or_else(|| {
+                    LifecycleError::new(LifecycleCode::TrustDenied, "Synthetic trust was revoked.")
+                }),
+            ArtifactOrigin::Link { directory } if self.0.denied_directories.contains(directory) => {
+                Err(LifecycleError::new(
+                    LifecycleCode::TrustDenied,
+                    "Synthetic trust was revoked.",
+                ))
+            }
             ArtifactOrigin::Link { directory } => {
                 Ok(TrustId(if directory.ends_with("one") { 2 } else { 3 }))
             }
@@ -371,4 +448,17 @@ fn archive(manifest: &Manifest, symlink: bool) -> Vec<u8> {
         tar.append_link(&mut header, "link", "../outside").unwrap();
     }
     tar.into_inner().unwrap()
+}
+
+pub(super) fn receipt_action(
+    installer: &Installer<'_, FixtureAdmission>,
+    action: ReceiptAction,
+    ids: &[ReceiptId],
+) -> Result<Publication, LifecycleError> {
+    let plan = installer.scope_plan()?.receipts(action, ids);
+    let approval = plan.authorize(|_| true)?;
+    match action {
+        ReceiptAction::Rollback => installer.rollback(&plan, &approval, &Uninterrupted),
+        ReceiptAction::Uninstall => installer.uninstall(&plan, &approval, &Uninterrupted),
+    }
 }
