@@ -59,8 +59,7 @@ record stays on your computer. See [docs/telemetry.md](docs/telemetry.md).
 cluster: admin seed, user invites, password resets, and the
 operator-scoped kubeconfig that backs every subsequent admin operation.
 
-See [`docs/auth.md`](docs/auth.md) for the full subcommand reference,
-the breaking change to `auth invite`, and the recovery cookbook.
+See [`docs/auth.md`](docs/auth.md) for the commands and for recovery.
 
 ### Operator privilege lifecycle
 
@@ -73,13 +72,9 @@ export KUBECONFIG=~/.kube/ix-local.yaml
 ```
 
 This binds your shell to the `system:serviceaccount:system:ix-cli-admin`
-ServiceAccount provisioned by identity FR-034. Every subsequent
-`ix local auth *` operation runs under that narrow grant
-(`pods/exec` on `auth/identity-*`, nothing else). Cluster-admin only
-reappears for Helm upgrade or break-glass recovery.
+ServiceAccount. User, invitation and tenant commands run under that narrow
+grant. `kubeconfig issue`, `reset-admin` and `config` still need the
+cluster-admin kubeconfig.
 
-Full lifecycle, two trust zones, and recovery matrix:
-[`docs/auth.md`](docs/auth.md) and the canonical
-[`auth/docs/operator-lifecycle.md`](../auth/docs/operator-lifecycle.md).
 Normative reference: `auth/spec/functional/FR-008-bootstrap-invite-process.md`
 §Operator Privilege Lifecycle.
