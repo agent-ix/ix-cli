@@ -31,11 +31,11 @@ are planned in AGE-2379.
 | `agent-ix/board` | Session | `HERDR_SERVER`, `HERDR_SOCKET_PATH`, and every variable of `agent-ix/relay` |
 | `agent-ix/board` | Proxy | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms |
 | `agent-ix/relay` | Session and relay | `HERDR_ENV`, `HERDR_PANE_ID`, `IX_RELAY_*`, `AGENT_MSG_ROLE`, `CODEX_HOME`, `CODEX_THREAD_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`, `DBUS_SESSION_BUS_ADDRESS` |
-| `agent-ix/quire` | Module and schema roots | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH` |
-| `agent-ix/quire` | Module roots of `quoin`, which `quire` starts to install the default modules | `QUOIN_MODULE_PATHS`, `QUOIN_SEMANTIC_ROOT` |
-| `agent-ix/quire` | Self-test programs | `QUIRE_SELFTEST_CACHE_DIR` |
+| `agent-ix/quire` | Module and schema roots, self-test programs | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUIRE_SELFTEST_CACHE_DIR` |
+| `agent-ix/quire` | `quire validate` can start `quoin` | Every variable of `agent-ix/quoin` |
 | `agent-ix/quoin` | Module and schema roots | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUOIN_MODULE_PATHS`, `QUOIN_SEMANTIC_ROOT` |
 | `agent-ix/quoin` | Settings and programs | `QUOIN_ORG`, `QUIRE_DRIVER_BIN`, `FILAMENT_ANALYZE_BIN`, `QUOIN_SELFTEST_CACHE_DIR`, `VISUAL`, `EDITOR` |
+| `agent-ix/quoin` | `git` and network | `SSH_AUTH_SOCK`, `GIT_*`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms |
 | `agent-ix/quoin` | Build facts that `quoin observe` records | `CI`, `GITHUB_ACTIONS`, `GITHUB_JOB`, `RUNNER_ARCH`, `RUNNER_OS`, `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER`, `CARGO_BUILD_RUSTDOC`, `CARGO_BUILD_RUSTDOCFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_PROFILE_DEV_DEBUG`, `CARGO_PROFILE_TEST_DEBUG`, `CARGO_TARGET_*`, `CLIPPY_CONF_DIR`, `RUSTC`, `RUSTC_BOOTSTRAP`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_WRAPPER`, `RUSTDOC`, `RUSTDOCFLAGS`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `RUST_TEST_NOCAPTURE` |
 
 A name that ends in `*` matches by prefix. `ix-board` reads the relay settings
@@ -47,8 +47,9 @@ A module receives its list when it has the listed identity and comes from the
 The same identity from another source receives none of it, because an operator
 can register a source under any publisher name.
 
-The lists of `agent-ix/quire` and `agent-ix/quoin` hold no credential. The
-programs that they start, such as `gh`, use their own stored login.
+The build facts are listed by name, because a `CARGO_*` prefix would also pass
+registry tokens. Token variables such as `GITHUB_TOKEN` are not in the lists of
+`agent-ix/quire` and `agent-ix/quoin`: `gh` uses its own stored login.
 
 The list belongs to the host's assignment. A manifest cannot extend it. The
 list of a private module comes with its assignment under

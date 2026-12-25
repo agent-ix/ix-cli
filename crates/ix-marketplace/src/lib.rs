@@ -39,7 +39,7 @@ pub use fetch::{
 };
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
-pub use official::{OFFICIAL_INDEX_URL, OFFICIAL_PUBLISHER, OFFICIAL_SOURCE_ID};
+pub use official::{ModuleOrigin, OFFICIAL_INDEX_URL, OFFICIAL_PUBLISHER, OFFICIAL_SOURCE_ID};
 pub use projection::manifest_contributions;
 pub use registry::CatalogSources;
 pub use release::{

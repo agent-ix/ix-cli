@@ -12,11 +12,11 @@ use std::rc::Rc;
 use std::thread;
 
 use ix_marketplace::{
-    CatalogCache, CatalogEntry, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex,
-    CatalogSource, CatalogSourceId, CatalogSources, ContributionKind, GitRevision, HttpsEndpoint,
-    INDEX_FILENAME, LocalCatalogPath, MAX_INDEX_BYTES, Marketplace, MetadataOrigin, ModuleName,
-    NativeFetcher, PublisherId, SearchMode, SearchReport, SearchRequest, SourceLocation,
-    write_index,
+    ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogEntry, CatalogError, CatalogErrorCode,
+    CatalogFetcher, CatalogIndex, CatalogSource, CatalogSourceId, CatalogSources, ContributionKind,
+    GitRevision, HttpsEndpoint, INDEX_FILENAME, LocalCatalogPath, MAX_INDEX_BYTES, Marketplace,
+    MetadataOrigin, ModuleId, ModuleName, ModuleOrigin, NativeFetcher, PublisherId, SearchMode,
+    SearchReport, SearchRequest, SourceLocation, TargetPlatform, write_index,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -954,4 +954,49 @@ fn a_source_list_carries_publishers_reviews_and_withdrawals_into_the_index() {
             CatalogErrorCode::IndexInvalid
         );
     }
+}
+
+#[trace("FR-201-AC-2", "FR-186-AC-1")]
+#[test]
+fn only_the_distribution_supplies_a_first_party_module() {
+    let origin = |source: &str, module_publisher: &str| {
+        ArtifactIdentity {
+            source: id(source),
+            module: ModuleId::try_new(module_publisher, "quire").unwrap(),
+            version: "1.0.0".parse().unwrap(),
+            platform: TargetPlatform::try_new("linux/x86_64").unwrap(),
+            digest: ArtifactDigest::try_new(&format!("sha256:{}", "a".repeat(64))).unwrap(),
+        }
+        .origin()
+    };
+    assert_eq!(origin("official", "agent-ix"), ModuleOrigin::FirstParty);
+    assert_eq!(origin("official", "beta"), ModuleOrigin::Community);
+    assert_eq!(origin("mirror", "agent-ix"), ModuleOrigin::Community);
+    assert_eq!(origin("local-link", "agent-ix"), ModuleOrigin::Linked);
+
+    // No operator source can take an ID that decides the origin, whatever its kind.
+    let root = tempdir().unwrap();
+    let sources = CatalogSources::new(root.path().join("sources"));
+    for name in ["official", "local-link"] {
+        for location in [
+            SourceLocation::Https {
+                endpoint: endpoint("https://operator.example.test/index.json"),
+            },
+            SourceLocation::Private {
+                endpoint: endpoint("https://operator.example.test/index.json"),
+                credential: None,
+            },
+            SourceLocation::Local {
+                path: LocalCatalogPath::try_new(&root.path().join("ix-index.json")).unwrap(),
+            },
+        ] {
+            let source = CatalogSource::new(id(name), publisher("agent-ix"), location);
+            assert_eq!(
+                sources.add(source).unwrap_err().code(),
+                CatalogErrorCode::SourceInvalid,
+                "{name}"
+            );
+        }
+    }
+    assert_eq!(sources.list().unwrap(), []);
 }

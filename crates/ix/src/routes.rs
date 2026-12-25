@@ -94,6 +94,10 @@ pub(crate) fn command() -> Command {
 
 fn modules() -> Command {
     leaf("modules", "List installed modules")
+        .after_help(
+            "These are the command modules of ix. The specification modules that Quoin and Quire \
+             read are managed by `quoin module`, or `ix quoin module`.",
+        )
         .args([
             flag("project").global(true),
             flag("json").global(true),

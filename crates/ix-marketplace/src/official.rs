@@ -6,16 +6,45 @@
 use ix_trace_rs::implements;
 
 use crate::{
-    CatalogError, CatalogSource, CatalogSourceId, HttpsEndpoint, PublisherId, SourceLocation,
+    ArtifactIdentity, CatalogError, CatalogSource, CatalogSourceId, HttpsEndpoint, PublisherId,
+    SourceLocation,
 };
 
 /// Source ID reserved for the official registration.
 pub const OFFICIAL_SOURCE_ID: &str = "official";
+/// Source ID recorded for linked content, which no catalog supplies.
+pub(crate) const LINK_SOURCE_ID: &str = "local-link";
 /// Publisher the official index must assert.
 pub const OFFICIAL_PUBLISHER: &str = "agent-ix";
 /// Location of the official index, generated into the public `agent-plugins` repository.
 pub const OFFICIAL_INDEX_URL: &str =
     "https://raw.githubusercontent.com/agent-ix/agent-plugins/HEAD/ix-index.json";
+
+/// Who vouches for a module (FR-202).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModuleOrigin {
+    /// An Agent IX module from a source that the distribution supplies.
+    FirstParty,
+    /// Content of a local directory that the operator selected.
+    Linked,
+    /// Every other module, including one that an operator source publishes as `agent-ix`.
+    Community,
+}
+
+impl ArtifactIdentity {
+    /// Returns who vouches for this artifact. The source decides, not the publisher alone.
+    #[must_use]
+    #[implements("FR-201-AC-2")]
+    pub fn origin(&self) -> ModuleOrigin {
+        match self.source.as_str() {
+            LINK_SOURCE_ID => ModuleOrigin::Linked,
+            OFFICIAL_SOURCE_ID if self.module.publisher() == OFFICIAL_PUBLISHER => {
+                ModuleOrigin::FirstParty
+            }
+            _ => ModuleOrigin::Community,
+        }
+    }
+}
 
 impl CatalogSource {
     /// Returns the registration the IX distribution supplies to discovery.

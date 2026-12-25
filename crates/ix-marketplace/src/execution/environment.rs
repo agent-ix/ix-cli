@@ -20,6 +20,7 @@ const INHERITED: &[&str] = &[
     "IX_THEME",
     "LANG",
     "LANGUAGE",
+    "LC_*",
     "TZ",
     "TMPDIR",
     "XDG_CONFIG_HOME",
@@ -55,7 +56,8 @@ const INHERITED: &[&str] = &[
 /// Select the variables a module child may see from the host's environment.
 ///
 /// `config_root` is the invocation's explicit root and replaces an inherited one.
-/// `additional` names further variables that the host admits for the selected route.
+/// `additional` names further variables that the host admits for the selected route. A name
+/// that ends in `*` matches by prefix.
 #[implements("FR-049-AC-9")]
 pub fn child_environment(
     host: impl IntoIterator<Item = (OsString, OsString)>,
@@ -64,23 +66,30 @@ pub fn child_environment(
 ) -> Vec<(OsString, OsString)> {
     host.into_iter()
         .filter(|(name, _)| {
-            (inherited(name) || additional.iter().any(|allowed| matches_name(name, allowed)))
+            INHERITED
+                .iter()
+                .chain(additional)
+                .any(|allowed| matches_name(name, allowed))
                 && !(config_root.is_some() && matches_name(name, CONFIG_ROOT))
         })
         .chain(config_root.map(|root| (CONFIG_ROOT.into(), root.to_owned())))
         .collect()
 }
 
-fn inherited(name: &OsStr) -> bool {
-    INHERITED.iter().any(|allowed| matches_name(name, allowed))
-        || name.to_str().is_some_and(|name| name.starts_with("LC_"))
-}
-
 fn matches_name(name: &OsStr, allowed: &str) -> bool {
-    if cfg!(windows) {
-        name.eq_ignore_ascii_case(allowed)
-    } else {
-        name == allowed
+    let equal = |name: &OsStr, allowed: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(allowed)
+        } else {
+            name == allowed
+        }
+    };
+    match allowed.strip_suffix('*') {
+        Some(prefix) => name
+            .to_str()
+            .and_then(|name| name.get(..prefix.len()))
+            .is_some_and(|start| equal(OsStr::new(start), prefix)),
+        None => equal(name, allowed),
     }
 }
 
@@ -92,7 +101,7 @@ mod tests {
 
     use super::child_environment;
 
-    #[trace("FR-049-AC-9")]
+    #[trace("FR-049-AC-9", "FR-201-AC-1")]
     #[test]
     fn allowlist_withholds_credentials_and_explicit_root_wins() {
         let host = [
@@ -118,6 +127,12 @@ mod tests {
         );
         let mut admitted = expected("/inherited");
         admitted.push(("PATH_EXTRA".into(), "sentinel".into()));
-        assert_eq!(child_environment(host, None, &["PATH_EXTRA"]), admitted);
+        for pattern in ["PATH_EXTRA", "PATH_*"] {
+            assert_eq!(child_environment(host.clone(), None, &[pattern]), admitted);
+        }
+        assert_eq!(
+            child_environment(host, None, &["PATH_EXTRA_*", "PATH_EXTR"]),
+            expected("/inherited")
+        );
     }
 }
