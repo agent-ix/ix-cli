@@ -29,8 +29,10 @@ for image tags and other legacy string fields without allowing field or
 argument injection. Use `<config-root>/values.d/<requested-name>.yaml` for site
 values and read every selected file before obtaining charts or running effects.
 Accept an absent file. Reject unreadable files and YAML that does not decode to
-a mapping. Perform Helm chart and schema validation using the final values
-before mutation.
+a mapping. A YAML input that IX decodes from a values file, a packaged chart or a
+rendered chart may expand, with every alias resolved, to at most 100,000 nodes and
+8 MiB of text. Refuse a larger one before building it. Perform Helm chart and
+schema validation using the final values before mutation.
 
 Choose the source app overlay from `values-<profile>.yaml`, `values-local.yaml`
 or `values.yaml`, in that order. For each source app child, project `global`

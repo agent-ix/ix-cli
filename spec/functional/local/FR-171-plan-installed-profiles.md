@@ -41,9 +41,14 @@ configuration or secret.
 IX resolves members under one observation of the scope. A member in the
 selected module uses the selected receipt. A member in another module uses the
 receipt that the dependency closure pins, never another installed version. A
-bundle includes the members of its profiles. A server that is named more than
-once is planned once. Members that are not servers are active after
-installation and have no deployment. A selection without a server is invalid.
+bundle includes the members of its profiles. A server is identified by its
+module and name. One that is named more than once is planned once. Two servers
+of different modules that share a name are a conflict, and the selection is
+refused before IX reads a values file or a chart. They would share one
+`values.d/<server>.yaml` and one release name.
+
+Members that are not servers are active after installation and have no
+deployment. A selection without a server is invalid.
 
 The [admitted definition](../modules/FR-170-module-deployment-definitions.md) of
 each member's artifact supplies its chart. A member without a chart makes the
@@ -66,6 +71,8 @@ refused as a conflict, because neither has precedence.
 
 Installing another version of a profile replaces only the contributed defaults.
 The operator's files are never copied, merged or rewritten.
+Contributed files stay within the
+[expansion limit of a values file](./FR-108-resolve-deployment-values.md).
 
 ### Authority and credentials
 
@@ -77,22 +84,29 @@ started. An inactive, replaced, removed or untrusted binding refuses the whole
 plan before any credential lookup or Helm mutation. A release that carries
 another kind of handoff is refused too.
 
-The plan holds credential references from the charts and no credential value.
-[Credential preflight](./FR-113-preflight-deployment-credentials.md) resolves
-them at apply through the selected provider. The `requires_config` and
-`requires_secrets` of a server belong to its executable, which a chart
-deployment does not start.
+Installation trusts a module's content. It grants the module's charts no host or
+cluster credential. A selected chart, or a chart bundled in it, that declares a
+managed Secret in `ix-local.secrets.yaml` is refused before Helm starts. One
+whose rendered objects name the managed `ghcr-creds` Secret is refused after the
+local render. Both refusals make the whole plan unavailable. IX offers no
+operator grant for these sources. A later grant must name the exact artifact,
+server, source and destination, as
+[credential preflight](./FR-113-preflight-deployment-credentials.md) requires.
+
+The `requires_config` and `requires_secrets` of a server belong to its
+executable, which a chart deployment does not start.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-171-AC-1 | Installing, listing, upgrading and uninstalling a module with a profile and a bundle records zero container runtime, kind, kubectl and Helm calls. Existing `values.d` files, configuration and secret files keep their exact bytes. | Test |
-| FR-171-AC-2 | A profile with members in its own and another module plans each server once, from the receipts pinned by the closure. A bundle that contains the profile and names one of its servers directly gives the same servers. An unknown name, a selection without a server and a member without a chart are refused with no Helm call. | Test |
-| FR-171-AC-3 | Distinct values in the chart, the profile defaults, the site file and a computed setting reach Helm in that order. A malformed site file of the last member is reported by path before any chart is opened. Defaults that are not a mapping, and two profiles with defaults for one server, are refused. | Test |
+| FR-171-AC-2 | A profile with members in its own and another module plans each server once, from the receipts pinned by the closure. A bundle that contains the profile and names one of its servers directly gives the same servers. An unknown name, a selection without a server, a member without a chart, and two servers of different modules with one name are refused with no Helm call. | Test |
+| FR-171-AC-3 | Distinct values in the chart, the profile defaults, the site file and a computed setting reach Helm in that order. A malformed site file of the last member is reported by path before any chart is opened. Defaults that are not a mapping, a small defaults file whose aliases expand past the limit, and two profiles with defaults for one server are refused. | Test |
 | FR-171-AC-4 | Tag filters select servers by chart annotations, and a filter that matches none is refused. `--namespace` and `--tag` apply to the selected servers. Combining a profile with a bundle, a service name or source mode is an invalid invocation. | Test |
 | FR-171-AC-5 | Authorization of a plan returns one lease for each distinct binding while its receipts are current. After the profile's module is replaced or uninstalled, or trust in a member's module is revoked, authorization returns a typed refusal and no lease. A project-scope plan is refused by a user-scope installer. | Test |
-| FR-171-AC-6 | Plan and diff previews of a profile with a declared chart credential make zero credential lookups and writes. The report contains no value from the defaults or the site file. | Test |
+| FR-171-AC-6 | Plan and diff previews of a profile make zero credential lookups and zero writes. The report contains no value from the defaults or the site file. | Test |
+| FR-171-AC-7 | A selected module chart that declares a credential from an environment name, a cluster Secret or a generator, itself or in a bundled chart, is refused with no Helm call and no credential lookup. One that renders a reference to `ghcr-creds` is refused after the render. The same module installs, and a filter that excludes the server plans the others. | Test |
 
 ## Dependencies
 
