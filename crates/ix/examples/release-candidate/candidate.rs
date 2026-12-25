@@ -26,6 +26,8 @@ pub(crate) enum Refusal {
     DigestMismatch(String),
     #[error("the previous binary reports the candidate's own revision {0}")]
     PreviousIsCandidate(String),
+    #[error("{0} is not a configuration directory")]
+    NoConfigRoot(String),
     #[error("{0} is not the candidate binary")]
     NotCandidate(String),
     #[error("{0} is not the previous binary that the candidate records")]
@@ -53,6 +55,7 @@ impl Refusal {
             Self::StagingExists(_) => "staging_exists",
             Self::DigestMismatch(_) => "digest_mismatch",
             Self::PreviousIsCandidate(_) => "previous_is_candidate",
+            Self::NoConfigRoot(_) => "no_config_root",
             Self::NotCandidate(_) => "not_candidate",
             Self::WrongPrevious(_) => "wrong_previous",
             Self::Incompatible { .. } => "incompatible_state",

@@ -33,6 +33,8 @@ const MODULES: [(&str, &str, &[&str]); 2] = [
     ),
     ("ix-flow-adapter", "agent-ix/flow", &["ix-flow-adapter"]),
 ];
+/// A setting that no release knows, so it stands for a newer format.
+const NEWER_FIELD: &str = "fieldFromANewerRelease";
 /// Longest wait for a confirmation prompt.
 const PROMPT_LIMIT: Duration = Duration::from_secs(30);
 
@@ -400,11 +402,12 @@ fn check_rollback(
         "the previous binary reads other state than the candidate committed".to_owned()
     })?;
 
-    // A field that the previous binary does not know stands for a newer format.
     let unreadable = sandbox.directory("unreadable")?;
     let config = unreadable.join("config.yaml");
-    let bytes = b"fieldFromANewerRelease: 1\n";
-    fs::write(&config, bytes).map_err(Refusal::io(&config))?;
+    let bytes = format!("{NEWER_FIELD}: 1\n");
+    fs::write(&config, &bytes).map_err(Refusal::io(&config))?;
+    // The host refuses a file that others can read before it parses it.
+    fs::set_permissions(&config, Permissions::from_mode(0o600)).map_err(Refusal::io(&config))?;
     fs::copy(candidate, &installed).map_err(Refusal::io(&installed))?;
     let refused = restore(
         record,
@@ -416,9 +419,9 @@ fn check_rollback(
         &isolate,
     );
     check(
-        matches!(refused, Err(Refusal::Incompatible { .. }))
+        matches!(&refused, Err(Refusal::Incompatible { detail, .. }) if detail.contains(NEWER_FIELD))
             && file_digest(&installed)? == record.binary_sha256
-            && fs::read(&config).map_err(Refusal::io(&config))? == bytes,
+            && fs::read(&config).map_err(Refusal::io(&config))? == bytes.as_bytes(),
         || "an unreadable state did not refuse the rollback".to_owned(),
     )
 }

@@ -18,12 +18,7 @@ use crate::candidate::{
     Artifact, NpmArtifact, Previous, Publication, RECORD, Record, Refusal, Source, Target, Version,
     digest, file_digest, succeed, write_json,
 };
-
-/// State formats that a candidate writes and the previous binary has to read.
-const PERSISTENCE: [&str; 2] = [
-    "module-lifecycle/v1: receipts, generations and operator authority",
-    "config: unversioned YAML namespaces that refuse unknown fields",
-];
+use crate::restore::FORMATS;
 
 pub(crate) struct Request {
     pub(crate) binary: PathBuf,
@@ -64,8 +59,13 @@ fn stage(request: &Request) -> Result<(), Refusal> {
         return Err(Refusal::NotClean(binary));
     }
     // Previous builds older than FR-193 report a modified tree after `cargo install`.
-    let previous_sha256 = file_digest(&request.previous)?;
-    let previous = Version::of(&request.previous)?;
+    // A bare name would be read here and run from `PATH`.
+    let previous_path = request
+        .previous
+        .canonicalize()
+        .map_err(Refusal::io(&request.previous))?;
+    let previous_sha256 = file_digest(&previous_path)?;
+    let previous = Version::of(&previous_path)?;
     // Such a "previous" build holds nothing that a rollback could return to.
     if previous.revision == version.revision {
         return Err(Refusal::PreviousIsCandidate(previous.revision));
@@ -127,7 +127,7 @@ fn stage(request: &Request) -> Result<(), Refusal> {
             revision: previous.revision,
             binary_sha256: previous_sha256,
         },
-        persistence: PERSISTENCE.map(str::to_owned).to_vec(),
+        persistence: FORMATS.map(|format| format.name.to_owned()).to_vec(),
         staging: request.out.display().to_string(),
         publication: Publication {
             state: "private-staging".to_owned(),

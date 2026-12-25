@@ -23,7 +23,7 @@ When the release owner verifies a staged candidate, the candidate tool shall ins
 - The tool shall record the base command inventory of each installed binary. Each route of the optional login and flow modules shall be absent and report its activation command.
 - The tool shall then install both modules from packages built from the given executables into a disposable state root and record the activated inventory, which adds exactly the routes their manifests declare.
 - The tool shall commit a configuration edit and a trust revocation with the candidate, [restore](./FR-192-restore-supported-previous-binary.md) the previous binary, and compare the configuration value, module listing, authority listing and refused route that the previous binary reads with what the candidate read.
-- The tool shall make a second state unreadable to the previous binary and confirm that the restore is refused with the installed candidate and that state unchanged.
+- The tool shall make a second state unreadable to the previous binary, with the owner-only mode that the host requires, and confirm that the restore is refused for the unknown field with the installed candidate and that state unchanged.
 - When a legacy executable is named, the tool shall confirm that its bytes are unchanged.
 - The report `verification.json` shall hold each inventory and digest. A failed check shall leave no report.
 
@@ -33,8 +33,8 @@ When the release owner verifies a staged candidate, the candidate tool shall ins
 |---|---|---|
 | FR-191-AC-1 | A staged candidate installs from both packages, and the report records equal digests, versions and base inventories without the optional routes. | Test |
 | FR-191-AC-2 | The activated inventory is the base inventory plus `login`, `logout`, `whoami` and `flow`. | Test |
-| FR-191-AC-3 | The previous binary reads the edited setting, the receipts and the revocation, and the unreadable state refuses the restore without changing anything. | Test |
-| FR-191-AC-4 | A changed artifact is refused before installation and leaves no report. | Test |
+| FR-191-AC-3 | The previous binary reads the edited setting, the receipts and the revocation, and the unreadable state refuses the restore without changing anything. A previous binary that accepts the unknown field fails the verification. | Test |
+| FR-191-AC-4 | A changed native archive and a changed npm package are each refused before installation and leave no report. | Test |
 
 ## Dependencies
 

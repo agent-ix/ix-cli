@@ -90,8 +90,10 @@ target/release/examples/release-candidate rollback \
 ```
 
 The command replaces only the recorded candidate binary, and only with the exact
-previous binary that `pack` recorded. First that binary reads the configuration
-and module state. If it cannot, the command reports `incompatible_state` and
+previous binary that `pack` recorded. First that binary reads the configuration,
+module state, marketplace sources and element taps. With tunnel records it also
+runs `tunnel status`, which needs the cluster to be reachable. If any of these
+fails, the command reports `incompatible_state` and
 changes nothing. It checks user scope. Run it from a project directory to check
 that project's configuration as well.
 

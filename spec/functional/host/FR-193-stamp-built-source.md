@@ -15,10 +15,8 @@ When Cargo builds the Rust IX host, the build script shall record the revision a
 
 ## Behavior
 
-- The script shall locate the checkout from the package directory that Cargo gives it when it runs.
-- The script shall run on every build, so that a build directory shared between checkouts cannot keep the stamp of another one.
-- The state is `clean` when Git reports no modified or untracked file, `dirty` when it reports one and `unknown` without a readable revision.
-- The `.cargo-ok` file that Cargo adds to the checkouts it installs from shall not count as a modification.
+- The script shall take the identity from [`ix-cli-kit` source provenance](https://github.com/agent-ix/ix-cli-kit/blob/main/spec/functional/FR-007-source-provenance.md), which owns the clean, dirty and unknown rule and makes the script run on every build.
+- The script shall locate the checkout from the package directory that Cargo gives it when it runs, because a shared build directory can run a script that was compiled in another checkout.
 
 ## Acceptance Criteria
 
@@ -26,7 +24,8 @@ When Cargo builds the Rust IX host, the build script shall record the revision a
 |---|---|---|
 | FR-193-AC-1 | Two checkouts that build into one directory are each stamped with their own revision, in either order. | Test |
 | FR-193-AC-2 | A checkout whose only untracked file is `.cargo-ok` is `clean`. | Test |
-| FR-193-AC-3 | A checkout with another untracked file is `dirty` on the next build. | Test |
+| FR-193-AC-3 | A modified tracked file and another untracked file each make the next build `dirty`. | Test |
+| FR-193-AC-4 | A source tree without a readable revision is stamped `unknown` for both revision and state. | Test |
 
 ## Dependencies
 

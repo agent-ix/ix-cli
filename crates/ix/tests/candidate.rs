@@ -12,7 +12,7 @@
 
 use std::fs::{self, File};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -21,6 +21,9 @@ use ix_trace_rs::trace;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+#[path = "support/approval.rs"]
+mod approval;
 
 const IX: &str = env!("CARGO_BIN_EXE_ix");
 const REVISION: &str = env!("IX_SOURCE_REVISION");
@@ -44,11 +47,16 @@ impl Fixture {
 
     /// Write an `ix` that reports `revision` and runs the built host otherwise.
     fn host(&self, name: &str, revision: &str, state: &str) {
+        self.script(name, revision, state, "");
+    }
+
+    /// Write a host that runs `prelude` before anything else.
+    fn script(&self, name: &str, revision: &str, state: &str, prelude: &str) {
         let source = self.path("script");
         fs::write(
             &source,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = version ]; then\n  echo '{{\"version\":\"0.1.0\",\
+                "#!/bin/sh\n{prelude}\nif [ \"$1\" = version ]; then\n  echo '{{\"version\":\"0.1.0\",\
                  \"revision\":\"{revision}\",\"source_state\":\"{state}\"}}'\nelse\n  \
                  exec '{IX}' \"$@\"\nfi\n"
             ),
@@ -64,48 +72,76 @@ impl Fixture {
     }
 
     fn pack(&self, binary: &str, out: &str) -> Output {
-        tool(&[
+        self.pack_with(binary, "previous", out, &[])
+    }
+
+    fn pack_with(&self, binary: &str, previous: &str, out: &str, more: &[&str]) -> Output {
+        let paths = [self.path(binary), self.path(previous), self.path(out)];
+        let [binary, previous, out] = &paths;
+        let mut args: Vec<std::ffi::OsString> = [
             "pack".as_ref(),
             "--binary".as_ref(),
-            self.path(binary).as_os_str(),
+            binary.as_os_str(),
             "--previous".as_ref(),
-            self.path("previous").as_os_str(),
+            previous.as_os_str(),
             "--source".as_ref(),
             REPOSITORY.as_ref(),
             "--out".as_ref(),
-            self.path(out).as_os_str(),
-        ])
+            out.as_os_str(),
+        ]
+        .map(Into::into)
+        .to_vec();
+        args.extend(more.iter().map(Into::into));
+        tool(
+            &args
+                .iter()
+                .map(std::ffi::OsString::as_os_str)
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn verify(&self) -> Output {
+        self.verify_with("previous")
+    }
+
+    fn verify_with(&self, previous: &str) -> Output {
         let modules = Path::new(IX).with_file_name("examples");
         tool(&[
             "verify".as_ref(),
             "--candidate".as_ref(),
             self.path("out").as_os_str(),
             "--previous".as_ref(),
-            self.path("previous").as_os_str(),
+            self.path(previous).as_os_str(),
             "--modules".as_ref(),
             modules.as_os_str(),
             "--source".as_ref(),
             REPOSITORY.as_ref(),
             "--legacy".as_ref(),
-            self.path("previous").as_os_str(),
+            self.path(previous).as_os_str(),
         ])
     }
 
+    /// Roll back with an empty `PATH`, so that no probe can reach a real cluster.
     fn rollback(&self, install: &str, previous: &str) -> Output {
-        tool(&[
-            "rollback".as_ref(),
-            "--candidate".as_ref(),
-            self.path("out").as_os_str(),
-            "--install".as_ref(),
-            self.path(install).as_os_str(),
-            "--previous".as_ref(),
-            self.path(previous).as_os_str(),
-            "--config-root".as_ref(),
-            self.path("state").as_os_str(),
-        ])
+        self.rollback_in(install, previous, "state")
+    }
+
+    fn rollback_in(&self, install: &str, previous: &str, root: &str) -> Output {
+        Command::new(tool_path())
+            .env_clear()
+            .env("PATH", self.path("no-programs"))
+            .env("HOME", self.0.path())
+            .current_dir(self.0.path())
+            .args(["rollback", "--candidate"])
+            .arg(self.path("out"))
+            .arg("--install")
+            .arg(self.path(install))
+            .arg("--previous")
+            .arg(self.path(previous))
+            .arg("--config-root")
+            .arg(self.path(root))
+            .output()
+            .unwrap()
     }
 
     fn record(&self) -> Value {
@@ -113,7 +149,7 @@ impl Fixture {
     }
 }
 
-fn tool(args: &[&std::ffi::OsStr]) -> Output {
+fn tool_path() -> PathBuf {
     let tool = Path::new(IX)
         .with_file_name("examples")
         .join("release-candidate");
@@ -122,7 +158,11 @@ fn tool(args: &[&std::ffi::OsStr]) -> Output {
         "run `cargo test -p ix` without a test name to build {}",
         tool.display()
     );
-    Command::new(tool).args(args).output().unwrap()
+    tool
+}
+
+fn tool(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(tool_path()).args(args).output().unwrap()
 }
 
 fn success(output: &Output) {
@@ -212,6 +252,14 @@ fn one_binary_is_packed_into_both_candidates() {
         Some(&Value::Null)
     );
 
+    let decision = ["--source-availability", "decision record 7"];
+    success(&fixture.pack_with("candidate", "previous", "decided", &decision));
+    let decided = json(&fixture.path("decided/candidate.json"));
+    assert_eq!(
+        text(&decided, "/publication/source_availability"),
+        "decision record 7"
+    );
+
     let package: Value = serde_json::from_slice(&entry(&npm, "package/package.json")).unwrap();
     assert_eq!(package.get("private"), Some(&Value::Bool(true)));
     assert_eq!(package.get("scripts"), None);
@@ -280,13 +328,78 @@ fn a_staged_candidate_installs_activates_and_rolls_back() {
 fn a_changed_artifact_is_refused_without_a_report() {
     let fixture = Fixture::new();
     success(&fixture.pack("candidate", "out"));
-    fs::write(fixture.path("out/verification.json"), "{}").unwrap();
-    let native = fixture.record();
-    let native = fixture.path("out").join(text(&native, "/native/file"));
-    fs::write(native, "changed").unwrap();
+    let record = fixture.record();
+    for pointer in ["/native/file", "/npm/file"] {
+        let artifact = fixture.path("out").join(text(&record, pointer));
+        let packed = fs::read(&artifact).unwrap();
+        fs::write(&artifact, [&packed[..], b"changed"].concat()).unwrap();
+        fs::write(fixture.path("out/verification.json"), "{}").unwrap();
 
-    refused(&fixture.verify(), "digest_mismatch");
+        refused(&fixture.verify(), "digest_mismatch");
+        assert!(!fixture.path("out/verification.json").exists(), "{pointer}");
+        fs::write(&artifact, packed).unwrap();
+    }
+}
+
+#[trace("FR-191-AC-3")]
+#[test]
+fn a_previous_binary_that_accepts_unknown_fields_fails_verification() {
+    let fixture = Fixture::new();
+    // Its configuration check accepts anything.
+    let prelude = "case \" $* \" in *\" config doctor \"*) exit 0 ;; esac";
+    fixture.script("lenient", PREVIOUS, "clean", prelude);
+    success(&fixture.pack_with("candidate", "lenient", "out", &[]));
+
+    let output = fixture.verify_with("lenient");
+    refused(&output, "check_failed");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("did not refuse the rollback"));
     assert!(!fixture.path("out/verification.json").exists());
+}
+
+/// Create owner-only directories and write an owner-only file.
+fn private(path: &Path, contents: &str) {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().unwrap())
+        .unwrap();
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Install the flow module into the fixture's state, so that it holds module records.
+fn link_module(fixture: &Fixture) {
+    let module = fixture.path("module");
+    fs::create_dir_all(module.join("bin")).unwrap();
+    let source = Path::new(REPOSITORY).join("crates/ix-flow-adapter/module/ix-module.toml");
+    fs::copy(source, module.join("ix-module.toml")).unwrap();
+    let built = Path::new(IX).with_file_name("examples");
+    let stripped = Command::new("strip")
+        .arg("-o")
+        .arg(module.join("bin/ix-flow-adapter"))
+        .arg(built.join("packaged-ix-flow-adapter"))
+        .status();
+    assert!(stripped.unwrap().success());
+    let mut link = Command::new(IX);
+    link.env_clear()
+        .env("HOME", fixture.0.path())
+        .env("TMPDIR", fixture.0.path())
+        .current_dir(fixture.0.path())
+        .arg("--config-root")
+        .arg(fixture.path("state"))
+        .arg("link")
+        .arg(module);
+    success(&approval::answer(link, "y"));
+}
+
+fn files_named(directory: &Path, name: &str, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(directory).unwrap().map(Result::unwrap) {
+        if entry.file_type().unwrap().is_dir() {
+            files_named(&entry.path(), name, found);
+        } else if entry.file_name() == name {
+            found.push(entry.path());
+        }
+    }
 }
 
 #[trace("FR-192-AC-1", "FR-192-AC-2", "FR-192-AC-3")]
@@ -296,31 +409,70 @@ fn rollback_replaces_only_the_candidate_and_only_with_readable_state() {
     success(&fixture.pack("candidate", "out"));
     fixture.host("installed", REVISION, "clean");
     fixture.host("other", &"b".repeat(40), "clean");
-    fs::create_dir(fixture.path("state")).unwrap();
-    let config = fixture.path("state/config.yaml");
+    private(&fixture.path("state/config.yaml"), "theme: dark\n");
     let candidate = sha256(&fixture.path("candidate"));
+    let unchanged = |output: &Output, code: &str| {
+        refused(output, code);
+        assert_eq!(sha256(&fixture.path("installed")), candidate);
+    };
 
-    // The host refuses a configuration that others can read.
-    fs::write(&config, "").unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&config, "fieldFromANewerRelease: 1\n").unwrap();
-    let output = fixture.rollback("installed", "previous");
-    refused(&output, "incompatible_state");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("fieldFromANewerRelease"));
-    assert_eq!(sha256(&fixture.path("installed")), candidate);
-    assert_eq!(
-        fs::read_to_string(&config).unwrap(),
-        "fieldFromANewerRelease: 1\n"
+    for (file, contents, command) in [
+        (
+            "config.yaml",
+            "fieldFromANewerRelease: 1\n",
+            "`ix config doctor`",
+        ),
+        ("marketplace/sources.json", "{}", "`ix marketplace list`"),
+        ("elements-taps.yaml", "newer", "`ix elements tap list`"),
+        (
+            "tunnel/state.json",
+            "{\"version\":99}",
+            "`ix tunnel status`",
+        ),
+    ] {
+        let path = fixture.path("state").join(file);
+        private(&path, contents);
+        let output = fixture.rollback("installed", "previous");
+        unchanged(&output, "incompatible_state");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(command), "{file}: {stderr}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents, "{file}");
+        fs::remove_file(path).unwrap();
+    }
+
+    link_module(&fixture);
+    let mut records = Vec::new();
+    files_named(
+        &fixture.path("state/module-lifecycle"),
+        "current.json",
+        &mut records,
     );
+    let [current] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    let recorded = fs::read(current).unwrap();
+    fs::write(current, "newer").unwrap();
+    let output = fixture.rollback("installed", "previous");
+    unchanged(&output, "incompatible_state");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`ix modules"));
+    assert_eq!(fs::read(current).unwrap(), b"newer");
+    fs::write(current, recorded).unwrap();
 
-    fs::write(&config, "theme: dark\n").unwrap();
     refused(&fixture.rollback("previous", "previous"), "not_candidate");
-    refused(
+    unchanged(
         &fixture.rollback("installed", "candidate"),
         "wrong_previous",
     );
-    refused(&fixture.rollback("installed", "other"), "wrong_previous");
-    assert_eq!(sha256(&fixture.path("installed")), candidate);
+    unchanged(&fixture.rollback("installed", "other"), "wrong_previous");
+    unchanged(
+        &fixture.rollback_in("installed", "previous", "mistyped"),
+        "no_config_root",
+    );
+    fs::write(fixture.path("a-file"), "").unwrap();
+    unchanged(
+        &fixture.rollback_in("installed", "previous", "a-file"),
+        "no_config_root",
+    );
 
     success(&fixture.rollback("installed", "previous"));
     assert_eq!(
