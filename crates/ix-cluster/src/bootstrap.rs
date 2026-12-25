@@ -405,6 +405,8 @@ pub struct InitReport {
     pub node_ip: Option<IpAddr>,
     /// Whether to show the scoped kubeconfig handoff.
     pub scoped_handoff: bool,
+    /// Ports of a cluster that this init created, absent when it adopted one.
+    pub published: Option<HostPorts>,
 }
 
 impl<E: Executor> Cluster<'_, E> {
@@ -474,7 +476,7 @@ impl<E: Executor> Cluster<'_, E> {
             let plan = services.preflight(&self.target, request, credential)?;
             Ok((manager, ingress, offline_evidence, plan))
         })?;
-        let context = progress.run(Phase::Kind, || {
+        let (context, created) = progress.run(Phase::Kind, || {
             self.init_kind(&config.mounts, config.ports, offline_evidence)
         })?;
         progress.run(Phase::CertManager, || {
@@ -529,6 +531,7 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(InitReport {
             node_ip,
             scoped_handoff: !request.skip_auth,
+            published: created.then_some(config.ports),
         })
     }
 
@@ -599,8 +602,9 @@ impl<E: Executor> Cluster<'_, E> {
         mounts: &[Mount],
         ports: HostPorts,
         offline: Option<OfflineEvidence>,
-    ) -> Result<Context, Error> {
+    ) -> Result<(Context, bool), Error> {
         let observed = self.observe()?;
+        let created = observed.is_none();
         if offline.as_ref().is_some_and(|before| {
             observed.as_ref().is_none_or(|current| {
                 !before.instance.same_members(current)
@@ -678,7 +682,7 @@ impl<E: Executor> Cluster<'_, E> {
             None => self.context()?,
         };
         if self.wait_api(&context)? {
-            Ok(context)
+            Ok((context, created))
         } else {
             Err(Error::new(
                 ErrorCode::Timeout,

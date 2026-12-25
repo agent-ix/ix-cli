@@ -604,9 +604,12 @@ fn publish(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     write_output(output.stdout, observed.releases.as_bytes())?;
-    let node_ip = result?.node_ip;
-    let ports = settings.config.ports;
-    if ports != HostPorts::default() {
+    let report = result?;
+    let node_ip = report.node_ip;
+    if let Some(ports) = report
+        .published
+        .filter(|ports| *ports != HostPorts::default())
+    {
         let addresses = format!(
             "HTTP: http://127.0.0.1:{}\nHTTPS: https://127.0.0.1:{}\n",
             ports.http(),

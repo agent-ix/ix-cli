@@ -16,7 +16,7 @@ When init creates a cluster, the controller SHALL publish the node's HTTP and HT
 
 `ix local init` takes `--http-port` and `--https-port`. Without a flag it reads `IX_CLUSTER_HTTP_PORT` and `IX_CLUSTER_HTTPS_PORT`. Without either it uses 80 and 443. A value is a port number from 1 to 65535 or `auto`. `auto` picks a free host port. The two ports differ.
 
-Ports apply when the cluster is created. An existing cluster keeps the ports it was created with. After init, when a selected port is not the default, init prints the selected addresses.
+Ports apply when the cluster is created. An existing cluster keeps the ports it was created with. When init creates a cluster on a port that is not the default, it prints the addresses. Init of an existing cluster prints none.
 
 A named cluster has its own kubeconfig context `kind-<name>` and its own in-cluster secrets. A cluster other than `platform` whose ports are chosen at init keeps the host data that it would share under `~/.ix` in `~/.ix/clusters/<name>` instead, so that two running clusters never write one database. An explicit data directory variable still applies.
 
