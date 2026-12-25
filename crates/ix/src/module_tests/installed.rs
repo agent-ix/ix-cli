@@ -640,7 +640,10 @@ fn a_stored_module_secret_admits_the_route_of_its_scope_only() -> Result {
     let user = owner.path().join("state");
     fs::create_dir(&user)?;
     fs::set_permissions(&user, fs::Permissions::from_mode(0o700))?;
-    fs::write(user.join("config.yaml"), "secretsBackend: age-file\n")?;
+    let config = user.join("config.yaml");
+    fs::write(&config, "secretsBackend: age-file\n")?;
+    // A file with wider access contributes no value, which would select the real keyring.
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
     let state = State::open(owner.path())?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
     let project = state.project("project")?;

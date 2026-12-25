@@ -13,6 +13,8 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ix_trace_rs::trace;
 use tempfile::TempDir;
@@ -193,6 +195,21 @@ impl Lab {
         self.kubectl(&self.target, &["get", kind, "-n", namespace, "-o", "name"])
     }
 
+    /// The claims of one namespace after the pods of a halted release have ended.
+    ///
+    /// Kubernetes keeps a deleted claim until no pod uses it, and a named halt does
+    /// not wait for that.
+    fn remaining_claims(&self, namespace: &str) -> Test<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let claims = self.names(namespace, "persistentvolumeclaims")?;
+            if claims.lines().count() <= 1 || Instant::now() >= deadline {
+                return Ok(claims.trim().to_owned());
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     /// Number of Helm revisions in one namespace.
     fn revisions(&self, namespace: &str) -> Test<usize> {
         Ok(self
@@ -366,7 +383,7 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     assert_eq!(lab.names("data", "deployments")?, "");
     assert_eq!(lab.names("apps", "deployments")?, "");
     assert_eq!(
-        lab.names("data", "persistentvolumeclaims")?.trim(),
+        lab.remaining_claims("data")?,
         "persistentvolumeclaim/operator"
     );
     // A halt of absent releases succeeds, and the cluster stays usable.
