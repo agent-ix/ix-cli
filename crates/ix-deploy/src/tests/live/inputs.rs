@@ -36,6 +36,11 @@ fn another_image_restarts_its_workload_without_a_helm_revision() -> Test {
         let reports = fixture.apply(&["demo"])?;
         assert_eq!(outcomes(&reports), [Outcome::Converged]);
         assert_eq!(fixture.calls("Kind load").len(), 1);
+        let checkout = fixture.root.path().join("dev/demo").canonicalize()?;
+        assert_eq!(
+            fixture.calls("Make"),
+            [format!("Make -C {} -f Makefile build", checkout.display())]
+        );
         assert!(
             fixture
                 .calls("Kind load")
@@ -277,6 +282,103 @@ fn a_module_chart_reads_no_operator_credential() -> Test {
 }
 
 #[test]
+#[trace("FR-113-AC-7")]
+fn a_module_pod_names_only_secrets_of_its_release() -> Test {
+    let pod = |kind: &str, spec: &str| {
+        let (version, head, tail) = match kind {
+            "Deployment" => ("apps/v1", json!({}), "template"),
+            "CronJob" => ("batch/v1", json!({}), "jobTemplate"),
+            _ => (
+                "batch/v1",
+                json!({"helm.sh/hook": "pre-delete"}),
+                "template",
+            ),
+        };
+        let mut spec: Value = yaml_serde::from_str(spec).unwrap_or_default();
+        spec["containers"][0]["name"] = "main".into();
+        spec["containers"][0]["image"] = "demo:1".into();
+        let mut template =
+            json!({"template": {"metadata": {"labels": {"app": "demo"}}, "spec": spec}});
+        if tail == "jobTemplate" {
+            template = json!({"jobTemplate": {"spec": template}});
+        }
+        template["selector"] = json!({"matchLabels": {"app": "demo"}});
+        json!({
+            "apiVersion": version, "kind": kind,
+            "metadata": {"name": "demo", "annotations": head}, "spec": template,
+        })
+        .to_string()
+    };
+    let deployment = |spec: &str| pod("Deployment", spec);
+    let variable = "containers: [{env: [{name: A, valueFrom: {secretKeyRef: {name: NAME, key: a, optional: true}}}]}]";
+    let own = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: own\n";
+    let account = "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: demo\n";
+    let ingress = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: demo\nspec:\n  tls:\n    - secretName: other\n";
+    let refused = [
+        deployment(&variable.replace("NAME", "other")),
+        deployment("containers: [{envFrom: [{secretRef: {name: other}}]}]"),
+        deployment(
+            "{initContainers: [{name: a, image: a, envFrom: [{secretRef: {name: other}}]}], containers: [{}]}",
+        ),
+        deployment("{volumes: [{name: a, secret: {secretName: other}}], containers: [{}]}"),
+        deployment(
+            "{volumes: [{name: a, projected: {sources: [{secret: {name: other}}]}}], containers: [{}]}",
+        ),
+        deployment(
+            "{volumes: [{name: a, csi: {driver: a, nodePublishSecretRef: {name: other}}}], containers: [{}]}",
+        ),
+        deployment("{imagePullSecrets: [{name: other}], containers: [{}]}"),
+        pod("CronJob", &variable.replace("NAME", "other")),
+        pod("Job", &variable.replace("NAME", "other")),
+        format!("{account}secrets:\n  - name: other\n"),
+        format!("{account}imagePullSecrets:\n  - name: other\n"),
+    ];
+    let allowed = [
+        deployment(&variable.replace("NAME", "own")),
+        deployment(&variable.replace("NAME", "declared")),
+        ingress.to_owned(),
+    ];
+    let cases = refused
+        .iter()
+        .map(|template| (template, true, Some("names Secret apps/other")))
+        .chain(
+            allowed
+                .iter()
+                .map(|template| (template, true, Some("receipt"))),
+        )
+        .chain(refused.first().map(|template| (template, false, None)));
+    for (template, module, expected) in cases {
+        let mut fixture = Fixture::new(None)?;
+        fixture.chart("demo", &[("own", own), ("main", template)])?;
+        write(
+            &fixture.root.path().join("dev/demo/ix-local.secrets.yaml"),
+            "secrets:\n  - name: declared\n    keys:\n      - secretKey: id\n        generate: uuidV4\n",
+        )?;
+        let (root, api) = (fixture.root.path().to_owned(), fixture.api.clone());
+        let result = fixture.session(|session, host, cluster| {
+            let mut plan = planned_for(cluster, &root, &["demo"], |_| {})?;
+            for release in &mut plan.releases {
+                if module {
+                    release.authority = Some(Box::new(()));
+                }
+            }
+            Helm::new(host)
+                .prepare_apply(&api, plan)?
+                .apply(session, true)
+        });
+        match (result, expected) {
+            (Err(error), Some(expected)) => {
+                assert!(error.to_string().contains(expected), "{error}\n{template}");
+                assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+            }
+            (Ok(reports), None) => assert_eq!(outcomes(&reports), [Outcome::Converged]),
+            (result, _) => return Err(format!("{result:?}\n{template}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-113-AC-3", "FR-162-AC-7")]
 fn the_pull_secret_holds_the_registry_token_and_nothing_else_does() -> Test {
     let mut fixture = Fixture::new(None)?;
@@ -386,7 +488,7 @@ fn a_stalled_workload_keeps_its_sibling_row_and_resumes_without_helm() -> Test {
     Ok(())
 }
 
-fn two_namespaces(fixture: &Fixture) -> Test {
+pub(super) fn two_namespaces(fixture: &Fixture) -> Test {
     fixture.chart("demo", &[("config", CONFIG)])?;
     let other = fixture.root.path().join("dev/other/helm");
     write(&other.join("Chart.yaml"), CHART.replace("apps", "other"))?;
@@ -484,15 +586,7 @@ fn an_interruption_starts_no_further_release() -> Test {
     two_namespaces(&fixture)?;
     fixture.apply(&["demo", "other"])?;
     fixture.api.take_writes();
-    let releases = [("demo", "apps"), ("other", "other")]
-        .into_iter()
-        .map(|(name, namespace)| {
-            Ok(ReleaseKey::new(
-                ReleaseName::try_new(name)?,
-                ix_discovery::Namespace::try_new(namespace)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let releases = targets(&[("demo", "apps"), ("other", "other")])?;
     let result = fixture.session(|session, host, _| {
         host.cancelled.store(true, Ordering::Relaxed);
         session.halt(&releases, true)

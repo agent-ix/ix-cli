@@ -100,6 +100,8 @@ pub struct RenderScope {
     mode: RenderMode,
     objects: BTreeMap<ObjectKey, Rendered>,
     registry_pull: bool,
+    /// Namespace and name of each Secret that a pod or a service account names.
+    secret_references: BTreeSet<(String, String)>,
 }
 
 impl RenderScope {
@@ -109,6 +111,7 @@ impl RenderScope {
             mode,
             objects: BTreeMap::new(),
             registry_pull: false,
+            secret_references: BTreeSet::new(),
         }
     }
 
@@ -192,6 +195,21 @@ impl RenderScope {
         self.registry_pull
     }
 
+    /// First Secret that a pod can read and that neither the release nor `managed` creates.
+    #[implements("FR-113-AC-7")]
+    pub(crate) fn foreign_secret(&self, managed: &[&ObjectKey]) -> Option<(&str, &str)> {
+        let created = self
+            .objects()
+            .chain(managed.iter().copied())
+            .filter(|key| key.kind() == "Secret")
+            .map(|key| (key.namespace().as_str(), key.name()))
+            .collect::<BTreeSet<_>>();
+        self.secret_references
+            .iter()
+            .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
+            .find(|reference| !created.contains(reference))
+    }
+
     pub(crate) fn same_effective_content(&self, observed: &Self) -> bool {
         self.mode == observed.mode
             && self.objects.len() == observed.objects.len()
@@ -240,6 +258,15 @@ impl RenderScope {
         }
         let body = serde_json::to_value(input).map_err(|_| malformed())?;
         let object = ManifestObject::deserialize(&body).map_err(|_| malformed())?;
+        let mut names = BTreeSet::new();
+        secret_names(readers(&body), &mut names);
+        let namespace = object
+            .metadata
+            .namespace
+            .as_deref()
+            .unwrap_or_else(|| self.binding.release.namespace().as_str());
+        self.secret_references
+            .extend(names.into_iter().map(|name| (namespace.to_owned(), name)));
         let hook = match hook_for(&object.metadata.annotations, self.mode)? {
             Hook::Inactive => return Ok(()),
             Hook::Regular => None,
@@ -399,6 +426,64 @@ fn is_encrypted(ingress: &serde_json::Value, host: &str) -> bool {
         })
 }
 
+/// Part of an object that gives a pod access to Secrets.
+fn readers(body: &serde_json::Value) -> Option<&serde_json::Value> {
+    if body.get("kind").and_then(serde_json::Value::as_str) == Some("ServiceAccount") {
+        return Some(body);
+    }
+    POD_SPECS.iter().find_map(|pointer| body.pointer(pointer))
+}
+
+/// Collect every Secret name below one value. A reference without a name is empty.
+fn secret_names(value: Option<&serde_json::Value>, names: &mut BTreeSet<String>) {
+    use serde_json::Value;
+    let name = |reference: &Value| {
+        reference
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match value {
+        Some(Value::Array(entries)) => {
+            for entry in entries {
+                secret_names(Some(entry), names);
+            }
+        }
+        Some(Value::Object(fields)) => {
+            for (field, child) in fields {
+                match field.as_str() {
+                    "imagePullSecrets" | "secrets" => {
+                        names.extend(child.as_array().into_iter().flatten().map(name));
+                    }
+                    "secretName" => {
+                        names.insert(child.as_str().unwrap_or_default().to_owned());
+                    }
+                    // A volume names its Secret as `secretName`, a projected source as `name`.
+                    "secret" if child.get("secretName").is_none() => {
+                        names.insert(name(child));
+                    }
+                    "secretKeyRef" => {
+                        names.insert(name(child));
+                    }
+                    reference if reference.ends_with("ecretRef") => {
+                        names.insert(name(child));
+                    }
+                    _ => {}
+                }
+                secret_names(Some(child), names);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Places of a pod specification in the admitted workload kinds.
+const POD_SPECS: [&str; 2] = [
+    "/spec/template/spec",
+    "/spec/jobTemplate/spec/template/spec",
+];
+
 /// Whether an object pulls GHCR images with, or grants pods, the managed registry Secret.
 fn references_registry_secret(body: &serde_json::Value) -> bool {
     let names_secret = |owner: &serde_json::Value| {
@@ -414,20 +499,17 @@ fn references_registry_secret(body: &serde_json::Value) -> bool {
     if body.get("kind").and_then(serde_json::Value::as_str) == Some("ServiceAccount") {
         return names_secret(body);
     }
-    [
-        "/spec/template/spec",
-        "/spec/jobTemplate/spec/template/spec",
-    ]
-    .iter()
-    .filter_map(|pointer| body.pointer(pointer))
-    .any(|pod| {
-        names_secret(pod)
-            && ["containers", "initContainers"]
-                .iter()
-                .filter_map(|field| pod.get(field).and_then(serde_json::Value::as_array))
-                .flatten()
-                .filter_map(|container| container.get("image"))
-                .filter_map(serde_json::Value::as_str)
-                .any(|image| image.starts_with("ghcr.io/"))
-    })
+    POD_SPECS
+        .iter()
+        .filter_map(|pointer| body.pointer(pointer))
+        .any(|pod| {
+            names_secret(pod)
+                && ["containers", "initContainers"]
+                    .iter()
+                    .filter_map(|field| pod.get(field).and_then(serde_json::Value::as_array))
+                    .flatten()
+                    .filter_map(|container| container.get("image"))
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|image| image.starts_with("ghcr.io/"))
+        })
 }

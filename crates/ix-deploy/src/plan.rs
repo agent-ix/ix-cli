@@ -132,6 +132,12 @@ impl DesiredRelease {
         &self.key
     }
 
+    /// Name that the selected chart declares for itself.
+    #[must_use]
+    pub fn chart_name(&self) -> &str {
+        &self.chart_name
+    }
+
     /// Private, invocation-owned chart path for the provider.
     #[must_use]
     pub fn chart(&self) -> &Path {
@@ -203,7 +209,7 @@ impl DesiredRelease {
     /// Refuse a module chart that reads credentials of the operator.
     ///
     /// The publisher of a module writes its declarations, so they are no grant.
-    #[implements("FR-113-AC-6")]
+    #[implements("FR-113-AC-6", "FR-113-AC-7")]
     fn check_module_sources(&self) -> Result<(), DeployError> {
         if self.authority.is_none() {
             return Ok(());
@@ -217,12 +223,27 @@ impl DesiredRelease {
             Some(key) => Some(key),
             None => self.pull_destination()?.map(|destination| destination.key),
         };
-        secret.map_or(Ok(()), |key| {
-            Err(unavailable(format!(
+        if let Some(key) = secret {
+            return Err(unavailable(format!(
                 "The module chart of {} reads an operator credential for Secret {}/{} without a grant.",
                 self.key.name.as_str(),
                 key.namespace(),
                 key.name()
+            )));
+        }
+        let managed = self
+            .secrets
+            .iter()
+            .map(|contract| &contract.destination().key)
+            .collect::<Vec<_>>();
+        let foreign = self
+            .scope
+            .as_ref()
+            .and_then(|scope| scope.foreign_secret(&managed));
+        foreign.map_or(Ok(()), |(namespace, name)| {
+            Err(unavailable(format!(
+                "The module chart of {} names Secret {namespace}/{name}, which its release does not create, without a grant.",
+                self.key.name.as_str(),
             )))
         })
     }

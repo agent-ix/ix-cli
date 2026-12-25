@@ -118,7 +118,8 @@ fn run<E: Executor>(
 fn make<E: Executor>(cluster: &Cluster<'_, E>, build: &LocalBuild) -> Result<(), DeployError> {
     let mut command = args(["-C"]);
     command.push(build.checkout.as_os_str().to_owned());
-    command.push("build".into());
+    // Make reads another default file name before the captured one.
+    command.extend(args(["-f", "Makefile", "build"]));
     // The command line fixes each image name that the load uses.
     command.extend(
         build

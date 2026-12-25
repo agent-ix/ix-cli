@@ -102,8 +102,10 @@ It compares the configuration digest of each image with the identity that the
 runtime of each node reports. A Docker image store can name an image by its
 manifest, so the digest comes from the saved archive when the identities differ. It never
 runs `make kind-load`. `make build` runs in the selected checkout with the bound
-Docker socket. IX refuses the release when the Makefile changed since its
-capture. A recipe that loads an image archive has no comparable identity and is
+Docker socket. IX names the captured file with `-f Makefile`, because Make would
+prefer another default file name, and it removes `MAKEFILES`, `MAKEFLAGS`,
+`GNUMAKEFLAGS` and `MFLAGS` from the environment, because they add Makefiles and
+options. IX refuses the release when the Makefile changed since its capture. A recipe that loads an image archive has no comparable identity and is
 unavailable for apply.
 
 Any other recipe is unbound, including one that reads the current kube context.
@@ -119,7 +121,7 @@ workload still requires a restart for that revision and image combination.
 |---|---|---|
 | FR-106-AC-1 | A source app with standalone and embedded children chooses the standalone when present, applies each child's tag filters, and emits independent child release actions in dependency order. A broken standalone chart, escaping path or symlink, or changed captured input returns a typed refusal before its affected effect. | Test |
 | FR-106-AC-2 | With all dependencies vendored, ordinary source mode skips dependency updates. Missing dependencies or online `--refresh` stage resolved bytes before Helm apply. Offline requirements needing remote resolution fail before a remote or mutating call. A packaged dependency satisfies a declared version range, and a package with another name or version does not. Two resolutions of the same inputs have equal intent. | Test |
-| FR-106-AC-3 | A fixture with both make targets records build before load, load before Helm, and an exact target-bound restart for each matched supported workload after upgrade. A Makefile whose load target would fall back to another cluster, or whose binding is not proven by the rules above, is refused with no build, load or Helm mutation. This includes a tab-indented `include` that follows a `vpath` or `export` line with a colon. A source without both targets skips the pair. | Test |
+| FR-106-AC-3 | A fixture with both make targets records build before load, load before Helm, and an exact target-bound restart for each matched supported workload after upgrade. A Makefile whose load target would fall back to another cluster, or whose binding is not proven by the rules above, is refused with no build, load or Helm mutation. This includes a tab-indented `include` that follows a `vpath` or `export` line with a colon. A source without both targets skips the pair. The build reads only the captured Makefile, also with a `GNUmakefile` in the checkout and with inherited Make variables. | Test |
 | FR-106-AC-4 | A standalone service declared in `apps` and an app child declared in `auth` both select `preview` with `--namespace preview`. Their planned release keys, Secret writes, observations and restarts use `preview` only. A same-named sentinel in each original namespace has no effects. A child that explicitly renders into `auth` causes whole-plan refusal before mutation. | Test |
 | FR-106-AC-5 | With a credential helper on `PATH` and a chart that needs a remote dependency, resolution never starts the helper and sends no host credential to the registry. A dependency repository that is not `https://` or `oci://`, or that embeds user information, is refused before Helm starts. | Test |
 

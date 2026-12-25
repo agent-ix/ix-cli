@@ -110,7 +110,7 @@ impl Host {
     fn provider(&self, program: Program, args: &[&str]) -> Option<String> {
         let mut images = self.images.lock().unwrap_or_else(PoisonError::into_inner);
         match (program, args) {
-            (Program::Make, ["-C", _, "build", ..]) => {
+            (Program::Make, ["-C", _, "-f", "Makefile", "build", ..]) => {
                 images.built = Some(*self.build.lock().unwrap_or_else(PoisonError::into_inner));
                 Some(String::new())
             }
@@ -236,6 +236,23 @@ pub fn cluster_reply(program: Program, args: &[&str]) -> Option<String> {
         (Program::Kind, ["get", "kubeconfig", ..]) | (Program::Kubectl, ["config", ..]) => {
             Some(kubeconfig().to_string())
         }
+        (Program::Kubectl, [.., "get", "nodes", "-o", "json"]) => Some(
+            json!({"items": [{
+                "metadata": {
+                    "name": "example-control-plane", "creationTimestamp": "2026-01-01T00:00:00Z",
+                },
+                "spec": {"taints": [{"effect": "NoSchedule"}]},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            }]})
+            .to_string(),
+        ),
+        (Program::Kubectl, [.., "get", "pods", "-A", "-o", "json"]) => Some(
+            json!({"items": [{
+                "metadata": {"namespace": "apps", "name": "stuck"},
+                "status": {"phase": "Pending", "containerStatuses": [{"restartCount": 2}]},
+            }]})
+            .to_string(),
+        ),
         _ => None,
     }
 }

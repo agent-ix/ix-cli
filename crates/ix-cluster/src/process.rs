@@ -293,6 +293,7 @@ mod unix {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use ix_trace_rs::implements;
     use rustix::fs::{OFlags, fcntl_setfl};
     use rustix::process::{Pid, Signal, kill_process_group};
 
@@ -307,6 +308,18 @@ mod unix {
         request: CommandRequest<'_>,
         capture_errors: bool,
     ) -> Result<ProtectedCommandResult, Error> {
+        let mut child = command(&request, capture_errors).spawn().map_err(|_| {
+            Error::new(
+                ErrorCode::Provider,
+                format!("Could not start {}.", request.program.name()),
+            )
+        })?;
+        supervise_and_reap(cancelled, &mut child, &request)
+    }
+
+    /// Program, arguments and environment of one request.
+    #[implements("FR-106-AC-3")]
+    fn command(request: &CommandRequest<'_>, capture_errors: bool) -> Command {
         let mut command = Command::new(request.program.name());
         command
             .args(request.args)
@@ -330,6 +343,12 @@ mod unix {
         if request.program == Program::Kind {
             command.env("KIND_EXPERIMENTAL_PROVIDER", "docker");
         }
+        if request.program == Program::Make {
+            // Each of these adds Makefiles or options to the admitted command line.
+            for name in ["MAKEFILES", "MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS"] {
+                command.env_remove(name);
+            }
+        }
         if request.program == Program::Helm {
             command.env_clear();
             if let Some(path) = std::env::var_os("PATH") {
@@ -345,13 +364,7 @@ mod unix {
         if let Some(config) = request.kubeconfig {
             command.env("KUBECONFIG", config);
         }
-        let mut child = command.spawn().map_err(|_| {
-            Error::new(
-                ErrorCode::Provider,
-                format!("Could not start {}.", request.program.name()),
-            )
-        })?;
-        supervise_and_reap(cancelled, &mut child, &request)
+        command
     }
 
     fn supervise_and_reap(
@@ -500,9 +513,34 @@ mod unix {
         use ix_trace_rs::trace;
 
         use super::{
-            Cancellation, Command, CommandRequest, Duration, ErrorCode, Program, Stdio,
+            Cancellation, Command, CommandRequest, Duration, ErrorCode, Program, Stdio, command,
             supervise_and_reap,
         };
+
+        #[test]
+        #[trace("FR-106-AC-3")]
+        fn a_build_inherits_no_make_variables() {
+            let request = |program| CommandRequest {
+                program,
+                args: &[],
+                input: &[],
+                docker_host: None,
+                kubeconfig: None,
+                timeout: Duration::from_secs(1),
+            };
+            let removed = |program| {
+                command(&request(program), false)
+                    .get_envs()
+                    .filter(|(_, value)| value.is_none())
+                    .filter_map(|(name, _)| name.to_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                removed(Program::Make),
+                ["GNUMAKEFLAGS", "MAKEFILES", "MAKEFLAGS", "MFLAGS"]
+            );
+            assert_eq!(removed(Program::Kind), [] as [String; 0]);
+        }
 
         #[test]
         #[ignore = "spawned only by the supervision test"]
