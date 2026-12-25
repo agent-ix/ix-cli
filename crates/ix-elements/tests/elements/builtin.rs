@@ -34,12 +34,12 @@ fn the_module_repository_builds_and_passes_admission() {
     );
 
     let readme = fs::read_to_string(path.join("README.md")).unwrap();
-    let build = readme
+    let install = readme
         .lines()
         .find_map(|line| line.strip_prefix("cargo "))
         .unwrap();
     let built = Command::new(env!("CARGO"))
-        .args(build.split_whitespace())
+        .args(install.split_whitespace())
         .arg("--offline")
         .current_dir(&path)
         .env_remove("CARGO_TARGET_DIR")

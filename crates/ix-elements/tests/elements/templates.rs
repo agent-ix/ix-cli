@@ -156,11 +156,11 @@ fn attributes_and_operator_configuration_do_not_change_template_bytes() {
     let hooks = fixture.repositories.path("hooks");
     fs::create_dir(&hooks).unwrap();
     let config = fixture.repositories.path("gitconfig");
-    let mut text = fs::read_to_string(&config).unwrap();
-    text.push_str(&format!(
-        "[filter \"broken\"]\n\tsmudge = false\n\trequired = true\n[core]\n\tautocrlf = true\n\thooksPath = {}\n",
+    let inherited = fs::read_to_string(&config).unwrap();
+    let text = format!(
+        "{inherited}[filter \"broken\"]\n\tsmudge = false\n\trequired = true\n[core]\n\tautocrlf = true\n\thooksPath = {}\n",
         hooks.display()
-    ));
+    );
     fs::write(&config, text).unwrap();
     // A file that cannot run makes Git fail if it starts the hook.
     let hook = hooks.join("reference-transaction");
