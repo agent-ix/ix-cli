@@ -10,9 +10,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, ArtifactLimits, ArtifactProvider, ArtifactRequest, CommitPhase, FailurePoint,
-    Installer, LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts,
-    ReceiptAction, TrustId, Uninterrupted,
+    ArtifactAccess, ArtifactLimits, ArtifactProvider, ArtifactRequest, CommitPhase,
+    ContributionBinding, FailurePoint, Installer, LifecycleCause, LifecycleCode, LifecycleControl,
+    LifecycleError, LocalArtifacts, ReceiptAction, TrustId, Uninterrupted,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource, InstallScope,
@@ -51,7 +51,7 @@ fn restored_dependency_trust_requires_explicit_reactivation() {
     );
     fixture.trust.authorize_module("tool", Some(TrustId(21)));
     let fresh = fixture.installer();
-    assert!(fresh.bindings().unwrap().is_empty());
+    assert_eq!(fresh.bindings().unwrap(), [] as [ContributionBinding; 0]);
     assert_eq!(
         fresh.authorize(&dependant).err().unwrap().code(),
         LifecycleCode::TrustDenied
@@ -165,7 +165,10 @@ fn exact_package_repairs_damaged_retained_content() {
             old.first().unwrap().ineligible,
             Some(LifecycleCode::ArtifactMismatch)
         );
-        assert!(installer.bindings().unwrap().is_empty());
+        assert_eq!(
+            installer.bindings().unwrap(),
+            [] as [ContributionBinding; 0]
+        );
         assert_eq!(
             installer.authorize(&binding).err().unwrap().code(),
             LifecycleCode::ArtifactMismatch
@@ -528,7 +531,7 @@ fn install_from(
         .map_err(|error| error.code());
     assert_eq!(outcome.is_err(), installer.list().unwrap().is_empty());
     let requested = provider.releases.into_inner();
-    assert!(!requested.is_empty());
+    assert_ne!(requested, [] as [ArtifactIdentity; 0]);
     assert!(requested.iter().all(|identity| {
         lock.artifacts()
             .iter()
