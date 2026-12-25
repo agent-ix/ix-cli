@@ -27,3 +27,6 @@ description: "Requirements for the Rust IX host."
 * [FR-141 Restore the previous binary after a failed update](./FR-141-restore-previous-binary.md)
 * [FR-142 Show cached update notices and install only by opt-in](./FR-142-cached-update-notices.md)
 * [FR-143 Diagnose the environment for a command surface](./FR-143-environment-doctor.md)
+* [FR-180 Package one binary as a native archive and an npm candidate](./FR-180-package-native-candidate.md)
+* [FR-181 Verify a staged candidate by clean installation](./FR-181-verify-staged-candidate.md)
+* [FR-182 Restore the supported previous binary over a candidate](./FR-182-restore-supported-previous-binary.md)
