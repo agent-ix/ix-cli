@@ -54,6 +54,8 @@ enum ReadyReply {
     Healthy,
     Starting,
     NeverReady,
+    ForbiddenAtFirst,
+    Forbidden,
     Denied,
     Invalid,
 }
@@ -313,6 +315,11 @@ impl Executor for Fixture {
                 Ok(ApiReadiness::Pending)
             }
             ReadyReply::NeverReady => Ok(ApiReadiness::Pending),
+            ReadyReply::Forbidden => Ok(ApiReadiness::Forbidden),
+            ReadyReply::ForbiddenAtFirst => {
+                state.ready_reply = ReadyReply::Healthy;
+                Ok(ApiReadiness::Forbidden)
+            }
             ReadyReply::Denied => Err(Error::new(
                 ErrorCode::ApiDenied,
                 "Fixture readiness denied.",
@@ -1148,24 +1155,47 @@ fn readiness_retries_pending_transport_before_polling_the_bound_api()
 fn readiness_retries_authenticated_startup_without_falling_back()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
-    let fixture = Fixture::new();
-    {
-        let mut state = fixture.state.borrow_mut();
-        state.use_scoped = true;
-        state.ready_reply = ReadyReply::Starting;
+    for reply in [ReadyReply::Starting, ReadyReply::ForbiddenAtFirst] {
+        let fixture = Fixture::new();
+        {
+            let mut state = fixture.state.borrow_mut();
+            state.use_scoped = true;
+            state.ready_reply = reply;
+        }
+        let cluster = fixture.cluster(tmp.path())?;
+        assert_eq!(cluster.power(Power::Start, None)?.api_ready, Some(true));
+        assert_eq!(
+            fixture
+                .state
+                .borrow()
+                .calls
+                .iter()
+                .filter(|call| call.contains("/readyz"))
+                .count(),
+            2
+        );
     }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-068-AC-4")]
+fn a_denial_throughout_the_deadline_fails_with_the_observed_nodes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    fixture.state.borrow_mut().ready_reply = ReadyReply::Forbidden;
     let cluster = fixture.cluster(tmp.path())?;
-    assert_eq!(cluster.power(Power::Start, None)?.api_ready, Some(true));
-    assert_eq!(
-        fixture
-            .state
-            .borrow()
-            .calls
-            .iter()
-            .filter(|call| call.contains("/readyz"))
-            .count(),
-        2
-    );
+    let failure = cluster
+        .power(Power::Start, Some(&mut WarningHook))
+        .err()
+        .ok_or_else(|| unavailable("a lasting denial must fail start"))?;
+    let (report, error) = failure.into_parts();
+    assert_eq!(error.code(), ErrorCode::ApiDenied);
+    assert_eq!(outcomes(&report), [MemberOutcome::Running; 2]);
+    assert_eq!(report.api_ready, None);
+    assert_eq!(report.tunnel_warning, None);
+    assert_eq!(fixture.paused.get(), Duration::from_secs(60));
     Ok(())
 }
 

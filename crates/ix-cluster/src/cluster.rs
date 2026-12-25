@@ -970,6 +970,7 @@ impl<E: Executor> Cluster<'_, E> {
     pub(crate) fn wait_api(&self, context: &Context) -> Result<bool, Error> {
         crate::readiness::verify_auth(&context.user)?;
         let deadline = self.executor.now() + API_LIMIT;
+        let mut forbidden = false;
         while let Some(remaining) = time_left(self.executor, deadline) {
             let tick = self.executor.now();
             if self
@@ -980,15 +981,18 @@ impl<E: Executor> Cluster<'_, E> {
                 let Some(remaining) = time_left(self.executor, deadline) else {
                     break;
                 };
-                if self
+                let readiness = self
                     .executor
-                    .api_readiness(context, remaining.min(API_INTERVAL))?
-                    == ApiReadiness::Ready
-                {
+                    .api_readiness(context, remaining.min(API_INTERVAL))?;
+                if readiness == ApiReadiness::Ready {
                     return Ok(true);
                 }
+                forbidden = readiness == ApiReadiness::Forbidden;
             }
             nap(self.executor, deadline.min(tick + API_INTERVAL))?;
+        }
+        if forbidden {
+            return Err(crate::readiness::denied());
         }
         Ok(false)
     }

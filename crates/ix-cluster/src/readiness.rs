@@ -93,12 +93,17 @@ pub(crate) fn probe(
             }
         }
         StatusCode::INTERNAL_SERVER_ERROR => Ok(ApiReadiness::Pending),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::new(
-            ErrorCode::ApiDenied,
-            "The verified Kubernetes API denied readiness for the selected principal.",
-        )),
+        StatusCode::FORBIDDEN => Ok(ApiReadiness::Forbidden),
+        StatusCode::UNAUTHORIZED => Err(denied()),
         _ => Err(invalid_reply()),
     }
+}
+
+pub(crate) fn denied() -> Error {
+    Error::new(
+        ErrorCode::ApiDenied,
+        "The verified Kubernetes API denied readiness for the selected principal.",
+    )
 }
 
 /// Client for the inline principal, with the header that a bearer principal needs.
@@ -279,7 +284,7 @@ mod tests {
                 "403 Forbidden",
                 "",
                 "fixture-selected",
-                Err(ErrorCode::ApiDenied),
+                Ok(ApiReadiness::Forbidden),
             ),
             (
                 "302 Found",

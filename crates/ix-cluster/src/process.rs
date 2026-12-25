@@ -98,6 +98,8 @@ pub enum ApiReadiness {
     Ready,
     /// The API is still initializing, or nothing serves its published port yet.
     Pending,
+    /// The API refused the principal, as it also does before it has loaded its rules.
+    Forbidden,
 }
 
 /// Execute a provider request within its deadline and cancellation scope.
