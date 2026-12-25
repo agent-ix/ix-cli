@@ -156,7 +156,7 @@ or `self_service`. Drives identity's gate on `POST /users/register`.
 | `ix local auth tenant set-default <email> --tenant <id>` | FR-042 | Re-pin a user's default tenant (identity FR-033 PATCH). |
 | `ix local auth tenant remove <email> --tenant <id>` | FR-042 | Soft-delete a membership (identity FR-033 DELETE). |
 | `ix local auth create-user <email> --tenant <id>` | FR-043 | Orchestrator: invite + headless-accept + tenant-assign in one call. Optionally saves the credential to the agent-browser vault. |
-| `ix local auth kubeconfig rotate` | FR-045 | Delete + recreate the SA token Secret. Revokes every outstanding operator-scoped kubeconfig. Cluster-admin operation. |
+| `ix local auth kubeconfig rotate` | FR-045 | Replace the ServiceAccount and its token Secret. Revokes every outstanding operator-scoped kubeconfig. Cluster-admin operation. |
 
 ## Recovery cookbook
 
@@ -202,18 +202,34 @@ kubectl get secret -n system admin-bootstrap -o jsonpath='{.data.password}' | ba
 ### Suspected scoped-kubeconfig leak (deliberate revocation)
 
 ```bash
-# Switch to cluster-admin first (kubeconfig rotate requires delete on the Secret)
+# Switch to cluster-admin first (rotation replaces the ServiceAccount and the Secret)
 export KUBECONFIG=~/.kube/ix-cluster-admin.yaml
 ix local auth kubeconfig rotate           # FR-045, coming soon
-# Manual fallback until FR-045 ships:
-kubectl delete secret -n system ix-cli-admin-token
-# SA controller recreates the Secret with a fresh token within seconds
+# Manual fallback until FR-045 ships. Save both objects without their token
+# or the metadata that Kubernetes wrote for the old account:
+kubectl get serviceaccount -n system ix-cli-admin -o json | jq '
+  {apiVersion, kind, imagePullSecrets, automountServiceAccountToken,
+   metadata: (.metadata | {name, namespace, labels, annotations})}
+  | with_entries(select(.value != null))' > ix-cli-admin.json
+kubectl get secret -n system ix-cli-admin-token -o json | jq '
+  def keep: (. // {}) | with_entries(select(.key | startswith("kubernetes.io/") | not));
+  {apiVersion, kind, type,
+   metadata: (.metadata | {name, namespace, labels: (.labels | keep),
+     annotations: ((.annotations | keep)
+       + {"kubernetes.io/service-account.name": "ix-cli-admin"})})}' > ix-cli-admin-token.json
+# Check that both files are complete, then replace the account:
+kubectl delete serviceaccount -n system ix-cli-admin
+kubectl wait --for=delete secret/ix-cli-admin-token -n system --timeout=30s
+kubectl create -f ix-cli-admin.json
+kubectl create -f ix-cli-admin-token.json
 # Re-issue the scoped kubeconfig
 ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml --force
 export KUBECONFIG=~/.kube/ix-local.yaml
 ```
 
-All outstanding scoped kubeconfigs are invalidated by the token rotate.
+Replacing the ServiceAccount invalidates every outstanding scoped kubeconfig
+and every token minted from one. Deleting only the Secret is not enough:
+Kubernetes does not recreate it, and minted tokens stay valid.
 
 ## See also
 
