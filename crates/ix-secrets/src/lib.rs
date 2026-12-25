@@ -9,11 +9,13 @@ mod address;
 mod age_store;
 mod error;
 mod keyring;
+pub mod policy;
 mod session;
 
 pub use address::{CatalogAddress, CredentialAddress, Declaration, LegacyId};
-pub use age_store::{AgeSelection, AgeStores};
+pub use age_store::AgeStores;
 pub use error::{SecretsError, SecretsErrorCode};
 pub use ix_cli_kit::secrets::{DeleteStatus, Presence, SecretValue};
 pub use keyring::{Keyring, SystemKeyring};
-pub use session::{Backend, BackendMode, BackendSelection, CredentialSource, Resolved, Session};
+pub use policy::{AgeSelection, BackendMode};
+pub use session::{Backend, BackendSelection, CredentialSource, Resolved, Session};

@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 use ix_trace_rs::implements;
 
+use crate::policy::{AgeMutation, AgeWriteRefusal, authorize_age_write};
 use crate::{
-    CredentialAddress, DeleteStatus, Presence, SecretValue, SecretsError, SecretsErrorCode,
+    AgeSelection, CredentialAddress, DeleteStatus, Presence, SecretValue, SecretsError,
+    SecretsErrorCode,
 };
 
 #[cfg(target_os = "linux")]
@@ -22,15 +24,6 @@ mod platform;
 mod unsupported;
 #[cfg(not(target_os = "linux"))]
 use unsupported as platform;
-
-/// The authority selected for age operations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AgeSelection {
-    /// The shared npm store, with read-only access.
-    Shared,
-    /// The operator-selected Rust store, with write access.
-    Isolated,
-}
 
 /// The user-root-based age stores and the operator's invocation selector.
 pub struct AgeStores {
@@ -125,23 +118,28 @@ impl AgeStores {
         platform::delete(&self.user_root, &file, cancelled)
     }
 
+    #[implements("FR-080-AC-5")]
     pub(crate) fn import(&self, cancelled: &dyn Fn() -> bool) -> Result<(), SecretsError> {
-        if self.selection()? == AgeSelection::Shared {
-            return Err(SecretsErrorCode::AgeSelectionInvalid.into());
-        }
+        authorize_age_write(self.selection()?, AgeMutation::Import).map_err(write_refusal)?;
         platform::import(&self.user_root, cancelled)
     }
 
-    #[implements("FR-080-AC-3")]
+    #[implements("FR-080-AC-3", "FR-080-AC-5")]
     fn write_target<'a>(
         &self,
         address: &'a CredentialAddress,
     ) -> Result<SecretFile<'a>, SecretsError> {
-        if self.selection()? == AgeSelection::Shared {
-            return Err(SecretsErrorCode::SharedAgeReadOnly.into());
-        }
+        authorize_age_write(self.selection()?, AgeMutation::Entry).map_err(write_refusal)?;
         Ok(isolated(address))
     }
+}
+
+fn write_refusal(refusal: AgeWriteRefusal) -> SecretsError {
+    match refusal {
+        AgeWriteRefusal::SharedReadOnly => SecretsErrorCode::SharedAgeReadOnly,
+        AgeWriteRefusal::IsolatedSelectionRequired => SecretsErrorCode::AgeSelectionInvalid,
+    }
+    .into()
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

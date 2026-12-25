@@ -8,21 +8,11 @@ use std::sync::OnceLock;
 
 use ix_trace_rs::implements;
 
+use crate::policy::{BackendPlan, select_backend};
 use crate::{
-    AgeStores, CredentialAddress, Declaration, DeleteStatus, Keyring, Presence, SecretValue,
-    SecretsError, SecretsErrorCode,
+    AgeStores, BackendMode, CredentialAddress, Declaration, DeleteStatus, Keyring, Presence,
+    SecretValue, SecretsError, SecretsErrorCode,
 };
-
-/// Requested backend mode supplied by the settings owner.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BackendMode {
-    /// Probe the keyring before falling back to age.
-    Auto,
-    /// Use only the operating-system keyring.
-    Keyring,
-    /// Use only the selected age store.
-    AgeFile,
-}
 
 impl TryFrom<&str> for BackendMode {
     type Error = SecretsError;
@@ -119,7 +109,7 @@ pub struct Session<K, E> {
     keyring: K,
     environment: E,
     age: AgeStores,
-    selection: OnceLock<Result<BackendSelection, SecretsError>>,
+    selection: OnceLock<Result<BackendPlan<SecretsError>, SecretsError>>,
 }
 
 impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
@@ -139,27 +129,30 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
     ///
     /// # Errors
     /// Returns pinned keyring errors or age selection errors.
-    #[implements("FR-078-AC-2", "FR-078-AC-3")]
+    #[implements("FR-078-AC-2", "FR-078-AC-3", "FR-078-AC-7", "FR-078-AC-8")]
     pub fn selected_backend(&self) -> Result<BackendSelection, SecretsError> {
-        *self.selection.get_or_init(|| {
-            let mut fallback = None;
-            if self.mode != BackendMode::AgeFile {
-                match self.keyring.probe() {
-                    Ok(()) => {
-                        return Ok(BackendSelection {
-                            backend: Backend::Keyring,
-                            fallback,
-                        });
-                    }
-                    Err(error) if self.mode == BackendMode::Keyring => return Err(error),
-                    Err(error) => fallback = Some(error.code()),
-                }
-            }
-            self.age.selection()?;
-            Ok(BackendSelection {
+        let decide = |recorded| {
+            select_backend(
+                recorded,
+                self.mode,
+                || self.keyring.probe(),
+                || self.age.selection().map(|_| ()),
+            )
+        };
+        let plan = if let Some(recorded) = self.selection.get() {
+            decide(Some(*recorded))
+        } else {
+            *self.selection.get_or_init(|| decide(None))
+        }?;
+        Ok(match plan {
+            BackendPlan::Keyring => BackendSelection {
+                backend: Backend::Keyring,
+                fallback: None,
+            },
+            BackendPlan::AgeFile { fallback } => BackendSelection {
                 backend: Backend::AgeFile,
-                fallback,
-            })
+                fallback: fallback.map(SecretsError::code),
+            },
         })
     }
 
