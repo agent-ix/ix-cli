@@ -182,7 +182,7 @@ impl ConfigSnapshot {
                 insert_overlay(
                     &mut merged,
                     &key,
-                    Value::String(value.to_string_lossy().into_owned()),
+                    namespace.environment_value(&key, &value.to_string_lossy()),
                     Origin::Environment(name),
                     &mut raw_origins,
                 )?;

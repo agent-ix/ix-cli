@@ -225,7 +225,7 @@ fn honors_baseline_types_defaults_and_local_ingress_precedence() -> Result<(), B
         _ => None,
     };
     let core = store.snapshot("core", &env, &[])?;
-    assert_eq!(core.get("telemetry.enabled"), Some(&json!(true)));
+    assert_eq!(core.get("telemetry.enabled"), Some(&json!(false)));
     assert_eq!(
         core.get("auth.expiresAt"),
         Some(&json!("2026-12-24T10:30:00Z"))
@@ -350,6 +350,69 @@ fn protects_prior_bytes_and_allows_explicit_repair() -> Result<(), Box<dyn Error
         Some(&json!("light"))
     );
     assert_eq!(fixture.path("user").read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[trace("FR-087-AC-7")]
+#[test]
+fn consent_edits_store_only_the_boolean_that_was_typed() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let store = fixture.store(true)?;
+    let enabled = |env: Option<&'static str>| -> Result<_, ConfigError> {
+        let env = |name: &str| env.filter(|_| name == "IX_TELEMETRY").map(OsString::from);
+        Ok(store
+            .snapshot("core", &env, &[])?
+            .get("telemetry.enabled")
+            .cloned())
+    };
+    for (key, raw, expected) in [
+        ("telemetry.enabled", "true", true),
+        ("telemetry.enabled", "false", false),
+        ("telemetry", r#"{"enabled":true}"#, true),
+        ("telemetry", r#"{"enabled":false}"#, false),
+    ] {
+        let file = store.set("core", key, raw)?;
+        let stored = format!("telemetry:\n  enabled: {expected}\n");
+        assert!(fs::read_to_string(file)?.contains(&stored), "{key} {raw}");
+        assert_eq!(enabled(None)?, Some(json!(expected)));
+    }
+
+    let file = store.set("core", "telemetry.enabled", "true")?;
+    let before = fs::read(&file)?;
+    for (key, raw) in [
+        ("telemetry.enabled", "0"),
+        ("telemetry.enabled", "1"),
+        ("telemetry.enabled", "no"),
+        ("telemetry.enabled", "off"),
+        ("telemetry.enabled", "TRUE"),
+        ("telemetry.enabled", " true"),
+        ("telemetry.enabled", ""),
+        ("telemetry", r#"{"enabled":"true"}"#),
+        ("telemetry", r#"{"enabled":"false"}"#),
+        ("telemetry", r#"{"enabled":1}"#),
+    ] {
+        let error = store
+            .set("core", key, raw)
+            .expect_err("consent accepts only a boolean");
+        assert_eq!(error.code(), ErrorCode::InvalidField, "{key} {raw}");
+        assert_eq!(fs::read(&file)?, before, "{key} {raw}");
+    }
+    for (value, expected) in [("true", true), ("false", false), ("0", false), ("1", false)] {
+        assert_eq!(enabled(Some(value))?, Some(json!(expected)), "{value}");
+    }
+
+    for value in ["'true'", "'false'", "1"] {
+        fixture.yaml(
+            "user/config.yaml",
+            &format!("telemetry:\n  enabled: {value}\n"),
+        )?;
+        assert_eq!(enabled(None)?, Some(json!(false)), "{value}");
+        let file = store.set("core", "theme", "dark")?;
+        assert!(
+            fs::read_to_string(file)?.contains("telemetry:\n  enabled: false\n"),
+            "{value}"
+        );
+    }
     Ok(())
 }
 

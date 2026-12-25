@@ -196,6 +196,42 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
     Ok(())
 }
 
+#[test]
+#[trace("FR-087-AC-7")]
+fn actual_binary_turns_recording_off_with_the_documented_setting() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    // Consent and the edited settings share one root unless the operator selects another.
+    let run = |route: &[&str]| fixture.command(route).env_remove("IX_CONFIG_ROOT").output();
+    let enabled = ["config", "set", "telemetry.enabled", "true"];
+    let read = ["config", "get", "theme"];
+
+    assert!(run(&enabled)?.status.success());
+    assert!(run(&read)?.status.success());
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+
+    let disabled = run(&["config", "set", "telemetry.enabled", "false"])?;
+    assert!(disabled.status.success(), "{disabled:?}");
+    assert!(!fixture.record().exists());
+    assert!(fs::read_to_string(fixture.consent())?.contains(NO));
+    assert!(run(&read)?.status.success());
+    assert!(!fixture.record().exists());
+
+    for value in ["0", "no", "off"] {
+        let refused = run(&["config", "set", "telemetry.enabled", value])?;
+        assert_eq!(
+            refused.status.code(),
+            Some(i32::from(Outcome::Invalid.code())),
+            "{value}"
+        );
+    }
+    private_file(&fixture.consent(), "telemetry:\n  enabled: 'true'\n")?;
+    assert!(run(&["config", "set", "theme", "dark"])?.status.success());
+    assert!(run(&read)?.status.success());
+    assert!(!fixture.record().exists());
+    Ok(())
+}
+
 fn check_default_root_precedence(
     fixture: &Fixture,
     route: &[&str],

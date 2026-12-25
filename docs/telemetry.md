@@ -14,9 +14,15 @@ To turn it on for one command, set `IX_TELEMETRY=true` in its environment. This
 variable takes precedence over the setting. Any value other than `true` turns
 telemetry off for that command.
 
+The setting accepts only `true` or `false`. In the file, write the value without
+quotes.
+
 `ix` reads the setting only from your user configuration, which is
 `$XDG_CONFIG_HOME/ix/config.yaml` or `~/.config/ix/config.yaml`. A project file,
 `--config-root` or `IX_CONFIG_ROOT` cannot turn telemetry on.
+
+If you set `IX_CONFIG_ROOT`, `ix config set` changes that other location. Prefix
+the command with `env -u IX_CONFIG_ROOT` to turn telemetry on or off.
 
 ## Read the record
 

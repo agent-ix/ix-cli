@@ -74,6 +74,8 @@ pub enum FieldKind {
     Choice(&'static [&'static str]),
     /// A boolean with legacy truthiness coercion.
     LegacyBoolean,
+    /// An operator's consent. Every value except an exact true is a refusal.
+    Consent,
     /// A boolean or a case-insensitive true/false string.
     StrictBoolean,
     /// A finite, uncoerced YAML number.
@@ -195,9 +197,19 @@ impl Namespace {
             serde_json::from_str(raw)
                 .map_err(|_| ConfigError::field(key, "expected a JSON collection"))?
         } else {
-            Value::String(raw.into())
+            kind.scalar(raw)
         };
+        if !kind.states_consent(&value) {
+            return Err(ConfigError::field(key, FieldKind::Consent.expectation()));
+        }
         kind.validate(value, &mut key.to_vec())
+    }
+
+    /// Interpret an environment value for a declared scalar field.
+    pub(crate) fn environment_value(self, key: &[&str], raw: &str) -> Value {
+        key.iter()
+            .try_fold(self.root, |kind, part| kind.child(part))
+            .map_or_else(|| Value::String(raw.into()), |kind| kind.scalar(raw))
     }
 }
 
@@ -225,6 +237,30 @@ impl FieldKind {
             Self::Record(kind) => Some(*kind),
             Self::Nullable(kind) => kind.child(key),
             _ => None,
+        }
+    }
+
+    /// Text from an argument or the environment, where only consent has exact literals.
+    #[implements("FR-087-AC-7")]
+    fn scalar(self, raw: &str) -> Value {
+        match (self, raw) {
+            (Self::Consent, "true") => Value::Bool(true),
+            (Self::Consent, "false") => Value::Bool(false),
+            _ => Value::String(raw.into()),
+        }
+    }
+
+    /// Whether every consent field supplied by an edit is a boolean.
+    #[implements("FR-087-AC-7")]
+    fn states_consent(self, value: &Value) -> bool {
+        match self {
+            Self::Consent => value.is_boolean(),
+            Self::Object(fields, _) => fields.iter().all(|field| {
+                value
+                    .get(field.name)
+                    .is_none_or(|value| field.kind.states_consent(value))
+            }),
+            _ => true,
         }
     }
 
@@ -268,6 +304,7 @@ impl FieldKind {
                 Value::String(text)
             }
             (Self::LegacyBoolean, value) => Value::Bool(legacy_truthiness(&value)),
+            (Self::Consent, value) => Value::Bool(value == Value::Bool(true)),
             (Self::StrictBoolean, Value::Bool(value)) => Value::Bool(value),
             (Self::StrictBoolean, Value::String(text))
                 if text.trim().eq_ignore_ascii_case("true") =>
@@ -316,7 +353,7 @@ impl FieldKind {
             Self::Domain => "expected a domain with at least two labels",
             Self::UtcDateTime => "expected a UTC ISO date and time",
             Self::Choice(_) => "expected a declared value",
-            Self::LegacyBoolean | Self::StrictBoolean => "expected true or false",
+            Self::LegacyBoolean | Self::Consent | Self::StrictBoolean => "expected true or false",
             Self::Number | Self::Integer(..) => "expected a number",
             Self::Nullable(kind) => kind.expectation(),
             Self::Array(..) => "expected a list of the required length",

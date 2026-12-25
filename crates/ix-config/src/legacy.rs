@@ -61,8 +61,7 @@ pub static CORE: Namespace = Namespace::new(
         Field::new(
             "telemetry",
             Kind::Object(
-                &[Field::new("enabled", Kind::LegacyBoolean, Some("false"))
-                    .with_env("IX_TELEMETRY")],
+                &[Field::new("enabled", Kind::Consent, Some("false")).with_env("IX_TELEMETRY")],
                 None,
             ),
             EMPTY_OBJECT,
