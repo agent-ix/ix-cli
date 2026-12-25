@@ -8,10 +8,14 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Output, Stdio};
 
+use ix_marketplace::execution::child_environment;
+use ix_trace_rs::implements;
+
 use crate::{ElementError, ElementErrorCode};
 
 /// Variables that would redirect Git to a repository selected by the caller's process.
-const REPOSITORY_VARIABLES: [&str; 9] = [
+/// Other programs pass them to the Git commands that they start.
+const REPOSITORY_VARIABLES: [&str; 12] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -21,6 +25,9 @@ const REPOSITORY_VARIABLES: [&str; 9] = [
     "GIT_NAMESPACE",
     "GIT_PREFIX",
     "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_IMPLICIT_WORK_TREE",
 ];
 
 /// The installed programs and the environment they receive.
@@ -47,13 +54,20 @@ impl Tools {
         self
     }
 
-    /// Git with the operator's configuration and credentials, bound to no repository.
+    /// Git with the operator's configuration and credentials.
     pub(crate) fn git(&self) -> Command {
-        let mut command = self.command("git");
-        for variable in REPOSITORY_VARIABLES {
-            command.env_remove(variable);
-        }
+        self.command("git")
+    }
+
+    /// The template renderer. It runs hooks from the template repository, so it does
+    /// not receive the caller's credentials.
+    #[implements("FR-147-AC-8")]
+    pub(crate) fn renderer(&self) -> Command {
+        let mut command = Command::new("cookiecutter");
         command
+            .env_clear()
+            .envs(child_environment(std::env::vars_os(), None));
+        self.configure(command)
     }
 
     /// Git with no operator or system configuration, for reading and writing the cache.
@@ -68,9 +82,17 @@ impl Tools {
         command
     }
 
+    /// A program with the caller's environment, bound to no repository.
     pub(crate) fn command(&self, program: &str) -> Command {
-        let mut command = Command::new(program);
+        self.configure(Command::new(program))
+    }
+
+    #[implements("FR-147-AC-7")]
+    fn configure(&self, mut command: Command) -> Command {
         command.envs(self.environment.iter().map(|(name, value)| (name, value)));
+        for variable in REPOSITORY_VARIABLES {
+            command.env_remove(variable);
+        }
         command
     }
 }

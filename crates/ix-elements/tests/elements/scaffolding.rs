@@ -59,7 +59,21 @@ fn a_project_is_published_alone_with_its_modes() {
 #[test]
 #[trace("FR-147-AC-2")]
 fn unusable_names_are_refused() {
-    for name in ["", " ", "--", "a/b", "a\\b", "..", "a..b", "a\nb", "é"] {
+    for name in [
+        "",
+        " ",
+        "--",
+        "a/b",
+        "a\\b",
+        "..",
+        "a..b",
+        "a\nb",
+        "é",
+        "a {{ 1 }}",
+        "a {% raw %}",
+        "a {# b #}",
+        "a}",
+    ] {
         let error = name.parse::<ProjectName>().unwrap_err();
         assert_eq!(error.code(), ElementErrorCode::NameInvalid, "{name:?}");
     }
@@ -76,6 +90,25 @@ fn unusable_names_are_refused() {
     ] {
         assert_eq!(name.parse::<ProjectName>().unwrap().slug(), slug);
     }
+}
+
+#[test]
+#[trace("FR-147-AC-2")]
+fn a_name_cannot_hold_a_delimiter_that_the_template_sets() {
+    let fixture = Fixture::new();
+    let declaration = r#"{
+        "project_name": "Demo",
+        "_jinja2_env_vars": {"variable_start_string": "[[", "variable_end_string": "]]"}
+    }"#;
+    fixture
+        .repositories
+        .commit(SERVICE, &[(TEMPLATE[0].0, declaration), TEMPLATE[1]]);
+    let template = fixture.template(SERVICE, TemplateAccess::Online).unwrap();
+    let project = fixture.project("App [[ 1 ]]", RepositorySteps::None);
+    let error = scaffold(&project, &template, &fixture.tools()).unwrap_err();
+    assert_eq!(error.code(), ElementErrorCode::NameInvalid);
+    assert!(!fixture.output().exists());
+    assert!(fixture.repositories.calls("cookiecutter").is_empty());
 }
 
 #[test]
@@ -199,11 +232,34 @@ fn later_failures_keep_and_name_the_published_project() {
         fs::remove_dir_all(&destination).unwrap();
     }
 
+    // Only the doubles are on this path, so `git` and then `gh` are missing.
     let bin = fixture.repositories.path("bin");
-    fs::remove_file(bin.join("cookiecutter")).unwrap();
+    fs::remove_file(bin.join("gh")).unwrap();
     let template = fixture.template(SERVICE, TemplateAccess::Offline).unwrap();
     let project = fixture.project("My App", RepositorySteps::Remote);
     let tools = fixture.tools().with_environment("PATH", &bin);
+    let committed = tools
+        .clone()
+        .with_environment("IX_TEST_RENDER", "repository");
+    for (tools, step, tool) in [(&tools, "commit", "git"), (&committed, "remote", "gh")] {
+        let error = scaffold(&project, &template, tools).unwrap_err();
+        assert_eq!(error.code(), ElementErrorCode::RepositoryFailed);
+        assert_eq!(error.context()["step"], step);
+        assert_eq!(error.context()["tool"], tool);
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("`{tool}` is required")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&destination.display().to_string()),
+            "{message}"
+        );
+        assert!(destination.join("README.md").is_file());
+        fs::remove_dir_all(&destination).unwrap();
+    }
+
+    fs::remove_file(bin.join("cookiecutter")).unwrap();
     let error = scaffold(&project, &template, &tools).unwrap_err();
     assert_eq!(error.code(), ElementErrorCode::ToolUnavailable);
     assert_eq!(error.context()["tool"], "cookiecutter");

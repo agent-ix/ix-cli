@@ -12,7 +12,7 @@ use ix_trace_rs::implements;
 use tempfile::TempDir;
 
 use crate::builtin::{BuiltinRepository, ELEMENT_TOPIC};
-use crate::template::{TemplateCheckout, validate_template};
+use crate::template::{TemplateCheckout, inspect, sets_delimiter};
 use crate::tools::run_visible;
 use crate::{ElementError, ElementErrorCode, Project, RepositorySteps, Tools};
 
@@ -106,7 +106,13 @@ impl Stage {
     /// Validates the template and destination, then creates the staging directory.
     pub(crate) fn begin(project: &Project, template: &Template) -> Result<Self, ElementError> {
         if let Template::Repository { checkout, .. } = template {
-            validate_template(checkout.root())?;
+            let declaration = inspect(checkout.root())?;
+            if sets_delimiter(&declaration, project.name.as_str()) {
+                return Err(ElementError::new(
+                    ElementErrorCode::NameInvalid,
+                    "The project name contains an expression delimiter of this template.",
+                ));
+            }
         }
         let output = &project.output;
         require_vacant(&output.join(template.expected_directory(project)))?;
@@ -128,7 +134,11 @@ impl Stage {
         tools: &Tools,
     ) -> Result<PathBuf, ElementError> {
         self.render(project, template, tools)?;
-        let (directory, destination) = self.publish(&project.output)?;
+        let directory = self.rendered()?;
+        if let Template::Repository { checkout, .. } = template {
+            checkout.keep_for_offline(tools)?;
+        }
+        let destination = self.publish(&directory, &project.output)?;
         prepare_repository(project, template, tools, &directory, &destination)?;
         Ok(destination)
     }
@@ -148,7 +158,7 @@ impl Stage {
                     .map_err(|error| ElementError::storage("write", self.0.path(), &error));
             }
         };
-        let mut command = tools.command("cookiecutter");
+        let mut command = tools.renderer();
         command
             .arg(checkout.root())
             .args(["--no-input", "--output-dir"])
@@ -166,9 +176,9 @@ impl Stage {
         }
     }
 
-    /// Moves the single generated directory to its vacant destination.
-    #[implements("FR-147-AC-1", "FR-147-AC-3", "FR-147-AC-4")]
-    fn publish(self, output: &Path) -> Result<(String, PathBuf), ElementError> {
+    /// Returns the name of the single generated directory.
+    #[implements("FR-147-AC-4")]
+    fn rendered(&self) -> Result<String, ElementError> {
         let unreadable = |error| ElementError::storage("read", self.0.path(), &error);
         let invalid = || {
             ElementError::new(
@@ -181,15 +191,20 @@ impl Stage {
         if entries.next().is_some() || !entry.file_type().map_err(unreadable)?.is_dir() {
             return Err(invalid());
         }
-        let directory = entry
+        entry
             .file_name()
             .into_string()
             .ok()
             .filter(|name| portable_name(name))
-            .ok_or_else(invalid)?;
-        let destination = output.join(&directory);
+            .ok_or_else(invalid)
+    }
+
+    /// Moves the generated directory to its vacant destination.
+    #[implements("FR-147-AC-1", "FR-147-AC-3")]
+    fn publish(self, directory: &str, output: &Path) -> Result<PathBuf, ElementError> {
+        let destination = output.join(directory);
         require_vacant(&destination)?;
-        publish_directory(&entry.path(), &destination).map_err(|error| {
+        publish_directory(&self.0.path().join(directory), &destination).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 return occupied(&destination);
             }
@@ -200,7 +215,7 @@ impl Stage {
             .with_context("path", destination.display().to_string())
             .with_context("io", error.kind().to_string())
         })?;
-        Ok((directory, destination))
+        Ok(destination)
     }
 }
 
@@ -238,20 +253,21 @@ fn prepare_repository(
 ) -> Result<(), ElementError> {
     let step = |name: &'static str, mut command: Command| {
         command.current_dir(destination);
-        let failure = match run_visible(&mut command) {
+        let reason = match run_visible(&mut command) {
             Ok(status) if status.success() => return Ok(()),
-            Ok(_) => ElementError::new(
-                ElementErrorCode::RepositoryFailed,
-                format!(
-                    "The {name} step failed. The project was created at {}.",
-                    destination.display()
-                ),
-            ),
-            Err(error) => error,
+            Ok(_) => String::new(),
+            Err(error) => format!(" {error}"),
         };
-        Err(failure
-            .with_context("path", destination.display().to_string())
-            .with_context("step", name))
+        Err(ElementError::new(
+            ElementErrorCode::RepositoryFailed,
+            format!(
+                "The {name} step failed.{reason} The project was created at {}.",
+                destination.display()
+            ),
+        )
+        .with_context("path", destination.display().to_string())
+        .with_context("step", name)
+        .with_context("tool", command.get_program().to_string_lossy()))
     };
     if project.steps == RepositorySteps::None {
         return Ok(());

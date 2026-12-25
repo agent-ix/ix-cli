@@ -34,7 +34,7 @@ pub use release::{
 pub use resolve::{ModuleRequest, Resolution, ResolutionRequest};
 pub use search::{
     CatalogRow, ContributionOffer, ContributionSearchReport, Marketplace, MetadataOrigin,
-    SearchFailure, SearchMode, SearchReport, SearchRequest, ServerOffer, ServerSearchReport,
+    SearchFailure, SearchMode, SearchReport, SearchRequest,
 };
 pub use source::{
     CatalogCredentialRef, CatalogSource, CatalogSourceId, ContributionName, GitRevision,

@@ -76,10 +76,9 @@ impl Fixture {
         let tools = self.tools();
         let store = TemplateStore::new(&self.cache(), &tools);
         let element = element(repository);
-        let pinned = store.pin(&element, access)?;
         Ok(Template::Repository {
             element_type: element.element_type().to_owned(),
-            checkout: store.checkout(&pinned, access)?,
+            checkout: store.select(&element, access)?,
         })
     }
 }

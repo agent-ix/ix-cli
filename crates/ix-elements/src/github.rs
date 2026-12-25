@@ -25,6 +25,7 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const PAGE_SIZE: usize = 100;
 /// GitHub search serves at most 1000 results.
 const MAX_PAGES: usize = 10;
+const INCOMPLETE: &str = "The result is incomplete.";
 
 /// GitHub API authorization with no display or wire representation.
 pub struct GitHubToken(HeaderValue);
@@ -90,13 +91,7 @@ impl GitHub {
     }
 
     fn page(&self, owner: &str, page: usize) -> Result<SearchPage, ElementError> {
-        let failed = |reason: String| {
-            ElementError::new(
-                ElementErrorCode::DiscoveryFailed,
-                format!("GitHub element search failed for '{owner}'. {reason}"),
-            )
-            .with_context("tap", format!("github.com/{owner}"))
-        };
+        let failed = |reason: String| failed(owner, &reason);
         let url = Url::parse_with_params(
             self.endpoint,
             [
@@ -127,10 +122,18 @@ impl GitHub {
         let page: SearchPage = serde_json::from_slice(&bytes)
             .map_err(|_| failed("The response is not a repository list.".to_owned()))?;
         if page.incomplete_results || page.total_count > MAX_PAGES * PAGE_SIZE {
-            return Err(failed("The result is incomplete.".to_owned()));
+            return Err(failed(INCOMPLETE.to_owned()));
         }
         Ok(page)
     }
+}
+
+fn failed(owner: &str, reason: &str) -> ElementError {
+    ElementError::new(
+        ElementErrorCode::DiscoveryFailed,
+        format!("GitHub element search failed for '{owner}'. {reason}"),
+    )
+    .with_context("tap", format!("github.com/{owner}"))
 }
 
 impl ElementDiscovery for GitHub {
@@ -144,11 +147,14 @@ impl ElementDiscovery for GitHub {
                 name: item.name,
                 description: item.description.unwrap_or_default(),
             }));
-            if last || repositories.len() >= page.total_count {
+            if repositories.len() >= page.total_count {
+                return Ok(repositories);
+            }
+            if last {
                 break;
             }
         }
-        Ok(repositories)
+        Err(failed(owner, INCOMPLETE))
     }
 }
 
@@ -253,6 +259,8 @@ mod tests {
             ("403 Forbidden", "{}".to_owned()),
             ("200 OK", "{}".to_owned()),
             ("200 OK", page(1001, 0..100)),
+            ("200 OK", page(101, 0..50)),
+            ("200 OK", page(1, 0..0)),
             (
                 "200 OK",
                 json!({"total_count": 0, "incomplete_results": true, "items": []}).to_string(),

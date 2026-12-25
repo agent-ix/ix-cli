@@ -104,22 +104,23 @@ pub struct ContributionOffer {
     pub age_seconds: u64,
 }
 
-/// An advertised server.
-pub type ServerOffer = ContributionOffer;
-
 /// Named offers of one contribution kind and any source-specific discovery failures.
 #[derive(Debug)]
 pub struct ContributionSearchReport {
+    kind: ContributionKind,
     offers: Vec<ContributionOffer>,
     failures: Vec<SearchFailure>,
     source: Option<CatalogSourceId>,
     has_query: bool,
 }
 
-/// Named server offers and any source-specific discovery failures.
-pub type ServerSearchReport = ContributionSearchReport;
-
 impl ContributionSearchReport {
+    /// Returns the contribution kind that was searched.
+    #[must_use]
+    pub const fn kind(&self) -> ContributionKind {
+        self.kind
+    }
+
     /// Returns offers in qualified provider order, newest release first per provider.
     #[must_use]
     pub fn offers(&self) -> &[ContributionOffer] {
@@ -265,7 +266,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
     pub fn search_servers(
         &self,
         request: SearchRequest<'_>,
-    ) -> Result<ServerSearchReport, CatalogError> {
+    ) -> Result<ContributionSearchReport, CatalogError> {
         self.search_offers(ContributionKind::Server, request)
     }
 
@@ -330,6 +331,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 .then_with(|| newest_first(&left.version, &right.version))
         });
         Ok(ContributionSearchReport {
+            kind,
             offers,
             failures,
             source: request.source.cloned(),

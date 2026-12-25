@@ -8,12 +8,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::Value;
 use tempfile::TempDir;
 
 /// Declaration and project directory of a minimal template.
 pub const TEMPLATE: [(&str, &str); 3] = [
-    ("cookiecutter.json", r#"{"project_name": "Demo"}"#),
+    (
+        "cookiecutter.json",
+        r#"{
+    "project_name": "Demo",
+    "project_slug": "{{ cookiecutter.project_name|lower|replace(' ', '-') }}",
+    "org": "agent-ix"
+}"#,
+    ),
     (
         "{{ cookiecutter.project_slug }}/README.md",
         "# {{ cookiecutter.project_name }} by {{ cookiecutter.org }}\n",
@@ -41,6 +47,9 @@ impl Repositories {
         for name in ["cookiecutter", "gh"] {
             fs::copy(&double, bin.join(name)).unwrap();
         }
+        // Cookiecutter writes a replay file below the home directory.
+        let home = root.path().join("home");
+        fs::create_dir(&home).unwrap();
         let origins = root.path().join("origins");
         fs::create_dir(&origins).unwrap();
         let config = root.path().join("gitconfig");
@@ -56,14 +65,13 @@ impl Repositories {
             &std::env::var_os("PATH").unwrap_or_default(),
         )))
         .unwrap();
-        let calls = root.path().join("calls");
         Self {
             root,
             environment: vec![
                 ("PATH", path),
                 ("GIT_CONFIG_GLOBAL", config.into()),
                 ("GIT_CONFIG_NOSYSTEM", "1".into()),
-                ("IX_TEST_CALLS", calls.into()),
+                ("HOME", home.into()),
             ],
         }
     }
@@ -143,12 +151,28 @@ impl Repositories {
 
     /// Arguments of every start of one double.
     pub fn calls(&self, program: &str) -> Vec<Vec<String>> {
-        let log = fs::read_to_string(self.path("calls")).unwrap_or_default();
-        log.lines()
-            .map(|line| serde_json::from_str::<(String, Value, Vec<String>)>(line).unwrap())
-            .filter(|(name, ..)| name == program)
-            .map(|(.., arguments)| arguments)
+        self.starts(program)
+            .map(|(arguments, _)| arguments)
             .collect()
+    }
+
+    /// Names of the environment variables that every start of one double received.
+    pub fn variables(&self, program: &str) -> Vec<Vec<String>> {
+        self.starts(program)
+            .map(|(_, variables)| variables)
+            .collect()
+    }
+
+    fn starts(&self, program: &str) -> impl Iterator<Item = (Vec<String>, Vec<String>)> {
+        let log = fs::read_to_string(self.path("calls")).unwrap_or_default();
+        let starts: Vec<(String, Vec<String>, Vec<String>)> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        starts
+            .into_iter()
+            .filter(move |(name, ..)| name == program)
+            .map(|(_, arguments, variables)| (arguments, variables))
     }
 }
 

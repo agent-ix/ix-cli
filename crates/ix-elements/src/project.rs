@@ -39,13 +39,14 @@ impl FromStr for ProjectName {
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         let slug = slug(name);
         if slug.is_empty()
-            || name.contains(['/', '\\'])
+            // Cookiecutter evaluates the name as a Jinja template.
+            || name.contains(['/', '\\', '{', '}'])
             || name.contains("..")
             || name.chars().any(char::is_control)
         {
             return Err(ElementError::new(
                 ElementErrorCode::NameInvalid,
-                "A project name needs an ASCII letter or digit and cannot contain a path separator, '..' or a control character.",
+                "A project name needs an ASCII letter or digit and cannot contain a path separator, '..', a brace or a control character.",
             ));
         }
         Ok(Self {

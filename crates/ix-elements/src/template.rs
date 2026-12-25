@@ -18,8 +18,11 @@ use crate::tools::run_captured;
 use crate::{ElementEntry, ElementError, ElementErrorCode, Tools};
 
 const DECLARATION: &str = "cookiecutter.json";
-/// Reference to the commit used by the last successful online selection.
+/// Reference to the commit of the last successful online use.
 const HEAD_REF: &str = "refs/ix/head";
+/// Directory name of a checkout. Cookiecutter names its replay file after it, so a
+/// fixed name keeps one replay file.
+const CHECKOUT: &str = "ix-element";
 /// Overrides attributes in the template, so committed bytes are written unchanged.
 const EXACT_ATTRIBUTES: &str = "* -text -ident -filter !working-tree-encoding\n";
 
@@ -35,21 +38,41 @@ pub enum TemplateAccess {
 /// Exact template files in a private directory that is removed on drop.
 #[derive(Debug)]
 pub struct TemplateCheckout {
-    files: TempDir,
+    _temporary: TempDir,
+    root: PathBuf,
     name: String,
+    /// Cached repository and commit to keep for offline use after a successful use.
+    selected: Option<(PathBuf, String)>,
 }
 
 impl TemplateCheckout {
     /// Returns the template root.
     #[must_use]
     pub fn root(&self) -> &Path {
-        self.files.path()
+        &self.root
     }
 
     /// Returns the template repository name.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Makes a commit selected online the one that offline use selects.
+    #[implements("FR-146-AC-6")]
+    pub(crate) fn keep_for_offline(&self, tools: &Tools) -> Result<(), ElementError> {
+        let Some((repository, revision)) = &self.selected else {
+            return Ok(());
+        };
+        let mut command = cached(tools, repository);
+        command.args(["update-ref", HEAD_REF, revision]);
+        require(&mut command, || {
+            ElementError::new(
+                ElementErrorCode::StorageFailed,
+                "The template commit could not be recorded for offline use.",
+            )
+            .with_context("path", repository.display().to_string())
+        })
     }
 }
 
@@ -70,35 +93,35 @@ impl<'a> TemplateStore<'a> {
         }
     }
 
-    /// Pins a tap element to its repository's current or last used commit.
+    /// Pins a tap element to its repository's current commit, or offline to the commit
+    /// of its last successful online use, and writes that commit's files.
     ///
     /// # Errors
     /// Returns `element_template_unavailable` when the repository cannot be read, or
-    /// `element_offline_missing` when it was never used online.
+    /// `element_offline_missing` when it was never used successfully online.
     #[implements("FR-146-AC-1")]
-    pub fn pin(
+    pub fn select(
         &self,
         element: &ElementEntry,
         access: TemplateAccess,
-    ) -> Result<ElementContribution, ElementError> {
+    ) -> Result<TemplateCheckout, ElementError> {
         let url = element.repository();
-        let revision = match access {
-            TemplateAccess::Online => self.remote_head(url)?,
-            TemplateAccess::Offline => self
-                .commit(&self.repository(url), HEAD_REF)?
-                .ok_or_else(|| offline_missing(url))?,
+        let repository = self.repository(url);
+        let (revision, selected) = match access {
+            TemplateAccess::Online => {
+                let revision = self.remote_head(url)?;
+                (revision.clone(), Some((repository, revision)))
+            }
+            TemplateAccess::Offline => {
+                let revision = self.commit(&repository, HEAD_REF)?;
+                (revision.ok_or_else(|| offline_missing(url))?, None)
+            }
         };
-        let pinned = element.pinned(revision);
-        self.acquire(&pinned, access)?;
-        if access == TemplateAccess::Online {
-            let repository = self.repository(url);
-            let mut command = self.cached(&repository);
-            command.args(["update-ref", HEAD_REF, &pinned.revision]);
-            require(&mut command, || {
-                unavailable(url, "The pin could not be recorded.")
-            })?;
-        }
-        Ok(pinned)
+        let checkout = self.checkout(&element.pinned(revision), access)?;
+        Ok(TemplateCheckout {
+            selected,
+            ..checkout
+        })
     }
 
     /// Writes the exact files of a pinned template to a private directory.
@@ -116,29 +139,34 @@ impl<'a> TemplateStore<'a> {
         let temporary = |error| ElementError::storage("create", &std::env::temp_dir(), &error);
         let index = tempfile::tempdir().map_err(temporary)?;
         let files = tempfile::tempdir().map_err(temporary)?;
+        let root = files.path().join(CHECKOUT);
+        fs::create_dir(&root).map_err(temporary)?;
         let repository = self.repository(url);
         let tree = template.directory.as_ref().map_or_else(
             || template.revision.clone(),
             |directory| format!("{}:{directory}", template.revision),
         );
         for arguments in [["read-tree", &tree], ["checkout-index", "--all"]] {
-            let mut command = self.cached(&repository);
+            let mut command = cached(self.tools, &repository);
             command
                 .args(arguments)
                 .env("GIT_INDEX_FILE", index.path().join("index"))
-                .env("GIT_WORK_TREE", files.path())
-                .current_dir(files.path());
+                .env("GIT_WORK_TREE", &root)
+                .current_dir(&root);
             require(&mut command, || {
                 unavailable(url, "The pinned template directory could not be read.")
             })?;
         }
         Ok(TemplateCheckout {
-            files,
+            _temporary: files,
+            root,
             name: repository_name(url).to_owned(),
+            selected: None,
         })
     }
 
     /// Makes the pinned commit available in the cache.
+    #[implements("FR-146-AC-7")]
     fn acquire(
         &self,
         template: &ElementContribution,
@@ -158,8 +186,16 @@ impl<'a> TemplateStore<'a> {
         }
         let repository = self.repository(url);
         let pin = format!("refs/ix/pins/{revision}");
-        if self.commit(&repository, &pin)?.is_some() {
-            return Ok(());
+        // An annotated tag resolves to a commit other than the declared object.
+        let require_commit = |commit: Option<&String>| {
+            if commit == Some(revision) {
+                Ok(())
+            } else {
+                Err(unavailable(url, "The pinned object is not a commit."))
+            }
+        };
+        if let Some(commit) = self.commit(&repository, &pin)? {
+            return require_commit(Some(&commit));
         }
         if access == TemplateAccess::Offline {
             return Err(offline_missing(url));
@@ -189,10 +225,7 @@ impl<'a> TemplateStore<'a> {
         require(&mut command, || {
             unavailable(url, "The pinned commit could not be fetched.")
         })?;
-        if self.commit(&repository, &pin)?.as_ref() != Some(revision) {
-            return Err(unavailable(url, "The pinned object is not a commit."));
-        }
-        Ok(())
+        require_commit(self.commit(&repository, &pin)?.as_ref())
     }
 
     fn initialize(&self, repository: &Path, revision: &str) -> Result<(), ElementError> {
@@ -236,7 +269,7 @@ impl<'a> TemplateStore<'a> {
         if !repository.is_dir() {
             return Ok(None);
         }
-        let mut command = self.cached(repository);
+        let mut command = cached(self.tools, repository);
         command.args(["rev-parse", "--verify", "--quiet"]);
         command.arg(format!("{reference}^{{commit}}"));
         let output = run_captured(&mut command)?;
@@ -257,15 +290,16 @@ impl<'a> TemplateStore<'a> {
         command
     }
 
-    fn cached(&self, repository: &Path) -> Command {
-        let mut command = self.tools.isolated_git();
-        command.env("GIT_DIR", repository);
-        command
-    }
-
     fn repository(&self, url: &str) -> PathBuf {
         self.directory.join(hex::encode(Sha256::digest(url)))
     }
+}
+
+/// Git bound to one cached repository.
+fn cached(tools: &Tools, repository: &Path) -> Command {
+    let mut command = tools.isolated_git();
+    command.env("GIT_DIR", repository);
+    command
 }
 
 fn require(
@@ -315,6 +349,11 @@ fn offline_missing(url: &str) -> ElementError {
 /// directory or a link that leaves the template.
 #[implements("FR-146-AC-3")]
 pub fn validate_template(root: &Path) -> Result<(), ElementError> {
+    inspect(root).map(drop)
+}
+
+/// Validates a template and returns its declaration.
+pub(crate) fn inspect(root: &Path) -> Result<Map<String, Value>, ElementError> {
     let invalid = |reason: &str| {
         ElementError::new(
             ElementErrorCode::TemplateInvalid,
@@ -368,7 +407,21 @@ pub fn validate_template(root: &Path) -> Result<(), ElementError> {
             "It needs exactly one cookiecutter project directory.",
         ));
     }
-    Ok(())
+    Ok(variables)
+}
+
+/// Reports whether `text` holds an opening delimiter that the declaration sets for its
+/// expressions, statements or comments.
+#[implements("FR-147-AC-2")]
+pub(crate) fn sets_delimiter(declaration: &Map<String, Value>, text: &str) -> bool {
+    declaration
+        .get("_jinja2_env_vars")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| name.ends_with("_start_string") || name.ends_with("_prefix"))
+        .filter_map(|(_, value)| value.as_str())
+        .any(|delimiter| !delimiter.is_empty() && text.contains(delimiter))
 }
 
 /// Matches the entries that cookiecutter considers as the project directory.

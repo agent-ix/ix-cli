@@ -159,6 +159,37 @@ fn a_new_element_is_a_usable_template() {
     );
 }
 
+/// Run with `cargo test -p ix-elements -- --ignored` on a host with Cookiecutter.
+#[test]
+#[ignore = "needs an installed cookiecutter"]
+#[trace("FR-148-AC-3")]
+fn the_installed_cookiecutter_renders_a_new_element() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.repositories.path("bin/cookiecutter")).unwrap();
+    let element: ElementType = "api".parse().unwrap();
+    let project = fixture.project("api", RepositorySteps::Commit);
+    let repository = element_repository(&element, &project.organization);
+    let path = scaffold(&project, &Template::BuiltIn(repository), &fixture.tools()).unwrap();
+    let origin = fixture.repositories.origin("fixture-org/api-cookiecutter");
+    fs::create_dir_all(origin.parent().unwrap()).unwrap();
+    fs::rename(&path, &origin).unwrap();
+    for name in ["Orders API", "Orders Two"] {
+        let template = fixture
+            .template("fixture-org/api-cookiecutter", TemplateAccess::Online)
+            .unwrap();
+        let project = fixture.project(name, RepositorySteps::None);
+        let generated = scaffold(&project, &template, &fixture.tools()).unwrap();
+        assert_eq!(
+            fs::read_to_string(generated.join("README.md")).unwrap(),
+            format!("# {name}\n")
+        );
+    }
+    assert_eq!(
+        entries(&fixture.repositories.path("home/.cookiecutter_replay")),
+        ["ix-element.json"]
+    );
+}
+
 #[test]
 #[trace("FR-148-AC-3")]
 fn element_types_are_repository_slugs() {

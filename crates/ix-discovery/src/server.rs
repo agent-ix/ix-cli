@@ -4,7 +4,7 @@
 //! Normalization of a server supplied by the host activation provider (FR-092).
 
 use ix_marketplace::{
-    ArtifactIdentity, ContributionKind, ContributionRef, InstallScope, ServerOffer,
+    ArtifactIdentity, ContributionKind, ContributionOffer, ContributionRef, InstallScope,
 };
 use ix_trace_rs::implements;
 
@@ -36,7 +36,7 @@ pub trait ActivatedServerProvider {
     fn active_server(
         &self,
         scope: &InstallScope,
-        offer: &ServerOffer,
+        offer: &ContributionOffer,
     ) -> Result<ActiveServer<Self::ReceiptLease>, DiscoveryError>;
 }
 
@@ -69,7 +69,7 @@ impl<L> PinnedServer<L> {
 pub fn pin_active_server<P: ActivatedServerProvider>(
     provider: &P,
     scope: &InstallScope,
-    offer: &ServerOffer,
+    offer: &ContributionOffer,
 ) -> Result<PinnedServer<P::ReceiptLease>, DiscoveryError> {
     if offer.contribution.key.kind != ContributionKind::Server {
         return Err(DiscoveryError::new(

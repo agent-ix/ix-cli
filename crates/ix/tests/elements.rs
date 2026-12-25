@@ -156,6 +156,7 @@ fn tap_routes_share_the_npm_file_and_cache() {
     host.seed("vendor", &[]);
     let added = host.success(&["elements", "tap", "add", "github.com/vendor"]);
     assert!(added.contains("Added tap github.com/vendor."), "{added}");
+    assert!(added.contains("can run code"), "{added}");
     assert!(host.record("agent-ix").exists());
     assert!(!host.record("vendor").exists());
     assert_eq!(
@@ -164,6 +165,7 @@ fn tap_routes_share_the_npm_file_and_cache() {
     );
     let repeated = host.success(&["elements", "tap", "add", "github.com/vendor"]);
     assert!(repeated.contains("already configured"), "{repeated}");
+    assert!(!repeated.contains("can run code"), "{repeated}");
 
     let other = host
         .command(
@@ -362,6 +364,55 @@ fn init_scaffolds_a_tap_element_online_and_from_cache() {
         "element_name_invalid",
     );
     assert_eq!(entries(&host.work()), ["first-app", "nested", "second"]);
+}
+
+#[test]
+#[trace("FR-147-AC-7", "FR-147-AC-8")]
+fn tools_receive_no_outer_repository_and_the_renderer_no_token() {
+    const TOKENS: [&str; 5] = [
+        "IX_GITHUB_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "IX_GHCR_TOKEN",
+        "CR_PAT",
+    ];
+    let host = Host::new();
+    host.seed("agent-ix", &["service-cookiecutter"]);
+    host.repositories.commit(SERVICE, &TEMPLATE);
+    let outer = host.repositories.origin("acme/outer");
+    let head = host.repositories.commit("acme/outer", &[("file", "x")]);
+    let mut command = host.command(
+        &host.root(),
+        &["elements", "init", "service", "App", "--org", "acme"],
+    );
+    command
+        .env("GIT_DIR", outer.join(".git"))
+        .env("GIT_WORK_TREE", &outer)
+        .env("GIT_INDEX_FILE", outer.join(".git/index"))
+        .envs(TOKENS.map(|name| (name, "synthetic")));
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+
+    let received = |program: &str, name: &str| {
+        let starts = host.repositories.variables(program);
+        assert_eq!(starts.len(), 1, "{program}");
+        starts[0].iter().any(|variable| variable == name)
+    };
+    for program in ["cookiecutter", "gh"] {
+        assert!(received(program, "PATH") && received(program, "HOME"));
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(!received(program, name), "{program} received {name}");
+        }
+    }
+    for name in TOKENS {
+        assert!(!received("cookiecutter", name), "{name}");
+        assert!(received("gh", name), "{name}");
+    }
+    let git = |directory: &Path, arguments: &[&str]| host.repositories.git(directory, arguments);
+    let app = host.work().join("app");
+    assert_eq!(git(&app, &["rev-list", "--count", "HEAD"]), "1");
+    assert_eq!(git(&outer, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&outer, &["status", "--short"]), "");
 }
 
 #[test]

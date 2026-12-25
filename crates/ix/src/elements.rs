@@ -37,6 +37,8 @@ use crate::lifecycle::{self, UnavailableAdmission, UnavailableAuthority};
 use crate::{marketplace, routes};
 
 const DEFAULT_ORGANIZATION: &str = "agent-ix";
+const TAP_TRUST: ListingRow<'static> =
+    ListingRow::Note("Templates from this tap can run code on this computer.");
 
 pub(crate) fn run(
     route: &[&str],
@@ -92,14 +94,14 @@ impl<'a> Elements<'a> {
             }
             "add" => {
                 let tap: ElementTap = self.text("url")?.parse()?;
-                let summary = if self.taps.add(&tap)? {
+                let (rows, summary) = if self.taps.add(&tap)? {
                     self.cache.invalidate(&tap.to_string())?;
-                    format!("Added tap {tap}.")
+                    (&[TAP_TRUST][..], format!("Added tap {tap}."))
                 } else {
-                    format!("Tap {tap} is already configured.")
+                    (&[][..], format!("Tap {tap} is already configured."))
                 };
                 let progress = format!("Adding tap {tap}");
-                listing(output, "ix elements tap add", &[&progress], &[], &summary)
+                listing(output, "ix elements tap add", &[&progress], rows, &summary)
             }
             "remove" => {
                 let tap = self.text("url")?;
@@ -279,12 +281,10 @@ impl<'a> Elements<'a> {
         let github = Self::github(mode)?;
         let element = TapElements::new(&self.cache, &github, mode, now())
             .find(&self.taps.sources()?, element_type)?;
-        let access = self.access();
-        let store = TemplateStore::new(self.roots.cache(), &self.tools);
-        let pinned = store.pin(&element, access)?;
         Ok(Template::Repository {
             element_type: element_type.to_owned(),
-            checkout: store.checkout(&pinned, access)?,
+            checkout: TemplateStore::new(self.roots.cache(), &self.tools)
+                .select(&element, self.access())?,
         })
     }
 
