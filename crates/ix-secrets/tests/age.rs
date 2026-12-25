@@ -90,7 +90,7 @@ fn npm_format_is_readable_but_shared_age_rejects_mutations() {
             .expect("legacy fixture")
             .expect("fixture value");
         assert_eq!(resolved.source.as_str(), "age-file");
-        assert!(!resolved.value.expose_secret().is_empty());
+        assert_ne!(resolved.value.expose_secret(), "");
         assert_eq!(
             session
                 .set(&secret, &SecretValue::new("fixture-replacement"), &|| false)
@@ -196,7 +196,7 @@ fn invalid_identity_ciphertext_yaml_and_aliases_remain_typed() {
 }
 
 #[test]
-#[trace("FR-081-AC-1", "FR-081-AC-3", "FR-081-AC-4", "FR-083-AC-2")]
+#[trace("FR-081-AC-1", "FR-081-AC-3", "FR-081-AC-4")]
 fn import_keeps_all_namespaces_but_creates_separate_owner_only_state() {
     let tmp = tempfile::tempdir().expect("temporary area");
     let root = root(&tmp);
@@ -271,13 +271,36 @@ fn import_keeps_all_namespaces_but_creates_separate_owner_only_state() {
             & 0o777,
         0o700
     );
+    assert_eq!(
+        isolated
+            .delete(&imported, &|| false)
+            .expect("delete last value"),
+        DeleteStatus::Deleted
+    );
+    assert!(
+        !root
+            .join(ISOLATED)
+            .join("secrets.d/unregistered.age")
+            .exists()
+    );
+    assert!(root.join(ISOLATED).join("secrets.key").exists());
+}
+
+#[test]
+#[trace("FR-083-AC-2")]
+fn legacy_import_cannot_populate_the_isolated_catalog_store() {
+    let tmp = tempfile::tempdir().expect("temporary area");
+    let root = root(&tmp);
+    seed_npm(&root);
+    let isolated = age(&root, true);
+    isolated.import_age(&|| false).expect("isolated import");
     let catalog = Declaration::catalog(
         CatalogAddress::for_verified_source(
             &root,
             "test-source",
             "test-publisher",
             "https://example.test/index.json",
-            "unregistered/token",
+            "core/github-token",
         )
         .expect("catalog address"),
     );
@@ -294,19 +317,12 @@ fn import_keeps_all_namespaces_but_creates_separate_owner_only_state() {
         root.join("rust-state/age/catalog/secrets.d/catalog.age")
             .is_file()
     );
-    assert_eq!(
-        isolated
-            .delete(&imported, &|| false)
-            .expect("delete last value"),
-        DeleteStatus::Deleted
-    );
     assert!(
-        !root
-            .join(ISOLATED)
-            .join("secrets.d/unregistered.age")
-            .exists()
+        age(&root, false)
+            .resolve(&catalog, None)
+            .expect("shared catalog lookup")
+            .is_none()
     );
-    assert!(root.join(ISOLATED).join("secrets.key").exists());
 }
 
 #[test]
