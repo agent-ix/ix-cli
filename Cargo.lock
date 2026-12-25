@@ -507,6 +507,7 @@ dependencies = [
  "ix-trace-rs 0.1.2",
  "ix-ui",
  "nix",
+ "process-wrap",
  "semver",
  "serde",
  "serde_json",
@@ -516,6 +517,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "toml",
 ]
 
 [[package]]

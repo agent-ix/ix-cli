@@ -4,7 +4,7 @@
 //! Cargo delegation with verification and restore of the previous binary (FR-140, FR-141).
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -217,13 +217,5 @@ fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
     if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
         return Ok(false);
     }
-    let mut left = BufReader::new(File::open(left)?).bytes();
-    let mut right = BufReader::new(File::open(right)?).bytes();
-    loop {
-        match (left.next().transpose()?, right.next().transpose()?) {
-            (None, None) => return Ok(true),
-            (left, right) if left == right => {}
-            _ => return Ok(false),
-        }
-    }
+    Ok(fs::read(left)? == fs::read(right)?)
 }
