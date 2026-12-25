@@ -7,6 +7,7 @@
 
 mod authoring;
 mod authority;
+mod cluster;
 mod config;
 mod diagnostics;
 mod dispatch;

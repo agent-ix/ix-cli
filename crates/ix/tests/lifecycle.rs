@@ -221,10 +221,7 @@ fn project_selection_binds_the_canonical_working_directory() {
         assert_eq!(modules(directory, &["--project"]), ["helper"]);
         assert_eq!(modules(directory, &[]), ["tool"]);
     }
-    assert_eq!(
-        modules(&unrelated, &["--project"]),
-        Vec::<serde_json::Value>::new()
-    );
+    assert_eq!(modules(&unrelated, &["--project"]), [] as [String; 0]);
 }
 
 #[cfg(unix)]

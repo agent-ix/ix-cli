@@ -24,8 +24,8 @@ use std::io;
 use std::sync::Barrier;
 
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, CommitPhase, FailurePoint, LifecycleCause, LifecycleCode, LifecycleControl,
-    ReceiptAction, Uninterrupted,
+    ArtifactAccess, CommitPhase, ContributionBinding, FailurePoint, LifecycleCause, LifecycleCode,
+    LifecycleControl, ReceiptAction, Uninterrupted,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -439,7 +439,7 @@ fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
     let refusal = add(&user, fixture.lock(&[&package]), true, &Uninterrupted).unwrap_err();
     assert_eq!(refusal.code(), LifecycleCode::ActivationRejected);
     assert_eq!(refusal.cause(), Some(LifecycleCause::RouteConflict));
-    assert_eq!(user.bindings().unwrap(), []);
+    assert_eq!(user.bindings().unwrap(), [] as [ContributionBinding; 0]);
     assert_eq!(
         installer
             .bindings()
