@@ -14,15 +14,15 @@ use crate::{
     SecretsErrorCode,
 };
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod format;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod fs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod platform;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 mod unsupported;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 use unsupported as platform;
 
 /// The user-root-based age stores and the operator's invocation selector.
@@ -149,7 +149,7 @@ enum Store {
     Catalog,
 }
 
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct SecretFile<'a> {
     store: Store,
     namespace: &'a str,

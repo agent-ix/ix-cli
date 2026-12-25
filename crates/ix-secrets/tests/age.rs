@@ -3,11 +3,11 @@
 
 //! Synthetic verified-file and transaction tests against the real age backend.
 
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)]
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use ix_secrets::{
     SecretValue, SecretsErrorCode as Code, Session, SystemKeyring,
 };
 use ix_trace_rs::trace;
+use rustix::fs::{self as native_fs, IFlags, XattrFlags};
 
 const NPM_IDENTITY: &[u8] = include_bytes!("../../../tests/compatibility/age-fixture/secrets.key");
 const NPM_BLOB: &[u8] = include_bytes!("../../../tests/compatibility/age-fixture/core.age");
@@ -75,6 +76,163 @@ fn encrypt_fixture(identity: &Identity, yaml: &[u8]) -> Vec<u8> {
     writer.write_all(yaml).expect("fixture write");
     writer.finish().expect("fixture finish");
     result
+}
+
+#[test]
+#[trace("FR-081-AC-1", "FR-080-AC-6")]
+fn reserved_age_root_spelling_variants_refuse_before_creation() {
+    let tmp = private_tempdir();
+    let path = root(&tmp);
+    let secret = declaration("core.github-token");
+    let token = SecretValue::new("synthetic-fixture".into());
+    for reserved in ["rust-state/age", "Rust-State/AGE", "RUST-STATE/age"] {
+        let scoped = path.join(reserved).join("nested");
+        let session = age(&scoped, true);
+        assert_eq!(
+            session
+                .which(&secret)
+                .expect_err("reserved reader root")
+                .code(),
+            Code::AgeAlias
+        );
+        assert_eq!(
+            session
+                .set(&secret, &token, &|| false)
+                .expect_err("reserved writer root")
+                .code(),
+            Code::AgeAlias
+        );
+        assert_eq!(
+            session
+                .import_age(&|| false)
+                .expect_err("reserved import root")
+                .code(),
+            Code::AgeAlias
+        );
+        assert!(
+            fs::read_dir(&path)
+                .expect("untouched fixture")
+                .next()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+#[trace("FR-080-AC-6")]
+fn effective_posix_acl_grants_are_checked_as_part_of_the_file_mode() {
+    let tmp = private_tempdir();
+    let path = root(&tmp);
+    seed_npm(&path);
+    let session = age(&path, false);
+    let secret = declaration("core.github-token");
+    for (object, owner_mode) in [("secrets.key", 0o600), ("secrets.d", 0o700)] {
+        let file = File::open(path.join(object)).expect("synthetic ACL object");
+        apply_access_acl(
+            &file,
+            u16::try_from(owner_mode >> 6).expect("owner mode"),
+            0,
+        );
+        assert_eq!(
+            file.metadata()
+                .expect("masked ACL mode")
+                .permissions()
+                .mode()
+                & 0o777,
+            owner_mode
+        );
+        assert!(matches!(
+            session.which(&secret),
+            Ok(CredentialSource::Stored(_))
+        ));
+
+        apply_access_acl(
+            &file,
+            u16::try_from(owner_mode >> 6).expect("owner mode"),
+            0o6,
+        );
+        assert_eq!(
+            file.metadata()
+                .expect("effective ACL mode")
+                .permissions()
+                .mode()
+                & 0o777,
+            owner_mode | 0o60
+        );
+        assert_eq!(
+            session
+                .which(&secret)
+                .expect_err("effective group mask grants access")
+                .code(),
+            Code::PermissionsDenied
+        );
+        apply_access_acl(
+            &file,
+            u16::try_from(owner_mode >> 6).expect("owner mode"),
+            0,
+        );
+    }
+}
+
+fn apply_access_acl(file: &File, owner: u16, mask: u16) {
+    let current = rustix::process::geteuid().as_raw();
+    let unrelated = if current == 65_534 { 65_533 } else { 65_534 };
+    let none = u32::MAX;
+    let mut encoded = 2_u32.to_le_bytes().to_vec();
+    for (tag, permissions, id) in [
+        (0x01_u16, owner, none),
+        (0x02, 0o6, unrelated),
+        (0x04, 0, none),
+        (0x10, mask, none),
+        (0x20, 0, none),
+    ] {
+        encoded.extend(tag.to_le_bytes());
+        encoded.extend(permissions.to_le_bytes());
+        encoded.extend(id.to_le_bytes());
+    }
+    native_fs::fsetxattr(
+        file,
+        "system.posix_acl_access",
+        &encoded,
+        XattrFlags::empty(),
+    )
+    .expect("set fixture ACL");
+}
+
+#[test]
+#[ignore = "requires a disposable TMPDIR on a casefold-enabled Linux filesystem"]
+#[trace("FR-080-AC-6")]
+fn native_casefolded_directory_refuses_before_state_creation() {
+    let tmp = private_tempdir();
+    let directory = File::open(root(&tmp)).expect("synthetic casefold parent");
+    let flags = native_fs::ioctl_getflags(&directory).expect("native filesystem flags");
+    native_fs::ioctl_setflags(&directory, flags | IFlags::from_bits_retain(0x4000_0000))
+        .expect("enable casefold on empty fixture only");
+    let path = root(&tmp);
+    let scoped = path.join("new-root");
+    let session = age(&scoped, true);
+    let secret = declaration("core.github-token");
+    let token = SecretValue::new("synthetic-fixture".into());
+    assert_eq!(
+        session
+            .which(&secret)
+            .expect_err("casefolded ancestor read")
+            .code(),
+        Code::AgeAlias
+    );
+    assert_eq!(
+        session
+            .set(&secret, &token, &|| false)
+            .expect_err("casefolded ancestor write")
+            .code(),
+        Code::AgeAlias
+    );
+    assert!(
+        fs::read_dir(path)
+            .expect("untouched fixture")
+            .next()
+            .is_none()
+    );
 }
 
 #[test]
