@@ -47,7 +47,7 @@ pub(crate) fn run(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let roots = crate::config::invocation_roots(args)?;
-    let project = selected_project(&roots, args)?;
+    let project = project_directory(args, &roots)?;
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
@@ -101,9 +101,10 @@ pub(crate) fn run(
     }
 }
 
-fn selected_project<'a>(
-    roots: &'a ConfigRoots,
+/// Returns the project whose installation scope `--project` selects.
+pub(crate) fn project_directory<'a>(
     args: &ArgMatches,
+    roots: &'a ConfigRoots,
 ) -> Result<Option<&'a Path>, HostError> {
     if !args.get_flag("project") {
         return Ok(None);

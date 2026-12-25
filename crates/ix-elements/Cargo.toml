@@ -1,0 +1,33 @@
+[package]
+name = "ix-elements"
+version = "0.1.0"
+description = "Element sources, pinned repository templates and safe scaffolding for IX"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hex = "0.4.3"
+ix-marketplace = { path = "../ix-marketplace" }
+ix-module.workspace = true
+ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.3"
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+url = "2.5.9"
+yaml_serde = "0.10.7"
+
+[dev-dependencies]
+semver = "1.0.28"
+
+[[example]]
+name = "element-tools"
+path = "tests/support/tools.rs"
+
+[lints]
+workspace = true

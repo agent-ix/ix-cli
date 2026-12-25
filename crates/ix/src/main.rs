@@ -10,6 +10,7 @@ mod authority;
 mod config;
 mod diagnostics;
 mod dispatch;
+mod elements;
 mod help;
 mod installed;
 mod lifecycle;

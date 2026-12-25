@@ -7,16 +7,14 @@
 #![cfg(unix)]
 #![allow(clippy::panic, clippy::unwrap_used)]
 
+#[path = "support/approval.rs"]
+mod approval;
 #[path = "support/package.rs"]
 mod package;
 
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
 
 use ix_marketplace::lifecycle::{
     Authority, AuthorityStore, ContributionBinding, LifecycleCode, ReceiptId,
@@ -24,9 +22,10 @@ use ix_marketplace::lifecycle::{
 use ix_marketplace::{CatalogSources, InstallScope};
 use ix_module::protocol::{Operation, OperationName};
 use ix_trace_rs::trace;
-use nix::pty::{Winsize, openpty};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+use approval::answer;
 
 const DEMO: &str = "agent-ix/demo-tools";
 const EXTRA: &str = "agent-ix/extra";
@@ -171,52 +170,6 @@ impl Site {
 
 fn executable() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_ix")).with_file_name("examples/module-fixture")
-}
-
-/// Answer the first confirmation of an interactive command.
-fn answer(mut command: Command, key: &str) -> Output {
-    let size = Winsize {
-        ws_row: 50,
-        ws_col: 1_000,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let pair = openpty(Some(&size), None).unwrap();
-    let terminal = File::from(pair.slave);
-    let mut master = File::from(pair.master);
-    let child = command
-        .env("TERM", "xterm-256color")
-        .env("NO_COLOR", "1")
-        .stdin(terminal.try_clone().unwrap())
-        .stdout(Stdio::piped())
-        .stderr(terminal.try_clone().unwrap())
-        .spawn()
-        .unwrap();
-    drop(command);
-    let mut screen = master.try_clone().unwrap();
-    let (sender, shown) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut buffer = [0; 4096];
-        while let Ok(count @ 1..) = screen.read(&mut buffer) {
-            if sender.send(buffer.get(..count).unwrap().to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut transcript = Vec::new();
-    while !String::from_utf8_lossy(&transcript).contains('?') {
-        match shown.recv_timeout(Duration::from_secs(20)) {
-            Ok(bytes) => transcript.extend(bytes),
-            Err(error) => panic!("{error}: {}", String::from_utf8_lossy(&transcript)),
-        }
-    }
-    master.write_all(key.as_bytes()).unwrap();
-    let mut output = child.wait_with_output().unwrap();
-    drop(terminal);
-    reader.join().unwrap();
-    transcript.extend(shown.into_iter().flatten());
-    output.stderr = transcript;
-    output
 }
 
 fn last_kind(records: &[Value]) -> Option<&str> {

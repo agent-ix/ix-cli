@@ -1,0 +1,5 @@
+//! Command provided by the {slug} IX module.
+
+fn main() {{
+    println!("Hello from {slug}.");
+}}
