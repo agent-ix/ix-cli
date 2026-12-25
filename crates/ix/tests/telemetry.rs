@@ -20,7 +20,7 @@ const YES: &str = "telemetry:\n  enabled: true\n";
 const NO: &str = "telemetry:\n  enabled: false\n";
 
 struct Fixture {
-    _temporary: tempfile::TempDir,
+    temporary: tempfile::TempDir,
     home: PathBuf,
     xdg: PathBuf,
     project: PathBuf,
@@ -44,7 +44,7 @@ impl Fixture {
         directory.create(project.join(".ix"))?;
         directory.create(&command_root)?;
         Ok(Self {
-            _temporary: temporary,
+            temporary,
             home,
             xdg,
             project,
@@ -213,19 +213,21 @@ fn check_default_root_precedence(
     );
     let home_record = fixture.home.join(".config/ix/telemetry/operation.json");
     let _ = event(&home_record, "config", "ok")?;
-    fs::remove_file(&home_record)?;
+    fs::remove_dir_all(fixture.home.join(".config/ix/telemetry"))?;
+    check_relative_roots(fixture, route, baseline)?;
     same_output(
         &fixture
             .command(route)
-            .env("XDG_CONFIG_HOME", ".")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
             .output()?,
         baseline,
     );
     same_output(
         &fixture
             .command(route)
-            .env_remove("XDG_CONFIG_HOME")
-            .env("HOME", ".")
+            .env("XDG_CONFIG_HOME", "")
+            .env("HOME", "")
             .output()?,
         baseline,
     );
@@ -239,6 +241,107 @@ fn check_default_root_precedence(
         baseline,
     );
     assert!(!fixture.record().exists() && !home_record.exists());
+    Ok(())
+}
+
+fn check_relative_roots(fixture: &Fixture, route: &[&str], baseline: &Output) -> io::Result<()> {
+    let cwd_as_xdg = fixture.project.join("ix");
+    let cwd_as_home = fixture.project.join(".config/ix");
+    let mut directories = fs::DirBuilder::new();
+    directories.recursive(true).mode(0o700);
+    for candidate in [&cwd_as_xdg, &cwd_as_home] {
+        directories.create(candidate)?;
+        private_file(&candidate.join("config.yaml"), YES)?;
+    }
+
+    same_output(
+        &fixture
+            .command(route)
+            .env("XDG_CONFIG_HOME", ".")
+            .output()?,
+        baseline,
+    );
+    assert!(!cwd_as_xdg.join("telemetry").exists());
+    assert!(!fixture.home.join(".config/ix/telemetry").exists());
+
+    same_output(
+        &fixture
+            .command(route)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", ".")
+            .output()?,
+        baseline,
+    );
+    assert!(!cwd_as_home.join("telemetry").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Bubblewrap and permission to create a private Linux mount namespace"]
+#[trace("FR-087-AC-5")]
+fn actual_binary_ignores_populated_account_home_without_inherited_authority() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let directory = fixture.temporary.path().canonicalize()?;
+    let account = fixture.home.join(".config/ix");
+    private_file(&account.join("config.yaml"), &format!("{YES}theme: dark\n"))?;
+    let passwd = directory.join("passwd");
+    fs::write(
+        &passwd,
+        format!(
+            "ix-fixture:x:{}:{}:IX fixture:{}:/bin/false\n",
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+            fixture.home.display(),
+        ),
+    )?;
+    let nss = directory.join("nsswitch.conf");
+    fs::write(&nss, "passwd: files\ngroup: files\n")?;
+
+    let sandbox = || {
+        let mut command = Command::new("bwrap");
+        command
+            .env_clear()
+            .args([
+                "--die-with-parent",
+                "--unshare-user",
+                "--unshare-net",
+                "--ro-bind",
+                "/",
+                "/",
+                "--bind",
+            ])
+            .arg(&directory)
+            .arg(&directory)
+            .args(["--tmpfs", "/run", "--ro-bind"])
+            .arg(&passwd)
+            .arg("/etc/passwd")
+            .arg("--ro-bind")
+            .arg(&nss)
+            .arg("/etc/nsswitch.conf")
+            .arg("--chdir")
+            .arg(&fixture.project)
+            .args(["--", env!("CARGO_BIN_EXE_ix"), "config", "get", "theme"]);
+        command
+    };
+
+    let fallback = sandbox().output()?;
+    assert!(fallback.status.success(), "{fallback:?}");
+    assert!(
+        String::from_utf8_lossy(&fallback.stdout).contains("dark"),
+        "ordinary configuration reads the isolated account home"
+    );
+    assert!(!account.join("telemetry").exists());
+
+    let empty = sandbox()
+        .env("HOME", "")
+        .env("XDG_CONFIG_HOME", "")
+        .output()?;
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(!account.join("telemetry").exists());
+
+    let explicit = sandbox().env("HOME", &fixture.home).output()?;
+    same_output(&explicit, &fallback);
+    let _ = event(&account.join("telemetry/operation.json"), "config", "ok")?;
     Ok(())
 }
 
@@ -326,6 +429,7 @@ fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Re
         assert!(result.status.success());
         let value = event(&fixture.record(), "marketplace_search", "ok")?;
         assert!(!value.to_string().contains("sentinel"));
+        fs::remove_file(fixture.record())?;
     }
     let failed = fixture
         .command(&["marketplace", "refresh", "--source", "sentinel-source"])

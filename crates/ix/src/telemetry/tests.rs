@@ -335,7 +335,7 @@ fn await_barrier(socket: &UnixDatagram) -> io::Result<()> {
 
 #[test]
 #[trace("FR-089-AC-5", "FR-047-AC-6", "FR-051-AC-5")]
-fn process_exits_while_export_initialization_or_publication_is_stalled() -> io::Result<()> {
+fn fixture_exits_while_its_interruptible_export_barrier_remains_held() -> io::Result<()> {
     let directory = protected_tempdir()?;
     let parent = directory.path().canonicalize()?;
     let root = parent.join("ix");
@@ -350,7 +350,7 @@ fn process_exits_while_export_initialization_or_publication_is_stalled() -> io::
                 child.kill()?;
                 let _ = child.wait()?;
                 return Err(io::Error::other(
-                    "CLI waited for a stalled telemetry worker",
+                    "CLI fixture remained live at its interruptible exporter barrier",
                 ));
             }
             std::thread::park_timeout(Duration::from_millis(5));
