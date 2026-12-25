@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ix_cli_kit::Outcome;
@@ -113,7 +113,7 @@ fn failure(command: &mut Command, outcome: Outcome, kind: &str) -> Value {
     assert_eq!(output.stdout, b"");
     assert!(!String::from_utf8_lossy(&output.stderr).contains(SECRET));
     let diagnostic: Value = serde_json::from_slice(&output.stderr).expect("exactly one diagnostic");
-    assert_eq!(diagnostic["kind"], kind);
+    assert_eq!(diagnostic.get("kind").and_then(Value::as_str), Some(kind));
     diagnostic
 }
 
@@ -165,12 +165,17 @@ fn metadata_commands_report_sources_and_redact_failures() {
             "secret_ciphertext_invalid",
         );
     }
-    for args in [&["--help"][..], &["version"], &["completion", "bash"]] {
-        assert!(
-            !ok(fixture
+    for args in [
+        &["--help"][..],
+        &["version"],
+        &["completion", "bash"],
+        &["config", "get", "secretsBackend"],
+    ] {
+        assert_ne!(
+            ok(fixture
                 .command(args)
-                .env("IX_AGE_STORE", "invalid-fixture-selector"))
-            .is_empty()
+                .env("IX_AGE_STORE", "invalid-fixture-selector")),
+            ""
         );
     }
     assert_eq!(
@@ -215,7 +220,10 @@ fn remove_respects_shared_authority_and_reports_retained_environment() {
             assert!(output.status.success());
             assert_eq!(output.stdout, b"Removed stored credential.\n");
             let diagnostic: Value = serde_json::from_slice(&output.stderr).expect("one notice");
-            assert_eq!(diagnostic["kind"], "secret_environment_retained");
+            assert_eq!(
+                diagnostic.get("kind").and_then(Value::as_str),
+                Some("secret_environment_retained")
+            );
             assert!(diagnostic.to_string().contains("which=env"));
             assert!(!diagnostic.to_string().contains(SECRET));
         }
