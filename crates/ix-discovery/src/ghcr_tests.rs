@@ -21,13 +21,13 @@ use serde_json::json;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 use super::{ChartSource, Ghcr, RegistryCredential, RegistryCredentialLookup, latest_tag};
-use crate::{DeployableRole, DiscoveryError, DiscoveryErrorCode, GhcrOrganization};
+use crate::{Chart, DeployableRole, DiscoveryError, DiscoveryErrorCode, GhcrOrganization};
 
 const TLS_CA: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-ca.der");
 const TLS_CERT: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-server.der");
 const TLS_KEY: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-test-key.der");
-const APP: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.cncf.helm.config.v1+json","size":33},"layers":[],"annotations":{"org.agent-ix.deployable":"app","org.agent-ix.namespace":" auth ","org.agent-ix.title":"Fixture App","org.agent-ix.category":"infra","org.agent-ix.entry":"primary","org.agent-ix.tags":"core, ix-core, , core","org.opencontainers.image.source":"https://example.test/chart","other":"annotation"}}"#;
-const SERVICE: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.cncf.helm.config.v1+json"},"annotations":{"org.agent-ix.deployable":"service","org.agent-ix.namespace":" ","org.agent-ix.entry":"ignored"}}"#;
+const APP: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.cncf.helm.config.v1+json","size":33},"layers":[{"mediaType":"application/vnd.cncf.helm.chart.content.v1.tar+gzip","size":300}],"annotations":{"org.agent-ix.deployable":"app","org.agent-ix.namespace":" auth ","org.agent-ix.title":"Fixture App","org.agent-ix.category":"infra","org.agent-ix.entry":"primary","org.agent-ix.tags":"core, ix-core, , core","org.opencontainers.image.source":"https://example.test/chart","other":"annotation"}}"#;
+const SERVICE: &str = r#"{"schemaVersion":2,"config":{"mediaType":"application/vnd.cncf.helm.config.v1+json"},"layers":[{"mediaType":"application/vnd.cncf.helm.chart.content.v1.tar+gzip"}],"annotations":{"org.agent-ix.deployable":"service","org.agent-ix.namespace":" ","org.agent-ix.entry":"ignored"}}"#;
 const IMAGE: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[],"annotations":{"org.agent-ix.deployable":"app"}}"#;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -92,8 +92,8 @@ fn native_discovery_pages_metadata_and_uses_only_package_bound_tokens() {
         versions(
             "alpha%2Fserver",
             &json!([
-                package_version(APP, &["v2.0.0", "latest"]),
-                package_version(SERVICE, &["v2.0.0-rc.11", "v1.0.0"]),
+                package_version(APP, &["v2.0.0_build.7", "latest"]),
+                package_version(SERVICE, &["1.9.0"]),
             ]),
         ),
         versions(
@@ -124,7 +124,7 @@ fn native_discovery_pages_metadata_and_uses_only_package_bound_tokens() {
     let mut rows = charts.iter();
     let app = rows.next().unwrap();
     assert_eq!(app.pin.repository.as_str(), "alpha/server");
-    assert_eq!(app.pin.version.as_str(), "v2.0.0");
+    assert_eq!(app.pin.version.as_str(), "v2.0.0_build.7");
     assert_eq!(app.pin.digest.as_str(), manifest_digest(APP));
     assert_eq!(app.metadata.role, DeployableRole::App);
     assert_eq!(app.metadata.namespace.as_str(), "auth");
@@ -184,6 +184,30 @@ fn native_discovery_rejects_redirects_and_redacts_endpoint_failures() {
 #[test]
 #[trace("FR-091-AC-1")]
 fn digest_mismatch_refuses_the_entire_snapshot() {
+    let error = discover_fixture_manifest(APP, SERVICE).unwrap_err();
+    assert_eq!(error.code(), DiscoveryErrorCode::InvalidMetadata);
+    assert_eq!(
+        error.to_string(),
+        "the OCI manifest does not match the selected digest"
+    );
+}
+
+#[test]
+#[trace("FR-091-AC-1")]
+fn annotated_helm_config_without_a_chart_layer_is_refused() {
+    let missing_chart = APP.replace(
+        "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
+        "application/vnd.cncf.helm.chart.provenance.v1.prov",
+    );
+    let error = discover_fixture_manifest(&missing_chart, &missing_chart).unwrap_err();
+    assert_eq!(error.code(), DiscoveryErrorCode::InvalidMetadata);
+    assert_eq!(
+        error.to_string(),
+        "annotated Helm manifest has no chart content layer"
+    );
+}
+
+fn discover_fixture_manifest(published: &str, served: &str) -> Result<Vec<Chart>, DiscoveryError> {
     let api = listener();
     let registry = listener();
     let lookup = Lookup::default();
@@ -194,28 +218,30 @@ fn digest_mismatch_refuses_the_entire_snapshot() {
             "/orgs/fixture/packages?package_type=container&per_page=100&page=1",
             r#"[{"name":"alpha/server"}]"#,
         ),
-        versions("alpha%2Fserver", &json!([package_version(APP, &["1.0.0"])])),
+        versions(
+            "alpha%2Fserver",
+            &json!([package_version(published, &["1.0.0"])]),
+        ),
     ];
     let registry_replies = [
         token("alpha%2Fserver", "alpha-token"),
         Reply::ok(
             format!(
                 "/v2/fixture/alpha/server/manifests/{}",
-                manifest_digest(APP)
+                manifest_digest(published)
             ),
             "Bearer alpha-token",
-            SERVICE,
+            served,
         ),
     ];
-    let error = thread::scope(|scope| {
+    thread::scope(|scope| {
         let api_fixture = scope.spawn(|| serve(&api, &github));
         let registry_fixture = scope.spawn(|| serve(&registry, &registry_replies));
         let result = native.discover(&org);
         api_fixture.join().unwrap();
         registry_fixture.join().unwrap();
-        result.unwrap_err()
-    });
-    assert_eq!(error.code(), DiscoveryErrorCode::InvalidMetadata);
+        result
+    })
 }
 
 #[test]

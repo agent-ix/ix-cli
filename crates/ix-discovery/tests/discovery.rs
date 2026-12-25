@@ -67,7 +67,7 @@ impl ChartSource for ChartFixture {
                 "fixture failure",
             ));
         }
-        let digest = if self.reads.get() == 1 { OLD } else { NEW };
+        let digest = if self.reads.get() <= 2 { OLD } else { NEW };
         Ok(vec![chart(organization, "fixture/server", digest)])
     }
 }
@@ -96,11 +96,18 @@ fn chart_snapshot_ttl_refresh_and_offline_are_org_bound() {
     assert_eq!(source.reads.get(), 1);
     let expired = load(DiscoveryMode::CacheFirst, 3_700, &org).unwrap();
     assert_eq!(expired.origin, MetadataOrigin::Fetched);
-    assert_eq!(expired.charts, vec![chart(&org, "fixture/server", NEW)]);
+    assert_eq!(expired.charts, first.charts);
     assert_eq!(source.reads.get(), 2);
+    let refreshed = load(DiscoveryMode::Refresh, 3_701, &org).unwrap();
+    let updated = chart(&org, "fixture/server", NEW);
+    assert_eq!(refreshed.origin, MetadataOrigin::Fetched);
+    assert_eq!(refreshed.charts, std::slice::from_ref(&updated));
     assert_eq!(
-        load(DiscoveryMode::Refresh, 3_701, &org).unwrap().origin,
-        MetadataOrigin::Fetched
+        refreshed.changes,
+        [ix_discovery::ChartChange {
+            current: updated,
+            previous: Some(chart(&org, "fixture/server", OLD).pin),
+        }]
     );
     source.fails.set(true);
     assert_eq!(
@@ -112,7 +119,7 @@ fn chart_snapshot_ttl_refresh_and_offline_are_org_bound() {
 
     let offline = load(DiscoveryMode::Offline, 90_000, &org).unwrap();
     assert_eq!(offline.age_seconds, 90_000 - 3_701);
-    assert_eq!(offline.charts, expired.charts);
+    assert_eq!(offline.charts, refreshed.charts);
     assert_eq!(offline.origin, MetadataOrigin::Cached);
     assert_eq!(
         load(DiscoveryMode::Offline, 90_000, &other)
@@ -172,9 +179,14 @@ struct CatalogFixture {
     reads: Rc<Cell<usize>>,
 }
 impl CatalogFetcher for CatalogFixture {
-    fn fetch(&self, _source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+    fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
         self.reads.set(self.reads.get() + 1);
-        Ok(include_bytes!("fixtures/servers.json").to_vec())
+        let contents: &[u8] = if source.id().as_str() == "empty" {
+            br#"{"schema_version":1,"publisher":"publisher","entries":[]}"#
+        } else {
+            include_bytes!("fixtures/servers.json")
+        };
+        Ok(contents.to_vec())
     }
 }
 
@@ -215,11 +227,11 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
         now: 30,
     };
     let cold = marketplace.search_servers(request).unwrap();
-    assert_eq!(cold.offers.as_slice(), &[]);
+    assert_eq!(cold.offers(), &[]);
     assert_eq!(reads.get(), 0);
-    assert_eq!(cold.failures.len(), 2);
+    assert_eq!(cold.failures().len(), 2);
     assert!(
-        cold.failures
+        cold.failures()
             .iter()
             .all(|failure| failure.error.code() == CatalogErrorCode::OfflineCacheMiss)
     );
@@ -230,10 +242,10 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
             ..request
         })
         .unwrap();
-    assert!(fresh.failures.is_empty());
+    assert!(fresh.failures().is_empty());
     assert_eq!(reads.get(), 2);
     let offers = fresh
-        .offers
+        .offers()
         .iter()
         .map(|offer| {
             (
@@ -282,16 +294,17 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
         .search_servers(SearchRequest { now: 41, ..request })
         .unwrap();
     let expected = fresh
-        .offers
-        .into_iter()
+        .offers()
+        .iter()
+        .cloned()
         .map(|mut offer| {
             offer.origin = MetadataOrigin::Cached;
             offer.age_seconds = 11;
             offer
         })
         .collect::<Vec<_>>();
-    assert_eq!(cached.offers, expected);
-    assert!(cached.failures.is_empty());
+    assert_eq!(cached.offers(), expected);
+    assert!(cached.failures().is_empty());
     assert_eq!(reads.get(), 2);
 }
 
@@ -305,21 +318,18 @@ struct ServerFixture {
 }
 
 impl ServerFixture {
-    fn new(directory: &std::path::Path) -> Self {
+    fn new(directory: &std::path::Path) -> (Self, ServerSearchReport) {
         let (marketplace, _) = marketplace_fixture(directory, &["primary"]);
-        let offer = marketplace
+        let servers = marketplace
             .search_servers(SearchRequest {
                 query: None,
                 source: None,
                 mode: SearchMode::CacheFirst,
                 now: 0,
             })
-            .unwrap()
-            .offers
-            .into_iter()
-            .next()
             .unwrap();
-        Self {
+        let offer = servers.offers().first().unwrap().clone();
+        let provider = Self {
             scope: InstallScope::user(directory).unwrap(),
             artifact: ArtifactIdentity {
                 source: offer.source.clone(),
@@ -331,7 +341,8 @@ impl ServerFixture {
             offer,
             refusal: None,
             activation_calls: Rc::new(Cell::new(0)),
-        }
+        };
+        (provider, servers)
     }
 }
 
@@ -361,7 +372,7 @@ impl ActivatedServerProvider for ServerFixture {
 #[trace("FR-092-AC-2")]
 fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
     let directory = tempdir().unwrap();
-    let provider = ServerFixture::new(directory.path());
+    let (provider, _) = ServerFixture::new(directory.path());
     let server = pin_active_server(&provider, &provider.scope, &provider.offer).unwrap();
     assert_eq!(server.lease(), &17);
     assert_eq!(
@@ -420,15 +431,11 @@ fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
 #[trace("FR-092-AC-3")]
 fn qualified_selection_distinguishes_same_named_charts_and_marketplace_servers() {
     let directory = tempdir().unwrap();
-    let provider = ServerFixture::new(directory.path());
+    let (provider, servers) = ServerFixture::new(directory.path());
     let org = GhcrOrganization::try_new("fixture").unwrap();
     let chart_a = chart(&org, "alpha/server", OLD);
     let chart_b = chart(&org, "beta/server", OLD);
     let mut charts = [chart_a.clone(), chart_b.clone()];
-    let servers = ServerSearchReport {
-        offers: vec![provider.offer.clone()],
-        failures: Vec::new(),
-    };
     let dispatch_calls = Cell::new(0);
     let dispatch = |deployable: &Deployable| {
         dispatch_calls.set(dispatch_calls.get() + 1);
@@ -473,11 +480,13 @@ fn qualified_selection_distinguishes_same_named_charts_and_marketplace_servers()
     assert_eq!(provider.activation_calls.get(), 0);
     assert_eq!(dispatch_calls.get(), 0);
     let qualified = ProviderIdentity::from(&provider.offer);
+    let exact = DeployableSelector::MarketplaceRelease {
+        source: &provider.offer.source,
+        contribution: &provider.offer.contribution,
+        version: &provider.offer.version,
+    };
     assert_eq!(
-        attempt(&charts, DeployableSelector::Provider(&qualified))
-            .unwrap()
-            .origin
-            .provider(),
+        attempt(&charts, exact).unwrap().origin.provider(),
         qualified
     );
     for chart in [chart_a, chart_b] {
@@ -509,15 +518,15 @@ fn marketplace_selection_requires_visible_source_and_exact_release_for_multiple_
         })
         .unwrap();
     let servers = marketplace.search_servers(request).unwrap();
-    assert_eq!(servers.failures.len(), 1);
-    assert_eq!(servers.offers.len(), 2);
+    assert_eq!(servers.failures().len(), 1);
+    assert_eq!(servers.offers().len(), 2);
     assert_eq!(
         select_discovered(&[], &servers, DeployableSelector::Name("server"))
             .unwrap_err()
             .code(),
         DiscoveryErrorCode::IncompleteCatalog
     );
-    let offer = servers.offers.first().unwrap();
+    let offer = servers.offers().first().unwrap();
     let qualified = offer.into();
     assert_eq!(
         select_discovered(&[], &servers, DeployableSelector::Provider(&qualified))
@@ -537,7 +546,7 @@ fn marketplace_selection_requires_visible_source_and_exact_release_for_multiple_
     };
     assert_eq!(selected, offer);
     let unavailable = DeployableSelector::MarketplaceRelease {
-        source: &servers.failures.first().unwrap().source,
+        source: &servers.failures().first().unwrap().source,
         contribution: &offer.contribution,
         version: &offer.version,
     };
@@ -547,4 +556,83 @@ fn marketplace_selection_requires_visible_source_and_exact_release_for_multiple_
             .code(),
         DiscoveryErrorCode::IncompleteCatalog
     );
+}
+
+#[test]
+#[trace("FR-092-AC-3")]
+fn a_source_or_text_filter_cannot_hide_a_short_name_collision() {
+    let directory = tempdir().unwrap();
+    let (marketplace, _) = marketplace_fixture(directory.path(), &["empty", "primary"]);
+    let request = SearchRequest {
+        query: None,
+        source: None,
+        mode: SearchMode::CacheFirst,
+        now: 0,
+    };
+    let org = GhcrOrganization::try_new("fixture").unwrap();
+    let chart = chart(&org, "alpha/server", OLD);
+    let charts = std::slice::from_ref(&chart);
+    let selector = DeployableSelector::Name("server");
+    let complete = marketplace.search_servers(request).unwrap();
+    assert_eq!(
+        select_discovered(charts, &complete, selector)
+            .unwrap_err()
+            .code(),
+        DiscoveryErrorCode::Ambiguous
+    );
+    let offer = complete.offers().first().unwrap();
+    let exact = DeployableSelector::MarketplaceRelease {
+        source: &offer.source,
+        contribution: &offer.contribution,
+        version: &offer.version,
+    };
+    let empty = CatalogSourceId::try_new("empty").unwrap();
+    for filtered in [
+        SearchRequest {
+            source: Some(&empty),
+            ..request
+        },
+        SearchRequest {
+            query: Some("no-such-server"),
+            ..request
+        },
+    ] {
+        let report = marketplace.search_servers(filtered).unwrap();
+        assert_eq!(report.offers(), &[]);
+        assert!(report.failures().is_empty());
+        assert_eq!(
+            select_discovered(charts, &report, selector)
+                .unwrap_err()
+                .code(),
+            DiscoveryErrorCode::IncompleteCatalog
+        );
+        assert_eq!(
+            select_discovered(charts, &report, exact)
+                .unwrap_err()
+                .code(),
+            DiscoveryErrorCode::IncompleteCatalog
+        );
+        let chart_selector = ProviderIdentity::from(&chart.pin);
+        let selected = select_discovered(
+            charts,
+            &report,
+            DeployableSelector::Provider(&chart_selector),
+        )
+        .unwrap();
+        assert_eq!(selected.provider(), chart_selector);
+    }
+    let scoped = marketplace
+        .search_servers(SearchRequest {
+            source: Some(&offer.source),
+            ..request
+        })
+        .unwrap();
+    let DiscoveredDeployable::Server(selected) = select_discovered(charts, &scoped, exact).unwrap()
+    else {
+        unreachable!("an exact marketplace release must select a server");
+    };
+    assert_eq!(selected.source, offer.source);
+    assert_eq!(selected.contribution, offer.contribution);
+    assert_eq!(selected.version, offer.version);
+    assert_eq!(selected.origin, MetadataOrigin::Cached);
 }

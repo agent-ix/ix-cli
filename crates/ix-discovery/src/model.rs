@@ -376,7 +376,7 @@ impl DiscoveredDeployable<'_> {
 /// Selects one chart or server offer from metadata without using activation or deployment.
 ///
 /// # Errors
-/// Returns an incomplete-catalog error if selection depends on an unavailable catalog,
+/// Returns an incomplete-catalog error if a filtered or unavailable catalog prevents selection,
 /// or an ambiguous or missing error unless exactly one deployable matches.
 #[implements("FR-092-AC-3")]
 pub fn select_discovered<'a>(
@@ -384,24 +384,24 @@ pub fn select_discovered<'a>(
     servers: &'a ServerSearchReport,
     selector: DeployableSelector<'_>,
 ) -> Result<DiscoveredDeployable<'a>, DiscoveryError> {
-    let incomplete = servers.failures.iter().any(|failure| match selector {
-        DeployableSelector::Name(_) => true,
+    let covered = match selector {
+        DeployableSelector::Name(_) => servers.covers(None),
         DeployableSelector::MarketplaceRelease { source, .. }
         | DeployableSelector::Provider(ProviderIdentity::Marketplace { source, .. }) => {
-            failure.source == *source
+            servers.covers(Some(source))
         }
-        DeployableSelector::Provider(ProviderIdentity::Ghcr { .. }) => false,
-    });
-    if incomplete {
+        DeployableSelector::Provider(ProviderIdentity::Ghcr { .. }) => true,
+    };
+    if !covered {
         return Err(DiscoveryError::new(
             DiscoveryErrorCode::IncompleteCatalog,
-            "a catalog required for discovery selection is unavailable",
+            "catalog metadata does not cover the requested selection",
         ));
     }
     let mut matches = charts
         .iter()
         .map(DiscoveredDeployable::Chart)
-        .chain(servers.offers.iter().map(DiscoveredDeployable::Server))
+        .chain(servers.offers().iter().map(DiscoveredDeployable::Server))
         .filter(|candidate| candidate.matches(selector));
     let first = matches.next().ok_or_else(|| {
         DiscoveryError::new(DiscoveryErrorCode::Missing, "deployable was not discovered")

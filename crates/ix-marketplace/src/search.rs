@@ -107,10 +107,42 @@ pub struct ServerOffer {
 /// Named server offers and any source-specific discovery failures.
 #[derive(Debug)]
 pub struct ServerSearchReport {
-    /// Offers in qualified provider order, newest version first within each provider.
-    pub offers: Vec<ServerOffer>,
-    /// Unavailable sources in source-ID order.
-    pub failures: Vec<SearchFailure>,
+    offers: Vec<ServerOffer>,
+    failures: Vec<SearchFailure>,
+    source: Option<CatalogSourceId>,
+    has_query: bool,
+}
+
+impl ServerSearchReport {
+    /// Returns offers in qualified provider order, newest release first per provider.
+    #[must_use]
+    pub fn offers(&self) -> &[ServerOffer] {
+        &self.offers
+    }
+
+    /// Returns unavailable sources in source-ID order.
+    #[must_use]
+    pub fn failures(&self) -> &[SearchFailure] {
+        &self.failures
+    }
+
+    /// Reports whether selection has a complete view for the given source.
+    ///
+    /// Passing no source requires coverage of every source registered in the marketplace.
+    /// A text-filtered search cannot establish coverage.
+    #[must_use]
+    #[implements("FR-092-AC-3")]
+    pub fn covers(&self, required_source: Option<&CatalogSourceId>) -> bool {
+        !self.has_query
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|selected| Some(selected) == required_source)
+            && self
+                .failures
+                .iter()
+                .all(|failure| required_source.is_some_and(|source| source != &failure.source))
+    }
 }
 
 /// Catalog search over immutable operator registrations and a selected cache directory.
@@ -267,7 +299,12 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 .cmp(&(&right.source, &right.contribution))
                 .then_with(|| newest_first(&left.version, &right.version))
         });
-        Ok(ServerSearchReport { offers, failures })
+        Ok(ServerSearchReport {
+            offers,
+            failures,
+            source: request.source.cloned(),
+            has_query: request.query.is_some(),
+        })
     }
 
     /// Finds versions for one exact module after refusing ambiguity or incomplete results.

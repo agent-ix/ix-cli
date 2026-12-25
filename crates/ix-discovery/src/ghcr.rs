@@ -33,6 +33,7 @@ const MANIFESTS: &str = concat!(
     "application/vnd.docker.distribution.manifest.list.v2+json",
 );
 const HELM_CONFIG: &str = "application/vnd.cncf.helm.config.v1+json";
+const HELM_CHART_LAYER: &str = "application/vnd.cncf.helm.chart.content.v1.tar+gzip";
 const GH_API: &str = "application/vnd.github+json";
 const MAX_CREDENTIAL_BYTES: usize = 4_096;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
@@ -352,14 +353,16 @@ struct TokenResponse {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema_version: u8,
-    config: Option<ManifestConfig>,
+    config: Option<Descriptor>,
+    #[serde(default)]
+    layers: Vec<Descriptor>,
     #[serde(default)]
     annotations: Annotations,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ManifestConfig {
+struct Descriptor {
     media_type: String,
 }
 
@@ -391,8 +394,7 @@ fn latest_tag(
         };
         for tag in container.tags {
             let tag = ChartTag::try_from(tag)?;
-            let semver =
-                Version::parse(tag.as_str().strip_prefix('v').unwrap_or(tag.as_str())).ok();
+            let semver = helm_tag_version(&tag);
             let better = match (&semver, best.as_ref()) {
                 (_, None) | (Some(_), Some((_, _, None))) => true,
                 (Some(candidate), Some((_, _, Some(current)))) => {
@@ -413,6 +415,14 @@ fn latest_tag(
     .transpose()
 }
 
+fn helm_tag_version(tag: &ChartTag) -> Option<Version> {
+    let version = tag.as_str().strip_prefix('v').unwrap_or(tag.as_str());
+    match version.split_once('_') {
+        Some((base, build)) => Version::parse(&format!("{base}+{build}")).ok(),
+        None => Version::parse(version).ok(),
+    }
+}
+
 fn chart_metadata(manifest: Manifest) -> Result<Option<DeploymentMetadata>, DiscoveryError> {
     if manifest.schema_version != 2 {
         return Err(invalid("unsupported OCI manifest version"));
@@ -429,6 +439,15 @@ fn chart_metadata(manifest: Manifest) -> Result<Option<DeploymentMetadata>, Disc
         Some("service") => DeployableRole::Service,
         _ => return Ok(None),
     };
+    if !manifest
+        .layers
+        .iter()
+        .any(|layer| layer.media_type == HELM_CHART_LAYER)
+    {
+        return Err(invalid(
+            "annotated Helm manifest has no chart content layer",
+        ));
+    }
     let raw_tags = annotations.tags.as_deref().unwrap_or_default();
     let mut seen = HashSet::new();
     let tags = raw_tags
