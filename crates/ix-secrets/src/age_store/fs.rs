@@ -13,27 +13,19 @@ use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{
-    self, AtFlags, CWD, Dir, FileType, FlockOperation, IFlags, Mode, OFlags, RenameFlags,
-};
+use rustix::fs::{self, AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use zeroize::Zeroizing;
 
 use super::format::read_fixed;
+use crate::filesystem::Filesystem;
 use crate::{SecretsError, SecretsErrorCode as Code};
 
 pub(super) const MAX_NAMESPACES: usize = 1024;
 const DIR_MODE: Mode = Mode::from_bits_truncate(0o700);
 const FILE_MODE: Mode = Mode::from_bits_truncate(0o600);
 const NOFOLLOW: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
-const FS_CASEFOLD_FL: u32 = 0x4000_0000;
-const EXT_SUPER_MAGIC: u32 = 0xef53;
-const F2FS_SUPER_MAGIC: u32 = 0xf2f5_2010;
-const XFS_SUPER_MAGIC: u32 = 0x5846_5342;
-const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
-const TMPFS_MAGIC: u32 = 0x0102_1994;
-const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
 
 /// An open directory and the path that names it in a refusal.
 pub(super) struct Directory {
@@ -148,7 +140,7 @@ fn ancestor(
     if listed {
         require_case_sensitive_directory(&directory)?;
     } else {
-        require_transparent_filesystem(filesystem_type(&directory, path)?, path)?;
+        require_transparent_filesystem(&directory)?;
     }
     Ok(Some(Ancestor { directory, listed }))
 }
@@ -276,67 +268,57 @@ fn check_file(fd: &OwnedFd, error: Code, path: &Path) -> Result<(), SecretsError
     Ok(())
 }
 
-fn filesystem_type(fd: impl AsFd, path: &Path) -> Result<u32, SecretsError> {
-    let stat = fs::fstatfs(fd).map_err(|error| read_error(error, Code::AgeUnavailable, path))?;
-    let [a, b, c, d, ..] = stat.f_type.to_le_bytes();
-    Ok(u32::from_le_bytes([a, b, c, d]))
+fn filesystem(fd: impl AsFd, path: &Path) -> Result<Filesystem, SecretsError> {
+    Filesystem::inspect(fd).map_err(|error| read_error(error, Code::AgeUnavailable, path))
+}
+
+fn unavailable(filesystem: Filesystem, path: &Path) -> SecretsError {
+    SecretsError::from(Code::AgeUnavailable).on(filesystem.name(), path)
 }
 
 #[implements("FR-080-AC-6")]
 fn require_local_permissions(fd: impl AsFd, path: &Path) -> Result<(), SecretsError> {
-    // Local POSIX ACLs carry their effective mask in the group mode bits.
-    match filesystem_type(fd, path)? {
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC => Ok(()),
-        other => Err(unavailable(other, path)),
+    let filesystem = filesystem(fd, path)?;
+    if filesystem.known_posix_access() {
+        Ok(())
+    } else {
+        Err(unavailable(filesystem, path))
     }
 }
 
-fn unavailable(filesystem: u32, path: &Path) -> SecretsError {
-    let name = match filesystem {
-        EXT_SUPER_MAGIC => "ext",
-        F2FS_SUPER_MAGIC => "f2fs",
-        XFS_SUPER_MAGIC => "xfs",
-        BTRFS_SUPER_MAGIC => "btrfs",
-        TMPFS_MAGIC => "tmpfs",
-        OVERLAYFS_SUPER_MAGIC => "overlayfs",
-        _ => "an unsupported filesystem",
-    };
-    SecretsError::from(Code::AgeUnavailable).on(name, path)
-}
-
-fn require_case_sensitive_directory(directory: &Directory) -> Result<(), SecretsError> {
-    let path = &directory.path;
-    require_case_sensitive_filesystem(filesystem_type(directory, path)?, path, || {
-        fs::ioctl_getflags(directory)
-    })
-}
-
+/// Refuses a filesystem that hides how it resolves names, where flags cannot be read.
 #[implements("FR-080-AC-7", "FR-080-AC-10")]
-fn require_transparent_filesystem(filesystem: u32, path: &Path) -> Result<(), SecretsError> {
-    // Older XFS kernels do not expose the ASCIICI volume feature as an inode flag, and an
-    // overlay reports its own type in place of an XFS layer.
-    if matches!(filesystem, XFS_SUPER_MAGIC | OVERLAYFS_SUPER_MAGIC) {
-        return Err(unavailable(filesystem, path));
+fn require_transparent_filesystem(directory: &Directory) -> Result<(), SecretsError> {
+    transparent_admission(filesystem(directory, &directory.path)?, &directory.path)
+}
+
+fn transparent_admission(filesystem: Filesystem, path: &Path) -> Result<(), SecretsError> {
+    if filesystem.reports_name_resolution() {
+        Ok(())
+    } else {
+        Err(unavailable(filesystem, path))
     }
-    Ok(())
 }
 
 #[implements("FR-080-AC-7", "FR-080-AC-8", "FR-080-AC-10")]
-fn require_case_sensitive_filesystem(
-    filesystem: u32,
+fn require_case_sensitive_directory(directory: &Directory) -> Result<(), SecretsError> {
+    let filesystem = filesystem(directory, &directory.path)?;
+    case_admission(
+        filesystem,
+        &directory.path,
+        filesystem.case_sensitive_directory(directory),
+    )
+}
+
+fn case_admission(
+    filesystem: Filesystem,
     path: &Path,
-    flags: impl FnOnce() -> rustix::io::Result<IFlags>,
+    case_sensitive: rustix::io::Result<bool>,
 ) -> Result<(), SecretsError> {
-    require_transparent_filesystem(filesystem, path)?;
-    match flags() {
-        Ok(flags) if flags.bits() & FS_CASEFOLD_FL != 0 => {
-            Err(SecretsError::from(Code::AgeAlias).at(path))
-        }
-        Ok(_) => Ok(()),
-        Err(Errno::NOTTY | Errno::OPNOTSUPP) => match filesystem {
-            EXT_SUPER_MAGIC | F2FS_SUPER_MAGIC => Err(unavailable(filesystem, path)),
-            _ => Ok(()),
-        },
+    match case_sensitive {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(SecretsError::from(Code::AgeAlias).at(path)),
+        Err(Errno::NOTTY | Errno::OPNOTSUPP) => Err(unavailable(filesystem, path)),
         Err(error) => Err(read_error(error, Code::AgeUnavailable, path)),
     }
 }
@@ -483,47 +465,50 @@ fn read_error(source: Errno, fallback: Code, path: &Path) -> SecretsError {
 mod tests {
     #![allow(clippy::expect_used)]
 
-    use std::cell::Cell;
     use std::ffi::OsStr;
     use std::path::Path;
 
     use ix_trace_rs::trace;
 
-    use super::{
-        Code, EXT_SUPER_MAGIC, Errno, IFlags, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC,
-        case_variant, require_case_sensitive_filesystem, require_transparent_filesystem,
-    };
+    use super::{Code, Errno, Filesystem, case_admission, case_variant, transparent_admission};
+
+    #[test]
+    #[trace("FR-080-AC-7", "FR-080-AC-8", "FR-080-AC-10")]
+    fn case_refusals_name_the_path_and_an_opaque_filesystem() {
+        let path = Path::new("/synthetic/root");
+        for (filesystem, name) in [
+            (Filesystem::XFS, "xfs"),
+            (Filesystem::OVERLAYFS, "overlayfs"),
+            (Filesystem::EXT, "ext"),
+        ] {
+            for errno in [Errno::NOTTY, Errno::OPNOTSUPP] {
+                let error = case_admission(filesystem, path, Err(errno)).expect_err("unverified");
+                assert_eq!(error.code(), Code::AgeUnavailable);
+                assert_eq!(error.path(), Some(path));
+                assert_eq!(error.filesystem(), Some(name));
+            }
+        }
+        let folded = case_admission(Filesystem::EXT, path, Ok(false)).expect_err("case folding");
+        assert_eq!(folded.code(), Code::AgeAlias);
+        assert_eq!(folded.path(), Some(path));
+        assert!(case_admission(Filesystem::TMPFS, path, Ok(true)).is_ok());
+    }
 
     #[test]
     #[trace("FR-080-AC-7", "FR-080-AC-10")]
-    fn opaque_filesystems_refuse_without_relying_on_inode_flags() {
-        let path = Path::new("/synthetic/root");
+    fn search_only_directories_refuse_opaque_filesystems() {
+        let path = Path::new("/synthetic/search-only");
         for (filesystem, name) in [
-            (XFS_SUPER_MAGIC, "xfs"),
-            (OVERLAYFS_SUPER_MAGIC, "overlayfs"),
+            (Filesystem::XFS, "xfs"),
+            (Filesystem::OVERLAYFS, "overlayfs"),
         ] {
-            for result in [Ok(IFlags::empty()), Err(Errno::OPNOTSUPP)] {
-                let probed = Cell::new(false);
-                let listed = require_case_sensitive_filesystem(filesystem, path, || {
-                    probed.set(true);
-                    result
-                });
-                for error in [
-                    listed.expect_err("listed directory"),
-                    require_transparent_filesystem(filesystem, path)
-                        .expect_err("traversed directory"),
-                ] {
-                    assert_eq!(error.code(), Code::AgeUnavailable);
-                    assert_eq!(error.path(), Some(path));
-                    assert_eq!(error.filesystem(), Some(name));
-                }
-                assert!(!probed.get());
-            }
+            let error = transparent_admission(filesystem, path).expect_err("opaque filesystem");
+            assert_eq!(error.code(), Code::AgeUnavailable);
+            assert_eq!(error.path(), Some(path));
+            assert_eq!(error.filesystem(), Some(name));
         }
-        for filesystem in [EXT_SUPER_MAGIC, TMPFS_MAGIC] {
-            assert!(
-                require_case_sensitive_filesystem(filesystem, path, || Ok(IFlags::empty())).is_ok()
-            );
+        for filesystem in [Filesystem::EXT, Filesystem::TMPFS] {
+            assert!(transparent_admission(filesystem, path).is_ok());
         }
     }
 

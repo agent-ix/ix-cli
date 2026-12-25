@@ -582,59 +582,9 @@ impl Fixture {
                 namespace,
                 "--output",
                 "json",
-            ] => {
-                let Some(release) = self.release(namespace, name) else {
-                    return Ok(Some(reply(1, "")));
-                };
-                let revisions: Vec<_> = release
-                    .deployed
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .chain([&release])
-                    .map(|release| {
-                        json!({
-                            "revision": release.revision,
-                            "updated": "2026-01-01T00:00:00Z",
-                            "status": release.status,
-                            "chart": release.chart,
-                            "app_version": "",
-                            "description": "",
-                        })
-                    })
-                    .collect();
-                reply(0, Value::Array(revisions).to_string())
-            }
+            ] => self.history(namespace, name),
             ["template", "cloudflared", ..] => self.render_connector(values),
-            ["upgrade", "--install", "cloudflared", ..] => {
-                let revision = self
-                    .release("platform", "cloudflared")
-                    .map_or(1, |release| release.revision + 1);
-                self.install(
-                    "platform",
-                    "cloudflared",
-                    Release {
-                        chart: CONNECTOR_CHART.to_owned(),
-                        status: "deployed".to_owned(),
-                        revision,
-                        values: values.cloned().unwrap_or_default(),
-                        deployed: None,
-                        applied: true,
-                    },
-                );
-                let annotations = self
-                    .connector
-                    .borrow()
-                    .as_ref()
-                    .and_then(|found| found.pointer("/spec/template/metadata/annotations"))
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let mut deployment = connector_deployment(values);
-                if let Some(slot) = deployment.pointer_mut("/spec/template/metadata") {
-                    *slot = json!({ "annotations": annotations });
-                }
-                *self.connector.borrow_mut() = Some(deployment);
-                reply(0, "")
-            }
+            ["upgrade", "--install", "cloudflared", ..] => self.install_connector(values),
             [
                 "upgrade",
                 name,
@@ -657,6 +607,60 @@ impl Fixture {
             }
             _ => return Ok(None),
         }))
+    }
+
+    fn install_connector(&self, values: Option<&Value>) -> CommandResult {
+        let revision = self
+            .release("platform", "cloudflared")
+            .map_or(1, |release| release.revision + 1);
+        self.install(
+            "platform",
+            "cloudflared",
+            Release {
+                chart: CONNECTOR_CHART.to_owned(),
+                status: "deployed".to_owned(),
+                revision,
+                values: values.cloned().unwrap_or_default(),
+                deployed: None,
+                applied: true,
+            },
+        );
+        let annotations = self
+            .connector
+            .borrow()
+            .as_ref()
+            .and_then(|found| found.pointer("/spec/template/metadata/annotations"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let mut deployment = connector_deployment(values);
+        if let Some(slot) = deployment.pointer_mut("/spec/template/metadata") {
+            *slot = json!({ "annotations": annotations });
+        }
+        *self.connector.borrow_mut() = Some(deployment);
+        reply(0, "")
+    }
+
+    fn history(&self, namespace: &str, name: &str) -> CommandResult {
+        let Some(release) = self.release(namespace, name) else {
+            return reply(1, "");
+        };
+        let revisions: Vec<_> = release
+            .deployed
+            .iter()
+            .map(AsRef::as_ref)
+            .chain([&release])
+            .map(|release| {
+                json!({
+                    "revision": release.revision,
+                    "updated": "2026-01-01T00:00:00Z",
+                    "status": release.status,
+                    "chart": release.chart,
+                    "app_version": "",
+                    "description": "",
+                })
+            })
+            .collect();
+        reply(0, Value::Array(revisions).to_string())
     }
 
     fn upgrade(

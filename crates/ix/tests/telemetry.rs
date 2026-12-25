@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Consent, protection and route evidence from the assembled CLI.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::expect_used)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use ix_cli_kit::Outcome;
+use ix_trace_rs::trace;
+use serde_json::Value;
+
+const YES: &str = "telemetry:\n  enabled: true\n";
+const NO: &str = "telemetry:\n  enabled: false\n";
+
+struct Fixture {
+    temporary: tempfile::TempDir,
+    home: PathBuf,
+    xdg: PathBuf,
+    project: PathBuf,
+    command_root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> io::Result<Self> {
+        let temporary = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let root = temporary.path().canonicalize()?;
+        let home = root.join("home");
+        let xdg = root.join("xdg");
+        let project = root.join("project");
+        let command_root = root.join("selected-command-root");
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true).mode(0o700);
+        directory.create(home.join(".config/ix"))?;
+        directory.create(xdg.join("ix"))?;
+        directory.create(project.join(".ix"))?;
+        directory.create(&command_root)?;
+        Ok(Self {
+            temporary,
+            home,
+            xdg,
+            project,
+            command_root,
+        })
+    }
+
+    fn command(&self, route: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("IX_CONFIG_ROOT", &self.command_root)
+            .current_dir(&self.project)
+            .args(route);
+        command
+    }
+
+    fn record(&self) -> PathBuf {
+        self.xdg.join("ix/telemetry/operation.json")
+    }
+    fn consent(&self) -> PathBuf {
+        self.xdg.join("ix/config.yaml")
+    }
+}
+
+fn private_file(path: &Path, contents: &str) -> io::Result<()> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(contents.as_bytes())
+}
+
+fn same_output(actual: &Output, expected: &Output) {
+    assert_eq!(actual.status, expected.status);
+    assert_eq!(actual.stdout, expected.stdout);
+    assert_eq!(actual.stderr, expected.stderr);
+}
+
+fn event(path: &Path, operation: &str, outcome: &str) -> io::Result<Value> {
+    let bytes = fs::read(path)?;
+    let value: Value = serde_json::from_slice(&bytes)?;
+    let fields = value.as_object().expect("event object");
+    assert_eq!(fields.len(), 3);
+    assert_eq!(
+        fields.get("operation").and_then(Value::as_str),
+        Some(operation)
+    );
+    assert_eq!(fields.get("outcome").and_then(Value::as_str), Some(outcome));
+    assert!(matches!(
+        fields.get("duration_bucket").and_then(Value::as_str),
+        Some("under_10ms" | "10_to_99ms" | "100_to_999ms" | "1_to_9s" | "10s_or_more")
+    ));
+    assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
+    Ok(value)
+}
+
+#[test]
+#[trace(
+    "FR-087-AC-1",
+    "FR-087-AC-2",
+    "FR-087-AC-3",
+    "FR-087-AC-5",
+    "FR-047-AC-6"
+)]
+fn actual_binary_requires_consent_independent_of_invocation_configuration() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let route = ["config", "get", "theme"];
+    let baseline = fixture.command(&route).output()?;
+    assert!(baseline.status.success());
+    assert!(!fixture.record().exists());
+    private_file(&fixture.project.join(".ix/config.yaml"), YES)?;
+    private_file(&fixture.command_root.join("config.yaml"), YES)?;
+    same_output(&fixture.command(&route).output()?, &baseline);
+    same_output(
+        &fixture
+            .command(&route)
+            .arg("--config-root")
+            .arg(&fixture.command_root)
+            .output()?,
+        &baseline,
+    );
+    assert!(!fixture.record().exists());
+    assert!(!fixture.command_root.join("telemetry").exists());
+
+    for malformed in [
+        NO,
+        "telemetry: {enabled: 'true'}",
+        "{}",
+        "telemetry: [",
+        "telemetry: {enabled: true, enabled: true}",
+        "telemetry: {enabled: true}\ntelemetry: {enabled: true}",
+    ] {
+        private_file(&fixture.consent(), malformed)?;
+        same_output(&fixture.command(&route).output()?, &baseline);
+        assert!(!fixture.record().exists(), "{malformed}");
+    }
+    private_file(&fixture.consent(), YES)?;
+    OpenOptions::new()
+        .write(true)
+        .open(fixture.consent())?
+        .set_len(1024 * 1024 + 1)?;
+    same_output(&fixture.command(&route).output()?, &baseline);
+    assert!(!fixture.record().exists());
+    private_file(&fixture.consent(), YES)?;
+    for value in ["false", "", "TRUE", " true", "true "] {
+        same_output(
+            &fixture
+                .command(&route)
+                .env("IX_TELEMETRY", value)
+                .output()?,
+            &baseline,
+        );
+        assert!(!fixture.record().exists());
+    }
+    same_output(
+        &fixture
+            .command(&route)
+            .env("IX_TELEMETRY", std::ffi::OsString::from_vec(vec![0xff]))
+            .output()?,
+        &baseline,
+    );
+    assert!(!fixture.record().exists());
+    check_default_root_precedence(&fixture, &route, &baseline)?;
+    private_file(&fixture.consent(), NO)?;
+    same_output(
+        &fixture
+            .command(&route)
+            .env("IX_TELEMETRY", "true")
+            .output()?,
+        &baseline,
+    );
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+    fs::remove_file(fixture.consent())?;
+    same_output(
+        &fixture
+            .command(&route)
+            .env("IX_TELEMETRY", "true")
+            .output()?,
+        &baseline,
+    );
+    let _ = event(&fixture.record(), "config", "ok")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-087-AC-7")]
+fn actual_binary_turns_recording_off_with_the_documented_setting() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    // Consent and the edited settings share one root unless the operator selects another.
+    let run = |route: &[&str]| fixture.command(route).env_remove("IX_CONFIG_ROOT").output();
+    let enabled = ["config", "set", "telemetry.enabled", "true"];
+    let read = ["config", "get", "theme"];
+
+    assert!(run(&enabled)?.status.success());
+    assert!(run(&read)?.status.success());
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+
+    let disabled = run(&["config", "set", "telemetry.enabled", "false"])?;
+    assert!(disabled.status.success(), "{disabled:?}");
+    assert!(!fixture.record().exists());
+    assert!(fs::read_to_string(fixture.consent())?.contains(NO));
+    assert!(run(&read)?.status.success());
+    assert!(!fixture.record().exists());
+
+    for value in ["0", "no", "off"] {
+        let refused = run(&["config", "set", "telemetry.enabled", value])?;
+        assert_eq!(
+            refused.status.code(),
+            Some(i32::from(Outcome::Invalid.code())),
+            "{value}"
+        );
+    }
+    private_file(&fixture.consent(), "telemetry:\n  enabled: 'true'\n")?;
+    assert!(run(&["config", "set", "theme", "dark"])?.status.success());
+    assert!(run(&read)?.status.success());
+    assert!(!fixture.record().exists());
+    Ok(())
+}
+
+fn check_default_root_precedence(
+    fixture: &Fixture,
+    route: &[&str],
+    baseline: &Output,
+) -> io::Result<()> {
+    same_output(
+        &fixture.command(route).env_remove("HOME").output()?,
+        baseline,
+    );
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+    private_file(&fixture.home.join(".config/ix/config.yaml"), YES)?;
+    same_output(
+        &fixture.command(route).env("XDG_CONFIG_HOME", "").output()?,
+        baseline,
+    );
+    let home_record = fixture.home.join(".config/ix/telemetry/operation.json");
+    let _ = event(&home_record, "config", "ok")?;
+    fs::remove_dir_all(fixture.home.join(".config/ix/telemetry"))?;
+    check_relative_roots(fixture, route, baseline)?;
+    same_output(
+        &fixture
+            .command(route)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .output()?,
+        baseline,
+    );
+    same_output(
+        &fixture
+            .command(route)
+            .env("XDG_CONFIG_HOME", "")
+            .env("HOME", "")
+            .output()?,
+        baseline,
+    );
+    same_output(
+        &fixture
+            .command(route)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .env("IX_TELEMETRY", "true")
+            .output()?,
+        baseline,
+    );
+    assert!(!fixture.record().exists() && !home_record.exists());
+    Ok(())
+}
+
+fn check_relative_roots(fixture: &Fixture, route: &[&str], baseline: &Output) -> io::Result<()> {
+    let cwd_as_xdg = fixture.project.join("ix");
+    let cwd_as_home = fixture.project.join(".config/ix");
+    let mut directories = fs::DirBuilder::new();
+    directories.recursive(true).mode(0o700);
+    for candidate in [&cwd_as_xdg, &cwd_as_home] {
+        directories.create(candidate)?;
+        private_file(&candidate.join("config.yaml"), YES)?;
+    }
+
+    same_output(
+        &fixture
+            .command(route)
+            .env("XDG_CONFIG_HOME", ".")
+            .output()?,
+        baseline,
+    );
+    assert!(!cwd_as_xdg.join("telemetry").exists());
+    assert!(!fixture.home.join(".config/ix/telemetry").exists());
+
+    same_output(
+        &fixture
+            .command(route)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", ".")
+            .output()?,
+        baseline,
+    );
+    assert!(!cwd_as_home.join("telemetry").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Bubblewrap and permission to create a private Linux mount namespace"]
+#[trace("FR-087-AC-5")]
+fn actual_binary_ignores_populated_account_home_without_inherited_authority() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let directory = fixture.temporary.path().canonicalize()?;
+    let sandbox_root = directory.join("sandbox-root");
+    fs::DirBuilder::new().mode(0o700).create(&sandbox_root)?;
+    let account = fixture.home.join(".config/ix");
+    private_file(&account.join("config.yaml"), &format!("{YES}theme: dark\n"))?;
+    let passwd = directory.join("passwd");
+    fs::write(
+        &passwd,
+        format!(
+            "ix-fixture:x:{}:{}:IX fixture:/work/home:/bin/false\n",
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        ),
+    )?;
+    let nss = directory.join("nsswitch.conf");
+    fs::write(&nss, "passwd: files\ngroup: files\n")?;
+
+    let sandbox = || {
+        let mut command = Command::new("bwrap");
+        command
+            .env_clear()
+            .args([
+                "--die-with-parent",
+                "--unshare-user",
+                "--unshare-net",
+                "--bind",
+            ])
+            .arg(&sandbox_root)
+            .args(["/", "--ro-bind", "/usr", "/usr"])
+            .args(["--ro-bind-try", "/lib", "/lib"])
+            .args(["--ro-bind-try", "/lib64", "/lib64"])
+            .arg("--bind")
+            .arg(&directory)
+            .args(["/work", "--ro-bind"])
+            .arg(&passwd)
+            .arg("/etc/passwd")
+            .arg("--ro-bind")
+            .arg(&nss)
+            .arg("/etc/nsswitch.conf")
+            .args(["--ro-bind", env!("CARGO_BIN_EXE_ix"), "/ix"])
+            .args([
+                "--chdir",
+                "/work/project",
+                "--",
+                "/ix",
+                "config",
+                "get",
+                "theme",
+            ]);
+        command
+    };
+
+    let fallback = sandbox().output()?;
+    assert!(fallback.status.success(), "{fallback:?}");
+    assert!(
+        String::from_utf8_lossy(&fallback.stdout).contains("dark"),
+        "ordinary configuration reads the isolated account home"
+    );
+    assert!(!account.join("telemetry").exists());
+
+    let empty = sandbox()
+        .env("HOME", "")
+        .env("XDG_CONFIG_HOME", "")
+        .output()?;
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(!account.join("telemetry").exists());
+
+    let explicit = sandbox().env("HOME", "/work/home").output()?;
+    same_output(&explicit, &fallback);
+    let _ = event(&account.join("telemetry/operation.json"), "config", "ok")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-087-AC-4", "FR-089-AC-3")]
+fn protected_roots_refuse_unsafe_consent_and_publication_paths() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let route = ["config", "get", "theme"];
+    let target = fixture.home.join("consent-sentinel");
+    private_file(&target, YES)?;
+    symlink(&target, fixture.consent())?;
+    assert!(fixture.command(&route).status()?.success());
+    assert!(!fixture.record().exists());
+    fs::remove_file(fixture.consent())?;
+    fs::hard_link(&target, fixture.consent())?;
+    assert!(fixture.command(&route).status()?.success());
+    assert!(!fixture.record().exists());
+    fs::remove_file(fixture.consent())?;
+    rustix::fs::mkfifoat(rustix::fs::CWD, fixture.consent(), rustix::fs::Mode::RUSR)?;
+    assert!(fixture.command(&route).status()?.success());
+    assert!(!fixture.record().exists());
+    fs::remove_file(fixture.consent())?;
+    private_file(&fixture.consent(), YES)?;
+    fs::set_permissions(fixture.consent(), fs::Permissions::from_mode(0o644))?;
+    assert!(fixture.command(&route).status()?.success());
+    assert!(!fixture.record().exists());
+    fs::set_permissions(fixture.consent(), fs::Permissions::from_mode(0o600))?;
+    let alternate = fixture.home.join("xdg-alias");
+    symlink(&fixture.xdg, &alternate)?;
+    assert!(
+        fixture
+            .command(&route)
+            .env("XDG_CONFIG_HOME", alternate)
+            .status()?
+            .success()
+    );
+    assert!(!fixture.record().exists());
+
+    let telemetry = fixture.xdg.join("ix/telemetry");
+    symlink(&fixture.home, &telemetry)?;
+    assert!(fixture.command(&route).status()?.success());
+    assert!(!fixture.home.join("operation.json").exists());
+    fs::remove_file(&telemetry)?;
+    fs::create_dir(&telemetry)?;
+    fs::set_permissions(&telemetry, fs::Permissions::from_mode(0o700))?;
+    symlink(&target, fixture.record())?;
+    assert!(fixture.command(&route).status()?.success());
+    assert_eq!(fs::read_to_string(&target)?, YES);
+    assert!(fs::symlink_metadata(fixture.record())?.is_symlink());
+    fs::remove_file(fixture.record())?;
+    File::create(fixture.record())?;
+    fs::set_permissions(fixture.record(), fs::Permissions::from_mode(0o644))?;
+    assert!(fixture.command(&route).status()?.success());
+    assert_eq!(fs::metadata(fixture.record())?.len(), 0);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-088-AC-1", "FR-088-AC-3", "FR-089-AC-1", "FR-051-AC-5")]
+fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    for route in [
+        &["--help"][..],
+        &["version"],
+        &["completion", "bash"],
+        &["unknown"],
+        &["search", "--offline"],
+        &["config", "get"],
+        &["modules"],
+        &["module", "validate", "sentinel-path"],
+    ] {
+        let _ = fixture
+            .command(route)
+            .env("IX_TELEMETRY", "true")
+            .output()?;
+        assert!(!fixture.record().exists(), "{route:?}");
+    }
+    for route in [
+        &["search", "sentinel-query"][..],
+        &["marketplace", "search", "sentinel-query"],
+    ] {
+        let result = fixture
+            .command(route)
+            .env("IX_TELEMETRY", "true")
+            .env("SENTINEL", "sentinel-environment")
+            .output()?;
+        assert!(result.status.success());
+        let value = event(&fixture.record(), "marketplace_search", "ok")?;
+        assert!(!value.to_string().contains("sentinel"));
+        fs::remove_file(fixture.record())?;
+    }
+    let failed = fixture
+        .command(&["marketplace", "refresh", "--source", "sentinel-source"])
+        .env("IX_TELEMETRY", "true")
+        .output()?;
+    assert!(!failed.status.success());
+    let value = event(&fixture.record(), "marketplace_refresh", "invalid")?;
+    assert!(!value.to_string().contains("sentinel"));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-078-AC-6", "FR-088-AC-3", "FR-047-AC-6")]
+fn credential_values_and_arguments_stay_out_of_every_observation() -> io::Result<()> {
+    const SECRET: &str = "sentinel-credential-value";
+    let fixture = Fixture::new()?;
+    let run = |route: &[&str]| {
+        fixture
+            .command(route)
+            .env("IX_TELEMETRY", "true")
+            .env("IX_GITHUB_TOKEN", SECRET)
+            .output()
+    };
+    let found = run(&["secrets", "which", "core.github-token"])?;
+    assert!(found.status.success(), "{found:?}");
+    assert_eq!(found.stdout, b"env\n");
+    assert_eq!(found.stderr, b"");
+    let value = event(&fixture.record(), "secrets", "ok")?;
+    assert!(!value.to_string().contains("sentinel"));
+    fs::remove_file(fixture.record())?;
+
+    // A credential given as an argument is rejected before an operation is selected.
+    let rejected = run(&["secrets", "set", "core.github-token", SECRET])?;
+    assert_eq!(
+        rejected.status.code(),
+        Some(i32::from(Outcome::Invalid.code()))
+    );
+    assert_eq!(rejected.stdout, b"");
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains(SECRET));
+    assert!(!fixture.record().exists());
+
+    let argument = run(&["config", "set", "theme", "sentinel-argument"])?;
+    assert_eq!(
+        argument.status.code(),
+        Some(i32::from(Outcome::Invalid.code()))
+    );
+    let value = event(&fixture.record(), "config", "invalid")?;
+    assert!(!value.to_string().contains("sentinel"));
+    Ok(())
+}
