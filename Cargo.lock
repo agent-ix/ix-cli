@@ -853,7 +853,7 @@ version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59a98bbaacea1c0eb6a0876280051b892eb73594fd90cf3b20e9c817029c57d2"
 dependencies = [
- "toml",
+ "toml 0.5.11",
 ]
 
 [[package]]
@@ -1505,15 +1505,18 @@ dependencies = [
  "ix-cluster",
  "ix-config",
  "ix-marketplace",
+ "ix-module",
  "ix-secrets",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "ix-ui",
  "nix 0.31.4",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "shlex 1.3.0",
+ "signal-hook 0.3.18",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
@@ -1535,7 +1538,7 @@ name = "ix-cluster"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "jiff",
  "reqwest",
  "rustix",
@@ -1556,7 +1559,7 @@ version = "0.1.0"
 dependencies = [
  "home",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "regex-lite",
  "rustix",
  "serde_json",
@@ -1573,7 +1576,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "ix-marketplace",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "rustix",
  "rustls",
  "semver",
@@ -1591,7 +1594,8 @@ name = "ix-marketplace"
 version = "0.1.0"
 dependencies = [
  "hex",
- "ix-trace-rs",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
  "process-wrap",
  "rustix",
  "rustls",
@@ -1599,10 +1603,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "signal-hook 0.3.18",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
  "ureq",
+ "url",
+]
+
+[[package]]
+name = "ix-module"
+version = "0.1.0"
+source = "git+https://github.com/agent-ix/ix-module?rev=bd0bf8202d2719db278810f4610bef95c3a28b5f#bd0bf8202d2719db278810f4610bef95c3a28b5f"
+dependencies = [
+ "ix-trace-rs 0.1.0",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
  "url",
 ]
 
@@ -1614,7 +1633,7 @@ dependencies = [
  "dbus-secret-service",
  "hex",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "keyring",
  "rustix",
  "security-framework 3.7.0",
@@ -1628,6 +1647,11 @@ dependencies = [
 
 [[package]]
 name = "ix-trace-rs"
+version = "0.1.0"
+source = "git+https://github.com/agent-ix/ix-trace-rs?rev=3eebaa4fc9c3366bd0a51fdc2d993f5ebada0bd6#3eebaa4fc9c3366bd0a51fdc2d993f5ebada0bd6"
+
+[[package]]
+name = "ix-trace-rs"
 version = "0.1.2"
 source = "git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.2#e29cc07f70394ff018884d12406c1e150bded5f4"
 
@@ -1637,7 +1661,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "rustix",
  "textwrap",
  "unicode-segmentation",
@@ -2830,6 +2854,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "serde_yaml_ng"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3204,6 +3237,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3232,6 +3280,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Marketplace catalogs, dependency resolution and scoped installation locks.
+//! Marketplace catalogs, dependency resolution, scoped installation locks and
+//! supervised execution of admitted modules.
 
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod execution;
 mod fetch;
 mod index;
 pub mod lifecycle;

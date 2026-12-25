@@ -8,7 +8,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsFd as _;
-use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -25,7 +24,7 @@ use nix::sys::termios::{Termios, tcgetattr};
 
 use crate::cluster::tests::SyntheticKind;
 use crate::diagnostics::HostError;
-use crate::dispatch::{BuiltinRoute, InvocationOutput, OptionalRoute, Providers};
+use crate::dispatch::{BuiltinRoute, InvocationOutput, Providers};
 
 const DRIVER: &str = "IX_UI_TEST_PROMPT_DRIVER";
 const FIXTURE: &str = "terminal::tests::mixed_terminal_restores_progress_and_prompt";
@@ -410,10 +409,6 @@ fn prompt_driver(mode: &str) {
 struct ProgressFixture<'a>(&'a str);
 
 impl Providers for ProgressFixture<'_> {
-    fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
-        None
-    }
-
     fn builtin(
         &self,
         _route: BuiltinRoute<'_>,
