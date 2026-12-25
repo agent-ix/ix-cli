@@ -68,7 +68,10 @@ source ID requires a different explicit ID or removal of its prior registration.
 `ix marketplace remove <source>` unregisters one registration by ID. These
 routes work without any provider call. The selected user config root owns the
 versioned `marketplace/sources.json` registry. A writer serializes updates under
-that root and atomically publishes the complete registry. Project configuration
+that root and atomically publishes the complete registry. When a marketplace
+route creates the selected user config root, the registry directory or the cache
+directory, it shall create each missing directory with owner-only access under
+any umask. It shall leave the mode of an existing directory unchanged. Project configuration
 has no authority to add a registration. Removing a source makes its snapshots
 ineligible for search under the remaining configuration.
 
@@ -81,6 +84,7 @@ ineligible for search under the remaining configuration.
 | FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure and an unavailable Git prerequisite supply distinct typed errors. | Test |
 | FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate, malformed, and operator-supplied official inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
 | FR-072-AC-5 | A private registration persists its credential reference. Lookup receives the exact private source binding, and a missing lookup refuses before sending a request. Listing, cached offline search and non-private sources make no credential lookup. | Test |
+| FR-072-AC-6 | Under umask `0002`, `ix marketplace add` on an absent root creates the root and registry directory with mode `0700`, and an age credential operation then succeeds in that root. The same command on an existing `0775` root succeeds and leaves its mode unchanged. | Test |
 
 ## Dependencies
 
