@@ -17,6 +17,10 @@ relationships:
     type: verifies
   - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-064"
     type: verifies
+  - target: "ix://agent-ix/ix-cli/spec/functional/authoring/FR-137"
+    type: verifies
+  - target: "ix://agent-ix/ix-cli/spec/functional/authoring/FR-138"
+    type: verifies
 ---
 
 # Module lifecycle and contribution integration
@@ -55,6 +59,8 @@ Valid, invalid and interrupted module packages, a local development link, passth
    - IT-002-SC-07: Invalid receipt state yields `state_invalid` for the affected contribution and zero child starts. The unapproved project lock yields `approval_required` and no new generation. Explicit approval permits activation in only that scope. See [scoped receipts](../functional/modules/FR-060-scoped-module-receipts.md) and [activation guards](../functional/modules/FR-062-publish-module-activations.md).
 8. In one root, activate a route in an approved project, then request the same route in the user scope from outside the project. In fresh state reverse the order, first activating the user route and then requesting the project route.
    - IT-002-SC-08: In both orders, the second activation returns `activation_rejected`. The project registry contains only the first owner for that route. See [cross-scope activation](../functional/modules/FR-062-publish-module-activations.md).
+9. Author an executable module and a declarative module. Validate, test and package both into one directory, register that directory as a local marketplace and install both from it. Repeat with invalid directories, invalid packages and a package changed after publication.
+   - IT-002-SC-09: The authoring commands start only declared fixture cases and write nothing outside the output directory. The installed executable runs from the packaged bytes, and the declarative server stays unstarted. Each invalid input returns its typed refusal with no package, index change or receipt. See [module authoring](../functional/authoring/index.md).
 
 ## Expected Results
 

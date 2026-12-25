@@ -9,7 +9,7 @@
 use std::fs::{self, Permissions};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -49,23 +49,31 @@ impl Fixture {
     }
 
     fn npm(&self) {
-        let blobs = self.root.join("secrets.d");
-        fs::create_dir(&blobs).expect("source blob directory");
-        protect(&blobs, 0o700);
-        overwrite(&self.root.join("secrets.key"), FIXTURE_IDENTITY);
-        overwrite(&blobs.join("core.age"), FIXTURE_BLOB);
+        seed_npm(&self.root);
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(IX);
+        let mut command = Self::at(&self.root, Command::new(IX), args);
+        command.current_dir(&self.root);
+        command
+    }
+
+    /// Runs `ix` with the permissive umask of a host that uses per-user groups.
+    fn group_writable(root: &Path, args: &[&str]) -> Command {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "umask 0002; exec \"$0\" \"$@\"", IX]);
+        Self::at(root, shell, args)
+    }
+
+    fn at(root: &Path, mut command: Command, args: &[&str]) -> Command {
         command
             .env_clear()
-            .current_dir(&self.root)
+            .current_dir("/")
             .env("IX_SECRETS_BACKEND", "age-file")
             .env("TERM", "xterm-256color")
             .env("NO_COLOR", "1")
             .args(["--config-root"])
-            .arg(&self.root)
+            .arg(root)
             .args(args);
         command
     }
@@ -81,6 +89,14 @@ impl Fixture {
         command.env("IX_AGE_STORE", "isolated");
         command
     }
+}
+
+fn seed_npm(root: &Path) {
+    let blobs = root.join("secrets.d");
+    fs::create_dir(&blobs).expect("source blob directory");
+    protect(&blobs, 0o700);
+    overwrite(&root.join("secrets.key"), FIXTURE_IDENTITY);
+    overwrite(&blobs.join("core.age"), FIXTURE_BLOB);
 }
 
 fn protect(path: &Path, mode: u32) {
@@ -119,7 +135,74 @@ fn failure(command: &mut Command, outcome: Outcome, kind: &str) -> Value {
 }
 
 #[test]
-#[trace("FR-078-AC-4", "FR-082-AC-1")]
+#[trace("FR-053-AC-5")]
+fn native_init_refuses_shared_age_before_prompt_or_provider_dispatch() {
+    let fixture = Fixture::new();
+    fixture.npm();
+    let kubeconfig = fixture.root.join("sentinel-kubeconfig");
+    overwrite(&kubeconfig, b"untouched target fixture");
+    let linked = fixture.root.join("root-link");
+    symlink(&fixture.root, &linked).expect("linked config root");
+    for (root, flags) in [
+        (&fixture.root, &["local", "init"][..]),
+        (
+            &fixture.root,
+            &["local", "init", "--reconfigure-credentials"],
+        ),
+        (&linked, &["local", "init"]),
+    ] {
+        let mut command = Fixture::at(root, Command::new(IX), flags);
+        command
+            .arg("--diagnostics-format=json")
+            .env("HOME", &fixture.root)
+            .env("PATH", fixture.root.join("no-providers"))
+            .env("KUBECONFIG", &kubeconfig);
+        if flags.contains(&"--reconfigure-credentials") {
+            command.env("IX_GHCR_TOKEN", SECRET);
+        }
+        let report = failure(
+            &mut command,
+            Outcome::Refused,
+            "secret_shared_age_read_only",
+        );
+        assert_eq!(
+            report.get("subject").and_then(Value::as_str),
+            fixture.root.to_str()
+        );
+        assert_eq!(
+            fs::read(&kubeconfig).expect("kubeconfig marker"),
+            b"untouched target fixture"
+        );
+        assert_eq!(
+            fs::read(fixture.root.join("secrets.key")).expect("shared identity"),
+            FIXTURE_IDENTITY
+        );
+        assert_eq!(
+            fs::read(fixture.root.join("secrets.d/core.age")).expect("shared ciphertext"),
+            FIXTURE_BLOB
+        );
+        assert!(!fixture.root.join("secrets.d/local.age").exists());
+        assert!(!fixture.root.join(".cache/ix/cluster-locks").exists());
+    }
+    let writable = fixture
+        .isolated(&["local", "init", "--reconfigure-credentials"])
+        .env("HOME", &fixture.root)
+        .env("PATH", fixture.root.join("no-providers"))
+        .arg("--diagnostics-format=json")
+        .output()
+        .expect("preflight with an isolated backend");
+    assert_eq!(writable.status.code(), Some(1));
+    assert_eq!(writable.stdout, b"");
+    let report: Value = serde_json::from_slice(&writable.stderr).expect("one diagnostic");
+    assert_eq!(
+        report.get("kind").and_then(Value::as_str),
+        Some("cluster_unavailable")
+    );
+    assert!(!fixture.root.join(ISOLATED).exists());
+}
+
+#[test]
+#[trace("FR-078-AC-4", "FR-078-AC-6", "FR-082-AC-1")]
 fn metadata_commands_report_sources_and_redact_failures() {
     let fixture = Fixture::new();
     fixture.npm();
@@ -164,6 +247,16 @@ fn metadata_commands_report_sources_and_redact_failures() {
             &mut fixture.json(args),
             Outcome::Refused,
             "secret_ciphertext_invalid",
+        );
+    }
+    for args in [&which[..], &["secrets", "list"]] {
+        failure(
+            fixture.json(args).env("IX_SECRETS_BACKEND", "keyring").env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/missing-bus", fixture.root.display()),
+            ),
+            Outcome::Refused,
+            "secret_keyring_unavailable",
         );
     }
     for args in [
@@ -373,7 +466,7 @@ fn masked_set_keeps_input_off_the_terminal_and_rejects_invalid_mutations() -> io
 }
 
 #[test]
-#[trace("FR-083-AC-2")]
+#[trace("FR-083-AC-2", "FR-083-AC-3")]
 fn catalog_commands_bind_storage_and_refuse_missing_or_changed_authority() -> io::Result<()> {
     let fixture = Fixture::new();
     fixture.npm();
@@ -397,6 +490,10 @@ fn catalog_commands_bind_storage_and_refuse_missing_or_changed_authority() -> io
         ]));
     };
     add("fixture", &format!("{origin}/first"));
+    let listing = ok(fixture
+        .command(&["marketplace", "list", "--json"])
+        .env("IX_AGE_STORE", "invalid-fixture-selector"));
+    assert!(listing.contains(reference));
     ok(&mut fixture.isolated(&["secrets", "age", "import"]));
     let which = ["secrets", "which", reference];
     assert_eq!(ok(&mut fixture.isolated(&which)).trim(), "unset");
@@ -465,5 +562,155 @@ fn catalog_commands_bind_storage_and_refuse_missing_or_changed_authority() -> io
             .kind(),
         io::ErrorKind::WouldBlock
     );
+    Ok(())
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .expect("fixture metadata")
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+fn add_private<'a>(reference: &'a str, id: &'a str) -> [&'a str; 11] {
+    [
+        "marketplace",
+        "add",
+        id,
+        "--kind",
+        "private",
+        "--location",
+        "https://vendor.example.test/index.json",
+        "--publisher",
+        "alpha",
+        "--credential-ref",
+        reference,
+    ]
+}
+
+#[test]
+#[trace("FR-072-AC-6", "FR-080-AC-11")]
+fn marketplace_creates_a_root_that_age_admits_and_leaves_existing_modes() {
+    let fixture = Fixture::new();
+    let add = add_private("core/github-token", "fixture");
+    let which = ["secrets", "which", "core.github-token"];
+    let fresh = fixture.root.join("fresh/config");
+    ok(&mut Fixture::group_writable(&fresh, &add));
+    for created in [
+        &*fixture.root.join("fresh"),
+        &fresh,
+        &fresh.join("marketplace"),
+    ] {
+        assert_eq!(mode(created), 0o700);
+    }
+    assert_eq!(
+        ok(&mut Fixture::group_writable(&fresh, &which)).trim(),
+        "unset"
+    );
+
+    let existing = fixture.root.join("existing");
+    fs::create_dir(&existing).expect("root of an earlier program");
+    protect(&existing, 0o775);
+    ok(&mut Fixture::group_writable(&existing, &add));
+    let named = existing.display().to_string();
+    for args in [&which[..], &["secrets", "age", "import"]] {
+        let run = || {
+            let mut command = Fixture::group_writable(&existing, args);
+            command.env("IX_AGE_STORE", "isolated");
+            command
+        };
+        let diagnostic = failure(
+            run().arg("--diagnostics-format=json"),
+            Outcome::Refused,
+            "secret_permissions_denied",
+        );
+        assert_eq!(
+            diagnostic.get("path").and_then(Value::as_str),
+            Some(named.as_str())
+        );
+        let output = run().output().expect("human refusal");
+        // Human diagnostics wrap at the terminal width, including inside a path.
+        let unwrapped: String = String::from_utf8_lossy(&output.stderr)
+            .split_whitespace()
+            .collect();
+        assert!(unwrapped.contains(&named), "{unwrapped}");
+    }
+    let refresh = ["marketplace", "refresh", "--source", "fixture"];
+    let diagnostic = failure(
+        Fixture::group_writable(&existing, &refresh)
+            .env("IX_AGE_STORE", "isolated")
+            .arg("--diagnostics-format=json"),
+        Outcome::Refused,
+        "catalog_credential_unavailable",
+    );
+    assert_eq!(
+        diagnostic.get("path").and_then(Value::as_str),
+        Some(named.as_str())
+    );
+    assert_eq!(mode(&existing), 0o775);
+    assert!(!existing.join("rust-state").exists());
+
+    protect(&existing, 0o700);
+    assert_eq!(
+        ok(&mut Fixture::group_writable(&existing, &which)).trim(),
+        "unset"
+    );
+}
+
+#[test]
+#[trace("FR-080-AC-12")]
+fn a_linked_root_selects_the_same_stores_as_its_target() -> io::Result<()> {
+    let fixture = Fixture::new();
+    let parent = fixture.root.join("real");
+    let root = parent.join("config");
+    fs::create_dir_all(&root)?;
+    protect(&parent, 0o700);
+    protect(&root, 0o700);
+    seed_npm(&root);
+    let linked_root = fixture.root.join("root-link");
+    let linked_parent = fixture.root.join("parent-link");
+    symlink(&root, &linked_root)?;
+    symlink(&parent, &linked_parent)?;
+    let nested = linked_parent.join("config");
+    let reference = "core/fixture-token";
+    let which = ["secrets", "which", "core.github-token"];
+    let isolated = |root: &Path, args: &[&str]| {
+        let mut command = Fixture::at(root, Command::new(IX), args);
+        command.env("IX_AGE_STORE", "isolated");
+        command
+    };
+
+    ok(&mut isolated(
+        &linked_root,
+        &add_private(reference, "fixture"),
+    ));
+    ok(&mut isolated(&linked_root, &["secrets", "age", "import"]));
+    let set = ["secrets", "set", reference];
+    let provisioned = prompt(
+        &mut isolated(&nested, &set),
+        Some(b"fixture-never-echo-credential\r"),
+    )?;
+    assert!(provisioned.status.success(), "{}", provisioned.terminal);
+    for selected in [&root, &linked_root, &nested] {
+        for id in ["core.github-token", reference] {
+            assert_eq!(
+                ok(&mut isolated(selected, &["secrets", "which", id])).trim(),
+                "age-file"
+            );
+        }
+        let mut shared = Fixture::at(selected, Command::new(IX), &which);
+        assert_eq!(ok(&mut shared).trim(), "age-file");
+    }
+
+    let absent = linked_parent.join("absent");
+    assert_eq!(ok(&mut isolated(&absent, &which)).trim(), "unset");
+    assert!(!parent.join("absent").exists());
+
+    let dangling = fixture.root.join("dangling");
+    symlink(fixture.root.join("missing"), &dangling)?;
+    let mut command = isolated(&dangling, &which);
+    command.arg("--diagnostics-format=json");
+    failure(&mut command, Outcome::Refused, "secret_age_alias");
     Ok(())
 }

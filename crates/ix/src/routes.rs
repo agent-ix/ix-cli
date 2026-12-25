@@ -3,6 +3,7 @@
 
 //! Built-in route names and argument definitions for FR-047.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -45,11 +46,31 @@ pub(crate) fn command() -> Command {
     root.subcommands([
         config(),
         elements(),
+        lifecycle_mutation("install", "Install a marketplace module").args([
+            positional("module", "MODULE").required_unless_present("lock"),
+            option("lock")
+                .value_parser(value_parser!(PathBuf))
+                .conflicts_with("module"),
+            flag("offline"),
+            flag("inactive"),
+        ]),
+        lifecycle_mutation("link", "Install a captured local module").args([
+            required("directory", "DIRECTORY").value_parser(value_parser!(PathBuf)),
+            option("dependency-lock").value_parser(value_parser!(PathBuf)),
+            flag("inactive"),
+        ]),
         local,
         marketplace(),
         marketplace_search(),
+        module(),
+        leaf("modules", "List installed modules")
+            .args([flag("project").global(true), flag("json").global(true)])
+            .subcommand(leaf("repair", "Recover the selected module scope")),
+        lifecycle_mutation("rollback", "Activate selected retained module receipts")
+            .arg(receipt_ids()),
         secrets(),
         tunnel(),
+        lifecycle_mutation("uninstall", "Remove selected module receipts").arg(receipt_ids()),
         leaf("update", "Check or update the Rust IX installation")
             .args([flag("check"), option("registry")]),
         leaf("version", "Show Rust IX version and source provenance")
@@ -60,6 +81,61 @@ pub(crate) fn command() -> Command {
         )
         .arg(required("shell", "SHELL").value_parser(value_parser!(Shell))),
     ])
+}
+
+/// Return every root owned by a built-in route. Modules cannot claim them.
+#[implements("FR-049-AC-8")]
+pub(crate) fn reserved_roots() -> BTreeSet<String> {
+    command()
+        .get_subcommands()
+        .map(|root| root.get_name().to_owned())
+        .chain(["help".to_owned()])
+        .collect()
+}
+
+#[implements("FR-115-AC-1")]
+fn lifecycle_mutation(name: &'static str, description: &'static str) -> Command {
+    leaf(name, description).args([flag("project"), flag("json")])
+}
+
+#[implements("FR-135-AC-1", "FR-136-AC-1", "FR-137-AC-1", "FR-138-AC-2")]
+fn module() -> Command {
+    let platform = || {
+        option("platform")
+            .value_name("OS/ARCH")
+            .help("Check for this platform instead of the running one")
+    };
+    group("module", "Create, check and package a module").subcommands([
+        leaf("new", "Create a module directory").args([
+            required("id", "PUBLISHER/NAME"),
+            choice("kind", ["command", "server"]).default_value("command"),
+            option("output-dir")
+                .value_parser(value_parser!(PathBuf))
+                .default_value("."),
+        ]),
+        leaf("validate", "Check a module directory or package").args([
+            required("path", "PATH").value_parser(value_parser!(PathBuf)),
+            platform(),
+            flag("json"),
+        ]),
+        leaf("test", "Run a module's fixture cases").arg(
+            positional("path", "PATH")
+                .value_parser(value_parser!(PathBuf))
+                .default_value("."),
+        ),
+        leaf("package", "Package a module for a marketplace").args([
+            required("path", "PATH").value_parser(value_parser!(PathBuf)),
+            option("output-dir")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+            platform(),
+            flag("json"),
+        ]),
+    ])
+}
+
+fn receipt_ids() -> Arg {
+    required("receipts", "RECEIPT_ID").num_args(1..)
 }
 
 fn config() -> Command {
@@ -82,23 +158,39 @@ fn config() -> Command {
 
 fn elements() -> Command {
     group("elements", "Find elements and scaffold repositories").subcommands([
-        leaf("init", "Initialize a repository from an element").args([
-            required("type", "TYPE"),
-            required("name", "NAME"),
-            option("org"),
-            option("output-dir"),
-            flag("no-git"),
-            flag("no-github"),
-            flag("refresh"),
-        ]),
-        leaf("list", "List available elements").arg(flag("refresh")),
-        leaf("new", "Create a new element").arg(required("name", "NAME")),
+        leaf("init", "Initialize a repository from an element")
+            .args([required("type", "TYPE"), required("name", "NAME")])
+            .args(repository_options())
+            .args(element_sources())
+            .arg(flag("project").help("Use a module installed for the current project")),
+        leaf("list", "List available elements").args(element_sources()),
+        leaf("new", "Create a new element")
+            .arg(required("name", "NAME"))
+            .args(repository_options()),
         group("tap", "Manage element sources").subcommands([
             leaf("add", "Add an element source").arg(required("url", "URL")),
             leaf("list", "List element sources"),
             leaf("remove", "Remove an element source").arg(required("url", "URL")),
         ]),
     ])
+}
+
+fn repository_options() -> [Arg; 4] {
+    [
+        option("org").help("GitHub organization that owns the repository"),
+        option("output-dir").help("Directory that receives the repository directory"),
+        flag("no-git").help("Skip the Git commit and the GitHub repository"),
+        flag("no-github").help("Skip the GitHub repository"),
+    ]
+}
+
+fn element_sources() -> [Arg; 2] {
+    [
+        flag("refresh")
+            .help("Fetch new element lists before use")
+            .conflicts_with("offline"),
+        flag("offline").help("Use cached element lists and templates only"),
+    ]
 }
 
 #[implements("FR-072-AC-4", "FR-072-AC-5", "FR-073-AC-5", "FR-074-AC-3")]
@@ -413,8 +505,17 @@ mod tests {
                 "marketplace search",
                 "marketplace refresh",
                 "marketplace index",
+                "install",
+                "link",
+                "module new",
+                "module package",
+                "module test",
+                "module validate",
+                "modules repair",
+                "rollback",
                 "search",
                 "secrets age import",
+                "uninstall",
             ])
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();

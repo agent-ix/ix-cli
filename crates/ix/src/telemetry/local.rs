@@ -166,14 +166,14 @@ fn verify_directory(fd: &OwnedFd) -> rustix::io::Result<()> {
     {
         return Err(Errno::ACCESS);
     }
-    if filesystem.case_sensitive_directory()? {
+    if filesystem.case_sensitive_directory(fd)? {
         Ok(())
     } else {
         Err(Errno::INVAL)
     }
 }
 
-fn verified_filesystem(fd: &OwnedFd) -> rustix::io::Result<Filesystem<'_>> {
+fn verified_filesystem(fd: &OwnedFd) -> rustix::io::Result<Filesystem> {
     let filesystem = Filesystem::inspect(fd)?;
     if filesystem.known_posix_access() {
         Ok(filesystem)

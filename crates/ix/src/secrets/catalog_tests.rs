@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use ix_cli_kit::Outcome;
 use ix_marketplace::{
-    CatalogCache, CatalogFetcher, CatalogSourceId, HttpsEndpoint, Marketplace, NativeFetcher,
-    PublisherId, SearchMode, SearchRequest,
+    CatalogCache, CatalogFetcher, CatalogSourceId, GitRevision, HttpsEndpoint, LocalCatalogPath,
+    Marketplace, NativeFetcher, PublisherId, SearchMode, SearchRequest,
 };
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Presence, SecretValue, Session,
@@ -393,6 +393,19 @@ fn assembled_catalog_fixture_driver() {
     std::process::exit(outcome.map_or(255, |value| i32::from(value.code())));
 }
 
+struct CountingLookup(Cell<u32>);
+
+impl CatalogCredentialLookup for CountingLookup {
+    fn authorization(
+        &self,
+        _: &CatalogSource,
+        _: &CatalogCredentialRef,
+    ) -> Result<CatalogAuthorization, CatalogError> {
+        self.0.set(self.0.get() + 1);
+        Err(denied())
+    }
+}
+
 #[test]
 #[trace("FR-083-AC-3", "FR-090-AC-2")]
 fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -> io::Result<()> {
@@ -488,6 +501,64 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
 }
 
 #[test]
+#[trace("FR-083-AC-3")]
+fn sources_without_a_credential_reference_make_no_lookup() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let lookup = CountingLookup(Cell::new(0));
+    let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
+    let source = |location| {
+        CatalogSource::new(
+            CatalogSourceId::try_new("fixture").expect("synthetic source ID"),
+            PublisherId::try_new("alpha").expect("synthetic publisher"),
+            location,
+        )
+    };
+    let endpoint = fixture.endpoint("/index");
+    for location in [
+        SourceLocation::Official {
+            endpoint: endpoint.clone(),
+        },
+        SourceLocation::Https { endpoint },
+    ] {
+        let (bytes, request) =
+            fixture.exchange("200 OK\r\n", INDEX, || native.fetch(&source(location)))?;
+        assert_eq!(bytes.expect("public index"), INDEX);
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+    }
+
+    let file = fixture.roots.user().join("index.json");
+    std::fs::write(&file, INDEX)?;
+    let local = SourceLocation::Local {
+        path: LocalCatalogPath::try_new(&file).expect("absolute fixture path"),
+    };
+    assert_eq!(native.fetch(&source(local)).expect("local index"), INDEX);
+
+    // Dropping the listener leaves an address that refuses the Git transport.
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
+    let git = SourceLocation::Git {
+        repository: HttpsEndpoint::try_new(&format!("https://{closed}/repository"))
+            .expect("fixture repository"),
+        revision: GitRevision::try_new(&"0".repeat(40)).expect("fixture revision"),
+    };
+    assert_eq!(
+        native
+            .fetch(&source(git))
+            .expect_err("closed Git endpoint")
+            .code(),
+        CatalogErrorCode::FetchFailed
+    );
+    assert_eq!(lookup.0.get(), 0);
+
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let private = private("fixture", "alpha", fixture.endpoint("/index"), reference);
+    assert!(native.fetch(&private).is_err());
+    assert_eq!(lookup.0.get(), 1, "the counter observes a private fetch");
+    fixture.assert_no_request();
+    Ok(())
+}
+
+#[test]
+#[trace("FR-083-AC-3")]
 fn stored_authorization_stays_on_the_registered_tls_request() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let reference = CatalogCredentialRef::try_new("fixture/token").expect("fixture reference");
@@ -537,13 +608,17 @@ fn stored_authorization_stays_on_the_registered_tls_request() -> io::Result<()> 
     let location = fixture.endpoint("/other");
     let redirect = format!("302 Found\r\nLocation: {}\r\n", location.as_str());
     let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
-    let (result, request) = fixture.exchange(&redirect, b"", || native.fetch(&source))?;
-    assert_eq!(
-        result.expect_err("no redirect").code(),
-        CatalogErrorCode::FetchFailed
-    );
-    assert_authentication(&request);
-    fixture.assert_no_request();
+    for response in [redirect.as_str(), "403 Forbidden\r\n"] {
+        let (result, request) =
+            fixture.exchange(response, TOKEN.as_bytes(), || native.fetch(&source))?;
+        let error = result.expect_err("no redirect or retry");
+        assert_eq!(error.code(), CatalogErrorCode::FetchFailed);
+        let diagnostic = format!("{error} {error:?}");
+        assert!(!diagnostic.contains(TOKEN));
+        assert!(!diagnostic.contains(&fixture.listener.local_addr()?.to_string()));
+        assert_authentication(&request);
+        fixture.assert_no_request();
+    }
 
     registrations
         .remove(source.id())
@@ -564,7 +639,7 @@ fn verify_offline_cache(
     source: &CatalogSource,
     cache: CatalogCache,
 ) -> io::Result<()> {
-    let lookup = CatalogCredentials::new(&fixture.roots);
+    let lookup = CountingLookup(Cell::new(0));
     let changed = match source.location() {
         SourceLocation::Private {
             credential: Some(credential),
@@ -606,7 +681,7 @@ fn verify_offline_cache(
         report.failures.first().map(|failure| failure.error.code()),
         Some(CatalogErrorCode::OfflineCacheMiss)
     );
-    assert!(lookup.session.get().is_none());
+    assert_eq!(lookup.0.get(), 0);
     fixture.assert_no_request();
     Ok(())
 }
