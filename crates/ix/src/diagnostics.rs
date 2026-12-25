@@ -12,11 +12,13 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
 use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
+use ix_elements::{ElementError, ElementErrorCode};
 use ix_marketplace::lifecycle::{LifecycleCause, LifecycleCode, LifecycleError};
 use ix_marketplace::{CatalogError, CatalogErrorCode};
 use ix_trace_rs::implements;
 use ix_ui::TerminalSession;
 
+use crate::elements;
 use crate::marketplace;
 use crate::modules::ModuleError;
 
@@ -27,6 +29,7 @@ enum ErrorCode {
     ProviderUnavailable,
     OutputFailed,
     Configuration(ConfigErrorCode),
+    Element(ElementErrorCode),
     Marketplace(CatalogErrorCode),
     Lifecycle(LifecycleCode),
     Module(&'static str),
@@ -40,6 +43,7 @@ impl ErrorCode {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
+            Self::Element(reason) => reason.as_str(),
             Self::Marketplace(reason) => reason.as_str(),
             Self::Lifecycle(reason) => reason.as_str(),
             Self::Module(kind) => kind,
@@ -70,6 +74,8 @@ pub(crate) enum HostError {
     OutputWrite(#[source] io::Error),
     #[error(transparent)]
     Configuration(#[from] ConfigError),
+    #[error(transparent)]
+    Element(#[from] ElementError),
     #[error(transparent)]
     Marketplace(#[from] CatalogError),
     #[error(transparent)]
@@ -103,6 +109,7 @@ impl HostError {
             }
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
+            Self::Element(error) => ErrorCode::Element(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
             Self::Lifecycle(error) => ErrorCode::Lifecycle(error.code()),
             Self::Module(error) => ErrorCode::Module(error.kind()),
@@ -120,6 +127,7 @@ impl HostError {
             ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
             ErrorCode::OutputFailed | ErrorCode::Module(_) => Outcome::Internal.into(),
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
+            ErrorCode::Element(reason) => elements::outcome(reason).into(),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Lifecycle(reason) => crate::lifecycle::outcome(reason).into(),
         }
@@ -139,6 +147,7 @@ impl HostError {
                     &error.to_string(),
                 ));
             }
+            Self::Element(error) => return write(elements::record(error, &error.to_string())),
             Self::Marketplace(error) => {
                 return write(marketplace::record(error, &error.to_string()));
             }

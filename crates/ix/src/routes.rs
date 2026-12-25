@@ -121,23 +121,39 @@ fn config() -> Command {
 
 fn elements() -> Command {
     group("elements", "Find elements and scaffold repositories").subcommands([
-        leaf("init", "Initialize a repository from an element").args([
-            required("type", "TYPE"),
-            required("name", "NAME"),
-            option("org"),
-            option("output-dir"),
-            flag("no-git"),
-            flag("no-github"),
-            flag("refresh"),
-        ]),
-        leaf("list", "List available elements").arg(flag("refresh")),
-        leaf("new", "Create a new element").arg(required("name", "NAME")),
+        leaf("init", "Initialize a repository from an element")
+            .args([required("type", "TYPE"), required("name", "NAME")])
+            .args(repository_options())
+            .args(element_sources())
+            .arg(flag("project").help("Use a module installed for the current project")),
+        leaf("list", "List available elements").args(element_sources()),
+        leaf("new", "Create a new element")
+            .arg(required("name", "NAME"))
+            .args(repository_options()),
         group("tap", "Manage element sources").subcommands([
             leaf("add", "Add an element source").arg(required("url", "URL")),
             leaf("list", "List element sources"),
             leaf("remove", "Remove an element source").arg(required("url", "URL")),
         ]),
     ])
+}
+
+fn repository_options() -> [Arg; 4] {
+    [
+        option("org").help("GitHub organization that owns the repository"),
+        option("output-dir").help("Directory that receives the repository directory"),
+        flag("no-git").help("Skip the Git commit and the GitHub repository"),
+        flag("no-github").help("Skip the GitHub repository"),
+    ]
+}
+
+fn element_sources() -> [Arg; 2] {
+    [
+        flag("refresh")
+            .help("Fetch new element lists before use")
+            .conflicts_with("offline"),
+        flag("offline").help("Use cached element lists and templates only"),
+    ]
 }
 
 #[implements("FR-072-AC-4", "FR-072-AC-5", "FR-073-AC-5", "FR-074-AC-3")]

@@ -27,7 +27,7 @@ FR-147, without a network request, a cache or an external renderer.
 The module ID is `<org>/<slug>`, where the slug is the npm slug of the name.
 The artifact directory is `module/`. It holds `ix-module.toml` with one
 passthrough command whose root is the slug and whose executable is
-`bin/<slug>`, and a host requirement that accepts the running IX version. The
+`bin/ix-<slug>`, and a host requirement that accepts the running IX version. The
 README gives the build command that installs the executable in the artifact
 directory and the command that links it.
 
@@ -42,7 +42,7 @@ module authoring commands.
 `ix elements new <name>` creates `<name>-cookiecutter`, a cookiecutter template
 repository with `cookiecutter.json`, `spec/`, `hooks/` and
 `{{ cookiecutter.project_slug }}/`. The element type uses lowercase ASCII
-letters, digits and hyphens and starts with a letter. A `-cookiecutter` suffix
+letters, digits and single hyphens and starts with a letter. A `-cookiecutter` suffix
 on the argument is accepted once. `spec/spec.md` declares
 `component_type: template` and `template_for: [<name>]`. The output passes the
 template validation of FR-146.

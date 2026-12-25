@@ -502,6 +502,7 @@ dependencies = [
  "hex",
  "ix-cli-kit",
  "ix-config",
+ "ix-elements",
  "ix-marketplace",
  "ix-module",
  "ix-trace-rs 0.1.2",
@@ -562,6 +563,24 @@ dependencies = [
  "ureq",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "ix-elements"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ix-marketplace",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "ureq",
+ "url",
+ "yaml_serde",
 ]
 
 [[package]]

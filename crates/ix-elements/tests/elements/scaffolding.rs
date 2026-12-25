@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+use std::fs;
+
+use ix_elements::{
+    ElementErrorCode, Organization, ProjectName, RepositorySteps, TemplateAccess, Tools, scaffold,
+};
+use ix_trace_rs::trace;
+
+use super::Fixture;
+use super::repositories::{TEMPLATE, entries};
+
+const SERVICE: &str = "agent-ix/service-cookiecutter";
+
+fn fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.repositories.commit(SERVICE, &TEMPLATE);
+    fixture
+}
+
+fn run(
+    fixture: &Fixture,
+    steps: RepositorySteps,
+    tools: &Tools,
+) -> Result<std::path::PathBuf, ix_elements::ElementError> {
+    let template = fixture.template(SERVICE, TemplateAccess::Online)?;
+    scaffold(&fixture.project("My App", steps), &template, tools)
+}
+
+#[test]
+#[trace("FR-147-AC-1", "FR-147-AC-5", "FR-011-AC-1", "FR-011-AC-5")]
+fn a_project_is_published_alone_with_its_modes() {
+    let fixture = fixture();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = fixture.repositories.origin(SERVICE).join(TEMPLATE[1].0);
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+        fixture.repositories.commit_all(SERVICE);
+    }
+    let path = run(&fixture, RepositorySteps::None, &fixture.tools()).unwrap();
+    assert_eq!(path, fixture.output().join("my-app"));
+    assert_eq!(entries(&fixture.output()), ["my-app"]);
+    assert_eq!(entries(&path), ["README.md"]);
+    assert_eq!(
+        fs::read_to_string(path.join("README.md")).unwrap(),
+        "# My App by fixture-org\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = path.join("README.md").metadata().unwrap().permissions();
+        assert_eq!(mode.mode() & 0o111, 0o111);
+    }
+    assert!(fixture.repositories.calls("gh").is_empty());
+}
+
+#[test]
+#[trace("FR-147-AC-2", "FR-011-AC-8")]
+fn unusable_names_are_refused() {
+    for name in ["", " ", "--", "a/b", "a\\b", "..", "a..b", "a\nb", "é"] {
+        let error = name.parse::<ProjectName>().unwrap_err();
+        assert_eq!(error.code(), ElementErrorCode::NameInvalid, "{name:?}");
+    }
+    for name in ["", "-a", "a/b", "a.b", "a b", "a_b"] {
+        let error = name.parse::<Organization>().unwrap_err();
+        assert_eq!(error.code(), ElementErrorCode::NameInvalid, "{name:?}");
+    }
+    for (name, slug) in [
+        ("My App", "my-app"),
+        ("my__app", "my-app"),
+        ("-a--b-", "a-b"),
+        ("v1.2", "v12"),
+        ("A . B", "a-b"),
+    ] {
+        assert_eq!(name.parse::<ProjectName>().unwrap().slug(), slug);
+    }
+}
+
+#[test]
+#[trace("FR-147-AC-3", "FR-056-AC-1")]
+fn occupied_destinations_are_never_replaced() {
+    let fixture = fixture();
+    let destination = fixture.output().join("my-app");
+    let refused = |tools: &Tools, git: &str| {
+        let error = run(&fixture, RepositorySteps::Remote, tools).unwrap_err();
+        assert_eq!(error.code(), ElementErrorCode::DestinationOccupied);
+        assert_eq!(error.context()["path"], destination.display().to_string());
+        assert_eq!(error.context()["git"], git);
+        assert_eq!(entries(&fixture.output()), ["my-app"]);
+    };
+    fs::create_dir_all(&destination).unwrap();
+    refused(&fixture.tools(), "absent");
+    assert!(entries(&destination).is_empty());
+    fs::create_dir(destination.join(".git")).unwrap();
+    refused(&fixture.tools(), "present");
+    fs::remove_dir_all(&destination).unwrap();
+    fs::write(&destination, "mine").unwrap();
+    refused(&fixture.tools(), "absent");
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "mine");
+    fs::remove_file(&destination).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", &destination).unwrap();
+        refused(&fixture.tools(), "absent");
+        assert!(destination.is_symlink());
+        fs::remove_file(&destination).unwrap();
+    }
+    assert!(fixture.repositories.calls("cookiecutter").is_empty());
+
+    let racing = fixture.tools().with_environment("IX_TEST_RENDER", "occupy");
+    refused(&racing, "absent");
+    assert_eq!(
+        fs::read_to_string(destination.join("theirs")).unwrap(),
+        "kept"
+    );
+    assert!(fixture.repositories.calls("gh").is_empty());
+}
+
+#[test]
+#[trace("FR-147-AC-4", "FR-011-AC-6")]
+fn failed_or_ambiguous_output_leaves_no_project() {
+    let fixture = fixture();
+    let failing = fixture
+        .tools()
+        .with_environment("IX_TEST_FAIL", "cookiecutter");
+    let error = run(&fixture, RepositorySteps::Remote, &failing).unwrap_err();
+    assert_eq!(error.code(), ElementErrorCode::RenderFailed);
+    for output in ["second", "none", "file", "link", "hidden"] {
+        let tools = fixture.tools().with_environment("IX_TEST_RENDER", output);
+        let error = run(&fixture, RepositorySteps::Remote, &tools).unwrap_err();
+        assert_eq!(error.code(), ElementErrorCode::OutputInvalid, "{output}");
+        assert!(entries(&fixture.output()).is_empty(), "{output}");
+    }
+    assert!(fixture.repositories.calls("gh").is_empty());
+}
+
+#[test]
+#[trace(
+    "FR-147-AC-5",
+    "FR-011-AC-2",
+    "FR-011-AC-3",
+    "FR-011-AC-4",
+    "FR-056-AC-1"
+)]
+fn repository_steps_follow_the_switches() {
+    let fixture = fixture();
+    let subject = |path: &std::path::Path| {
+        fixture
+            .repositories
+            .git(path, &["log", "--format=%s", "main"])
+    };
+    let message = "feat: scaffold from service-cookiecutter (service)";
+
+    let path = run(&fixture, RepositorySteps::Commit, &fixture.tools()).unwrap();
+    assert_eq!(subject(&path), message);
+    assert_eq!(fixture.repositories.git(&path, &["status", "--short"]), "");
+    assert!(fixture.repositories.calls("gh").is_empty());
+    fs::remove_dir_all(&path).unwrap();
+
+    let path = run(&fixture, RepositorySteps::Remote, &fixture.tools()).unwrap();
+    assert_eq!(subject(&path), message);
+    let create = [
+        "repo",
+        "create",
+        "fixture-org/my-app",
+        "--private",
+        "--source=.",
+        "--remote=origin",
+        "--push",
+    ];
+    assert_eq!(fixture.repositories.calls("gh"), [create]);
+    fs::remove_dir_all(&path).unwrap();
+
+    let tools = fixture
+        .tools()
+        .with_environment("IX_TEST_RENDER", "repository");
+    let path = run(&fixture, RepositorySteps::Commit, &tools).unwrap();
+    assert!(entries(&path.join(".git")).is_empty());
+}
+
+#[test]
+#[trace("FR-147-AC-6")]
+fn later_failures_keep_and_name_the_published_project() {
+    let fixture = fixture();
+    let destination = fixture.output().join("my-app");
+    let unnamed = fixture
+        .tools()
+        .with_environment("GIT_AUTHOR_NAME", "")
+        .with_environment("GIT_COMMITTER_NAME", "");
+    let failing = fixture.tools().with_environment("IX_TEST_FAIL", "gh");
+    for (tools, step) in [(unnamed, "commit"), (failing, "remote")] {
+        let error = run(&fixture, RepositorySteps::Remote, &tools).unwrap_err();
+        assert_eq!(error.code(), ElementErrorCode::RepositoryFailed);
+        assert_eq!(error.context()["step"], step);
+        assert_eq!(error.context()["path"], destination.display().to_string());
+        assert!(destination.join("README.md").is_file());
+        fs::remove_dir_all(&destination).unwrap();
+    }
+
+    let bin = fixture.repositories.path("bin");
+    fs::remove_file(bin.join("cookiecutter")).unwrap();
+    let template = fixture.template(SERVICE, TemplateAccess::Offline).unwrap();
+    let project = fixture.project("My App", RepositorySteps::Remote);
+    let tools = fixture.tools().with_environment("PATH", &bin);
+    let error = scaffold(&project, &template, &tools).unwrap_err();
+    assert_eq!(error.code(), ElementErrorCode::ToolUnavailable);
+    assert_eq!(error.context()["tool"], "cookiecutter");
+    assert!(entries(&fixture.output()).is_empty());
+}
