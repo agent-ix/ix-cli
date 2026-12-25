@@ -40,7 +40,7 @@ On Linux, walk the absolute path using directory handles and no-follow opens. Re
 | Completion | Determine the final process outcome, including a stream write failure, and start the 50 ms delivery window. The worker rechecks the original authority immediately before exporter admission and reopens the file-backed source so removal, replacement and permission changes are observable. |
 | Withdrawal observed before admission | Drop the observation and close the invocation's delivery opportunity. The library also accepts explicit withdrawal from its trusted caller. |
 | Export admitted | Attempt delivery once within the remaining window. A later invocation starts with a fresh consent decision and can publish only its own observation. |
-| Export failed or window expired | The CLI returns with its predetermined status and streams. Failure completes the wait immediately. Expiry forfeits the pending observation. |
+| Export failed or window expired | The caller ends its telemetry wait and returns the predetermined status with the command streams intact. Expiry forfeits the pending observation. |
 
 The inherited override stays in force for that process. An operator can change it for the next invocation. File changes take effect at the next authority check. A completed local record stays until the operator removes it or a later authorized invocation replaces it. [Delivery contract](../functional/host/FR-089-consent-bound-telemetry-delivery.md)
 
@@ -60,9 +60,9 @@ A caller-supplied exporter reports a typed result from one bounded attempt, with
 
 ### CLI shutdown
 
-After fixing command output and status, the host uses one in-process worker for consent revalidation, initialization and delivery. The parent waits for a terminal result only for the time remaining in a single 50 ms monotonic budget. Worker creation failure, a closed completion channel or any failure result ends the wait immediately. At expiry the CLI returns its predetermined status without joining the worker. The worker has no command streams, command locks or child processes. A stuck syscall can hold the worker only for the remaining lifetime of that CLI process.
+After fixing command output and status, the host uses one in-process worker for consent revalidation, initialization and delivery. The calling thread waits for a terminal result only for the time remaining in a single 50 ms monotonic budget. Worker creation failure, a closed completion channel or any failure result ends the wait immediately. At expiry the calling thread returns its predetermined status without joining the worker. The worker has no command streams, command locks or child processes. The operating system controls process termination and reaping. On Linux, uninterruptible kernel I/O can delay both after the calling thread returns.
 
-The worker checks expiry before exporter initialization, before entering export and again at publication admission. Work that has passed a check can finish that step, including a rename already admitted when the deadline expires. An expired worker cannot start the next step. Verify the wait logic with a controlled clock and run the assembled CLI in a subprocess with a worker paused after admission at exporter initialization and before the shipped sink's publication. A barrier confirms the stall, and the test observes process exit without releasing it. [Delivery contract](../functional/host/FR-089-consent-bound-telemetry-delivery.md)
+The worker checks expiry before exporter initialization, before entering export and again at publication admission. Work that has passed a check can finish that step, including a rename already admitted when the deadline expires. An expired worker cannot start the next step. A controlled clock verifies the caller's wait budget. In a separate subprocess fixture, an interruptible barrier stalls the worker at exporter initialization and before the shipped sink publishes. The fixture observes process exit without releasing the barrier. [Delivery contract](../functional/host/FR-089-consent-bound-telemetry-delivery.md)
 
 ### Shipped local exporter
 
