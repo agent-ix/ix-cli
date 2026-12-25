@@ -31,7 +31,9 @@ checks disqualify an activation, then the report shall show its typed
 reason and mark it ineligible.
 
 A never-enrolled scope lists no receipts. A surviving intent returns
-`publication_uncertain`. Malformed or inaccessible committed state returns
+`publication_uncertain` and identifies `ix modules repair` as the
+[explicit recovery command](./FR-063-recover-module-publication.md).
+Malformed or inaccessible committed state returns
 the applicable [state error](./FR-063-recover-module-publication.md).
 Listing shall perform zero execution, credential lookups, publication,
 recovery writes or remote I/O. Human and machine results expose the same
@@ -43,7 +45,7 @@ receipt and activation facts without disclosing secrets.
 |---|---|---|
 | FR-119-AC-1 | List an active receipt and a retained inactive version. Human and machine results identify the same exact IDs and selection, and another canonical project has no rows for these receipts. | Test |
 | FR-119-AC-2 | List after trust revocation and after verified content becomes unavailable. Reports distinguish the selected receipt from an eligible activation and show `trust_denied` and `artifact_mismatch`, respectively. Listing performs zero credential and remote calls. | Test |
-| FR-119-AC-3 | Compare a never-enrolled scope, a surviving intent and malformed committed state. Listing respectively returns an empty result, `publication_uncertain` and `state_invalid`. Each scope is byte-for-byte unchanged. | Test |
+| FR-119-AC-3 | Compare a never-enrolled scope, a surviving intent and malformed committed state. Listing respectively returns an empty result, `publication_uncertain` with the repair command, and `state_invalid`. Each scope is byte-for-byte unchanged. | Test |
 
 ## Dependencies
 

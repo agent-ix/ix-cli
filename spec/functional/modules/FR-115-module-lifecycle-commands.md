@@ -31,6 +31,11 @@ IX state root. An explicit project selection requires the current canonical
 project and the operator's approval for that scope. An invocation with
 `--no-project-config` cannot select a project scope.
 
+If the operator supplies a lock, then the marketplace shall validate its
+selected dependency edges and pins against the
+[exact release requirements](./FR-117-admit-locked-contributions.md) before
+publishing receipts.
+
 When approval is needed, the host shall present the action, canonical scope,
 planned generation, and complete exact lock or receipt selection and its
 effect on activation. An approval authorizes that plan for the selected

@@ -34,6 +34,14 @@ The captured snapshot has a distinct local trust binding. A catalog trust
 decision for a publisher or module conveys no trust to content linked
 from a development directory.
 
+The link plan and receipt shall bind the canonical source directory and
+snapshot digest to the exact local trust decision. Receipt reuse requires
+matching canonical link provenance as well as matching artifact identity,
+declarations and dependency receipts. Two canonical directories can share
+sealed content bytes. Each requires its own trust authorization and receipt.
+Revoking one directory's authorization leaves the other directory's
+authorization eligible.
+
 External members of a linked module require an exact scoped dependency
 selection. The proposed plan includes the linked artifact and every
 selected dependency in one lock. A later explicit link resolves, approves
@@ -46,6 +54,7 @@ and verifies the new snapshot before publishing an activation.
 | FR-118-AC-1 | Canonical aliases and fixtures with identical paths, bytes and executable flags but different timestamps and enumeration order produce equal snapshot digests. Changing a path, file byte or executable flag changes the digest. | Test |
 | FR-118-AC-2 | Change the source after the link plan is shown and before approval. Installation and later use read only the captured approved snapshot. A new link request captures the changed bytes and requires a new approval. | Test |
 | FR-118-AC-3 | A linked module with an external member and no exact dependency selection cannot publish. A matching approved lock with the exact external member can publish. A catalog-only trust grant cannot authorize the link. | Test |
+| FR-118-AC-4 | Link identical snapshots from two distinct canonical directories with separate approvals. The digests match and the receipts record distinct provenance and trust authorizations. Revoke the first authorization. An attempted rollback to the first receipt returns `trust_denied`, and the second activation remains eligible. | Test |
 
 ## Dependencies
 
