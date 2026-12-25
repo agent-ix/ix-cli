@@ -277,7 +277,6 @@ fn strict_catalog_release_decode_refuses_invalid_metadata() {
             baseline["entries"][1]["release"]["artifacts"][1].clone(),
         ),
         ("/entries/1/release/dependencies/0/version", json!("1..2")),
-        ("/entries/1/release/dependencies/0/source", Value::Null),
         (
             "/entries/1/release/dependencies/0",
             baseline["entries"][1]["release"]["dependencies"][1].clone(),
@@ -307,14 +306,22 @@ fn strict_catalog_release_decode_refuses_invalid_metadata() {
             "invalid release field {pointer}",
         );
     }
+    let mut null_source = baseline.clone();
+    null_source["entries"][1]["release"]["dependencies"][0]["source"] = Value::Null;
     let mut unknown = baseline;
     unknown["entries"][1]["release"]["artifacts"][0]["verified"] = json!(true);
-    assert_eq!(
-        CatalogIndex::decode(&serde_json::to_vec(&unknown).unwrap())
-            .unwrap_err()
-            .code(),
-        CatalogErrorCode::IndexInvalid,
-    );
+    for (malformed, field) in [
+        (null_source, "null source"),
+        (unknown, "unknown artifact field"),
+    ] {
+        assert_eq!(
+            CatalogIndex::decode(&serde_json::to_vec(&malformed).unwrap())
+                .unwrap_err()
+                .code(),
+            CatalogErrorCode::IndexInvalid,
+            "invalid release field {field}",
+        );
+    }
 }
 
 #[trace("FR-052-AC-1", "FR-061-AC-1", "FR-085-AC-1")]
