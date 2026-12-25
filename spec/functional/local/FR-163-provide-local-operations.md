@@ -40,6 +40,9 @@ An operator permits an operation for one command of one module with
 [`ix modules grant`](../modules/FR-133-manage-operator-authority.md). Without that
 grant the host denies the request before a provider sees it.
 
+The status result keeps these fields. Its `unhealthy_pods` follow the pod rule of
+[FR-209](./FR-209-report-cluster-state.md).
+
 Decode the parameters into a closed type before the operation starts. `services`
 holds 1 to 64 release names. Refuse an unknown or repeated field, an option, an
 `oci://` selection, the name `all` and an invalid namespace. A module therefore
