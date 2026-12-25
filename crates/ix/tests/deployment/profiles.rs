@@ -158,7 +158,7 @@ fn installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
         .chain(installed.iter().map(String::as_str))
         .collect();
     site.approve(&removal);
-    assert!(site.receipts()?.is_empty());
+    assert_eq!(site.receipts()?, Vec::<String>::new());
     check()
 }
 
@@ -304,7 +304,7 @@ fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
         screen.contains("A deployment chart does not match its digest."),
         "{screen}"
     );
-    assert!(site.receipts()?.is_empty());
+    assert_eq!(site.receipts()?, Vec::<String>::new());
 
     let file = published.file.display().to_string();
     let output_directory = site.0.path("packages");
