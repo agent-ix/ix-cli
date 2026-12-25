@@ -183,9 +183,9 @@ fn stopped_cluster_resumes_in_place_and_reports_a_mount_difference()
 #[trace("FR-066-AC-4")]
 fn each_readiness_deadline_names_its_stage_and_skips_later_work()
 -> Result<(), Box<dyn std::error::Error>> {
-    let cases: [(fn(&mut State), Phase, &str); 3] = [
+    for (inject, phase, diagnostic) in [
         (
-            |state| state.ready_reply = ReadyReply::NeverReady,
+            (|state| state.ready_reply = ReadyReply::NeverReady) as fn(&mut State),
             Phase::Kind,
             "Kubernetes API did not become ready",
         ),
@@ -199,8 +199,7 @@ fn each_readiness_deadline_names_its_stage_and_skips_later_work()
             Phase::WaitCertificates,
             "ix-dev-wildcard-cert, ix-tls",
         ),
-    ];
-    for (inject, phase, diagnostic) in cases {
+    ] {
         let tmp = TempDir::new()?;
         let fixture = fresh();
         inject(&mut fixture.state.borrow_mut());
