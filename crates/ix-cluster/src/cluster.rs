@@ -131,14 +131,6 @@ impl Context {
     pub fn require_inline_auth(&self) -> Result<(), Error> {
         crate::readiness::verify_auth(&self.user)
     }
-
-    /// Verify the candidate operator credential against this API and CA.
-    ///
-    /// # Errors
-    /// Refuses an unavailable review or a principal other than the operator account.
-    pub fn verify_operator(&self, token: &str, timeout: Duration) -> Result<(), Error> {
-        crate::readiness::verify_operator(self, token, timeout)
-    }
 }
 
 /// Identity of one kind instance.
@@ -631,6 +623,7 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Kubectl => "Kubernetes request",
                 Program::Helm => "Helm request",
                 Program::Make => "source build",
+                Program::Browser => "browser vault",
             },
         )
     }

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::{Cluster, Context, DeploymentGuard, Executor, KubernetesApi};
+use ix_cluster::{Cluster, DeploymentGuard, Executor};
 use ix_deploy::{
     ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
     Plan, RenderScope,
@@ -33,10 +33,8 @@ use crate::cluster::{certificate_timeout, has_prompt, positive_seconds};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::identity::OpenApi;
 use crate::secrets::{invocation_session, legacy_ghcr_value};
-
-pub(super) type OpenApi<'a> =
-    dyn Fn(&Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> + 'a;
 
 /// Providers of one live operation.
 pub(super) struct Providers<'a, 'c, E: Executor> {

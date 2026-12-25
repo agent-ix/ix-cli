@@ -33,13 +33,13 @@ use ix_ui::{Renderer, TerminalSession};
 
 use super::catalog::{Catalog, RegistryTokens};
 use super::exposure::{Routes, TunnelRoutes};
-use super::live::{OpenApi, Providers, Request, converge, options, report};
+use super::live::{Providers, Request, converge, options, report};
 use super::{Acquired, Inputs, Selected, Systems, invalid, unavailable};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds, snapshot};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::identity::{BootstrapReport, admit_render, render_bootstrap, seed_admin};
+use crate::identity::{BootstrapReport, OpenApi, admit_render, render_bootstrap, seed_admin};
 use crate::secrets::{
     invocation_session, legacy_ghcr_value, overriding_ghcr_variable, replace_ghcr,
 };
@@ -442,8 +442,13 @@ where
     fn seed_admin(&mut self, _plan: &Prepared, context: &Context) -> Result<(), Error> {
         let seed = stage(
             self.observed,
-            seed_admin(self.providers.executor, context, &self.settings.domain)
-                .map_err(HostError::from),
+            seed_admin(
+                self.providers.executor,
+                context,
+                self.providers.api,
+                &self.settings.domain,
+            )
+            .map_err(HostError::from),
         )?;
         self.observed.borrow_mut().seed = Some(seed);
         Ok(())

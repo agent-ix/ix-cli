@@ -5,12 +5,17 @@
 
 mod accounts;
 mod admin;
+#[cfg(test)]
+mod fixture;
 mod kube;
+mod principal;
 mod settings;
 
 pub(crate) use admin::BootstrapReport;
 pub(crate) use admin::{admit_render, seed_admin};
+pub(crate) use principal::OpenApi;
 
+use std::borrow::Cow;
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -68,12 +73,23 @@ impl Code {
 #[error("{message}")]
 pub(crate) struct Failure {
     pub(crate) code: Code,
-    message: &'static str,
+    message: Cow<'static, str>,
 }
 
 impl Failure {
     const fn new(code: Code, message: &'static str) -> Self {
-        Self { code, message }
+        Self {
+            code,
+            message: Cow::Borrowed(message),
+        }
+    }
+
+    /// A diagnostic composed by the host, never from unchecked provider text.
+    fn described(code: Code, message: String) -> Self {
+        Self {
+            code,
+            message: Cow::Owned(message),
+        }
     }
 
     const fn invalid(message: &'static str) -> Self {
@@ -133,38 +149,38 @@ pub(crate) fn run(
 ) -> Result<ExitCode, HostError> {
     let request = Operation::parse(route, args)?;
     let executor = SystemExecutor::process()?;
+    if let Operation::Account(request) = &request
+        && !request.has_provider()
+    {
+        return Err(Failure::missing_provider().into());
+    }
+    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+    let ambient = crate::cluster::Ambient::capture()?;
+    let cluster = Cluster::connect(&executor, target, ambient.environment())?;
+    let context = cluster.identity_context()?;
+    context.require_inline_auth()?;
+    let client = kube::Client::new(&executor, &context);
     let report = match request {
-        Operation::Account(request) => accounts::run(request, &mut accounts::Unadmitted, || {
-            protected_input(&executor)
-        })?,
-        operation => {
-            let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-            let ambient = crate::cluster::Ambient::capture()?;
-            let cluster = Cluster::connect(&executor, target, ambient.environment())?;
-            let context = cluster.identity_context()?;
-            context.require_inline_auth()?;
-            let client = kube::Client::new(&executor, &context);
-            match operation {
-                Operation::Recover(selector) => {
-                    let _lease = cluster.lease()?;
-                    let local = crate::cluster::snapshot(args)?;
-                    let ingress = LocalIngress::resolve(&local, &|name: &str| env::var_os(name))?;
-                    let domain = ingress.hosts.first().ok_or_else(|| {
-                        Failure::invalid("Recovery requires a configured internal domain.")
-                    })?;
-                    admin::recover(&client, selector.as_ref(), domain)?
-                }
-                Operation::Issue(request) => request.issue(&client)?,
-                Operation::Settings(request) => {
-                    let _lease = if request.mutates() {
-                        Some(cluster.lease()?)
-                    } else {
-                        None
-                    };
-                    settings::run(request, &client, || protected_input(&executor))?
-                }
-                Operation::Account(_) => return Err(Failure::protocol().into()),
-            }
+        Operation::Account(request) => {
+            accounts::run(request, &client, || protected_input(&executor))?
+        }
+        Operation::Recover(selector) => {
+            let _lease = cluster.lease()?;
+            let local = crate::cluster::snapshot(args)?;
+            let ingress = LocalIngress::resolve(&local, &|name: &str| env::var_os(name))?;
+            let domain = ingress.hosts.first().ok_or_else(|| {
+                Failure::invalid("Recovery requires a configured internal domain.")
+            })?;
+            admin::recover(&client, selector.as_ref(), domain)?
+        }
+        Operation::Issue(request) => request.issue(&client)?,
+        Operation::Settings(request) => {
+            let _lease = if request.mutates() {
+                Some(cluster.lease()?)
+            } else {
+                None
+            };
+            settings::run(request, &client, || protected_input(&executor))?
         }
     };
     render(
@@ -433,14 +449,15 @@ mod tests {
 
     #[test]
     #[trace("FR-095-AC-3", "FR-104-AC-2", "FR-104-AC-3")]
-    fn native_dispatch_refuses_unadmitted_invitation_without_printing_its_token() {
+    fn native_dispatch_refuses_the_route_without_a_provider_before_any_request() {
         let args = [
             "ix",
             "local",
             "auth",
-            "accept-invite",
-            "synthetic-token-do-not-log",
-            "--generate",
+            "config",
+            "email",
+            "test",
+            "synthetic-do-not-log@example.test",
         ]
         .map(OsString::from);
         let mut stdout = Vec::new();
@@ -456,6 +473,6 @@ mod tests {
         assert_eq!(stdout.len(), 0);
         let stderr = String::from_utf8_lossy(&stderr);
         assert!(stderr.contains("admitted local identity provider"));
-        assert!(!stderr.contains("synthetic-token-do-not-log"));
+        assert!(!stderr.contains("synthetic-do-not-log"));
     }
 }

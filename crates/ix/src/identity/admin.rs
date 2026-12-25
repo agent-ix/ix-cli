@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::kube::{AUTH, Client, SYSTEM};
+use super::principal::{OpenApi, Opened};
 use super::{Code, Failure, Report, accounts, settings};
 
 const DEPLOYMENT: &str = "deployment/identity";
@@ -410,8 +411,9 @@ impl Admission {
     }
 }
 
-#[implements("FR-097-AC-4")]
+#[implements("FR-097-AC-4", "FR-150-AC-6")]
 fn preflight(client: &Client<'_, impl Executor>) -> Result<Admission, Failure> {
+    client.require_elevated()?;
     client.allow("get", "deployments/identity", AUTH)?;
     client.allow("list", "pods", AUTH)?;
     client.allow_exec()?;
@@ -548,16 +550,26 @@ fn bootstrap(
 }
 
 /// Seed the administrator of the healthy identity release.
+///
+/// `open` connects the selected principal, which must not be the operator principal.
 #[implements("FR-096-AC-1", "FR-096-AC-2", "FR-096-AC-4")]
 pub(crate) fn seed_admin(
     executor: &impl Executor,
     context: &Context,
+    open: &OpenApi<'_>,
     domain: &str,
 ) -> Result<BootstrapReport, Failure> {
     context.require_inline_auth()?;
-    let client = Client::new(executor, context);
+    let principals = Opened { context, open };
+    seed_with(
+        &Client::with_principals(executor, context, &principals),
+        domain,
+    )
+}
+
+fn seed_with(client: &Client<'_, impl Executor>, domain: &str) -> Result<BootstrapReport, Failure> {
     // The deployed CLI returns admin_exists without any generation-bound proof.
-    bootstrap(&client, domain, || Ok(None))
+    bootstrap(client, domain, || Ok(None))
 }
 
 /// Refuse a chart whose local render already rules out the seed.
@@ -588,7 +600,20 @@ mod tests {
     };
     use ix_trace_rs::trace;
 
+    use super::super::fixture::Fake;
     use super::*;
+
+    fn seed_as_elevated(
+        fixture: &ExecutorFixture,
+        context: &Context,
+        domain: &str,
+    ) -> Result<BootstrapReport, Failure> {
+        let elevated = Fake::elevated();
+        seed_with(
+            &Client::with_principals(fixture, context, &elevated),
+            domain,
+        )
+    }
 
     const SECRET_SENTINEL: &str = "fixture-bootstrap-temporary";
     const KUBECONFIG: &[u8] = br#"{
@@ -839,7 +864,8 @@ mod tests {
             ..ExecutorFixture::default()
         };
         let context = fixture.context(dir.path())?;
-        let client = Client::new(&fixture, &context);
+        let elevated = Fake::elevated();
+        let client = Client::with_principals(&fixture, &context, &elevated);
         fixture
             .replies
             .borrow_mut()
@@ -894,6 +920,48 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-150-AC-6")]
+    fn the_operator_principal_is_refused_every_elevated_route_before_any_effect()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fixture = ExecutorFixture::default();
+        let context = fixture.context(dir.path())?;
+        let operator = Fake::operator();
+        let client = Client::with_principals(&fixture, &context, &operator);
+        fixture.log.borrow_mut().clear();
+        assert_eq!(
+            recover(&client, None, "example.test")
+                .err()
+                .map(|error| error.code),
+            Some(Code::Denied)
+        );
+        assert!(seed_with(&client, "example.test").is_err());
+        let matches = crate::routes::command().try_get_matches_from([
+            "ix",
+            "local",
+            "auth",
+            "config",
+            "registration",
+            "set",
+            "closed",
+        ])?;
+        let leaf = ["local", "auth", "config", "registration", "set"]
+            .into_iter()
+            .try_fold(&matches, |args, name| args.subcommand_matches(name))
+            .ok_or("missing route")?;
+        let request = settings::Request::parse(&["registration", "set"], leaf)?;
+        assert_eq!(
+            settings::run(request, &client, || Err(Failure::protocol()))
+                .err()
+                .map(|error| error.code),
+            Some(Code::Denied)
+        );
+        assert_eq!(fixture.log.borrow().len(), 0);
+        assert_eq!(*fixture.writes.borrow(), 0);
+        Ok(())
+    }
+
+    #[test]
     #[trace("FR-096-AC-1", "FR-096-AC-2", "FR-096-AC-4")]
     fn fresh_bootstrap_cannot_recreate_an_unobserved_or_consumed_secret()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -903,7 +971,7 @@ mod tests {
             ..ExecutorFixture::default()
         };
         first.replies.borrow_mut().push_back(credential_reply()?);
-        let error = seed_admin(&first, &first.context(dir.path())?, "example.test").err();
+        let error = seed_as_elevated(&first, &first.context(dir.path())?, "example.test").err();
         assert!(error.is_some_and(|error| error.to_string().contains("publication is unresolved")));
         assert_eq!(*first.writes.borrow(), 1);
         for history in ["publication failed", "credential consumed"] {
@@ -912,7 +980,7 @@ mod tests {
                 .replies
                 .borrow_mut()
                 .push_back(error_reply(2, "admin_exists"));
-            let error = seed_admin(&retry, &retry.context(dir.path())?, "example.test").err();
+            let error = seed_as_elevated(&retry, &retry.context(dir.path())?, "example.test").err();
             assert!(
                 error.is_some_and(|error| error
                     .to_string()
@@ -932,7 +1000,7 @@ mod tests {
             deny: true,
             ..ExecutorFixture::default()
         };
-        let error = seed_admin(&denied, &denied.context(dir.path())?, "example.test").err();
+        let error = seed_as_elevated(&denied, &denied.context(dir.path())?, "example.test").err();
         assert!(error.is_some_and(|error| error.to_string().contains("lacks")));
         assert!(
             !denied
@@ -951,8 +1019,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let fixture = ExecutorFixture::default();
         fixture.replies.borrow_mut().push_back(credential_reply()?);
-        let report =
-            super::super::seed_admin(&fixture, &fixture.context(dir.path())?, "example.test")?;
+        let report = seed_as_elevated(&fixture, &fixture.context(dir.path())?, "example.test")?;
         assert_eq!(*fixture.writes.borrow(), 1);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -986,14 +1053,15 @@ mod tests {
             ..ExecutorFixture::default()
         };
         let context = fixture.context(dir.path())?;
-        let client = Client::new(&fixture, &context);
+        let elevated = Fake::elevated();
+        let client = Client::with_principals(&fixture, &context, &elevated);
         assert_eq!(
             recover(&client, None, "example.test")
                 .err()
                 .map(|error| error.code),
             Some(Code::Unavailable)
         );
-        assert!(seed_admin(&fixture, &context, "example.test").is_err());
+        assert!(seed_as_elevated(&fixture, &context, "example.test").is_err());
         assert_eq!(*fixture.writes.borrow(), 0);
         assert!(
             !fixture
@@ -1023,7 +1091,11 @@ mod tests {
             .push_back(error_reply(4, "no_admin_found"));
         fixture.replies.borrow_mut().push_back(credential_reply()?);
         let context = fixture.context(dir.path())?;
-        recover(&Client::new(&fixture, &context), None, "example.test")?;
+        recover(
+            &Client::with_principals(&fixture, &context, &Fake::elevated()),
+            None,
+            "example.test",
+        )?;
         let log = fixture.log.borrow();
         let execs = log
             .iter()
@@ -1073,7 +1145,8 @@ mod tests {
                 ..ExecutorFixture::default()
             };
             let context = fixture.context(dir.path())?;
-            let client = Client::new(&fixture, &context);
+            let elevated = Fake::elevated();
+            let client = Client::with_principals(&fixture, &context, &elevated);
             assert_eq!(
                 recover(&client, None, "example.test")
                     .err()
@@ -1081,7 +1154,7 @@ mod tests {
                 Some(Code::Unavailable),
                 "{sources}"
             );
-            assert!(seed_admin(&fixture, &context, "example.test").is_err());
+            assert!(seed_as_elevated(&fixture, &context, "example.test").is_err());
             assert_eq!(*fixture.writes.borrow(), 0);
             assert!(
                 !fixture
@@ -1114,13 +1187,17 @@ mod tests {
             };
             let context = fixture.context(dir.path())?;
             assert_eq!(
-                recover(&Client::new(&fixture, &context), None, "example.test")
-                    .err()
-                    .map(|error| error.code),
+                recover(
+                    &Client::with_principals(&fixture, &context, &Fake::elevated()),
+                    None,
+                    "example.test"
+                )
+                .err()
+                .map(|error| error.code),
                 Some(Code::Unavailable),
                 "{containers}"
             );
-            assert!(seed_admin(&fixture, &context, "example.test").is_err());
+            assert!(seed_as_elevated(&fixture, &context, "example.test").is_err());
             assert_eq!(*fixture.writes.borrow(), 0);
             assert!(
                 !fixture
@@ -1144,9 +1221,13 @@ mod tests {
         };
         let context = fixture.context(dir.path())?;
         assert_eq!(
-            recover(&Client::new(&fixture, &context), None, "example.test")
-                .err()
-                .map(|error| error.code),
+            recover(
+                &Client::with_principals(&fixture, &context, &Fake::elevated()),
+                None,
+                "example.test"
+            )
+            .err()
+            .map(|error| error.code),
             Some(Code::Denied)
         );
         assert!(
@@ -1175,7 +1256,11 @@ mod tests {
         };
         fixture.replies.borrow_mut().push_back(credential_reply()?);
         let context = fixture.context(dir.path())?;
-        recover(&Client::new(&fixture, &context), None, "example.test")?;
+        recover(
+            &Client::with_principals(&fixture, &context, &Fake::elevated()),
+            None,
+            "example.test",
+        )?;
         assert_eq!(*fixture.writes.borrow(), 1);
         Ok(())
     }
@@ -1200,7 +1285,8 @@ mod tests {
                 .borrow_mut()
                 .push_back(error_reply(2, "admin_exists"));
             let context = fixture.context(dir.path())?;
-            let client = Client::new(&fixture, &context);
+            let elevated = Fake::elevated();
+            let client = Client::with_principals(&fixture, &context, &elevated);
             let result = bootstrap(&client, "example.test", || {
                 Ok(Some(ObservedBootstrap {
                     current: generation("current"),

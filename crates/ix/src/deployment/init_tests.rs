@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
+use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Mutex;
@@ -15,10 +16,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ix_cluster::{
-    ApiConnection, ApiReadiness, CommandRequest, CommandResult, Environment, KubernetesApi,
-    Program, ProtectedCommandResult,
+    ApiConnection, ApiReadiness, ApiReply, ApiRequest, CommandRequest, CommandResult, Environment,
+    KubernetesApi, Program, ProtectedCommandResult,
 };
-use ix_deploy::synthetic::Host as Programs;
+use ix_deploy::synthetic::{Api, Host as Programs};
 use ix_discovery::RegistryCredentialLookup;
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Presence, SecretsError, Session,
@@ -55,6 +56,8 @@ struct Kind {
     /// Part of the provider call that observes a cancellation.
     cancel_at: Option<&'static str>,
     admin_exists: bool,
+    /// Whether the selected principal is the scoped operator.
+    is_operator: bool,
 }
 
 /// Operator host without a cluster.
@@ -349,6 +352,29 @@ impl Executor for Machine {
     }
 }
 
+/// The synthetic API with a server that names the principal of a request.
+struct Reviewed {
+    api: Api,
+    username: &'static str,
+}
+
+impl KubernetesApi for Reviewed {
+    fn send(&self, request: ApiRequest<'_>) -> Result<ApiReply, Error> {
+        if request.path != "/apis/authentication.k8s.io/v1/selfsubjectreviews" {
+            return self.api.send(request);
+        }
+        let review = json!({
+            "apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview",
+            "status": {"userInfo": {"username": self.username}},
+        });
+        Ok(ApiReply {
+            status: 201,
+            content_type: None,
+            body: Box::new(Cursor::new(review.to_string().into_bytes())),
+        })
+    }
+}
+
 impl Systems for Machine {
     type Executor = Self;
     type Charts<'a> = &'a Registry;
@@ -372,7 +398,14 @@ impl Systems for Machine {
     }
 
     fn api(&self, _: &Context) -> Result<Box<dyn KubernetesApi>, Error> {
-        Ok(Box::new(self.fixture.api.clone()))
+        Ok(Box::new(Reviewed {
+            api: self.fixture.api.clone(),
+            username: if locked(&self.kind).is_operator {
+                "system:serviceaccount:system:ix-cli-admin"
+            } else {
+                "kubernetes-admin"
+            },
+        }))
     }
 
     fn charts<'a>(
@@ -585,6 +618,22 @@ fn an_unproven_administrator_keeps_the_deployed_releases_and_fails_init() -> Tes
     place(&stderr, "Administrator: seed failed")?;
     assert!(!stdout.contains("address=/"), "{stdout}");
     assert_eq!(locked(&machine.kind).published.len(), 0);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-055-AC-6", "FR-150-AC-6")]
+fn the_operator_principal_cannot_seed_the_administrator() -> Test {
+    let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
+    locked(&machine.kind).is_operator = true;
+    let (exit, _, stderr) = machine.init(&[])?;
+    let error = exit.err().ok_or("the operator principal seeded")?;
+    assert!(
+        matches!(&error, HostError::Identity(failure) if failure.code == crate::identity::Code::Denied),
+        "{error}"
+    );
+    place(&stderr, "Administrator: seed failed")?;
+    assert!(!machine.called("seed"));
     Ok(())
 }
 
