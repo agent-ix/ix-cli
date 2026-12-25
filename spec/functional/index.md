@@ -11,5 +11,6 @@ description: "Index of artifacts in this directory."
 * [Core](./core/index.md) - Core artifacts.
 * [Elements](./elements/index.md) - Elements artifacts.
 * [Local](./local/index.md) - Local artifacts.
+* [Module authoring](./authoring/index.md) - Module creation, validation, fixture and packaging requirements.
 * [Module lifecycle](./modules/index.md) - Module installation, activation and recovery requirements.
 * [Rust Host](./host/index.md) - Rust host requirements.

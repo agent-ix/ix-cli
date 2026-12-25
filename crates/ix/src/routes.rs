@@ -62,6 +62,7 @@ pub(crate) fn command() -> Command {
         local,
         marketplace(),
         marketplace_search(),
+        module(),
         leaf("modules", "List installed modules")
             .args([flag("project").global(true), flag("json").global(true)])
             .subcommand(leaf("repair", "Recover the selected module scope")),
@@ -95,6 +96,42 @@ pub(crate) fn reserved_roots() -> BTreeSet<String> {
 #[implements("FR-115-AC-1")]
 fn lifecycle_mutation(name: &'static str, description: &'static str) -> Command {
     leaf(name, description).args([flag("project"), flag("json")])
+}
+
+#[implements("FR-135-AC-1", "FR-136-AC-1", "FR-137-AC-1", "FR-138-AC-2")]
+fn module() -> Command {
+    let platform = || {
+        option("platform")
+            .value_name("OS/ARCH")
+            .help("Check for this platform instead of the running one")
+    };
+    group("module", "Create, check and package a module").subcommands([
+        leaf("new", "Create a module directory").args([
+            required("id", "PUBLISHER/NAME"),
+            choice("kind", ["command", "server"]).default_value("command"),
+            option("output-dir")
+                .value_parser(value_parser!(PathBuf))
+                .default_value("."),
+        ]),
+        leaf("validate", "Check a module directory or package").args([
+            required("path", "PATH").value_parser(value_parser!(PathBuf)),
+            platform(),
+            flag("json"),
+        ]),
+        leaf("test", "Run a module's fixture cases").arg(
+            positional("path", "PATH")
+                .value_parser(value_parser!(PathBuf))
+                .default_value("."),
+        ),
+        leaf("package", "Package a module for a marketplace").args([
+            required("path", "PATH").value_parser(value_parser!(PathBuf)),
+            option("output-dir")
+                .required(true)
+                .value_parser(value_parser!(PathBuf)),
+            platform(),
+            flag("json"),
+        ]),
+    ])
 }
 
 fn receipt_ids() -> Arg {
@@ -466,6 +503,10 @@ mod tests {
                 "marketplace index",
                 "install",
                 "link",
+                "module new",
+                "module package",
+                "module test",
+                "module validate",
                 "modules repair",
                 "rollback",
                 "search",

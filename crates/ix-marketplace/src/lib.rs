@@ -12,6 +12,7 @@ mod fetch;
 mod index;
 pub mod lifecycle;
 mod lock;
+mod projection;
 mod registry;
 mod release;
 mod resolve;
@@ -23,6 +24,7 @@ pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, NativeFetcher};
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
+pub use projection::manifest_contributions;
 pub use registry::CatalogSources;
 pub use release::{
     ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
@@ -38,4 +40,4 @@ pub use source::{
     CatalogCredentialRef, CatalogSource, CatalogSourceId, ContributionName, GitRevision,
     HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, SourceLocation,
 };
-pub use storage::{CatalogCache, write_index};
+pub use storage::{CatalogCache, StagedIndex, write_index};

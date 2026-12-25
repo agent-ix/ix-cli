@@ -500,6 +500,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "hex",
+ "ix-authoring",
  "ix-cli-kit",
  "ix-config",
  "ix-elements",
@@ -517,6 +518,20 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "ix-authoring"
+version = "0.1.0"
+dependencies = [
+ "ix-marketplace",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
+ "semver",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
