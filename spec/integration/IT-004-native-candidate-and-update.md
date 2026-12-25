@@ -29,8 +29,8 @@ Candidate package manifests, expected artifact digests, update ownership fixture
 
 ## Test Procedure
 
-1. Resolve the public lockfile and build the standard binary and conformance target in the clean environment. Inspect the contract source, dependency declarations, resolved graph and lockfile.
-   - IT-004-SC-01: Both targets build without credentials and record the same `ix-module` revision. The declarations, graph and lockfile contain zero private sources. That revision owns the v1 types, schema and canonical fixtures. The host imports those types and the contract has no host or SDK-only dependencies.
+1. Build the standard binary and conformance target with Cargo's `--locked` option in the same clean checkout. Compare `Cargo.lock` with its committed contents after each build. Inspect the contract source, dependency declarations, resolved graph and lockfile.
+   - IT-004-SC-01: Both locked builds succeed without private credentials and use the same `ix-module` revision from the committed `Cargo.lock`. The lockfile is byte-for-byte identical to the committed file after each build. The declarations, graph and lockfile contain zero private sources. The locked revision owns the v1 types, schema and canonical fixtures. The host imports those types and the contract has no host or SDK-only dependencies.
 2. Extract the binary from each candidate package for the same platform. Install it beside the npm reference.
    - IT-004-SC-02: Binary digest, version and provenance agree. The legacy executable and global package state remain unchanged.
 3. Exercise manual, Cargo-owned, checks-only and npm-registry override paths.
