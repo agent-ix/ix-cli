@@ -19,7 +19,9 @@ an operator-selected source registration before exposing any entries.
 ## Behavior
 
 Each source has its own path-safe ID, permitted publisher and locator. Official
-and private registrations use HTTPS. Operator additions can also name a custom
+and private registrations use HTTPS. Only the IX distribution can supply an
+official registration to discovery. The operator registry refuses official
+registrations, including records read from its persisted file. Operator additions can name a custom
 HTTPS endpoint, a Git repository over HTTPS at a full commit ID, or an absolute
 local JSON file. A Git registration reads the root `ix-index.json` from that
 commit. Source IDs are unique within a request. An input URL must have a host
@@ -31,6 +33,10 @@ caller. It ignores ambient authentication and proxy settings. A Git read uses
 an isolated temporary repository and prohibits ambient credentials, repository
 checkout and execution of publisher content. The Git adapter stops acquisition
 if the staging pack grows past 64 MiB.
+Git acquisition requires Git 2.38 or newer with HTTPS and the selected object
+format available. A missing or unrecognized executable, older version, or
+unsupported repository object format returns `catalog_git_unavailable`. A
+failed acquisition with supported Git returns its transport diagnostic.
 
 A private HTTPS registration can carry a qualified `namespace/key` reference
 supplied with `--credential-ref`. The marketplace resolves the reference only
@@ -72,8 +78,8 @@ ineligible for search under the remaining configuration.
 |---|---|---|
 | FR-072-AC-1 | Official, private, Git, local and HTTPS fixture registrations yield distinct source identities and the matching registered publisher. Duplicate source IDs, malformed locators and a mismatched catalog publisher return typed failures. | Test |
 | FR-072-AC-2 | Unknown fields or contribution kinds, unsupported versions, malformed identities or SemVer, duplicate entries or contribution kinds, empty contribution lists and oversized inputs are refused before they produce discovery records. | Test |
-| FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure supplies a typed error. | Test |
-| FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate and malformed inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
+| FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure and an unavailable Git prerequisite supply distinct typed errors. | Test |
+| FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate, malformed, and operator-supplied official inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
 | FR-072-AC-5 | A private registration persists its credential reference. Lookup receives the exact private source binding, and a missing lookup refuses before sending a request. Listing, cached offline search and non-private sources make no credential lookup. | Test |
 
 ## Dependencies
@@ -82,3 +88,4 @@ ineligible for search under the remaining configuration.
 - [Marketplace and host ownership](../../assurance/AD-001-ix-application.md)
 - [Host discovery and contributions](../host/FR-052-module-contribution-integration.md)
 - [Artifact verification and admission](../modules/FR-061-verify-and-admit-module-candidates.md)
+- [Git 2.38 acquisition options](https://git-scm.com/docs/git-fetch/2.38.0)

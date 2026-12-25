@@ -20,7 +20,9 @@ search reads.
 ## Behavior
 
 The writer validates the typed publisher and entries and canonicalizes entry
-and contribution ordering before serializing. It publishes the complete index
+and contribution ordering before serializing compact JSON without a trailing
+newline. The same inclusive 1 MiB limit applies to canonical output and input.
+It publishes the complete index
 by atomic replacement of the designated filename. Validation failure leaves
 an existing index, neighboring catalogs and consumer state intact. The writer
 takes local typed input. Generating an index makes no network calls, activates

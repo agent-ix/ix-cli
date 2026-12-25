@@ -33,8 +33,9 @@ sources return results. A source can be selected by exact source ID.
 Explicit refresh reads a source again, validates the complete candidate and
 atomically replaces that source's last snapshot. Validation or fetching failure
 preserves the previous snapshot. Snapshot reuse requires the same source ID,
-registered publisher and locator. Invalid persisted data returns a typed
-cache error. A binding change makes the old snapshot a cache miss. Refresh
+registered publisher and locator. Invalid persisted data returns `cache_invalid`,
+including when the nested V1 index exceeds its 1 MiB byte limit. A binding change
+makes the old snapshot a cache miss. Refresh
 remains available to recover from invalid persisted data. A per-source
 snapshot uses one strict versioned reader and writer under the host-selected
 cache directory.
@@ -49,7 +50,8 @@ the result stream. Search and refresh offer JSON rows with the same metadata.
 
 An exact selection accepts `name` or `publisher/name` and may be restricted by
 source ID. If an unqualified exact selection matches multiple publishers, then
-the marketplace shall return `module_ambiguous`. If matches for one publisher
+the marketplace shall return `module_ambiguous` even if one publisher also has
+matches in multiple source IDs. If matches for the single remaining publisher
 and name come from multiple source IDs, then the marketplace shall return
 `resolution_conflict`. Candidates are confined to one publisher and source
 before the separate version and platform resolver runs. A missing name has a
