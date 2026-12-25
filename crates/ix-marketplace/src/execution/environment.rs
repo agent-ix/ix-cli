@@ -55,14 +55,17 @@ const INHERITED: &[&str] = &[
 /// Select the variables a module child may see from the host's environment.
 ///
 /// `config_root` is the invocation's explicit root and replaces an inherited one.
+/// `additional` names further variables that the host admits for the selected route.
 #[implements("FR-049-AC-9")]
 pub fn child_environment(
     host: impl IntoIterator<Item = (OsString, OsString)>,
     config_root: Option<&OsStr>,
+    additional: &[&str],
 ) -> Vec<(OsString, OsString)> {
     host.into_iter()
         .filter(|(name, _)| {
-            inherited(name) && !(config_root.is_some() && matches_name(name, CONFIG_ROOT))
+            (inherited(name) || additional.iter().any(|allowed| matches_name(name, allowed)))
+                && !(config_root.is_some() && matches_name(name, CONFIG_ROOT))
         })
         .chain(config_root.map(|root| (CONFIG_ROOT.into(), root.to_owned())))
         .collect()
@@ -106,12 +109,15 @@ mod tests {
                 .to_vec()
         };
         assert_eq!(
-            child_environment(host.clone(), None),
+            child_environment(host.clone(), None, &[]),
             expected("/inherited")
         );
         assert_eq!(
-            child_environment(host, Some(OsStr::new("/explicit"))),
+            child_environment(host.clone(), Some(OsStr::new("/explicit")), &[]),
             expected("/explicit")
         );
+        let mut admitted = expected("/inherited");
+        admitted.push(("PATH_EXTRA".into(), "sentinel".into()));
+        assert_eq!(child_environment(host, None, &["PATH_EXTRA"]), admitted);
     }
 }

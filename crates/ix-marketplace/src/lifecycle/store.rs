@@ -14,12 +14,14 @@ use tempfile::NamedTempFile;
 use super::artifact::{ArtifactLimits, Stage, hash_key, mismatch, seal_tree, sync_dir};
 use super::model::{
     Activation, CommitPhase, FailurePoint, GenerationId, LifecycleCode, LifecycleControl,
-    LifecycleError, Publication, Receipt, ReceiptId, Result, invalid, storage,
+    LifecycleError, Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
 };
 use crate::{ArtifactDigest, InstallScope};
 
 const FORMAT: u8 = 1;
 const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
+const ROOT_LOCK: &str = "root.lock";
+const PUBLICATION_LOCK: &str = "publication.lock";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +100,47 @@ pub(super) fn lifecycle_directory(state_root: &Path) -> PathBuf {
     state_root.join("module-lifecycle").join("v1")
 }
 
+/// Holds the guard that every publication and authority change under `root` needs.
+pub(super) fn root_guard(root: &Path) -> Result<File> {
+    exclusive(&root.join(ROOT_LOCK))
+}
+
+/// Runs `change` while no scope under `root` publishes or starts an operation.
+pub(super) fn quiesced<T>(root: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _root = root_guard(root)?;
+    let mut gates = Vec::new();
+    for scope in children(&root.join("scopes"))? {
+        let gate = scope.join(PUBLICATION_LOCK);
+        if gate.try_exists().map_err(|_| storage())? {
+            gates.push(exclusive(&gate)?);
+        }
+    }
+    let result = change()?;
+    drop(gates);
+    Ok(result)
+}
+
+/// Highest trust authorization that any retained generation under `root` references.
+pub(super) fn highest_trust(root: &Path) -> Result<TrustId> {
+    let mut highest = TrustId(0);
+    for scope in children(&root.join("scopes"))? {
+        for path in children(&scope.join("generations"))? {
+            // Other names are temporary files that no reference selects.
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let snapshot: Snapshot = read(&path)?.ok_or_else(invalid)?;
+            let installed = snapshot.receipts.iter().map(|item| item.verification);
+            let activated = snapshot
+                .active
+                .iter()
+                .flat_map(|item| item.trust.iter().map(|(_, trust)| *trust));
+            highest = installed.chain(activated).fold(highest, Ord::max);
+        }
+    }
+    Ok(highest)
+}
+
 impl Store {
     pub(super) fn new(scope: InstallScope) -> Result<Self> {
         Self::new_at(lifecycle_directory(scope.state_root()), scope)
@@ -168,7 +211,7 @@ impl Store {
     }
 
     pub(super) fn root_guard(&self) -> Result<File> {
-        exclusive(&self.root.join("root.lock"))
+        root_guard(&self.root)
     }
 
     pub(super) fn writer(&self) -> Result<File> {
@@ -177,7 +220,7 @@ impl Store {
 
     pub(super) fn read_guard(&self) -> Result<Option<File>> {
         self.checked_root()?;
-        let path = self.directory.join("publication.lock");
+        let path = self.directory.join(PUBLICATION_LOCK);
         match open_read(&path) {
             Ok(lock) => {
                 lock.lock_shared().map_err(|_| storage())?;
@@ -198,7 +241,7 @@ impl Store {
     }
 
     fn publication_guard(&self) -> Result<File> {
-        exclusive(&self.directory.join("publication.lock"))
+        exclusive(&self.directory.join(PUBLICATION_LOCK))
     }
 
     fn check_enrollment(&self) -> Result<bool> {
@@ -743,6 +786,29 @@ pub(super) fn open_read(path: &Path) -> io::Result<File> {
 #[cfg(not(unix))]
 pub(super) fn open_read(_path: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Whether `lock` is still the file that other processes open at `path`.
+#[cfg(unix)]
+pub(super) fn is_current(lock: &File, path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = lock.metadata().map_err(|_| storage())?;
+    match path.symlink_metadata() {
+        Ok(current) => Ok((held.dev(), held.ino()) == (current.dev(), current.ino())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(storage()),
+    }
+}
+
+#[cfg(not(unix))]
+pub(super) fn is_current(_lock: &File, _path: &Path) -> Result<bool> {
+    Err(storage())
+}
+
+/// Creates a missing lock file and makes its directory entry durable.
+pub(super) fn create_lock(path: &Path) -> Result<()> {
+    open_lock(path)?.sync_all().map_err(|_| storage())?;
+    sync_dir(path.parent().ok_or_else(storage)?)
 }
 
 fn open_lock(path: &Path) -> Result<File> {

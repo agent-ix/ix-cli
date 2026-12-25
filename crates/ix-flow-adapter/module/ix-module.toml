@@ -1,0 +1,15 @@
+manifest_version = 1
+id = "agent-ix/flow"
+version = "0.1.0"
+
+[compatibility]
+host = ">=0.1.0"
+platforms = ["linux/x86_64", "linux/aarch64", "macos/x86_64", "macos/aarch64"]
+
+[[commands]]
+root = "flow"
+
+[[commands.routes]]
+path = []
+help = "Run Agent IX workflows with the installed ix-flow"
+executable = { entrypoint = "bin/ix-flow-adapter", mode = "passthrough" }

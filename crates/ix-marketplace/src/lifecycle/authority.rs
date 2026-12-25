@@ -4,7 +4,9 @@
 //! Durable operator trust decisions and operation grants.
 //!
 //! A lease holds the shared lock on `authority.lock`. Every change takes it
-//! exclusively before any other lifecycle lock.
+//! exclusively before any other lifecycle lock, then holds the root publication
+//! guard until its write is durable. A lease whose lock file was lost authorizes
+//! nothing, and [`AuthorityStore::repair`] restores the file.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -17,10 +19,11 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{
     ActivationId, ArtifactOrigin, ArtifactRequest, Authority, AuthorityRead, ContributionBinding,
-    LifecycleCode, LifecycleError, ReceiptId, Result, TrustId, invalid, storage,
+    LifecycleCause, LifecycleCode, LifecycleError, ReceiptId, Result, TrustId, invalid, storage,
 };
 use super::store::{
-    ensure_dir, exclusive, lifecycle_directory, open_read, owner_only, read, write,
+    create_lock, ensure_dir, highest_trust, is_current, lifecycle_directory, open_read, owner_only,
+    quiesced, read, root_guard, write,
 };
 use crate::execution::OperationGrant;
 use crate::{
@@ -31,7 +34,11 @@ use crate::{
 const FORMAT: u8 = 1;
 const MAX_AUDIENCE_BYTES: usize = 2_048;
 
-/// Operator-issued grant serial. A removed serial is never issued again.
+/// Operator-issued grant serial.
+///
+/// A removed serial is not issued again while the authority record exists. A
+/// grant also names its exact activation, so a serial issued again after the
+/// record was lost restores no earlier grant.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct GrantId(pub u64);
@@ -238,38 +245,98 @@ impl AuthorityStore {
     ///
     /// The first change creates the lock before the record. An absent record
     /// authorizes nothing and needs no lock, and a record without a lock is damaged.
-    #[implements("FR-130-AC-5", "FR-130-AC-6")]
+    #[implements("FR-130-AC-5", "FR-130-AC-6", "FR-130-AC-7")]
     fn lease(&self) -> Result<AuthorityLease> {
         if !exists(&self.record())? {
             return Ok(AuthorityLease {
                 record: AuthorityRecord::empty(&self.root),
-                _guard: None,
+                lock: None,
             });
         }
-        let guard = open_read(&self.lock()).map_err(|error| match error.kind() {
-            ErrorKind::NotFound | ErrorKind::InvalidData => invalid(),
-            _ => storage(),
-        })?;
+        let guard = self.open_lock()?;
         guard.lock_shared().map_err(|_| storage())?;
         Ok(AuthorityLease {
             record: self.load()?,
-            _guard: Some(guard),
+            lock: Some((guard, self.lock())),
         })
     }
 
-    #[implements("FR-130-AC-5", "FR-130-AC-6")]
+    /// Creates the lock if it is still missing, and returns whether it was.
+    ///
+    /// A new lock does not exclude a lease or a change that holds a lost one, so
+    /// none may be about to start an operation or to write when it appears.
+    #[implements("FR-130-AC-8")]
+    fn create_lock(&self) -> Result<bool> {
+        quiesced(&self.directory, || {
+            let missing = !exists(&self.lock())?;
+            if missing {
+                create_lock(&self.lock())?;
+            }
+            Ok(missing)
+        })
+    }
+
+    /// Opens the lock that must exist beside a record.
+    fn open_lock(&self) -> Result<File> {
+        open_read(&self.lock()).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => lock_missing(),
+            ErrorKind::InvalidData => invalid(),
+            _ => storage(),
+        })
+    }
+
+    #[implements(
+        "FR-130-AC-5",
+        "FR-130-AC-6",
+        "FR-130-AC-7",
+        "FR-130-AC-8",
+        "FR-130-AC-9"
+    )]
     fn change<T>(&self, edit: impl FnOnce(&mut AuthorityRecord) -> Result<T>) -> Result<T> {
         ensure_dir(&self.directory)?;
-        // A new lock would not exclude a lease that still holds the missing one.
-        if exists(&self.record())? && !exists(&self.lock())? {
-            return Err(invalid());
+        if !exists(&self.record())? && !exists(&self.lock())? {
+            self.create_lock()?;
         }
-        let _guard = exclusive(&self.lock())?;
+        let guard = self.open_lock()?;
+        guard.lock().map_err(|_| storage())?;
+        // A new lock file appears only under the root guard. Until the write is
+        // durable, no lease can therefore read the previous record under one.
+        let _root = root_guard(&self.directory)?;
+        if !is_current(&guard, &self.lock())? {
+            return Err(lock_missing());
+        }
         let mut record = self.load()?;
+        if !exists(&self.record())? {
+            // A lost record forgot its serial, but retained activations still name its IDs.
+            record.serial = highest_trust(&self.directory)?.0;
+        }
         let result = edit(&mut record)?;
         record.validate(&self.root)?;
         write(&self.record(), &record)?;
         Ok(result)
+    }
+
+    /// Restores the lock file of a valid record and returns whether it was missing.
+    ///
+    /// Waits for every publication, operation start and authority change in
+    /// progress. A lease from before the loss authorizes nothing afterwards.
+    ///
+    /// # Errors
+    /// Returns a typed failure without creating a lock if the record is invalid,
+    /// or if the record or an existing lock cannot be read.
+    #[implements("FR-130-AC-7", "FR-130-AC-8")]
+    pub fn repair(&self) -> Result<bool> {
+        if !exists(&self.record())? {
+            return Ok(false);
+        }
+        self.load()?;
+        match self.open_lock() {
+            Ok(_) => Ok(false),
+            Err(error) if error.cause() == Some(LifecycleCause::AuthorityLockMissing) => {
+                self.create_lock()
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Returns every recorded decision.
@@ -375,7 +442,21 @@ fn exists(path: &Path) -> Result<bool> {
 
 struct AuthorityLease {
     record: AuthorityRecord,
-    _guard: Option<File>,
+    /// The held lock and its path, or `None` without a record.
+    lock: Option<(File, PathBuf)>,
+}
+
+impl AuthorityLease {
+    /// Refuses a lease whose lock no longer excludes a change.
+    ///
+    /// The caller holds a scope gate, which repair of the lock waits for.
+    #[implements("FR-130-AC-8")]
+    fn confirm(&self) -> Result<()> {
+        match &self.lock {
+            Some((guard, path)) if !is_current(guard, path)? => Err(lock_missing()),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Authority for AuthorityStore {
@@ -386,6 +467,7 @@ impl Authority for AuthorityStore {
 
 impl AuthorityRead for AuthorityLease {
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId> {
+        self.confirm()?;
         if request.scope.state_root() != self.record.root {
             return Err(untrusted());
         }
@@ -399,6 +481,7 @@ impl AuthorityRead for AuthorityLease {
         command: &[String],
         operation: &Operation,
     ) -> Result<OperationGrant> {
+        self.confirm()?;
         self.record
             .grants
             .iter()
@@ -427,6 +510,14 @@ impl AuthorityRead for AuthorityLease {
     }
 }
 
+fn lock_missing() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::StateInvalid,
+        "The lock file of the module authority record is missing.",
+    )
+    .with_cause(LifecycleCause::AuthorityLockMissing)
+}
+
 fn untrusted() -> LifecycleError {
     LifecycleError::new(
         LifecycleCode::TrustDenied,
@@ -440,4 +531,91 @@ pub(super) fn ungranted() -> LifecycleError {
         LifecycleCode::CapabilityDenied,
         "The operation has no matching grant.",
     )
+}
+
+#[cfg(all(test, unix))]
+#[expect(clippy::unwrap_used, reason = "test failures need the source error")]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use ix_trace_rs::trace;
+    use serde_json::json;
+
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    fn artifact(name: &str) -> ArtifactIdentity {
+        serde_json::from_value(json!({
+            "source": "fixture", "module": format!("fixture/{name}"), "version": "1.0.0",
+            "platform": "linux/x86_64", "digest": format!("sha256:{}", "a".repeat(64)),
+        }))
+        .unwrap()
+    }
+
+    #[trace("FR-130-AC-5", "FR-130-AC-8")]
+    #[test]
+    fn repair_and_later_changes_wait_for_a_change_that_loses_its_lock() {
+        let temporary = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(temporary.path()).unwrap();
+        let store = AuthorityStore::new(&scope);
+        let tool = artifact("tool");
+        let request = ArtifactRequest {
+            scope: &scope,
+            identity: &tool,
+            origin: &ArtifactOrigin::Catalog,
+        };
+        let refused = || {
+            let lease = store.read().unwrap();
+            lease.authorization(request).unwrap_err().code()
+        };
+        let selection = Revocation::Publisher(PublisherId::try_new("fixture").unwrap());
+        let unrelated = |record: &mut AuthorityRecord| {
+            let id = TrustId(record.issue()?);
+            record.trust.push(TrustDecision {
+                id,
+                project: Some(temporary.path().join("project")),
+                artifact: artifact("other"),
+                origin: ArtifactOrigin::Catalog,
+            });
+            Ok(id)
+        };
+
+        // The interrupted change is the revocation, then one that precedes it.
+        for revokes in [true, false] {
+            store.trust(&[request]).unwrap();
+            thread::scope(|threads| {
+                let (done, result) = mpsc::channel();
+                store
+                    .change(|record| {
+                        fs::remove_file(store.lock()).unwrap();
+                        let (store, selection) = (&store, &selection);
+                        threads.spawn(move || {
+                            let restored = store.repair();
+                            done.send(()).unwrap();
+                            assert!(restored.unwrap());
+                            if !revokes {
+                                assert_ne!(store.revoke(selection).unwrap().trust, []);
+                            }
+                        });
+                        let waiting = result.recv_timeout(Duration::from_millis(200));
+                        assert_eq!(waiting, Err(mpsc::RecvTimeoutError::Timeout));
+                        assert!(!store.lock().exists());
+                        if revokes {
+                            record.trust.clear();
+                        } else {
+                            unrelated(record)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                result.recv_timeout(LIMIT).unwrap();
+            });
+            assert_eq!(refused(), LifecycleCode::TrustDenied, "{revokes}");
+            assert!(store.listing().unwrap().trust.is_empty(), "{revokes}");
+        }
+    }
 }

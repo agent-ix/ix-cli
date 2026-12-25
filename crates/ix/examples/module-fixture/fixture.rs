@@ -30,7 +30,10 @@ const ABANDONED: Duration = Duration::from_secs(20);
 
 pub(crate) fn run() -> ExitCode {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
-    let result = if args.is_empty() {
+    let program = env::args_os().next().unwrap_or_default();
+    let result = if Path::new(&program).ends_with("xdg-open") {
+        browse(&args)
+    } else if args.is_empty() {
         structured()
     } else {
         passthrough(&args)
@@ -63,6 +66,7 @@ fn passthrough(args: &[std::ffi::OsString]) -> Result<ExitCode> {
             wait_until(|| received.load(Ordering::SeqCst));
             Ok(ExitCode::from(7))
         }
+        Some("relay") => relay(),
         Some("count-signals") => count_signals(path()?),
         Some("ignore-signal") => {
             let _received = ignore_termination()?;
@@ -72,6 +76,26 @@ fn passthrough(args: &[std::ffi::OsString]) -> Result<ExitCode> {
         }
         _ => record(args),
     }
+}
+
+/// Record the opened page in the home directory, then fail as a broken browser does.
+fn browse(args: &[std::ffi::OsString]) -> Result<ExitCode> {
+    let home = env::var_os("HOME").ok_or("a home directory is required")?;
+    let page = args.first().ok_or("a page is required")?;
+    let mut opened = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(Path::new(&home).join("opened"))?;
+    writeln!(opened, "{}", page.display())?;
+    Ok(ExitCode::from(3))
+}
+
+/// Write the working directory and then standard input to standard output.
+fn relay() -> Result<ExitCode> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", env::current_dir()?.display())?;
+    io::copy(&mut io::stdin().lock(), &mut stdout)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Report this process's group, then count interrupts until termination.

@@ -1,0 +1,57 @@
+manifest_version = 1
+id = "agent-ix/auth"
+version = "0.1.0"
+
+[compatibility]
+host = ">=0.1.0"
+platforms = ["linux/x86_64", "linux/aarch64", "macos/x86_64", "macos/aarch64"]
+
+[[commands]]
+root = "login"
+
+[[commands.routes]]
+path = []
+help = "Log in to a service host"
+executable = { entrypoint = "bin/ix-auth-login", mode = "passthrough" }
+
+[[commands.routes.arguments]]
+name = "host"
+kind = "positional"
+help = "Service host, with an optional port and scheme"
+required = true
+
+[[commands.routes.arguments]]
+name = "no-browser"
+kind = "flag"
+help = "Show the approval page without starting a browser"
+
+[[commands.routes.arguments]]
+name = "insecure"
+kind = "flag"
+help = "Allow an `http://` host outside dev.ix"
+
+[[commands]]
+root = "logout"
+
+[[commands.routes]]
+path = []
+help = "Remove stored login sessions"
+executable = { entrypoint = "bin/ix-auth-logout", mode = "passthrough" }
+
+[[commands.routes.arguments]]
+name = "host"
+kind = "option"
+help = "Remove only the session of this host"
+
+[[commands]]
+root = "whoami"
+
+[[commands.routes]]
+path = []
+help = "Show stored login sessions"
+executable = { entrypoint = "bin/ix-auth-whoami", mode = "passthrough" }
+
+[[commands.routes.arguments]]
+name = "host"
+kind = "option"
+help = "Show only the session of this host"

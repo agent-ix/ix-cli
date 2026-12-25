@@ -28,6 +28,7 @@ use crate::deployment::{LocalOperation, Process, local_operations};
 use crate::diagnostics::HostError;
 use crate::marketplace;
 use crate::modules::{self, ModuleError, ModuleInvocation, ModuleSelection};
+use crate::optional::OptionalRoute;
 use crate::routes::{self, ALIASES};
 
 pub(crate) struct InvocationOutput<'a, 'writer, W: Write, E: Write> {
@@ -176,42 +177,6 @@ impl Providers for BaseDistribution<'_> {
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) {
         crate::update::automatic(args, output);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OptionalRoute {
-    Login,
-    Logout,
-    Whoami,
-    Flow,
-}
-
-impl OptionalRoute {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "login" => Some(Self::Login),
-            "logout" => Some(Self::Logout),
-            "whoami" => Some(Self::Whoami),
-            "flow" => Some(Self::Flow),
-            _ => None,
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Login => "login",
-            Self::Logout => "logout",
-            Self::Whoami => "whoami",
-            Self::Flow => "flow",
-        }
-    }
-
-    fn activation(self) -> &'static str {
-        match self {
-            Self::Login | Self::Logout | Self::Whoami => "Enable the IX service login provider.",
-            Self::Flow => "Install and enable the ix-flow provider.",
-        }
     }
 }
 

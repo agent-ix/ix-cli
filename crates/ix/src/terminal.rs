@@ -7,12 +7,13 @@
 #[path = "terminal_tests.rs"]
 mod tests;
 
-use std::env;
 use std::io::{self, IsTerminal as _, Write};
 
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
-use ix_ui::{Capabilities, Renderer, TerminalSession, Theme};
+#[cfg(test)]
+use ix_ui::{Capabilities, Theme};
+use ix_ui::{Renderer, TerminalSession};
 
 pub(crate) struct Terminal {
     pub(crate) stdout: Renderer,
@@ -23,24 +24,9 @@ pub(crate) struct Terminal {
 impl Terminal {
     #[implements("FR-048-AC-12", "FR-051-AC-4")]
     pub(crate) fn process(stdout: &io::Stdout, stderr: &io::Stderr) -> Self {
-        let theme = match env::var("IX_THEME").as_deref() {
-            Ok("light") => Theme::Light,
-            Ok("dark") => Theme::Dark,
-            _ => Theme::Auto,
-        };
-        let controls = env::var_os("TERM").is_none_or(|term| term != "dumb");
-        let no_color = env::var_os("NO_COLOR").is_some();
         Self {
-            stdout: Renderer::new(
-                Capabilities::stdout(stdout, controls, no_color),
-                theme,
-                None,
-            ),
-            stderr: Renderer::new(
-                Capabilities::stderr(stderr, controls, no_color),
-                theme,
-                None,
-            ),
+            stdout: Renderer::process_stdout(stdout),
+            stderr: Renderer::process_stderr(stderr),
             stdin_is_tty: io::stdin().is_terminal(),
         }
     }

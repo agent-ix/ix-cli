@@ -53,7 +53,7 @@ impl ErrorCode {
             Self::InvalidInvocation => "invalid_invocation",
             Self::ProviderUnavailable => "provider_unavailable",
             Self::OutputFailed => "output_failed",
-            Self::Configuration(reason) => configuration_kind(reason),
+            Self::Configuration(reason) => reason.diagnostic_kind(),
             Self::Cluster(reason) => cluster_kind(reason),
             Self::Deployment(reason) => reason.as_str(),
             Self::Discovery(reason) => reason.as_str(),
@@ -262,11 +262,16 @@ impl HostError {
                         )
                     },
                 );
-                let remedy = matches!(
-                    error.code(),
-                    LifecycleCode::PublicationUncertain | LifecycleCode::RetirementUnconfirmed
-                )
-                .then_some("Run ix modules repair for the affected scope.");
+                let remedy = match (error.code(), error.cause()) {
+                    (_, Some(LifecycleCause::AuthorityLockMissing)) => {
+                        Some("Run ix modules repair to restore the lock.")
+                    }
+                    (
+                        LifecycleCode::PublicationUncertain | LifecycleCode::RetirementUnconfirmed,
+                        _,
+                    ) => Some("Run ix modules repair for the affected scope."),
+                    _ => None,
+                };
                 return write(Record::error(error.code().as_str(), &message).with_fields(
                     DiagnosticFields {
                         subject: Some("modules"),
@@ -361,24 +366,6 @@ const fn secrets_outcome(reason: SecretsErrorCode) -> Outcome {
     }
 }
 
-const fn configuration_kind(reason: ConfigErrorCode) -> &'static str {
-    match reason {
-        ConfigErrorCode::RootUnavailable => "config_unavailable",
-        ConfigErrorCode::UnknownNamespace => "config_namespace_unknown",
-        ConfigErrorCode::InvalidDeclaration => "config_internal",
-        ConfigErrorCode::InvalidYaml
-        | ConfigErrorCode::InvalidField
-        | ConfigErrorCode::UnsafePermissions
-        | ConfigErrorCode::UnsafeFile
-        | ConfigErrorCode::FileTooLarge => "config_invalid",
-        ConfigErrorCode::Io => "config_io",
-        ConfigErrorCode::DiscoveryFailed => "config_discovery_failed",
-        ConfigErrorCode::LockTimeout => "config_locked",
-        ConfigErrorCode::EditorFailed => "config_editor_failed",
-        ConfigErrorCode::EditConflict => "config_conflict",
-    }
-}
-
 const fn configuration_outcome(reason: ConfigErrorCode) -> Outcome {
     match reason {
         ConfigErrorCode::UnknownNamespace
@@ -411,7 +398,7 @@ pub(crate) fn configuration_record<'a>(
         ConfigErrorCode::UnsafePermissions => Some("Restrict file access to the owner."),
         _ => None,
     };
-    Record::error(configuration_kind(reason), message).with_fields(DiagnosticFields {
+    Record::error(reason.diagnostic_kind(), message).with_fields(DiagnosticFields {
         subject: Some(subject),
         reason: Some(reason.as_str()),
         remedy,
