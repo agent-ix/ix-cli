@@ -89,6 +89,11 @@ pub struct Context {
 }
 
 impl Context {
+    /// Whether both contexts reach one API with the same trust and principal.
+    pub(crate) fn same_authority(&self, other: &Self) -> bool {
+        self.endpoint == other.endpoint && self.ca_data == other.ca_data && self.user == other.user
+    }
+
     /// Path of the owner-only client configuration.
     #[must_use]
     pub fn kubeconfig(&self) -> &Path {
@@ -125,14 +130,6 @@ impl Context {
     /// Refuses contexts that depend on a credential subprocess.
     pub fn require_inline_auth(&self) -> Result<(), Error> {
         crate::readiness::verify_auth(&self.user)
-    }
-
-    /// Verify the candidate operator credential against this API and CA.
-    ///
-    /// # Errors
-    /// Refuses an unavailable review or a principal other than the operator account.
-    pub fn verify_operator(&self, token: &str, timeout: Duration) -> Result<(), Error> {
-        crate::readiness::verify_operator(self, token, timeout)
     }
 }
 
@@ -199,9 +196,20 @@ impl DeploymentContext {
     }
 }
 
+/// Cluster exclusion that one deployment guard keeps.
+enum Exclusion<'a> {
+    Acquired {
+        _lease: File,
+    },
+    /// Lent by an operation that holds the exclusion for longer than the guard.
+    Lent {
+        _lease: &'a File,
+    },
+}
+
 /// Exclusive native mutation scope for a verified deployment instance.
 pub struct DeploymentGuard<'a> {
-    _lease: File,
+    _exclusion: Exclusion<'a>,
     context: &'a DeploymentContext,
 }
 
@@ -488,19 +496,36 @@ impl<E: Executor> Cluster<'_, E> {
         bound: &'a DeploymentContext,
     ) -> Result<DeploymentGuard<'a>, Error> {
         let lease = self.lease()?;
+        self.reverify(bound)?;
+        Ok(DeploymentGuard {
+            _exclusion: Exclusion::Acquired { _lease: lease },
+            context: bound,
+        })
+    }
+
+    /// Reverify the deployment instance under a lease that this cluster operation holds.
+    #[implements("FR-109-AC-1", "FR-109-AC-2")]
+    pub(crate) fn lend_guard<'a>(
+        &self,
+        lease: &'a File,
+        bound: &'a DeploymentContext,
+    ) -> Result<DeploymentGuard<'a>, Error> {
+        self.reverify(bound)?;
+        Ok(DeploymentGuard {
+            _exclusion: Exclusion::Lent { _lease: lease },
+            context: bound,
+        })
+    }
+
+    fn reverify(&self, bound: &DeploymentContext) -> Result<(), Error> {
         let current = self.deployment_context()?;
         if current.identity != bound.identity
             || !current.instance.same_members(&bound.instance)
-            || current.context.endpoint != bound.context.endpoint
-            || current.context.ca_data != bound.context.ca_data
-            || current.context.user != bound.context.user
+            || !current.context.same_authority(&bound.context)
         {
             return Err(changed());
         }
-        Ok(DeploymentGuard {
-            _lease: lease,
-            context: bound,
-        })
+        Ok(())
     }
 
     fn daemon(&self) -> Result<String, Error> {
@@ -598,6 +623,7 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Kubectl => "Kubernetes request",
                 Program::Helm => "Helm request",
                 Program::Make => "source build",
+                Program::Browser => "browser vault",
             },
         )
     }
@@ -944,6 +970,7 @@ impl<E: Executor> Cluster<'_, E> {
     pub(crate) fn wait_api(&self, context: &Context) -> Result<bool, Error> {
         crate::readiness::verify_auth(&context.user)?;
         let deadline = self.executor.now() + API_LIMIT;
+        let mut forbidden = false;
         while let Some(remaining) = time_left(self.executor, deadline) {
             let tick = self.executor.now();
             if self
@@ -954,15 +981,18 @@ impl<E: Executor> Cluster<'_, E> {
                 let Some(remaining) = time_left(self.executor, deadline) else {
                     break;
                 };
-                if self
+                let readiness = self
                     .executor
-                    .api_readiness(context, remaining.min(API_INTERVAL))?
-                    == ApiReadiness::Ready
-                {
+                    .api_readiness(context, remaining.min(API_INTERVAL))?;
+                if readiness == ApiReadiness::Ready {
                     return Ok(true);
                 }
+                forbidden = readiness == ApiReadiness::Forbidden;
             }
             nap(self.executor, deadline.min(tick + API_INTERVAL))?;
+        }
+        if forbidden {
+            return Err(crate::readiness::denied());
         }
         Ok(false)
     }
@@ -1100,7 +1130,7 @@ fn observation_unavailable(error: &Error) -> bool {
     matches!(error.code(), ErrorCode::Provider | ErrorCode::Timeout)
 }
 
-fn changed() -> Error {
+pub(crate) fn changed() -> Error {
     Error::new(
         ErrorCode::Target,
         "Selected cluster membership or provider identity changed. Retry after checking the target.",

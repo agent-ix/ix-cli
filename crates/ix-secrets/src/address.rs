@@ -56,6 +56,9 @@ pub(crate) fn valid_component(input: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+const MODULE_PREFIX: &str = "mod-";
+const MAX_MODULE_NAMESPACE: usize = 64;
+
 /// A catalog storage address derived from an already authorized source tuple.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CatalogAddress(Box<str>);
@@ -79,26 +82,95 @@ impl CatalogAddress {
         if !user_root.is_absolute() || [source, publisher, endpoint, reference].contains(&"") {
             return Err(SecretsErrorCode::IdInvalid.into());
         }
-        let mut hash = Sha256::new();
-        hash.update(b"ix-private-catalog-credential-v1\0");
         let root_bytes = root_bytes(user_root);
-        for component in [
-            root_bytes.as_ref(),
-            source.as_bytes(),
-            publisher.as_bytes(),
-            endpoint.as_bytes(),
-            reference.as_bytes(),
-        ] {
-            let len = u64::try_from(component.len()).map_err(|_| SecretsErrorCode::IdInvalid)?;
-            hash.update(len.to_be_bytes());
-            hash.update(component);
-        }
-        Ok(Self(format!("c-{}", hex::encode(hash.finalize())).into()))
+        let key = digest(
+            b"ix-private-catalog-credential-v1\0",
+            &[
+                root_bytes.as_ref(),
+                source.as_bytes(),
+                publisher.as_bytes(),
+                endpoint.as_bytes(),
+                reference.as_bytes(),
+            ],
+        )?;
+        Ok(Self(format!("c-{key}").into()))
     }
 
     pub(crate) fn key(&self) -> &str {
         &self.0
     }
+}
+
+/// An installed module's credential in the store of one installation scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModuleAddress {
+    namespace: Box<str>,
+    key: Box<str>,
+}
+
+impl ModuleAddress {
+    /// Returns whether the ID belongs to a module storage namespace.
+    #[must_use]
+    pub fn is_module_id(id: &LegacyId) -> bool {
+        let (namespace, _) = id.parts();
+        namespace.starts_with(MODULE_PREFIX) && namespace.len() <= MAX_MODULE_NAMESPACE
+    }
+
+    /// Derives the address of a module secret for the user scope or one project.
+    ///
+    /// The caller supplies its admitted canonical root and scope. This method only
+    /// addresses storage.
+    ///
+    /// # Errors
+    /// Returns [`SecretsErrorCode::IdInvalid`] unless the ID is a module ID and
+    /// each supplied path is absolute.
+    #[implements("FR-182-AC-1")]
+    pub fn for_scope(
+        user_root: &Path,
+        project: Option<&Path>,
+        id: &LegacyId,
+    ) -> Result<Self, SecretsError> {
+        if !Self::is_module_id(id)
+            || !user_root.is_absolute()
+            || project.is_some_and(|path| !path.is_absolute())
+        {
+            return Err(SecretsErrorCode::IdInvalid.into());
+        }
+        let user = root_bytes(user_root);
+        let project_bytes = project.map(root_bytes);
+        let (scope, directory): (&[u8], &[u8]) = match &project_bytes {
+            Some(path) => (b"project", path.as_ref()),
+            None => (b"user", b""),
+        };
+        let key = digest(
+            b"ix-module-secret-v1\0",
+            &[user.as_ref(), scope, directory, id.as_str().as_bytes()],
+        )?;
+        Ok(Self {
+            namespace: id.parts().0.into(),
+            key: format!("m-{key}").into(),
+        })
+    }
+
+    pub(crate) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+/// Hashes length-delimited components under one domain.
+fn digest(domain: &[u8], components: &[&[u8]]) -> Result<String, SecretsError> {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    for component in components {
+        let len = u64::try_from(component.len()).map_err(|_| SecretsErrorCode::IdInvalid)?;
+        hash.update(len.to_be_bytes());
+        hash.update(component);
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 fn root_bytes(path: &Path) -> Cow<'_, [u8]> {
@@ -132,6 +204,8 @@ pub enum CredentialAddress {
     Legacy(LegacyId),
     /// An exact private catalog registration's separate address.
     Catalog(CatalogAddress),
+    /// An installed module's secret in the store of one installation scope.
+    Module(ModuleAddress),
 }
 
 impl CredentialAddress {
@@ -139,6 +213,7 @@ impl CredentialAddress {
         match self {
             Self::Legacy(id) => ("ix-cli", id.as_str()),
             Self::Catalog(key) => ("ix-cli.catalog", key.key()),
+            Self::Module(module) => ("ix-cli.module", module.key()),
         }
     }
 }
@@ -170,6 +245,15 @@ impl Declaration {
     pub fn catalog(address: CatalogAddress) -> Self {
         Self {
             address: CredentialAddress::Catalog(address),
+            environment: None,
+        }
+    }
+
+    /// Declares a module secret with no ambient environment binding.
+    #[must_use]
+    pub fn module(address: ModuleAddress) -> Self {
+        Self {
+            address: CredentialAddress::Module(address),
             environment: None,
         }
     }

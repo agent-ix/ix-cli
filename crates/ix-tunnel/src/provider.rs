@@ -197,6 +197,46 @@ impl<'a, E: Executor> Provider<'a, E> {
         }
     }
 
+    /// Require that upgrading to the package with the installed values changes no object.
+    ///
+    /// A chart name and version do not tell a published chart from a source build of it.
+    #[implements("FR-183-AC-4")]
+    pub(crate) fn prove_origin(
+        &self,
+        release: &InstalledRelease,
+        chart: &Path,
+    ) -> Result<(), Error> {
+        #[derive(Deserialize)]
+        struct Rendered {
+            manifest: String,
+        }
+
+        let mut command = args(["upgrade", release.name.as_str()]);
+        command.push(chart.into());
+        command.extend(["--namespace", release.namespace.as_str()].map(Into::into));
+        command.extend(["--reuse-values", "--dry-run=server", "--output", "json"].map(Into::into));
+        let rendered = decode::<Rendered>(&self.read_helm(command)?)?;
+        let rendered = Zeroizing::new(rendered.manifest);
+        let mut command = args(["get", "manifest", release.name.as_str(), "--revision"]);
+        command.push(release.revision.to_string().into());
+        command.extend(["--namespace", release.namespace.as_str()].map(Into::into));
+        let installed = self.read_helm(command)?;
+        if text(&installed)?.trim() == rendered.trim() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::Unadmitted,
+                format!(
+                    "The release {} was not installed from the published chart {}, or its origin \
+                     cannot be proven, so IX does not change its routing. Deploy it from its \
+                     published chart with `ix local up` first.",
+                    release.name.as_str(),
+                    release.chart
+                ),
+            ))
+        }
+    }
+
     /// Computed values of one revision, which may hold application credentials.
     fn values(
         &self,
@@ -209,6 +249,23 @@ impl<'a, E: Executor> Provider<'a, E> {
         args.push(release.namespace.as_str().into());
         args.push(release.name.as_str().into());
         self.read_helm(args)
+    }
+
+    /// One computed value of the described revision, or `None` when it is absent or of another type.
+    pub(crate) fn value<T: DeserializeOwned>(
+        &self,
+        release: &InstalledRelease,
+        path: &str,
+    ) -> Result<Option<T>, Error> {
+        let values = self.values(release, release.revision)?;
+        let mut section: &RawValue = serde_json::from_slice(&values).map_err(|_| malformed())?;
+        for part in path.split('.') {
+            match field(section, part) {
+                Ok(Some(value)) => section = value,
+                _ => return Ok(None),
+            }
+        }
+        Ok(serde_json::from_str(section.get()).ok())
     }
 
     pub(crate) fn ingresses(&self) -> Result<Vec<Ingress>, Error> {

@@ -3,13 +3,13 @@
 
 //! Opt-in consent, observation and bounded CLI delivery (FR-087–FR-090).
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use unsupported as local;
 
 use std::path::{Component, PathBuf};
@@ -168,7 +168,7 @@ impl Telemetry<'_> {
         };
         let initial = match &authority {
             Authority::Inherited => Consent::Enabled,
-            Authority::File(root) if cfg!(target_os = "linux") => {
+            Authority::File(root) if cfg!(any(target_os = "linux", target_os = "macos")) => {
                 let path = root.clone();
                 discover_consent(move || local::file_opt_in(&path))
             }

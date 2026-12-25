@@ -3,6 +3,7 @@
 
 //! Chart catalog, registry credential and inventory routes (FR-091 and FR-162).
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
@@ -31,14 +32,41 @@ const UNCATEGORIZED: &str = "uncategorized";
 
 /// Registry token of one invocation, looked up only when an operation needs it.
 pub(super) struct RegistryTokens<'a, K, E> {
-    pub(super) session: &'a Session<K, E>,
+    session: &'a Session<K, E>,
     /// Compatible variables that rank below `IX_GHCR_TOKEN` and above the stored token.
-    pub(super) compatible: fn() -> Result<Option<SecretValue>, SecretsError>,
+    compatible: fn() -> Result<Option<SecretValue>, SecretsError>,
+    /// Token that this invocation fixed for all of its reads.
+    bound: OnceCell<SecretValue>,
 }
 
-impl<K: Keyring, E: Fn(&str) -> Option<OsString>> RegistryTokens<'_, K, E> {
-    #[implements("FR-162-AC-7")]
+impl<'a, K: Keyring, E: Fn(&str) -> Option<OsString>> RegistryTokens<'a, K, E> {
+    pub(super) const fn new(
+        session: &'a Session<K, E>,
+        compatible: fn() -> Result<Option<SecretValue>, SecretsError>,
+    ) -> Self {
+        Self {
+            session,
+            compatible,
+            bound: OnceCell::new(),
+        }
+    }
+
+    /// Credential session that stores a replacement token.
+    pub(super) const fn session(&self) -> &'a Session<K, E> {
+        self.session
+    }
+
+    /// Fix the token of this invocation. The first binding stays.
+    #[implements("FR-054-AC-6")]
+    pub(super) fn bind(&self, value: SecretValue) {
+        let _ = self.bound.set(value);
+    }
+
+    #[implements("FR-162-AC-7", "FR-054-AC-6")]
     pub(super) fn token(&self) -> Result<Option<SecretValue>, SecretsError> {
+        if let Some(value) = self.bound.get() {
+            return Ok(Some(value.clone()));
+        }
         let declaration = GHCR.declaration()?;
         let value = if self.session.environment_overrides(&declaration)? {
             None
@@ -82,6 +110,11 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> RegistryCredentialLookup
     }
 }
 
+/// The local store of verified chart packages below the selected IX root.
+pub(crate) fn chart_packages(roots: &ConfigRoots) -> ChartPackages {
+    ChartPackages::new(roots.cache().join("deployments").join("charts"))
+}
+
 /// Chart metadata and packages of the selected organization.
 pub(super) struct Catalog {
     organization: GhcrOrganization,
@@ -103,7 +136,7 @@ impl Catalog {
         Ok(Self {
             organization,
             cache: ChartCache::new(directory.join("metadata")),
-            packages: ChartPackages::new(directory.join("charts")),
+            packages: chart_packages(roots),
             now,
         })
     }
@@ -197,10 +230,7 @@ pub(super) fn discover(
     mode: DiscoveryMode,
 ) -> Result<ChartDiscovery, HostError> {
     let session = invocation_session(args)?;
-    let tokens = RegistryTokens {
-        session: &session,
-        compatible: legacy_ghcr_value,
-    };
+    let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
     let source = systems.charts(&tokens)?;
     let roots = crate::config::invocation_roots(args)?;
     Ok(Catalog::open(&roots)?.load(&source, mode)?)

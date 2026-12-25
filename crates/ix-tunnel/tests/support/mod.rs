@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ix_cluster::{
-    ApiConnection, ApiReadiness, Cluster, CommandRequest, CommandResult, Context, Environment,
-    Error, ErrorCode, Executor, Program, Target,
+    ApiConnection, ApiReadiness, Cluster, ClusterIdentity, CommandRequest, CommandResult, Context,
+    Environment, Error, ErrorCode, Executor, Program, Target,
 };
 use ix_secrets::SecretValue;
 use ix_tunnel::{
-    AdmittedChart, Authority, ChartOrigin, ConnectorChart, InstalledRelease, Route,
+    AdmittedChart, Authority, ChartOrigin, ConnectorChart, Hostname, InstalledRelease, Route,
     RoutingAdmission, SecretIdentity,
 };
 use serde_json::{Value, json};
@@ -75,13 +75,16 @@ impl Call {
     }
 
     fn is_write(&self) -> bool {
+        if self.args.iter().any(|arg| arg == "--dry-run=server") {
+            return false;
+        }
         let verb = self.args.first().map(String::as_str);
         match self.program {
             Program::Helm => matches!(verb, Some("upgrade" | "uninstall" | "install" | "rollback")),
             Program::Kubectl => !matches!(verb, Some("get" | "config")),
             Program::Docker => matches!(verb, Some("start" | "stop")),
             Program::Kind => !matches!(verb, Some("get")),
-            Program::Make => true,
+            Program::Make | Program::Browser => true,
         }
     }
 }
@@ -120,6 +123,18 @@ pub(crate) enum ChartRender {
     LiteralSecret,
     LiteralVariable,
     Refused,
+    /// No forwarding configuration at all.
+    Unconfigured,
+    /// Every host reaches the ingress.
+    CatchAll,
+    /// One more host than approved.
+    ExtraHost,
+    /// One host fewer than approved.
+    MissingHost,
+    /// The incoming `Host` is replaced.
+    HostRewrite,
+    /// Only one path of the host is forwarded.
+    PathRule,
 }
 
 /// Rollout progress of the connector Deployment.
@@ -149,6 +164,8 @@ pub(crate) struct Fixture {
     pub(crate) render: Cell<ChartRender>,
     pub(crate) rollout: Cell<RolloutState>,
     pub(crate) helm_fault: Cell<HelmFault>,
+    /// The releases hold other templates than the published charts of the same version.
+    pub(crate) built_from_source: Cell<bool>,
     pub(crate) read_faults: RefCell<BTreeMap<&'static str, ReadFault>>,
     /// Directory that becomes read-only once the next Helm write is applied.
     pub(crate) seal_after_helm: RefCell<Option<PathBuf>>,
@@ -160,6 +177,13 @@ pub(crate) struct Fixture {
     interrupted: Cell<bool>,
     started: Instant,
     paused: Cell<Duration>,
+}
+
+/// The rendered objects of an application release.
+fn manifest(built_from_source: bool) -> String {
+    format!(
+        "---\n# Source: ix-app/templates/service.yaml\nkind: Service\nlocal: {built_from_source}\n"
+    )
 }
 
 fn reply(code: i32, stdout: impl Into<Vec<u8>>) -> CommandResult {
@@ -361,6 +385,7 @@ impl Fixture {
             render: Cell::default(),
             rollout: Cell::default(),
             helm_fault: Cell::default(),
+            built_from_source: Cell::default(),
             read_faults: RefCell::default(),
             seal_after_helm: RefCell::default(),
             replace_secret_on_delete: Cell::new(false),
@@ -584,6 +609,23 @@ impl Fixture {
                 "--output",
                 "json",
             ] => self.history(namespace, name),
+            ["get", "manifest", _, "--revision", _, "--namespace", _] => {
+                reply(0, manifest(self.built_from_source.get()))
+            }
+            [
+                "upgrade",
+                _,
+                chart,
+                "--namespace",
+                _,
+                "--reuse-values",
+                "--dry-run=server",
+                "--output",
+                "json",
+            ] => {
+                assert!(Path::new(chart).is_absolute(), "unverified chart {chart}");
+                reply(0, json!({ "manifest": manifest(false) }).to_string())
+            }
             ["template", "cloudflared", ..] => self.render_connector(values),
             ["upgrade", "--install", "cloudflared", ..] => self.install_connector(values),
             [
@@ -712,7 +754,6 @@ impl Fixture {
         })];
         let mut deployment = connector_deployment(values);
         match self.render.get() {
-            ChartRender::SecretReference => {}
             ChartRender::LiteralSecret => documents.push(json!({
                 "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "cloudflared"},
             })),
@@ -722,10 +763,59 @@ impl Fixture {
                 }
             }
             ChartRender::Refused => return reply(1, ""),
+            _ => {}
+        }
+        if let Some(rules) = self.forwarding_rules(values) {
+            documents.push(json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "cloudflared-config"},
+                "data": {"config.yaml": json!({"no-autoupdate": true, "ingress": rules}).to_string()},
+            }));
         }
         documents.push(deployment);
         let text: Vec<_> = documents.iter().map(Value::to_string).collect();
         reply(0, text.join("\n---\n"))
+    }
+
+    /// Ingress rules of the rendered cloudflared configuration.
+    fn forwarding_rules(&self, values: Option<&Value>) -> Option<Vec<Value>> {
+        let service = "https://ingress.example.svc:443";
+        let mut rules: Vec<_> = strings(values.and_then(|values| values.pointer("/routing/hosts")))
+            .iter()
+            .map(|host| {
+                json!({
+                    "hostname": host, "service": service,
+                    "originRequest": {"noTLSVerify": true, "httpHostHeader": ""},
+                })
+            })
+            .collect();
+        let mut last = json!({ "service": "http_status:404" });
+        match self.render.get() {
+            ChartRender::Unconfigured => return None,
+            ChartRender::CatchAll => last = json!({ "service": service }),
+            ChartRender::ExtraHost => {
+                rules.push(json!({ "hostname": "extra.example.dev", "service": service }));
+            }
+            ChartRender::MissingHost => {
+                rules.pop();
+            }
+            ChartRender::HostRewrite => {
+                for rule in &mut rules {
+                    merge(
+                        rule,
+                        &json!({"originRequest": {"httpHostHeader": "a.example.dev"}}),
+                    );
+                }
+            }
+            ChartRender::PathRule => {
+                for rule in &mut rules {
+                    merge(rule, &json!({"path": "/docs"}));
+                }
+            }
+            _ => {}
+        }
+        rules.push(last);
+        Some(rules)
     }
 
     fn ingresses(&self) -> Vec<Value> {
@@ -959,8 +1049,8 @@ pub(crate) fn connector_deployment(values: Option<&Value>) -> Value {
                 "spec": {"containers": [{"name": "cloudflared", "env": [{
                     "name": "TUNNEL_TOKEN",
                     "valueFrom": {"secretKeyRef": {
-                        "name": value("/tunnel/secret/name"),
-                        "key": value("/tunnel/secret/key"),
+                        "name": value("/tunnelTokenSecret/name"),
+                        "key": value("/tunnelTokenSecret/key"),
                     }},
                 }]}]},
             },
@@ -1013,7 +1103,7 @@ impl Executor for Fixture {
             Program::Kind => self.kind(&parts),
             Program::Helm => self.helm(&parts, values.as_ref())?,
             Program::Kubectl => self.kubectl(&parts, &input),
-            Program::Make => None,
+            Program::Make | Program::Browser => None,
         };
         Ok(result.unwrap_or_else(|| panic!("unexpected provider call: {}", args.join(" "))))
     }
@@ -1054,6 +1144,8 @@ pub(crate) enum Fence {
 /// Admissions of a compatible provider with an adjustable routing profile.
 pub(crate) struct Profile {
     pub(crate) connector: RefCell<Result<ConnectorChart, ix_tunnel::Error>>,
+    /// Hosts that the connector forwards.
+    pub(crate) hosts: RefCell<Vec<Hostname>>,
     /// Umbrella entry by release name. Other releases are single services.
     pub(crate) entries: RefCell<BTreeMap<String, String>>,
     /// Admitted host suffixes, or `None` when the profile is unavailable.
@@ -1074,9 +1166,11 @@ impl Profile {
             connector: RefCell::new(Ok(ConnectorChart {
                 chart: CONNECTOR_CHART.to_owned(),
                 origin: ChartOrigin::Local(chart.to_owned()),
-                secret_name_value: "tunnel.secret.name".to_owned(),
-                secret_key_value: "tunnel.secret.key".to_owned(),
+                secret_name_value: "tunnelTokenSecret.name".to_owned(),
+                secret_key_value: "tunnelTokenSecret.key".to_owned(),
+                hosts_value: "routing.hosts".to_owned(),
             })),
+            hosts: RefCell::new(hosts(&["docs.example.dev"])),
             entries: RefCell::default(),
             suffixes: RefCell::new(Some(
                 suffixes.iter().map(|&suffix| suffix.to_owned()).collect(),
@@ -1096,6 +1190,13 @@ impl Profile {
     }
 }
 
+pub(crate) fn hosts(names: &[&str]) -> Vec<Hostname> {
+    names
+        .iter()
+        .map(|name| Hostname::try_new(name).unwrap_or_else(|error| panic!("{error}")))
+        .collect()
+}
+
 fn denied(message: &'static str) -> ix_tunnel::Error {
     ix_tunnel::Error::new(ix_tunnel::ErrorCode::Unadmitted, message)
 }
@@ -1103,6 +1204,13 @@ fn denied(message: &'static str) -> ix_tunnel::Error {
 impl Authority for Profile {
     fn connector_chart(&self) -> Result<ConnectorChart, ix_tunnel::Error> {
         self.connector.borrow().clone()
+    }
+
+    fn connector_hosts(
+        &self,
+        _cluster: &ClusterIdentity,
+    ) -> Result<Vec<Hostname>, ix_tunnel::Error> {
+        Ok(self.hosts.borrow().clone())
     }
 
     fn fetch_connector_chart(

@@ -148,7 +148,9 @@ impl MemoryKeyring {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match address {
             CredentialAddress::Legacy(id) => Ok(id.as_str().to_owned()),
-            CredentialAddress::Catalog(_) => Err(SecretsErrorCode::IdInvalid.into()),
+            CredentialAddress::Catalog(_) | CredentialAddress::Module(_) => {
+                Err(SecretsErrorCode::IdInvalid.into())
+            }
         }
     }
 

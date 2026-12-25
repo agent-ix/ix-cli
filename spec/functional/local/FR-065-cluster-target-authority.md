@@ -32,12 +32,16 @@ The local controller SHALL bind each cluster lifecycle invocation to one kind pr
 | State | Evidence |
 |---|---|
 | `Absent` | A successful kind inventory excludes the exact cluster name. |
-| `Starting` | The current operation is creating or resuming that target, or its bounded readiness wait is in progress. |
-| `Running` | All observed members are running and the selected API is reachable. |
-| `Stopped` | The provider lists members and all are stopped. |
-| `Degraded` | Known members have mixed or failed power observations, the bounded API wait failed, or this invocation observed an unsatisfied bootstrap prerequisite after the target was created or resumed. |
+| `Creating` | The current operation runs `init` for that target. |
+| `Starting` | The current operation starts members, or its bounded readiness wait is in progress. |
+| `Ready` | All observed members run, the selected API is ready, every node is ready and no pod is unhealthy. |
+| `Halting` | The current operation stops members. |
+| `Halted` | The provider lists members and all are stopped. |
+| `Deleting` | The current operation deletes that target. |
+| `Degraded` | Known members have mixed or failed power observations, the bounded API wait failed, a node or pod is not ready, or this invocation observed an unsatisfied bootstrap prerequisite after the target was created or resumed. |
+| `Unknown` | An observation is unavailable. The state keeps its typed error. |
 
-An unavailable observation is a typed error outside these states. A reachable but unhealthy workload can be reported by status separately from node power. Per-effect outcomes distinguish applied, already satisfied, failed, skipped and unknown completion. A canceled invocation may include both completed and unknown effects.
+[AD-004](../../assurance/AD-004-application-lifecycles.md) owns the transitions, and [FR-209](./FR-209-report-cluster-state.md) owns the report. An unavailable observation never establishes another state. The report keeps unhealthy workloads as reasons apart from node power. Per-effect outcomes distinguish applied, already satisfied, failed, skipped and unknown completion. A canceled invocation may include both completed and unknown effects.
 
 ## Behavior
 

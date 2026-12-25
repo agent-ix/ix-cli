@@ -145,6 +145,12 @@ impl PendingImage {
                     release.key.name().as_str()
                 )));
             }
+            if let Some((namespace, name)) = rendered.foreign_account() {
+                return Err(unavailable(format!(
+                    "The module chart of {} runs a pod as ServiceAccount {namespace}/{name}, which its release does not create, and no operator grant covers it.",
+                    release.key.name().as_str()
+                )));
+            }
         }
         let children = rendered.children();
         if children
@@ -522,6 +528,16 @@ pub fn bundled_releases(archive: &Path) -> Result<BTreeMap<ReleaseName, ReleaseN
     let bytes = read_bounded(archive)?;
     let metadata = inspect(&bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?.metadata;
     declared_children(&metadata)
+}
+
+/// Name and version that a chart archive declares, in Helm's `<name>-<version>` form.
+///
+/// # Errors
+/// Refuses an unreadable or malformed archive.
+#[implements("FR-183-AC-2", "FR-183-AC-4")]
+pub fn chart_label(archive: &Path) -> Result<String, DeployError> {
+    let (name, version) = packaged_chart(&read_bounded(archive)?)?;
+    Ok(format!("{name}-{version}"))
 }
 
 /// Name and version that a packaged chart declares for itself.

@@ -14,8 +14,9 @@ use ix_deploy::ReleaseName;
 use ix_discovery::Namespace;
 use ix_secrets::SecretValue;
 use ix_tunnel::{
-    ConnectorRemoval, Credentials, Error, Exposed, Hostname, LegacyScope, ReconcileRow, ReleaseKey,
-    RowOutcome, Selector, Settings, StartReport, StateStore, StatusReport, Tunnel, UnexposeOutcome,
+    Authority, ConnectorRemoval, Credentials, Error, Exposed, Hostname, LegacyScope, ReconcileRow,
+    ReleaseKey, RowOutcome, Selector, Settings, StartReport, StateStore, StatusReport, Tunnel,
+    UnexposeOutcome,
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -160,6 +161,16 @@ impl World {
             &ReleaseKeys,
         ) -> std::result::Result<T, Error>,
     ) -> Result<std::result::Result<T, Error>> {
+        self.run_as(cluster, &self.profile, operation)
+    }
+
+    /// Run one operation on the given cluster under the given authority.
+    pub(crate) fn run_as<T, A: Authority>(
+        &self,
+        cluster: &Fixture,
+        authority: &A,
+        operation: impl FnOnce(&Tunnel<'_, Fixture, A>, &ReleaseKeys) -> std::result::Result<T, Error>,
+    ) -> Result<std::result::Result<T, Error>> {
         let locks = self.root.path().join("locks");
         let bound = cluster.bind(&locks)?;
         let _lease = bound.lease()?;
@@ -173,7 +184,7 @@ impl World {
             (target.identity(), target.context()),
             &settings,
             &state,
-            &self.profile,
+            authority,
         );
         let keys = ReleaseKeys(target.identity().clone());
         Ok(operation(&tunnel, &keys))

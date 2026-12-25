@@ -5,11 +5,11 @@
 
 use std::path::PathBuf;
 
+use ix_cluster::ClusterIdentity;
 use ix_secrets::SecretValue;
-use ix_trace_rs::implements;
 
 use crate::connector::ConnectorChart;
-use crate::{Error, ErrorCode, Hostname, InstalledRelease, ReleaseKey, SecretIdentity};
+use crate::{Error, Hostname, InstalledRelease, ReleaseKey, SecretIdentity};
 
 /// The exact route for which admission is requested.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,6 +50,12 @@ pub trait Authority {
     /// Refuses when no verified chart accepts a credential Secret reference.
     fn connector_chart(&self) -> Result<ConnectorChart, Error>;
 
+    /// Public hosts that the connector of one cluster may forward, in a stable order.
+    ///
+    /// # Errors
+    /// Refuses a missing profile and a cluster without an approved host.
+    fn connector_hosts(&self, cluster: &ClusterIdentity) -> Result<Vec<Hostname>, Error>;
+
     /// Fetch and verify the files of an admitted registry chart, and return their local path.
     ///
     /// # Errors
@@ -82,58 +88,4 @@ pub trait Authority {
         secret: &SecretIdentity,
         work: &mut dyn FnMut() -> Result<(), Error>,
     ) -> Result<(), Error>;
-}
-
-/// Authority of a distribution that has no verified tunnel providers.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Unadmitted;
-
-impl Authority for Unadmitted {
-    #[implements("FR-123-AC-4")]
-    fn connector_chart(&self) -> Result<ConnectorChart, Error> {
-        Err(Error::new(
-            ErrorCode::Unadmitted,
-            "No verified cloudflared chart accepts a credential Secret reference, so IX does not \
-             install the connector.",
-        ))
-    }
-
-    fn fetch_connector_chart(
-        &self,
-        _chart: &ConnectorChart,
-        _registry: &SecretValue,
-    ) -> Result<PathBuf, Error> {
-        Err(Error::new(
-            ErrorCode::Unadmitted,
-            "This distribution has no verified source for a connector chart.",
-        ))
-    }
-
-    #[implements("FR-123-AC-4")]
-    fn installed_chart(&self, _release: &InstalledRelease) -> Result<AdmittedChart, Error> {
-        Err(Error::new(
-            ErrorCode::Unadmitted,
-            "The installed chart cannot be verified in this distribution, so IX does not change \
-             its routing.",
-        ))
-    }
-
-    #[implements("FR-123-AC-4")]
-    fn admit_route(&self, _route: &Route) -> Result<RoutingAdmission, Error> {
-        Err(Error::new(
-            ErrorCode::Unadmitted,
-            "No verified tunnel routing profile admits a public host in this distribution.",
-        ))
-    }
-
-    fn exclude_consumers(
-        &self,
-        _secret: &SecretIdentity,
-        _work: &mut dyn FnMut() -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        Err(Error::new(
-            ErrorCode::Unadmitted,
-            "Kubernetes cannot keep new consumers from referencing the credential Secret.",
-        ))
-    }
 }

@@ -1228,15 +1228,16 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
     }
 
-    /// Resolves the contributions of a selected profile or bundle to exact bindings.
+    /// Resolves the contributions of a selected profile, bundle or server to exact bindings.
     ///
     /// A bundle includes the members of its profiles. Each contribution appears once, in
     /// the canonical order of its declaration. A member of another module is bound to the
-    /// receipt that the dependency closure pins. Other contributions have no members.
+    /// receipt that the dependency closure pins. A server is its own only member. Other
+    /// contributions have no members.
     ///
     /// # Errors
     /// Denies a stale, inactive or untrusted selection, or returns a typed state failure.
-    #[implements("FR-181-AC-2")]
+    #[implements("FR-181-AC-2", "FR-181-AC-10")]
     pub fn members(&self, selection: &ContributionBinding) -> Result<Vec<MemberBinding>> {
         if selection.scope != *self.store.scope() {
             return Err(stale_binding());
@@ -1249,6 +1250,9 @@ impl<'a, A: Admission> Installer<'a, A> {
         self.check_activation(&snapshot, activation, authority.as_ref())?;
         let direct = declared_members(&snapshot, selection)?;
         let mut members = Vec::new();
+        if selection.contribution.kind == ContributionKind::Server {
+            add_member(&mut members, &snapshot, selection.clone(), None)?;
+        }
         for binding in direct {
             if binding.contribution.kind == ContributionKind::Profile {
                 for member in declared_members(&snapshot, &binding)? {
@@ -1377,7 +1381,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     }
 }
 
-/// One contribution reached from a selected profile or bundle.
+/// One contribution reached from a selected profile, bundle or server.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberBinding {
     /// Exact current binding of the contribution.

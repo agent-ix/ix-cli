@@ -6,7 +6,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,8 +21,17 @@ use rustix::process::geteuid;
 use zeroize::Zeroizing;
 
 use super::format::read_fixed;
+#[cfg(target_os = "linux")]
 use crate::filesystem::Filesystem;
 use crate::{SecretsError, SecretsErrorCode as Code};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::{
+    ancestor, require_case_sensitive_directory, require_case_sensitive_lookup,
+    require_local_permissions,
+};
 
 pub(super) const MAX_NAMESPACES: usize = 1024;
 const DIR_MODE: Mode = Mode::from_bits_truncate(0o700);
@@ -105,6 +116,7 @@ pub(super) fn root(path: &Path, create: bool) -> Result<Option<Directory>, Secre
 }
 
 /// Opens a directory that may permit search without listing.
+#[cfg(target_os = "linux")]
 fn ancestor(
     parent: BorrowedFd<'_>,
     name: &OsStr,
@@ -148,6 +160,7 @@ fn ancestor(
 /// Checks case sensitivity where inode flags cannot be read.
 ///
 /// A case-folded directory resolves a case variant of `name` to the same object.
+#[cfg(target_os = "linux")]
 #[implements("FR-080-AC-8")]
 fn require_case_sensitive_lookup(
     parent: &Directory,
@@ -169,6 +182,7 @@ fn require_case_sensitive_lookup(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn case_variant(name: &OsStr) -> Option<OsString> {
     // Folding never applies to a name that is not UTF-8, so such a name proves nothing.
     let name = name.to_str()?;
@@ -268,14 +282,17 @@ fn check_file(fd: &OwnedFd, error: Code, path: &Path) -> Result<(), SecretsError
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn filesystem(fd: impl AsFd, path: &Path) -> Result<Filesystem, SecretsError> {
     Filesystem::inspect(fd).map_err(|error| read_error(error, Code::AgeUnavailable, path))
 }
 
+#[cfg(target_os = "linux")]
 fn unavailable(filesystem: Filesystem, path: &Path) -> SecretsError {
     SecretsError::from(Code::AgeUnavailable).on(filesystem.name(), path)
 }
 
+#[cfg(target_os = "linux")]
 #[implements("FR-080-AC-6")]
 fn require_local_permissions(fd: impl AsFd, path: &Path) -> Result<(), SecretsError> {
     let filesystem = filesystem(fd, path)?;
@@ -286,12 +303,14 @@ fn require_local_permissions(fd: impl AsFd, path: &Path) -> Result<(), SecretsEr
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Refuses a filesystem that hides how it resolves names, where flags cannot be read.
 #[implements("FR-080-AC-7", "FR-080-AC-10")]
 fn require_transparent_filesystem(directory: &Directory) -> Result<(), SecretsError> {
     transparent_admission(filesystem(directory, &directory.path)?, &directory.path)
 }
 
+#[cfg(target_os = "linux")]
 fn transparent_admission(filesystem: Filesystem, path: &Path) -> Result<(), SecretsError> {
     if filesystem.reports_name_resolution() {
         Ok(())
@@ -300,6 +319,7 @@ fn transparent_admission(filesystem: Filesystem, path: &Path) -> Result<(), Secr
     }
 }
 
+#[cfg(target_os = "linux")]
 #[implements("FR-080-AC-7", "FR-080-AC-8", "FR-080-AC-10")]
 fn require_case_sensitive_directory(directory: &Directory) -> Result<(), SecretsError> {
     let filesystem = filesystem(directory, &directory.path)?;
@@ -310,6 +330,7 @@ fn require_case_sensitive_directory(directory: &Directory) -> Result<(), Secrets
     )
 }
 
+#[cfg(target_os = "linux")]
 fn case_admission(
     filesystem: Filesystem,
     path: &Path,
@@ -461,7 +482,7 @@ fn read_error(source: Errno, fallback: Code, path: &Path) -> SecretsError {
     SecretsError::from(code).at(path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     #![allow(clippy::expect_used)]
 

@@ -3,6 +3,7 @@
 
 //! Invocation-scoped ownership of the diagnostic writer.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::{self, Write};
 
@@ -21,6 +22,32 @@ pub struct TerminalSession<'a, W: Write> {
     format: DiagnosticsFormat,
     input_terminal: bool,
     final_errors: HashSet<String>,
+}
+
+/// The diagnostic writer of one invocation, lent to two presentations.
+///
+/// The presentations take turns. A frame that is still live must finish or yield before
+/// the other presentation writes.
+pub struct SharedWriter<'r, 'w, W>(&'r RefCell<&'w mut W>);
+
+impl<W: Write> SharedWriter<'_, '_, W> {
+    fn with<T>(&self, work: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
+        let mut writer = self
+            .0
+            .try_borrow_mut()
+            .map_err(|_| io::Error::other("The diagnostic writer is in use."))?;
+        work(&mut writer)
+    }
+}
+
+impl<W: Write> Write for SharedWriter<'_, '_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.with(|writer| writer.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.with(Write::flush)
+    }
 }
 
 impl<'a, W: Write> TerminalSession<'a, W> {
@@ -106,6 +133,40 @@ impl<'a, W: Write> TerminalSession<'a, W> {
             self.final_errors.insert(key);
         }
         Ok(())
+    }
+
+    /// Lend the diagnostic writer to two presentations of one operation.
+    ///
+    /// An operation uses the second one for the presentation of a nested operation while it
+    /// still owns its own. Errors that either one delivered count as delivered here.
+    #[implements("FR-048-AC-12")]
+    pub fn share<T>(
+        &mut self,
+        work: impl FnOnce(
+            &mut TerminalSession<'_, SharedWriter<'_, '_, W>>,
+            &mut TerminalSession<'_, SharedWriter<'_, '_, W>>,
+        ) -> T,
+    ) -> T {
+        let writer = RefCell::new(&mut *self.writer);
+        let (mut outer, mut nested) = (SharedWriter(&writer), SharedWriter(&writer));
+        let mut outer = TerminalSession {
+            writer: &mut outer,
+            renderer: self.renderer,
+            format: self.format,
+            input_terminal: self.input_terminal,
+            final_errors: self.final_errors.clone(),
+        };
+        let mut nested = TerminalSession {
+            writer: &mut nested,
+            renderer: self.renderer,
+            format: self.format,
+            input_terminal: self.input_terminal,
+            final_errors: self.final_errors.clone(),
+        };
+        let value = work(&mut outer, &mut nested);
+        self.final_errors.extend(outer.final_errors);
+        self.final_errors.extend(nested.final_errors);
+        value
     }
 
     /// Borrow the diagnostic writer for one progress presentation.

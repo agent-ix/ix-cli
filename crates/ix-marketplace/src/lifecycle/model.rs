@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use ix_module::manifest::ManifestErrorCode;
 use ix_module::protocol::Operation;
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
@@ -198,6 +199,23 @@ pub(super) fn storage() -> LifecycleError {
         LifecycleCode::StorageUnavailable,
         "Module lifecycle storage is unavailable.",
     )
+}
+
+/// Names the storage condition behind a failed staging operation.
+#[implements("FR-061-AC-7")]
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "call sites pass this function to `map_err`"
+)]
+pub(super) fn storage_failure(error: io::Error) -> LifecycleError {
+    let message = match error.kind() {
+        io::ErrorKind::StorageFull => "Module lifecycle storage has no space left.",
+        io::ErrorKind::QuotaExceeded => "The disk quota of module lifecycle storage is used up.",
+        io::ErrorKind::ReadOnlyFilesystem => "Module lifecycle storage is read-only.",
+        io::ErrorKind::PermissionDenied => "Access to module lifecycle storage is denied.",
+        _ => return storage(),
+    };
+    LifecycleError::new(LifecycleCode::StorageUnavailable, message)
 }
 
 /// A scope-local, never-reused generation serial.

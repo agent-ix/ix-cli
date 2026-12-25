@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Servers of installed profiles and bundles (FR-181).
+//! Servers of installed modules, selected directly or by a profile or bundle (FR-181).
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +21,7 @@ use crate::image::{chart_digest, declared_metadata, server_release};
 use crate::values::read_bounded;
 use crate::{AdmittedChart, DeployError, ImageOptions, Plan, ReleaseName, ServerPackage, Values};
 
-/// Failure to plan an installed profile or bundle.
+/// Failure to plan an installed profile, bundle or server.
 #[derive(Debug, thiserror::Error)]
 pub enum ModulePlanError {
     /// The lifecycle denied the selection or one of its members.
@@ -107,7 +107,7 @@ impl Plan {
     }
 }
 
-/// The pinned servers of one selected profile or bundle.
+/// The pinned servers of one selected profile, bundle or server.
 #[derive(Debug)]
 pub struct ModuleServers {
     selection: ContributionBinding,
@@ -115,12 +115,12 @@ pub struct ModuleServers {
 }
 
 impl ModuleServers {
-    /// Resolves an active profile or bundle without reading a chart.
+    /// Resolves an active profile, bundle or server without reading a chart.
     ///
     /// # Errors
     /// Returns the lifecycle denial. Refuses a selection that names no server, or servers
     /// of two modules with one name.
-    #[implements("FR-181-AC-2")]
+    #[implements("FR-181-AC-2", "FR-181-AC-10")]
     pub fn select<A: Admission>(
         installer: &Installer<'_, A>,
         module: &ModuleId,

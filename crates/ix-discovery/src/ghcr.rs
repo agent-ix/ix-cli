@@ -71,7 +71,15 @@ impl ChartArtifact {
         manifest: Vec<u8>,
         package: Vec<u8>,
     ) -> Result<Self, DiscoveryError> {
-        let layer = chart_layer(pin, &manifest)?;
+        Self::verify_digest(&pin.digest, manifest, package)
+    }
+
+    pub(crate) fn verify_digest(
+        digest: &ArtifactDigest,
+        manifest: Vec<u8>,
+        package: Vec<u8>,
+    ) -> Result<Self, DiscoveryError> {
+        let layer = chart_layer(digest, &manifest)?;
         if package.len() as u64 != layer.size || digest_of(&package)? != layer.digest {
             return Err(invalid(
                 "the Helm content layer does not match its digest and size",
@@ -87,6 +95,12 @@ impl ChartArtifact {
     pub fn metadata(&self) -> Result<DeploymentMetadata, DiscoveryError> {
         chart_metadata(decode(&self.manifest)?)?
             .ok_or_else(|| invalid("the selected package is not an IX Helm chart"))
+    }
+
+    /// Chart name and version that Helm recorded in the manifest, as `<name>-<version>`.
+    pub(crate) fn label(manifest: &[u8]) -> Option<String> {
+        let annotations = decode::<Labelled>(manifest).ok()?.annotations;
+        Some(format!("{}-{}", annotations.name?, annotations.version?))
     }
 
     /// Exact resolved OCI manifest bytes.
@@ -415,7 +429,7 @@ impl Ghcr<'_> {
             &["manifests", pin.digest.as_str()],
         )?;
         let (manifest, _) = self.get(&url, MANIFESTS, &token, start)?;
-        let layer = chart_layer(pin, &manifest)?;
+        let layer = chart_layer(&pin.digest, &manifest)?;
         let url = self.repository_url(
             &pin.organization,
             &pin.repository,
@@ -632,9 +646,9 @@ struct ContentLayer {
     size: u64,
 }
 
-/// Select the one Helm content layer of a manifest that matches `pin`.
-fn chart_layer(pin: &ChartPin, manifest: &[u8]) -> Result<ContentLayer, DiscoveryError> {
-    if digest_of(manifest)? != pin.digest {
+/// Select the one Helm content layer of a manifest that matches `digest`.
+fn chart_layer(digest: &ArtifactDigest, manifest: &[u8]) -> Result<ContentLayer, DiscoveryError> {
+    if digest_of(manifest)? != *digest {
         return Err(invalid(
             "the OCI manifest does not match the selected digest",
         ));
@@ -730,6 +744,19 @@ struct Manifest {
     layers: Vec<Descriptor>,
     #[serde(default)]
     annotations: ChartAnnotations,
+}
+
+#[derive(Deserialize)]
+struct Labelled {
+    annotations: ChartLabel,
+}
+
+#[derive(Deserialize)]
+struct ChartLabel {
+    #[serde(rename = "org.opencontainers.image.title")]
+    name: Option<String>,
+    #[serde(rename = "org.opencontainers.image.version")]
+    version: Option<String>,
 }
 
 #[derive(Deserialize)]

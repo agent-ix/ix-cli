@@ -27,7 +27,7 @@ When an eligible command succeeds, the Rust host shall report an available updat
 - Automatic checks follow the resolved `core.updateCheck` settings. A nonempty `IX_UPDATE_CHECK` other than exact `true` disables them.
 - Only a confirmed, unpinned installation is checked. The host shall read the head of the official repository at most once per `intervalHours`, with a three second limit, and cache the result in `update-check.json` under the selected cache root.
 - The host shall record the attempt before it contacts the source. If that write fails, then it shall skip the check. A failed lookup keeps the earlier candidate and waits for the next interval.
-- A cached record applies only to the commit and repository it was made for. A malformed, oversized, future-dated or foreign record is absent.
+- A cached record applies only to the commit and repository it was made for. For automatic work, a malformed, oversized, future-dated or foreign record is absent. An explicit offline check reports an unreadable record under [FR-213](./FR-213-recover-interrupted-update.md).
 - When the applicable candidate differs from the installed commit, the host shall write one `update_available` notice that names both commits and `ix update`.
 - The setting `update.autoInstall` in `config.d/update.yaml` defaults to false. The host shall honor it only from the operator's default configuration root or an inherited `IX_UPDATE_AUTO_INSTALL`. A project file, `--config-root` and `IX_CONFIG_ROOT` cannot enable installation.
 - Installation also requires that `core.updateCheck` is enabled in the operator's default configuration root. If that file is invalid, then installation is inactive.

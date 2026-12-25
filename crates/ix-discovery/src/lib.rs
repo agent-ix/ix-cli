@@ -23,5 +23,5 @@ pub use model::{
     DeployableSelector, DeploymentMetadata, DiscoveredDeployable, GhcrOrganization, Namespace,
     ProviderIdentity, select_discovered,
 };
-pub use packages::{ChartPackages, StoredChart};
+pub use packages::{ChartPackages, StoredChart, StoredPackage};
 pub use server::{ActivatedServerProvider, ActiveServer, PinnedServer, pin_active_server};

@@ -96,6 +96,50 @@ fn legacy() -> Declaration {
 }
 
 #[test]
+#[trace("FR-067-AC-5", "FR-082-AC-2")]
+fn a_replacement_is_stored_under_an_override_that_still_ranks_first() {
+    let tmp = tempfile::tempdir().expect("isolated directory");
+    let keyring = FakeKeyring::default();
+    let session = Session::new(
+        BackendMode::Keyring,
+        keyring.clone(),
+        AgeStores::new(tmp.path().join("absent"), None),
+        |_: &str| Some("fixture-environment-sentinel".into()),
+    );
+    let value = SecretValue::new("fixture-replacement-sentinel");
+    assert_eq!(
+        session
+            .set(&legacy(), &value, &|| false)
+            .err()
+            .map(|error| error.code()),
+        Some(Code::EnvironmentOverride)
+    );
+    assert_eq!(
+        session
+            .replace(&legacy(), &SecretValue::new(""), &|| false)
+            .err()
+            .map(|error| error.code()),
+        Some(Code::EmptyValue)
+    );
+    assert!(keyring.0.entries.borrow().is_empty());
+    session
+        .replace(&legacy(), &value, &|| false)
+        .expect("stored");
+    let stored = keyring.0.entries.borrow();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|entry| entry.1.expose_secret())
+            .collect::<Vec<_>>(),
+        ["fixture-replacement-sentinel"]
+    );
+    assert_eq!(
+        session.which(&legacy()).expect("source"),
+        CredentialSource::Environment
+    );
+}
+
+#[test]
 #[trace("FR-078-AC-1", "FR-078-AC-5")]
 fn overrides_resolve_without_a_backend_call() {
     let tmp = tempfile::tempdir().expect("isolated directory");

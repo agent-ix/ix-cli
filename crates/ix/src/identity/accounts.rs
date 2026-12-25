@@ -5,11 +5,14 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::ArgMatches;
+use ix_cluster::Executor;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use zeroize::Zeroizing;
 
-use super::{Code, Failure, Report, required, text};
+use super::{Code, Failure, Report, kube, required, text};
+
+mod scoped;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct TenantId(String);
@@ -110,13 +113,6 @@ impl PasswordSource {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the fixture provider currently meets the scoped wire contract"
-    )
-)]
 struct Invite {
     email: String,
     username: Option<String>,
@@ -145,13 +141,6 @@ impl Role {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the fixture provider currently meets the scoped wire contract"
-    )
-)]
 enum Membership {
     List,
     Add {
@@ -201,7 +190,7 @@ enum Command {
         selector: String,
         action: Membership,
     },
-    TestEmail(String),
+    TestEmail,
 }
 
 pub(super) struct Request(Command);
@@ -216,6 +205,23 @@ fn happy_ttl(args: &ArgMatches, default: u8, max: u8) -> Result<u8, Failure> {
             .filter(|value| (1..=max).contains(value))
             .ok_or_else(|| Failure::invalid("TTL is outside the supported hour range."))
     })
+}
+
+/// The comma-separated `--groups` of an invitation.
+fn invite_groups(args: &ArgMatches) -> Result<Vec<String>, Failure> {
+    let groups = text(args, "groups")
+        .map(|groups| {
+            groups
+                .split(',')
+                .map(|group| label(group.trim()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if groups.len() > 64 {
+        return Err(Failure::invalid("Too many invite groups."));
+    }
+    Ok(groups)
 }
 
 impl Request {
@@ -233,18 +239,7 @@ impl Request {
         };
         Ok(Self(match path {
             ["invite"] => {
-                let groups = text(args, "groups")
-                    .map(|groups| {
-                        groups
-                            .split(',')
-                            .map(|group| label(group.trim()))
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                if groups.len() > 64 {
-                    return Err(Failure::invalid("Too many invite groups."));
-                }
+                let groups = invite_groups(args)?;
                 Command::Invite(invite(target_email()?, groups, happy_ttl(args, 72, 168)?)?)
             }
             ["uninvite"] => Command::Uninvite(target_email()?),
@@ -315,7 +310,10 @@ impl Request {
                     _ => return Err(Failure::invalid("Unknown membership operation.")),
                 },
             },
-            ["config", "email", "test"] => Command::TestEmail(email(required(args, "to")?)?),
+            ["config", "email", "test"] => {
+                email(required(args, "to")?)?;
+                Command::TestEmail
+            }
             _ => return Err(Failure::invalid("Unknown local identity operation.")),
         }))
     }
@@ -346,8 +344,17 @@ impl Command {
                 Membership::SetDefault(_) => ScopedOperation::Promote,
                 Membership::Remove(_) => ScopedOperation::Remove,
             },
-            Self::Claim { .. } | Self::Rotate { .. } | Self::TestEmail(_) => return None,
+            Self::Claim { .. } | Self::Rotate { .. } | Self::TestEmail => return None,
         })
+    }
+
+    /// The tenant that the command line names, when the route has that option.
+    fn tenant(&self) -> Option<&TenantId> {
+        match self {
+            Self::Create(request) => Some(&request.tenant),
+            Self::Membership { action, .. } => action.tenant(),
+            _ => None,
+        }
     }
 }
 
@@ -368,19 +375,11 @@ struct ResetAdmission {
     expiry: ResetExpiry,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "production authority remains blocked by the scoped provider dependency"
-    )
-)]
 enum Authority {
     Scoped(TenantGrant),
     Reset(ResetAdmission),
     Claim,
     Rotate,
-    TestEmail,
 }
 
 /// The installed source must certify this capability and enforce it
@@ -393,29 +392,6 @@ trait Transport {
     fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure>;
 }
 
-pub(super) struct Unadmitted;
-
-impl Transport for Unadmitted {
-    fn actor(&self) -> Option<&ScopedActor> {
-        None
-    }
-
-    fn admit(&mut self, _request: &Command) -> Result<Authority, Failure> {
-        Err(Failure::missing_provider())
-    }
-
-    fn exchange(&mut self, _request: Exchange<'_>) -> Result<Reply, Failure> {
-        Err(Failure::missing_provider())
-    }
-}
-
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the fixture provider currently meets the scoped wire contract"
-    )
-)]
 enum Exchange<'a> {
     Invite {
         grant: &'a TenantGrant,
@@ -427,7 +403,6 @@ enum Exchange<'a> {
         email: &'a str,
     },
     Revoke {
-        grant: &'a TenantGrant,
         email: &'a str,
     },
     Claim {
@@ -452,15 +427,21 @@ enum Exchange<'a> {
     },
     Membership {
         grant: &'a TenantGrant,
-        user: &'a str,
+        member: Member<'a>,
         action: &'a Membership,
     },
-    TestEmail(&'a str),
     Vault {
         name: &'a str,
         email: &'a str,
         password: &'a SecretValue,
     },
+}
+
+/// Add names a person who is not yet a member; every other change names a resolved ID.
+#[derive(Clone, Copy)]
+enum Member<'a> {
+    Selector(&'a str),
+    User(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -469,13 +450,6 @@ enum InviteCondition {
     AbsentAccount,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the fixture provider currently supports the scoped account observation"
-    )
-)]
 enum AccountObservation {
     Absent,
     Pending,
@@ -503,22 +477,8 @@ struct MembershipRow {
     label: String,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the fixture provider currently meets the rotation wire contract"
-    )
-)]
 struct RotateToken(SecretValue);
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the fixture provider currently meets the scoped wire contract"
-    )
-)]
 enum Reply {
     Invite(InviteResult),
     ObservedAccount(AccountObservation),
@@ -567,12 +527,9 @@ fn run_with(
             report.field("Email sent", if result.email_sent { "yes" } else { "no" });
             Ok(report)
         }
-        (Command::Uninvite(email), Authority::Scoped(grant)) => confirm(
+        (Command::Uninvite(email), Authority::Scoped(_)) => confirm(
             transport,
-            Exchange::Revoke {
-                grant: &grant,
-                email: &email,
-            },
+            Exchange::Revoke { email: &email },
             "Invitation revoked.",
         ),
         (Command::Claim { token, source }, Authority::Claim) => {
@@ -606,9 +563,6 @@ fn run_with(
         {
             membership(transport, &grant, &selector, &action)
         }
-        (Command::TestEmail(to), Authority::TestEmail) => {
-            confirm(transport, Exchange::TestEmail(&to), "Test email sent.")
-        }
         _ => Err(Failure::new(
             Code::Denied,
             "The identity provider did not admit this operation under the required authority.",
@@ -616,12 +570,19 @@ fn run_with(
     }
 }
 
+impl Request {
+    /// Whether any admitted provider contract has this operation.
+    pub(super) const fn has_provider(&self) -> bool {
+        !matches!(self.0, Command::TestEmail)
+    }
+}
+
 pub(super) fn run(
     request: Request,
-    transport: &mut Unadmitted,
+    client: &kube::Client<'_, impl Executor>,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
 ) -> Result<Report, Failure> {
-    run_with(request, transport, read)
+    run_with(request, &mut scoped::Scoped::new(client), read)
 }
 
 fn read_password(
@@ -806,15 +767,22 @@ fn membership(
     selector: &str,
     action: &Membership,
 ) -> Result<Report, Failure> {
-    let Reply::User(user) = provider.exchange(Exchange::Lookup { grant, selector })? else {
-        return Err(Failure::protocol());
+    let user;
+    let member = if matches!(action, Membership::Add { .. }) {
+        Member::Selector(selector)
+    } else {
+        let Reply::User(found) = provider.exchange(Exchange::Lookup { grant, selector })? else {
+            return Err(Failure::protocol());
+        };
+        if !uuid(&found) {
+            return Err(Failure::protocol());
+        }
+        user = found;
+        Member::User(&user)
     };
-    if !uuid(&user) {
-        return Err(Failure::protocol());
-    }
     match provider.exchange(Exchange::Membership {
         grant,
-        user: &user,
+        member,
         action,
     })? {
         Reply::Memberships(rows) if matches!(action, Membership::List) => {
@@ -888,7 +856,7 @@ mod tests {
         Rotate,
         Lookup(String),
         Membership(String),
-        TestEmail(String),
+        Add(String),
         Vault,
     }
 
@@ -942,10 +910,7 @@ mod tests {
                     assert_eq!(email, "user@example.test");
                     Observation::ObserveCreation
                 }
-                Exchange::Revoke { grant, email } => {
-                    assert_eq!(grant.tenant.0, OWN);
-                    Observation::Revoke(email.into())
-                }
+                Exchange::Revoke { email } => Observation::Revoke(email.into()),
                 Exchange::Claim { token, password } => {
                     assert_eq!(token.expose_secret(), SENTINEL);
                     assert!(password.expose_secret().chars().next().is_some());
@@ -974,7 +939,7 @@ mod tests {
                 }
                 Exchange::Membership {
                     grant,
-                    user,
+                    member,
                     action,
                 } => {
                     assert_eq!(grant.tenant.0, OWN);
@@ -982,9 +947,11 @@ mod tests {
                         assert!(matches!(role, Role::Member));
                         assert!(!default);
                     }
-                    Observation::Membership(user.into())
+                    match member {
+                        Member::User(user) => Observation::Membership(user.into()),
+                        Member::Selector(selector) => Observation::Add(selector.into()),
+                    }
                 }
-                Exchange::TestEmail(to) => Observation::TestEmail(to.into()),
                 Exchange::Vault {
                     name,
                     email,
@@ -1162,7 +1129,31 @@ mod tests {
     }
 
     #[test]
+    #[trace("FR-101-AC-1")]
+    fn add_names_the_user_in_one_request_without_a_lookup() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for selector in ["user@example.test", "fixture-user"] {
+            let mut fixture = Recorded::new(scope(), [Ok(Reply::Done)]);
+            run_with(
+                Request(Command::Membership {
+                    selector: selector.into(),
+                    action: Membership::Add {
+                        tenant: TenantId(OWN.into()),
+                        role: Role::Member,
+                        default: false,
+                    },
+                }),
+                &mut fixture,
+                || Err(Failure::protocol()),
+            )?;
+            assert_eq!(fixture.actions, [Observation::Add(selector.into())]);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[trace("FR-100-AC-1", "FR-100-AC-2", "FR-100-AC-3")]
+
     fn reset_checks_admitted_expiry_and_rotation_uses_only_rotation_bearer()
     -> Result<(), Box<dyn std::error::Error>> {
         let reset = |expiry| {
@@ -1219,9 +1210,8 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-099-AC-1", "FR-099-AC-2", "FR-095-AC-3", "FR-103-AC-1")]
-    fn explicit_grants_drive_claim_vault_and_test_email() -> Result<(), Box<dyn std::error::Error>>
-    {
+    #[trace("FR-099-AC-1", "FR-099-AC-2", "FR-095-AC-3")]
+    fn explicit_grants_drive_claim_and_vault() -> Result<(), Box<dyn std::error::Error>> {
         let claimed = || {
             Reply::Claim(ClaimResult {
                 user: USER.into(),
@@ -1263,16 +1253,6 @@ mod tests {
                 .fields
                 .iter()
                 .any(|(name, value)| *name == "Vault" && value == "saved")
-        );
-        let mut fixture = Recorded::new(Authority::TestEmail, [Ok(Reply::Done)]);
-        run_with(
-            Request(Command::TestEmail("user@example.test".into())),
-            &mut fixture,
-            || Err(Failure::protocol()),
-        )?;
-        assert_eq!(
-            fixture.actions,
-            [Observation::TestEmail("user@example.test".into())]
         );
         Ok(())
     }

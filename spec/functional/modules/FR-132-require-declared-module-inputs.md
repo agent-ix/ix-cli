@@ -34,8 +34,10 @@ opened or read, then the host shall refuse with `storage_unavailable`.
 The host shall ask the scope's secret store whether each required secret
 exists under its qualified ID. That store is the scope's dedicated module
 store under the [module storage identity](../../architecture/ADR-001-rust-ix-host.md#module-storage-identity).
+[FR-182](../secrets/FR-182-module-secret-stores.md) defines the store.
 A legacy or catalog credential satisfies no module requirement. This check
-reads no secret value. If a secret
+receives no secret value. If the store cannot answer, the host shall refuse the
+launch with `storage_unavailable`. If a secret
 is absent, or if the distribution has no secret store for modules, then the
 host shall refuse the launch with `capability_denied`.
 

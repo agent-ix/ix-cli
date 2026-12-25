@@ -9,6 +9,7 @@
 mod installed;
 #[path = "../tests/support/package.rs"]
 pub(crate) mod package;
+#[cfg(target_os = "linux")]
 #[path = "../tests/support/stack.rs"]
 pub(crate) mod stack;
 
@@ -716,6 +717,24 @@ fn ineligible_roots_report_their_reason_only_when_invoked() {
         assert_eq!(finished.exit, ExitCode::SUCCESS);
         assert!(!finished.stdout.contains("demo"), "{finished:?}");
     }
+}
+
+#[trace("FR-088-AC-5")]
+#[test]
+fn an_installed_module_command_selects_the_module_identifier() -> Result {
+    let host = Host::demo()?;
+    let command = routes::command();
+    let matches = command
+        .clone()
+        .try_get_matches_from(["ix", "demo", "inspect", "ok"])?;
+    let registry = host.modules();
+    let selected = crate::dispatch::select(&command, &matches, || &registry)
+        .map_err(|_| "the module command was not selected")?;
+    assert_eq!(
+        selected.telemetry_operation(),
+        Some(ix_telemetry::Operation::ModuleCommand)
+    );
+    Ok(())
 }
 
 #[trace("FR-049-AC-10", "FR-047-AC-8", "FR-052-AC-4")]

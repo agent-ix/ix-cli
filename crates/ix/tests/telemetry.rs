@@ -446,7 +446,13 @@ fn protected_roots_refuse_unsafe_consent_and_publication_paths() -> io::Result<(
 }
 
 #[test]
-#[trace("FR-088-AC-1", "FR-088-AC-3", "FR-089-AC-1", "FR-051-AC-5")]
+#[trace(
+    "FR-088-AC-1",
+    "FR-088-AC-3",
+    "FR-088-AC-5",
+    "FR-089-AC-1",
+    "FR-051-AC-5"
+)]
 fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Result<()> {
     let fixture = Fixture::new()?;
     for route in [
@@ -456,14 +462,31 @@ fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Re
         &["unknown"],
         &["search", "--offline"],
         &["config", "get"],
-        &["modules"],
-        &["module", "validate", "sentinel-path"],
     ] {
         let _ = fixture
             .command(route)
             .env("IX_TELEMETRY", "true")
             .output()?;
         assert!(!fixture.record().exists(), "{route:?}");
+    }
+    for (route, operation) in [
+        (&["modules"][..], "module_lifecycle"),
+        (&["modules", "authority"], "module_authority"),
+        (&["module", "validate", "sentinel-path"], "module_authoring"),
+        (&["doctor"], "doctor"),
+    ] {
+        let _ = fixture
+            .command(route)
+            .env("IX_TELEMETRY", "true")
+            .output()?;
+        let value: Value = serde_json::from_slice(&fs::read(fixture.record())?)?;
+        assert_eq!(
+            value.get("operation").and_then(Value::as_str),
+            Some(operation),
+            "{route:?}"
+        );
+        assert!(!value.to_string().contains("sentinel"));
+        fs::remove_file(fixture.record())?;
     }
     for route in [
         &["search", "sentinel-query"][..],

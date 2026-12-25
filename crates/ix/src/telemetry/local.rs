@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Linux effective-owner checks and atomic local publication (FR-087, FR-089).
+//! Effective-owner checks and atomic local publication (FR-087, FR-089).
+
+#[cfg_attr(target_os = "linux", path = "local/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "local/macos.rs")]
+mod platform;
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -9,7 +13,6 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ix_config::{MAX_CONFIG_FILE_BYTES, telemetry_opt_in};
-use ix_secrets::filesystem::Filesystem;
 use ix_telemetry::{ExportError, Exporter, OperationEvent};
 use ix_trace_rs::implements;
 use rustix::fd::OwnedFd;
@@ -159,27 +162,13 @@ fn open_directory(parent: &OwnedFd, name: &OsStr, create: bool) -> rustix::io::R
 }
 
 fn verify_directory(fd: &OwnedFd) -> rustix::io::Result<()> {
-    let filesystem = verified_filesystem(fd)?;
     let stat = fs::fstat(fd)?;
     if (stat.st_uid != 0 && stat.st_uid != geteuid().as_raw())
         || (stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0)
     {
         return Err(Errno::ACCESS);
     }
-    if filesystem.case_sensitive_directory(fd)? {
-        Ok(())
-    } else {
-        Err(Errno::INVAL)
-    }
-}
-
-fn verified_filesystem(fd: &OwnedFd) -> rustix::io::Result<Filesystem> {
-    let filesystem = Filesystem::inspect(fd)?;
-    if filesystem.known_posix_access() {
-        Ok(filesystem)
-    } else {
-        Err(Errno::OPNOTSUPP)
-    }
+    platform::verify_directory(fd)
 }
 
 fn verify_file(stat: &Stat, exact_mode: bool) -> rustix::io::Result<()> {
@@ -207,7 +196,7 @@ fn existing_file(
         Err(error) => return Err(error),
     }
     let fd = fs::openat(parent, name, SAFE_OPEN | access, Mode::empty())?;
-    verified_filesystem(&fd)?;
+    platform::verify_file(&fd)?;
     verify_file(&fs::fstat(&fd)?, exact_mode)?;
     Ok(Some(fd))
 }
@@ -219,7 +208,7 @@ fn create_file(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
         SAFE_OPEN | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
         USER_FILE,
     )?;
-    verified_filesystem(&fd)?;
+    platform::verify_file(&fd)?;
     verify_file(&fs::fstat(&fd)?, true)?;
     Ok(fd)
 }

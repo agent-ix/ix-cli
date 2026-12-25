@@ -9,8 +9,9 @@ use std::time::Duration;
 use ix_trace_rs::implements;
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use zeroize::Zeroizing;
 
-use crate::readiness::authorized_client;
+use crate::readiness::{authorized_client, bearer_client};
 use crate::{Context, Error, ErrorCode};
 
 /// Longest time for one request, including its complete reply.
@@ -77,6 +78,20 @@ pub trait KubernetesApi: Sync {
     /// # Errors
     /// Returns a typed transport failure. A refusal by the server is a reply.
     fn send(&self, request: ApiRequest<'_>) -> Result<ApiReply, Error>;
+
+    /// Send one request that also carries an operator token for the service behind the
+    /// Service proxy. The API server consumes `Authorization`, so the token travels in
+    /// `X-Ix-Operator-Authorization`.
+    ///
+    /// # Errors
+    /// Refuses a transport that cannot carry the header, and returns the failures of `send`.
+    fn send_as_operator(&self, request: ApiRequest<'_>, token: &str) -> Result<ApiReply, Error> {
+        let _ = (request, token);
+        Err(Error::new(
+            ErrorCode::Unavailable,
+            "This Kubernetes transport cannot carry an operator token.",
+        ))
+    }
 }
 
 /// Client that is bound to the endpoint, trust and principal of one context.
@@ -94,6 +109,14 @@ impl Context {
     pub fn api(&self) -> Result<ApiClient, Error> {
         ApiClient::new(self.server(), self.ca_data(), &self.user, REQUEST_LIMIT)
     }
+
+    /// Open the same verified API with only the supplied bearer token as its principal.
+    ///
+    /// # Errors
+    /// Refuses a token or trust anchor that cannot be used.
+    pub fn bearer_api(&self, token: &str) -> Result<ApiClient, Error> {
+        ApiClient::bearer(self.server(), self.ca_data(), token, REQUEST_LIMIT)
+    }
 }
 
 impl ApiClient {
@@ -110,11 +133,48 @@ impl ApiClient {
             authorization,
         })
     }
+
+    pub(crate) fn bearer(
+        server: &str,
+        ca_data: &str,
+        token: &str,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        let (client, authorization) = bearer_client(ca_data, token, timeout)?;
+        Ok(Self {
+            client,
+            server: server.trim_end_matches('/').to_owned(),
+            authorization: Some(authorization),
+        })
+    }
 }
 
 impl KubernetesApi for ApiClient {
     #[implements("FR-160-AC-1")]
     fn send(&self, request: ApiRequest<'_>) -> Result<ApiReply, Error> {
+        self.dispatch(request, None)
+    }
+
+    #[implements("FR-152-AC-1")]
+    fn send_as_operator(&self, request: ApiRequest<'_>, token: &str) -> Result<ApiReply, Error> {
+        let value = Zeroizing::new(format!("Bearer {token}"));
+        let mut header = HeaderValue::from_str(&value).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "The operator token has an invalid form.",
+            )
+        })?;
+        header.set_sensitive(true);
+        self.dispatch(request, Some(header))
+    }
+}
+
+impl ApiClient {
+    fn dispatch(
+        &self,
+        request: ApiRequest<'_>,
+        operator: Option<HeaderValue>,
+    ) -> Result<ApiReply, Error> {
         let failed = || {
             Error::new(
                 ErrorCode::Provider,
@@ -141,6 +201,9 @@ impl KubernetesApi for ApiClient {
         .header(ACCEPT, request.accept.unwrap_or("application/json"));
         if let Some(value) = &self.authorization {
             call = call.header(AUTHORIZATION, value.clone());
+        }
+        if let Some(value) = operator {
+            call = call.header("X-Ix-Operator-Authorization", value);
         }
         if !request.body.is_empty() {
             call = call

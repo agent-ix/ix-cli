@@ -20,7 +20,8 @@ use ix_tunnel::{ChartOrigin, ConnectorOutcome, Credentials, DeferredCleanup, Err
 use serde_json::{Value, json};
 use support::{
     APP_SENTINEL, ChartRender, Fence, HelmFault, REGISTRY_SENTINEL, ReadFault, Release,
-    RolloutState, Secret, TOKEN_SENTINEL, TestResult, connector_deployment, foreign_ingress, seal,
+    RolloutState, Secret, TOKEN_SENTINEL, TestResult, connector_deployment, foreign_ingress, hosts,
+    seal,
 };
 use world::{World, credentials, selector};
 
@@ -71,7 +72,10 @@ fn a_compatible_chart_receives_only_the_secret_reference() -> TestResult {
     let release = world.cluster.release("platform", "cloudflared");
     assert_eq!(
         release.map(|release| release.values),
-        Some(json!({ "tunnel": { "secret": { "name": SECRET, "key": "token" } } }))
+        Some(json!({
+            "tunnelTokenSecret": { "name": SECRET, "key": "token" },
+            "routing": { "hosts": ["docs.example.dev"] },
+        }))
     );
     let stored = world.cluster.secrets.borrow().get(SECRET).cloned();
     let stored = stored.ok_or("the credential Secret is missing")?;
@@ -150,6 +154,57 @@ fn incompatible_charts_and_foreign_objects_cause_no_write() -> TestResult {
             .install("platform", "cloudflared", Release::service()))?,
         conflict
     );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-123-AC-7")]
+fn a_chart_that_forwards_anything_else_is_refused_before_the_secret() -> TestResult {
+    for render in [
+        ChartRender::Unconfigured,
+        ChartRender::CatchAll,
+        ChartRender::ExtraHost,
+        ChartRender::MissingHost,
+        ChartRender::HostRewrite,
+        ChartRender::PathRule,
+    ] {
+        let world = World::new()?;
+        world.cluster.render.set(render);
+        assert_eq!(
+            code(&world.up()?),
+            Some(ErrorCode::Unadmitted),
+            "{render:?}"
+        );
+        assert_eq!(world.cluster.write_lines(), [] as [String; 0], "{render:?}");
+        assert_eq!(world.state()?, Value::Null, "{render:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-123-AC-7")]
+fn a_changed_host_list_upgrades_the_connector_once() -> TestResult {
+    let world = World::new()?;
+    world.up()??;
+    for names in [
+        &["blog.example.dev", "docs.example.dev"][..],
+        &["blog.example.dev"],
+    ] {
+        *world.profile.hosts.borrow_mut() = hosts(names);
+        world.cluster.reset_calls();
+        assert_eq!(world.up()??.connector, ConnectorOutcome::Reconciled);
+        let lines = world.cluster.write_lines();
+        assert!(
+            matches!(&lines[..], [only] if only.starts_with("upgrade --install cloudflared")),
+            "{lines:?}"
+        );
+        let release = world.cluster.release("platform", "cloudflared");
+        let values = release.map(|release| release.values).unwrap_or_default();
+        assert_eq!(values.pointer("/routing/hosts"), Some(&json!(names)));
+        world.cluster.reset_calls();
+        assert_eq!(world.up()??.connector, ConnectorOutcome::Retained);
+        assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
+    }
     Ok(())
 }
 

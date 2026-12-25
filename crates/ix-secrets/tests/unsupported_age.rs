@@ -3,7 +3,7 @@
 
 //! Non-Linux age refusal without accessing credential files.
 
-#![cfg(not(target_os = "linux"))]
+#![cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "macos-age"))))]
 #![allow(clippy::expect_used)]
 
 use std::ffi::OsString;

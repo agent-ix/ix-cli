@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Installed profiles and bundles through the built host (FR-180 and FR-181).
+//! Installed profiles, bundles and servers through the built host (FR-180 and FR-181).
 
 use ix_marketplace::CatalogSources;
 use ix_marketplace::lifecycle::ReceiptId;
@@ -282,6 +282,49 @@ fn an_unusable_selection_is_refused_before_helm() -> Test {
         &["--bundle", &profile, "--latest"],
         &["--project", "demo"],
         &["--profile", STACK],
+    ] {
+        let (code, _) = site.refused(&[args, &["--plan"]].concat())?;
+        assert_eq!(code, "invalid_invocation", "{args:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-181-AC-10", "FR-054-AC-5")]
+fn one_server_is_planned_alone_and_an_unusable_one_makes_no_helm_call() -> Test {
+    let site = Site::new()?;
+    site.publish("1.0.0", API_DEFAULTS)?;
+    let server = format!("{SERVICES}:api");
+    let refused = |name: &str| site.refused(&["--server", name, "--plan"]);
+    assert_eq!(refused(&server)?.0, "receipt_missing");
+    site.approve(&["install", STACK, "--inactive"]);
+    assert_eq!(refused(&server)?.0, "module_inactive");
+    site.approve(&["install", STACK]);
+    let rows = site.preview(&["--server", &server, "--diff"])?;
+    assert_eq!(names(&rows), ["api"]);
+    assert_only_reads(&site.0.calls()?);
+    // The profile that also names the server adds no defaults.
+    assert!(!site.0.path("values").exists());
+
+    let (code, message) = refused(&format!("{SERVICES}:absent"))?;
+    assert!(
+        !code.is_empty() && code != "invalid_invocation",
+        "{message}"
+    );
+    // A profile is not a server.
+    let (code, message) = refused(&format!("{STACK}:development"))?;
+    assert!(
+        !code.is_empty() && code != "invalid_invocation",
+        "{message}"
+    );
+    for args in [
+        &["--server", &*server, "--profile", &server][..],
+        &["--server", &server, "--bundle", &server],
+        &["--server", &server, "demo"],
+        &["--server", &server, "--from-source"],
+        &["--server", &server, "--src"],
+        &["--server", &server, "--latest"],
+        &["--server", SERVICES],
     ] {
         let (code, _) = site.refused(&[args, &["--plan"]].concat())?;
         assert_eq!(code, "invalid_invocation", "{args:?}");

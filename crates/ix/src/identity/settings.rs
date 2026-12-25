@@ -645,6 +645,7 @@ pub(super) fn run(
     store: &Client<'_, impl Executor>,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
 ) -> Result<Report, Failure> {
+    store.require_elevated()?;
     run_with(request, store, read)
 }
 
