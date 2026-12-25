@@ -335,6 +335,12 @@ mod unix {
             if let Some(path) = std::env::var_os("PATH") {
                 command.env("PATH", path);
             }
+            if let Some(config) = request.kubeconfig {
+                // Without a home, Helm would put its discovery cache in the working directory.
+                let mut cache = config.to_owned();
+                cache.push(".cache");
+                command.env("KUBECACHEDIR", cache);
+            }
         }
         if let Some(config) = request.kubeconfig {
             command.env("KUBECONFIG", config);

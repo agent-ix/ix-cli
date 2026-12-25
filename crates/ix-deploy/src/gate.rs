@@ -4,11 +4,15 @@
 //! Invocation-owned endpoint that admits the API requests of one Helm command (FR-160).
 
 mod http;
+mod narrow;
 mod policy;
+mod protobuf;
 
 use std::fmt::Write as _;
+use std::fs::{OpenOptions, Permissions};
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -17,7 +21,7 @@ use std::thread;
 use ix_cluster::KubernetesApi;
 use ix_trace_rs::implements;
 use serde_json::json;
-use tempfile::NamedTempFile;
+use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use policy::Policy;
@@ -66,7 +70,7 @@ pub(crate) fn run<T>(
                 }
             }
         });
-        command(config.path())
+        command(&config.path().join(CONFIG))
     });
     let policy = policy.into_inner().unwrap_or_else(PoisonError::into_inner);
     Ok((result, policy.verdict()))
@@ -93,8 +97,13 @@ fn serve(
     token: &str,
 ) -> io::Result<()> {
     let answer = match http::Request::read(&mut connection)? {
-        Some(request) if request.bears(token) => policy::answer(policy, api, &request),
-        Some(_) => policy::Answer::refused(401, "The request has no invocation token."),
+        Some(mut request) => {
+            if request.redeem(token) {
+                policy::answer(policy, api, &request)
+            } else {
+                policy::Answer::refused(401, "The request has no invocation token.")
+            }
+        }
         None => policy::Answer::refused(400, "The request is outside the supported protocol."),
     };
     http::respond(&mut connection, answer)?;
@@ -111,18 +120,33 @@ fn token() -> Option<Zeroizing<String>> {
     Some(token)
 }
 
-fn kubeconfig(address: SocketAddr, context: &str, token: &str) -> io::Result<NamedTempFile> {
+/// File name of the kubeconfig in its private directory.
+const CONFIG: &str = "config";
+
+/// Name the endpoint with the token as its base path.
+///
+/// Kubernetes clients send user credentials only to a TLS server, but they keep the base
+/// path of a plain one in every request.
+/// The directory also takes the discovery cache of Helm and ends with the command.
+fn kubeconfig(address: SocketAddr, context: &str, token: &str) -> io::Result<TempDir> {
     const NAME: &str = "ix";
-    let mut file = NamedTempFile::new()?;
+    let directory = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
     let config = json!({
         "apiVersion": "v1",
         "kind": "Config",
         "current-context": context,
-        "clusters": [{"name": NAME, "cluster": {"server": format!("http://{address}")}}],
+        "clusters": [{"name": NAME, "cluster": {"server": format!("http://{address}/{token}")}}],
         "contexts": [{"name": context, "context": {"cluster": NAME, "user": NAME}}],
-        "users": [{"name": NAME, "user": {"token": token}}],
+        "users": [{"name": NAME, "user": {}}],
     });
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.path().join(CONFIG))?;
     file.write_all(config.to_string().as_bytes())?;
     file.flush()?;
-    Ok(file)
+    Ok(directory)
 }

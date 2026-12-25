@@ -242,7 +242,7 @@ impl Api {
                     json_reply(
                         200,
                         &json!({
-                            "apiVersion": "v1", "kind": "List",
+                            "apiVersion": "v1", "kind": list_kind(path),
                             "metadata": {"resourceVersion": state.version.to_string()},
                             "items": items,
                         }),
@@ -302,9 +302,10 @@ impl Api {
             }
         }
         if initial {
+            let (version, kind) = served_kind(&selection.collection).unwrap_or_default();
             pending.extend(event_line(
                 "BOOKMARK",
-                &json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+                &json!({"apiVersion": version, "kind": kind, "metadata": {
                     "resourceVersion": state.version.to_string(),
                     "annotations": {"k8s.io/initial-events-end": "true"},
                 }}),
@@ -545,6 +546,19 @@ fn refusal(status: u16) -> ApiReply {
 
 fn served() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
     KINDS.into_iter().chain(OTHERS)
+}
+
+/// Kind of the typed list that a collection returns.
+fn list_kind(path: &str) -> String {
+    let (_, kind) = served_kind(path).unwrap_or_default();
+    format!("{kind}List")
+}
+
+fn served_kind(path: &str) -> Option<(&'static str, &'static str)> {
+    let plural = path.rsplit('/').next()?;
+    served()
+        .find(|(_, _, known)| *known == plural)
+        .map(|(version, kind, _)| (version, kind))
 }
 
 fn is_collection(path: &str) -> bool {

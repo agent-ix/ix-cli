@@ -23,23 +23,22 @@ type Failure = Box<dyn std::error::Error>;
 
 /// Requests of one client process to one API endpoint.
 pub(super) struct Client {
-    server: String,
-    token: String,
+    address: String,
+    base: String,
 }
 
 impl Client {
     pub(super) fn open(kubeconfig: &Path) -> Result<Self, Failure> {
         let config: Value = serde_json::from_slice(&fs::read(kubeconfig)?)?;
-        let text = |pointer: &str| {
-            config
-                .pointer(pointer)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
+        let server = config
+            .pointer("/clusters/0/cluster/server")
+            .and_then(Value::as_str)
+            .and_then(|server| server.strip_prefix("http://"))
+            .ok_or("no server")?;
+        let (address, base) = server.split_once('/').unwrap_or((server, ""));
         Ok(Self {
-            server: text("/clusters/0/cluster/server").replace("http://", ""),
-            token: text("/users/0/user/token"),
+            address: address.to_owned(),
+            base: format!("/{base}"),
         })
     }
 
@@ -60,15 +59,15 @@ impl Client {
             body.to_string()
         };
         self.raw(&format!(
-            "{method} {path} HTTP/1.1\r\nHost: fixture\r\nAuthorization: Bearer {}\r\nContent-Type: {format}\r\nContent-Length: {}\r\n\r\n{body}",
-            self.token,
+            "{method} {}{path} HTTP/1.1\r\nHost: fixture\r\nContent-Type: {format}\r\nContent-Length: {}\r\n\r\n{body}",
+            self.base,
             body.len()
         ))
     }
 
     /// Send exact bytes and read the status and the JSON body.
     pub(super) fn raw(&self, request: &str) -> Result<(u16, Value), Failure> {
-        let mut stream = TcpStream::connect(&self.server)?;
+        let mut stream = TcpStream::connect(&self.address)?;
         stream.write_all(request.as_bytes())?;
         let mut reply = String::new();
         stream.read_to_string(&mut reply)?;
@@ -316,7 +315,11 @@ fn hooks(
         if hook.policy().contains("before-hook-creation") {
             delete()?;
         }
-        client.confirmed("POST", &hook.collection(namespace), &hook.body)?;
+        let mut body = hook.body.clone();
+        if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("namespace".to_owned(), namespace.into());
+        }
+        client.confirmed("POST", &hook.collection(namespace), &body)?;
         let state = client.confirmed("GET", &path, &Value::Null)?;
         let failed = state
             .pointer("/status/conditions/0/type")

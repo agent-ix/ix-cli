@@ -67,11 +67,16 @@ struct Host {
 impl Host {
     fn helm(&self, args: &[&str], config: Option<&OsStr>) -> io::Result<CommandResult> {
         if let Some(binary) = &self.helm {
-            let output = Command::new(binary)
+            let mut cache = config.unwrap_or_default().to_owned();
+            cache.push(".cache");
+            let output = Command::new("timeout")
+                .arg("30")
+                .arg(binary)
                 .args(args)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("KUBECONFIG", config.unwrap_or_default())
+                .env("KUBECACHEDIR", cache)
                 .output()?;
             if std::env::var_os("IX_TEST_VERBOSE").is_some() && !output.stderr.is_empty() {
                 eprintln!("{args:?}: {}", String::from_utf8_lossy(&output.stderr));

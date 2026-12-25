@@ -26,7 +26,6 @@ pub(super) struct Request {
     pub(super) accept: Option<String>,
     pub(super) content_type: Option<String>,
     pub(super) body: Vec<u8>,
-    authorization: Zeroizing<String>,
 }
 
 impl Request {
@@ -77,14 +76,12 @@ impl Request {
             accept: None,
             content_type: None,
             body: Vec::new(),
-            authorization: Zeroizing::default(),
         };
         let mut length = 0;
         for line in lines.filter(|line| !line.is_empty()) {
             let (name, value) = line.split_once(':')?;
             let value = value.trim();
             match name.to_ascii_lowercase().as_str() {
-                "authorization" => value.clone_into(&mut request.authorization),
                 "accept" => request.accept = Some(value.to_owned()),
                 "content-type" => request.content_type = Some(value.to_owned()),
                 "content-length" => {
@@ -100,13 +97,20 @@ impl Request {
         Some((request, length))
     }
 
-    /// Whether the request carries the bearer token of this invocation.
-    pub(super) fn bears(&self, token: &str) -> bool {
-        self.authorization
-            .strip_prefix("Bearer ")
-            .is_some_and(|value| {
-                verify_slices_are_equal(value.as_bytes(), token.as_bytes()).is_ok()
-            })
+    /// Remove the token of this invocation from the path, or report that it is missing.
+    pub(super) fn redeem(&mut self, token: &str) -> bool {
+        let Some((presented, path)) = self
+            .path
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_once('/'))
+        else {
+            return false;
+        };
+        if verify_slices_are_equal(presented.as_bytes(), token.as_bytes()).is_err() {
+            return false;
+        }
+        self.path = format!("/{path}");
+        true
     }
 }
 

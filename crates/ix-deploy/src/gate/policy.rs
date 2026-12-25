@@ -13,6 +13,8 @@ use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
 use super::http::Request;
+use super::narrow;
+use super::protobuf::{self, PROTOBUF};
 use crate::error::conflict;
 use crate::kube::{delete_options, job_state, object_version, received, with_version};
 use crate::patch::{admits_patch, helm_object, same_object};
@@ -26,6 +28,7 @@ use crate::{
 /// Seconds after which the API server ends a watch that Helm can open again.
 const WATCH_SECONDS: &str = "5";
 const STRATEGIC: &str = "application/strategic-merge-patch+json";
+const APPLY: &str = "application/apply-patch+yaml";
 /// Read options that select or page objects without widening the admitted name.
 const LIST_OPTIONS: [&str; 8] = [
     "limit",
@@ -147,6 +150,24 @@ pub(super) struct Policy<'a> {
     verdict: Verdict,
 }
 
+/// Read that the endpoint forwards.
+struct AdmittedRead {
+    path: String,
+    watch: bool,
+    /// Objects to keep in the reply, when the path covers a whole collection.
+    names: Option<BTreeSet<String>>,
+}
+
+impl AdmittedRead {
+    const fn one(path: String) -> Self {
+        Self {
+            path,
+            watch: false,
+            names: None,
+        }
+    }
+}
+
 /// Object named by a request path.
 enum Target {
     Object(ObjectKey),
@@ -208,7 +229,7 @@ pub(super) fn answer(
         // A read holds the policy only for its admission, so a watch blocks no write.
         let path = lock().admit_read(request);
         return match path {
-            Some((path, watch)) => read(api, &path, request, watch),
+            Some(admitted) => read(api, admitted, request),
             None => Answer::refused(403, "The read is outside the admitted release."),
         };
     }
@@ -222,24 +243,33 @@ pub(super) fn answer(
     }
 }
 
-fn read(api: &dyn KubernetesApi, path: &str, request: &Request, watch: bool) -> Answer {
+fn read(api: &dyn KubernetesApi, admitted: AdmittedRead, request: &Request) -> Answer {
     let accept = request
         .accept
         .as_deref()
         .filter(|_| is_discovery(&request.path));
     let reply = api.send(ApiRequest {
         accept,
-        ..ApiRequest::get(path)
+        ..ApiRequest::get(&admitted.path)
     });
     match reply {
-        Ok(reply) if watch && reply.status == 200 => Answer {
+        Ok(reply) if admitted.watch && reply.status == 200 => Answer {
             status: reply.status,
             content_type: reply
                 .content_type
                 .unwrap_or_else(|| "application/json".to_owned()),
-            body: Body::Stream(reply.body),
+            body: Body::Stream(match admitted.names {
+                Some(names) => Box::new(narrow::Events::new(reply.body, names)),
+                None => reply.body,
+            }),
         },
-        Ok(reply) => match received(reply) {
+        Ok(reply) => match received(reply).and_then(|(status, kind, bytes)| {
+            let bytes = match &admitted.names {
+                Some(names) if status == 200 => narrow::list(&bytes, names)?,
+                _ => bytes,
+            };
+            Some((status, kind, bytes))
+        }) {
             Some((status, kind, bytes)) => Answer::whole(status, kind, bytes),
             None => Answer::refused(502, "The Kubernetes reply is incomplete."),
         },
@@ -298,10 +328,21 @@ impl<'a> Policy<'a> {
         self.scope.contains(key) || self.previous.is_some_and(|scope| scope.contains(key))
     }
 
-    /// Path to forward for an admitted read, and whether it is a watch.
-    fn admit_read(&self, request: &Request) -> Option<(String, bool)> {
+    /// Names of the release objects in one collection.
+    fn known_names(&self, collection: &ObjectKey) -> BTreeSet<String> {
+        self.scope
+            .objects()
+            .chain(self.previous.into_iter().flat_map(RenderScope::objects))
+            .filter(|key| key.collection() == collection.collection())
+            .map(|key| key.name().to_owned())
+            .collect()
+    }
+
+    /// Decide one read. A selector may narrow it, never widen it.
+    #[implements("FR-160-AC-1", "FR-160-AC-8")]
+    fn admit_read(&self, request: &Request) -> Option<AdmittedRead> {
         if is_discovery(&request.path) {
-            return Some((request.path.clone(), false));
+            return Some(AdmittedRead::one(request.path.clone()));
         }
         let option = |name: &str| {
             request
@@ -311,10 +352,10 @@ impl<'a> Policy<'a> {
                 .map(|(_, value)| value.as_str())
         };
         match Target::parse(&request.path)? {
-            Target::Object(key) => {
-                (self.is_known(&key) || self.is_revision(&key)).then(|| (key.path(), false))
-            }
+            Target::Object(key) => (self.is_known(&key) || self.is_revision(&key))
+                .then(|| AdmittedRead::one(key.path())),
             Target::Collection(key) => {
+                let mut names = None;
                 let mut query = form_urlencoded::Serializer::new(String::new());
                 if let Some(selector) = option("labelSelector") {
                     // Helm's own terms may narrow this selector, never widen it.
@@ -329,12 +370,19 @@ impl<'a> Policy<'a> {
                         return None;
                     }
                     query.append_pair("labelSelector", selector);
-                } else {
-                    let name = option("fieldSelector")?.strip_prefix("metadata.name=")?;
+                } else if let Some(selector) = option("fieldSelector") {
+                    let name = selector.strip_prefix("metadata.name=")?;
                     let object = key.named(name)?;
                     if !self.is_known(&object) {
                         return None;
                     }
+                } else {
+                    // Helm 4 waits for hooks over their whole namespace.
+                    let known = self.known_names(&key);
+                    if known.is_empty() {
+                        return None;
+                    }
+                    names = Some(known);
                 }
                 let watch = matches!(option("watch"), Some("true" | "1"));
                 for (name, value) in &request.query {
@@ -345,7 +393,11 @@ impl<'a> Policy<'a> {
                 if watch {
                     query.append_pair("timeoutSeconds", WATCH_SECONDS);
                 }
-                Some((format!("{}?{}", key.collection(), query.finish()), watch))
+                Some(AdmittedRead {
+                    path: format!("{}?{}", key.collection(), query.finish()),
+                    watch,
+                    names,
+                })
             }
         }
     }
@@ -356,6 +408,8 @@ impl<'a> Policy<'a> {
         }
         let body = if request.body.is_empty() {
             Value::Null
+        } else if request.content_type.as_deref() == Some(PROTOBUF) {
+            protobuf::decode(&request.body).ok_or(OUTSIDE)?
         } else {
             serde_json::from_slice(&request.body).map_err(|_| OUTSIDE)?
         };
@@ -380,6 +434,14 @@ impl<'a> Policy<'a> {
                 if request.content_type.as_deref() == Some(STRATEGIC) =>
             {
                 self.patch(&key, &body)
+            }
+            // Helm 4 uninstalls with server-side apply for its hooks and has no option for it.
+            // A create is the only admitted write of a complete hook.
+            (ApiMethod::Patch, Target::Object(key))
+                if matches!(self.operation, Operation::Uninstall)
+                    && request.content_type.as_deref() == Some(APPLY) =>
+            {
+                self.create(&key, &body)
             }
             (ApiMethod::Delete, Target::Object(key)) if self.is_revision(&key) => {
                 self.delete_revision(&key)
