@@ -18,9 +18,9 @@ use ix_discovery::{
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher,
-    CatalogSource, CatalogSourceId, InstallScope, LocalCatalogPath, Marketplace, MetadataOrigin,
-    PublisherId, SearchMode, SearchRequest, ServerOffer, ServerSearchReport, SourceLocation,
-    TargetPlatform,
+    CatalogSource, CatalogSourceId, ContributionOffer, ContributionSearchReport, InstallScope,
+    LocalCatalogPath, Marketplace, MetadataOrigin, PublisherId, SearchMode, SearchRequest,
+    SourceLocation, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use tempfile::tempdir;
@@ -312,13 +312,13 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
 struct ServerFixture {
     scope: InstallScope,
     artifact: ArtifactIdentity,
-    offer: ServerOffer,
+    offer: ContributionOffer,
     refusal: Option<DiscoveryErrorCode>,
     activation_calls: Rc<Cell<usize>>,
 }
 
 impl ServerFixture {
-    fn new(directory: &std::path::Path) -> (Self, ServerSearchReport) {
+    fn new(directory: &std::path::Path) -> (Self, ContributionSearchReport) {
         let (marketplace, _) = marketplace_fixture(directory, &["primary"]);
         let servers = marketplace
             .search_servers(SearchRequest {
@@ -352,7 +352,7 @@ impl ActivatedServerProvider for ServerFixture {
     fn active_server(
         &self,
         _scope: &InstallScope,
-        _offer: &ServerOffer,
+        _offer: &ContributionOffer,
     ) -> Result<ActiveServer<Self::ReceiptLease>, DiscoveryError> {
         self.activation_calls.set(self.activation_calls.get() + 1);
         if let Some(code) = self.refusal {
@@ -579,6 +579,13 @@ fn a_source_or_text_filter_cannot_hide_a_short_name_collision() {
             .unwrap_err()
             .code(),
         DiscoveryErrorCode::Ambiguous
+    );
+    let elements = marketplace.search_elements(request).unwrap();
+    assert_eq!(
+        select_discovered(charts, &elements, selector)
+            .unwrap_err()
+            .code(),
+        DiscoveryErrorCode::InvalidMetadata
     );
     let offer = complete.offers().first().unwrap();
     let exact = DeployableSelector::MarketplaceRelease {

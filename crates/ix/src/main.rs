@@ -9,6 +9,7 @@ mod authoring;
 mod config;
 mod diagnostics;
 mod dispatch;
+mod elements;
 mod help;
 mod lifecycle;
 mod marketplace;

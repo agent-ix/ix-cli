@@ -1319,6 +1319,7 @@ dependencies = [
  "ix-authoring",
  "ix-cli-kit",
  "ix-config",
+ "ix-elements",
  "ix-marketplace",
  "ix-module",
  "ix-secrets",
@@ -1398,6 +1399,25 @@ dependencies = [
  "ureq",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "ix-elements"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ix-marketplace",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.24",
+ "ureq",
+ "url",
+ "yaml_serde",
 ]
 
 [[package]]
