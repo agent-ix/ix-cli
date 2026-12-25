@@ -330,14 +330,14 @@ fn external_routing_follows_the_boolean_that_was_set() -> Test {
         host.write("calls", "")?;
         succeeded(&host.up(&["demo", "--from-source", "--offline", "--diff"])?)?;
         let calls = host.calls()?;
-        let sent = calls
+        let values = calls
             .lines()
             .find(|call| call.starts_with("helm template demo "))
             .map(settings)
             .ok_or("the chart was not rendered")?;
-        assert_eq!(sent.get("global.enableExternalHost").copied(), expected);
+        assert_eq!(values.get("global.enableExternalHost").copied(), expected);
         assert_eq!(
-            sent.get("global.externalBaseDomain").copied(),
+            values.get("global.externalBaseDomain").copied(),
             expected.map(|_| "public.invalid")
         );
     }
