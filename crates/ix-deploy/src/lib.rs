@@ -17,8 +17,8 @@ mod values;
 
 pub use credentials::SecretContract;
 pub use effects::{
-    Effect, EffectKind, EffectOwner, EffectSet, ObjectKey, ObjectVersion, SecretDestination,
-    WritePrecondition, admit_effects, admit_secrets,
+    Effect, EffectKind, EffectOwner, EffectSet, ObjectKey, ObjectObservation, ObjectVersion,
+    SecretDestination, WritePrecondition, admit_effects, admit_secrets, plan_helm_effects,
 };
 pub use error::{DeployError, DeployErrorCode};
 pub use helm::{Helm, HelmUpgrade, RenderScope};

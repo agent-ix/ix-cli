@@ -682,3 +682,61 @@ fn source_secret_references_order_release_actions_and_block_dependents() -> Test
     );
     Ok(())
 }
+
+#[test]
+#[trace("FR-112-AC-3", "FR-112-AC-4")]
+fn rendered_helm_upgrade_effects_include_default_hooks_and_owned_pruning() -> Test {
+    let root = TempDir::new()?;
+    project(root.path(), "demo")?;
+    let namespace = Namespace::try_new("preview")?;
+    let plan = source(root.path(), &["demo"], Some(namespace.clone()))?;
+    let release = first(&plan)?;
+    let before = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: old-config\n";
+    let after = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: migrate\n  annotations:\n    helm.sh/hook: pre-upgrade\n";
+    let previous = Helm::new(&RenderFixture::new(before)).render(release)?;
+    let desired = Helm::new(&RenderFixture::new(after)).render(release)?;
+    let old = ObjectKey::try_new("v1", "ConfigMap", namespace.clone(), "old-config")?;
+    let hook = ObjectKey::try_new("batch/v1", "Job", namespace, "migrate")?;
+    let version = ObjectVersion::try_new("fixture".to_owned(), "2".to_owned())?;
+    let owned = EffectOwner::Release(release.key().clone());
+    let mut observed = BTreeMap::from([
+        (
+            hook.clone(),
+            ObjectObservation::Present {
+                owner: None,
+                version: version.clone(),
+                failed_hook: true,
+            },
+        ),
+        (
+            old.clone(),
+            ObjectObservation::Present {
+                owner: Some(owned.clone()),
+                version: version.clone(),
+                failed_hook: false,
+            },
+        ),
+    ]);
+    assert!(plan_helm_effects(release.key(), &desired, Some(&previous), &observed).is_err());
+    observed.insert(
+        hook.clone(),
+        ObjectObservation::Present {
+            owner: Some(owned),
+            version: version.clone(),
+            failed_hook: true,
+        },
+    );
+    let permits = plan_helm_effects(release.key(), &desired, Some(&previous), &observed)?;
+    assert_eq!(
+        permits.precondition(&hook, EffectKind::DeleteFailedHook),
+        Some(&WritePrecondition::Exact(version.clone()))
+    );
+    assert_eq!(
+        permits.precondition(&old, EffectKind::Prune),
+        Some(&WritePrecondition::Exact(version))
+    );
+    assert_eq!(permits.precondition(&hook, EffectKind::Create), None);
+    observed.remove(&old);
+    assert!(plan_helm_effects(release.key(), &desired, Some(&previous), &observed).is_err());
+    Ok(())
+}

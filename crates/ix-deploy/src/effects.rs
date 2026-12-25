@@ -167,6 +167,103 @@ pub struct Effect {
     pub failed_hook: bool,
 }
 
+/// Read result for an object in a chart's complete Helm write set.
+#[derive(Clone)]
+pub enum ObjectObservation {
+    /// The provider confirmed absence for this exact qualified object.
+    Absent,
+    /// Current object identity, ownership and hook condition.
+    Present {
+        /// Verified owner, when the object can be associated with an admitted controller.
+        owner: Option<EffectOwner>,
+        /// Current UID and resource version.
+        version: ObjectVersion,
+        /// Whether an existing hook Job is terminally failed.
+        failed_hook: bool,
+    },
+}
+
+/// Derive normal writes, default hook deletion and revision pruning from observed renders.
+///
+/// # Errors
+/// Refuses missing live evidence, foreign ownership, or unsafe cleanup.
+#[implements("FR-112-AC-3", "FR-112-AC-4")]
+pub fn plan_helm_effects(
+    release: &ReleaseKey,
+    desired: &crate::RenderScope,
+    previous: Option<&crate::RenderScope>,
+    observed: &BTreeMap<ObjectKey, ObjectObservation>,
+) -> Result<EffectSet, DeployError> {
+    let owner = EffectOwner::Release(release.clone());
+    let current = |key: &ObjectKey| {
+        observed.get(key).ok_or_else(|| {
+            DeployError::new(
+                crate::DeployErrorCode::Indeterminate,
+                "A Helm object is missing its current observation.",
+            )
+        })
+    };
+    let create = |key: &ObjectKey| Effect {
+        key: key.clone(),
+        kind: EffectKind::Create,
+        owner: owner.clone(),
+        live_owner: None,
+        precondition: WritePrecondition::Absent,
+        failed_hook: false,
+    };
+    let mut effects = Vec::new();
+    for key in desired.objects() {
+        match current(key)? {
+            ObjectObservation::Absent => effects.push(create(key)),
+            ObjectObservation::Present {
+                owner: live_owner,
+                version,
+                failed_hook,
+            } => {
+                let hook = desired.hooks().contains(key);
+                effects.push(Effect {
+                    key: key.clone(),
+                    kind: if hook {
+                        EffectKind::DeleteFailedHook
+                    } else {
+                        EffectKind::Update
+                    },
+                    owner: owner.clone(),
+                    live_owner: live_owner.clone(),
+                    precondition: WritePrecondition::Exact(version.clone()),
+                    failed_hook: *failed_hook,
+                });
+                if hook {
+                    effects.push(create(key));
+                }
+            }
+        }
+    }
+    if let Some(previous) = previous {
+        for key in previous.objects().difference(desired.objects()) {
+            if previous.hooks().contains(key) {
+                continue;
+            }
+            if let ObjectObservation::Present {
+                owner: live_owner,
+                version,
+                ..
+            } = current(key)?
+            {
+                effects.push(Effect {
+                    key: key.clone(),
+                    kind: EffectKind::Prune,
+                    owner: owner.clone(),
+                    live_owner: live_owner.clone(),
+                    precondition: WritePrecondition::Exact(version.clone()),
+                    failed_hook: false,
+                });
+            }
+        }
+    }
+    admit_effects(effects)
+}
+
 /// Admitted writes for exact targets and versions. Payloads stay with the provider.
 pub struct EffectSet(BTreeMap<ObjectKey, EffectPermit>);
 
