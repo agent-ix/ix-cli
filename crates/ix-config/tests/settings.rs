@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Verify IX configuration resolution and transactions through the library API.
+
+#![allow(clippy::expect_used, reason = "failed fixture IO fails the test")]
+
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+use ix_config::{
+    CORE, ConfigError, ConfigRoots, ConfigStore, ErrorCode, Field, FieldKind, FileState,
+    FlagOverride, LOCAL, LocalIngress, Namespace, NamespaceId, Origin,
+};
+use ix_trace_rs::trace;
+use serde_json::json;
+use tempfile::TempDir;
+
+const SCHEMAS: [Namespace; 2] = [CORE, LOCAL];
+
+struct Fixture(TempDir);
+
+impl Fixture {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self(tempfile::tempdir()?))
+    }
+
+    fn path(&self, suffix: &str) -> PathBuf {
+        self.0.path().join(suffix)
+    }
+
+    fn store(&self, no_project: bool) -> Result<ConfigStore<'static>, ConfigError> {
+        ConfigStore::new(self.roots(no_project)?, &SCHEMAS)
+    }
+
+    fn roots(&self, no_project: bool) -> Result<ConfigRoots, ConfigError> {
+        ConfigRoots::resolve(
+            self.0.path(),
+            Some(OsStr::new("user")),
+            no_project,
+            &empty_env,
+        )
+    }
+
+    fn yaml(&self, location: &str, yaml: &str) -> std::io::Result<PathBuf> {
+        let path = self.path(location);
+        write_private(&path, yaml)?;
+        Ok(path)
+    }
+}
+
+fn empty_env(_name: &str) -> Option<OsString> {
+    None
+}
+
+fn write_private(path: &Path, yaml: &str) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    std::io::Write::write_all(&mut options.open(path)?, yaml.as_bytes())
+}
+
+#[trace("FR-075-AC-1")]
+#[test]
+fn selects_native_roots_without_creating_them() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let env = |name: &str| match name {
+        "IX_CONFIG_ROOT" => Some(OsString::from("alternate")),
+        "XDG_CONFIG_HOME" => Some(OsString::from("xdg-config")),
+        "XDG_CACHE_HOME" => Some(OsString::from("xdg-cache")),
+        "HOME" | "USERPROFILE" => Some(OsString::from("home")),
+        _ => None,
+    };
+    let cwd = fixture.0.path();
+    let flag = ConfigRoots::resolve(cwd, Some(OsStr::new("selected")), false, &env)?;
+    assert_eq!(flag.user(), fixture.path("selected"));
+    assert_eq!(flag.user_origin(), &Origin::Flag);
+    assert_eq!(flag.cache(), fixture.path("selected/cache"));
+    assert_eq!(flag.project(), Some(fixture.path(".ix").as_path()));
+    let env_root = ConfigRoots::resolve(cwd, None, true, &env)?;
+    assert_eq!(env_root.user(), fixture.path("alternate"));
+    assert_eq!(
+        env_root.user_origin(),
+        &Origin::Environment("IX_CONFIG_ROOT")
+    );
+    assert_eq!(env_root.cache(), fixture.path("alternate/cache"));
+    assert_eq!(env_root.project(), None);
+    let xdg = ConfigRoots::resolve(cwd, None, true, &|name: &str| {
+        if name == "IX_CONFIG_ROOT" {
+            Some(OsString::new())
+        } else {
+            env(name)
+        }
+    })?;
+    assert_eq!(xdg.user(), fixture.path("xdg-config/ix"));
+    assert_eq!(xdg.cache(), fixture.path("xdg-cache/ix"));
+    let home = ConfigRoots::resolve(cwd, None, true, &|name: &str| {
+        matches!(name, "HOME" | "USERPROFILE").then(|| OsString::from("home"))
+    })?;
+    assert_eq!(home.user(), fixture.path("home/.config/ix"));
+    assert_eq!(home.cache(), fixture.path("home/.cache/ix"));
+    assert!(cwd.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[trace("FR-075-AC-2", "FR-051-AC-1", "FR-047-AC-3")]
+#[test]
+fn merges_nested_layers_and_identifies_each_winner() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fixture.yaml(
+        "user/config.yaml",
+        "logLevel: warn\nupdateCheck:\n  intervalHours: 48\n",
+    )?;
+    fixture.yaml(
+        ".ix/config.yaml",
+        "logLevel: error\nupdateCheck:\n  enabled: false\n",
+    )?;
+    let env = |name: &str| match name {
+        "IX_LOG_LEVEL" => Some(OsString::new()),
+        "IX_UPDATE_CHECK_INTERVAL_HOURS" => Some(OsString::from("72")),
+        _ => None,
+    };
+    let store = fixture.store(false)?;
+    let resolved = store.snapshot(
+        "core",
+        &env,
+        &[FlagOverride {
+            key: "theme",
+            value: json!("dark"),
+        }],
+    )?;
+    for (key, value, origin) in [
+        ("logLevel", json!("error"), Origin::Project),
+        ("updateCheck.enabled", json!(false), Origin::Project),
+        (
+            "updateCheck.intervalHours",
+            json!(72),
+            Origin::Environment("IX_UPDATE_CHECK_INTERVAL_HOURS"),
+        ),
+        ("auth.serviceUrl", json!("https://auth.ix"), Origin::Default),
+        ("theme", json!("dark"), Origin::Flag),
+    ] {
+        assert_eq!(resolved.get(key), Some(&value));
+        assert_eq!(resolved.origins(key), BTreeSet::from([origin]));
+    }
+    assert_eq!(
+        resolved.origins("updateCheck"),
+        BTreeSet::from([
+            Origin::Project,
+            Origin::Environment("IX_UPDATE_CHECK_INTERVAL_HOURS"),
+        ])
+    );
+    fixture.yaml(".ix/config.yaml", "[invalid\n")?;
+    let no_project = fixture.store(true)?.snapshot("core", &env, &[])?;
+    assert_eq!(no_project.get("logLevel"), Some(&json!("warn")));
+    assert_eq!(
+        no_project.origins("logLevel"),
+        BTreeSet::from([Origin::User])
+    );
+    assert_eq!(no_project.files().len(), 1);
+    Ok(())
+}
+
+#[trace("FR-075-AC-3", "FR-075-AC-5")]
+#[test]
+fn reports_bad_files_with_fallback_and_keeps_other_namespaces_usable() -> Result<(), Box<dyn Error>>
+{
+    let fixture = Fixture::new()?;
+    fixture.yaml("user/config.yaml", "logLevel: warn\n")?;
+    fixture.yaml(".ix/config.yaml", "logLevel: [INVALID-CONTENTS\n")?;
+    fixture.yaml(
+        "user/config.d/local.yaml",
+        "concurrency:\n  dockerPull: 11\n",
+    )?;
+    let store = fixture.store(false)?;
+    let snapshot = store.snapshot("core", &empty_env, &[])?;
+    assert_eq!(snapshot.get("logLevel"), Some(&json!("warn")));
+    assert!(snapshot.files().iter().any(|file| file.origin == Origin::Project
+        && matches!(&file.state, FileState::Invalid(error) if error.code() == ErrorCode::InvalidYaml
+            && !error.to_string().contains("INVALID-CONTENTS"))));
+    fixture.yaml(".ix/config.yaml", "github-token: SECRET-SENTINEL\n")?;
+    let snapshot = store.snapshot("core", &empty_env, &[])?;
+    assert_eq!(snapshot.get("logLevel"), Some(&json!("info")));
+    assert!(snapshot.get("github-token").is_none());
+    let incident = snapshot
+        .incident()
+        .ok_or("expected failed merged schema validation")?;
+    assert_eq!(incident.error.code(), ErrorCode::InvalidField);
+    assert_eq!(incident.origins, BTreeSet::from([Origin::Project]));
+    assert!(!incident.error.to_string().contains("SECRET-SENTINEL"));
+    assert_eq!(
+        store
+            .snapshot("local", &empty_env, &[])?
+            .get("concurrency.dockerPull"),
+        Some(&json!(11))
+    );
+    Ok(())
+}
+
+#[trace("FR-075-AC-4", "FR-075-AC-5")]
+#[test]
+fn honors_baseline_types_defaults_and_local_ingress_precedence() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fixture.yaml("user/config.yaml", "auth:\n  expiresAt: '2026-12-24T10:30:00Z'\n  hosts:\n    auth-ix:\n      expiresAt: 42\n      host: auth.ix\n")?;
+    fixture.yaml(
+        "user/config.d/local.yaml",
+        "domain:\n  hosts: [file.ix]\ntunnel:\n  autoStart: 'false'\n",
+    )?;
+    let store = fixture.store(true)?;
+    let env = |name: &str| match name {
+        "IX_TELEMETRY" => Some(OsString::from("false")),
+        "IX_INTERNAL_BASE_DOMAINS" => Some(OsString::from("one.ix, two.ix")),
+        "IX_INTERNAL_BASE_DOMAIN" => Some(OsString::from("single.ix")),
+        "IX_POOL_DOCKER_PULL" => Some(OsString::from("7")),
+        "IX_GITHUB_TOKEN" | "IX_CF_TUNNEL_TOKEN" => Some(OsString::from("SECRET-SENTINEL")),
+        _ => None,
+    };
+    let core = store.snapshot("core", &env, &[])?;
+    assert_eq!(core.get("telemetry.enabled"), Some(&json!(true)));
+    assert_eq!(
+        core.get("auth.expiresAt"),
+        Some(&json!("2026-12-24T10:30:00Z"))
+    );
+    assert_eq!(core.get("auth.hosts.auth-ix.expiresAt"), Some(&json!(42)));
+    assert!(core.get("github-token").is_none());
+    let local = store.snapshot("local", &env, &[])?;
+    assert_eq!(local.get("cluster.defaultTags"), Some(&json!(["ix-core"])));
+    assert_eq!(local.get("concurrency.dockerPull"), Some(&json!(7)));
+    assert_eq!(local.get("tunnel.autoStart"), Some(&json!(false)));
+    assert_eq!(local.get("domain.hosts"), Some(&json!(["file.ix"])));
+    assert_eq!(LocalIngress::resolve(&local, &env)?.hosts, ["single.ix"]);
+    let invalid = LocalIngress::resolve(&local, &|name: &str| {
+        (name == "IX_INTERNAL_BASE_DOMAIN").then(|| OsString::from("invalid"))
+    })
+    .expect_err("reject an invalid singular environment binding");
+    assert_eq!(invalid.code(), ErrorCode::InvalidField);
+    Ok(())
+}
+
+#[trace("FR-076-AC-1", "FR-051-AC-2", "FR-047-AC-3")]
+#[test]
+fn serializes_read_modify_write_with_the_npm_writer_lock() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let file = fixture.yaml("user/config.yaml", "logLevel: warn\n")?;
+    let lock = fixture.yaml(
+        "user/config.yaml.lock",
+        &format!("{}\n", std::process::id()),
+    )?;
+    let store = fixture.store(true)?;
+    let (started_tx, started_rx) = mpsc::channel();
+    std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+        let first = scope.spawn(|| {
+            started_tx.send(()).expect("connected test channel");
+            store.set("core", "theme", "dark")
+        });
+        let second = scope.spawn(|| store.set("core", "updateCheck.intervalHours", "12"));
+        started_rx.recv()?;
+        assert_eq!(fs::read_to_string(&file)?, "logLevel: warn\n");
+        assert_eq!(
+            fs::read_to_string(&lock)?,
+            format!("{}\n", std::process::id())
+        );
+        write_private(&file, "logLevel: error\n")?;
+        fs::remove_file(&lock)?;
+        first.join().expect("writer joined")?;
+        second.join().expect("writer joined")?;
+        Ok(())
+    })?;
+    assert!(!lock.exists());
+    let snapshot = store.snapshot("core", &empty_env, &[])?;
+    assert_eq!(snapshot.get("theme"), Some(&json!("dark")));
+    assert_eq!(snapshot.get("updateCheck.intervalHours"), Some(&json!(12)));
+    assert_eq!(snapshot.get("logLevel"), Some(&json!("error")));
+    Ok(())
+}
+
+#[trace("FR-076-AC-2", "FR-076-AC-3", "FR-051-AC-2", "FR-047-AC-3")]
+#[test]
+fn protects_prior_bytes_and_allows_explicit_repair() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let original = "unknownKey: sentinel\n";
+    let original_path = fixture.yaml("user/config.yaml", original)?;
+    let store = fixture.store(false)?;
+    let error = store
+        .set("core", "theme", "dark")
+        .expect_err("strict schema must reject unknown key");
+    assert_eq!(error.code(), ErrorCode::InvalidField);
+    assert!(error.to_string().contains("unknownKey"));
+    assert!(!error.to_string().contains("sentinel"));
+    assert_eq!(fs::read_to_string(&original_path)?, original);
+
+    for (content, fail, expected) in [
+        ("theme: dark\n", true, ErrorCode::EditorFailed),
+        ("theme: [\n", false, ErrorCode::InvalidYaml),
+        ("theme: invalid\n", false, ErrorCode::InvalidField),
+    ] {
+        let result = store.edit("core", |stage| {
+            assert_ne!(stage, original_path);
+            fs::write(stage, content).expect("write the staged fixture");
+            if fail {
+                return Err(ConfigError::EditorFailed);
+            }
+            Ok(())
+        });
+        assert_eq!(
+            result
+                .expect_err("editor failure must refuse publication")
+                .code(),
+            expected
+        );
+        assert_eq!(fs::read_to_string(&original_path)?, original);
+    }
+    let repaired = "# retained comment\ntheme: dark\n";
+    store.edit("core", |stage| {
+        fs::write(stage, repaired).expect("write repair to stage");
+        Ok(())
+    })?;
+    assert_eq!(fs::read_to_string(&original_path)?, repaired);
+    let conflict = store
+        .edit("core", |stage| {
+            store.set("core", "theme", "light")?;
+            fs::write(stage, "theme: auto\n").expect("write conflicting fixture");
+            Ok(())
+        })
+        .expect_err("another committed version must block the staged edit");
+    assert_eq!(conflict.code(), ErrorCode::EditConflict);
+    assert_eq!(
+        store.snapshot("core", &empty_env, &[])?.get("theme"),
+        Some(&json!("light"))
+    );
+    assert_eq!(fixture.path("user").read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[trace("FR-076-AC-2", "FR-076-AC-4")]
+#[test]
+fn persists_user_settings_and_preserves_other_files_and_admitted_fields()
+-> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    fixture.yaml(".ix/config.d/local.yaml", "concurrency:\n  dockerPull: 9\n")?;
+    let private = fixture.yaml("user/config.d/private.yaml", "cannot: be [parsed\n")?;
+    let owner = Namespace::new(
+        NamespaceId::new("extra")?,
+        &[Field::new("name", FieldKind::Text, Some(r#""default""#))],
+        Some(&FieldKind::Text),
+    );
+    let schemas = [CORE, LOCAL, owner];
+    let store = ConfigStore::new(fixture.roots(false)?, &schemas)?;
+    fixture.yaml("user/config.d/extra.yaml", "name: old\nextra: preserved\n")?;
+    let changed = store.set("extra", "name", "new")?;
+    assert_eq!(changed, fixture.path("user/config.d/extra.yaml"));
+    assert_eq!(
+        store.snapshot("extra", &empty_env, &[])?.get("extra"),
+        Some(&json!("preserved"))
+    );
+    let changed = store.set("local", "cluster.defaultTags", r#"["ix-data"]"#)?;
+    assert_eq!(changed, fixture.path("user/config.d/local.yaml"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&changed)?.permissions().mode() & 0o777, 0o600);
+    }
+    let before = fs::read_to_string(&changed)?;
+    assert!(!before.contains("dockerPull: 9"));
+    assert_eq!(fs::read_to_string(&private)?, "cannot: be [parsed\n");
+    assert_eq!(store.unregistered_files()?, [(Origin::User, private)]);
+    assert_eq!(
+        store
+            .set("local", "concurrency.dockerPull", "bad")
+            .expect_err("invalid numeric value")
+            .code(),
+        ErrorCode::InvalidField
+    );
+    assert_eq!(fs::read_to_string(&changed)?, before);
+    Ok(())
+}
