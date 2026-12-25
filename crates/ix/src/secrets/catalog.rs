@@ -12,7 +12,9 @@ use ix_marketplace::{
     CatalogErrorCode, CatalogSource, CatalogSources, SourceLocation,
 };
 use ix_secrets::policy::authorizes_catalog;
-use ix_secrets::{CatalogAddress, Declaration, SecretsError, SecretsErrorCode};
+use ix_secrets::{
+    CatalogAddress, Declaration, Keyring, SecretsError, SecretsErrorCode, SystemKeyring,
+};
 use ix_trace_rs::implements;
 
 use super::{InvocationSecrets, session_for};
@@ -27,21 +29,29 @@ pub(crate) fn registry(root: &Path) -> CatalogSources {
 }
 
 /// Lazy credential port. Public and cached reads leave the session uninitialized.
-pub(crate) struct CatalogCredentials<'a> {
+pub(crate) struct CatalogCredentials<'a, K = SystemKeyring> {
     roots: &'a ConfigRoots,
-    session: OnceLock<Result<(PathBuf, InvocationSecrets), HostError>>,
+    keyring: K,
+    session: OnceLock<Result<(PathBuf, InvocationSecrets<K>), HostError>>,
 }
 
 impl<'a> CatalogCredentials<'a> {
     pub(crate) const fn new(roots: &'a ConfigRoots) -> Self {
+        Self::with_keyring(roots, SystemKeyring)
+    }
+}
+
+impl<'a, K> CatalogCredentials<'a, K> {
+    const fn with_keyring(roots: &'a ConfigRoots, keyring: K) -> Self {
         Self {
             roots,
+            keyring,
             session: OnceLock::new(),
         }
     }
 }
 
-impl CatalogCredentialLookup for CatalogCredentials<'_> {
+impl<K: Keyring + Copy> CatalogCredentialLookup for CatalogCredentials<'_, K> {
     #[implements("FR-083-AC-1", "FR-083-AC-2", "FR-083-AC-5")]
     fn authorization(
         &self,
@@ -64,7 +74,12 @@ impl CatalogCredentialLookup for CatalogCredentials<'_> {
         let declaration = address(&root, source, reference).map_err(unavailable)?;
         let (pinned_root, session) = self
             .session
-            .get_or_init(|| Ok((root.clone(), session_for(self.roots, root.clone())?)))
+            .get_or_init(|| {
+                Ok((
+                    root.clone(),
+                    session_for(self.roots, root.clone(), self.keyring)?,
+                ))
+            })
             .as_ref()
             .map_err(|_| denied())?;
         if pinned_root != &root {

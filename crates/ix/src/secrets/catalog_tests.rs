@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used)]
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::Permissions;
 use std::io::{self, Read, Write};
@@ -19,7 +20,10 @@ use ix_marketplace::{
     CatalogCache, CatalogFetcher, CatalogSourceId, HttpsEndpoint, Marketplace, NativeFetcher,
     PublisherId, SearchMode, SearchRequest,
 };
-use ix_secrets::{AgeStores, BackendMode, SecretValue, Session, SystemKeyring};
+use ix_secrets::{
+    AgeStores, BackendMode, CredentialAddress, DeleteStatus, Presence, SecretValue, Session,
+    SystemKeyring,
+};
 use ix_trace_rs::trace;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -158,6 +162,75 @@ fn denied_registrations_leave_the_host_session_uninitialized() -> io::Result<()>
     let other_lookup = CatalogCredentials::new(&other_root.roots);
     assert!(other_lookup.authorization(&source, &reference).is_err());
     assert!(other_lookup.session.get().is_none());
+    fixture.assert_no_request();
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct LockedKeyring<'a>(&'a Cell<u32>);
+
+impl Keyring for LockedKeyring<'_> {
+    fn probe(&self) -> Result<(), SecretsError> {
+        Ok(())
+    }
+
+    fn get(&self, _: &CredentialAddress) -> Result<Option<SecretValue>, SecretsError> {
+        self.0.set(self.0.get() + 1);
+        Err(SecretsErrorCode::KeyringLocked.into())
+    }
+
+    fn status(&self, _: &CredentialAddress) -> Result<Presence, SecretsError> {
+        Err(SecretsErrorCode::KeyringFailed.into())
+    }
+
+    fn set(&self, _: &CredentialAddress, _: &SecretValue) -> Result<(), SecretsError> {
+        Err(SecretsErrorCode::KeyringFailed.into())
+    }
+
+    fn delete(&self, _: &CredentialAddress) -> Result<DeleteStatus, SecretsError> {
+        Err(SecretsErrorCode::KeyringFailed.into())
+    }
+}
+
+#[test]
+#[trace("FR-083-AC-2")]
+fn locked_catalog_backend_refuses_before_network_or_retry() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.roots.user().to_owned();
+    let source = private(
+        "fixture",
+        "alpha",
+        fixture.endpoint("/index"),
+        CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference"),
+    );
+    registry(&root)
+        .add(source.clone())
+        .expect("register fixture");
+    let reads = Cell::new(0);
+    let keyring = LockedKeyring(&reads);
+    let lookup = CatalogCredentials::with_keyring(&fixture.roots, keyring);
+    let session = Session::new(
+        BackendMode::Keyring,
+        keyring,
+        AgeStores::new(root.clone(), None),
+        no_env as fn(&str) -> Option<OsString>,
+    );
+    assert!(lookup.session.set(Ok((root, session))).is_ok());
+    let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
+    let error = native
+        .fetch(&source)
+        .expect_err("locked credential refuses before network");
+    assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
+    assert_eq!(
+        error.context().get("reason").map(String::as_str),
+        Some("secret_keyring_locked")
+    );
+    assert!(
+        !error
+            .to_string()
+            .contains(&fixture.listener.local_addr()?.to_string())
+    );
+    assert_eq!(reads.get(), 1);
     fixture.assert_no_request();
     Ok(())
 }

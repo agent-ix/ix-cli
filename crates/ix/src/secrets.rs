@@ -15,7 +15,7 @@ use ix_cli_kit::streams::Record;
 use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
 use ix_marketplace::CatalogCredentialRef;
 use ix_secrets::{
-    AgeStores, BackendMode, BackendSelection, CredentialSource, Declaration, DeleteStatus,
+    AgeStores, BackendMode, BackendSelection, CredentialSource, Declaration, DeleteStatus, Keyring,
     LegacyId, SecretValue, SecretsError, SecretsErrorCode, Session, SystemKeyring,
 };
 use ix_trace_rs::implements;
@@ -85,15 +85,19 @@ const DECLARED: [BuiltinSecret; 5] = [
     GHCR,
 ];
 
-pub(crate) type InvocationSecrets = Session<SystemKeyring, fn(&str) -> Option<OsString>>;
+pub(crate) type InvocationSecrets<K = SystemKeyring> = Session<K, fn(&str) -> Option<OsString>>;
 
 /// Creates a lazy credential session for the selected invocation's user root.
 pub(crate) fn invocation_session(args: &ArgMatches) -> Result<InvocationSecrets, HostError> {
     let roots = invocation_roots(args)?;
-    session_for(&roots, roots.user().to_owned())
+    session_for(&roots, roots.user().to_owned(), SystemKeyring)
 }
 
-fn session_for(roots: &ConfigRoots, storage_root: PathBuf) -> Result<InvocationSecrets, HostError> {
+fn session_for<K: Keyring>(
+    roots: &ConfigRoots,
+    storage_root: PathBuf,
+    keyring: K,
+) -> Result<InvocationSecrets<K>, HostError> {
     let config = ConfigStore::new(roots.clone(), &CORE_SETTINGS)?;
     let snapshot = config.snapshot("core", &process_env, &[])?;
     let backend = snapshot
@@ -103,7 +107,7 @@ fn session_for(roots: &ConfigRoots, storage_root: PathBuf) -> Result<InvocationS
         .map_err(SecretsError::from)?;
     Ok(Session::new(
         BackendMode::try_from(backend)?,
-        SystemKeyring,
+        keyring,
         age_stores(storage_root),
         process_env as fn(&str) -> Option<OsString>,
     ))
@@ -157,7 +161,7 @@ pub(crate) fn run(
     let reference = Reference::parse(raw)?;
     let roots = invocation_roots(args)?;
     let (declaration, root) = reference.bind(&roots)?;
-    let session = session_for(&roots, root.clone())?;
+    let session = session_for(&roots, root.clone(), SystemKeyring)?;
     match action {
         "which" => which(&session, &declaration, output.stdout),
         "set" => set(&session, &declaration, &root, output),
