@@ -14,8 +14,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{
     BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
     Cluster, CommandRequest, CommandResult, Context, CredentialBroker, DownReport, Environment,
-    Error, ErrorCode, Executor, ManifestSource, Mount, Phase, PhaseResult, Power, Program,
-    PromptReply, Question, RefreshMode, Target, TunnelHook,
+    Error, ErrorCode, Executor, ManifestSource, MemberOutcome, Mount, Phase, PhaseResult, Power,
+    Program, PromptReply, Question, RefreshMode, Target, TunnelHook,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -24,12 +24,20 @@ use tempfile::TempDir;
 const TARGET: &str = "example";
 const CONTROL: &str = "example-control-plane";
 const WORKER: &str = "example-worker";
+const LAST_WORKER: &str = "example-worker2";
 const WILDCARD: &str = "ix-dev-wildcard-cert";
 const INGRESS: &str = "ix-tls";
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Fixture {
     state: RefCell<State>,
+}
+
+#[derive(Clone, Copy)]
+enum InspectionFault {
+    Unavailable,
+    Malformed,
+    Replaced,
 }
 
 #[allow(
@@ -46,9 +54,14 @@ struct State {
     fail_list: bool,
     malformed_list: bool,
     forged: bool,
+    bad_kubeconfig: Option<bool>,
     use_scoped: bool,
-    cancel_on_start: bool,
+    cancel_on_start: Option<&'static str>,
+    fault_after_effect: Option<(&'static str, InspectionFault)>,
+    next_inspection: Option<InspectionFault>,
     cancelled: bool,
+    cancel_discovery: bool,
+    missing_cache: Option<(&'static str, &'static str)>,
     fail_export: bool,
     fail_pods: bool,
     cancel_after_leaf: bool,
@@ -72,9 +85,14 @@ impl Fixture {
                 fail_list: false,
                 malformed_list: false,
                 forged: false,
+                bad_kubeconfig: None,
                 use_scoped: false,
-                cancel_on_start: false,
+                cancel_on_start: None,
+                fault_after_effect: None,
+                next_inspection: None,
                 cancelled: false,
+                cancel_discovery: false,
+                missing_cache: None,
                 fail_export: false,
                 fail_pods: false,
                 cancel_after_leaf: false,
@@ -102,6 +120,12 @@ impl Fixture {
 
     fn writes(&self) -> Vec<String> {
         self.state.borrow().writes.clone()
+    }
+
+    fn add_worker(&self) {
+        let mut state = self.state.borrow_mut();
+        state.ids.insert(LAST_WORKER, "d".repeat(64));
+        state.powers.insert(LAST_WORKER, true);
     }
 
     fn kubeconfig(state: &State, provider: bool) -> Value {
@@ -191,6 +215,14 @@ impl Executor for Fixture {
             (Program::Docker, ["info", ..]) => Ok(ok("fixture-daemon")),
             (Program::Kind | Program::Kubectl, ["version", ..]) => Ok(ok("fixture-version")),
             (Program::Docker, ["inspect", "--type=container", "--", names @ ..]) => {
+                match state.next_inspection.take() {
+                    Some(InspectionFault::Unavailable) => return Ok(failed()),
+                    Some(InspectionFault::Malformed) => return Ok(ok("broken inventory")),
+                    Some(InspectionFault::Replaced) => {
+                        state.ids.insert(LAST_WORKER, "f".repeat(64));
+                    }
+                    None => {}
+                }
                 let mut containers = Vec::new();
                 for name in names {
                     let id = state
@@ -224,17 +256,41 @@ impl Executor for Fixture {
                     return Ok(failed());
                 }
                 state.powers.insert(name, *power == "start");
-                if *power == "start" && state.cancel_on_start {
+                if *power == "start" && state.cancel_on_start == Some(name) {
                     state.cancelled = true;
                     return Err(Error::new(
                         ErrorCode::Interrupted,
                         "Fixture interrupted after a started node.",
                     ));
                 }
+                if let Some((node, fault)) = state.fault_after_effect
+                    && node == name
+                {
+                    state.next_inspection = Some(fault);
+                }
                 Ok(ok(""))
+            }
+            (Program::Docker, ["exec", "--", id, "crictl", "inspecti", "--", image]) => {
+                let name = state
+                    .ids
+                    .iter()
+                    .find(|(_, known)| known.as_str() == *id)
+                    .map(|(name, _)| *name)
+                    .ok_or_else(|| unavailable("wrong container identity for cache inspection"))?;
+                if state.missing_cache == Some((name, *image)) {
+                    Ok(failed())
+                } else {
+                    json_result(&json!({"status":{"id":"local-fixture-image"}}))
+                }
             }
             (Program::Kind, ["get", "clusters"]) => Ok(if state.fail_list {
                 failed()
+            } else if state.cancel_discovery {
+                state.cancelled = true;
+                return Err(Error::new(
+                    ErrorCode::Interrupted,
+                    "Fixture interrupted during inventory.",
+                ));
             } else if state.malformed_list {
                 ok("could not read cluster inventory")
             } else if state.present {
@@ -243,7 +299,7 @@ impl Executor for Fixture {
                 ok("neighbor\n")
             }),
             (Program::Kind, ["get", "nodes", "--name", TARGET]) => {
-                Ok(ok("example-control-plane\nexample-worker\n"))
+                Ok(ok(state.ids.keys().copied().collect::<Vec<_>>().join("\n")))
             }
             (Program::Kind, ["get", "kubeconfig", "--name", TARGET]) => {
                 if state.powers.get(CONTROL) == Some(&true) {
@@ -284,9 +340,11 @@ impl Executor for Fixture {
                 state.writes.push("kind export example".into());
                 Ok(if state.fail_export { failed() } else { ok("") })
             }
-            (Program::Kubectl, ["config", "view", ..]) => {
-                json_result(&Self::kubeconfig(&state, false))
-            }
+            (Program::Kubectl, ["config", "view", ..]) => match state.bad_kubeconfig {
+                Some(true) => Ok(failed()),
+                Some(false) => Ok(ok("corrupt kubeconfig")),
+                None => json_result(&Self::kubeconfig(&state, false)),
+            },
             (Program::Kubectl, ["--context", context, command @ ..]) => {
                 let path = request
                     .kubeconfig
@@ -503,13 +561,21 @@ fn power_retries_only_remaining_members_and_rejects_unowned_nodes()
         partial
             .nodes
             .iter()
-            .map(|node| (node.node.as_str(), node.running))
+            .map(|node| (node.node.as_str(), node.outcome))
             .collect::<Vec<_>>(),
-        [(CONTROL, None), (WORKER, Some(false))]
+        [
+            (CONTROL, MemberOutcome::Failed),
+            (WORKER, MemberOutcome::Stopped)
+        ]
     );
     fixture.state.borrow_mut().refused_node = None;
     let retried = cluster.power(Power::Stop, None)?;
-    assert!(retried.nodes.iter().all(|node| node.running == Some(false)));
+    assert!(
+        retried
+            .nodes
+            .iter()
+            .all(|node| node.outcome == MemberOutcome::Stopped)
+    );
     cluster.power(Power::Stop, None)?;
     assert_eq!(
         fixture.writes(),
@@ -579,37 +645,173 @@ fn one_cluster_mutation_lease_spans_nested_provider_effects()
 }
 
 #[test]
-#[trace("FR-065-AC-4", "FR-068-AC-3")]
+#[trace("FR-065-AC-4", "FR-068-AC-6")]
 fn interrupted_power_leaves_completed_work_for_the_next_observation()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
     let fixture = Fixture::new();
+    fixture.add_worker();
     let cluster = fixture.cluster(tmp.path())?;
     cluster.power(Power::Stop, None)?;
     {
         let mut state = fixture.state.borrow_mut();
         state.writes.clear();
-        state.cancel_on_start = true;
+        state.cancel_on_start = Some(WORKER);
     }
+    let failure = cluster
+        .power(Power::Start, None)
+        .err()
+        .ok_or_else(|| unavailable("power start should have been interrupted"))?;
+    let (report, error) = failure.into_parts();
+    assert_eq!(error.code(), ErrorCode::Interrupted);
     assert_eq!(
-        cluster
-            .power(Power::Start, None)
-            .err()
-            .map(|error| error.code()),
-        Some(ErrorCode::Interrupted)
+        outcomes(&report),
+        [
+            MemberOutcome::Running,
+            MemberOutcome::Unknown,
+            MemberOutcome::Skipped
+        ]
     );
-    assert_eq!(fixture.writes(), [format!("start {CONTROL}")]);
-    {
-        let mut state = fixture.state.borrow_mut();
-        state.cancelled = false;
-        state.cancel_on_start = false;
-    }
-    let result = cluster.power(Power::Start, None)?;
-    assert!(result.nodes.iter().all(|node| node.running == Some(true)));
     assert_eq!(
         fixture.writes(),
         [format!("start {CONTROL}"), format!("start {WORKER}")]
     );
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.cancelled = false;
+        state.cancel_on_start = None;
+    }
+    let result = cluster.power(Power::Start, None)?;
+    assert!(
+        result
+            .nodes
+            .iter()
+            .all(|node| node.outcome == MemberOutcome::Running)
+    );
+    assert_eq!(
+        fixture.writes(),
+        [
+            format!("start {CONTROL}"),
+            format!("start {WORKER}"),
+            format!("start {LAST_WORKER}")
+        ]
+    );
+    Ok(())
+}
+
+fn outcomes(report: &ix_cluster::PowerReport) -> Vec<MemberOutcome> {
+    report.nodes.iter().map(|node| node.outcome).collect()
+}
+
+#[test]
+#[trace("FR-068-AC-3")]
+fn power_continues_after_unavailable_post_transition_observation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    fixture.add_worker();
+    fixture.state.borrow_mut().fault_after_effect = Some((WORKER, InspectionFault::Unavailable));
+    let cluster = fixture.cluster(tmp.path())?;
+    let report = cluster.power(Power::Stop, None)?;
+    assert_eq!(
+        outcomes(&report),
+        [
+            MemberOutcome::Stopped,
+            MemberOutcome::Unknown,
+            MemberOutcome::Stopped
+        ]
+    );
+    let writes = fixture.writes();
+    assert_eq!(
+        writes,
+        [
+            format!("stop {CONTROL}"),
+            format!("stop {WORKER}"),
+            format!("stop {LAST_WORKER}")
+        ]
+    );
+    let retry = cluster.power(Power::Stop, None)?;
+    assert_eq!(outcomes(&retry), [MemberOutcome::Stopped; 3]);
+    assert_eq!(fixture.writes(), writes);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-065-AC-3", "FR-068-AC-3")]
+fn power_halts_on_replaced_or_invalid_membership_without_losing_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    for fault in [InspectionFault::Malformed, InspectionFault::Replaced] {
+        let fixture = Fixture::new();
+        fixture.add_worker();
+        fixture.state.borrow_mut().fault_after_effect = Some((WORKER, fault));
+        let cluster = fixture.cluster(tmp.path())?;
+        let failure = cluster
+            .power(Power::Stop, None)
+            .err()
+            .ok_or_else(|| unavailable("invalid membership should halt power requests"))?;
+        let (report, error) = failure.into_parts();
+        assert_eq!(error.code(), ErrorCode::Target);
+        assert_eq!(
+            outcomes(&report),
+            [
+                MemberOutcome::Stopped,
+                MemberOutcome::Unknown,
+                MemberOutcome::Skipped
+            ]
+        );
+        assert_eq!(
+            fixture.writes(),
+            [format!("stop {CONTROL}"), format!("stop {WORKER}")]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-065-AC-2", "FR-068-AC-4")]
+fn partial_start_preserves_reports_and_rejects_malformed_kubeconfig()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    for command_failed in [false, true] {
+        let fixture = Fixture::new();
+        {
+            let mut state = fixture.state.borrow_mut();
+            state.powers.insert(WORKER, false);
+            state.refused_node = Some(WORKER);
+            state.bad_kubeconfig = Some(command_failed);
+        }
+        let cluster = fixture.cluster(tmp.path())?;
+        let failure = cluster
+            .power(Power::Start, Some(&mut WarningHook))
+            .err()
+            .ok_or_else(|| unavailable("malformed target should fail start"))?;
+        let (report, error) = failure.into_parts();
+        assert_eq!(error.code(), ErrorCode::Target);
+        assert_eq!(
+            outcomes(&report),
+            [MemberOutcome::Running, MemberOutcome::Failed]
+        );
+        assert_eq!(report.api_ready, None);
+        assert!(fixture.state.borrow().users.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-069-AC-5")]
+fn teardown_interrupted_during_inventory_never_starts_a_prompt_or_delete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    fixture.state.borrow_mut().cancel_discovery = true;
+    let cluster = fixture.cluster(tmp.path())?;
+    let result = cluster.down(false, |_| Err(unavailable("prompt must not run")));
+    assert_eq!(
+        result.err().map(|error| error.code()),
+        Some(ErrorCode::Interrupted)
+    );
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     Ok(())
 }
 
@@ -670,7 +872,7 @@ fn teardown_refuses_changed_or_unavailable_evidence_before_delete()
             .down(true, |_| Err(unavailable("should not prompt")))
             .err()
             .map(|error| error.code()),
-        Some(ErrorCode::Provider)
+        Some(ErrorCode::Target)
     );
     assert_eq!(fixture.writes(), [] as [String; 0]);
     fixture.state.borrow_mut().malformed_list = false;
@@ -921,6 +1123,77 @@ fn init_refusal_leaves_cluster_and_mounts_untouched() -> Result<(), Box<dyn std:
         assert!(!tmp.path().join("mounted").exists());
     }
     assert_eq!(broker.forced, [true]);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-6")]
+fn offline_init_refuses_missing_node_cache_and_pull_required_manifest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let manager = tmp.path().join("manager.yaml");
+    let ingress = tmp.path().join("ingress.yaml");
+    let manifest = |image, policy| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers:\n      - name: fixture\n        image: {image}\n        imagePullPolicy: {policy}\n"
+        )
+    };
+    let manager_image = "registry.local/manager:v1";
+    let ingress_image = "registry.local/ingress:v1";
+    fs::write(&manager, manifest(manager_image, "IfNotPresent"))?;
+    let mut config = bootstrap_config(tmp.path())?;
+    config.cert_manager = ManifestSource::admitted_local(manager);
+    config.ingress = ManifestSource::admitted_local(ingress.clone());
+    let request = BootstrapRequest {
+        offline: true,
+        ..BootstrapRequest::default()
+    };
+    for (policy, missing) in [
+        ("IfNotPresent", Some((WORKER, manager_image))),
+        ("IfNotPresent", Some((WORKER, ingress_image))),
+        ("Always", None),
+    ] {
+        fs::write(&ingress, manifest(ingress_image, policy))?;
+        let fixture = Fixture::new();
+        fixture.state.borrow_mut().missing_cache = missing;
+        let cluster = fixture.cluster(tmp.path())?;
+        let mut broker = Broker {
+            available: false,
+            forced: Vec::new(),
+        };
+        let mut services = Services::default();
+        let result = cluster.init(
+            &request,
+            &config,
+            BootstrapCapabilities {
+                credentials: &mut broker,
+                services: &mut services,
+            },
+            |_| {},
+        );
+        let failure = result
+            .err()
+            .ok_or_else(|| unavailable("missing cached image should refuse"))?;
+        assert_eq!(failure.code(), ErrorCode::Unavailable);
+        let calls = &fixture.state.borrow().calls;
+        if let Some((_, image)) = missing {
+            assert!(failure.to_string().contains(image));
+            let id = "b".repeat(64);
+            assert!(calls.contains(&format!("Docker exec -- {id} crictl inspecti -- {image}")));
+        } else {
+            assert!(failure.to_string().contains("require a pull"));
+            assert!(!calls.iter().any(|call| call.contains("crictl")));
+        }
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains("Kubectl") || call.contains(" apply "))
+        );
+        assert!(!tmp.path().join("mounted").exists());
+        assert_eq!(fixture.writes(), [] as [String; 0]);
+        assert_eq!(broker.forced, [] as [bool; 0]);
+        assert_eq!(services.0, [] as [&str; 0]);
+    }
     Ok(())
 }
 

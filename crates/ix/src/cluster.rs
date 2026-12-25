@@ -12,8 +12,8 @@ use std::time::Duration;
 use clap::ArgMatches;
 use ix_cli_kit::streams::{DiagnosticsFormat, Record};
 use ix_cluster::{
-    Cluster, DownReport, Environment, Error, ErrorCode, Health, Power, PowerReport, PromptReply,
-    Question, RefreshMode, SystemExecutor, Target,
+    Cluster, DownReport, Environment, Error, ErrorCode, Executor, Health, Power, PowerFailure,
+    PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
 use ix_trace_rs::implements;
@@ -99,11 +99,13 @@ pub(crate) fn run(
                 .is_some_and(|value| value.as_bool() == Some(true));
             let mut tunnel = MissingTunnel;
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
-            render_power(output, route, &bound.power(Power::Start, hook)?)
+            render_power(output, route, bound.power(Power::Start, hook))
         }
-        Route::Stop => render_power(output, route, &bound.power(Power::Stop, None)?),
+        Route::Stop => render_power(output, route, bound.power(Power::Stop, None)),
         Route::Down => {
-            let result = bound.down(args.get_flag("yes"), |question| prompt(output, question))?;
+            let result = bound.down(args.get_flag("yes"), |question| {
+                prompt(output, question, &executor)
+            })?;
             let name = bound.target().name();
             let summary = match result {
                 DownReport::Deleted => format!("Cluster {name} deleted."),
@@ -197,9 +199,12 @@ fn has_prompt(args: &ArgMatches) -> bool {
             != Some(&DiagnosticsFormat::Json)
 }
 
-fn prompt(
+/// Present a teardown confirmation under the active provider cancellation scope.
+#[implements("FR-069-AC-5")]
+pub(crate) fn prompt(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     question: Question<'_>,
+    executor: &impl Executor,
 ) -> Result<PromptReply, Error> {
     let (message, kind) = match question {
         Question::Delete(name) => (
@@ -213,19 +218,21 @@ fn prompt(
             PromptKind::Text { masked: false },
         ),
     };
-    let answer = output
-        .terminal
-        .prompt(Prompt {
+    let answer = output.terminal.prompt_cancellable(
+        Prompt {
             message: &message,
             kind,
             hint: None,
-        })
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Failed,
-                "Could not read cluster teardown confirmation.",
-            )
-        })?;
+        },
+        || executor.check_cancelled().is_err(),
+    );
+    executor.check_cancelled()?;
+    let answer = answer.map_err(|_| {
+        Error::new(
+            ErrorCode::Failed,
+            "Could not read cluster teardown confirmation.",
+        )
+    })?;
     Ok(match answer {
         PromptAnswer::Confirmed => PromptReply::Confirmed,
         PromptAnswer::Text(text) => PromptReply::Text(text),
@@ -233,28 +240,87 @@ fn prompt(
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use ix_trace_rs::trace;
+
+    use super::{Error, ErrorCode, InvocationOutput, ListingRow, Route, render_power_failure};
+    use crate::terminal::Terminal;
+
+    #[test]
+    #[trace("FR-068-AC-6")]
+    fn interrupted_power_renders_all_rows_and_keeps_interrupt_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let terminal = Terminal::piped();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut session = terminal.diagnostic_session(&mut stderr, Default::default());
+        let mut output = InvocationOutput {
+            stdout: &mut stdout,
+            renderer: terminal.stdout,
+            terminal: &mut session,
+        };
+        let rows = [
+            ListingRow::Item("control-plane", Some("running")),
+            ListingRow::Item("worker", Some("transition outcome unknown")),
+            ListingRow::Item("worker2", Some("skipped")),
+        ];
+        let failure = render_power_failure(
+            &mut output,
+            Route::Start,
+            &rows,
+            Error::new(ErrorCode::Interrupted, "fixture interrupted"),
+        )
+        .err()
+        .ok_or("expected interrupt exit")?;
+        assert_eq!(failure.exit_code(), std::process::ExitCode::from(130));
+        let text = String::from_utf8(stdout)?;
+        for field in [
+            "control-plane",
+            "running",
+            "transition outcome unknown",
+            "worker2",
+            "skipped",
+        ] {
+            assert!(text.contains(field), "{field} missing from {text:?}");
+        }
+        Ok(())
+    }
+}
+
+#[implements("FR-068-AC-3", "FR-068-AC-6")]
 fn render_power(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     route: Route,
-    report: &PowerReport,
+    outcome: Result<PowerReport, PowerFailure>,
 ) -> Result<ExitCode, HostError> {
+    let (report, error) = match outcome {
+        Ok(report) => (report, None),
+        Err(failure) => {
+            let (report, error) = failure.into_parts();
+            (report, Some(error))
+        }
+    };
     let rows = report
         .nodes
         .iter()
-        .map(|node| ListingRow::Item(&node.node, Some(node.state())))
+        .map(|node| ListingRow::Item(&node.node, Some(node.outcome.state())))
         .collect::<Vec<_>>();
-    let failed = report
+    if let Some(error) = error {
+        return render_power_failure(output, route, &rows, error);
+    }
+    let incomplete = report
         .nodes
         .iter()
-        .filter(|node| node.running.is_none())
+        .filter(|node| !node.outcome.verified())
         .count();
-    let summary = match (report.api_ready, failed) {
+    let summary = match (report.api_ready, incomplete) {
         (Some(false), 0) => "Started all nodes. API not ready in 60s.".into(),
         (Some(true), 0) => "Started all nodes. API reachable.".into(),
         (None, 0) => "Stopped all nodes. Data preserved.".into(),
-        (_, failed) => format!("{failed} node transition(s) did not complete."),
+        (_, incomplete) => format!("{incomplete} node transition(s) could not be confirmed."),
     };
-    let completion = if report.api_ready == Some(false) || failed > 0 {
+    let completion = if report.api_ready == Some(false) || incomplete > 0 {
         Completion::Diagnostic(Record::warning("cluster_degraded", &summary))
     } else {
         Completion::Success(&summary)
@@ -267,6 +333,21 @@ fn render_power(
             .map_err(HostError::OutputWrite)?;
     }
     Ok(result)
+}
+
+fn render_power_failure(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    route: Route,
+    rows: &[ListingRow<'_>],
+    error: Error,
+) -> Result<ExitCode, HostError> {
+    if !rows.is_empty() {
+        let text = output
+            .renderer
+            .listing(route.title(), FrameStatus::Failed, &[], rows, None);
+        write_output(output.stdout, text.as_bytes())?;
+    }
+    Err(error.into())
 }
 
 fn render_health(

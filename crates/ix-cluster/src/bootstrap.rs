@@ -6,17 +6,21 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::bootstrap_images::referenced_images;
 use crate::certificates::{INGRESS, WILDCARD, desired_sans};
-use crate::cluster::{PROVIDER_LIMIT, argv, malformed, nap};
-use crate::{Cluster, Context, Error, ErrorCode, Executor, Power, Program, Target, health};
+use crate::cluster::{Instance, PROVIDER_LIMIT, argv, malformed, nap};
+use crate::{
+    Cluster, Context, Error, ErrorCode, Executor, MemberOutcome, Power, Program, Target, health,
+};
 
 const CA: &[u8] = include_bytes!("../assets/ca.yaml");
 const ACCESS: &[u8] = include_bytes!("../assets/access.yaml");
@@ -236,18 +240,35 @@ impl ManifestSource {
         Self(Source::Local(path))
     }
 
-    fn input(&self, offline: bool) -> Result<OsString, Error> {
+    fn input(&self, offline: bool) -> Result<ManifestInput, Error> {
         match &self.0 {
-            Source::Remote(url) if !offline => Ok(url.into()),
+            Source::Remote(url) if !offline => Ok(ManifestInput::Remote(url.into())),
             Source::Local(path) if path.is_absolute() && path.is_file() => {
-                Ok(path.as_os_str().to_os_string())
+                let mut bytes = Vec::new();
+                let limit = 8 * 1024 * 1024;
+                fs::File::open(path)
+                    .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+                    .map_err(|_| unavailable_manifest())?;
+                if bytes.len() as u64 > limit {
+                    return Err(unavailable_manifest());
+                }
+                Ok(ManifestInput::Local(bytes))
             }
-            _ => Err(Error::new(
-                ErrorCode::Unavailable,
-                "A required pinned Kubernetes manifest is unavailable locally.",
-            )),
+            _ => Err(unavailable_manifest()),
         }
     }
+}
+
+enum ManifestInput {
+    Remote(OsString),
+    Local(Vec<u8>),
+}
+
+fn unavailable_manifest() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "A required pinned Kubernetes manifest is unavailable locally.",
+    )
 }
 
 fn version_source(base: &str, version: &str, suffix: &str) -> Result<ManifestSource, Error> {
@@ -395,7 +416,7 @@ impl<E: Executor> Cluster<'_, E> {
         } = capabilities;
         let _lease = self.lease()?;
         let mut progress = Progress(&mut observer);
-        let (manager, ingress, plan) = progress.run(Phase::Preflight, || {
+        let (manager, ingress, offline_instance, plan) = progress.run(Phase::Preflight, || {
             let manager = config.cert_manager.input(request.offline)?;
             let ingress = config.ingress.input(request.offline)?;
             if [
@@ -412,12 +433,11 @@ impl<E: Executor> Cluster<'_, E> {
                 ));
             }
             self.executor.check_cancelled()?;
-            if request.offline && self.observe()?.is_none() {
-                return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "Offline init requires an existing kind cluster with its bootstrap images available.",
-                ));
-            }
+            let offline_instance = if request.offline {
+                Some(self.verify_offline_images(&manager, &ingress)?)
+            } else {
+                None
+            };
             self.provider(Program::Kind, &argv(["version"]), &[], PROVIDER_LIMIT)?;
             self.provider(
                 Program::Kubectl,
@@ -431,9 +451,11 @@ impl<E: Executor> Cluster<'_, E> {
                 Some(credentials.resolve(request.reconfigure_credentials)?)
             };
             let plan = services.preflight(&self.target, request, credential)?;
-            Ok((manager, ingress, plan))
+            Ok((manager, ingress, offline_instance, plan))
         })?;
-        let context = progress.run(Phase::Kind, || self.init_kind(&config.mounts))?;
+        let context = progress.run(Phase::Kind, || {
+            self.init_kind(&config.mounts, offline_instance.as_ref())
+        })?;
         progress.run(Phase::CertManager, || {
             self.install_manager(&context, manager, config.cert_manager_timeout)
         })?;
@@ -484,8 +506,79 @@ impl<E: Executor> Cluster<'_, E> {
         })
     }
 
-    fn init_kind(&self, mounts: &[Mount]) -> Result<Context, Error> {
-        if let Some(instance) = self.observe()? {
+    #[implements("FR-066-AC-6")]
+    fn verify_offline_images(
+        &self,
+        manager: &ManifestInput,
+        ingress: &ManifestInput,
+    ) -> Result<Instance, Error> {
+        let (ManifestInput::Local(manager), ManifestInput::Local(ingress)) = (manager, ingress)
+        else {
+            return Err(unavailable_manifest());
+        };
+        let mut images = referenced_images(manager)?;
+        images.extend(referenced_images(ingress)?);
+        let instance = self
+            .observe()?
+            .filter(|instance| instance.members().all(|node| node.running))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "Offline init needs running kind nodes to verify their image caches.",
+                )
+            })?;
+        for member in instance.members() {
+            for image in &images {
+                let result = self.provider(
+                    Program::Docker,
+                    &argv([
+                        "exec",
+                        "--",
+                        member.id.as_str(),
+                        "crictl",
+                        "inspecti",
+                        "--",
+                        image,
+                    ]),
+                    &[],
+                    PROVIDER_LIMIT,
+                );
+                match result {
+                    Ok(output)
+                        if serde_json::from_slice::<CachedImage>(&output.stdout)
+                            .is_ok_and(|result| !result.status.id.is_empty()) => {}
+                    Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::Unavailable,
+                            format!(
+                                "Could not verify cached infrastructure image {image} on every kind node."
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(instance)
+    }
+
+    fn init_kind(
+        &self,
+        mounts: &[Mount],
+        offline_instance: Option<&Instance>,
+    ) -> Result<Context, Error> {
+        let observed = self.observe()?;
+        if offline_instance.is_some_and(|before| {
+            observed.as_ref().is_none_or(|current| {
+                !before.same_members(current) || current.members().any(|node| !node.running)
+            })
+        }) {
+            return Err(Error::new(
+                ErrorCode::Target,
+                "The kind nodes changed after offline image verification.",
+            ));
+        }
+        if let Some(instance) = observed {
             for mount in mounts {
                 let path = mount.path.to_str().ok_or_else(malformed)?;
                 if instance
@@ -501,8 +594,12 @@ impl<E: Executor> Cluster<'_, E> {
                     ));
                 }
             }
-            let nodes = self.set_power(&instance, Power::Start)?;
-            if nodes.iter().any(|node| node.running != Some(true)) {
+            let mut nodes = Vec::new();
+            self.set_power(&instance, Power::Start, &mut nodes)?;
+            if nodes
+                .iter()
+                .any(|node| node.outcome != MemberOutcome::Running)
+            {
                 return Err(Error::new(
                     ErrorCode::Failed,
                     "Could not resume all existing kind nodes.",
@@ -556,7 +653,7 @@ impl<E: Executor> Cluster<'_, E> {
     fn install_manager(
         &self,
         context: &Context,
-        manifest: OsString,
+        manifest: ManifestInput,
         timeout: Duration,
     ) -> Result<(), Error> {
         self.apply_source(context, manifest)?;
@@ -609,7 +706,7 @@ impl<E: Executor> Cluster<'_, E> {
     fn install_ingress(
         &self,
         context: &Context,
-        manifest: OsString,
+        manifest: ManifestInput,
         timeout: Duration,
     ) -> Result<(), Error> {
         for job in [
@@ -818,11 +915,16 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(())
     }
 
-    fn apply_source(&self, context: &Context, source: OsString) -> Result<(), Error> {
-        let mut args = argv(["apply", "-f"]);
-        args.push(source);
-        self.kube(context, &args, &[], PROVIDER_LIMIT)?;
-        Ok(())
+    fn apply_source(&self, context: &Context, source: ManifestInput) -> Result<(), Error> {
+        match source {
+            ManifestInput::Local(bytes) => self.apply(context, &bytes),
+            ManifestInput::Remote(url) => {
+                let mut args = argv(["apply", "-f"]);
+                args.push(url);
+                self.kube(context, &args, &[], PROVIDER_LIMIT)?;
+                Ok(())
+            }
+        }
     }
 
     fn apply(&self, context: &Context, document: &[u8]) -> Result<(), Error> {
@@ -834,6 +936,16 @@ impl<E: Executor> Cluster<'_, E> {
         )?;
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct CachedImage {
+    status: CachedImageStatus,
+}
+
+#[derive(Deserialize)]
+struct CachedImageStatus {
+    id: String,
 }
 
 struct Progress<'a, F>(&'a mut F);

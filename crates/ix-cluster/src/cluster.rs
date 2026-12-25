@@ -137,6 +137,16 @@ impl Instance {
     pub(crate) fn members(&self) -> impl Iterator<Item = &Member> {
         self.members.values()
     }
+
+    pub(crate) fn same_members(&self, other: &Self) -> bool {
+        self.members
+            .iter()
+            .map(|(name, member)| (name, &member.id))
+            .eq(other
+                .members
+                .iter()
+                .map(|(name, member)| (name, &member.id)))
+    }
 }
 
 /// Desired container power state.
@@ -154,23 +164,46 @@ pub struct MemberReport {
     /// Verified container name for operator display.
     pub node: String,
     /// Actual provider outcome for the requested transition.
-    pub running: Option<bool>,
+    pub outcome: MemberOutcome,
 }
 
-impl MemberReport {
+/// Observed outcome of a requested member power transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberOutcome {
+    /// Verified in the running state.
+    Running,
+    /// Verified in the stopped state.
+    Stopped,
+    /// Docker reported failure or the requested state was not reached.
+    Failed,
+    /// No transition was dispatched and there is no verified resulting state.
+    Skipped,
+    /// A transition was dispatched but its result could not be verified.
+    Unknown,
+}
+
+impl MemberOutcome {
     /// Stable display value for the requested power transition.
     #[must_use]
     pub const fn state(&self) -> &'static str {
-        match self.running {
-            Some(true) => "running",
-            Some(false) => "stopped",
-            None => "transition failed or unobserved",
+        match self {
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::Failed => "transition failed",
+            Self::Skipped => "skipped",
+            Self::Unknown => "transition outcome unknown",
         }
+    }
+
+    /// Whether the requested state was verified.
+    #[must_use]
+    pub const fn verified(self) -> bool {
+        matches!(self, Self::Running | Self::Stopped)
     }
 }
 
 /// Outcome of an existing cluster power operation.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct PowerReport {
     /// Result for each observed member.
     pub nodes: Vec<MemberReport>,
@@ -178,6 +211,29 @@ pub struct PowerReport {
     pub api_ready: Option<bool>,
     /// Optional tunnel outcome. It cannot fail the start.
     pub tunnel_warning: Option<String>,
+}
+
+/// A terminal power operation error with the member results known at that point.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct PowerFailure {
+    #[source]
+    error: Error,
+    report: PowerReport,
+}
+
+impl PowerFailure {
+    /// Stable error classification.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        self.error.code()
+    }
+
+    /// Separate the retained report and the diagnostic for rendering.
+    #[must_use]
+    pub fn into_parts(self) -> (PowerReport, Error) {
+        (self.report, self.error)
+    }
 }
 
 /// Interactive teardown question.
@@ -333,14 +389,7 @@ impl<E: Executor> Cluster<'_, E> {
         input: &[u8],
         timeout: Duration,
     ) -> Result<CommandResult, Error> {
-        let result = self.executor.execute(CommandRequest {
-            program,
-            args,
-            input,
-            docker_host: Some(&self.endpoint),
-            kubeconfig: self.kubeconfig,
-            timeout,
-        })?;
+        let result = self.execute_provider(program, args, input, timeout)?;
         require(
             result,
             match program {
@@ -349,6 +398,23 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Kubectl => "Kubernetes request",
             },
         )
+    }
+
+    fn execute_provider(
+        &self,
+        program: Program,
+        args: &[OsString],
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<CommandResult, Error> {
+        self.executor.execute(CommandRequest {
+            program,
+            args,
+            input,
+            docker_host: Some(&self.endpoint),
+            kubeconfig: self.kubeconfig,
+            timeout,
+        })
     }
 
     #[implements("FR-065-AC-3")]
@@ -362,7 +428,7 @@ impl<E: Executor> Cluster<'_, E> {
             &[],
             PROVIDER_LIMIT,
         )?;
-        let clusters = output_text(clusters)?;
+        let clusters = output_text(clusters).map_err(|_| invalid_membership())?;
         if !inventory(&clusters)?.contains(self.target.name()) {
             return Ok(None);
         }
@@ -372,7 +438,7 @@ impl<E: Executor> Cluster<'_, E> {
             &[],
             PROVIDER_LIMIT,
         )?;
-        let nodes = output_text(nodes)?;
+        let nodes = output_text(nodes).map_err(|_| invalid_membership())?;
         let names = inventory(&nodes)?;
         if names.is_empty() {
             return Err(changed());
@@ -381,7 +447,7 @@ impl<E: Executor> Cluster<'_, E> {
         args.extend(names.iter().map(OsString::from));
         let inspected = self.provider(Program::Docker, &args, &[], PROVIDER_LIMIT)?;
         let containers: Vec<Container> =
-            serde_json::from_slice(&inspected.stdout).map_err(|_| malformed())?;
+            serde_json::from_slice(&inspected.stdout).map_err(|_| invalid_membership())?;
         let mut members = BTreeMap::new();
         for container in containers {
             let Some(name) = container.name.strip_prefix('/') else {
@@ -441,22 +507,40 @@ impl<E: Executor> Cluster<'_, E> {
             &[],
             PROVIDER_LIMIT,
         )?;
-        let kind: KubeConfig = yaml_serde::from_slice(&kind.stdout).map_err(|_| malformed())?;
+        let kind: KubeConfig = yaml_serde::from_slice(&kind.stdout).map_err(|_| context_error())?;
         let canonical = self.target.canonical_context();
         let expected = kind.identity(&canonical).ok_or_else(context_error)?;
         if !expected.is_local() {
             return Err(context_error());
         }
 
-        let config = self.provider(
-            Program::Kubectl,
-            &argv(["config", "view", "--flatten", "--raw", "-o", "json"]),
-            &[],
-            PROVIDER_LIMIT,
-        )?;
+        let config = self
+            .provider(
+                Program::Kubectl,
+                &argv(["config", "view", "--flatten", "--raw", "-o", "json"]),
+                &[],
+                PROVIDER_LIMIT,
+            )
+            .map_err(|error| {
+                if error.code() == ErrorCode::Interrupted {
+                    error
+                } else {
+                    context_error()
+                }
+            })?;
         let mut config: KubeConfig =
-            serde_json::from_slice(&config.stdout).map_err(|_| malformed())?;
+            serde_json::from_slice(&config.stdout).map_err(|_| context_error())?;
+        if kind.api_version != "v1"
+            || kind.kind != "Config"
+            || config.api_version != "v1"
+            || config.kind != "Config"
+        {
+            return Err(context_error());
+        }
         if config.has_context(&canonical) && config.identity(&canonical) != Some(expected) {
+            return Err(context_error());
+        }
+        if config.has_context(&config.current) && config.identity(&config.current).is_none() {
             return Err(context_error());
         }
         let name = if config.identity(&config.current) == Some(expected) {
@@ -495,105 +579,131 @@ impl<E: Executor> Cluster<'_, E> {
     /// Start or stop only the selected cluster's verified member containers.
     ///
     /// # Errors
-    /// Returns an error for unavailable authority, conflicting mutation or interruption.
+    /// Returns unavailable authority, conflicting mutation or interruption along
+    /// with the observed member results.
     #[implements(
         "FR-068-AC-1",
         "FR-068-AC-2",
         "FR-068-AC-3",
         "FR-068-AC-4",
-        "FR-068-AC-5"
+        "FR-068-AC-5",
+        "FR-068-AC-6"
     )]
     pub fn power(
         &self,
         desired: Power,
         optional_hook: Option<&mut dyn TunnelHook>,
-    ) -> Result<PowerReport, Error> {
-        let _lease = self.lease()?;
-        let instance = self.existing()?;
-        let nodes = self.set_power(&instance, desired)?;
-        let (context, api_ready) = if desired == Power::Stop {
-            (None, None)
-        } else {
-            match self.context() {
-                Ok(context) => {
-                    let ready = self.wait_api(&context)?;
-                    (Some(context), Some(ready))
-                }
-                Err(error)
-                    if error.code() == ErrorCode::Provider
-                        && nodes.iter().any(|node| node.running.is_none()) =>
-                {
-                    (None, Some(false))
-                }
-                Err(error) => return Err(error),
+    ) -> Result<PowerReport, PowerFailure> {
+        let mut report = PowerReport::default();
+        let result = (|| {
+            let _lease = self.lease()?;
+            let instance = self.existing()?;
+            self.set_power(&instance, desired, &mut report.nodes)?;
+            if desired == Power::Start {
+                self.observe_start(&instance, &mut report, optional_hook)?;
             }
+            self.executor.check_cancelled()
+        })();
+        match result {
+            Ok(()) => Ok(report),
+            Err(error) => Err(PowerFailure { error, report }),
+        }
+    }
+
+    fn observe_start(
+        &self,
+        initial: &Instance,
+        report: &mut PowerReport,
+        optional_hook: Option<&mut dyn TunnelHook>,
+    ) -> Result<(), Error> {
+        let context = match self.context() {
+            Ok(context) => context,
+            Err(error)
+                if observation_unavailable(&error)
+                    && report.nodes.iter().any(|node| !node.outcome.verified()) =>
+            {
+                report.api_ready = Some(false);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
         };
-        let tunnel_warning =
-            if let (Some(true), Some(context), Some(hook)) = (api_ready, context, optional_hook) {
-                match hook.reconcile(&self.target, &context) {
-                    Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
-                    Err(error) => Some(error.to_string()),
-                    Ok(()) => None,
-                }
-            } else {
-                None
-            };
-        Ok(PowerReport {
-            nodes,
-            api_ready,
-            tunnel_warning,
-        })
+        let ready = self.wait_api(&context)?;
+        report.api_ready = Some(ready);
+        if ready && let Some(hook) = optional_hook {
+            self.executor.check_cancelled()?;
+            if !self.existing()?.same_members(initial) {
+                return Err(changed());
+            }
+            match hook.reconcile(&self.target, &context) {
+                Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
+                Err(error) => report.tunnel_warning = Some(error.to_string()),
+                Ok(()) => {}
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn set_power(
         &self,
         initial: &Instance,
         desired: Power,
-    ) -> Result<Vec<MemberReport>, Error> {
-        let mut reports = Vec::new();
-        let verb = if desired == Power::Start {
-            "start"
-        } else {
-            "stop"
+        reports: &mut Vec<MemberReport>,
+    ) -> Result<(), Error> {
+        let (verb, running, verified) = match desired {
+            Power::Start => ("start", true, MemberOutcome::Running),
+            Power::Stop => ("stop", false, MemberOutcome::Stopped),
         };
-        let running = desired == Power::Start;
-        for name in initial.members.keys() {
-            self.executor.check_cancelled()?;
-            let current = self.existing()?;
-            if current.ids() != initial.ids() {
-                return Err(changed());
-            }
-            let member = current.members.get(name).ok_or_else(changed)?;
-            let outcome = if member.running == running {
-                Some(running)
-            } else {
-                match self.provider(
-                    Program::Docker,
-                    &argv([verb, "--", member.id.as_str()]),
-                    &[],
-                    PROVIDER_LIMIT,
-                ) {
-                    Ok(_) => {
-                        let verified = self.existing()?;
-                        if verified.ids() != initial.ids() {
-                            return Err(changed());
-                        }
-                        verified
-                            .members
-                            .get(name)
-                            .filter(|node| node.running == running)
-                            .map(|node| node.running)
-                    }
-                    Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
-                    Err(_) => None,
-                }
-            };
-            reports.push(MemberReport {
+        *reports = initial
+            .members
+            .keys()
+            .map(|name| MemberReport {
                 node: name.clone(),
-                running: outcome,
-            });
+                outcome: MemberOutcome::Skipped,
+            })
+            .collect();
+        for report in reports {
+            self.executor.check_cancelled()?;
+            let member = match self.observe_member(initial, &report.node) {
+                Ok(member) => member,
+                Err(error) if observation_unavailable(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            if member.running == running {
+                report.outcome = verified;
+                continue;
+            }
+            report.outcome = MemberOutcome::Unknown;
+            match self.execute_provider(
+                Program::Docker,
+                &argv([verb, "--", member.id.as_str()]),
+                &[],
+                PROVIDER_LIMIT,
+            ) {
+                Ok(CommandResult { code: Some(0), .. }) => {}
+                Ok(CommandResult { code: Some(_), .. }) => {
+                    report.outcome = MemberOutcome::Failed;
+                    continue;
+                }
+                Ok(CommandResult { code: None, .. }) => continue,
+                Err(error) if observation_unavailable(&error) => continue,
+                Err(error) => return Err(error),
+            }
+            match self.observe_member(initial, &report.node) {
+                Ok(member) if member.running == running => report.outcome = verified,
+                Ok(_) => report.outcome = MemberOutcome::Failed,
+                Err(error) if observation_unavailable(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
-        Ok(reports)
+        Ok(())
+    }
+
+    fn observe_member(&self, initial: &Instance, name: &str) -> Result<Member, Error> {
+        let mut current = self.existing()?;
+        if !current.same_members(initial) {
+            return Err(changed());
+        }
+        current.members.remove(name).ok_or_else(changed)
     }
 
     pub(crate) fn wait_api(&self, context: &Context) -> Result<bool, Error> {
@@ -619,7 +729,13 @@ impl<E: Executor> Cluster<'_, E> {
     ///
     /// # Errors
     /// Returns a failure when confirmation, authority or provider outcome cannot be verified.
-    #[implements("FR-069-AC-1", "FR-069-AC-2", "FR-069-AC-3", "FR-069-AC-4")]
+    #[implements(
+        "FR-069-AC-1",
+        "FR-069-AC-2",
+        "FR-069-AC-3",
+        "FR-069-AC-4",
+        "FR-069-AC-5"
+    )]
     pub fn down(
         &self,
         yes: bool,
@@ -628,14 +744,19 @@ impl<E: Executor> Cluster<'_, E> {
         let displayed = if yes {
             None
         } else {
-            let initial = self.observe();
-            if !matches!(
-                prompt(Question::Delete(self.target.name()))?,
-                PromptReply::Confirmed
-            ) {
+            let initial = match self.observe() {
+                Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
+                result => result,
+            };
+            self.executor.check_cancelled()?;
+            let confirmation = prompt(Question::Delete(self.target.name()))?;
+            self.executor.check_cancelled()?;
+            if !matches!(confirmation, PromptReply::Confirmed) {
                 return Ok(DownReport::Cancelled);
             }
-            match prompt(Question::Name(self.target.name()))? {
+            let name = prompt(Question::Name(self.target.name()))?;
+            self.executor.check_cancelled()?;
+            match name {
                 PromptReply::Text(name) if name == self.target.name() => {}
                 PromptReply::Text(_) => {
                     return Err(Error::new(
@@ -657,7 +778,7 @@ impl<E: Executor> Cluster<'_, E> {
         if displayed.as_ref().is_some_and(|before| {
             before
                 .as_ref()
-                .is_none_or(|before| before.ids() != current.ids())
+                .is_none_or(|before| !before.same_members(&current))
         }) {
             return Err(changed());
         }
@@ -713,7 +834,7 @@ fn inventory(output: &str) -> Result<BTreeSet<&str>, Error> {
         .filter(|name| !name.is_empty())
     {
         if !dns_label(name) || !names.insert(name) {
-            return Err(malformed());
+            return Err(invalid_membership());
         }
     }
     Ok(names)
@@ -724,6 +845,17 @@ pub(crate) fn malformed() -> Error {
         ErrorCode::Provider,
         "Provider returned invalid or ambiguous data.",
     )
+}
+
+fn invalid_membership() -> Error {
+    Error::new(
+        ErrorCode::Target,
+        "The provider returned invalid cluster membership evidence.",
+    )
+}
+
+fn observation_unavailable(error: &Error) -> bool {
+    matches!(error.code(), ErrorCode::Provider | ErrorCode::Timeout)
 }
 
 fn changed() -> Error {

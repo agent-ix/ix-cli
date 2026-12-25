@@ -4,8 +4,9 @@
 //! Shared confirm, text, masked and choice prompts.
 
 use std::io::{self, Write};
+use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, poll, read};
 use ix_trace_rs::implements;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -154,11 +155,23 @@ impl Renderer {
         input_terminal: bool,
         prompt: Prompt<'_>,
     ) -> io::Result<PromptAnswer> {
+        self.terminal_prompt_with_cancellation(writer, input_terminal, prompt, None)
+    }
+
+    pub(crate) fn terminal_prompt_with_cancellation(
+        self,
+        writer: &mut impl Write,
+        input_terminal: bool,
+        prompt: Prompt<'_>,
+        mut cancelled: Option<&mut dyn FnMut() -> bool>,
+    ) -> io::Result<PromptAnswer> {
         if !input_terminal || !self.capabilities.interactive() {
             return Ok(PromptAnswer::Cancelled);
         }
         let mut mode = RawMode::enter()?;
-        let answer = self.prompt(writer, input_terminal, prompt, terminal_key);
+        let answer = self.prompt(writer, input_terminal, prompt, || {
+            terminal_key(cancelled.as_deref_mut())
+        });
         let restored = mode.restore();
         answer.and_then(|answer| restored.map(|()| answer))
     }
@@ -426,8 +439,16 @@ fn frozen(kind: PromptKind<'_>, answer: &PromptAnswer) -> String {
     }
 }
 
-fn terminal_key() -> io::Result<Key> {
+fn terminal_key(mut cancelled: Option<&mut dyn FnMut() -> bool>) -> io::Result<Key> {
     loop {
+        if let Some(cancelled) = cancelled.as_deref_mut() {
+            if cancelled() {
+                return Ok(Key::Cancel);
+            }
+            if !poll(Duration::from_millis(50))? {
+                continue;
+            }
+        }
         let Event::Key(event) = read()? else {
             continue;
         };

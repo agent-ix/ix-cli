@@ -142,6 +142,52 @@ fn assert_restored_mode(before: &Termios, after: &Termios, mode: &str) {
 }
 
 #[test]
+#[trace("FR-048-AC-11", "FR-069-AC-5")]
+fn teardown_prompt_restores_terminal_on_external_signal() -> io::Result<()> {
+    let pair = openpty(
+        Some(&Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }),
+        None,
+    )?;
+    let slave = File::from(pair.slave);
+    let before = tcgetattr(&slave)?;
+    let mut master = File::from(pair.master);
+    let mut child = PromptProcess(
+        Command::new(env::current_exe()?)
+            .args(["--exact", FIXTURE, "--color", "never"])
+            .env(DRIVER, "teardown-signal")
+            .env("TERM", "xterm-256color")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(slave.try_clone()?))
+            .spawn()?,
+    );
+    let mut transcript = Vec::new();
+    read_until(
+        &mut master,
+        &mut transcript,
+        "Delete kind cluster 'fixture'",
+    )?;
+    let signal = Command::new("/bin/kill")
+        .args(["-TERM", &child.0.id().to_string()])
+        .status()?;
+    assert!(signal.success());
+    read_until(
+        &mut master,
+        &mut transcript,
+        "Cluster operation interrupted.",
+    )?;
+    assert!(child.0.wait()?.success());
+    assert_restored_mode(&before, &tcgetattr(&slave)?, "teardown signal");
+    Ok(())
+}
+
+#[test]
 #[trace("FR-048-AC-7", "FR-048-AC-12", "FR-051-AC-4")]
 fn redirected_diagnostics_emit_only_plain_phase_transitions() -> io::Result<()> {
     let output = Command::new(env::current_exe()?)
@@ -234,6 +280,7 @@ fn prompt_driver(mode: &str) {
     let expected = match mode {
         "output-error" => Outcome::Internal.into(),
         "interrupt" => Outcome::Invalid.into(),
+        "teardown-signal" => ExitCode::from(130),
         _ => ExitCode::SUCCESS,
     };
     assert_eq!(exit, expected);
@@ -253,6 +300,13 @@ impl Providers for ProgressFixture<'_> {
         output: &mut InvocationOutput<'_, '_, impl io::Write, impl io::Write>,
     ) -> Result<ExitCode, HostError> {
         let mode = self.0;
+        if mode == "teardown-signal" {
+            let executor = ix_cluster::SystemExecutor::process()?;
+            crate::cluster::prompt(output, ix_cluster::Question::Delete("fixture"), &executor)?;
+            return Err(HostError::InvalidInvocation(
+                "Expected the teardown signal.",
+            ));
+        }
         if mode == "listing" {
             return crate::dispatch::write_output(
                 output.stdout,

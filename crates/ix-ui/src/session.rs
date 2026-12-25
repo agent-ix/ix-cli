@@ -107,6 +107,24 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         self.renderer
             .terminal_prompt(self.writer, self.input_terminal, prompt)
     }
+
+    /// Present an interactive prompt that also observes invocation cancellation.
+    ///
+    /// # Errors
+    /// Returns an error from terminal input, output, or mode restoration.
+    #[implements("FR-048-AC-11", "FR-051-AC-4", "FR-069-AC-5")]
+    pub fn prompt_cancellable(
+        &mut self,
+        prompt: Prompt<'_>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> io::Result<PromptAnswer> {
+        self.renderer.terminal_prompt_with_cancellation(
+            self.writer,
+            self.input_terminal,
+            prompt,
+            Some(&mut cancelled),
+        )
+    }
 }
 
 pub(crate) fn final_error_key(record: Record<'_>) -> Option<String> {

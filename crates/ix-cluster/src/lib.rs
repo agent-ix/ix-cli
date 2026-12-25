@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod bootstrap;
+mod bootstrap_images;
 mod certificates;
 mod cluster;
 mod health;
@@ -17,8 +18,8 @@ pub use bootstrap::{
 };
 pub use certificates::{CertificateReport, RefreshMode};
 pub use cluster::{
-    Cluster, Context, DownReport, Environment, MemberReport, Power, PowerReport, PromptReply,
-    Question, Target, TunnelHook,
+    Cluster, Context, DownReport, Environment, MemberOutcome, MemberReport, Power, PowerFailure,
+    PowerReport, PromptReply, Question, Target, TunnelHook,
 };
 pub use health::{Health, NodeHealth, PodHealth};
 pub use process::{Cancellation, CommandRequest, CommandResult, Executor, Program, SystemExecutor};
