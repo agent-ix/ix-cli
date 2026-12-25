@@ -254,7 +254,9 @@ impl std::str::FromStr for ReceiptId {
     }
 }
 
-/// Operator-issued authorization serial. Providers never reuse a revoked serial.
+/// Operator-issued authorization serial.
+///
+/// A provider never issues a serial again that a retained activation references.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct TrustId(pub u64);

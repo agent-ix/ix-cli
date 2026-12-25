@@ -285,7 +285,13 @@ impl AuthorityStore {
         })
     }
 
-    #[implements("FR-130-AC-5", "FR-130-AC-6", "FR-130-AC-7", "FR-130-AC-9")]
+    #[implements(
+        "FR-130-AC-5",
+        "FR-130-AC-6",
+        "FR-130-AC-7",
+        "FR-130-AC-8",
+        "FR-130-AC-9"
+    )]
     fn change<T>(&self, edit: impl FnOnce(&mut AuthorityRecord) -> Result<T>) -> Result<T> {
         ensure_dir(&self.directory)?;
         if !exists(&self.record())? && !exists(&self.lock())? {
