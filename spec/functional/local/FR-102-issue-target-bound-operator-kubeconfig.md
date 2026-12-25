@@ -18,9 +18,11 @@ When `ix local auth kubeconfig issue` succeeds, the Rust host SHALL atomically p
 
 Preserve `--output/-o`, `--context-name` (default `ix-local`) and `--force`. Inspect the destination and validate options before reading the credential. The selected principal needs read permission on `system/ix-cli-admin-token`. Validate the Secret type, binding to `system/ix-cli-admin` and decoded nonempty token.
 
-To construct a `VerifiedOperatorToken`, authenticate to the verified Kubernetes endpoint using only the candidate bearer. Submit a non-persisting `authentication.k8s.io/v1` SelfSubjectReview and require the exact returned username `system:serviceaccount:system:ix-cli-admin`. Pin the transport to the bound endpoint and CA, with no redirects, proxy or caller credential fallback. If the review fails, cannot be performed, returns malformed data or identifies a different principal, then the controller SHALL refuse before file publication. Reuse the verified server and CA in the file and report its destination without credentials.
+To construct a `VerifiedOperatorToken`, authenticate to the verified Kubernetes endpoint using only the candidate bearer. Submit a non-persisting `authentication.k8s.io/v1` SelfSubjectReview and require the exact returned username `system:serviceaccount:system:ix-cli-admin`. Pin the transport to the bound endpoint and CA, with no redirects, proxy or caller credential fallback. If the review fails, cannot be performed, returns malformed data or identifies a different principal, then the controller SHALL refuse before file publication. [FR-150](./FR-150-verify-operator-kubernetes-profile.md) then verifies the principal's exact profile. Reuse the verified server and CA in the file and report its destination without credentials.
 
 Create an owner-only temporary file in the destination directory, write and synchronize it, and commit it atomically. Refuse an existing destination without force even when it appears after initial validation. With force, replace only the named admissible destination without following a final symlink. Missing authority, missing or malformed Secret and a failed write leave any previous file intact before commit. An uncertain final durability result identifies the destination and actual observed state.
+
+The profile check is not built yet. Until it is, the Rust route publishes after the SelfSubjectReview alone. [AGE-2369](https://linear.app/agent-ix/issue/AGE-2369) owns the check through [FR-150](./FR-150-verify-operator-kubernetes-profile.md).
 
 ## Acceptance Criteria
 
