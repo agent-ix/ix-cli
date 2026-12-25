@@ -43,9 +43,13 @@ deployment nor obtain deployment credentials.
 Select by a unique name or a typed qualified source identity. Qualified
 OCI identity includes organization and full repository path. Qualified
 marketplace identity includes catalog source, owning module and contribution
-key. An ambiguous short name returns a typed refusal even when one match
-comes from each provider. A caller must select one exact marketplace
-version when multiple versions are advertised by one provider.
+key. Check for ambiguity across chart metadata and marketplace offers
+before requesting any activation lease. An ambiguous short name returns a
+typed refusal even when one match comes from each provider. A caller must
+select one exact marketplace version when multiple versions are advertised
+by one provider. If a catalog snapshot is unavailable, then reject short
+names and selections that depend on that source. An explicitly qualified
+selection can use an available source.
 
 ## Acceptance Criteria
 
@@ -53,7 +57,7 @@ version when multiple versions are advertised by one provider.
 |---|---|---|
 | FR-092-AC-1 | Catalog fixtures advertise multiple versions and contribution kinds. Discovery returns named server offers with unmodified version, module and source identity and cached or fetched provenance. Offline misses retain the catalog's typed errors. | Test |
 | FR-092-AC-2 | A current activation fixture normalizes a server and a chart with equivalent metadata into the common model and retains the exact artifact, scope and lease on the marketplace result. Missing or stale activation and any scope or identity mismatch produce a typed refusal. | Test |
-| FR-092-AC-3 | Two nested charts with one name and a marketplace server with that name produce an ambiguous unqualified selection. Each fully qualified selector returns its own origin independent of input order. An unknown selector returns a typed missing error. | Test |
+| FR-092-AC-3 | Two nested charts with one name and a marketplace server with that name produce an ambiguous unqualified selection with zero activation or dispatch calls. Each fully qualified selector returns its own origin independent of input order. An unknown selector returns a typed missing error. Unavailable catalogs block selection that depends on them. | Test |
 
 ## Dependencies
 
