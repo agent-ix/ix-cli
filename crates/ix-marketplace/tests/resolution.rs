@@ -153,6 +153,7 @@ fn artifact(target: &str, digit: char) -> PlatformArtifact {
     PlatformArtifact {
         platform: platform(target),
         digest: digest(digit),
+        location: None,
     }
 }
 

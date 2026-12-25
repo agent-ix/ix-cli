@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Cross-process scope enrollment, immutable generations and durable reference recovery.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use ix_trace_rs::implements;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tempfile::NamedTempFile;
+
+use super::artifact::{ArtifactLimits, Stage, hash_key, mismatch, seal_tree, sync_dir};
+use super::model::{
+    Activation, CommitPhase, FailurePoint, GenerationId, LifecycleCode, LifecycleControl,
+    LifecycleError, Publication, Receipt, ReceiptId, Result, invalid, storage,
+};
+use crate::{ArtifactDigest, InstallScope};
+
+const FORMAT: u8 = 1;
+const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ScopeRecord {
+    root: PathBuf,
+    project: Option<PathBuf>,
+}
+
+pub(super) fn scope_key(scope: &InstallScope) -> Result<[u8; 32]> {
+    let bytes = serde_json::to_vec(&ScopeRecord::from(scope)).map_err(|_| invalid())?;
+    Ok(hash_key(&bytes))
+}
+
+impl From<&InstallScope> for ScopeRecord {
+    fn from(scope: &InstallScope) -> Self {
+        Self {
+            root: scope.state_root().to_owned(),
+            project: scope.project_root().map(Path::to_owned),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Snapshot {
+    version: u8,
+    scope: ScopeRecord,
+    pub(super) id: GenerationId,
+    pub(super) receipts: Vec<Receipt>,
+    pub(super) active: Vec<Activation>,
+}
+
+impl Snapshot {
+    fn empty(scope: &InstallScope) -> Self {
+        Self {
+            version: FORMAT,
+            scope: scope.into(),
+            id: GenerationId(0),
+            receipts: Vec::new(),
+            active: Vec::new(),
+        }
+    }
+
+    pub(super) fn receipt(&self, id: ReceiptId) -> Option<&Receipt> {
+        self.receipts.iter().find(|receipt| receipt.id == id)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    version: u8,
+    scope: ScopeRecord,
+    predecessor: GenerationId,
+    successor: GenerationId,
+    phase: CommitPhase,
+    receipts: Vec<ReceiptId>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pointer {
+    version: u8,
+    id: GenerationId,
+}
+
+pub(super) struct Store {
+    root: PathBuf,
+    directory: PathBuf,
+    enrollment: PathBuf,
+    scope: InstallScope,
+}
+
+impl Store {
+    pub(super) fn new(scope: InstallScope) -> Result<Self> {
+        Self::new_at(
+            scope.state_root().join("module-lifecycle").join("v1"),
+            scope,
+        )
+    }
+
+    fn new_at(root: PathBuf, scope: InstallScope) -> Result<Self> {
+        let key = hex::encode(scope_key(&scope)?);
+        let directory = root.join("scopes").join(&key);
+        let enrollment = root.join("enrolled").join(key);
+        Ok(Self {
+            root,
+            directory,
+            enrollment,
+            scope,
+        })
+    }
+
+    pub(super) fn scope(&self) -> &InstallScope {
+        &self.scope
+    }
+
+    pub(super) fn stage_directory(&self) -> Result<PathBuf> {
+        self.checked_root()?;
+        let staging = self.root.join("staging");
+        ensure_dir(&staging)?;
+        Ok(staging)
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.directory.join("intent.json")
+    }
+
+    fn pointer(&self) -> PathBuf {
+        self.directory.join("current.json")
+    }
+
+    fn serial(&self) -> PathBuf {
+        self.directory.join("serial.json")
+    }
+
+    fn generation_path(&self, id: GenerationId) -> PathBuf {
+        self.directory
+            .join("generations")
+            .join(format!("{id}.json"))
+    }
+
+    #[implements("FR-063-AC-10")]
+    pub(super) fn initialize(&self, control: &dyn LifecycleControl) -> Result<()> {
+        self.checked_root()?;
+        let generations = self.directory.join("generations");
+        let enrolled = self.enrollment.parent().ok_or_else(storage)?;
+        let content = self.root.join("content");
+        let pins = self.root.join("pins");
+        for directory in [generations.as_path(), enrolled, &content, &pins] {
+            ensure_dir(directory)?;
+        }
+        control
+            .checkpoint(FailurePoint::DirectorySync)
+            .map_err(|_| storage())?;
+        // A visible directory may come from a writer that stopped before syncing its entry.
+        for parent in generations.ancestors().skip(1) {
+            sync_dir(parent)?;
+            if parent == self.scope.state_root() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn root_guard(&self) -> Result<File> {
+        exclusive(&self.root.join("root.lock"))
+    }
+
+    pub(super) fn writer(&self) -> Result<File> {
+        exclusive(&self.directory.join("writer.lock"))
+    }
+
+    pub(super) fn read_guard(&self) -> Result<Option<File>> {
+        self.checked_root()?;
+        let path = self.directory.join("publication.lock");
+        match open_read(&path) {
+            Ok(lock) => {
+                lock.lock_shared().map_err(|_| storage())?;
+                Ok(Some(lock))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                for state in [&self.enrollment, &self.pointer(), &self.marker()] {
+                    if state.try_exists().map_err(|_| storage())? {
+                        let lock = open_read(&path).map_err(|_| invalid())?;
+                        lock.lock_shared().map_err(|_| storage())?;
+                        return Ok(Some(lock));
+                    }
+                }
+                Ok(None)
+            }
+            Err(_) => Err(storage()),
+        }
+    }
+
+    fn publication_guard(&self) -> Result<File> {
+        exclusive(&self.directory.join("publication.lock"))
+    }
+
+    fn check_enrollment(&self) -> Result<bool> {
+        let Some(record): Option<ScopeRecord> = read(&self.enrollment)? else {
+            return Ok(false);
+        };
+        if record != ScopeRecord::from(&self.scope) {
+            return Err(invalid());
+        }
+        Ok(true)
+    }
+
+    fn authoritative(&self) -> Result<Option<GenerationId>> {
+        read::<Pointer>(&self.pointer())?
+            .map(|pointer| {
+                if pointer.version == FORMAT {
+                    Ok(pointer.id)
+                } else {
+                    Err(invalid())
+                }
+            })
+            .transpose()
+    }
+
+    fn generation(&self, id: GenerationId) -> Result<Snapshot> {
+        let snapshot: Snapshot = read(&self.generation_path(id))?.ok_or_else(invalid)?;
+        if snapshot.version != FORMAT
+            || snapshot.id != id
+            || snapshot.scope != ScopeRecord::from(&self.scope)
+            || (id.0 == 0 && (!snapshot.receipts.is_empty() || !snapshot.active.is_empty()))
+        {
+            return Err(invalid());
+        }
+        Ok(snapshot)
+    }
+
+    #[implements("FR-060-AC-4", "FR-063-AC-5", "FR-119-AC-3")]
+    pub(super) fn snapshot(&self, gate_exists: bool) -> Result<Snapshot> {
+        if !gate_exists {
+            return Ok(Snapshot::empty(&self.scope));
+        }
+        if self.marker().try_exists().map_err(|_| storage())? {
+            return Err(uncertain());
+        }
+        let enrollment = self.check_enrollment()?;
+        match self.authoritative()? {
+            Some(id) if enrollment || id.0 == 0 => self.generation(id),
+            None if !enrollment => Ok(Snapshot::empty(&self.scope)),
+            _ => Err(invalid()),
+        }
+    }
+
+    #[implements("FR-063-AC-5", "FR-063-AC-10")]
+    pub(super) fn enroll(&self, control: &dyn LifecycleControl) -> Result<()> {
+        let _gate = self.publication_guard()?;
+        let snapshot = self.snapshot(true)?;
+        let enrolled = self.check_enrollment()?;
+        if snapshot.id == GenerationId(0) {
+            if self.authoritative()?.is_none() {
+                if self
+                    .generation_path(snapshot.id)
+                    .try_exists()
+                    .map_err(|_| storage())?
+                {
+                    self.generation(snapshot.id)?;
+                } else {
+                    self.write_generation(&snapshot)?;
+                }
+                confirm_path(&self.generation_path(snapshot.id))?;
+                replace(
+                    &self.pointer(),
+                    &Pointer {
+                        version: FORMAT,
+                        id: snapshot.id,
+                    },
+                )?;
+            }
+            control
+                .checkpoint(FailurePoint::GenesisReferenceSync)
+                .map_err(|_| storage())?;
+            confirm_path(&self.pointer())?;
+            if !enrolled {
+                replace(&self.enrollment, &ScopeRecord::from(&self.scope))?;
+            }
+            control
+                .checkpoint(FailurePoint::EnrollmentSync)
+                .map_err(|_| storage())?;
+            confirm_path(&self.enrollment)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn allocate(&self, current: GenerationId) -> Result<GenerationId> {
+        let serial = read::<Pointer>(&self.serial())?.unwrap_or(Pointer {
+            version: FORMAT,
+            id: GenerationId(0),
+        });
+        if serial.version != FORMAT || serial.id < current {
+            return Err(invalid());
+        }
+        let id = GenerationId(serial.id.0.checked_add(1).ok_or_else(storage)?);
+        write(
+            &self.serial(),
+            &Pointer {
+                version: FORMAT,
+                id,
+            },
+        )?;
+        Ok(id)
+    }
+
+    fn write_generation(&self, snapshot: &Snapshot) -> Result<()> {
+        let path = self.generation_path(snapshot.id);
+        if path.try_exists().map_err(|_| storage())? {
+            return Err(invalid());
+        }
+        write(&path, snapshot)
+    }
+
+    #[implements("FR-062-AC-2", "FR-063-AC-1", "FR-063-AC-3", "FR-063-AC-9")]
+    pub(super) fn commit(
+        &self,
+        predecessor: GenerationId,
+        candidate: &Snapshot,
+        publication: Publication,
+        control: &dyn LifecycleControl,
+    ) -> Result<Publication> {
+        self.write_generation(candidate)?;
+        control
+            .checkpoint(FailurePoint::Prepared)
+            .map_err(|_| storage())?;
+        let _gate = self.publication_guard()?;
+        if control.cancelled() {
+            return Err(LifecycleError::new(
+                LifecycleCode::OperationCancelled,
+                "Module operation was cancelled.",
+            ));
+        }
+        let intent = Intent {
+            version: FORMAT,
+            scope: ScopeRecord::from(&self.scope),
+            predecessor,
+            successor: candidate.id,
+            phase: publication.phase,
+            receipts: publication.receipts.clone(),
+        };
+        write(&self.marker(), &intent).map_err(|_| uncertain())?;
+        replace(
+            &self.pointer(),
+            &Pointer {
+                version: FORMAT,
+                id: candidate.id,
+            },
+        )
+        .map_err(|_| uncertain())?;
+        self.confirm(control)?;
+        self.retire(control, &publication, true)?;
+        Ok(publication)
+    }
+
+    fn confirm(&self, control: &dyn LifecycleControl) -> Result<()> {
+        control
+            .checkpoint(FailurePoint::ReferenceSync)
+            .map_err(|_| uncertain())?;
+        open_read(&self.pointer())
+            .and_then(|file| file.sync_all())
+            .map_err(|_| uncertain())?;
+        sync_dir(&self.directory).map_err(|_| uncertain())
+    }
+
+    fn retire(
+        &self,
+        control: &dyn LifecycleControl,
+        committed: &Publication,
+        visible: bool,
+    ) -> Result<()> {
+        let failure = || {
+            LifecycleError::new(
+                LifecycleCode::RetirementUnconfirmed,
+                "The generation is durable but intent retirement is unconfirmed.",
+            )
+            .after(committed.clone())
+        };
+        if visible {
+            control
+                .checkpoint(FailurePoint::RetireRemove)
+                .map_err(|_| failure())?;
+            fs::remove_file(self.marker()).map_err(|_| failure())?;
+        }
+        control
+            .checkpoint(FailurePoint::RetireSync)
+            .map_err(|_| failure())?;
+        sync_dir(&self.directory).map_err(|_| failure())
+    }
+
+    #[implements("FR-063-AC-3", "FR-063-AC-8", "FR-063-AC-9")]
+    pub(super) fn repair(
+        &self,
+        control: &dyn LifecycleControl,
+        validate: impl FnOnce(&Snapshot) -> Result<()>,
+    ) -> Result<Publication> {
+        let empty = Publication {
+            generation: GenerationId(0),
+            phase: CommitPhase::Unchanged,
+            receipts: Vec::new(),
+        };
+        self.checked_root()?;
+        if !self.enrollment.try_exists().map_err(|_| storage())?
+            && !self.pointer().try_exists().map_err(|_| storage())?
+            && !self.marker().try_exists().map_err(|_| storage())?
+        {
+            return Ok(empty);
+        }
+        let _root = self.root_guard()?;
+        if !self.check_enrollment()? {
+            if self.marker().try_exists().map_err(|_| storage())? {
+                return Err(invalid());
+            }
+            return match self.authoritative()? {
+                None => Ok(empty),
+                Some(id) if id.0 == 0 => {
+                    validate(&self.generation(id)?)?;
+                    Ok(empty)
+                }
+                Some(_) => Err(invalid()),
+            };
+        }
+        let _writer = self.writer()?;
+        let _gate = self.publication_guard()?;
+        let id = self.authoritative()?.ok_or_else(invalid)?;
+        let intent: Option<Intent> = read(&self.marker())?;
+        if let Some(intent) = &intent
+            && (intent.version != FORMAT
+                || intent.scope != ScopeRecord::from(&self.scope)
+                || intent.predecessor >= intent.successor
+                || (id != intent.predecessor && id != intent.successor))
+        {
+            return Err(invalid());
+        }
+        validate(&self.generation(id)?)?;
+        let committed = intent
+            .as_ref()
+            .filter(|marker| marker.successor == id)
+            .map_or_else(
+                || Publication {
+                    generation: id,
+                    phase: CommitPhase::Unchanged,
+                    receipts: Vec::new(),
+                },
+                |marker| Publication {
+                    generation: id,
+                    phase: marker.phase,
+                    receipts: marker.receipts.clone(),
+                },
+            );
+        if intent.is_some() {
+            self.confirm(control)?;
+        }
+        self.retire(control, &committed, intent.is_some())?;
+        Ok(Publication {
+            phase: CommitPhase::Repaired,
+            ..committed
+        })
+    }
+
+    pub(super) fn related(&self) -> Result<Vec<Self>> {
+        if self.scope.project_root().is_some() {
+            let user =
+                InstallScope::from_stored(self.scope.state_root(), None).ok_or_else(invalid)?;
+            return Ok(vec![Self::new_at(self.root.clone(), user)?]);
+        }
+        Ok(self
+            .enrolled()?
+            .into_iter()
+            .filter(|store| store.scope != self.scope)
+            .collect())
+    }
+
+    fn enrolled(&self) -> Result<Vec<Self>> {
+        let mut scopes = Vec::new();
+        for path in children(self.enrollment.parent().ok_or_else(storage)?)? {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".tmp"))
+            {
+                continue;
+            }
+            let record: ScopeRecord = read(&path)?.ok_or_else(invalid)?;
+            if record.root != self.scope.state_root() {
+                return Err(invalid());
+            }
+            let scope = InstallScope::from_stored(&record.root, record.project.as_deref())
+                .ok_or_else(invalid)?;
+            let store = Self::new_at(self.root.clone(), scope)?;
+            if store.enrollment != path {
+                return Err(invalid());
+            }
+            scopes.push(store);
+        }
+        for directory in children(&self.root.join("scopes"))? {
+            if scopes.iter().any(|store| store.directory == directory) {
+                continue;
+            }
+            let intent = directory.join("intent.json");
+            let pointer: Option<Pointer> = read(&directory.join("current.json"))?;
+            if intent.try_exists().map_err(|_| storage())?
+                || pointer.is_some_and(|pointer| pointer.version != FORMAT || pointer.id.0 != 0)
+            {
+                return Err(invalid());
+            }
+        }
+        scopes.sort_unstable_by(|left, right| left.directory.cmp(&right.directory));
+        Ok(scopes)
+    }
+
+    fn checked_root(&self) -> Result<()> {
+        let mut path = self.root.as_path();
+        while path != self.scope.state_root() {
+            match path.symlink_metadata() {
+                Ok(metadata) if !metadata.is_dir() => return Err(storage()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(storage()),
+            }
+            path = path.parent().ok_or_else(storage)?;
+        }
+        Ok(())
+    }
+
+    #[implements("FR-063-AC-6", "FR-063-AC-7")]
+    pub(super) fn reclaim(
+        &self,
+        validate: impl Fn(&Snapshot, &InstallScope) -> Result<()>,
+    ) -> Result<()> {
+        self.checked_root()?;
+        if !self.root.try_exists().map_err(|_| storage())? {
+            return Ok(());
+        }
+        let _root = self.root_guard()?;
+        let staging = self.root.join("staging");
+        for path in children(&staging)? {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("candidate-"))
+                && let Ok(owner) = open_read(&path.join("owner.lock"))
+                && owner.try_lock().is_ok()
+            {
+                remove_tree(&path)?;
+            }
+        }
+        if !self
+            .enrollment
+            .parent()
+            .ok_or_else(storage)?
+            .try_exists()
+            .map_err(|_| storage())?
+        {
+            return Ok(());
+        }
+        let mut reachable = std::collections::BTreeSet::new();
+        let scopes = self.enrolled()?;
+        let writers = scopes
+            .iter()
+            .map(Self::writer)
+            .collect::<Result<Vec<_>>>()?;
+        for store in scopes {
+            let gate = store.read_guard()?;
+            let snapshot: Snapshot = store.snapshot(gate.is_some())?;
+            validate(&snapshot, store.scope())?;
+            reachable.extend(snapshot.receipts.into_iter().map(|receipt| {
+                receipt
+                    .seal
+                    .as_str()
+                    .trim_start_matches("sha256:")
+                    .to_owned()
+            }));
+        }
+        let content = self.root.join("content");
+        for path in children(&content)? {
+            let Some(key) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !reachable.contains(key)
+                && let Ok(pin) = open_read(&self.root.join("pins").join(key))
+                && pin.try_lock().is_ok()
+            {
+                remove_tree(&path)?;
+            }
+        }
+        drop(writers);
+        Ok(())
+    }
+
+    fn content(&self, seal: &ArtifactDigest) -> PathBuf {
+        self.root
+            .join("content")
+            .join(seal.as_str().trim_start_matches("sha256:"))
+    }
+
+    #[implements("FR-063-AC-10")]
+    pub(super) fn promote(
+        &self,
+        stage: &Stage,
+        limits: ArtifactLimits,
+        control: &dyn LifecycleControl,
+    ) -> Result<()> {
+        let target = self.content(&stage.seal);
+        let pin = self.pin_path(&stage.seal);
+        let pin_guard = open_lock(&pin)?;
+        pin_guard.sync_all().map_err(|_| storage())?;
+        sync_dir(pin.parent().ok_or_else(storage)?)?;
+        if target.try_exists().map_err(|_| storage())? {
+            if self.verify(&stage.seal, limits).is_ok() {
+                return self.confirm_content(&stage.seal, control);
+            }
+            pin_guard.try_lock().map_err(|_| mismatch())?;
+            fs::rename(&target, stage.directory.path().join("damaged")).map_err(|_| storage())?;
+        }
+        if seal_tree(&stage.content(), limits)? != stage.seal {
+            return Err(mismatch());
+        }
+        fs::rename(stage.content(), &target).map_err(|_| storage())?;
+        sync_dir(stage.directory.path())?;
+        self.confirm_content(&stage.seal, control)
+    }
+
+    pub(super) fn confirm_content(
+        &self,
+        seal: &ArtifactDigest,
+        control: &dyn LifecycleControl,
+    ) -> Result<()> {
+        control
+            .checkpoint(FailurePoint::ContentSync)
+            .map_err(|_| storage())?;
+        sync_dir(self.content(seal).parent().ok_or_else(storage)?)
+    }
+
+    pub(super) fn verify(&self, seal: &ArtifactDigest, limits: ArtifactLimits) -> Result<PathBuf> {
+        let content = self.content(seal);
+        if seal_tree(&content, limits).map_err(|_| mismatch())? != *seal {
+            return Err(mismatch());
+        }
+        Ok(content)
+    }
+
+    pub(super) fn pin(
+        &self,
+        seal: &ArtifactDigest,
+        limits: ArtifactLimits,
+    ) -> Result<(File, PathBuf)> {
+        let pin = open_read(&self.pin_path(seal)).map_err(|_| mismatch())?;
+        pin.lock_shared().map_err(|_| storage())?;
+        Ok((pin, self.verify(seal, limits)?))
+    }
+
+    fn pin_path(&self, seal: &ArtifactDigest) -> PathBuf {
+        self.root
+            .join("pins")
+            .join(seal.as_str().trim_start_matches("sha256:"))
+    }
+}
+
+fn children(directory: &Path) -> Result<Vec<PathBuf>> {
+    let reader = match fs::read_dir(directory) {
+        Ok(reader) => reader,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(storage()),
+    };
+    reader
+        .map(|entry| entry.map(|entry| entry.path()).map_err(|_| storage()))
+        .collect()
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => sync_dir(path.parent().ok_or_else(storage)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(storage()),
+    }
+}
+
+fn uncertain() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::PublicationUncertain,
+        "Module publication requires explicit repair.",
+    )
+}
+
+fn ensure_dir(directory: &Path) -> Result<()> {
+    match directory.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let parent = directory.parent().ok_or_else(storage)?;
+            ensure_dir(parent)?;
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(directory) {
+                Ok(()) => sync_dir(parent),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ensure_dir(directory),
+                Err(_) => Err(storage()),
+            }
+        }
+        Ok(_) | Err(_) => Err(storage()),
+    }
+}
+
+#[cfg(unix)]
+fn open_read(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+#[cfg(not(unix))]
+fn open_read(_path: &Path) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn open_lock(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(
+            i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).map_err(|_| storage())?,
+        );
+    }
+    let file = options.open(path).map_err(|_| storage())?;
+    if !file.metadata().map_err(|_| storage())?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
+fn exclusive(path: &Path) -> Result<File> {
+    let file = open_lock(path)?;
+    file.lock().map_err(|_| storage())?;
+    Ok(file)
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let file = match open_read(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(invalid()),
+        Err(_) => return Err(storage()),
+    };
+    let mut bytes = Vec::new();
+    file.take(RECORD_LIMIT.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| storage())?;
+    if u64::try_from(bytes.len()).map_err(|_| invalid())? > RECORD_LIMIT {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| invalid())
+}
+
+fn replace(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(|_| invalid())?;
+    if u64::try_from(bytes.len()).map_err(|_| invalid())? > RECORD_LIMIT {
+        return Err(storage());
+    }
+    let parent = path.parent().ok_or_else(storage)?;
+    let mut file = NamedTempFile::new_in(parent).map_err(|_| storage())?;
+    file.write_all(&bytes)
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| storage())?;
+    file.persist(path).map_err(|_| storage())?;
+    Ok(())
+}
+
+fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    replace(path, value)?;
+    sync_dir(path.parent().ok_or_else(storage)?)
+}
+
+fn confirm_path(path: &Path) -> Result<()> {
+    open_read(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|_| storage())?;
+    sync_dir(path.parent().ok_or_else(storage)?)
+}

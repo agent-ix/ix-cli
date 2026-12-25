@@ -9,6 +9,7 @@ mod config;
 mod diagnostics;
 mod dispatch;
 mod help;
+mod lifecycle;
 mod marketplace;
 #[cfg(all(test, unix))]
 mod module_tests;

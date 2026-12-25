@@ -46,11 +46,30 @@ pub(crate) fn command() -> Command {
     root.subcommands([
         config(),
         elements(),
+        lifecycle_mutation("install", "Install a marketplace module").args([
+            positional("module", "MODULE").required_unless_present("lock"),
+            option("lock")
+                .value_parser(value_parser!(PathBuf))
+                .conflicts_with("module"),
+            flag("offline"),
+            flag("inactive"),
+        ]),
+        lifecycle_mutation("link", "Install a captured local module").args([
+            required("directory", "DIRECTORY").value_parser(value_parser!(PathBuf)),
+            option("dependency-lock").value_parser(value_parser!(PathBuf)),
+            flag("inactive"),
+        ]),
         local,
         marketplace(),
         marketplace_search(),
+        leaf("modules", "List installed modules")
+            .args([flag("project").global(true), flag("json").global(true)])
+            .subcommand(leaf("repair", "Recover the selected module scope")),
+        lifecycle_mutation("rollback", "Activate selected retained module receipts")
+            .arg(receipt_ids()),
         secrets(),
         tunnel(),
+        lifecycle_mutation("uninstall", "Remove selected module receipts").arg(receipt_ids()),
         leaf("update", "Check or update the Rust IX installation")
             .args([flag("check"), option("registry")]),
         leaf("version", "Show Rust IX version and source provenance")
@@ -71,6 +90,15 @@ pub(crate) fn reserved_roots() -> BTreeSet<String> {
         .map(|root| root.get_name().to_owned())
         .chain(["help".to_owned()])
         .collect()
+}
+
+#[implements("FR-115-AC-1")]
+fn lifecycle_mutation(name: &'static str, description: &'static str) -> Command {
+    leaf(name, description).args([flag("project"), flag("json")])
+}
+
+fn receipt_ids() -> Arg {
+    required("receipts", "RECEIPT_ID").num_args(1..)
 }
 
 fn config() -> Command {
@@ -420,7 +448,12 @@ mod tests {
                 "marketplace search",
                 "marketplace refresh",
                 "marketplace index",
+                "install",
+                "link",
+                "modules repair",
+                "rollback",
                 "search",
+                "uninstall",
             ])
             .map(str::to_owned)
             .collect::<BTreeSet<_>>();
