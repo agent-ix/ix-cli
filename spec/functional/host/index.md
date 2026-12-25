@@ -18,3 +18,7 @@ description: "Requirements for the Rust IX host."
 * [FR-075 Resolve invocation configuration with provenance](./FR-075-config-snapshot.md)
 * [FR-076 Publish validated namespace edits atomically](./FR-076-config-transactions.md)
 * [FR-077 Run configuration commands through the native host](./FR-077-config-routes.md)
+* [FR-087 Authorize telemetry through operator consent](./FR-087-operator-telemetry-consent.md)
+* [FR-088 Project operations into allowlisted telemetry events](./FR-088-allowlisted-operation-events.md)
+* [FR-089 Deliver telemetry only while consent is active](./FR-089-consent-bound-telemetry-delivery.md)
+* [FR-090 Keep credential failure material out of host observations](./FR-090-credential-failure-telemetry-redaction.md)

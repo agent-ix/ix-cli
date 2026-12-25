@@ -1,0 +1,39 @@
+---
+id: FR-087
+title: "Authorize telemetry through operator consent"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-047"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
+    type: requires
+---
+
+# FR-087: Authorize telemetry through operator consent
+
+## Description
+
+The Rust host shall admit telemetry only under explicit operator consent.
+
+## Behavior
+
+- When an eligible operation is selected, the host shall resolve consent before reading project settings or activating providers.
+- When inherited `IX_TELEMETRY` is present, the host shall enable consent only for exact `true`. Exact `false`, empty input, other spellings and invalid encoding disable consent for that invocation.
+- When inherited `IX_TELEMETRY` is absent, the host shall admit only a YAML boolean `true` at `telemetry.enabled` in the core namespace's default user file `$XDG_CONFIG_HOME/ix/config.yaml` or, when XDG is unset or empty, `$HOME/.config/ix/config.yaml`. The default user path is independent of the current directory, project settings, `--config-root` and `IX_CONFIG_ROOT`.
+- When resolving file-backed consent, the host shall verify the path and open file against the process UID reported by `geteuid` or the corresponding platform identity before reading. Failure to verify ownership, access, file type or link safety disables consent. Absent, unreadable, oversized, ambiguous or invalid documents and missing fields disable consent.
+- While consent is disabled, the host shall perform zero telemetry timing, event creation, exporter initialization, delivery, or telemetry writes. The consent check is read-only.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-087-AC-1 | Absent consent, project-only true, and true in either config-root override produce zero timing calls, events, exporter initializations, deliveries and telemetry writes. Eligible commands retain the same status and streams. | Test |
+| FR-087-AC-2 | With no environment override, owner-verified YAML boolean true in each default-root fixture enables delivery. Boolean false, a quoted true, an absent key, duplicate consent keys, invalid YAML and an oversized file each produce zero exporter initializations and deliveries. | Test |
+| FR-087-AC-3 | Exact inherited `true` enables consent with an absent file and overrides a verified false file. `false`, empty, alternate case, surrounding whitespace and invalid encoding each disable consent even with a verified true file. | Test |
+| FR-087-AC-4 | On targets with protected filesystem support, an alternate owner, unsafe mode, symlink in the path or at the file, hard link or special file each fails closed without reading candidate file contents. A target that cannot establish the required protections fails closed for file-backed consent. | Test |
+
+## Dependencies
+
+- [Rust host contract](./FR-047-rust-host-contract.md)
+- [Invocation settings and observation](./FR-051-settings-credentials-and-observability.md)
+- [Telemetry design](../../architecture/ADR-002-opt-in-telemetry.md)
