@@ -25,7 +25,7 @@ use super::fixture::{
     ENTRYPOINT, Fault, Fixture, Manifest, Package, STARTED, add, files, receipt_action,
 };
 
-fn declaration(kind: &str, name: &str) -> Value {
+pub(super) fn declaration(kind: &str, name: &str) -> Value {
     json!({"key":{"kind":kind,"name":name},"members":[]})
 }
 
@@ -340,7 +340,7 @@ fn readers_see_the_old_active_set_until_routes_and_data_switch_together() {
 }
 
 /// Every file outside the lifecycle store, plus any mark left by a started package.
-fn outside_lifecycle(fixture: &Fixture) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn outside_lifecycle(fixture: &Fixture) -> BTreeMap<PathBuf, Vec<u8>> {
     let store = fixture.root.join("module-lifecycle");
     let mut files = files(fixture.root.parent().unwrap());
     files.retain(|path, _| !path.starts_with(&store) || path.ends_with(STARTED));

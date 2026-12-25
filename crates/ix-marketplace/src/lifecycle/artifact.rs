@@ -73,13 +73,14 @@ impl<'a> LocalArtifacts<'a> {
         let SourceLocation::Local { path } = source.location() else {
             return Err(missing());
         };
-        let directory = path.as_path().parent().ok_or_else(missing)?;
-        let name = path
+        // Only the locator below the configured directory must be free of symlinks.
+        let directory = path
             .as_path()
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(missing)?;
-        let file = contained_file(directory, name).map_err(|_| missing())?;
+            .parent()
+            .ok_or_else(missing)?
+            .canonicalize()
+            .map_err(|_| missing())?;
+        let file = crate::storage::open_regular(path.as_path()).map_err(|_| missing())?;
         let bytes =
             crate::storage::read_bounded(file, crate::MAX_INDEX_BYTES).map_err(|_| missing())?;
         let index = CatalogIndex::decode(&bytes).map_err(|_| missing())?;
@@ -99,7 +100,7 @@ impl<'a> LocalArtifacts<'a> {
                 })
             })
             .ok_or_else(missing)?;
-        Ok((directory.to_path_buf(), release.clone()))
+        Ok((directory, release.clone()))
     }
 }
 

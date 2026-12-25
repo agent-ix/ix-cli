@@ -13,9 +13,9 @@ use std::sync::{RwLock, RwLockReadGuard};
 
 use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactOrigin,
-    ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, FailurePoint, Installer,
-    LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, Publication, ReceiptAction,
-    ReceiptId, TrustId, Uninterrupted,
+    ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, ContributionBinding, FailurePoint,
+    Installer, LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, Publication,
+    ReceiptAction, ReceiptId, TrustId, Uninterrupted,
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogRelease, CatalogSource,
@@ -151,6 +151,14 @@ impl Fixture {
         fs::write(path, index.to_string()).unwrap();
     }
 
+    /// The fixture catalog bound to a new independent project under the same state root.
+    pub(super) fn project(&self, name: &str) -> Catalog {
+        let directory = self.root.with_file_name(name);
+        fs::create_dir(&directory).unwrap();
+        self.catalog
+            .for_scope(InstallScope::project(&self.root, &directory).unwrap())
+    }
+
     pub(super) fn link_dir(&self, name: &str) -> PathBuf {
         self.link_dir_with(name, &Manifest::command("linked"))
     }
@@ -231,7 +239,7 @@ impl Catalog {
         self.lock_with_edges(packages, &[])
     }
 
-    fn lock_with_edges(&self, packages: &[&Package], edges: &[&str]) -> ResolutionLock {
+    pub(super) fn lock_with_edges(&self, packages: &[&Package], edges: &[&str]) -> ResolutionLock {
         let root = &packages.first().unwrap().name;
         let artifacts: Vec<_> = packages
             .iter()
@@ -299,10 +307,18 @@ impl Package {
         }
     }
 
+    pub(super) fn digest(&self) -> &ArtifactDigest {
+        &self.digest
+    }
+
     pub(super) fn with_symlink(&self) -> Self {
-        let bytes = archive(&self.manifest, true);
-        fs::write(&self.path, &bytes).unwrap();
-        let digest = sha(&bytes);
+        self.with_archive(&archive(&self.manifest, true))
+    }
+
+    /// Republishes this release with other package bytes under their true digest.
+    pub(super) fn with_archive(&self, bytes: &[u8]) -> Self {
+        fs::write(&self.path, bytes).unwrap();
+        let digest = sha(bytes);
         let mut index: Value = serde_json::from_slice(&fs::read(&self.index).unwrap()).unwrap();
         for item in index.get_mut("entries").unwrap().as_array_mut().unwrap() {
             if item.get("name") == Some(&json!(self.name))
@@ -399,6 +415,8 @@ pub(super) struct Trust(RwLock<TrustState>);
 struct TrustState {
     denied_directories: BTreeSet<PathBuf>,
     catalog: BTreeMap<String, Option<TrustId>>,
+    provenance: Option<(String, String)>,
+    grants: Vec<(String, ContributionBinding, String)>,
 }
 
 impl Trust {
@@ -417,6 +435,28 @@ impl Trust {
             .catalog
             .insert(module.to_owned(), authorization);
     }
+
+    /// Restricts catalog trust to one exact source and publisher.
+    pub(super) fn trust_only(&self, source: &str, publisher: &str) {
+        self.0.write().unwrap().provenance = Some((source.to_owned(), publisher.to_owned()));
+    }
+
+    /// Grants one operation to the entire selected binding.
+    pub(super) fn grant(&self, grant: &str, binding: &ContributionBinding, operation: &str) {
+        self.0.write().unwrap().grants.push((
+            grant.to_owned(),
+            binding.clone(),
+            operation.to_owned(),
+        ));
+    }
+
+    pub(super) fn revoke_grant(&self, grant: &str) {
+        self.0
+            .write()
+            .unwrap()
+            .grants
+            .retain(|(name, ..)| name != grant);
+    }
 }
 
 impl Authority for Trust {
@@ -428,8 +468,41 @@ impl Authority for Trust {
 struct TrustRead<'a>(RwLockReadGuard<'a, TrustState>);
 
 impl AuthorityRead for TrustRead<'_> {
+    fn broker(
+        &self,
+        binding: &ContributionBinding,
+        grant: &str,
+        operation: &str,
+    ) -> Result<(), LifecycleError> {
+        let granted = self.0.grants.iter().any(|(name, bound, allowed)| {
+            name == grant && bound == binding && allowed == operation
+        });
+        granted.then_some(()).ok_or_else(|| {
+            LifecycleError::new(
+                LifecycleCode::CapabilityDenied,
+                "Synthetic grant does not match.",
+            )
+        })
+    }
+
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId, LifecycleError> {
+        let identity = request.identity;
         match request.origin {
+            ArtifactOrigin::Catalog
+                if self
+                    .0
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|(source, publisher)| {
+                        identity.source.as_str() != source
+                            || identity.module.publisher.as_str() != publisher
+                    }) =>
+            {
+                Err(LifecycleError::new(
+                    LifecycleCode::TrustDenied,
+                    "Synthetic trust does not cover this source or publisher.",
+                ))
+            }
             ArtifactOrigin::Catalog => self
                 .0
                 .catalog
@@ -569,7 +642,7 @@ pub(super) fn receipt_action(
     action: ReceiptAction,
     ids: &[ReceiptId],
 ) -> Result<Publication, LifecycleError> {
-    let plan = installer.scope_plan()?.receipts(action, ids);
+    let plan = installer.receipt_plan(action, ids)?;
     let approval = plan.authorize(|_| true)?;
     match action {
         ReceiptAction::Rollback => installer.rollback(&plan, &approval, &Uninterrupted),

@@ -61,9 +61,13 @@ pub(crate) fn run(
     if matches!(path, ["install" | "link" | "rollback"]) {
         return Err(admission_unavailable().into());
     }
-    if matches!(path, ["modules"] | ["modules", "repair"])
-        && !roots.user().try_exists().map_err(HostError::OutputWrite)?
-    {
+    let exists = roots.user().try_exists().map_err(|_| {
+        LifecycleError::new(
+            LifecycleCode::StorageUnavailable,
+            "The module state root is inaccessible.",
+        )
+    })?;
+    if matches!(path, ["modules"] | ["modules", "repair"]) && !exists {
         return if path.len() == 1 {
             listings(&[], args.get_flag("json"), output.stdout)
         } else {
@@ -109,9 +113,7 @@ pub(crate) fn run(
                         .map_err(|_| HostError::InvalidInvocation("Invalid receipt ID."))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let plan = installer
-                .scope_plan()?
-                .receipts(ReceiptAction::Uninstall, &ids);
+            let plan = installer.receipt_plan(ReceiptAction::Uninstall, &ids)?;
             let confirmed = confirm_removal(output, &plan).map_err(HostError::OutputWrite)?;
             let approval = plan.authorize(|_| confirmed)?;
             let result = installer.uninstall(&plan, &approval, &Uninterrupted)?;
@@ -121,6 +123,7 @@ pub(crate) fn run(
     }
 }
 
+#[implements("FR-115-AC-5")]
 fn confirm_removal(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &ReceiptPlan,
@@ -130,17 +133,27 @@ fn confirm_removal(
         .scope()
         .project_root()
         .unwrap_or(plan.scope().scope().state_root());
-    let selection = plan
-        .ids()
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let report = format!(
-        "Remove receipts {selection} from {} at generation {}.",
+    let mut report = format!(
+        "Remove from {} at generation {}.",
         scope.display(),
         plan.scope().generation()
     );
+    for effect in plan.effects() {
+        let receipt = effect.receipt;
+        let _ = match (&effect.artifact, effect.ends) {
+            (Some(artifact), Some(activation)) => write!(
+                report,
+                " {} {} (receipt {receipt}) is active and ends activation {activation}.",
+                artifact.module, artifact.version
+            ),
+            (Some(artifact), None) => write!(
+                report,
+                " {} {} (receipt {receipt}) is inactive.",
+                artifact.module, artifact.version
+            ),
+            (None, _) => write!(report, " Receipt {receipt} is already absent."),
+        };
+    }
     output
         .terminal
         .diagnostic(Record::warning("module_removal_plan", &report))?;

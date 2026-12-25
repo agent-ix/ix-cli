@@ -12,7 +12,7 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
 use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
-use ix_marketplace::lifecycle::{LifecycleCode, LifecycleError};
+use ix_marketplace::lifecycle::{LifecycleCause, LifecycleCode, LifecycleError};
 use ix_marketplace::{CatalogError, CatalogErrorCode};
 use ix_trace_rs::implements;
 use ix_ui::TerminalSession;
@@ -180,6 +180,7 @@ impl HostError {
                 return write(Record::error(error.code().as_str(), &message).with_fields(
                     DiagnosticFields {
                         subject: Some("modules"),
+                        reason: error.cause().map(LifecycleCause::as_str),
                         remedy,
                         ..DiagnosticFields::default()
                     },
@@ -296,4 +297,37 @@ pub(crate) fn format_for_parse_error(args: &[OsString]) -> DiagnosticsFormat {
         }
     }
     format
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-062-AC-11", "FR-117-AC-2")]
+    fn lifecycle_records_carry_the_typed_cause() {
+        for (code, cause) in [
+            (
+                LifecycleCode::ActivationRejected,
+                LifecycleCause::RouteConflict,
+            ),
+            (
+                LifecycleCode::ActivationRejected,
+                LifecycleCause::DependencyInactive,
+            ),
+            (
+                LifecycleCode::AdmissionRejected,
+                LifecycleCause::LockMismatch,
+            ),
+        ] {
+            let refusal = HostError::from(LifecycleError::new(code, "Refused.").with_cause(cause));
+            let record = refusal.with_record(|record| record.render_json()).unwrap();
+            let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+            assert_eq!(record.get("kind").unwrap(), code.as_str());
+            assert_eq!(record.get("reason").unwrap(), cause.as_str());
+        }
+    }
 }

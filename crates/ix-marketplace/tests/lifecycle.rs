@@ -9,6 +9,8 @@
 mod boundaries;
 #[path = "lifecycle/fixture.rs"]
 mod fixture;
+#[path = "lifecycle/guards.rs"]
+mod guards;
 #[path = "lifecycle/review_regressions.rs"]
 mod review_regressions;
 
@@ -17,10 +19,9 @@ use std::fs;
 use std::io;
 use std::sync::Barrier;
 
-use ix_marketplace::InstallScope;
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, CommitPhase, FailurePoint, LifecycleCode, LifecycleControl, ReceiptAction,
-    Uninterrupted,
+    ArtifactAccess, CommitPhase, FailurePoint, LifecycleCause, LifecycleCode, LifecycleControl,
+    ReceiptAction, Uninterrupted,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -179,6 +180,11 @@ fn exact_approval_upgrade_rollback_and_removal() {
 fn interrupted_publication_and_retirement_have_distinct_reopen_outcomes() {
     for (fault, error, pending) in [
         (
+            FailurePoint::Staged,
+            LifecycleCode::StorageUnavailable,
+            false,
+        ),
+        (
             FailurePoint::Prepared,
             LifecycleCode::StorageUnavailable,
             false,
@@ -213,6 +219,7 @@ fn interrupted_publication_and_retirement_have_distinct_reopen_outcomes() {
         let outcome = add(&installer, fixture.lock(&[&second]), true, &Fault(fault)).unwrap_err();
         assert_eq!(outcome.code(), error);
         let reopened = fixture.installer();
+        let unpublished = matches!(fault, FailurePoint::Staged | FailurePoint::Prepared);
         if pending {
             assert_eq!(
                 reopened.list().unwrap_err().code(),
@@ -225,7 +232,7 @@ fn interrupted_publication_and_retirement_have_distinct_reopen_outcomes() {
                     .code(),
                 LifecycleCode::PublicationUncertain
             );
-        } else if fault == FailurePoint::Prepared {
+        } else if unpublished {
             assert_eq!(reopened.list().unwrap().len(), 1);
         } else {
             assert_eq!(reopened.list().unwrap().len(), 2);
@@ -243,11 +250,7 @@ fn interrupted_publication_and_retirement_have_distinct_reopen_outcomes() {
         );
         assert_eq!(
             reopened.list().unwrap().len(),
-            if fault == FailurePoint::Prepared {
-                1
-            } else {
-                2
-            }
+            if unpublished { 1 } else { 2 }
         );
     }
 }
@@ -418,10 +421,7 @@ fn local_links_capture_bytes_and_track_provenance_independently() {
 fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
     let fixture = Fixture::new();
     let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let project_dir = fixture.root.join("project");
-    fs::create_dir(&project_dir).unwrap();
-    let project = InstallScope::project(&fixture.root, &project_dir).unwrap();
-    let scoped_fixture = fixture.catalog.for_scope(project);
+    let scoped_fixture = fixture.project("project");
     let installer =
         scoped_fixture.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
     let project_receipt = add(
@@ -432,12 +432,9 @@ fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
     )
     .unwrap();
     let user = fixture.installer();
-    assert_eq!(
-        add(&user, fixture.lock(&[&package]), true, &Uninterrupted)
-            .unwrap_err()
-            .code(),
-        LifecycleCode::ActivationRejected
-    );
+    let refusal = add(&user, fixture.lock(&[&package]), true, &Uninterrupted).unwrap_err();
+    assert_eq!(refusal.code(), LifecycleCode::ActivationRejected);
+    assert_eq!(refusal.cause(), Some(LifecycleCause::RouteConflict));
     assert!(user.bindings().unwrap().is_empty());
     assert_eq!(
         installer

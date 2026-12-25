@@ -11,11 +11,11 @@ mod store;
 pub use artifact::{ArtifactLimits, LocalArtifacts};
 pub use engine::{
     ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, ReceiptAction,
-    ReceiptApproval, ReceiptLease, ReceiptPlan, ScopePlan,
+    ReceiptApproval, ReceiptEffect, ReceiptLease, ReceiptPlan, ScopePlan,
 };
 pub use model::{
     ActivationId, Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
-    FailurePoint, GenerationId, LifecycleCode, LifecycleControl, LifecycleError, ModuleListing,
-    Publication, ReceiptId, TrustId, Uninterrupted,
+    FailurePoint, GenerationId, LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError,
+    ModuleListing, Publication, ReceiptId, TrustId, Uninterrupted,
 };

@@ -84,12 +84,43 @@ lifecycle_codes! {
     OperationCancelled => "operation_cancelled",
 }
 
+/// Condition that distinguishes refusals sharing one lifecycle code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum LifecycleCause {
+    /// The host reserves a proposed command route.
+    ReservedRoute,
+    /// Another active module owns a proposed command route.
+    RouteConflict,
+    /// The selection contains two receipts of one module.
+    ModuleConflict,
+    /// An exact dependency receipt would not be active.
+    DependencyInactive,
+    /// Admitted declarations differ from the exact lock or retained manifest.
+    LockMismatch,
+}
+
+impl LifecycleCause {
+    /// Returns the machine-readable spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReservedRoute => "reserved_route",
+            Self::RouteConflict => "route_conflict",
+            Self::ModuleConflict => "module_conflict",
+            Self::DependencyInactive => "dependency_inactive",
+            Self::LockMismatch => "lock_mismatch",
+        }
+    }
+}
+
 /// Lifecycle diagnostic with safe committed-state context when applicable.
 #[derive(Debug, Error)]
 #[error("{message}")]
 pub struct LifecycleError {
     code: LifecycleCode,
     message: &'static str,
+    cause: Option<LifecycleCause>,
     committed: Option<Publication>,
 }
 
@@ -100,14 +131,28 @@ impl LifecycleError {
         Self {
             code,
             message,
+            cause: None,
             committed: None,
         }
+    }
+
+    /// Attaches the condition that produced this refusal.
+    #[must_use]
+    pub const fn with_cause(mut self, cause: LifecycleCause) -> Self {
+        self.cause = Some(cause);
+        self
     }
 
     /// Returns the stable lifecycle condition.
     #[must_use]
     pub const fn code(&self) -> LifecycleCode {
         self.code
+    }
+
+    /// Returns the condition behind the code, when the code covers several.
+    #[must_use]
+    pub const fn cause(&self) -> Option<LifecycleCause> {
+        self.cause
     }
 
     /// Returns the known durable phase when a later operation failed.
@@ -376,6 +421,8 @@ pub struct Publication {
 pub enum FailurePoint {
     /// An inert candidate is protected in private staging.
     Staged,
+    /// Lifecycle directories are visible and their parents have yet to be synced.
+    DirectorySync,
     /// Genesis reference is visible and its parent has yet to be synced.
     GenesisReferenceSync,
     /// Scope enrollment is visible and its parent has yet to be synced.

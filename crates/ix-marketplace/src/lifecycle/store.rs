@@ -142,12 +142,27 @@ impl Store {
             .join(format!("{id}.json"))
     }
 
-    pub(super) fn initialize(&self) -> Result<()> {
+    #[implements("FR-063-AC-10")]
+    pub(super) fn initialize(&self, control: &dyn LifecycleControl) -> Result<()> {
         self.checked_root()?;
-        ensure_dir(&self.directory.join("generations"))?;
-        ensure_dir(self.enrollment.parent().ok_or_else(storage)?)?;
-        ensure_dir(&self.root.join("content"))?;
-        ensure_dir(&self.root.join("pins"))
+        let generations = self.directory.join("generations");
+        let enrolled = self.enrollment.parent().ok_or_else(storage)?;
+        let content = self.root.join("content");
+        let pins = self.root.join("pins");
+        for directory in [generations.as_path(), enrolled, &content, &pins] {
+            ensure_dir(directory)?;
+        }
+        control
+            .checkpoint(FailurePoint::DirectorySync)
+            .map_err(|_| storage())?;
+        // A visible directory may come from a writer that stopped before syncing its entry.
+        for parent in generations.ancestors().skip(1) {
+            sync_dir(parent)?;
+            if parent == self.scope.state_root() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn root_guard(&self) -> Result<File> {

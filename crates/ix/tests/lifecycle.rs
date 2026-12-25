@@ -8,14 +8,17 @@ use std::process::{Command, Output};
 
 use ix_trace_rs::trace;
 
-fn ix(root: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_ix"))
+fn command(root: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+    command
         .env_remove("IX_CONFIG_ROOT")
         .arg("--config-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .unwrap()
+        .arg(root);
+    command
+}
+
+fn ix(root: &std::path::Path, args: &[&str]) -> Output {
+    command(root).args(args).output().unwrap()
 }
 
 #[test]
@@ -78,7 +81,7 @@ fn refused_listing(root: &std::path::Path) -> serde_json::Value {
 
 #[cfg(unix)]
 #[test]
-#[trace("FR-063-AC-8", "FR-119-AC-1", "FR-119-AC-3")]
+#[trace("FR-063-AC-5", "FR-063-AC-8", "FR-119-AC-1", "FR-119-AC-3")]
 fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
     use ix_marketplace::lifecycle::{FailurePoint, LifecycleCode, Uninterrupted};
     use marketplace_fixture::{Fault, Fixture, Manifest, add, files};
@@ -163,5 +166,141 @@ fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
         fs::write(&reference, r#"{"version":1,"id":1,"unknown":true}"#).unwrap();
         let error = refused_listing(&fixture.root);
         assert_eq!(error.get("kind").unwrap(), "state_invalid");
+        let damaged = files(&fixture.root);
+        for builtin in [&["--help"][..], &["version"], &["completion", "bash"]] {
+            assert!(ix(&fixture.root, builtin).status.success(), "{builtin:?}");
+        }
+        assert_eq!(files(&fixture.root), damaged);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-115-AC-1")]
+fn project_selection_binds_the_canonical_working_directory() {
+    use ix_marketplace::lifecycle::Uninterrupted;
+    use marketplace_fixture::{Fixture, Manifest, add};
+
+    let fixture = Fixture::new();
+    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let helper = fixture.publish("helper", "1.0.0", Manifest::command("helper"));
+    add(
+        &fixture.installer(),
+        fixture.lock(&[&tool]),
+        true,
+        &Uninterrupted,
+    )
+    .unwrap();
+    let catalog = fixture.project("project");
+    let project = catalog.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
+    add(&project, catalog.lock(&[&helper]), true, &Uninterrupted).unwrap();
+    let directory = catalog.scope.project_root().unwrap();
+    let alias = directory.with_file_name("alias");
+    std::os::unix::fs::symlink(directory, &alias).unwrap();
+    let unrelated = directory.with_file_name("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+
+    let modules = |directory: &std::path::Path, args: &[&str]| {
+        let output = command(&fixture.root)
+            .current_dir(directory)
+            .args(["modules", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        rows.iter()
+            .map(|row| {
+                let name = row.pointer("/artifact/module/name").unwrap();
+                name.as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    for directory in [directory, &alias] {
+        assert_eq!(modules(directory, &["--project"]), ["helper"]);
+        assert_eq!(modules(directory, &[]), ["tool"]);
+    }
+    assert!(modules(&unrelated, &["--project"]).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-115-AC-2", "FR-115-AC-5")]
+fn noninteractive_removal_presents_its_effects_and_requires_approval() {
+    use ix_marketplace::lifecycle::{ReceiptAction, Uninterrupted};
+    use marketplace_fixture::{Fixture, Manifest, add, files, receipt_action};
+
+    let fixture = Fixture::new();
+    let installer = fixture.installer();
+    let install = |version: &str, activate| {
+        let package = fixture.publish("tool", version, Manifest::command("tool"));
+        let lock = fixture.lock(&[&package]);
+        let publication = add(&installer, lock, activate, &Uninterrupted).unwrap();
+        *publication.receipts.first().unwrap()
+    };
+    let inactive = install("1.0.0", false);
+    let absent = install("3.0.0", false);
+    let active = install("2.0.0", true);
+    let removed = receipt_action(&installer, ReceiptAction::Uninstall, &[absent]).unwrap();
+    let activation = installer.bindings().unwrap().first().unwrap().activation;
+
+    let before = files(&fixture.root);
+    let ids = [active, inactive, absent].map(|id| id.to_string());
+    let refusal = command(&fixture.root)
+        .args(["--diagnostics-format", "json", "uninstall"])
+        .args(&ids)
+        .output()
+        .unwrap();
+    assert!(!refusal.status.success());
+    assert!(refusal.stdout.is_empty());
+    assert_eq!(files(&fixture.root), before);
+    let records: Vec<serde_json::Value> = String::from_utf8(refusal.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [plan, error] = records.as_slice() else {
+        panic!("{records:?}");
+    };
+    assert_eq!(plan.get("kind").unwrap(), "module_removal_plan");
+    let report = plan.get("message").unwrap().as_str().unwrap();
+    for expected in [
+        format!(
+            "{} at generation {}",
+            fixture.catalog.scope.state_root().display(),
+            removed.generation
+        ),
+        format!(
+            "fixture/tool 2.0.0 (receipt {active}) is active and ends activation {activation}."
+        ),
+        format!("fixture/tool 1.0.0 (receipt {inactive}) is inactive."),
+        format!("Receipt {absent} is already absent."),
+    ] {
+        assert!(report.contains(&expected), "{report}");
+    }
+    assert_eq!(error.get("kind").unwrap(), "approval_required");
+}
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-119-AC-3")]
+fn an_inaccessible_state_root_is_a_storage_failure() {
+    let temporary = tempfile::tempdir().unwrap();
+    let file = temporary.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let cycle = temporary.path().join("cycle");
+    std::os::unix::fs::symlink(&cycle, &cycle).unwrap();
+    for root in [file.join("root"), cycle.join("root")] {
+        for args in [&["modules"][..], &["modules", "repair"]] {
+            let refusal = command(&root)
+                .args(["--diagnostics-format", "json"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!refusal.status.success());
+            assert!(refusal.stdout.is_empty());
+            let error: serde_json::Value = serde_json::from_slice(&refusal.stderr).unwrap();
+            assert_eq!(error.get("kind").unwrap(), "storage_unavailable", "{error}");
+        }
     }
 }
