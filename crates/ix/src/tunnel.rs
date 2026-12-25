@@ -18,8 +18,8 @@ use ix_trace_rs::implements;
 use ix_tunnel::{
     Authority, ChartOrigin, Classification, ConnectorChart, ConnectorOutcome, Credentials,
     DeferredCleanup, Error, ErrorCode, ExposeOutcome, Hostname, LegacyScope, PendingKind,
-    ReconcileRow, RowOutcome, Selector, Settings, StartReport, StateStore, StatusReport, Tunnel,
-    TunnelDomain, Unadmitted, Workload,
+    ProfileAuthority, ReconcileRow, RowOutcome, Selector, Settings, StartReport, StateStore,
+    StatusReport, Tunnel, TunnelDomain, Workload,
 };
 use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
@@ -88,7 +88,7 @@ pub(crate) fn run(
         return domain(args, output);
     }
     let request = Request::parse(route, args)?;
-    let authority = Unadmitted;
+    let authority = distribution(&invocation_roots(args)?);
     let credentials = if matches!(request, Request::Up) {
         // Without an admitted chart nothing below is reached, not even the credential lookup.
         let chart = authority.connector_chart()?;
@@ -117,6 +117,11 @@ pub(crate) fn run(
         (&bound, &executor),
         &authority,
     )
+}
+
+/// The admissions of this distribution, from the selected IX root and its chart store.
+pub(crate) fn distribution(roots: &ConfigRoots) -> ProfileAuthority {
+    ProfileAuthority::new(roots.user(), crate::deployment::chart_packages(roots))
 }
 
 /// Read or change only the tunnel base domain.
@@ -593,17 +598,17 @@ pub(crate) struct AutoStart<'a, E: Executor, A: Authority> {
     credentials: &'a dyn Fn(&ConnectorChart) -> Result<Credentials, HostError>,
 }
 
-impl<'a, E: Executor> AutoStart<'a, E, Unadmitted> {
+impl<'a, E: Executor> AutoStart<'a, E, ProfileAuthority> {
     /// Compose the hook with the admissions of this distribution.
-    pub(crate) const fn new(
+    pub(crate) fn new(
         roots: ConfigRoots,
         executor: &'a E,
         credentials: &'a dyn Fn(&ConnectorChart) -> Result<Credentials, HostError>,
     ) -> Self {
         Self {
+            authority: distribution(&roots),
             roots,
             executor,
-            authority: Unadmitted,
             credentials,
         }
     }

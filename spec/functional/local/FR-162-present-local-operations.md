@@ -40,7 +40,7 @@ values before the render, and confirm the observed exposure after Helm, as
 that is not confirmed makes the command fail and does not change the outcome of
 the release.
 
-`--expose` publishes each named image release. It needs an admitted connector chart.
+`--expose` publishes each named image release. It needs an admitted connector chart from the routing profile of [FR-183](./FR-183-admit-tunnel-from-approved-profile.md).
 Refuse it before an effect in source mode or without that admission. Expose the
 releases only after all of them converged or were unchanged. When an exposure
 fails, the release stays deployed and the command fails.

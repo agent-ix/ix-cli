@@ -530,6 +530,16 @@ pub fn bundled_releases(archive: &Path) -> Result<BTreeMap<ReleaseName, ReleaseN
     declared_children(&metadata)
 }
 
+/// Name and version that a chart archive declares, in Helm's `<name>-<version>` form.
+///
+/// # Errors
+/// Refuses an unreadable or malformed archive.
+#[implements("FR-183-AC-2", "FR-183-AC-4")]
+pub fn chart_label(archive: &Path) -> Result<String, DeployError> {
+    let (name, version) = packaged_chart(&read_bounded(archive)?)?;
+    Ok(format!("{name}-{version}"))
+}
+
 /// Name and version that a packaged chart declares for itself.
 pub(crate) fn packaged_chart(bytes: &[u8]) -> Result<(String, String), DeployError> {
     let metadata = inspect(bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?.metadata;

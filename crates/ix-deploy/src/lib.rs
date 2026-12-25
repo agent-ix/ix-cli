@@ -37,8 +37,8 @@ pub use effects::{
 pub use error::{DeployError, DeployErrorCode};
 pub use helm::{Helm, HelmUpgrade, PreviewMode};
 pub use image::{
-    AdmittedChart, ImageOptions, ImagePackage, ServerPackage, bundled_releases, plan_image,
-    plan_server,
+    AdmittedChart, ImageOptions, ImagePackage, ServerPackage, bundled_releases, chart_label,
+    plan_image, plan_server,
 };
 pub use live::{
     DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, HaltTarget,

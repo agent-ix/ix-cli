@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::controller::Tunnel;
 use crate::provider::{Provider, args, decode, malformed, values_file};
 use crate::state::SecretIdentity;
-use crate::{Authority, Error, ErrorCode, InstalledRelease};
+use crate::{Authority, Error, ErrorCode, Hostname, InstalledRelease};
 
 pub(crate) const NAMESPACE: &str = "platform";
 pub(crate) const RELEASE: &str = "cloudflared";
@@ -34,6 +34,8 @@ const OWNER: &str = "platform/cloudflared";
 /// superseded Secret version, or the Deployment version when the Secret was missing. The connector
 /// carries the same value on its pod template once it was restarted for that publication.
 const ROTATION_ANNOTATION: &str = "org.agent-ix.tunnel.rotation";
+const CONFIG_FILE: &str = "/data/config.yaml";
+const NOT_FOUND: &str = "http_status:404";
 const ROLLOUT_LIMIT: Duration = Duration::from_mins(10);
 const ROLLOUT_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -57,6 +59,8 @@ pub struct ConnectorChart {
     pub secret_name_value: String,
     /// Dotted Helm value path that takes the key inside the Secret.
     pub secret_key_value: String,
+    /// Dotted Helm value path that takes the list of forwarded hosts.
+    pub hosts_value: String,
 }
 
 /// Credentials resolved for one start.
@@ -204,6 +208,56 @@ struct VariableSource {
 struct SecretKeyRef {
     name: String,
     key: String,
+}
+
+/// The cloudflared configuration that a chart renders.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectorConfig {
+    ingress: Vec<IngressRule>,
+    #[serde(default)]
+    origin_request: OriginRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IngressRule {
+    hostname: Option<String>,
+    path: Option<String>,
+    service: String,
+    #[serde(default)]
+    origin_request: OriginRequest,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginRequest {
+    http_host_header: Option<String>,
+}
+
+impl OriginRequest {
+    fn keeps_host(&self) -> bool {
+        self.http_host_header.as_deref().is_none_or(str::is_empty)
+    }
+}
+
+impl ConnectorConfig {
+    /// Whether exactly the given hosts are forwarded and every other request gets status 404.
+    fn forwards_only(&self, hosts: &[Hostname]) -> bool {
+        let Some((last, rules)) = self.ingress.split_last() else {
+            return false;
+        };
+        last.hostname.is_none()
+            && last.path.is_none()
+            && last.service == NOT_FOUND
+            && self.origin_request.keeps_host()
+            && rules.len() == hosts.len()
+            && rules.iter().zip(hosts).all(|(rule, host)| {
+                rule.hostname.as_deref() == Some(host.as_str())
+                    && rule.path.is_none()
+                    && rule.origin_request.keeps_host()
+            })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -416,9 +470,9 @@ impl<E: Executor> Provider<'_, E> {
         Ok(())
     }
 
-    /// Render the chart with only the Secret reference and check what it would create.
-    #[implements("FR-123-AC-1", "FR-123-AC-5")]
-    fn verify_chart(&self, path: &Path, values: &Path) -> Result<(), Error> {
+    /// Render the chart with the Secret reference and the hosts, and check what it would create.
+    #[implements("FR-123-AC-1", "FR-123-AC-5", "FR-123-AC-7")]
+    fn verify_chart(&self, path: &Path, values: &Path, hosts: &[Hostname]) -> Result<(), Error> {
         let mut command = args(["template", RELEASE]);
         command.push(path.into());
         command.extend(args(["--namespace", NAMESPACE, "--values"]));
@@ -432,7 +486,7 @@ impl<E: Executor> Provider<'_, E> {
             }
         })?;
         let text = std::str::from_utf8(&output).map_err(|_| malformed())?;
-        let mut connectors = 0_usize;
+        let (mut connectors, mut configurations) = (0_usize, 0_usize);
         for document in yaml_serde::Deserializer::from_str(text) {
             let object = Value::deserialize(document).map_err(|_| malformed())?;
             match object.get("kind").and_then(Value::as_str) {
@@ -446,14 +500,42 @@ impl<E: Executor> Provider<'_, E> {
                     }
                     connectors += 1;
                 }
+                Some("ConfigMap") => {
+                    let Some(config) = object.pointer(CONFIG_FILE).and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if !yaml_serde::from_str::<ConnectorConfig>(config)
+                        .is_ok_and(|config| config.forwards_only(hosts))
+                    {
+                        return Err(unrouted_chart());
+                    }
+                    configurations += 1;
+                }
                 _ => {}
             }
         }
-        if connectors == 1 {
-            Ok(())
-        } else {
-            Err(unsupported_chart())
+        match (connectors, configurations) {
+            (1, 1) => Ok(()),
+            (1, _) => Err(unrouted_chart()),
+            _ => Err(unsupported_chart()),
         }
+    }
+
+    /// Whether the installed connector was released with exactly these hosts.
+    #[implements("FR-123-AC-7")]
+    fn has_hosts(
+        &self,
+        release: &InstalledRelease,
+        path: &str,
+        hosts: &[Hostname],
+    ) -> Result<bool, Error> {
+        let installed: Option<Vec<String>> = self.value(release, path)?;
+        Ok(installed.is_some_and(|installed| {
+            installed
+                .iter()
+                .map(String::as_str)
+                .eq(hosts.iter().map(Hostname::as_str))
+        }))
     }
 
     #[implements("FR-123-AC-3")]
@@ -548,7 +630,18 @@ fn unsupported_chart() -> Error {
     )
 }
 
-fn insert_path(values: &mut Map<String, Value>, path: &str, value: &str) -> Result<(), Error> {
+fn unrouted_chart() -> Error {
+    Error::new(
+        ErrorCode::Unadmitted,
+        "The connector chart does not limit its forwarding to the approved public hosts.",
+    )
+}
+
+fn insert_path(
+    values: &mut Map<String, Value>,
+    path: &str,
+    value: impl Into<Value>,
+) -> Result<(), Error> {
     let conflict = || Error::invalid("The connector chart declares unusable value paths.");
     let (parents, leaf) = match path.rsplit_once('.') {
         Some((parents, leaf)) => (parents, leaf),
@@ -583,10 +676,17 @@ fn has_connector_chart(release: &InstalledRelease) -> bool {
 
 impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
     /// Converge the connector to the admitted chart and the given credentials.
-    #[implements("FR-123-AC-1", "FR-123-AC-2", "FR-123-AC-3", "FR-123-AC-6")]
+    #[implements(
+        "FR-123-AC-1",
+        "FR-123-AC-2",
+        "FR-123-AC-3",
+        "FR-123-AC-6",
+        "FR-123-AC-7"
+    )]
     pub(crate) fn start_connector(
         &self,
         chart: &ConnectorChart,
+        hosts: &[Hostname],
         credentials: &Credentials,
     ) -> Result<ConnectorOutcome, Error> {
         let provider = &self.provider;
@@ -605,8 +705,10 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
         let mut values = Map::new();
         insert_path(&mut values, &chart.secret_name_value, SECRET)?;
         insert_path(&mut values, &chart.secret_key_value, SECRET_KEY)?;
+        let names: Vec<_> = hosts.iter().map(Hostname::as_str).collect();
+        insert_path(&mut values, &chart.hosts_value, names)?;
         let values = values_file(&Value::Object(values))?;
-        provider.verify_chart(&path, values.path())?;
+        provider.verify_chart(&path, values.path(), hosts)?;
 
         let releases = provider.releases()?;
         let release = releases.iter().find(|release| is_connector(release));
@@ -664,9 +766,19 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
         self.withdraw_cleanup()
             .map_err(|error| Stage::Secret.wrap(&error))?;
 
-        if !release.is_some_and(|release| {
-            release.is_deployed() && release.chart == chart.chart && deployment.is_some()
-        }) {
+        let matching = match release {
+            Some(release)
+                if release.is_deployed()
+                    && release.chart == chart.chart
+                    && deployment.is_some() =>
+            {
+                provider
+                    .has_hosts(release, &chart.hosts_value, hosts)
+                    .map_err(|error| Stage::Secret.wrap(&error))?
+            }
+            _ => false,
+        };
+        if !matching {
             let mut command = args(["upgrade", "--install", RELEASE]);
             command.push(path.into());
             command.extend(args([

@@ -88,7 +88,7 @@ fn the_distribution_refuses_a_live_start_before_anything_else() -> TestResult {
     let refused = ix(root.path(), &["tunnel", "up"])?;
     assert_eq!(refused.status.code(), Some(1));
     let message = text(&refused.stderr);
-    assert!(message.contains("credential Secret reference"), "{message}");
+    assert!(message.contains("tunnel/routing-profile.yaml"), "{message}");
     assert_eq!(text(&refused.stdout), "");
     assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
     Ok(())

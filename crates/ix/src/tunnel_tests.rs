@@ -9,6 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -20,7 +21,7 @@ use ix_secrets::{
     SecretsError, SecretsErrorCode, Session, SystemKeyring,
 };
 use ix_trace_rs::trace;
-use ix_tunnel::{Authority as _, ChartOrigin, ConnectorChart, ErrorCode, Unadmitted};
+use ix_tunnel::{Authority as _, ChartOrigin, ConnectorChart, ErrorCode};
 use tempfile::TempDir;
 
 use super::{AutoStart, HostError, Request, SetupInput, Vault, perform};
@@ -200,8 +201,9 @@ fn chart(origin: ChartOrigin) -> ConnectorChart {
     ConnectorChart {
         chart: support::CONNECTOR_CHART.to_owned(),
         origin,
-        secret_name_value: "tunnel.secret.name".to_owned(),
-        secret_key_value: "tunnel.secret.key".to_owned(),
+        secret_name_value: "tunnelTokenSecret.name".to_owned(),
+        secret_key_value: "tunnelTokenSecret.key".to_owned(),
+        hosts_value: "routing.hosts".to_owned(),
     }
 }
 
@@ -524,7 +526,7 @@ fn malformed_selections_are_refused_before_the_cluster() -> TestResult {
 }
 
 #[test]
-#[trace("FR-123-AC-4")]
+#[trace("FR-123-AC-4", "FR-183-AC-1")]
 fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
     let world = World::new()?;
     world.cluster.install("apps", "docs", Release::service());
@@ -536,12 +538,13 @@ fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
     let snapshot = store.snapshot("local", &|_: &str| None, &[])?;
     let settings = ix_tunnel::Settings::capture(&store, &snapshot)?;
     let state = ix_tunnel::StateStore::new(store.roots().user());
+    let authority = super::distribution(store.roots());
     let tunnel = ix_tunnel::Tunnel::new(
         &world.cluster,
         (target.identity(), target.context()),
         &settings,
         &state,
-        &Unadmitted,
+        &authority,
     );
     let selector = ix_tunnel::Selector {
         name: ix_deploy::ReleaseName::try_new("docs")?,
@@ -554,9 +557,32 @@ fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
         Some(ErrorCode::Unadmitted)
     );
     assert!(tunnel.status().is_ok());
-    assert!(Unadmitted.connector_chart().is_err());
+    assert!(authority.connector_chart().is_err());
     assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
     assert!(!world.root.path().join("ix/tunnel").exists());
+
+    // The profile below the selected IX root is the one that counts.
+    let profile = serde_json::json!({
+        "version": 1,
+        "connector": {
+            "organization": "example-org",
+            "repository": "charts/cloudflared",
+            "version": "1.2.3",
+            "digest": format!("sha256:{}", "0".repeat(64)),
+        },
+        "edge": {"hosts": "exact", "host_header": "unchanged"},
+        "routes": [{
+            "host": "docs.example.dev", "cluster": "dev", "namespace": "apps", "release": "docs",
+        }],
+    });
+    let directory = world.root.path().join("ix/tunnel");
+    std::fs::create_dir(&directory)?;
+    let path = directory.join("routing-profile.yaml");
+    std::fs::write(&path, profile.to_string())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let chart = authority.connector_chart()?;
+    assert_eq!(chart.chart, "cloudflared-1.2.3");
+    assert_eq!(chart.origin, ChartOrigin::Registry);
     Ok(())
 }
 

@@ -211,6 +211,23 @@ impl<'a, E: Executor> Provider<'a, E> {
         self.read_helm(args)
     }
 
+    /// One computed value of the described revision, or `None` when it is absent or of another type.
+    pub(crate) fn value<T: DeserializeOwned>(
+        &self,
+        release: &InstalledRelease,
+        path: &str,
+    ) -> Result<Option<T>, Error> {
+        let values = self.values(release, release.revision)?;
+        let mut section: &RawValue = serde_json::from_slice(&values).map_err(|_| malformed())?;
+        for part in path.split('.') {
+            match field(section, part) {
+                Ok(Some(value)) => section = value,
+                _ => return Ok(None),
+            }
+        }
+        Ok(serde_json::from_str(section.get()).ok())
+    }
+
     pub(crate) fn ingresses(&self) -> Result<Vec<Ingress>, Error> {
         #[derive(Deserialize)]
         struct List {

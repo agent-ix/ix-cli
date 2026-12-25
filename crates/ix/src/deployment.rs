@@ -41,7 +41,7 @@ use ix_marketplace::lifecycle::{
 use ix_marketplace::{ContributionKey, ContributionKind, ModuleId};
 use ix_trace_rs::implements;
 
-pub(crate) use catalog::{list, refresh};
+pub(crate) use catalog::{chart_packages, list, refresh};
 pub(crate) use halt::run as halt;
 pub(crate) use init::run as init;
 pub(crate) use operations::{LocalOperation, local_operations};
@@ -208,7 +208,10 @@ pub(crate) fn run(
         }
         .into());
     }
-    exposure::admit(&selected, &ix_tunnel::Unadmitted)?;
+    if selected.expose {
+        let authority = crate::tunnel::distribution(&crate::config::invocation_roots(args)?);
+        exposure::admit(&selected, &authority)?;
+    }
     let inputs = Inputs::resolve(args)?;
     let mode = if args.get_flag("plan") {
         PreviewMode::Plan

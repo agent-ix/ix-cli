@@ -28,7 +28,6 @@ use ix_deploy::{DeployError, DeployErrorCode, Helm, Plan, RenderMode, RenderScop
 use ix_discovery::{Chart, ChartSource, DeployableRole, DiscoveryMode, PublicChartSource};
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode};
 use ix_trace_rs::implements;
-use ix_tunnel::Unadmitted;
 use ix_ui::{Renderer, TerminalSession};
 
 use super::catalog::{Catalog, RegistryTokens};
@@ -501,11 +500,12 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
         let charts = systems.charts(self.tokens)?;
+        let authority = crate::tunnel::distribution(&self.settings.inputs.roots);
         systems.on_cluster(|executor, cluster| {
             let routes = TunnelRoutes {
                 executor,
                 roots: &self.settings.inputs.roots,
-                authority: &Unadmitted,
+                authority: &authority,
             };
             let api = |context: &Context| systems.api(context);
             let renderer = output.renderer;

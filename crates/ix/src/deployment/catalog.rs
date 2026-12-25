@@ -110,6 +110,11 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> RegistryCredentialLookup
     }
 }
 
+/// The local store of verified chart packages below the selected IX root.
+pub(crate) fn chart_packages(roots: &ConfigRoots) -> ChartPackages {
+    ChartPackages::new(roots.cache().join("deployments").join("charts"))
+}
+
 /// Chart metadata and packages of the selected organization.
 pub(super) struct Catalog {
     organization: GhcrOrganization,
@@ -131,7 +136,7 @@ impl Catalog {
         Ok(Self {
             organization,
             cache: ChartCache::new(directory.join("metadata")),
-            packages: ChartPackages::new(directory.join("charts")),
+            packages: chart_packages(roots),
             now,
         })
     }

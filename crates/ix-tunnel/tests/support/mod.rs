@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ix_cluster::{
-    ApiConnection, ApiReadiness, Cluster, CommandRequest, CommandResult, Context, Environment,
-    Error, ErrorCode, Executor, Program, Target,
+    ApiConnection, ApiReadiness, Cluster, ClusterIdentity, CommandRequest, CommandResult, Context,
+    Environment, Error, ErrorCode, Executor, Program, Target,
 };
 use ix_secrets::SecretValue;
 use ix_tunnel::{
-    AdmittedChart, Authority, ChartOrigin, ConnectorChart, InstalledRelease, Route,
+    AdmittedChart, Authority, ChartOrigin, ConnectorChart, Hostname, InstalledRelease, Route,
     RoutingAdmission, SecretIdentity,
 };
 use serde_json::{Value, json};
@@ -120,6 +120,18 @@ pub(crate) enum ChartRender {
     LiteralSecret,
     LiteralVariable,
     Refused,
+    /// No forwarding configuration at all.
+    Unconfigured,
+    /// Every host reaches the ingress.
+    CatchAll,
+    /// One more host than approved.
+    ExtraHost,
+    /// One host fewer than approved.
+    MissingHost,
+    /// The incoming `Host` is replaced.
+    HostRewrite,
+    /// Only one path of the host is forwarded.
+    PathRule,
 }
 
 /// Rollout progress of the connector Deployment.
@@ -712,7 +724,6 @@ impl Fixture {
         })];
         let mut deployment = connector_deployment(values);
         match self.render.get() {
-            ChartRender::SecretReference => {}
             ChartRender::LiteralSecret => documents.push(json!({
                 "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "cloudflared"},
             })),
@@ -722,10 +733,59 @@ impl Fixture {
                 }
             }
             ChartRender::Refused => return reply(1, ""),
+            _ => {}
+        }
+        if let Some(rules) = self.forwarding_rules(values) {
+            documents.push(json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "cloudflared-config"},
+                "data": {"config.yaml": json!({"no-autoupdate": true, "ingress": rules}).to_string()},
+            }));
         }
         documents.push(deployment);
         let text: Vec<_> = documents.iter().map(Value::to_string).collect();
         reply(0, text.join("\n---\n"))
+    }
+
+    /// Ingress rules of the rendered cloudflared configuration.
+    fn forwarding_rules(&self, values: Option<&Value>) -> Option<Vec<Value>> {
+        let service = "https://ingress.example.svc:443";
+        let mut rules: Vec<_> = strings(values.and_then(|values| values.pointer("/routing/hosts")))
+            .iter()
+            .map(|host| {
+                json!({
+                    "hostname": host, "service": service,
+                    "originRequest": {"noTLSVerify": true, "httpHostHeader": ""},
+                })
+            })
+            .collect();
+        let mut last = json!({ "service": "http_status:404" });
+        match self.render.get() {
+            ChartRender::Unconfigured => return None,
+            ChartRender::CatchAll => last = json!({ "service": service }),
+            ChartRender::ExtraHost => {
+                rules.push(json!({ "hostname": "extra.example.dev", "service": service }));
+            }
+            ChartRender::MissingHost => {
+                rules.pop();
+            }
+            ChartRender::HostRewrite => {
+                for rule in &mut rules {
+                    merge(
+                        rule,
+                        &json!({"originRequest": {"httpHostHeader": "a.example.dev"}}),
+                    );
+                }
+            }
+            ChartRender::PathRule => {
+                for rule in &mut rules {
+                    merge(rule, &json!({"path": "/docs"}));
+                }
+            }
+            _ => {}
+        }
+        rules.push(last);
+        Some(rules)
     }
 
     fn ingresses(&self) -> Vec<Value> {
@@ -959,8 +1019,8 @@ pub(crate) fn connector_deployment(values: Option<&Value>) -> Value {
                 "spec": {"containers": [{"name": "cloudflared", "env": [{
                     "name": "TUNNEL_TOKEN",
                     "valueFrom": {"secretKeyRef": {
-                        "name": value("/tunnel/secret/name"),
-                        "key": value("/tunnel/secret/key"),
+                        "name": value("/tunnelTokenSecret/name"),
+                        "key": value("/tunnelTokenSecret/key"),
                     }},
                 }]}]},
             },
@@ -1054,6 +1114,8 @@ pub(crate) enum Fence {
 /// Admissions of a compatible provider with an adjustable routing profile.
 pub(crate) struct Profile {
     pub(crate) connector: RefCell<Result<ConnectorChart, ix_tunnel::Error>>,
+    /// Hosts that the connector forwards.
+    pub(crate) hosts: RefCell<Vec<Hostname>>,
     /// Umbrella entry by release name. Other releases are single services.
     pub(crate) entries: RefCell<BTreeMap<String, String>>,
     /// Admitted host suffixes, or `None` when the profile is unavailable.
@@ -1074,9 +1136,11 @@ impl Profile {
             connector: RefCell::new(Ok(ConnectorChart {
                 chart: CONNECTOR_CHART.to_owned(),
                 origin: ChartOrigin::Local(chart.to_owned()),
-                secret_name_value: "tunnel.secret.name".to_owned(),
-                secret_key_value: "tunnel.secret.key".to_owned(),
+                secret_name_value: "tunnelTokenSecret.name".to_owned(),
+                secret_key_value: "tunnelTokenSecret.key".to_owned(),
+                hosts_value: "routing.hosts".to_owned(),
             })),
+            hosts: RefCell::new(hosts(&["docs.example.dev"])),
             entries: RefCell::default(),
             suffixes: RefCell::new(Some(
                 suffixes.iter().map(|&suffix| suffix.to_owned()).collect(),
@@ -1096,6 +1160,13 @@ impl Profile {
     }
 }
 
+pub(crate) fn hosts(names: &[&str]) -> Vec<Hostname> {
+    names
+        .iter()
+        .map(|name| Hostname::try_new(name).unwrap_or_else(|error| panic!("{error}")))
+        .collect()
+}
+
 fn denied(message: &'static str) -> ix_tunnel::Error {
     ix_tunnel::Error::new(ix_tunnel::ErrorCode::Unadmitted, message)
 }
@@ -1103,6 +1174,13 @@ fn denied(message: &'static str) -> ix_tunnel::Error {
 impl Authority for Profile {
     fn connector_chart(&self) -> Result<ConnectorChart, ix_tunnel::Error> {
         self.connector.borrow().clone()
+    }
+
+    fn connector_hosts(
+        &self,
+        _cluster: &ClusterIdentity,
+    ) -> Result<Vec<Hostname>, ix_tunnel::Error> {
+        Ok(self.hosts.borrow().clone())
     }
 
     fn fetch_connector_chart(
