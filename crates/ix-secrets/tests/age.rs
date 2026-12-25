@@ -236,6 +236,44 @@ fn native_casefolded_directory_refuses_before_state_creation() {
 }
 
 #[test]
+#[ignore = "requires a disposable TMPDIR on an XFS filesystem"]
+#[trace("FR-080-AC-7")]
+fn native_xfs_directory_refuses_before_state_creation() {
+    let tmp = private_tempdir();
+    let path = root(&tmp);
+    let dir = File::open(&path).expect("synthetic XFS parent");
+    let stat = native_fs::fstatfs(&dir).expect("native filesystem type");
+    assert_eq!(stat.f_type, 0x5846_5342, "fixture requires XFS");
+    let session = age(&path.join("new-root"), true);
+    let secret = declaration("core.github-token");
+    let token = SecretValue::new("synthetic-fixture");
+    assert_eq!(
+        session.which(&secret).expect_err("XFS read").code(),
+        Code::AgeUnavailable
+    );
+    assert_eq!(
+        session
+            .set(&secret, &token, &|| false)
+            .expect_err("XFS write")
+            .code(),
+        Code::AgeUnavailable
+    );
+    assert_eq!(
+        session
+            .import_age(&|| false)
+            .expect_err("XFS import")
+            .code(),
+        Code::AgeUnavailable
+    );
+    assert!(
+        fs::read_dir(path)
+            .expect("untouched fixture")
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
 #[trace("FR-080-AC-1", "FR-080-AC-3")]
 fn npm_format_is_readable_but_shared_age_rejects_mutations() {
     let tmp = private_tempdir();
