@@ -51,9 +51,11 @@ The host shall validate the arguments that follow the route path against the adm
 
 Write an offline result to stdout. A write failure returns `output_failed` with the kit Internal outcome.
 
+The user's shell evaluates a completion script, so no admitted text may run as code there. The host shall omit from the script each completion value that contains a character other than an ASCII letter, a digit or one of `_-./:,`. Such a value stays in the route's help and remains accepted as an argument. The host shall quote admitted help text for the selected shell.
+
 ### start
 
-The registered authority starts the executable while it holds the short authorization lease of [FR-064](../modules/FR-064-authorize-module-use.md). It confirms the receipt, activation, trust and the route's declared configuration and secret requirements, then supplies the pinned artifact directory. The admitted entrypoint must lie inside that directory. The host shall retain the artifact pin until the direct child exits. A refusal returns the authority's reason with zero spawns. A launch failure returns `provider_failed`.
+The registered authority starts the executable while it holds the short authorization lease of [FR-064](../modules/FR-064-authorize-module-use.md). It confirms the receipt, activation, trust and the route's declared configuration and secret requirements, then supplies the pinned artifact directory. The admitted entrypoint must lie inside that directory. The host shall retain the artifact pin until the direct child exits, including when supervision fails. A refusal returns the authority's reason with zero spawns. A launch failure returns `provider_failed`.
 
 The child receives the invocation working directory and an environment built from an allowlist: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `COLORTERM`, `NO_COLOR`, `IX_THEME`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`, `TMPDIR`, the XDG base directories, `IX_CONFIG_ROOT`, and the variables Windows needs to start a process. `--config-root` overrides an inherited `IX_CONFIG_ROOT`. Every other host variable is withheld.
 
@@ -61,11 +63,15 @@ A passthrough child receives the native arguments that follow the route path and
 
 ### supervise
 
-A structured child leads its own process group on Unix or job on Windows. The host drains stdout and stderr concurrently, streams progress and diagnostics through its stderr renderer, and applies the readiness and completion deadlines of the locked contract. It retains at most the contract's stderr limit and reports truncation.
+A structured child leads its own process group on Unix or job on Windows. The host drains stdout and stderr concurrently, streams progress and diagnostics through its stderr renderer, and applies the readiness and completion deadlines of the locked contract. It retains at most the contract's stderr limit and reports truncation. While a readiness or completion deadline runs, the host shall not write to its own output, so a blocked reader cannot delay the deadline.
+
+The host reads the child's stdout to its end before it reports an exit, waiting at most one second for the other event once either has occurred. An unsuccessful exit without a terminal report is therefore always `unclean_exit`.
 
 A passthrough child shares the host's process group when the host has a controlling terminal, so that terminal signals and job control reach it directly. The host then forwards termination and hangup signals to the child. Without a controlling terminal the child leads its own group and the host forwards interrupt, quit, termination and hangup signals to that group.
 
-For each broker request the host shall confirm that the direct child is running, then ask the authority to operate. While the authority holds its short lease, the host shall match the grant's operation and audience against the registered provider, validate the parameters, and only then let the provider look up the credential and start the operation. The lease ends when the operation starts. The reply arrives while the host continues to supervise the child.
+A signal that the host inherited as ignored stays ignored. A signal that the host cannot act on within the cancellation grace, because its output, the authority or an operation provider blocks, kills the owned process tree and ends the host by that signal's default action. The same applies when a cancelled exchange has not ended the invocation within three times the grace.
+
+For each broker request the host shall confirm that the direct child is running, then ask the authority to operate. While the authority holds its short lease, the host shall match the grant's operation and audience against the first provider registered for that operation, validate the parameters, and only then let the provider look up the credential and start the operation. The lease ends when the operation starts. The reply arrives while the host continues to supervise the child.
 
 On a protocol failure or a cancellation the host shall withhold the report, signal the owned process tree, escalate to a kill after the contract's cancellation grace, and reap the direct child. Cancellation sends the cancel frame first. A forwarded passthrough signal has the same escalation.
 
@@ -135,15 +141,18 @@ For a structured route, release the report only after the contract's completed e
 | FR-049-AC-8 | Root help, group help, route help and completion list active module routes and declared arguments with zero launch requests. An ineligible root is absent from all of them, and its exact invocation returns the recorded reason. A module that claims a built-in root is rejected at registration, and admission rejects every built-in root when given the host's reserved roots. | Test |
 | FR-049-AC-9 | A child receives allowlisted variables and the explicit configuration root. A host variable outside the allowlist is absent from both child modes. | Test |
 | FR-049-AC-10 | A structured child that completes its exchange yields one result: `ok` and `partial` write the exact payload to stdout, and all five statuses exit with the matching kit outcome. Progress reaches stderr before the child completes. | Test |
-| FR-049-AC-11 | A malformed, oversized or out-of-order frame, a missed readiness or completion deadline, an unsuccessful exit, and a descendant that holds a pipe each terminate Internal with `protocol_error`, the typed reason and an empty stdout. The host returns within the deadline plus grace, and the child and its group no longer run. Stderr beyond the retained limit is drained and reported as truncated. | Test |
+| FR-049-AC-11 | A malformed, oversized or out-of-order frame, a missed readiness or completion deadline, an unsuccessful exit, and a descendant that holds a pipe each terminate Internal with `protocol_error`, the typed reason and an empty stdout. Repeated runs of a child that exits unsuccessfully without a terminal report all give `unclean_exit`. The host returns within the deadline plus grace, and the child and its group no longer run. Stderr beyond the retained limit is drained and reported as truncated. | Test |
 | FR-049-AC-12 | A signal during a structured exchange yields the cancel frame, then termination of the owned tree, and `operation_cancelled` with status 128 plus the signal and an empty stdout. A child that ignores both is killed after the grace. A passthrough child without a controlling terminal receives the signal and its own status decides the exit. | Test |
-| FR-049-AC-13 | An authority refusal produces zero spawns and the refusal's reason. An admitted entrypoint outside the leased directory returns `artifact_mismatch` with zero spawns. The authority lease ends when the child starts, and the artifact pin is dropped only after the child exits. | Test |
+| FR-049-AC-13 | An authority refusal produces zero spawns and the refusal's reason. An admitted entrypoint outside the leased directory returns `artifact_mismatch` with zero spawns. The authority lease ends when the child starts, and the artifact pin is dropped only after the child exits, including when the host abandons a running child. | Test |
 | FR-049-AC-14 | A broker request without a matching current grant, registered provider, audience or valid parameters receives the typed denial with zero credential lookups. A granted request returns only the projected result, and the host continues to supervise while it runs. After a revocation the same child's next request is denied. | Test |
 | FR-049-AC-15 | Undeclared passthrough arguments reach the child unchanged, including non-UTF-8 bytes. Undeclared, missing or non-UTF-8 structured arguments exit Invalid with zero launch requests. | Test |
+| FR-049-AC-16 | Completion values and help text that contain command substitutions, quotes and separators run no command when the generated Bash, Zsh or Fish script is loaded and completes that argument. The script contains only the inert values. Route help lists every value and the route accepts each of them. | Test |
+| FR-049-AC-17 | With a controlling terminal, the host's own selection places a passthrough child in the host's process group. A terminal interrupt reaches the child once, and a termination signal sent to the host reaches the child. Without a controlling terminal the same selection gives the child its own group. | Test |
+| FR-049-AC-18 | When the host's stderr has no reader capacity during a structured exchange, one termination signal kills the owned tree and ends the host by that signal. A hangup that the host inherited as ignored does not interrupt a structured exchange. | Test |
 
 ## Dependencies
 
 - [Rust IX host contract](./FR-047-rust-host-contract.md)
 - [Rust IX host and module boundaries](../../architecture/ADR-001-rust-ix-host.md)
 - [Module use authorization](../modules/FR-064-authorize-module-use.md)
-- [Structured executable protocol](https://github.com/agent-ix/ix-module/blob/bd0bf8202d2719db278810f4610bef95c3a28b5f/spec/functional/FR-002-structured-executable-protocol.md)
+- [Structured executable protocol](https://github.com/agent-ix/ix-module/blob/main/spec/functional/FR-002-structured-executable-protocol.md)

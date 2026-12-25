@@ -112,7 +112,7 @@ The public dependency graph governs source access. The release rules apply to ev
 
 ### Repository visibility and source availability
 
-[AGE-2366](https://linear.app/agent-ix/issue/AGE-2366) designates `agent-ix/ix-module` as the provider of the public Rust plugin contract. It owns the v1 manifest and admission contract and the structured executable protocol. The public `ix-cli` workspace locks revision [`bd0bf82`](https://github.com/agent-ix/ix-module/tree/bd0bf8202d2719db278810f4610bef95c3a28b5f) for the standard host and its conformance checks. That revision and its dependencies resolve without credentials. Contract changes land in `ix-module` before the host updates its lock.
+[AGE-2366](https://linear.app/agent-ix/issue/AGE-2366) designates `agent-ix/ix-module` as the provider of the public Rust plugin contract. It owns the v1 manifest and admission contract and the structured executable protocol. The public `ix-cli` workspace locks one public revision for the standard host and its conformance checks. That revision and its dependencies resolve without credentials. Contract changes land in `ix-module` before the host updates its lock.
 
 The SDK repository remains private and is outside the public dependency graph. Before moving the contract lock, verify unauthenticated access to the new revision and its dependencies, and record source approval and contribution rights for that revision. SDK availability is independent of contract access. Keep the public Cargo workspace, lockfile and conformance fixtures free of private dependencies, including dependencies behind disabled features. A fixture executable can implement the public wire contract directly.
 

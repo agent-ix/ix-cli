@@ -121,4 +121,4 @@ When stderr is a pipe the same failure emits `error: Cannot remove the root tap 
 - [Rust host and module boundaries](../../architecture/ADR-001-rust-ix-host.md)
 - [Consistent terminal UX](../../stakeholder/StR-002-consistent-terminal-ux.md)
 - [Legacy UI routing and confirmation requirements](../../non-functional/local/index.md)
-- [ix-cli-kit stream discipline](https://github.com/agent-ix/ix-cli-kit/blob/2e07d5b05b35552cd3c291cf65b74d1bea7cc798/spec/functional/FR-003-stream-discipline.md) and [color decision](https://github.com/agent-ix/ix-cli-kit/blob/2e07d5b05b35552cd3c291cf65b74d1bea7cc798/spec/functional/FR-005-colour-resolution.md)
+- [ix-cli-kit stream discipline](https://github.com/agent-ix/ix-cli-kit/blob/main/spec/functional/FR-003-stream-discipline.md) and [color decision](https://github.com/agent-ix/ix-cli-kit/blob/main/spec/functional/FR-005-colour-resolution.md)
