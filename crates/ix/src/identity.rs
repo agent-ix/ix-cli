@@ -8,7 +8,10 @@ mod admin;
 mod kube;
 mod settings;
 
-pub(crate) use admin::{BootstrapReport, seed_admin};
+use admin::BootstrapReport;
+
+#[expect(unused_imports, reason = "the AGE-2352 bootstrap composition consumes this callback")]
+pub(crate) use admin::seed_admin;
 
 use std::env;
 use std::io::{self, Write};
@@ -165,7 +168,7 @@ pub(crate) fn run(
                 Operation::Recover(selector) => {
                     let _lease = cluster.lease()?;
                     let local = crate::cluster::snapshot(args)?;
-                    let ingress = LocalIngress::resolve(&local, &|name| env::var_os(name))?;
+                    let ingress = LocalIngress::resolve(&local, &|name: &str| env::var_os(name))?;
                     let domain = ingress.hosts.first().ok_or_else(|| {
                         Failure::invalid("Recovery requires a configured internal domain.")
                     })?;
