@@ -112,7 +112,7 @@ fn credential_driver() {
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let exit = execute_with_telemetry(
         &args,
-        &BaseDistribution::new(),
+        &BaseDistribution::new(&args),
         &mut stdout,
         &mut stderr,
         &Terminal::piped(),

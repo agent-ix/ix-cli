@@ -17,6 +17,7 @@ use ix_marketplace::{
     ModuleRequest, NativeFetcher, PlatformArtifact, PublisherId, ResolutionLock, ResolutionRequest,
     SearchMode, SearchRequest, SourceLocation, TargetPlatform, write_index,
 };
+use ix_module::manifest::ContributionKind as MemberKind;
 use ix_trace_rs::trace;
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
@@ -108,9 +109,14 @@ fn module_name(value: &str) -> ModuleName {
 }
 
 fn id(publisher: &str, name: &str) -> ModuleId {
-    ModuleId {
-        publisher: publisher_id(publisher),
-        name: module_name(name),
+    ModuleId::try_new(publisher, name).unwrap()
+}
+
+fn member(module: ModuleId, kind: MemberKind, name: &str) -> ContributionRef {
+    ContributionRef {
+        module,
+        kind,
+        name: name.to_owned(),
     }
 }
 
@@ -195,10 +201,7 @@ fn named_release() -> CatalogRelease {
     let mut bundle = declaration(ContributionKind::Bundle, "all");
     bundle.members = ["zeta", "alpha"]
         .into_iter()
-        .map(|name| ContributionRef {
-            module: id("tools", name),
-            key: declaration(ContributionKind::Command, "run").key,
-        })
+        .map(|name| member(id("tools", name), MemberKind::Command, "run"))
         .collect();
     named.contributions.push(bundle);
     named
@@ -287,7 +290,7 @@ fn strict_catalog_release_decode_refuses_invalid_metadata() {
             baseline["entries"][1]["release"]["contributions"][1].clone(),
         ),
         (
-            "/entries/1/release/contributions/1/members/0/key/kind",
+            "/entries/1/release/contributions/1/members/0/kind",
             json!("bundle"),
         ),
         (
@@ -385,7 +388,7 @@ fn shared_constraints_backtrack_and_permuted_inputs_lock_identical_bytes() {
                     .iter()
                     .map(|item| {
                         let identity = item.identity();
-                        (identity.module.name.as_str(), identity.version.to_string())
+                        (identity.module.name(), identity.version.to_string())
                     })
                     .collect();
                 assert_eq!(
@@ -649,20 +652,13 @@ fn bundle_fixture(f: &Fixture) -> CatalogSource {
     let server = declaration(ContributionKind::Server, "web");
     let local = declaration(ContributionKind::Command, "prepare");
     let mut profile = declaration(ContributionKind::Profile, "deployment");
-    profile.members.push(ContributionRef {
-        module: id("team", "service"),
-        key: server.key.clone(),
-    });
+    profile
+        .members
+        .push(member(id("team", "service"), MemberKind::Server, "web"));
     let mut bundle = declaration(ContributionKind::Bundle, "full");
     bundle.members = vec![
-        ContributionRef {
-            module: id("team", "app"),
-            key: local.key.clone(),
-        },
-        ContributionRef {
-            module: id("team", "service"),
-            key: profile.key.clone(),
-        },
+        member(id("team", "app"), MemberKind::Command, "prepare"),
+        member(id("team", "service"), MemberKind::Profile, "deployment"),
     ];
     f.catalog(
         "local",
@@ -713,8 +709,8 @@ fn bundle_members_bind_to_named_contributions_in_exact_artifacts() {
         service.identity().module
     );
     assert_eq!(
-        app.contributions()[1].members[1].key,
-        service.contributions()[1].key
+        app.contributions()[1].members[1].name,
+        service.contributions()[1].key.name.as_str()
     );
 
     let pin = pin("local", "team", "service", "2.0.0", 'a');
@@ -825,8 +821,8 @@ fn lock_decode_normalizes_order_and_refuses_invalid_graphs_and_wire_data() {
         ("/platform", json!("linux/aarch64")),
         ("/roots", json!([])),
         ("/roots", json!([id("team", "app"), id("team", "app")])),
-        ("/roots/0/name", json!("../app")),
-        ("/roots/0/name", json!("missing")),
+        ("/roots/0", json!("team/../app")),
+        ("/roots/0", json!("team/missing")),
         ("/artifacts/0/artifact/digest", json!("sha256:bad")),
         ("/artifacts/1/artifact/module", json!(id("team", "app"))),
         (
@@ -836,7 +832,7 @@ fn lock_decode_normalizes_order_and_refuses_invalid_graphs_and_wire_data() {
         ("/artifacts/0/dependencies", json!([id("team", "missing")])),
         ("/artifacts/1/dependencies", json!([id("team", "app")])),
         (
-            "/artifacts/0/contributions/1/members/1/key/name",
+            "/artifacts/0/contributions/1/members/1/name",
             json!("missing"),
         ),
         ("/artifacts/0/dependencies", json!([])),
@@ -902,42 +898,43 @@ fn qualified_storage_namespace_is_checked_at_each_install_boundary() {
     assert_eq!(rows[0].name, module_name(&legacy_name));
 
     let mut bundle = declaration(ContributionKind::Bundle, "all");
-    bundle.members.push(ContributionRef {
-        module: id(publisher, &overlong),
-        key: declaration(ContributionKind::Command, "run").key,
-    });
-    let invalid = [
-        entry(&overlong, "1.0.0", release(Vec::new())),
+    bundle
+        .members
+        .push(member(id(publisher, &boundary), MemberKind::Command, "run"));
+    let release_with = |dependencies, contributions| CatalogRelease {
+        contributions,
+        ..release(dependencies)
+    };
+    let command = || vec![declaration(ContributionKind::Command, "run")];
+    for item in [
+        entry(&boundary, "1.0.0", release_with(Vec::new(), command())),
         entry(
             "dep",
             "1.0.0",
-            release(vec![dependency(publisher, &overlong, "*")]),
+            release_with(vec![dependency(publisher, &boundary, "*")], command()),
         ),
-        entry(
-            "bundle",
-            "1.0.0",
-            CatalogRelease {
-                contributions: vec![bundle],
-                ..release(Vec::new())
-            },
-        ),
-    ];
-    for item in invalid {
-        assert_eq!(
-            CatalogIndex::try_new(publisher_id(publisher), vec![item.clone()])
-                .unwrap_err()
-                .code(),
-            CatalogErrorCode::IndexInvalid,
-        );
-        let bytes = serde_json::to_vec(&json!({
+        entry("bundle", "1.0.0", release_with(Vec::new(), vec![bundle])),
+    ] {
+        let valid = json!({
             "schema_version": 1, "publisher": publisher, "entries": [item],
-        }))
-        .unwrap();
+        })
+        .to_string();
+        assert!(CatalogIndex::decode(valid.as_bytes()).is_ok());
+        let invalid = valid.replace(&boundary, &overlong);
+        assert_ne!(invalid, valid);
         assert_eq!(
-            CatalogIndex::decode(&bytes).unwrap_err().code(),
+            CatalogIndex::decode(invalid.as_bytes()).unwrap_err().code(),
             CatalogErrorCode::IndexInvalid
         );
     }
+    let oversized = entry(&overlong, "1.0.0", release(Vec::new()));
+    assert_eq!(
+        CatalogIndex::try_new(publisher_id(publisher), vec![oversized])
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::IndexInvalid,
+    );
+    assert!(ModuleId::try_new(publisher, &overlong).is_err());
 
     for request in [
         root(Some(publisher), &overlong, "*"),
@@ -951,21 +948,14 @@ fn qualified_storage_namespace_is_checked_at_each_install_boundary() {
         );
     }
     let roots = [root(Some(publisher), &boundary, "*")];
-    let malformed_pin = pin("local", publisher, &overlong, "1.0.0", 'a');
-    assert_eq!(
-        f.resolve(from_ref(&source), &roots, &[malformed_pin])
-            .unwrap_err()
-            .code(),
-        CatalogErrorCode::ResolutionRequestInvalid,
-    );
     let lock = f.resolve(from_ref(&source), &roots, &[]).unwrap();
     let bytes = lock.encode().unwrap();
     assert_eq!(ResolutionLock::decode(&bytes, &f.scope).unwrap(), lock);
-    let mut candidate: Value = serde_json::from_slice(&bytes).unwrap();
-    candidate["roots"][0]["name"] = json!(overlong);
-    candidate["artifacts"][0]["artifact"]["module"]["name"] = json!(overlong);
+    let candidate = str::from_utf8(&bytes)
+        .unwrap()
+        .replace(&boundary, &overlong);
     assert_eq!(
-        ResolutionLock::decode(&serde_json::to_vec(&candidate).unwrap(), &f.scope)
+        ResolutionLock::decode(candidate.as_bytes(), &f.scope)
             .unwrap_err()
             .code(),
         CatalogErrorCode::ResolutionLockInvalid,
@@ -1063,9 +1053,12 @@ fn joint_contribution_conflicts_are_distinct_from_absent_members() {
         let mut bundle = declaration(ContributionKind::Bundle, name);
         bundle.members = [&first, second]
             .into_iter()
-            .map(|member| ContributionRef {
-                module: id("team", "service"),
-                key: member.key.clone(),
+            .map(|item| {
+                member(
+                    id("team", "service"),
+                    MemberKind::Server,
+                    item.key.name.as_str(),
+                )
             })
             .collect();
         CatalogRelease {

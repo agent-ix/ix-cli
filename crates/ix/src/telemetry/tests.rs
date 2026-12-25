@@ -75,7 +75,7 @@ fn native(
     let mut stderr = Vec::new();
     let exit = execute_with_telemetry(
         &args,
-        &BaseDistribution::new(),
+        &BaseDistribution::new(&args),
         &mut stdout,
         &mut stderr,
         &Terminal::piped(),

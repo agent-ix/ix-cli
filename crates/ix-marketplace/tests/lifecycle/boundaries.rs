@@ -84,9 +84,9 @@ fn altered_persisted_records_are_invalid_and_authorize_nothing() {
         ),
         (
             &generation,
-            "/receipts/0/artifact/module",
-            "name",
-            json!("../tool"),
+            "/receipts/0/artifact",
+            "module",
+            json!("fixture/../tool"),
         ),
         (&generation, "", "version", json!(2)),
         (&reference, "", "extra", json!(true)),
@@ -420,8 +420,9 @@ fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
     let fixture = Fixture::new();
     let member = |module: &str, name: &str| {
         json!({
-            "module":{"publisher":"fixture","name":module},
-            "key":{"kind":"command","name":name},
+            "module":format!("fixture/{module}"),
+            "kind":"command",
+            "name":name,
         })
     };
     let commands = || {
@@ -448,7 +449,7 @@ fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
     let locked = lock
         .artifacts()
         .iter()
-        .find(|node| node.identity().module.name.as_str() == "profile")
+        .find(|node| node.identity().module.name() == "profile")
         .unwrap();
     assert_ne!(json!(locked.contributions()), reordered);
     let result = add(&installer, lock, true, &Uninterrupted).unwrap();
@@ -457,7 +458,7 @@ fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
     let selected = |name: &str| {
         let row = rows
             .iter()
-            .find(|row| row.artifact.module.name.as_str() == name && row.activation.is_some())
+            .find(|row| row.artifact.module.name() == name && row.activation.is_some())
             .unwrap();
         json!([row.artifact.module, row.receipt])
     };
@@ -470,7 +471,7 @@ fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|receipt| receipt.pointer("/artifact/module/name") == Some(&json!("profile")))
+        .find(|receipt| receipt.pointer("/artifact/module") == Some(&json!("fixture/profile")))
         .unwrap();
     assert_eq!(
         receipt.get("dependencies").unwrap(),
@@ -507,7 +508,7 @@ fn linked_external_members_need_an_exact_selection_and_local_trust() {
     artifacts
         .as_array_mut()
         .unwrap()
-        .retain(|node| node.pointer("/artifact/module/name") == Some(&json!("linked")));
+        .retain(|node| node.pointer("/artifact/module") == Some(&json!("fixture/linked")));
     *artifacts.pointer_mut("/0/dependencies").unwrap() = json!([]);
     let decode =
         |lock: &Value| ResolutionLock::decode(lock.to_string().as_bytes(), &fixture.catalog.scope);

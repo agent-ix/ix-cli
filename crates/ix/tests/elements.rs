@@ -19,6 +19,9 @@ use ix_cli_kit::Outcome;
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+#[path = "support/approval.rs"]
+mod approval;
 #[path = "../../ix-elements/tests/support/repositories.rs"]
 mod repositories;
 
@@ -468,16 +471,16 @@ fn new_advises_a_tap_only_when_the_organization_is_not_configured() {
 
 #[test]
 #[trace("FR-146-AC-4")]
-fn marketplace_elements_are_denied_without_installed_authority() {
+fn marketplace_elements_are_denied_without_an_installed_module() {
     let host = Host::new();
     let arguments = ["elements", "init", "fixture/kit:worker", "app"];
     host.refused(&arguments, Outcome::Refused, "receipt_missing");
     fs::create_dir(host.root()).unwrap();
-    host.refused(&arguments, Outcome::Refused, "admission_unavailable");
+    host.refused(&arguments, Outcome::Refused, "receipt_missing");
     host.refused(
         &[&arguments[..], &["--project"]].concat(),
         Outcome::Refused,
-        "admission_unavailable",
+        "receipt_missing",
     );
     host.refused(
         &["elements", "init", "ix-module", "app", "--project"],
@@ -485,4 +488,78 @@ fn marketplace_elements_are_denied_without_installed_authority() {
         "invalid_invocation",
     );
     assert_eq!(entries(&host.work()), [""; 0]);
+}
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-146-AC-4", "FR-146-AC-1", "FR-133-AC-4")]
+fn an_installed_module_supplies_its_element_until_trust_is_revoked() {
+    let host = Host::new();
+    let approve = |arguments: &[&str]| {
+        let output = approval::answer(host.command(&host.root(), arguments), "y");
+        assert!(output.status.success(), "{output:?}");
+    };
+    let files = TEMPLATE.map(|(path, content)| (format!("templates/worker/{path}"), content));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, content)| (path.as_str(), *content))
+        .collect();
+    let revision = host.repositories.commit("vendor/templates", &files);
+    // The declared revision stays selected when the default branch moves.
+    host.repositories
+        .commit("vendor/templates", &[("README.md", "moved")]);
+    let module = host.repositories.path("kit");
+    fs::create_dir(&module).unwrap();
+    fs::write(
+        module.join("ix-module.toml"),
+        format!(
+            r#"
+            manifest_version = 1
+            id = "fixture/kit"
+            version = "1.0.0"
+            [compatibility]
+            host = "*"
+            [[elements]]
+            name = "worker"
+            repository = "https://github.com/vendor/templates"
+            revision = "{revision}"
+            directory = "templates/worker"
+            "#
+        ),
+    )
+    .unwrap();
+    let link = ["link", module.to_str().unwrap()];
+    let init = |name, options: &[&'static str]| {
+        let command = ["elements", "init", "fixture/kit:worker", name, "--no-git"];
+        [&command[..], options].concat()
+    };
+
+    approve(&[&link[..], &["--inactive"]].concat());
+    host.refused(&init("Early", &[]), Outcome::Refused, "module_inactive");
+    approve(&link);
+    host.refused(
+        &init("Elsewhere", &["--project"]),
+        Outcome::Refused,
+        "receipt_missing",
+    );
+    assert_eq!(host.repositories.calls("cookiecutter").len(), 0);
+
+    host.success(&init("My App", &["--org", "acme"]));
+    host.repositories.disconnect();
+    host.success(&init("Offline", &["--offline"]));
+    assert_eq!(
+        fs::read_to_string(host.work().join("my-app/README.md")).unwrap(),
+        "# My App by acme\n"
+    );
+    let created = ["my-app", "offline"];
+    assert_eq!(entries(&host.work()), created);
+
+    approve(&["modules", "revoke", "--publisher", "fixture"]);
+    host.refused(
+        &init("Late", &["--offline"]),
+        Outcome::Refused,
+        "trust_denied",
+    );
+    assert_eq!(entries(&host.work()), created);
+    assert_eq!(host.repositories.calls("cookiecutter").len(), 2);
 }

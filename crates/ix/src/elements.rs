@@ -3,7 +3,6 @@
 
 //! Element sources, listings and repository scaffolding (FR-144 to FR-148).
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,7 +20,7 @@ use ix_elements::{
     require_vacant, scaffold,
 };
 use ix_marketplace::lifecycle::{
-    ArtifactLimits, Installer, LifecycleCode, LifecycleError, LocalArtifacts,
+    ArtifactLimits, AuthorityStore, Installer, LifecycleCode, LifecycleError, LocalArtifacts,
 };
 use ix_marketplace::{
     CatalogCache, CatalogError, CatalogSources, ContributionSearchReport, InstallScope,
@@ -33,8 +32,7 @@ use ix_ui::{Completion, FrameStatus, ListingRow};
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::lifecycle::{self, UnavailableAdmission, UnavailableAuthority};
-use crate::{marketplace, routes};
+use crate::{installed, lifecycle, marketplace, routes};
 
 const DEFAULT_ORGANIZATION: &str = "agent-ix";
 const TAP_TRUST: ListingRow<'static> =
@@ -165,10 +163,7 @@ impl<'a> Elements<'a> {
                     MetadataOrigin::Cached => "cached",
                 };
                 let item = (
-                    format!(
-                        "{}:{}",
-                        offer.contribution.module, offer.contribution.key.name
-                    ),
+                    format!("{}:{}", offer.contribution.module, offer.contribution.name),
                     format!("{} ({origin}, {}s)", offer.version, offer.age_seconds),
                 );
                 match groups.last_mut() {
@@ -306,12 +301,14 @@ impl<'a> Elements<'a> {
             None => InstallScope::user(state),
         }?;
         let artifacts = LocalArtifacts::new(&[]);
-        let reservations = BTreeSet::new();
-        let installer = Installer::<UnavailableAdmission>::new(
+        let authority = AuthorityStore::new(&scope);
+        let admission = installed::admission()?;
+        let reservations = routes::reserved_roots();
+        let installer = Installer::new(
             scope,
             &artifacts,
-            &UnavailableAuthority,
-            None,
+            &authority,
+            Some(&admission),
             &reservations,
             ArtifactLimits::default(),
         )?;

@@ -71,7 +71,7 @@ pub fn pin_active_server<P: ActivatedServerProvider>(
     scope: &InstallScope,
     offer: &ContributionOffer,
 ) -> Result<PinnedServer<P::ReceiptLease>, DiscoveryError> {
-    if offer.contribution.key.kind != ContributionKind::Server {
+    if ContributionKind::from(offer.contribution.kind) != ContributionKind::Server {
         return Err(DiscoveryError::new(
             DiscoveryErrorCode::InvalidMetadata,
             "the selected marketplace contribution is not a server",

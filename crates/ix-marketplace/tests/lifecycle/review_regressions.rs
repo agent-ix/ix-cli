@@ -41,7 +41,7 @@ fn restored_dependency_trust_requires_explicit_reactivation() {
         .bindings()
         .unwrap()
         .into_iter()
-        .find(|binding| binding.module.name.as_str() == "profile")
+        .find(|binding| binding.module.name() == "profile")
         .unwrap();
 
     fixture.trust.authorize_module("tool", None);
@@ -313,7 +313,7 @@ fn superseded_dependency_trust_precedes_damaged_dependency_content() {
     let binding = |name: &str| {
         bindings
             .iter()
-            .find(|binding| binding.module.name.as_str() == name)
+            .find(|binding| binding.module.name() == name)
             .unwrap()
     };
     let (content, pin) = installer
@@ -353,7 +353,7 @@ fn rollback_requires_the_pinned_receipt_when_the_same_artifact_has_another_activ
         "1.0.0",
         Manifest::command("tool"),
         &json!([
-            {"module":{"publisher":"fixture","name":"child"},"version":">=1.0.0"}
+            {"module":"fixture/child","version":">=1.0.0"}
         ]),
     );
     fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
@@ -368,10 +368,10 @@ fn rollback_requires_the_pinned_receipt_when_the_same_artifact_has_another_activ
         .as_array()
         .unwrap()
         .iter()
-        .find(|node| node.pointer("/artifact/module/name").unwrap() == "profile")
+        .find(|node| node.pointer("/artifact/module").unwrap() == "fixture/profile")
         .unwrap();
     artifacts.push(profile_node.clone());
-    *lock.get_mut("roots").unwrap() = json!([{"publisher":"fixture","name":"profile"}]);
+    *lock.get_mut("roots").unwrap() = json!(["fixture/profile"]);
     let lock = ResolutionLock::decode(lock.to_string().as_bytes(), &fixture.catalog.scope).unwrap();
     let retained = add(&installer, lock, false, &Uninterrupted).unwrap();
     let active = add(
@@ -384,11 +384,11 @@ fn rollback_requires_the_pinned_receipt_when_the_same_artifact_has_another_activ
     let rows = installer.list().unwrap();
     let profile = rows
         .iter()
-        .find(|row| row.artifact.module.name.as_str() == "profile")
+        .find(|row| row.artifact.module.name() == "profile")
         .unwrap();
     let mut tools = rows
         .iter()
-        .filter(|row| row.artifact.module.name.as_str() == "tool");
+        .filter(|row| row.artifact.module.name() == "tool");
     let (first, second) = (tools.next().unwrap(), tools.next().unwrap());
     assert!(tools.next().is_none());
     assert_eq!(first.artifact, second.artifact);
@@ -414,7 +414,7 @@ fn rollback_requires_the_pinned_receipt_when_the_same_artifact_has_another_activ
         .bindings()
         .unwrap()
         .into_iter()
-        .find(|binding| binding.module.name.as_str() == "tool")
+        .find(|binding| binding.module.name() == "tool")
         .unwrap();
     assert_eq!(current.receipt, first.receipt);
 }
@@ -428,7 +428,7 @@ fn supplied_locks_that_disagree_with_release_edges_publish_nothing() {
     let independent = fixture.publish("independent", "1.0.0", Manifest::command("independent"));
     let requirement = |source: &str| {
         json!([{
-            "module":{"publisher":"fixture","name":"tool"},
+            "module":"fixture/tool",
             "version":">=1.0.0",
             "source":source,
         }])
@@ -821,7 +821,7 @@ fn redeclare(
     let mut value = serde_json::to_value(lock).unwrap();
     for node in value.get_mut("artifacts").unwrap().as_array_mut().unwrap() {
         for (module, contributions) in changes {
-            if node.pointer("/artifact/module/name") == Some(&json!(module)) {
+            if node.pointer("/artifact/module") == Some(&json!(format!("fixture/{module}"))) {
                 node.get_mut("contributions")
                     .unwrap()
                     .clone_from(contributions);
@@ -844,8 +844,9 @@ fn verified_artifacts_that_disagree_with_locked_declarations_publish_nothing() {
         json!([{
             "key":{"kind":"profile","name":"development"},
             "members":[{
-                "module":{"publisher":"fixture","name":"tool"},
-                "key":{"kind":"command","name":name},
+                "module":"fixture/tool",
+                "kind":"command",
+                "name":name,
             }],
         }])
     };

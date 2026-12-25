@@ -2,77 +2,30 @@
 // Copyright (C) 2026 Agent-IX
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
 
 use ix_elements::{
     ContributionError, ElementErrorCode, RepositorySteps, SelectedContribution, Template,
     TemplateAccess, TemplateStore, element_selector,
 };
+use ix_marketplace::execution::OperationGrant;
 use ix_marketplace::lifecycle::{
-    Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactRequest,
-    Authority, AuthorityRead, ContributionBinding, Installer, LifecycleCode, LifecycleError,
-    LocalArtifacts, Publication, ReceiptAction, TrustId, Uninterrupted,
+    ArtifactAccess, ArtifactLimits, ArtifactRequest, Authority, AuthorityRead, CanonicalAdmission,
+    ContributionBinding, Installer, LifecycleCode, LifecycleError, LocalArtifacts, Publication,
+    ReceiptAction, TrustId, Uninterrupted,
 };
-use ix_marketplace::{ArtifactIdentity, InstallScope, ResolutionLock};
-use ix_module::manifest::{self, MANIFEST_FILE, ModuleId, ModuleManifest, admit_artifact};
+use ix_marketplace::{InstallScope, TargetPlatform};
+use ix_module::manifest::MANIFEST_FILE;
+use ix_module::protocol::Operation;
 use ix_trace_rs::trace;
 use semver::Version;
-use serde_json::json;
 
 use super::repositories::{TEMPLATE, entries};
 use super::{Fixture, NO_CALLS};
 
 const REPOSITORY: &str = "vendor/templates";
 const SELECTOR: &str = "fixture/kit:service";
-
-/// Admits element-only artifacts with the public module contract.
-struct ContractAdmission;
-
-impl Admission for ContractAdmission {
-    type Manifest = ModuleManifest;
-
-    fn admit(
-        &self,
-        _context: AdmissionContext<'_>,
-        identity: &ArtifactIdentity,
-        sealed: &Path,
-    ) -> Result<Admitted<Self::Manifest>, LifecycleError> {
-        let module = &identity.module;
-        let admitted = admit_artifact(&manifest::AdmissionContext {
-            host_version: &Version::new(1, 0, 0),
-            platform: "linux/x86_64",
-            protocols: &[],
-            artifact_root: sealed,
-            verified_id: &ModuleId::try_new(module.publisher.as_str(), module.name.as_str())
-                .unwrap(),
-            reserved_roots: &BTreeSet::new(),
-            reserved_routes: &BTreeMap::new(),
-            root_owners: &BTreeMap::new(),
-            storage_owners: &BTreeMap::new(),
-            reserved_storage: &BTreeSet::new(),
-        })
-        .map_err(|_| {
-            LifecycleError::new(LifecycleCode::AdmissionRejected, "Synthetic rejection.")
-        })?;
-        let manifest = admitted.manifest().clone();
-        let contributions = manifest
-            .elements
-            .iter()
-            .map(|element| {
-                serde_json::from_value(
-                    json!({"key": {"kind": "element", "name": element.name}, "members": []}),
-                )
-                .unwrap()
-            })
-            .collect();
-        Ok(Admitted {
-            manifest,
-            contributions,
-        })
-    }
-}
 
 #[derive(Default)]
 struct Trust {
@@ -99,12 +52,12 @@ impl AuthorityRead for TrustRead {
         }
     }
 
-    fn broker(
+    fn grant(
         &self,
         _binding: &ContributionBinding,
-        _grant: &str,
-        _operation: &str,
-    ) -> Result<(), LifecycleError> {
+        _command_path: &[String],
+        _operation: &Operation,
+    ) -> Result<OperationGrant, LifecycleError> {
         Err(LifecycleError::new(
             LifecycleCode::CapabilityDenied,
             "Synthetic grants are absent.",
@@ -116,8 +69,9 @@ impl AuthorityRead for TrustRead {
 struct Modules {
     fixture: Fixture,
     trust: Trust,
+    admission: CanonicalAdmission,
     artifacts: LocalArtifacts<'static>,
-    reservations: BTreeSet<ix_marketplace::ContributionName>,
+    reservations: BTreeSet<String>,
 }
 
 impl Modules {
@@ -127,6 +81,11 @@ impl Modules {
         Self {
             fixture,
             trust: Trust::default(),
+            admission: CanonicalAdmission::new(
+                Version::new(1, 0, 0),
+                TargetPlatform::try_new("linux/x86_64").unwrap(),
+                BTreeSet::new(),
+            ),
             artifacts: LocalArtifacts::new(&[]),
             reservations: BTreeSet::new(),
         }
@@ -144,12 +103,12 @@ impl Modules {
         }
     }
 
-    fn installer(&self, scope: InstallScope) -> Installer<'_, ContractAdmission> {
+    fn installer(&self, scope: InstallScope) -> Installer<'_, CanonicalAdmission> {
         Installer::new(
             scope,
             &self.artifacts,
             &self.trust,
-            Some(&ContractAdmission),
+            Some(&self.admission),
             &self.reservations,
             ArtifactLimits::default(),
         )
@@ -159,7 +118,7 @@ impl Modules {
     /// Links `fixture/kit` at one version with a template in `templates/service`.
     fn link(
         &self,
-        installer: &Installer<'_, ContractAdmission>,
+        installer: &Installer<'_, CanonicalAdmission>,
         scope: &InstallScope,
         version: &str,
         revision: &str,
@@ -186,22 +145,7 @@ impl Modules {
         )
         .unwrap();
         let link = installer.capture_link(&directory, &Uninterrupted).unwrap();
-        let module = json!({"publisher": "fixture", "name": "kit"});
-        let document = json!({
-            "schema_version": 1, "scope": scope, "platform": "linux/x86_64",
-            "roots": [module],
-            "artifacts": [{
-                "artifact": {
-                    "source": "fixture", "module": module, "version": version,
-                    "platform": "linux/x86_64", "digest": link.digest(),
-                },
-                "dependencies": [],
-                "contributions": [
-                    {"key": {"kind": "element", "name": "service"}, "members": []}
-                ],
-            }],
-        });
-        let lock = ResolutionLock::decode(document.to_string().as_bytes(), scope).unwrap();
+        let lock = self.admission.link_lock(scope, &link, None).unwrap();
         let plan = installer.plan(lock, activate, Some(&link)).unwrap();
         let approval = plan.authorize(|_| true).unwrap();
         installer
@@ -235,7 +179,7 @@ impl Modules {
 
     fn scaffold(
         &self,
-        installer: &Installer<'_, ContractAdmission>,
+        installer: &Installer<'_, CanonicalAdmission>,
         selected: &SelectedContribution,
         template: &Template,
     ) -> Result<std::path::PathBuf, ContributionError> {
@@ -339,7 +283,7 @@ fn changed_or_foreign_bindings_stage_nothing() {
 fn marketplace_selectors_name_one_element() {
     let selector = element_selector("agent-ix/kit:service").unwrap();
     assert_eq!(selector.module.to_string(), "agent-ix/kit");
-    assert_eq!(selector.key.name.as_str(), "service");
+    assert_eq!(selector.element.as_str(), "service");
     for text in ["a/b", "a:b", "a/b:", "/b:c", "a/b/c:d", "A/b:c", "a/b:c:d"] {
         let error = element_selector(text).unwrap_err();
         assert_eq!(error.code(), ElementErrorCode::NameInvalid, "{text}");

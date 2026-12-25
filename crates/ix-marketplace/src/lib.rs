@@ -20,10 +20,12 @@ mod search;
 mod source;
 mod storage;
 
+pub use ix_module::manifest::{ContributionRef, ModuleId};
+
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
     CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MINIMUM_GIT, NativeFetcher,
-    read_repository_head,
+    PackageFetcher, read_repository_head,
 };
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
@@ -31,8 +33,7 @@ pub use projection::manifest_contributions;
 pub use registry::CatalogSources;
 pub use release::{
     ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
-    ContributionRef, DependencyRequirement, ModuleId, PackageLocation, PlatformArtifact,
-    TargetPlatform,
+    DependencyRequirement, PackageLocation, PlatformArtifact, TargetPlatform,
 };
 pub use resolve::{ModuleRequest, Resolution, ResolutionRequest};
 pub use search::{

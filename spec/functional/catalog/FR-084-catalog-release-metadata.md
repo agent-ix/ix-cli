@@ -23,8 +23,8 @@ A V1 entry can include a `release` object with the following fields.
 | Field | Value |
 |---|---|
 | `artifacts` | A nonempty list of `{ platform, digest }` records, with one record per exact `os/arch` pair. Platform components use lowercase Rust-style OS and architecture names, with lowercase ASCII letters, digits and underscores. A digest uses `sha256:` followed by 64 lowercase hexadecimal digits. |
-| `dependencies` | A list of `{ module, version, source? }` requirements. The module is a qualified `{ publisher, name }` identity. Version uses SemVer requirement syntax. Source, when present, constrains the source ID. A release declares at most one requirement per qualified module. |
-| `contributions` | A nonempty list of `{ key, members }` records, with a distinct `{ kind, name }` key per contribution. Names use the same path-safe grammar as module names. A member names a qualified module and a contribution key using `{ module, key }`. A profile can reference commands, servers or elements. A bundle can also reference profiles. An external member requires its owning module in the same resolution. |
+| `dependencies` | A list of `{ module, version, source? }` requirements. The module is a qualified `publisher/name` string. Version uses SemVer requirement syntax. Source, when present, constrains the source ID. A release declares at most one requirement per qualified module. |
+| `contributions` | A nonempty list of `{ key, members }` records, with a distinct `{ kind, name }` key per contribution. Names use the same path-safe grammar as module names. A member is the module contract's `{ module, kind, name }` contribution reference. A profile can reference commands, servers or elements. A bundle can also reference profiles. An external member requires its owning module in the same resolution. |
 
 The named contribution kinds shall equal the advertised contribution kinds.
 Member references shall be distinct within each declaration. Entries without
@@ -32,9 +32,8 @@ the optional release object remain discoverable and have no resolvable artifact.
 The qualified release identity and each dependency or member identity shall
 fit the 64-byte storage namespace specified by
 [ADR-001](../../architecture/ADR-001-rust-ix-host.md#module-storage-identity).
-The marketplace applies that public constraint to release metadata while the
-canonical shared module type awaits the public contract handover described in
-[AD-001](../../assurance/AD-001-ix-application.md).
+Catalog, lock, receipt and manifest records use the module contract's qualified
+module ID and contribution reference types, which enforce that limit.
 The existing strict index decoder, source/publisher check and size limit apply
 to extended entries. The index writer shall sort artifacts, requirements,
 contributions and member references by their typed identities.

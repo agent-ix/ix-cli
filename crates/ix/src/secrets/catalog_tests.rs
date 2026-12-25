@@ -31,6 +31,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use super::*;
 use crate::Terminal;
 use crate::dispatch::BaseDistribution;
+use crate::module_tests::package;
 
 #[path = "../../tests/support/credential_pty.rs"]
 mod credential_pty;
@@ -46,6 +47,7 @@ const TOKEN: &str = "Bearer synthetic-catalog-fixture";
 const DRIVER: &str = "IX_CATALOG_TEST_ROUTE";
 const DRIVER_NAME: &str = "secrets::catalog::tests::assembled_catalog_fixture_driver";
 const REFERENCE: &str = "fixture/token";
+const MODULE: &str = "agent-ix/private-tools";
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -392,6 +394,74 @@ fn assembled_masked_provisioning_authorizes_only_the_registered_request() -> io:
     verify_assembled_refusal(&fixture, root, source.id(), Outcome::Invalid)
 }
 
+#[test]
+#[trace("FR-116-AC-3", "FR-083-AC-1", "FR-115-AC-2")]
+fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.roots.user();
+    let release = tempfile::tempdir()?;
+    let program = release.path().join("program");
+    std::fs::write(&program, "#!/bin/sh\n")?;
+    let manifest = format!(
+        r#"
+        manifest_version = 1
+        id = "{MODULE}"
+        version = "1.0.0"
+        [compatibility]
+        host = "*"
+        [[commands]]
+        root = "private-tools"
+        [[commands.routes]]
+        path = []
+        help = "Run"
+        executable = {{ entrypoint = "bin/demo", mode = "passthrough" }}
+        "#
+    );
+    let published = package::publish(release.path(), &program, &manifest, &[])
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let index = std::fs::read(release.path().join("ix-index.json"))?;
+    let package = std::fs::read(&published.file)?;
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let source = private("fixture", "agent-ix", fixture.endpoint("/index"), reference);
+    registry(root)
+        .add(source.clone())
+        .expect("register fixture");
+
+    // Without a stored authorization the install sends no request.
+    let refused = assembled_command(root, "install", source.id())?.output()?;
+    assert!(!refused.status.success(), "{refused:?}");
+    fixture.assert_no_request();
+
+    let input = format!("{TOKEN}\r");
+    let mut set = assembled_command(root, "set", source.id())?;
+    let provisioned = credential_pty::prompt(&mut set, Some(input.as_bytes()), TOKEN)?;
+    assert!(provisioned.status.success(), "{}", provisioned.terminal);
+
+    let mut install = assembled_command(root, "install", source.id())?;
+    let (installed, requests) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            // The install reads the current index again before it opens the package.
+            [&index, &index, &package]
+                .map(|body| serve(&fixture.listener, "200 OK\r\n", body))
+                .into_iter()
+                .collect::<io::Result<Vec<_>>>()
+        });
+        let installed =
+            credential_pty::answer(&mut install, "Install and trust", Some(b"y"), TOKEN);
+        (installed, server.join().expect("fixture server"))
+    });
+    let installed = installed?;
+    assert!(installed.status.success(), "{}", installed.terminal);
+    for (request, path) in requests?
+        .iter()
+        .zip(["/index", "/index", "/private-tools-1.0.0.tar"])
+    {
+        assert_authenticated_read(request, path);
+    }
+    fixture.assert_no_request();
+    Ok(())
+}
+
 fn verify_assembled_refusal(
     fixture: &Fixture,
     root: &Path,
@@ -437,6 +507,7 @@ fn assembled_catalog_fixture_driver() {
     let words: &[&str] = match action.as_str() {
         "set" => &["ix", "secrets", "set", REFERENCE],
         "refresh-human" => &["ix", "marketplace", "refresh", "--source", &source],
+        "install" => &["ix", "install", MODULE],
         "refresh" => &[
             "ix",
             "marketplace",
@@ -452,8 +523,9 @@ fn assembled_catalog_fixture_driver() {
     let stdout = io::stdout();
     let stderr = io::stderr();
     let terminal = Terminal::process(&stdout, &stderr);
-    let base =
-        BaseDistribution::with_catalog_fixture(|| NativeFetcher::with_root_certificate(TLS_CA));
+    let base = BaseDistribution::with_catalog_fixture(&args, || {
+        NativeFetcher::with_root_certificate(TLS_CA)
+    });
     let exit = crate::execute(
         &args,
         &base,
@@ -523,7 +595,7 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
             let mut seed = assembled_command(&root, "refresh", source.id())?;
             let (output, request) = fixture.exchange("200 OK\r\n", INDEX, || seed.output())?;
             assert!(output?.status.success());
-            assert_authentication_at(&request, "/synthetic-private-locator");
+            assert_authenticated_read(&request, "/synthetic-private-locator");
         }
         let previous = warm.then(|| std::fs::read(&snapshot)).transpose()?;
         let mut command = assembled_command(&root, mode, source.id())?;
@@ -538,7 +610,7 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
             Some(i32::from(Outcome::Refused.code())),
             "{output:?}"
         );
-        assert_authentication_at(&request, "/synthetic-private-locator");
+        assert_authenticated_read(&request, "/synthetic-private-locator");
         fixture.assert_no_request();
         let stderr = String::from_utf8_lossy(&output.stderr);
         if mode == "refresh" {
@@ -766,14 +838,11 @@ fn verify_offline_cache(
 }
 
 fn assert_authentication(request: &str) {
-    assert_authentication_at(request, "/index");
+    assert_authenticated_read(request, "/index");
 }
 
-fn assert_authentication_at(request: &str, endpoint_path: &str) {
-    assert!(
-        request.starts_with(&format!("GET {endpoint_path} HTTP/1.1\r\n")),
-        "fixture endpoint path"
-    );
+fn assert_authenticated_read(request: &str, path: &str) {
+    assert!(request.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
     let headers = request.lines().filter_map(|line| line.split_once(':'));
     let authorization: Vec<_> = headers
         .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))
