@@ -5,10 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+mod authority;
 mod config;
 mod diagnostics;
 mod dispatch;
 mod help;
+mod installed;
 mod lifecycle;
 mod marketplace;
 #[cfg(all(test, unix))]
@@ -53,7 +55,7 @@ fn main() -> ExitCode {
     let terminal = Terminal::process(&stdout, &stderr);
     execute(
         &args,
-        &dispatch::BaseDistribution,
+        &dispatch::BaseDistribution::new(&args),
         &mut stdout.lock(),
         &mut stderr.lock(),
         &terminal,

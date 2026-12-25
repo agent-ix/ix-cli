@@ -22,8 +22,8 @@ fn ix(root: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
-#[trace("FR-115-AC-1", "FR-117-AC-3")]
-fn base_distribution_reserves_routes_and_refuses_missing_admission() {
+#[trace("FR-115-AC-1")]
+fn base_distribution_reserves_routes_and_reads_without_creating_state() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("fresh-root");
     let listed = ix(&root, &["modules", "--json"]);
@@ -41,17 +41,18 @@ fn base_distribution_reserves_routes_and_refuses_missing_admission() {
         String::from_utf8_lossy(&repaired.stderr)
     );
 
+    let scope = ix(&root, &["--no-project-config", "modules", "--project"]);
+    assert!(!scope.status.success());
+    assert!(!root.exists());
+
     let refusal = ix(
         &root,
         &["--diagnostics-format", "json", "install", "fixture/tool"],
     );
     assert!(!refusal.status.success());
     let diagnostic = String::from_utf8(refusal.stderr).unwrap();
-    assert!(diagnostic.contains("admission_unavailable"), "{diagnostic}");
-
-    let scope = ix(&root, &["--no-project-config", "modules", "--project"]);
-    assert!(!scope.status.success());
-    assert!(!root.exists());
+    assert!(diagnostic.contains("module_missing"), "{diagnostic}");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 
     let help = ix(&root, &["--help"]);
     assert!(help.status.success());
@@ -211,8 +212,8 @@ fn project_selection_binds_the_canonical_working_directory() {
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
         rows.iter()
             .map(|row| {
-                let name = row.pointer("/artifact/module/name").unwrap();
-                name.as_str().unwrap().to_owned()
+                let id = row.pointer("/artifact/module").unwrap().as_str().unwrap();
+                id.strip_prefix("fixture/").unwrap().to_owned()
             })
             .collect::<Vec<_>>()
     };

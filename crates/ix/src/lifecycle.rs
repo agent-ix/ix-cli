@@ -1,24 +1,32 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Built-in module administration and the base distribution's admission boundary.
+//! Built-in module administration for the base distribution.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::Record;
+use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
-    Admission, AdmissionContext, Admitted, ArtifactLimits, Authority, AuthorityRead, GenerationId,
-    Installer, LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, Publication,
-    ReceiptAction, ReceiptId, ReceiptPlan, Uninterrupted,
+    ArtifactAccess, ArtifactLimits, ArtifactOrigin, Authority, AuthorityStore, CanonicalAdmission,
+    CatalogArtifacts, GenerationId, InstallApproval, InstallPlan, Installer, LifecycleCode,
+    LifecycleError, LocalArtifacts, ModuleListing, Publication, ReceiptAction, ReceiptApproval,
+    ReceiptId, ReceiptPlan, ScopePlan, Uninterrupted,
 };
-use ix_marketplace::{ArtifactIdentity, InstallScope};
+use ix_marketplace::{
+    CatalogCache, CatalogSource, CatalogSources, InstallScope, Marketplace, ModuleName,
+    ModuleRequest, NativeFetcher, PublisherId, ResolutionLock, ResolutionRequest, SearchMode,
+    TargetPlatform,
+};
 use ix_trace_rs::implements;
 use ix_ui::{Prompt, PromptAnswer, PromptKind};
+use semver::VersionReq;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
@@ -26,47 +34,23 @@ use crate::dispatch::{InvocationOutput, write_output};
 pub(crate) fn selected(path: &[&str]) -> bool {
     matches!(
         path,
-        ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"]
+        ["modules" | "install" | "link" | "rollback" | "uninstall"]
+            | ["modules", "authority" | "grant" | "repair" | "revoke"]
     )
 }
 
-#[implements(
-    "FR-115-AC-1",
-    "FR-117-AC-3",
-    "FR-119-AC-1",
-    "FR-119-AC-3",
-    "FR-063-AC-8"
-)]
+#[implements("FR-115-AC-1", "FR-119-AC-1", "FR-119-AC-3", "FR-063-AC-8")]
 pub(crate) fn run(
     path: &[&str],
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let roots = crate::config::invocation_roots(args)?;
-    let project = if args.get_flag("project") {
-        Some(
-            roots
-                .project()
-                .ok_or(HostError::InvalidInvocation(
-                    "Project scope is unavailable when project configuration is disabled.",
-                ))?
-                .parent()
-                .ok_or(HostError::InvalidInvocation(
-                    "The project directory is unavailable.",
-                ))?,
-        )
-    } else {
-        None
-    };
-    if matches!(path, ["install" | "link" | "rollback"]) {
-        return Err(admission_unavailable().into());
+    let project = selected_project(&roots, args)?;
+    if matches!(path, ["install" | "link"]) {
+        std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
-    let exists = roots.user().try_exists().map_err(|_| {
-        LifecycleError::new(
-            LifecycleCode::StorageUnavailable,
-            "The module state root is inaccessible.",
-        )
-    })?;
+    let exists = roots.user().try_exists().map_err(|_| inaccessible())?;
     if matches!(path, ["modules"] | ["modules", "repair"]) && !exists {
         return if path.len() == 1 {
             listings(&[], args.get_flag("json"), output.stdout)
@@ -86,56 +70,317 @@ pub(crate) fn run(
         Some(project) => InstallScope::project(roots.user(), project),
         None => InstallScope::user(roots.user()),
     }?;
+    let json = args.get_flag("json");
+    let authority = AuthorityStore::new(&scope);
+    // Listing, recovery and removal must work for a manifest this host cannot admit.
     let artifacts = LocalArtifacts::new(&[]);
-    let reservations = BTreeSet::new();
-    let installer = Installer::<UnavailableAdmission>::new(
-        scope,
+    let reservations = crate::routes::reserved_roots();
+    let installer = Installer::<CanonicalAdmission>::new(
+        scope.clone(),
         &artifacts,
-        &UnavailableAuthority,
+        &authority,
         None,
         &reservations,
         ArtifactLimits::default(),
     )?;
-    let json = args.get_flag("json");
     match path {
         ["modules"] => listings(&installer.list()?, json, output.stdout),
         ["modules", "repair"] => {
             publication(&installer.repair(&Uninterrupted)?, json, output.stdout)
         }
+        ["modules", "authority"] => crate::authority::list(&authority, json, output.stdout),
+        ["modules", "revoke"] => crate::authority::revoke(&authority, args, output),
         ["uninstall"] => {
-            let ids = args
-                .get_many::<String>("receipts")
-                .into_iter()
-                .flatten()
-                .map(|value| {
-                    value
-                        .parse::<ReceiptId>()
-                        .map_err(|_| HostError::InvalidInvocation("Invalid receipt ID."))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let plan = installer.receipt_plan(ReceiptAction::Uninstall, &ids)?;
-            let confirmed = confirm_removal(output, &plan).map_err(HostError::OutputWrite)?;
-            let approval = plan.authorize(|_| confirmed)?;
+            let plan = installer.receipt_plan(ReceiptAction::Uninstall, &receipt_ids(args)?)?;
+            let approval = confirm_receipts(output, &plan)?;
             let result = installer.uninstall(&plan, &approval, &Uninterrupted)?;
             publication(&result, json, output.stdout)
         }
-        _ => Err(HostError::UnknownCommand),
+        _ => change(path, args, &roots, &scope, output),
     }
 }
 
+fn selected_project<'a>(
+    roots: &'a ConfigRoots,
+    args: &ArgMatches,
+) -> Result<Option<&'a Path>, HostError> {
+    if !args.get_flag("project") {
+        return Ok(None);
+    }
+    roots
+        .project()
+        .ok_or(HostError::InvalidInvocation(
+            "Project scope is unavailable when project configuration is disabled.",
+        ))?
+        .parent()
+        .map(Some)
+        .ok_or(HostError::InvalidInvocation(
+            "The project directory is unavailable.",
+        ))
+}
+
+/// Run an operation that requires canonical admission.
+fn change(
+    path: &[&str],
+    args: &ArgMatches,
+    roots: &ConfigRoots,
+    scope: &InstallScope,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let authority = AuthorityStore::new(scope);
+    let sources = if matches!(path, ["install"]) {
+        CatalogSources::new(roots.user().join("marketplace")).list()?
+    } else {
+        Vec::new()
+    };
+    let cache = CatalogCache::new(roots.cache().join("marketplace"));
+    let fetcher = NativeFetcher::new();
+    let artifacts = CatalogArtifacts::new(&sources, &cache, &fetcher, ArtifactLimits::default());
+    let reservations = crate::routes::reserved_roots();
+    let admission = crate::installed::admission()?;
+    let installer = Installer::new(
+        scope.clone(),
+        &artifacts,
+        &authority,
+        Some(&admission),
+        &reservations,
+        ArtifactLimits::default(),
+    )?;
+    let activate = || !args.get_flag("inactive");
+    let result = match path {
+        ["modules", "grant"] => {
+            return crate::authority::grant(&installer, &authority, args, output);
+        }
+        ["rollback"] => {
+            let plan = installer.receipt_plan(ReceiptAction::Rollback, &receipt_ids(args)?)?;
+            let approval = confirm_receipts(output, &plan)?;
+            installer.rollback(&plan, &approval, &Uninterrupted)?
+        }
+        ["install"] => {
+            let access = if args.get_flag("offline") {
+                ArtifactAccess::Offline
+            } else {
+                ArtifactAccess::Online
+            };
+            let lock = match args.get_one::<PathBuf>("lock") {
+                Some(path) => ResolutionLock::read_file(path, scope)?,
+                None => resolve(
+                    args,
+                    scope,
+                    admission.platform(),
+                    &sources,
+                    cache.clone(),
+                    access,
+                )?,
+            };
+            let plan = installer.plan(lock, activate(), None)?;
+            let approval = confirm_install(output, &plan, &authority)?;
+            installer.install(&plan, &approval, None, access, &Uninterrupted)?
+        }
+        ["link"] => {
+            let directory = args
+                .get_one::<PathBuf>("directory")
+                .ok_or(HostError::InvalidInvocation("A directory is required."))?;
+            let dependencies = args
+                .get_one::<PathBuf>("dependency-lock")
+                .map(|path| ResolutionLock::read_file(path, scope))
+                .transpose()?;
+            let link = installer.capture_link(directory, &Uninterrupted)?;
+            let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
+            let plan = installer.plan(lock, activate(), Some(&link))?;
+            let approval = confirm_install(output, &plan, &authority)?;
+            installer.install(
+                &plan,
+                &approval,
+                Some(link),
+                ArtifactAccess::Online,
+                &Uninterrupted,
+            )?
+        }
+        _ => return Err(HostError::UnknownCommand),
+    };
+    publication(&result, args.get_flag("json"), output.stdout)
+}
+
+fn receipt_ids(args: &ArgMatches) -> Result<Vec<ReceiptId>, HostError> {
+    args.get_many::<String>("receipts")
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            value
+                .parse::<ReceiptId>()
+                .map_err(|_| HostError::InvalidInvocation("Invalid receipt ID."))
+        })
+        .collect()
+}
+
+/// Resolve `[publisher/]name[@requirement]` from the configured catalogs.
+fn resolve(
+    args: &ArgMatches,
+    scope: &InstallScope,
+    platform: &TargetPlatform,
+    sources: &[CatalogSource],
+    cache: CatalogCache,
+    access: ArtifactAccess,
+) -> Result<ResolutionLock, HostError> {
+    let request = args
+        .get_one::<String>("module")
+        .and_then(|value| module_request(value))
+        .ok_or(HostError::InvalidInvocation(
+            "Expected a module as [publisher/]name[@version].",
+        ))?;
+    let mode = match access {
+        ArtifactAccess::Offline => SearchMode::Offline,
+        ArtifactAccess::Online => SearchMode::Refresh,
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let marketplace = Marketplace::try_new(sources.to_vec(), cache, NativeFetcher::new())?;
+    Ok(marketplace
+        .resolve(
+            ResolutionRequest {
+                scope,
+                platform,
+                roots: &[request],
+                pins: &[],
+            },
+            mode,
+            now,
+        )?
+        .into_lock())
+}
+
+fn module_request(value: &str) -> Option<ModuleRequest> {
+    let (id, version) = value.split_once('@').unwrap_or((value, "*"));
+    let (publisher, name) = match id.split_once('/') {
+        Some((publisher, name)) => (Some(PublisherId::try_new(publisher).ok()?), name),
+        None => (None, id),
+    };
+    Some(ModuleRequest {
+        name: ModuleName::try_new(name).ok()?,
+        publisher,
+        version: VersionReq::parse(version).ok()?,
+        source: None,
+    })
+}
+
+/// Present an install and record trust for the artifacts it newly covers.
+#[implements("FR-115-AC-2", "FR-133-AC-1")]
+fn confirm_install(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    plan: &InstallPlan,
+    store: &AuthorityStore,
+) -> Result<InstallApproval, HostError> {
+    let mut untrusted = Vec::new();
+    let mut report = format!(
+        "Install in {} at generation {}{}.",
+        scope_directory(plan.scope()).display(),
+        plan.scope().generation(),
+        if plan.activates() {
+            " and activate"
+        } else {
+            " without activation"
+        }
+    );
+    {
+        let current = store.read()?;
+        for request in plan.requests() {
+            let trust = match current.authorization(request) {
+                Ok(_) => "already trusted",
+                Err(error) if error.code() == LifecycleCode::TrustDenied => {
+                    untrusted.push(request);
+                    "newly trusted by this approval"
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let origin = match request.origin {
+                ArtifactOrigin::Catalog => format!("catalog {}", request.identity.source),
+                ArtifactOrigin::Link { directory } => directory.display().to_string(),
+            };
+            let _ = write!(
+                report,
+                " {} {} from {origin} ({}, {}) is {trust}.",
+                request.identity.module,
+                request.identity.version,
+                request.identity.platform.as_str(),
+                request.identity.digest.as_str(),
+            );
+        }
+    }
+    let approved = approve(
+        output,
+        "module_install_plan",
+        &report,
+        "Install and trust the listed artifacts?",
+    )?;
+    let approval = plan.authorize(|_| approved)?;
+    if !untrusted.is_empty() {
+        store.trust(&untrusted)?;
+    }
+    Ok(approval)
+}
+
+fn scope_directory(plan: &ScopePlan) -> &Path {
+    let scope = plan.scope();
+    scope.project_root().unwrap_or(scope.state_root())
+}
+
+/// Show one exact change and ask for the operator's decision.
+pub(crate) fn approve(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    code: &str,
+    report: &str,
+    question: &str,
+) -> Result<bool, HostError> {
+    output
+        .terminal
+        .diagnostic(Record::warning(code, report))
+        .and_then(|()| {
+            output.terminal.prompt(Prompt {
+                message: question,
+                hint: None,
+                kind: PromptKind::Confirm(false),
+            })
+        })
+        .map(|answer| answer == PromptAnswer::Confirmed)
+        .map_err(HostError::OutputWrite)
+}
+
+pub(crate) const fn approval_required() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::ApprovalRequired,
+        "The operator did not approve this change.",
+    )
+}
+
+const fn inaccessible() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::StorageUnavailable,
+        "The module state root is inaccessible.",
+    )
+}
+
 #[implements("FR-115-AC-5")]
-fn confirm_removal(
+fn confirm_receipts(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &ReceiptPlan,
-) -> io::Result<bool> {
-    let scope = plan
-        .scope()
-        .scope()
-        .project_root()
-        .unwrap_or(plan.scope().scope().state_root());
+) -> Result<ReceiptApproval, HostError> {
+    let (verb, code, question) = match plan.action() {
+        ReceiptAction::Uninstall => (
+            "Remove from",
+            "module_removal_plan",
+            "Remove the selected receipts?",
+        ),
+        ReceiptAction::Rollback => (
+            "Roll back in",
+            "module_rollback_plan",
+            "Activate the selected receipts?",
+        ),
+    };
     let mut report = format!(
-        "Remove from {} at generation {}.",
-        scope.display(),
+        "{verb} {} at generation {}.",
+        scope_directory(plan.scope()).display(),
         plan.scope().generation()
     );
     for effect in plan.effects() {
@@ -154,17 +399,8 @@ fn confirm_removal(
             (None, _) => write!(report, " Receipt {receipt} is already absent."),
         };
     }
-    output
-        .terminal
-        .diagnostic(Record::warning("module_removal_plan", &report))?;
-    output
-        .terminal
-        .prompt(Prompt {
-            message: "Remove the selected receipts?",
-            hint: None,
-            kind: PromptKind::Confirm(false),
-        })
-        .map(|answer| answer == PromptAnswer::Confirmed)
+    let approved = approve(output, code, &report, question)?;
+    Ok(plan.authorize(|_| approved)?)
 }
 
 fn publication(
@@ -221,7 +457,7 @@ fn listings(
     write_output(stdout, report.as_bytes())
 }
 
-fn write_json(
+pub(crate) fn write_json(
     value: &impl serde::Serialize,
     stdout: &mut impl Write,
 ) -> Result<ExitCode, HostError> {
@@ -238,38 +474,5 @@ pub(crate) const fn outcome(code: LifecycleCode) -> Outcome {
         | LifecycleCode::RetirementUnconfirmed
         | LifecycleCode::ArtifactMismatch => Outcome::Internal,
         _ => Outcome::Refused,
-    }
-}
-
-const fn admission_unavailable() -> LifecycleError {
-    LifecycleError::new(
-        LifecycleCode::AdmissionUnavailable,
-        "Canonical module admission is unavailable in this IX distribution.",
-    )
-}
-
-struct UnavailableAdmission;
-
-impl Admission for UnavailableAdmission {
-    type Manifest = ();
-
-    fn admit(
-        &self,
-        _context: AdmissionContext<'_>,
-        _identity: &ArtifactIdentity,
-        _sealed: &std::path::Path,
-    ) -> Result<Admitted<Self::Manifest>, LifecycleError> {
-        Err(admission_unavailable())
-    }
-}
-
-struct UnavailableAuthority;
-
-impl Authority for UnavailableAuthority {
-    fn read(&self) -> Result<Box<dyn AuthorityRead + '_>, LifecycleError> {
-        Err(LifecycleError::new(
-            LifecycleCode::TrustDenied,
-            "Module trust policy is unavailable in this IX distribution.",
-        ))
     }
 }

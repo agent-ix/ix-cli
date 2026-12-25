@@ -10,10 +10,11 @@ use semver::VersionReq;
 
 use crate::index::newest_first;
 use crate::lock::{MAX_LOCK_ARTIFACTS, check_cycles};
+use crate::release::declares;
 use crate::storage::Snapshot;
 use crate::{
     ArtifactIdentity, CatalogEntry, CatalogError, CatalogErrorCode, CatalogRelease,
-    CatalogSourceId, ContributionKey, InstallScope, LockedArtifact, ModuleId, ModuleName,
+    CatalogSourceId, ContributionRef, InstallScope, LockedArtifact, ModuleId, ModuleName,
     PlatformArtifact, PublisherId, ResolutionLock, TargetPlatform,
 };
 
@@ -99,11 +100,8 @@ impl Choice<'_> {
             )
     }
 
-    fn has_member(self, key: &ContributionKey) -> bool {
-        self.release
-            .contributions
-            .binary_search_by(|item| item.key.cmp(key))
-            .is_ok()
+    fn has_member(self, member: &ContributionRef) -> bool {
+        declares(&self.release.contributions, member)
     }
 }
 
@@ -111,7 +109,7 @@ impl Choice<'_> {
 struct Requirements<'a> {
     versions: Vec<&'a VersionReq>,
     sources: BTreeSet<&'a CatalogSourceId>,
-    members: BTreeSet<&'a ContributionKey>,
+    members: BTreeSet<&'a ContributionRef>,
 }
 
 impl<'a> Requirements<'a> {
@@ -161,7 +159,6 @@ impl<'a> Resolver<'a> {
         let mut roots = BTreeMap::<_, Requirements<'_>>::new();
         for root in requests {
             let module = self.root_identity(root)?;
-            validate_requested_module(&module)?;
             roots
                 .entry(module)
                 .or_default()
@@ -172,13 +169,15 @@ impl<'a> Resolver<'a> {
 
     fn root_identity(&self, root: &ModuleRequest) -> Result<ModuleId, CatalogError> {
         if let Some(publisher) = &root.publisher {
-            return Ok(ModuleId {
-                publisher: publisher.clone(),
-                name: root.name.clone(),
-            });
+            return ModuleId::try_new(publisher.as_str(), root.name.as_str())
+                .map_err(|_| oversized(&format_args!("{publisher}/{}", root.name)));
+        }
+        // No publisher fits beside a name that the shortest one cannot own.
+        if ModuleId::try_new("a", root.name.as_str()).is_err() {
+            return Err(oversized(&root.name));
         }
         let mut matches = self.catalog.iter().filter(|(module, candidates)| {
-            module.name == root.name
+            module.name() == root.name.as_str()
                 && root.source.as_ref().is_none_or(|source| {
                     candidates
                         .iter()
@@ -216,7 +215,7 @@ impl<'a> Resolver<'a> {
                     .entry(member.module.clone())
                     .or_default()
                     .members
-                    .insert(&member.key);
+                    .insert(member);
             }
         }
         constraints
@@ -392,9 +391,11 @@ fn collect_candidates(snapshots: &[Snapshot]) -> BTreeMap<ModuleId, Vec<Candidat
     let mut catalog = BTreeMap::<_, Vec<_>>::new();
     for snapshot in snapshots {
         for entry in snapshot.index.entries() {
-            let module = ModuleId {
-                publisher: snapshot.index.publisher().clone(),
-                name: entry.name().clone(),
+            // An index rejects a release whose identity the module contract refuses.
+            let Ok(module) =
+                ModuleId::try_new(snapshot.index.publisher().as_str(), entry.name().as_str())
+            else {
+                continue;
             };
             catalog.entry(module).or_default().push(Candidate {
                 source: snapshot.source.id(),
@@ -418,7 +419,6 @@ fn collect_pins(
     let mut pins = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
     for pin in request.pins {
-        validate_requested_module(&pin.module)?;
         if pins
             .insert(&pin.module, pin)
             .is_some_and(|previous| previous != pin)
@@ -454,7 +454,7 @@ fn matching_choices<'a>(
                 && requirements
                     .members
                     .iter()
-                    .all(|key| choice.has_member(key))
+                    .all(|member| choice.has_member(member))
         })
         .collect();
     if !matching.is_empty() {
@@ -469,7 +469,7 @@ fn matching_choices<'a>(
         && requirements
             .members
             .iter()
-            .all(|key| available.clone().any(|choice| choice.has_member(key)))
+            .all(|member| available.clone().any(|choice| choice.has_member(member)))
     {
         return Err(conflict(
             module,
@@ -479,23 +479,20 @@ fn matching_choices<'a>(
     Err(incompatible(module))
 }
 
-fn validate_requested_module(module: &ModuleId) -> Result<(), CatalogError> {
-    if !module.fits_storage_namespace() {
-        return Err(module_error(
-            CatalogErrorCode::ResolutionRequestInvalid,
-            "requested module exceeds the storage namespace limit",
-            module,
-        ));
-    }
-    Ok(())
-}
-
 fn module_error(
     code: CatalogErrorCode,
     message: &str,
     module: &impl std::fmt::Display,
 ) -> CatalogError {
     CatalogError::new(code, message).with_context("module", module.to_string())
+}
+
+fn oversized(module: &impl std::fmt::Display) -> CatalogError {
+    module_error(
+        CatalogErrorCode::ResolutionRequestInvalid,
+        "requested module exceeds the storage namespace limit",
+        module,
+    )
 }
 
 fn conflict(module: &ModuleId, message: &str) -> CatalogError {

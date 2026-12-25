@@ -19,23 +19,24 @@ use process_wrap::std::JobObject;
 #[cfg(unix)]
 use process_wrap::std::ProcessGroup;
 
-use crate::fetch::{FETCH_TIMEOUT, fetch_failed, timed_out};
+use crate::fetch::{fetch_failed, timed_out};
 use crate::index::index_too_large;
 use crate::storage::read_bounded;
-use crate::{
-    CatalogError, CatalogErrorCode, GitRevision, HttpsEndpoint, INDEX_FILENAME, MAX_INDEX_BYTES,
-};
+use crate::{CatalogError, CatalogErrorCode, GitRevision, HttpsEndpoint};
 
 const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn fetch(
     repository: &HttpsEndpoint,
     revision: &GitRevision,
+    path: &str,
+    limit: usize,
+    timeout: Duration,
 ) -> Result<Vec<u8>, CatalogError> {
-    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let temporary = tempfile::tempdir().map_err(|error| git_io(&error))?;
     let git = Git::new(temporary.path(), deadline)?;
-    git.acquire(Repository::Https(repository), revision)
+    git.acquire(Repository::Https(repository), revision, path, limit)
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +68,8 @@ impl<'a> Git<'a> {
         &self,
         repository: Repository<'_>,
         revision: &GitRevision,
+        path: &str,
+        limit: usize,
     ) -> Result<Vec<u8>, CatalogError> {
         self.require_supported()?;
         let object_format = if revision.as_str().len() == 40 {
@@ -95,7 +98,7 @@ impl<'a> Git<'a> {
             4096,
             || check_pack_size(self.directory),
         )?;
-        self.read_index(revision)
+        self.read_blob(revision, path, limit)
     }
 
     fn new(directory: &'a Path, deadline: Instant) -> Result<Self, CatalogError> {
@@ -133,7 +136,12 @@ impl<'a> Git<'a> {
         Ok(())
     }
 
-    fn read_index(&self, revision: &GitRevision) -> Result<Vec<u8>, CatalogError> {
+    fn read_blob(
+        &self,
+        revision: &GitRevision,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
         let commit = format!("{}^{{commit}}", revision.as_str());
         let found = self.output(&["rev-parse", "--verify", &commit], 128)?;
         if str::from_utf8(&found).ok().map(str::trim) != Some(revision.as_str()) {
@@ -141,24 +149,24 @@ impl<'a> Git<'a> {
                 "Git catalog revision is not the requested commit",
             ));
         }
-        let tree_entry = self.output(&["ls-tree", revision.as_str(), "--", INDEX_FILENAME], 256)?;
+        let tree_entry = self.output(&["ls-tree", revision.as_str(), "--", path], 2_048)?;
         let tree_entry = str::from_utf8(&tree_entry)
             .map_err(|_| fetch_failed("invalid Git catalog tree entry"))?;
         if !tree_entry.starts_with("100644 blob ") && !tree_entry.starts_with("100755 blob ") {
             return Err(fetch_failed(
-                "Git catalog index must be a regular tracked file",
+                "Git catalog file must be a regular tracked file",
             ));
         }
-        let path = format!("{}:{INDEX_FILENAME}", revision.as_str());
+        let path = format!("{}:{path}", revision.as_str());
         let bytes = self.output(&["cat-file", "-s", &path], 128)?;
         let size: usize = str::from_utf8(&bytes)
             .ok()
             .and_then(|size| size.trim().parse().ok())
             .ok_or_else(|| fetch_failed("invalid Git catalog blob size"))?;
-        if size > MAX_INDEX_BYTES {
+        if size > limit {
             return Err(index_too_large());
         }
-        self.output(&["cat-file", "blob", &path], MAX_INDEX_BYTES)
+        self.output(&["cat-file", "blob", &path], limit)
     }
 
     fn output(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, CatalogError> {
@@ -307,11 +315,9 @@ mod tests {
 
     use ix_trace_rs::trace;
 
-    use super::{
-        FETCH_TIMEOUT, Git, GitRevision, INDEX_FILENAME, Instant, MAX_INDEX_BYTES, Repository,
-        supported_version,
-    };
-    use crate::{CatalogErrorCode, CatalogIndex};
+    use super::{Git, GitRevision, Instant, Repository, supported_version};
+    use crate::fetch::FETCH_TIMEOUT;
+    use crate::{CatalogErrorCode, CatalogIndex, INDEX_FILENAME, MAX_INDEX_BYTES};
 
     #[trace("FR-072-AC-3")]
     #[test]
@@ -324,10 +330,11 @@ mod tests {
             .unwrap();
 
         let index = include_bytes!("../../tests/fixtures/alpha.json");
-        let revision = publish_fixture_revision(&publisher_git, "valid", index);
+        let revision = publish_fixture_revision(&publisher_git, "valid", INDEX_FILENAME, index);
         let oversized = publish_fixture_revision(
             &publisher_git,
             "oversized",
+            INDEX_FILENAME,
             &vec![b'x'; MAX_INDEX_BYTES + 1],
         );
         fs::write(
@@ -338,7 +345,9 @@ mod tests {
         let repository = Repository::LocalFixture(publisher.path().to_str().unwrap());
         let staging = tempfile::tempdir().unwrap();
         let git = Git::new(staging.path(), Instant::now() + FETCH_TIMEOUT).unwrap();
-        let bytes = git.acquire(repository, &revision).unwrap();
+        let bytes = git
+            .acquire(repository, &revision, INDEX_FILENAME, MAX_INDEX_BYTES)
+            .unwrap();
         assert_eq!(bytes, index);
         assert_eq!(
             CatalogIndex::decode(&bytes).unwrap().publisher().as_str(),
@@ -351,20 +360,77 @@ mod tests {
             b"working tree sentinel"
         );
         assert_eq!(
-            git.acquire(repository, &oversized).unwrap_err().code(),
+            git.acquire(repository, &oversized, INDEX_FILENAME, MAX_INDEX_BYTES)
+                .unwrap_err()
+                .code(),
             CatalogErrorCode::IndexTooLarge
         );
         let missing = GitRevision::try_new(&"a".repeat(40)).unwrap();
         assert_eq!(
-            git.acquire(repository, &missing).unwrap_err().code(),
+            git.acquire(repository, &missing, INDEX_FILENAME, MAX_INDEX_BYTES)
+                .unwrap_err()
+                .code(),
             CatalogErrorCode::FetchFailed
         );
     }
 
+    #[cfg(unix)]
+    #[trace("FR-116-AC-3")]
+    #[test]
     #[allow(clippy::unwrap_used)]
-    fn publish_fixture_revision(git: &Git<'_>, branch: &str, bytes: &[u8]) -> GitRevision {
-        fs::write(git.directory.join(INDEX_FILENAME), bytes).unwrap();
-        git.output(&["add", "--", INDEX_FILENAME], 4096).unwrap();
+    fn git_packages_are_regular_blobs_of_the_pinned_commit() {
+        const PACKAGE: &str = "packages/tool-1.0.0.tar";
+        let publisher = tempfile::tempdir().unwrap();
+        let publisher_git = Git::new(publisher.path(), Instant::now() + FETCH_TIMEOUT).unwrap();
+        publisher_git
+            .output(&["init", "--template=", "."], 4096)
+            .unwrap();
+        let pinned = publish_fixture_revision(&publisher_git, "pinned", PACKAGE, b"first");
+        let later = publish_fixture_revision(&publisher_git, "later", PACKAGE, b"second");
+        std::os::unix::fs::symlink(
+            "tool-1.0.0.tar",
+            publisher.path().join("packages/alias.tar"),
+        )
+        .unwrap();
+        publisher_git
+            .output(&["add", "--", "packages"], 4096)
+            .unwrap();
+        let linked = publish_fixture_revision(&publisher_git, "linked", PACKAGE, b"third");
+
+        let repository = Repository::LocalFixture(publisher.path().to_str().unwrap());
+        let read = |revision: &GitRevision, path: &str, limit: usize| {
+            let staging = tempfile::tempdir().unwrap();
+            Git::new(staging.path(), Instant::now() + FETCH_TIMEOUT)
+                .unwrap()
+                .acquire(repository, revision, path, limit)
+                .map_err(|error| error.code())
+        };
+        assert_eq!(read(&pinned, PACKAGE, 5), Ok(b"first".to_vec()));
+        assert_eq!(read(&later, PACKAGE, 6), Ok(b"second".to_vec()));
+        assert_eq!(
+            read(&later, PACKAGE, 5),
+            Err(CatalogErrorCode::IndexTooLarge)
+        );
+        for path in ["packages/absent.tar", "packages", "packages/alias.tar"] {
+            assert_eq!(
+                read(&linked, path, 64),
+                Err(CatalogErrorCode::FetchFailed),
+                "{path}"
+            );
+        }
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn publish_fixture_revision(
+        git: &Git<'_>,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+    ) -> GitRevision {
+        let file = git.directory.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+        git.output(&["add", "--", path], 4096).unwrap();
         let tree = git.output(&["write-tree"], 128).unwrap();
         let tree = str::from_utf8(&tree).unwrap().trim();
         let commit = format!(

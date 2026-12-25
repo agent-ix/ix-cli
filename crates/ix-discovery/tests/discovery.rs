@@ -251,7 +251,7 @@ fn marketplace_lists_named_server_offers_with_exact_source_version_and_cache_ori
             (
                 offer.source.as_str(),
                 offer.contribution.module.to_string(),
-                offer.contribution.key.name.as_str(),
+                offer.contribution.name.as_str(),
                 offer.version.to_string(),
                 offer.origin,
             )
@@ -422,8 +422,7 @@ fn active_server_handoff_binds_the_exact_offer_scope_and_lease() {
     wrong_source.artifact.source = CatalogSourceId::try_new("another").unwrap();
     check_refusal(&wrong_source, DiscoveryErrorCode::ActivationMismatch);
     let mut wrong_contribution = provider.clone();
-    wrong_contribution.offer.contribution.key.name =
-        ix_marketplace::ContributionName::try_new("another").unwrap();
+    wrong_contribution.offer.contribution.name = "another".to_owned();
     check_refusal(&wrong_contribution, DiscoveryErrorCode::ActivationMismatch);
 }
 

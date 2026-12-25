@@ -7,10 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use ix_module::manifest::ManifestErrorCode;
+use ix_module::protocol::Operation;
 use ix_trace_rs::implements;
 use serde_json::value::RawValue;
 
 use super::artifact::{ArtifactLimits, Stage, mismatch, unsafe_artifact};
+use super::authority::ungranted;
 use super::model::{
     Activation, ActivationId, Admission, AdmissionContext, ArtifactAccess, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
@@ -18,6 +21,7 @@ use super::model::{
     ModuleListing, Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
 };
 use super::store::{Snapshot, Store, scope_key};
+use crate::execution::OperationGrant;
 use crate::release::canonicalize_contributions;
 use crate::{
     ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionKey, ContributionKind,
@@ -136,6 +140,22 @@ impl InstallPlan {
         &self.lock
     }
 
+    /// Every planned artifact with the provenance that needs operator trust.
+    pub fn requests(&self) -> impl Iterator<Item = ArtifactRequest<'_>> {
+        self.lock.artifacts().iter().map(|node| {
+            let linked = self.lock.roots().contains(&node.identity().module);
+            ArtifactRequest {
+                scope: &self.scope.scope,
+                identity: node.identity(),
+                origin: if linked {
+                    &self.origin
+                } else {
+                    &ArtifactOrigin::Catalog
+                },
+            }
+        })
+    }
+
     /// Whether the installed receipts are to become active.
     #[must_use]
     pub const fn activates(&self) -> bool {
@@ -206,7 +226,7 @@ impl ArtifactPin {
 
 /// Short authorization lease with a separate content pin for a selected operation.
 pub struct ReceiptLease<'a> {
-    _authority: Box<dyn AuthorityRead + 'a>,
+    authority: Box<dyn AuthorityRead + 'a>,
     _gate: File,
     pin: ArtifactPin,
 }
@@ -231,7 +251,7 @@ pub struct Installer<'a, A: Admission> {
     artifacts: &'a dyn ArtifactProvider,
     authority: &'a dyn Authority,
     admission: Option<&'a A>,
-    reservations: &'a BTreeSet<ContributionName>,
+    reservations: &'a BTreeSet<String>,
     limits: ArtifactLimits,
 }
 
@@ -245,7 +265,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         artifacts: &'a dyn ArtifactProvider,
         authority: &'a dyn Authority,
         admission: Option<&'a A>,
-        reservations: &'a BTreeSet<ContributionName>,
+        reservations: &'a BTreeSet<String>,
         limits: ArtifactLimits,
     ) -> Result<Self> {
         Ok(Self {
@@ -465,6 +485,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         Ok(activation)
     }
 
+    #[implements("FR-117-AC-3")]
     fn require_admission(&self) -> Result<&A> {
         self.admission.ok_or_else(|| {
             LifecycleError::new(
@@ -831,7 +852,10 @@ impl<'a, A: Admission> Installer<'a, A> {
     #[implements("FR-062-AC-8", "FR-062-AC-11")]
     fn check_registries(&self, snapshot: &Snapshot) -> Result<()> {
         let own = route_owners(snapshot, self.store.scope())?;
-        if own.iter().any(|root| self.reservations.contains(root)) {
+        if own
+            .iter()
+            .any(|root| self.reservations.contains(root.as_str()))
+        {
             return Err(activation_rejected(LifecycleCause::ReservedRoute));
         }
         for store in self.store.related()? {
@@ -889,15 +913,25 @@ impl<'a, A: Admission> Installer<'a, A> {
                 Ok((receipt, self.store.verify(&receipt.seal, self.limits)?))
             })
             .collect::<Result<_>>()?;
+        let mut reserved = false;
         for (receipt, content) in verified {
-            let mut admitted = adapter.admit(
+            let admitted = adapter.admit(
                 AdmissionContext {
                     scope: self.store.scope(),
                     reserved_roots: self.reservations,
                 },
                 &receipt.artifact,
                 &content,
-            )?;
+            );
+            let mut admitted = match admitted.map_err(retained_refusal) {
+                Ok(admitted) => admitted,
+                // Compatibility of the whole selection precedes a registry conflict.
+                Err(error) if error.code() == LifecycleCode::ActivationRejected => {
+                    reserved = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
                 .map_err(|_| invalid())?;
             let node = lock
@@ -911,6 +945,9 @@ impl<'a, A: Admission> Installer<'a, A> {
             {
                 return Err(admission_mismatch());
             }
+        }
+        if reserved {
+            return Err(activation_rejected(LifecycleCause::ReservedRoute));
         }
         self.activate(snapshot, ids, trust.as_ref(), true, control)
     }
@@ -1100,6 +1137,48 @@ impl<'a, A: Admission> Installer<'a, A> {
         Ok(bindings)
     }
 
+    /// Returns every active module, including those that cannot be used now.
+    ///
+    /// # Errors
+    /// Returns a typed state, authority or publication error when the scope cannot be read.
+    #[implements("FR-131-AC-3", "FR-131-AC-4")]
+    pub(super) fn active_modules(&self) -> Result<Vec<ActiveModule>> {
+        let authority = self.authority.read()?;
+        let gate = self.store.read_guard()?;
+        let snapshot = self.snapshot(gate.is_some())?;
+        snapshot
+            .active
+            .iter()
+            .map(|activation| {
+                let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
+                Ok(ActiveModule {
+                    artifact: receipt.artifact.clone(),
+                    receipt: receipt.id,
+                    activation: activation.id,
+                    contributions: locked_node(receipt, self.store.scope())?
+                        .contributions()
+                        .iter()
+                        .map(|item| item.key.clone())
+                        .collect(),
+                    content: self
+                        .check_activation(&snapshot, activation, authority.as_ref())
+                        .and_then(|()| self.store.verify(&receipt.seal, self.limits))
+                        .map_err(|error| error.code()),
+                })
+            })
+            .collect()
+    }
+
+    /// Returns the admitted declarations of one retained receipt.
+    ///
+    /// # Errors
+    /// Returns `receipt_missing` for an absent receipt, or a typed state failure.
+    pub fn manifest(&self, receipt: ReceiptId) -> Result<A::Manifest> {
+        let gate = self.store.read_guard()?;
+        let snapshot = self.snapshot(gate.is_some())?;
+        Self::stored_manifest(snapshot.receipt(receipt).ok_or_else(receipt_missing)?)
+    }
+
     /// Selects an exact contribution from the current scope's static registry.
     ///
     /// # Errors
@@ -1155,7 +1234,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Denies an inactive, stale, revoked or corrupted binding before start.
     #[implements("FR-064-AC-1", "FR-064-AC-2", "FR-064-AC-5")]
     pub fn authorize(&self, binding: &ContributionBinding) -> Result<ReceiptLease<'_>> {
-        self.authorize_start(binding, None)
+        self.authorize_start(binding)
     }
 
     /// Acquires final authority for one operation on a selected command binding.
@@ -1166,17 +1245,18 @@ impl<'a, A: Admission> Installer<'a, A> {
     pub fn authorize_broker(
         &self,
         binding: &ContributionBinding,
-        grant: &str,
-        operation: &str,
-    ) -> Result<ReceiptLease<'_>> {
-        self.authorize_start(binding, Some((grant, operation)))
+        command: &[String],
+        operation: &Operation,
+    ) -> Result<(ReceiptLease<'_>, OperationGrant)> {
+        let lease = self.authorize_start(binding)?;
+        if binding.contribution.kind != ContributionKind::Command {
+            return Err(ungranted());
+        }
+        let grant = lease.authority.grant(binding, command, operation)?;
+        Ok((lease, grant))
     }
 
-    fn authorize_start(
-        &self,
-        binding: &ContributionBinding,
-        broker: Option<(&str, &str)>,
-    ) -> Result<ReceiptLease<'_>> {
+    fn authorize_start(&self, binding: &ContributionBinding) -> Result<ReceiptLease<'_>> {
         if binding.scope != *self.store.scope() {
             return Err(stale_binding());
         }
@@ -1200,18 +1280,9 @@ impl<'a, A: Admission> Installer<'a, A> {
         if !declares(receipt, self.store.scope(), &binding.contribution)? {
             return Err(stale_binding());
         }
-        if let Some((grant, operation)) = broker {
-            if binding.contribution.kind != ContributionKind::Command {
-                return Err(LifecycleError::new(
-                    LifecycleCode::CapabilityDenied,
-                    "The binding is not a command.",
-                ));
-            }
-            authority.broker(binding, grant, operation)?;
-        }
         let (guard, path) = self.store.pin(&receipt.seal, self.limits)?;
         Ok(ReceiptLease {
-            _authority: authority,
+            authority,
             _gate: gate,
             pin: ArtifactPin {
                 _guard: guard,
@@ -1279,19 +1350,32 @@ impl<'a, A: Admission> Installer<'a, A> {
     }
 }
 
+/// One active receipt and whether its content is currently eligible.
+pub(super) struct ActiveModule {
+    pub(super) artifact: ArtifactIdentity,
+    pub(super) receipt: ReceiptId,
+    pub(super) activation: ActivationId,
+    pub(super) contributions: Vec<ContributionKey>,
+    /// Verified content directory, or the reason that denies use.
+    pub(super) content: std::result::Result<PathBuf, LifecycleCode>,
+}
+
+fn locked_node(receipt: &Receipt, scope: &InstallScope) -> Result<LockedArtifact> {
+    ResolutionLock::decode(receipt.lock.get().as_bytes(), scope)
+        .map_err(|_| invalid())?
+        .artifacts()
+        .iter()
+        .find(|node| node.identity() == &receipt.artifact)
+        .cloned()
+        .ok_or_else(invalid)
+}
+
 fn declares(
     receipt: &Receipt,
     scope: &InstallScope,
     contribution: &ContributionKey,
 ) -> Result<bool> {
-    let lock =
-        ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
-    let node = lock
-        .artifacts()
-        .iter()
-        .find(|node| node.identity() == &receipt.artifact)
-        .ok_or_else(invalid)?;
-    Ok(node
+    Ok(locked_node(receipt, scope)?
         .contributions()
         .iter()
         .any(|item| item.key == *contribution))
@@ -1446,6 +1530,25 @@ fn superseded_trust() -> LifecycleError {
         LifecycleCode::TrustDenied,
         "The selected activation or a pinned dependency requires explicit reactivation under current trust.",
     )
+}
+
+/// Places an admission refusal of retained content in the rollback order.
+fn retained_refusal(error: LifecycleError) -> LifecycleError {
+    match error.cause() {
+        Some(LifecycleCause::Manifest(
+            ManifestErrorCode::UnsupportedManifest
+            | ManifestErrorCode::IncompatibleHost
+            | ManifestErrorCode::IncompatiblePlatform
+            | ManifestErrorCode::IncompatibleProtocol,
+        )) => LifecycleError::new(
+            LifecycleCode::IncompatibleCandidate,
+            "A selected receipt is incompatible with the current host.",
+        ),
+        Some(LifecycleCause::Manifest(ManifestErrorCode::ReservedRoute)) => {
+            activation_rejected(LifecycleCause::ReservedRoute)
+        }
+        _ => error,
+    }
 }
 
 fn admission_mismatch() -> LifecycleError {

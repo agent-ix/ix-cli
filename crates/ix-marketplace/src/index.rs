@@ -38,6 +38,18 @@ pub enum ContributionKind {
     Bundle,
 }
 
+impl From<ix_module::manifest::ContributionKind> for ContributionKind {
+    fn from(kind: ix_module::manifest::ContributionKind) -> Self {
+        use ix_module::manifest::ContributionKind as Contract;
+        match kind {
+            Contract::Command => Self::Command,
+            Contract::Server => Self::Server,
+            Contract::Element => Self::Element,
+            Contract::Profile => Self::Profile,
+        }
+    }
+}
+
 /// Input entry for a module version and its advertised contribution kinds.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -190,7 +202,7 @@ impl CatalogIndex {
                 ));
             }
             if let Some(release) = &mut entry.release {
-                if !ModuleId::components_fit_storage_namespace(&document.publisher, &entry.name) {
+                if ModuleId::try_new(document.publisher.as_str(), entry.name.as_str()).is_err() {
                     return Err(index_invalid(
                         "release exceeds the module storage namespace limit",
                     ));

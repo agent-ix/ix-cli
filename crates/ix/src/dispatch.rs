@@ -13,6 +13,8 @@ use clap_complete::Shell;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::write_result;
 use ix_marketplace::execution::{ModuleRegistry, Supervision};
+use ix_marketplace::lifecycle::InstalledModules;
+use ix_module::protocol::BrokerFailure;
 use ix_trace_rs::implements;
 use ix_ui::{Renderer, TerminalSession};
 use serde::Serialize;
@@ -51,9 +53,35 @@ pub(crate) trait Providers {
     }
 }
 
-pub(crate) struct BaseDistribution;
+pub(crate) struct BaseDistribution<'a> {
+    args: &'a [OsString],
+    installed: OnceCell<InstalledModules>,
+}
 
-impl Providers for BaseDistribution {
+impl<'a> BaseDistribution<'a> {
+    pub(crate) const fn new(args: &'a [OsString]) -> Self {
+        Self {
+            args,
+            installed: OnceCell::new(),
+        }
+    }
+}
+
+impl Providers for BaseDistribution<'_> {
+    #[implements("FR-131-AC-1", "FR-131-AC-4")]
+    fn modules(&self) -> ModuleRegistry<'_> {
+        let installed = self
+            .installed
+            .get_or_init(|| crate::installed::compose(self.args));
+        let mut registry = ModuleRegistry::new(routes::reserved_roots());
+        if installed.register(&mut registry).is_err() {
+            // Publication admits no conflicting owners, so the records disagree.
+            registry = ModuleRegistry::new(routes::reserved_roots());
+            registry.mark_unavailable(BrokerFailure::StateInvalid);
+        }
+        registry
+    }
+
     #[implements(
         "FR-072-AC-4",
         "FR-073-AC-5",
@@ -70,9 +98,7 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
-            ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
-                crate::lifecycle::run(&route.0, args, output)
-            }
+            path if crate::lifecycle::selected(path) => crate::lifecycle::run(path, args, output),
             path => {
                 let selected = marketplace::Route::from_path(path)
                     .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;

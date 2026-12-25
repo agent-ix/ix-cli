@@ -268,9 +268,9 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 let Some(release) = entry.release() else {
                     continue;
                 };
-                let module = ModuleId {
-                    publisher: publisher.clone(),
-                    name: entry.name().clone(),
+                let Ok(module) = ModuleId::try_new(publisher.as_str(), entry.name().as_str())
+                else {
+                    continue;
                 };
                 for declaration in &release.contributions {
                     if declaration.key.kind != ContributionKind::Server
@@ -285,7 +285,8 @@ impl<F: CatalogFetcher> Marketplace<F> {
                         source: source.id().clone(),
                         contribution: ContributionRef {
                             module: module.clone(),
-                            key: declaration.key.clone(),
+                            kind: ix_module::manifest::ContributionKind::Server,
+                            name: declaration.key.name.as_str().to_owned(),
                         },
                         version: entry.version().clone(),
                         origin,

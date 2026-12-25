@@ -6,6 +6,8 @@
 //! Every case enters through [`crate::execute`]. The module executable is the
 //! `module-fixture` example, which `cargo test -p ix` builds.
 
+mod installed;
+
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::ffi::OsString;
@@ -108,6 +110,13 @@ fn workspace() -> Result<PathBuf> {
         .to_owned())
 }
 
+/// The module executable that `cargo test -p ix` builds.
+fn fixture() -> Result<PathBuf> {
+    let tests = std::env::current_exe()?;
+    let tests = tests.parent().ok_or("the test binary has no directory")?;
+    Ok(tests.with_file_name("examples").join("module-fixture"))
+}
+
 /// A synthetic verified artifact.
 struct Artifact {
     root: TempDir,
@@ -115,9 +124,7 @@ struct Artifact {
 
 impl Artifact {
     fn new(manifest: &str) -> Result<Self> {
-        let tests = std::env::current_exe()?;
-        let tests = tests.parent().ok_or("the test binary has no directory")?;
-        let fixture = tests.with_file_name("examples").join("module-fixture");
+        let fixture = fixture()?;
         // Hard links keep an entrypoint that is never open for writing.
         let root = tempfile::tempdir_in(workspace()?)?;
         fs::write(root.path().join(MANIFEST_FILE), manifest)?;
@@ -229,6 +236,8 @@ struct Catalog {
     credentials: Cell<usize>,
     /// Holds a started operation until the host shows progress.
     release: Option<Arc<AtomicBool>>,
+    /// Runs after a started operation, before its reply reaches the module.
+    finished: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Deserialize)]
@@ -275,10 +284,14 @@ impl PreparedOperation for Lookup<'_> {
             .credentials
             .set(self.catalog.credentials.get() + 1);
         let release = self.catalog.release.clone();
+        let finished = self.catalog.finished.clone();
         let name = self.name;
         Ok(Box::new(move || {
             if let Some(release) = release {
                 wait_until(|| release.load(Ordering::SeqCst));
+            }
+            if let Some(finished) = finished {
+                finished();
             }
             JsonObject::try_encode(&json!({"name": name, "size": 3}))
                 .map_err(|_| BrokerFailure::OperationFailed)
@@ -340,31 +353,45 @@ impl Host {
         self.run_native(&args, observe)
     }
 
-    /// Run `ix <args>` with JSON diagnostics and show `observe` each stderr write.
     fn run_native(&self, args: &[OsString], observe: impl FnMut(&[u8])) -> Finished {
-        let args = ["ix", "--diagnostics-format=json"]
-            .map(OsString::from)
-            .into_iter()
-            .chain(args.iter().cloned())
-            .collect::<Vec<_>>();
-        let mut stdout = Vec::new();
-        let mut stderr = Observed {
-            bytes: Vec::new(),
-            observe,
-        };
-        let started = Instant::now();
-        let exit = crate::execute(&args, self, &mut stdout, &mut stderr, &Terminal::piped());
-        Finished {
-            exit,
-            stdout: String::from_utf8_lossy(&stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
-            elapsed: started.elapsed(),
-        }
+        run_host(self, args.iter().cloned(), observe)
     }
 
     /// Run `demo inspect` in a scenario that uses one scratch file.
     fn inspect(&self, scenario: &str, file: &Path) -> Finished {
         self.run(&["demo", "inspect", &scenario_with(scenario, file)])
+    }
+}
+
+/// Run `ix <args>` with JSON diagnostics and show `observe` each stderr write.
+fn run_host(
+    providers: &impl Providers,
+    args: impl Iterator<Item = OsString>,
+    observe: impl FnMut(&[u8]),
+) -> Finished {
+    let args = ["ix", "--diagnostics-format=json"]
+        .map(OsString::from)
+        .into_iter()
+        .chain(args)
+        .collect::<Vec<_>>();
+    let mut stdout = Vec::new();
+    let mut stderr = Observed {
+        bytes: Vec::new(),
+        observe,
+    };
+    let started = Instant::now();
+    let exit = crate::execute(
+        &args,
+        providers,
+        &mut stdout,
+        &mut stderr,
+        &Terminal::piped(),
+    );
+    Finished {
+        exit,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+        elapsed: started.elapsed(),
     }
 }
 
@@ -1063,6 +1090,7 @@ fn brokered(host: &mut Host, release: Option<Arc<AtomicBool>>) -> Result {
         operation: lookup(1)?,
         credentials: Cell::new(0),
         release,
+        finished: None,
     });
     Ok(())
 }
