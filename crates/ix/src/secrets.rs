@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Native credential commands and invocation composition.
+
+pub(crate) mod catalog;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::ArgMatches;
+use ix_cli_kit::streams::Record;
+use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
+use ix_marketplace::CatalogCredentialRef;
+use ix_secrets::{
+    AgeStores, BackendMode, BackendSelection, CredentialSource, Declaration, DeleteStatus, Keyring,
+    LegacyId, SecretValue, SecretsError, SecretsErrorCode, Session, SystemKeyring,
+};
+use ix_trace_rs::implements;
+use ix_ui::{FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
+
+use crate::config::{invocation_roots, process_env};
+use crate::diagnostics::HostError;
+use crate::dispatch::{InvocationOutput, write_output};
+
+const CORE_SETTINGS: [Namespace; 1] = [CORE];
+
+/// A declaration shared by host routes and domain providers that use its credential.
+#[derive(Clone, Copy)]
+pub(crate) struct BuiltinSecret {
+    id: &'static str,
+    description: &'static str,
+    environment: Option<&'static str>,
+}
+
+impl BuiltinSecret {
+    const fn new(
+        id: &'static str,
+        description: &'static str,
+        environment: Option<&'static str>,
+    ) -> Self {
+        Self {
+            id,
+            description,
+            environment,
+        }
+    }
+
+    /// Returns the admitted provider declaration for this built-in credential.
+    pub(crate) fn declaration(self) -> Result<Declaration, SecretsError> {
+        Declaration::legacy(LegacyId::try_new(self.id)?, self.environment)
+    }
+}
+
+/// The registry credential used by local cluster operations.
+pub(crate) const GHCR: BuiltinSecret = BuiltinSecret::new(
+    "local.ghcr-token",
+    "GitHub Container Registry token",
+    Some("IX_GHCR_TOKEN"),
+);
+
+const DECLARED: [BuiltinSecret; 5] = [
+    BuiltinSecret::new(
+        "core.auth-access-token",
+        "IX auth-service access token",
+        Some("IX_AUTH_ACCESS_TOKEN"),
+    ),
+    BuiltinSecret::new(
+        "core.auth-refresh-token",
+        "IX auth-service refresh token",
+        None,
+    ),
+    BuiltinSecret::new(
+        "core.github-token",
+        "GitHub OAuth access token",
+        Some("IX_GITHUB_TOKEN"),
+    ),
+    BuiltinSecret::new(
+        "local.cloudflare-tunnel-token",
+        "Cloudflare Tunnel token",
+        Some("IX_CF_TUNNEL_TOKEN"),
+    ),
+    GHCR,
+];
+
+pub(crate) type InvocationSecrets<K = SystemKeyring> = Session<K, fn(&str) -> Option<OsString>>;
+
+/// Creates a lazy credential session for the selected invocation's user root.
+pub(crate) fn invocation_session(args: &ArgMatches) -> Result<InvocationSecrets, HostError> {
+    let roots = invocation_roots(args)?;
+    session_for(&roots, roots.user().to_owned(), SystemKeyring)
+}
+
+fn session_for<K: Keyring>(
+    roots: &ConfigRoots,
+    storage_root: PathBuf,
+    keyring: K,
+) -> Result<InvocationSecrets<K>, HostError> {
+    let config = ConfigStore::new(roots.clone(), &CORE_SETTINGS)?;
+    let snapshot = config.snapshot("core", &process_env, &[])?;
+    let backend = snapshot
+        .get("secretsBackend")
+        .and_then(|value| value.as_str())
+        .ok_or(SecretsErrorCode::EnvironmentInvalid)
+        .map_err(SecretsError::from)?;
+    Ok(Session::new(
+        BackendMode::try_from(backend)?,
+        keyring,
+        age_stores(storage_root),
+        process_env as fn(&str) -> Option<OsString>,
+    ))
+}
+
+fn age_stores(root: PathBuf) -> AgeStores {
+    AgeStores::new(root, process_env("IX_AGE_STORE"))
+}
+
+enum Reference {
+    Legacy(BuiltinSecret),
+    Catalog(CatalogCredentialRef),
+}
+
+impl Reference {
+    fn parse(raw: &str) -> Result<Self, SecretsError> {
+        if raw.contains('/') {
+            return Ok(Self::Catalog(
+                CatalogCredentialRef::try_new(raw).map_err(|_| SecretsErrorCode::IdInvalid)?,
+            ));
+        }
+        let legacy = LegacyId::try_new(raw)?;
+        DECLARED
+            .iter()
+            .find(|entry| entry.id == legacy.as_str())
+            .copied()
+            .map(Self::Legacy)
+            .ok_or_else(|| SecretsErrorCode::Undeclared.into())
+    }
+
+    fn bind(self, roots: &ConfigRoots) -> Result<(Declaration, PathBuf), SecretsError> {
+        match self {
+            Self::Legacy(secret) => Ok((secret.declaration()?, roots.user().to_owned())),
+            Self::Catalog(reference) => catalog::management_declaration(roots, &reference),
+        }
+    }
+}
+
+#[implements("FR-082-AC-1", "FR-082-AC-2", "FR-082-AC-3")]
+pub(crate) fn run(
+    action: &str,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    if action == "list" {
+        return list(&invocation_session(args)?, output);
+    }
+    let raw = args
+        .get_one::<String>("id")
+        .ok_or(HostError::InvalidInvocation("A credential ID is required."))?;
+    let reference = Reference::parse(raw)?;
+    let roots = invocation_roots(args)?;
+    let (declaration, root) = reference.bind(&roots)?;
+    let session = session_for(&roots, root.clone(), SystemKeyring)?;
+    match action {
+        "which" => which(&session, &declaration, output.stdout),
+        "set" => set(&session, &declaration, &root, output),
+        "rm" => remove(
+            &session,
+            &declaration,
+            &root,
+            args.get_flag("strict"),
+            output,
+        ),
+        _ => Err(HostError::UnknownCommand),
+    }
+}
+
+fn list(
+    session: &InvocationSecrets,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let selected = session.selected_backend()?;
+    let mut details = Vec::with_capacity(DECLARED.len());
+    for secret in DECLARED {
+        let source = session.which(&secret.declaration()?)?;
+        details.push(format!(
+            "{} (backend={}) — {}",
+            source.as_str(),
+            selected.backend().as_str(),
+            secret.description,
+        ));
+    }
+    let rows: Vec<_> = DECLARED
+        .iter()
+        .zip(&details)
+        .map(|(secret, detail)| ListingRow::Item(secret.id, Some(detail.as_str())))
+        .collect();
+    let fallback = fallback_notice(selected);
+    let notes: Vec<_> = fallback.as_deref().into_iter().collect();
+    let listing =
+        output
+            .renderer
+            .listing("ix secrets list", FrameStatus::Passed, &notes, &rows, None);
+    write_output(output.stdout, listing.as_bytes())
+}
+
+fn which(
+    session: &InvocationSecrets,
+    declaration: &Declaration,
+    stdout: &mut impl Write,
+) -> Result<ExitCode, HostError> {
+    let source = session.which(declaration)?;
+    let mut report = format!("{}\n", source.as_str());
+    if source != CredentialSource::Environment
+        && let Some(fallback) = fallback_notice(session.selected_backend()?)
+    {
+        report.push_str(&fallback);
+        report.push('\n');
+    }
+    write_output(stdout, report.as_bytes())
+}
+
+fn fallback_notice(selected: BackendSelection) -> Option<String> {
+    selected.fallback().map(|reason| {
+        format!(
+            "Backend fallback to {} ({reason}).",
+            selected.backend().as_str()
+        )
+    })
+}
+
+fn set(
+    session: &InvocationSecrets,
+    declaration: &Declaration,
+    root: &Path,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    session
+        .preflight_set(declaration)
+        .map_err(|error| in_store(error, root))?;
+    let answer = output
+        .terminal
+        .prompt(Prompt {
+            message: "Enter credential value",
+            hint: None,
+            kind: PromptKind::Text { masked: true },
+        })
+        .map_err(|error| prompt_error(error.kind()))?;
+    let PromptAnswer::Masked(value) = answer else {
+        return Err(SecretsError::from(SecretsErrorCode::Interrupted).into());
+    };
+    let value = value
+        .into_string()
+        .map_err(|error| prompt_error(error.kind()))?;
+    session
+        .set(declaration, &SecretValue::new(value), &|| false)
+        .map_err(|error| in_store(error, root))?;
+    write_output(output.stdout, b"Stored credential.\n")
+}
+
+fn remove(
+    session: &InvocationSecrets,
+    declaration: &Declaration,
+    root: &Path,
+    strict: bool,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let retained = session.environment_overrides(declaration)?;
+    let deleted = session
+        .delete(declaration, &|| false)
+        .map_err(|error| in_store(error, root))?;
+    if retained {
+        let error = SecretsError::from(SecretsErrorCode::EnvironmentRetained);
+        if strict {
+            return Err(error.into());
+        }
+        output
+            .terminal
+            .diagnostic(Record::warning(error.code().as_str(), &error.to_string()))
+            .map_err(HostError::OutputWrite)?;
+    }
+    let message = match deleted {
+        DeleteStatus::Deleted => "Removed stored credential.\n",
+        DeleteStatus::AlreadyAbsent => "Stored credential already absent.\n",
+    };
+    write_output(output.stdout, message.as_bytes())
+}
+
+fn prompt_error(kind: io::ErrorKind) -> SecretsError {
+    match kind {
+        io::ErrorKind::Interrupted | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe => {
+            SecretsErrorCode::Interrupted
+        }
+        _ => SecretsErrorCode::PromptFailed,
+    }
+    .into()
+}
+
+fn in_store(error: SecretsError, root: &Path) -> HostError {
+    let store = (error.code() == SecretsErrorCode::SharedAgeReadOnly).then(|| root.to_owned());
+    HostError::Secrets { error, store }
+}
+
+#[implements("FR-082-AC-4")]
+pub(crate) fn import(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let roots = invocation_roots(args)?;
+    let session = Session::new(
+        BackendMode::AgeFile,
+        SystemKeyring,
+        age_stores(roots.user().to_owned()),
+        process_env,
+    );
+    session.import_age(&|| false)?;
+    write_output(
+        output.stdout,
+        b"Imported credentials into isolated age storage.\n",
+    )
+}

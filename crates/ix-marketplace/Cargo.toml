@@ -1,0 +1,30 @@
+[package]
+name = "ix-marketplace"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "AGPL-3.0-or-later"
+description = "Typed catalog discovery, search and index generation for IX"
+repository = "https://github.com/agent-ix/ix-cli"
+publish = false
+
+[dependencies]
+ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
+process-wrap = { version = "10.0.1", default-features = false, features = ["std", "process-group", "job-object", "kill-on-drop"] }
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+sha2 = "0.10.9"
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+url = "2.5.9"
+
+[dev-dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", features = ["fs"] }
+
+[lints]
+workspace = true

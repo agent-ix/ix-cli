@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "publisher": "alpha",
+  "entries": [
+    { "name": "meter", "version": "1.2.0", "contributions": ["server", "command"] },
+    { "name": "meter", "version": "2.0.0", "contributions": ["server"] },
+    { "name": "bundle", "version": "0.1.0", "contributions": ["bundle"] }
+  ]
+}

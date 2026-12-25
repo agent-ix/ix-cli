@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Transport port and bounded native readers for configured catalog sources (FR-072).
+
+mod git;
+
+use std::time::Duration;
+
+use ix_trace_rs::implements;
+use ureq::http::HeaderValue;
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
+
+use crate::index::index_too_large;
+use crate::storage::{open_regular, read_bounded};
+use crate::{
+    CatalogCredentialRef, CatalogError, CatalogErrorCode, CatalogSource, HttpsEndpoint,
+    MAX_INDEX_BYTES, SourceLocation,
+};
+
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_AUTHORIZATION_BYTES: usize = 16 * 1024;
+
+/// Reads only the index at a registered location. Offline search never calls this port.
+pub trait CatalogFetcher {
+    /// Returns the encoded index at `source` using the adapter's bound transport identity.
+    ///
+    /// # Errors
+    /// Returns a typed catalog error if the source cannot be read.
+    fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError>;
+}
+
+/// Authorization returned by an explicitly configured secret lookup.
+pub struct CatalogAuthorization(HeaderValue);
+
+impl CatalogAuthorization {
+    /// Wraps a validated HTTP authorization value for one private catalog read.
+    ///
+    /// # Errors
+    /// Returns `catalog_credential_unavailable` if the supplied value is an invalid header.
+    pub fn try_new(value: &str) -> Result<Self, CatalogError> {
+        if value.len() > MAX_AUTHORIZATION_BYTES || value.trim().is_empty() {
+            return Err(credential_unavailable());
+        }
+        let mut header = HeaderValue::from_str(value).map_err(|_| credential_unavailable())?;
+        header.set_sensitive(true);
+        Ok(Self(header))
+    }
+}
+
+/// Looks up a private catalog's source-bound secret through the host's credential backend.
+pub trait CatalogCredentialLookup {
+    /// Returns authorization only if the reference is permitted for the exact source.
+    ///
+    /// # Errors
+    /// Returns a typed failure when a reference is missing, inaccessible or refused.
+    fn authorization(
+        &self,
+        source: &CatalogSource,
+        reference: &CatalogCredentialRef,
+    ) -> Result<CatalogAuthorization, CatalogError>;
+}
+
+/// Native HTTPS, pinned Git and local file catalog reads.
+pub struct NativeFetcher<'a> {
+    https: ureq::Agent,
+    credentials: Option<&'a dyn CatalogCredentialLookup>,
+}
+
+impl NativeFetcher<'_> {
+    /// Creates a TLS-only reader with no redirects, proxy or ambient authorization.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_tls_config(TlsConfig::default())
+    }
+
+    /// Creates a reader with one explicit DER trust anchor for an admitted caller.
+    /// Hostname verification, HTTPS-only requests and redirect refusal still apply.
+    #[must_use]
+    pub fn with_root_certificate(certificate: &[u8]) -> Self {
+        let roots = RootCerts::new_with_certs(&[Certificate::from_der(certificate).to_owned()]);
+        Self::with_tls_config(TlsConfig::builder().root_certs(roots).build())
+    }
+
+    fn with_tls_config(tls: TlsConfig) -> Self {
+        let config = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .https_only(true)
+            .proxy(None)
+            .max_redirects(0)
+            .max_redirects_will_error(true)
+            .timeout_global(Some(FETCH_TIMEOUT))
+            .build();
+        Self {
+            https: config.into(),
+            credentials: None,
+        }
+    }
+
+    /// Installs the host-provided private catalog credential lookup port.
+    #[must_use]
+    pub fn with_credentials(self, credentials: &dyn CatalogCredentialLookup) -> NativeFetcher<'_> {
+        NativeFetcher {
+            https: self.https,
+            credentials: Some(credentials),
+        }
+    }
+
+    #[implements("FR-072-AC-5")]
+    fn authorization(
+        &self,
+        source: &CatalogSource,
+    ) -> Result<Option<CatalogAuthorization>, CatalogError> {
+        let SourceLocation::Private { credential, .. } = source.location() else {
+            return Ok(None);
+        };
+        let reference = credential.as_ref().ok_or_else(credential_unavailable)?;
+        let lookup = self.credentials.ok_or_else(credential_unavailable)?;
+        lookup.authorization(source, reference).map(Some)
+    }
+
+    fn fetch_https(
+        &self,
+        source: &CatalogSource,
+        endpoint: &HttpsEndpoint,
+    ) -> Result<Vec<u8>, CatalogError> {
+        let mut request = self.https.get(endpoint.as_str());
+        if let Some(CatalogAuthorization(value)) = self.authorization(source)? {
+            request = request.header("authorization", value);
+        }
+        let response = request.call().map_err(|error| https_error(&error))?;
+        if !response.status().is_success() {
+            return Err(fetch_failed("HTTPS catalog returned a non-success status")
+                .with_context("status", response.status().as_u16().to_string()));
+        }
+        let limit = u64::try_from(MAX_INDEX_BYTES).map_err(|_| index_too_large())?;
+        response
+            .into_body()
+            .into_with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|error| https_error(&error))
+    }
+}
+
+impl Default for NativeFetcher<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CatalogFetcher for NativeFetcher<'_> {
+    #[implements("FR-072-AC-3")]
+    fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        match source.location() {
+            SourceLocation::Official { endpoint }
+            | SourceLocation::Private { endpoint, .. }
+            | SourceLocation::Https { endpoint } => self.fetch_https(source, endpoint),
+            SourceLocation::Git {
+                repository,
+                revision,
+            } => git::fetch(repository, revision),
+            SourceLocation::Local { path } => {
+                let file = open_regular(path.as_path()).map_err(|error| {
+                    fetch_failed("could not open local catalog")
+                        .with_context("io", error.kind().to_string())
+                })?;
+                read_bounded(file, MAX_INDEX_BYTES)
+            }
+        }
+    }
+}
+
+fn timed_out(transport: &str) -> CatalogError {
+    CatalogError::new(
+        CatalogErrorCode::FetchTimedOut,
+        "catalog source exceeded the read deadline",
+    )
+    .with_context("transport", transport)
+}
+
+fn fetch_failed(message: &str) -> CatalogError {
+    CatalogError::new(CatalogErrorCode::FetchFailed, message)
+}
+
+fn credential_unavailable() -> CatalogError {
+    CatalogError::new(
+        CatalogErrorCode::CredentialUnavailable,
+        "private catalog authorization is unavailable",
+    )
+}
+
+fn https_error(error: &ureq::Error) -> CatalogError {
+    match error {
+        ureq::Error::Timeout(_) => timed_out("HTTPS"),
+        ureq::Error::BodyExceedsLimit(_) => index_too_large(),
+        _ => fetch_failed("could not read HTTPS catalog"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::cell::Cell;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{MAX_AUTHORIZATION_BYTES, MAX_INDEX_BYTES, NativeFetcher};
+    use crate::{
+        CatalogAuthorization, CatalogCredentialLookup, CatalogCredentialRef, CatalogError,
+        CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource, CatalogSourceId,
+        HttpsEndpoint, PublisherId, SourceLocation,
+    };
+    use ix_trace_rs::trace;
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+    const INDEX: &[u8] = include_bytes!("../tests/fixtures/alpha.json");
+    const TLS_CA: &[u8] = include_bytes!("../tests/fixtures/loopback-ca.der");
+    const TLS_CERT: &[u8] = include_bytes!("../tests/fixtures/loopback-server.der");
+    const TLS_KEY: &[u8] = include_bytes!("../tests/fixtures/loopback-test-key.der");
+    const FIXTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct Lookup<'a> {
+        source: &'a CatalogSource,
+        lookups: Cell<usize>,
+    }
+
+    impl CatalogCredentialLookup for Lookup<'_> {
+        fn authorization(
+            &self,
+            source: &CatalogSource,
+            reference: &CatalogCredentialRef,
+        ) -> Result<CatalogAuthorization, CatalogError> {
+            assert_eq!(source, self.source);
+            assert_eq!(reference.as_str(), "marketplace/access-token");
+            self.lookups.set(self.lookups.get() + 1);
+            CatalogAuthorization::try_new("Bearer fixture")
+        }
+    }
+
+    #[trace("FR-072-AC-3", "FR-072-AC-5")]
+    #[test]
+    fn native_https_reads_the_registered_target_with_source_bound_authorization() {
+        let listener = loopback();
+        let public = source(&listener, "/catalog/ix-index.json");
+        let private = CatalogSource::new(
+            public.id().clone(),
+            public.publisher().clone(),
+            SourceLocation::Private {
+                endpoint: endpoint(&listener, "/catalog/ix-index.json"),
+                credential: Some(
+                    CatalogCredentialRef::try_new("marketplace/access-token").unwrap(),
+                ),
+            },
+        );
+        assert_eq!(
+            native().fetch(&private).unwrap_err().code(),
+            CatalogErrorCode::CredentialUnavailable
+        );
+        assert_no_request(&listener);
+        let lookup = Lookup {
+            source: &private,
+            lookups: Cell::new(0),
+        };
+        let native = native().with_credentials(&lookup);
+        let (bytes, request) = exchange(&listener, "200 OK", "", INDEX, || native.fetch(&private));
+        assert!(request.starts_with("GET /catalog/ix-index.json HTTP/1.1\r\n"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("\r\nauthorization: bearer fixture\r\n")
+        );
+        assert_eq!(
+            CatalogIndex::decode(&bytes.unwrap())
+                .unwrap()
+                .publisher()
+                .as_str(),
+            "alpha"
+        );
+        assert_eq!(lookup.lookups.get(), 1);
+        let (bytes, request) = exchange(&listener, "200 OK", "", INDEX, || native.fetch(&public));
+        assert_eq!(bytes.unwrap(), INDEX);
+        assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+        assert_eq!(lookup.lookups.get(), 1);
+    }
+
+    #[trace("FR-072-AC-3")]
+    #[test]
+    fn native_https_refuses_a_redirect_and_rejects_an_oversized_body() {
+        let listener = loopback();
+        let source = source(&listener, "/registered");
+        let redirect = format!(
+            "Location: https://{}/forwarded\r\n",
+            listener.local_addr().unwrap()
+        );
+        let native = native();
+        let (result, request) = exchange(&listener, "302 Found", &redirect, b"", || {
+            native.fetch(&source)
+        });
+        assert!(request.starts_with("GET /registered HTTP/1.1\r\n"));
+        assert_eq!(result.unwrap_err().code(), CatalogErrorCode::FetchFailed);
+        assert_no_request(&listener);
+
+        let oversized = vec![b'x'; MAX_INDEX_BYTES + 1];
+        let (result, request) = exchange(&listener, "200 OK", "", &oversized, || {
+            native.fetch(&source)
+        });
+        assert!(request.starts_with("GET /registered HTTP/1.1\r\n"));
+        assert_eq!(result.unwrap_err().code(), CatalogErrorCode::IndexTooLarge);
+    }
+
+    fn native<'a>() -> NativeFetcher<'a> {
+        NativeFetcher::with_root_certificate(TLS_CA)
+    }
+
+    #[test]
+    fn authorization_header_is_bounded_and_rejects_control_characters() {
+        assert!(CatalogAuthorization::try_new(&"a".repeat(MAX_AUTHORIZATION_BYTES)).is_ok());
+        for value in [
+            " ".to_owned(),
+            "a\r\nb".to_owned(),
+            "a".repeat(MAX_AUTHORIZATION_BYTES + 1),
+        ] {
+            let error = CatalogAuthorization::try_new(&value).err().unwrap();
+            assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
+            assert!(!error.to_string().contains(&value) || value.trim().is_empty());
+        }
+    }
+
+    fn loopback() -> TcpListener {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    }
+
+    fn source(listener: &TcpListener, route: &str) -> CatalogSource {
+        CatalogSource::new(
+            CatalogSourceId::try_new("fixture").unwrap(),
+            PublisherId::try_new("alpha").unwrap(),
+            SourceLocation::Https {
+                endpoint: endpoint(listener, route),
+            },
+        )
+    }
+
+    fn endpoint(listener: &TcpListener, route: &str) -> HttpsEndpoint {
+        HttpsEndpoint::try_new(&format!(
+            "https://{}{route}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap()
+    }
+
+    fn assert_no_request(listener: &TcpListener) {
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    fn exchange<T>(
+        listener: &TcpListener,
+        status: &str,
+        headers: &str,
+        body: &[u8],
+        fetch: impl FnOnce() -> T,
+    ) -> (T, String) {
+        thread::scope(|scope| {
+            let server = scope.spawn(|| serve(listener, status, headers, body));
+            (fetch(), server.join().unwrap().unwrap())
+        })
+    }
+
+    fn serve(
+        listener: &TcpListener,
+        status: &str,
+        headers: &str,
+        body: &[u8],
+    ) -> io::Result<String> {
+        let deadline = Instant::now() + FIXTURE_TIMEOUT;
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(FIXTURE_TIMEOUT))?;
+        socket.set_write_timeout(Some(FIXTURE_TIMEOUT))?;
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(TLS_CERT)],
+            PrivatePkcs8KeyDer::from(TLS_KEY).into(),
+        )
+        .unwrap();
+        let conn = ServerConnection::new(Arc::new(config)).unwrap();
+        let mut tls = StreamOwned::new(conn, socket);
+        let mut reader = BufReader::new(&mut tls);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            if reader.read_line(&mut request)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        write!(
+            tls,
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n",
+            body.len()
+        )?;
+        let sent = tls.write_all(body).and_then(|()| tls.flush());
+        if body.len() <= MAX_INDEX_BYTES {
+            sent?;
+        }
+        Ok(request)
+    }
+}
