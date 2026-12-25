@@ -246,7 +246,7 @@ pub(super) fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), Secret
 fn read_error(source: Errno, fallback: Code) -> SecretsError {
     match source {
         Errno::LOOP | Errno::NOTDIR => Code::AgeAlias,
-        Errno::ACCES | Errno::PERM => Code::PermissionsDenied,
+        Errno::ACCESS | Errno::PERM => Code::PermissionsDenied,
         _ => fallback,
     }
     .into()

@@ -228,6 +228,15 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         if self.environment_value(declaration)?.is_some() {
             return Err(SecretsErrorCode::EnvironmentOverride.into());
         }
+        self.preflight_write(declaration)
+    }
+
+    /// Checks storage write authority without requiring a value or changing storage.
+    ///
+    /// # Errors
+    /// Returns a typed backend refusal before a domain operation has side effects.
+    #[implements("FR-080-AC-3")]
+    pub fn preflight_write(&self, declaration: &Declaration) -> Result<(), SecretsError> {
         if self.selected_backend()?.backend() == Backend::AgeFile {
             self.age.preflight(declaration.address())?;
         }

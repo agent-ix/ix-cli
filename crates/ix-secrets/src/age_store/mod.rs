@@ -158,7 +158,7 @@ struct SecretFile<'a> {
     name: &'a str,
 }
 
-fn file(store: Store, (namespace, name): (&str, &str)) -> SecretFile<'_> {
+fn file<'a>(store: Store, (namespace, name): (&'a str, &'a str)) -> SecretFile<'a> {
     SecretFile {
         store,
         namespace,
