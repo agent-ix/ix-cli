@@ -662,12 +662,12 @@ fn only_an_unpublished_official_source_without_a_snapshot_is_skipped() {
         let report = search(&marketplace, None, None, mode, 1);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(report.skipped, [id("official")]);
-        assert!(!report.rows.is_empty());
+        assert_ne!(report.rows.len(), 0);
         assert!(report.rows.iter().all(|row| row.source == id("alpha")));
     }
     let named = |mode| {
         let report = search(&marketplace, None, Some(&id("official")), mode, 1);
-        assert!(report.skipped.is_empty());
+        assert_eq!(report.skipped, [] as [CatalogSourceId; 0]);
         report.failures[0].error.code()
     };
     assert_eq!(
@@ -698,7 +698,7 @@ fn only_an_unpublished_official_source_without_a_snapshot_is_skipped() {
     ] {
         fetcher.answer(answer);
         let report = search(&marketplace, None, None, SearchMode::Refresh, 2);
-        assert!(report.skipped.is_empty());
+        assert_eq!(report.skipped, [] as [CatalogSourceId; 0]);
         assert_eq!(report.failures[1].source, id("official"));
         assert_eq!(report.failures[1].error.code(), code);
     }
@@ -708,7 +708,7 @@ fn only_an_unpublished_official_source_without_a_snapshot_is_skipped() {
     search(&marketplace, None, None, SearchMode::Refresh, 3);
     fetcher.answer(FixtureAnswer::Unpublished);
     let report = search(&marketplace, None, None, SearchMode::Refresh, 4);
-    assert!(report.skipped.is_empty());
+    assert_eq!(report.skipped, [] as [CatalogSourceId; 0]);
     assert_eq!(
         report.failures[0].error.code(),
         CatalogErrorCode::SourceUnpublished

@@ -21,9 +21,9 @@ use ix_marketplace::lifecycle::{
     ReceiptId, ReceiptPlan, ScopePlan, Uninterrupted,
 };
 use ix_marketplace::{
-    ApprovedRelease, CatalogCache, ContributionKind, InstallScope, Marketplace, ModuleName,
-    ModuleRequest, NativeFetcher, PublisherId, ResolutionLock, ResolutionRequest, SearchMode,
-    TargetPlatform,
+    ApprovedRelease, CatalogCache, ContributionKind, InstallScope, LockedArtifact, Marketplace,
+    ModuleName, ModuleRequest, NativeFetcher, PublisherId, ResolutionLock, ResolutionRequest,
+    SearchMode, TargetPlatform,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Prompt, PromptAnswer, PromptKind};
@@ -421,7 +421,7 @@ fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
 fn standalone_commands(lock: &ResolutionLock, search_path: &OsStr) -> Vec<(String, PathBuf)> {
     lock.artifacts()
         .iter()
-        .flat_map(|locked| locked.contributions())
+        .flat_map(LockedArtifact::contributions)
         .filter(|declaration| declaration.key.kind == ContributionKind::Command)
         .filter_map(|declaration| {
             let name = declaration.key.name.to_string();

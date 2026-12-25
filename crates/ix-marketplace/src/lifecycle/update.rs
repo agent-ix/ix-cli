@@ -13,8 +13,8 @@ use serde::Serialize;
 use super::model::{LifecycleError, ModuleListing, ReceiptId};
 use super::store::{exclusive, read, write};
 use crate::{
-    ArtifactIdentity, CatalogError, CatalogErrorCode, InstallScope, ModuleId, ModuleName,
-    ModuleRequest, PublisherId, ResolutionLock,
+    ArtifactIdentity, CatalogError, CatalogErrorCode, InstallScope, LockedArtifact, ModuleId,
+    ModuleName, ModuleRequest, PublisherId, ResolutionLock,
 };
 
 const PINS_FILE: &str = "module-pins.json";
@@ -138,7 +138,7 @@ fn standing(
         Ok(lock) => Ok(lock
             .artifacts()
             .iter()
-            .map(|node| node.identity())
+            .map(LockedArtifact::identity)
             .find(|identity| identity.module == installed.module)
             .filter(|identity| identity.version > installed.version)
             .map_or(ModuleStanding::Current, |identity| ModuleStanding::Behind {
@@ -300,7 +300,7 @@ pub fn plan_update(
     let moves: Vec<_> = lock
         .artifacts()
         .iter()
-        .map(|node| node.identity())
+        .map(LockedArtifact::identity)
         .filter_map(|identity| {
             let from = statuses
                 .iter()

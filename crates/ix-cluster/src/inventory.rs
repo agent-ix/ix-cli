@@ -34,7 +34,7 @@ pub struct Image {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Volume {
-    /// PersistentVolumeClaim name.
+    /// Name of the `PersistentVolumeClaim`.
     pub claim: String,
     /// Claim phase.
     pub phase: Observed<String>,

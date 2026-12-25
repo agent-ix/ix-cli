@@ -3,7 +3,12 @@
 
 //! Module standings, update planning and pins against real local catalog files (FR-188).
 
-#![allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -274,7 +279,7 @@ fn a_refused_version_holds_its_module_and_what_needs_it() {
         moves(&second),
         expected(&[("alpha", "1.1.0"), ("beta", "1.1.0")])
     );
-    assert!(second.pinned.is_empty());
+    assert_eq!(second.pinned.len(), 0);
 
     let all: BTreeSet<_> = statuses
         .iter()

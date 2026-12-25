@@ -3,7 +3,7 @@
 
 //! Updates of installed modules through the built host (FR-188).
 #![cfg(unix)]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used)]
 
 #[path = "support/approval.rs"]
 mod approval;

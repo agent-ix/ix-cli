@@ -6,8 +6,13 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn items(items: Value) -> Listed<Value> {
+fn items(items: &Value) -> Listed<Value> {
     decoded(Ok(json!({ "items": items }).to_string().into_bytes()))
+}
+
+/// The member of `value` at `path`, or null.
+fn at<'a>(value: &'a Value, path: &str) -> &'a Value {
+    value.pointer(path).unwrap_or(&Value::Null)
 }
 
 /// One Deployment with its replica set and pod. A `waiting` reason is that of its container.
@@ -26,7 +31,7 @@ fn deployed(replicas: u64, status: &Value, waiting: Option<&str>) -> Responses {
         |reason| json!({"waiting": {"reason": reason}}),
     );
     Responses {
-        workloads: items(json!([{
+        workloads: items(&json!([{
             "kind": "Deployment",
             "metadata": {"name": "turbine-api", "namespace": "farm", "generation": 1,
                 "annotations": revision, "labels": {"helm.sh/chart": "turbine-1.2.3"}},
@@ -34,25 +39,25 @@ fn deployed(replicas: u64, status: &Value, waiting: Option<&str>) -> Responses {
                 "template": {"metadata": {"labels": selector}, "spec": spec}},
             "status": status
         }])),
-        replica_sets: items(json!([{
+        replica_sets: items(&json!([{
             "metadata": {"name": "turbine-api-new", "namespace": "farm", "labels": labels,
                 "annotations": revision}
         }])),
-        pods: items(json!([{
+        pods: items(&json!([{
             "metadata": {"name": "turbine-api-1", "namespace": "farm", "labels": labels},
             "spec": spec,
             "status": {"containerStatuses": [{"name": "api", "state": state,
                 "imageID": "ghcr.io/agent-ix/turbine@sha256:abc"}]}
         }])),
-        claims: items(json!([{
+        claims: items(&json!([{
             "metadata": {"name": "data", "namespace": "farm"},
             "status": {"phase": "Bound", "capacity": {"storage": "1Gi"}}
         }])),
-        services: items(json!([{
+        services: items(&json!([{
             "metadata": {"name": "turbine", "namespace": "farm"},
             "spec": {"selector": selector, "ports": [{"port": 80}]}
         }])),
-        ingresses: items(json!([{
+        ingresses: items(&json!([{
             "metadata": {"name": "turbine", "namespace": "farm"},
             "spec": {"rules": [{"host": "turbine.ix.test", "http": {"paths": [
                 {"backend": {"service": {"name": "turbine"}}}]}}]}
@@ -74,7 +79,8 @@ fn observed() -> Responses {
 }
 
 fn state_of(responses: &Responses) -> Result<Value, serde_json::Error> {
-    Ok(serde_json::to_value(apps(responses))?["value"][0]["state"].clone())
+    let report = serde_json::to_value(apps(responses))?;
+    Ok(at(&report, "/value/0/state").clone())
 }
 
 #[test]
@@ -82,7 +88,7 @@ fn state_of(responses: &Responses) -> Result<Value, serde_json::Error> {
 fn an_observed_app_reports_every_part_and_no_values() -> Result<(), serde_json::Error> {
     let report = serde_json::to_value(apps(&observed()))?;
     assert_eq!(
-        report["value"][0],
+        *at(&report, "/value/0"),
         json!({
             "name": "turbine", "namespace": "farm",
             "version": {"state": "read", "value": "1.2.3"},
@@ -107,12 +113,13 @@ fn a_failed_read_marks_its_parts_unreadable() -> Result<(), serde_json::Error> {
     let mut responses = observed();
     responses.pods = Err(UnreadableReason::QueryFailed);
     responses.services = decoded(Ok(b"not json".to_vec()));
-    let app = serde_json::to_value(apps(&responses))?["value"][0].clone();
+    let report = serde_json::to_value(apps(&responses))?;
+    let app = at(&report, "/value/0");
     let failed = json!({"state": "unreadable", "reason": "query_failed"});
-    assert_eq!(app["volumes"], failed);
-    assert_eq!(app["images"][0]["digest"], failed);
+    assert_eq!(*at(app, "/volumes"), failed);
+    assert_eq!(*at(app, "/images/0/digest"), failed);
     assert_eq!(
-        app["addresses"],
+        *at(app, "/addresses"),
         json!({"state": "unreadable", "reason": "malformed"})
     );
 
@@ -126,14 +133,17 @@ fn a_failed_read_marks_its_parts_unreadable() -> Result<(), serde_json::Error> {
 fn an_app_without_a_chart_label_does_not_state_its_version() -> Result<(), serde_json::Error> {
     let mut responses = observed();
     for workload in responses.workloads.iter_mut().flatten() {
-        workload["metadata"]["labels"] = json!({});
+        if let Some(labels) = workload.pointer_mut("/metadata/labels") {
+            *labels = json!({});
+        }
     }
-    let app = serde_json::to_value(apps(&responses))?["value"][0].clone();
+    let report = serde_json::to_value(apps(&responses))?;
+    let app = at(&report, "/value/0");
     assert_eq!(
-        app["version"],
+        *at(app, "/version"),
         json!({"state": "not_stated", "reason": "not_reported"})
     );
-    assert_eq!(app["state"], json!({"state": "ready"}));
+    assert_eq!(*at(app, "/state"), json!({"state": "ready"}));
     Ok(())
 }
 
@@ -159,7 +169,9 @@ fn the_state_of_an_app_follows_the_rollout_rules() -> Result<(), serde_json::Err
     // A failing pod of the former revision says nothing about the present one.
     let mut former = deployed(1, &rolling(), Some("ImagePullBackOff"));
     for pod in former.pods.iter_mut().flatten() {
-        pod["metadata"]["labels"]["pod-template-hash"] = json!("old");
+        if let Some(hash) = pod.pointer_mut("/metadata/labels/pod-template-hash") {
+            *hash = json!("old");
+        }
     }
     assert_eq!(state_of(&former)?, degraded("workload_pending"));
     Ok(())

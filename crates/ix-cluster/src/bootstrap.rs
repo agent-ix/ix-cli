@@ -442,19 +442,7 @@ impl<E: Executor> Cluster<'_, E> {
         let (manager, ingress, offline_evidence, plan) = progress.run(Phase::Preflight, || {
             let manager = config.cert_manager.input(request.offline)?;
             let ingress = config.ingress.input(request.offline)?;
-            if [
-                config.cert_manager_timeout,
-                config.ingress_timeout,
-                config.certificate_timeout,
-            ]
-            .iter()
-            .any(|timeout| timeout.is_zero() || self.executor.now().checked_add(*timeout).is_none())
-            {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "Bootstrap deadlines must be positive.",
-                ));
-            }
+            self.verify_deadlines(config)?;
             self.executor.check_cancelled()?;
             let offline_evidence = if request.offline {
                 Some(self.verify_offline_images(&manager, &ingress)?)
@@ -533,6 +521,25 @@ impl<E: Executor> Cluster<'_, E> {
             scoped_handoff: !request.skip_auth,
             published: created.then_some(config.ports),
         })
+    }
+
+    fn verify_deadlines(&self, config: &BootstrapConfig) -> Result<(), Error> {
+        let representable = |timeout: &Duration| {
+            !timeout.is_zero() && self.executor.now().checked_add(*timeout).is_some()
+        };
+        let deadlines = [
+            config.cert_manager_timeout,
+            config.ingress_timeout,
+            config.certificate_timeout,
+        ];
+        if deadlines.iter().all(representable) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::Invalid,
+                "Bootstrap deadlines must be positive.",
+            ))
+        }
     }
 
     #[implements("FR-066-AC-6")]
@@ -1096,9 +1103,13 @@ mod port_tests {
         let ports = HostPorts::resolve(Some("8080"), Some("8443"))?;
         let config: serde_json::Value = serde_json::from_slice(&kind_config("a", ports, &[])?)?;
         for (index, container, host) in [(0, 80, 8080), (1, 443, 8443)] {
-            let mapping = &config["nodes"][0]["extraPortMappings"][index];
-            assert_eq!(mapping["containerPort"], container);
-            assert_eq!(mapping["hostPort"], host);
+            let port = |member: &str| {
+                config
+                    .pointer(&format!("/nodes/0/extraPortMappings/{index}/{member}"))
+                    .and_then(serde_json::Value::as_u64)
+            };
+            assert_eq!(port("containerPort"), Some(container));
+            assert_eq!(port("hostPort"), Some(host));
         }
         Ok(())
     }

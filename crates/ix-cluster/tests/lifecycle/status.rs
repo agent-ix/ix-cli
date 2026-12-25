@@ -166,11 +166,15 @@ fn a_running_pod_that_is_not_ready_degrades_the_cluster() -> Outcome {
     let cluster = fixture.cluster(tmp.path())?;
     let status = cluster.status()?;
     assert_eq!(status.state, ClusterState::Ready);
-    assert!(status.reasons.is_empty());
+    assert_eq!(status.reasons, [] as [ClusterReason; 0]);
 
     let pod = |name: &str, status: Value| json!({"metadata": {"name": name, "namespace": "farm"}, "status": status});
     let mut leaving = pod("leaving", json!({"phase": "Pending"}));
-    leaving["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+    leaving
+        .pointer_mut("/metadata")
+        .and_then(Value::as_object_mut)
+        .ok_or("no metadata")?
+        .insert("deletionTimestamp".into(), json!("2026-01-01T00:00:00Z"));
     fixture.state.borrow_mut().lists.insert(
         "pods",
         list(&json!([

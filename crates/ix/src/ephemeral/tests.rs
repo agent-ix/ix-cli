@@ -162,15 +162,14 @@ fn cleanup_selects_only_free_records_of_this_command() -> std::io::Result<()> {
 
 #[trace("FR-185-AC-5")]
 #[test]
-fn saved_text_holds_no_secret() {
+fn saved_text_holds_no_secret() -> Result<(), Box<dyn std::error::Error>> {
     // "aHVudGVyMjI=" is the base64 form of "hunter22".
     let listing = br#"{"items":[{"data":{"k":"aHVudGVyMjI="}}]}"#;
-    let Some(redactor) = Redactor::from_secrets(listing) else {
-        panic!("a valid listing");
-    };
+    let redactor = Redactor::from_secrets(listing).ok_or("a valid listing")?;
     let clean =
         redactor.clean("got hunter22 aHVudGVyMjI=\nPASSWORD=abc\nAuthorization: Bearer xyz");
     for secret in ["hunter22", "aHVudGVyMjI=", "abc", "xyz"] {
         assert!(!clean.contains(secret), "{secret} remains");
     }
+    Ok(())
 }

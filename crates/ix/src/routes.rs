@@ -64,43 +64,7 @@ pub(crate) fn command() -> Command {
         marketplace(),
         marketplace_search(),
         module(),
-        leaf("modules", "List installed modules")
-            .args([
-                flag("project").global(true),
-                flag("json").global(true),
-                flag("outdated").help("List modules with a newer version, and pinned modules"),
-                flag("offline").help("Use cached catalogs only"),
-            ])
-            .subcommands([
-                leaf("pin", "Keep a module at its installed version")
-                    .arg(required("module", "PUBLISHER/NAME")),
-                leaf("unpin", "Let a pinned module update again")
-                    .arg(required("module", "PUBLISHER/NAME")),
-                leaf(
-                    "authority",
-                    "List module trust decisions and operation grants",
-                ),
-                leaf("grant", "Permit one operation to an active module command").args([
-                    required("module", "PUBLISHER/NAME"),
-                    required("command", "COMMAND").num_args(1..),
-                    option("operation").required(true),
-                    option("audience").required(true),
-                    option("secret"),
-                ]),
-                leaf("repair", "Recover the selected module scope"),
-                leaf("revoke", "Withdraw module trust or one operation grant")
-                    .args([
-                        option("source"),
-                        option("publisher"),
-                        option("artifact"),
-                        option("grant"),
-                    ])
-                    .group(
-                        ArgGroup::new("selection")
-                            .args(["source", "publisher", "artifact", "grant"])
-                            .required(true),
-                    ),
-            ]),
+        modules(),
         lifecycle_mutation("rollback", "Activate selected retained module receipts")
             .arg(receipt_ids()),
         secrets(),
@@ -126,6 +90,46 @@ pub(crate) fn command() -> Command {
         )
         .arg(required("shell", "SHELL").value_parser(value_parser!(Shell))),
     ])
+}
+
+fn modules() -> Command {
+    leaf("modules", "List installed modules")
+        .args([
+            flag("project").global(true),
+            flag("json").global(true),
+            flag("outdated").help("List modules with a newer version, and pinned modules"),
+            flag("offline").help("Use cached catalogs only"),
+        ])
+        .subcommands([
+            leaf("pin", "Keep a module at its installed version")
+                .arg(required("module", "PUBLISHER/NAME")),
+            leaf("unpin", "Let a pinned module update again")
+                .arg(required("module", "PUBLISHER/NAME")),
+            leaf(
+                "authority",
+                "List module trust decisions and operation grants",
+            ),
+            leaf("grant", "Permit one operation to an active module command").args([
+                required("module", "PUBLISHER/NAME"),
+                required("command", "COMMAND").num_args(1..),
+                option("operation").required(true),
+                option("audience").required(true),
+                option("secret"),
+            ]),
+            leaf("repair", "Recover the selected module scope"),
+            leaf("revoke", "Withdraw module trust or one operation grant")
+                .args([
+                    option("source"),
+                    option("publisher"),
+                    option("artifact"),
+                    option("grant"),
+                ])
+                .group(
+                    ArgGroup::new("selection")
+                        .args(["source", "publisher", "artifact", "grant"])
+                        .required(true),
+                ),
+        ])
 }
 
 /// Return every root owned by a built-in route. Modules cannot claim them.
