@@ -61,7 +61,8 @@ pub static CORE: Namespace = Namespace::new(
         Field::new(
             "telemetry",
             Kind::Object(
-                &[Field::new("enabled", Kind::Consent, Some("false")).with_env("IX_TELEMETRY")],
+                &[Field::new("enabled", Kind::ExactBoolean, Some("false"))
+                    .with_env("IX_TELEMETRY")],
                 None,
             ),
             EMPTY_OBJECT,
@@ -76,7 +77,7 @@ pub static CORE: Namespace = Namespace::new(
             "updateCheck",
             Kind::Object(
                 &[
-                    Field::new("enabled", Kind::LegacyBoolean, Some("true"))
+                    Field::new("enabled", Kind::ExactBoolean, Some("true"))
                         .with_env("IX_UPDATE_CHECK"),
                     Field::new("intervalHours", Kind::Integer(1, Some(168)), Some("24"))
                         .with_env("IX_UPDATE_CHECK_INTERVAL_HOURS"),
@@ -151,7 +152,7 @@ pub static LOCAL: Namespace = Namespace::new(
                         Kind::Array(&Kind::Domain, 1),
                         Some(r#"["dev.ix"]"#),
                     ),
-                    Field::new("enableExternal", Kind::LegacyBoolean, Some("false")),
+                    Field::new("enableExternal", Kind::ExactBoolean, Some("false")),
                     Field::new("external", NULLABLE_TEXT, NULL),
                     Field::new("publicBaseUrl", Kind::Nullable(&Kind::HttpPrefix), NULL),
                 ],

@@ -72,10 +72,8 @@ pub enum FieldKind {
     UtcDateTime,
     /// A closed set of spelling-sensitive strings.
     Choice(&'static [&'static str]),
-    /// A boolean with legacy truthiness coercion.
-    LegacyBoolean,
-    /// An operator's consent. Every value except an exact true is a refusal.
-    Consent,
+    /// A boolean that is set only by exact `true` or `false`. Any other stored value is false.
+    ExactBoolean,
     /// A boolean or a case-insensitive true/false string.
     StrictBoolean,
     /// A finite, uncoerced YAML number.
@@ -199,8 +197,11 @@ impl Namespace {
         } else {
             kind.scalar(raw)
         };
-        if !kind.states_consent(&value) {
-            return Err(ConfigError::field(key, FieldKind::Consent.expectation()));
+        if !kind.admits_edit(&value) {
+            return Err(ConfigError::field(
+                key,
+                FieldKind::ExactBoolean.expectation(),
+            ));
         }
         kind.validate(value, &mut key.to_vec())
     }
@@ -240,25 +241,25 @@ impl FieldKind {
         }
     }
 
-    /// Text from an argument or the environment, where only consent has exact literals.
-    #[implements("FR-087-AC-7")]
+    /// Text from an argument or the environment, where only an exact boolean has literals.
+    #[implements("FR-075-AC-6", "FR-087-AC-7")]
     fn scalar(self, raw: &str) -> Value {
         match (self, raw) {
-            (Self::Consent, "true") => Value::Bool(true),
-            (Self::Consent, "false") => Value::Bool(false),
+            (Self::ExactBoolean, "true") => Value::Bool(true),
+            (Self::ExactBoolean, "false") => Value::Bool(false),
             _ => Value::String(raw.into()),
         }
     }
 
-    /// Whether every consent field supplied by an edit is a boolean.
-    #[implements("FR-087-AC-7")]
-    fn states_consent(self, value: &Value) -> bool {
+    /// Whether an edit supplies a boolean for every exact boolean field.
+    #[implements("FR-075-AC-6", "FR-087-AC-7")]
+    fn admits_edit(self, value: &Value) -> bool {
         match self {
-            Self::Consent => value.is_boolean(),
+            Self::ExactBoolean => value.is_boolean(),
             Self::Object(fields, _) => fields.iter().all(|field| {
                 value
                     .get(field.name)
-                    .is_none_or(|value| field.kind.states_consent(value))
+                    .is_none_or(|value| field.kind.admits_edit(value))
             }),
             _ => true,
         }
@@ -303,8 +304,7 @@ impl FieldKind {
             (Self::Choice(choices), Value::String(text)) if choices.contains(&text.as_str()) => {
                 Value::String(text)
             }
-            (Self::LegacyBoolean, value) => Value::Bool(legacy_truthiness(&value)),
-            (Self::Consent, value) => Value::Bool(value == Value::Bool(true)),
+            (Self::ExactBoolean, value) => Value::Bool(value == Value::Bool(true)),
             (Self::StrictBoolean, Value::Bool(value)) => Value::Bool(value),
             (Self::StrictBoolean, Value::String(text))
                 if text.trim().eq_ignore_ascii_case("true") =>
@@ -353,7 +353,7 @@ impl FieldKind {
             Self::Domain => "expected a domain with at least two labels",
             Self::UtcDateTime => "expected a UTC ISO date and time",
             Self::Choice(_) => "expected a declared value",
-            Self::LegacyBoolean | Self::Consent | Self::StrictBoolean => "expected true or false",
+            Self::ExactBoolean | Self::StrictBoolean => "expected true or false",
             Self::Number | Self::Integer(..) => "expected a number",
             Self::Nullable(kind) => kind.expectation(),
             Self::Array(..) => "expected a list of the required length",
@@ -395,16 +395,6 @@ fn validate_object(
         validated.insert(key, value);
     }
     Ok(validated)
-}
-
-fn legacy_truthiness(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
-    }
 }
 
 fn integer(value: &Value, min: u64, max: Option<u64>) -> Option<Number> {

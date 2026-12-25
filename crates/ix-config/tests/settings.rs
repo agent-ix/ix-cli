@@ -353,65 +353,82 @@ fn protects_prior_bytes_and_allows_explicit_repair() -> Result<(), Box<dyn Error
     Ok(())
 }
 
-#[trace("FR-087-AC-7")]
+#[trace("FR-075-AC-6", "FR-087-AC-7")]
 #[test]
-fn consent_edits_store_only_the_boolean_that_was_typed() -> Result<(), Box<dyn Error>> {
-    let fixture = Fixture::new()?;
-    let store = fixture.store(true)?;
-    let enabled = |env: Option<&'static str>| -> Result<_, ConfigError> {
-        let env = |name: &str| env.filter(|_| name == "IX_TELEMETRY").map(OsString::from);
-        Ok(store
-            .snapshot("core", &env, &[])?
-            .get("telemetry.enabled")
-            .cloned())
-    };
-    for (key, raw, expected) in [
-        ("telemetry.enabled", "true", true),
-        ("telemetry.enabled", "false", false),
-        ("telemetry", r#"{"enabled":true}"#, true),
-        ("telemetry", r#"{"enabled":false}"#, false),
-    ] {
-        let file = store.set("core", key, raw)?;
-        let stored = format!("telemetry:\n  enabled: {expected}\n");
-        assert!(fs::read_to_string(file)?.contains(&stored), "{key} {raw}");
-        assert_eq!(enabled(None)?, Some(json!(expected)));
-    }
-
-    let file = store.set("core", "telemetry.enabled", "true")?;
-    let before = fs::read(&file)?;
-    for (key, raw) in [
-        ("telemetry.enabled", "0"),
-        ("telemetry.enabled", "1"),
-        ("telemetry.enabled", "no"),
-        ("telemetry.enabled", "off"),
-        ("telemetry.enabled", "TRUE"),
-        ("telemetry.enabled", " true"),
-        ("telemetry.enabled", ""),
-        ("telemetry", r#"{"enabled":"true"}"#),
-        ("telemetry", r#"{"enabled":"false"}"#),
-        ("telemetry", r#"{"enabled":1}"#),
-    ] {
-        let error = store
-            .set("core", key, raw)
-            .expect_err("consent accepts only a boolean");
-        assert_eq!(error.code(), ErrorCode::InvalidField, "{key} {raw}");
-        assert_eq!(fs::read(&file)?, before, "{key} {raw}");
-    }
-    for (value, expected) in [("true", true), ("false", false), ("0", false), ("1", false)] {
-        assert_eq!(enabled(Some(value))?, Some(json!(expected)), "{value}");
-    }
-
-    for value in ["'true'", "'false'", "1"] {
-        fixture.yaml(
+fn exact_booleans_store_only_what_was_typed() -> Result<(), Box<dyn Error>> {
+    for (namespace, parent, name, file, sibling, bound) in [
+        (
+            "core",
+            "telemetry",
+            "enabled",
             "user/config.yaml",
-            &format!("telemetry:\n  enabled: {value}\n"),
-        )?;
-        assert_eq!(enabled(None)?, Some(json!(false)), "{value}");
-        let file = store.set("core", "theme", "dark")?;
-        assert!(
-            fs::read_to_string(file)?.contains("telemetry:\n  enabled: false\n"),
-            "{value}"
-        );
+            ("theme", "dark"),
+            Some("IX_TELEMETRY"),
+        ),
+        (
+            "core",
+            "updateCheck",
+            "enabled",
+            "user/config.yaml",
+            ("theme", "dark"),
+            Some("IX_UPDATE_CHECK"),
+        ),
+        (
+            "local",
+            "domain",
+            "enableExternal",
+            "user/config.d/local.yaml",
+            ("domain.external", "public.invalid"),
+            None,
+        ),
+    ] {
+        let fixture = Fixture::new()?;
+        let store = fixture.store(true)?;
+        let key = format!("{parent}.{name}");
+        let resolved = |env: Option<&'static str>| -> Result<_, ConfigError> {
+            let env = |name: &str| env.filter(|_| bound == Some(name)).map(OsString::from);
+            Ok(store.snapshot(namespace, &env, &[])?.get(&key).cloned())
+        };
+        let stored = |value: bool| -> Result<_, std::io::Error> {
+            Ok(fs::read_to_string(fixture.path(file))?.contains(&format!("  {name}: {value}\n")))
+        };
+        for expected in [false, true] {
+            store.set(namespace, &key, &expected.to_string())?;
+            assert!(stored(expected)?, "{key} {expected}");
+            assert_eq!(resolved(None)?, Some(json!(expected)));
+        }
+        for expected in [false, true] {
+            store.set(namespace, parent, &json!({ name: expected }).to_string())?;
+            assert!(stored(expected)?, "{parent} {expected}");
+        }
+
+        let before = fs::read(fixture.path(file))?;
+        let nested = [json!("true"), json!("false"), json!(1)]
+            .map(|value| (parent, json!({ name: value }).to_string()));
+        for (key, raw) in ["0", "1", "no", "off", "TRUE", " true", ""]
+            .map(|raw| (key.as_str(), raw.to_owned()))
+            .into_iter()
+            .chain(nested)
+        {
+            let error = store
+                .set(namespace, key, &raw)
+                .expect_err("only a boolean is accepted");
+            assert_eq!(error.code(), ErrorCode::InvalidField, "{key} {raw}");
+            assert_eq!(fs::read(fixture.path(file))?, before, "{key} {raw}");
+        }
+        if bound.is_some() {
+            for (value, expected) in [("true", true), ("false", false), ("0", false), ("1", false)]
+            {
+                assert_eq!(resolved(Some(value))?, Some(json!(expected)), "{value}");
+            }
+        }
+
+        for value in ["'true'", "'false'", "1"] {
+            fixture.yaml(file, &format!("{parent}:\n  {name}: {value}\n"))?;
+            assert_eq!(resolved(None)?, Some(json!(false)), "{key} {value}");
+            store.set(namespace, sibling.0, sibling.1)?;
+            assert!(stored(false)?, "{key} {value}");
+        }
     }
     Ok(())
 }
