@@ -1554,6 +1554,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ix-discovery"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "ix-marketplace",
+ "ix-trace-rs",
+ "rustix",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "ureq",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "ix-marketplace"
 version = "0.1.0"
 dependencies = [
