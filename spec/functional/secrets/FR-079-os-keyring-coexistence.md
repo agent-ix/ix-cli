@@ -1,0 +1,32 @@
+---
+id: FR-079
+title: "Use existing OS keyring entries"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/secrets/FR-078"
+    type: requires
+  - target: "ix://agent-ix/ix-cli-kit/FR-014"
+    type: requires
+---
+
+## Description
+
+The Rust keyring provider shall operate on the npm entrypoint's existing `ix-cli` service and `<plugin>.<secret>` account for each legacy credential.
+
+## Behavior
+
+- The provider shall reuse the kit credential types and platform adapter where it addresses the same OS item. Where the kit's native target or attributes differ from the pinned npm binding, the provider shall supply an adapter for the legacy identity through the kit's credential interface. This includes verifying the Windows Credential Manager target, macOS Keychain service and account, and Linux Secret Service collection and item attributes.
+- When a keyring is first needed, the capability probe shall assess the selected credential store independently of whether the requested entry exists. Probe state belongs to the invocation. The probe shall perform zero credential writes. Each operation shall preserve typed absent, locked or denied, unavailable and backend-failed outcomes.
+- `status` shall return presence metadata. `delete` shall distinguish removed from already absent. When the operator unlocks a pinned keyring after a failure, a new invocation shall address the same entry directly. The provider shall require zero credential copies or re-entry to resume.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-079-AC-1 | On Linux Secret Service, macOS Keychain and Windows Credential Manager, a provisioned test store accepts a synthetic item from the pinned npm binding. Rust reads and updates that same item, npm observes the update, and deletion through each implementation is observed by the other. A second item retains its original value. | Test |
+| FR-079-AC-2 | A locked or unavailable isolated keyring returns the matching code, including after a successful probe followed by failure. The fixture shows no alternate entry, stored-value overwrite or backend switch. After unlock, a new invocation reads the original synthetic value. | Test |
+| FR-079-AC-3 | A functioning store with a missing key reports absent and already absent for status and deletion respectively. An unsupported target produces the unavailable error. | Test |
+
+## Dependencies
+
+- [Host credential and keyring identity](../../architecture/ADR-001-rust-ix-host.md#configuration-and-credentials)
