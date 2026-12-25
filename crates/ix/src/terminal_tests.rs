@@ -21,7 +21,7 @@ use ix_ui::{
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{Winsize, openpty};
-use nix::sys::termios::tcgetattr;
+use nix::sys::termios::{Termios, tcgetattr};
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{BuiltinRoute, InvocationOutput, OptionalRoute, Providers};
@@ -104,9 +104,32 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
             !matches!(mode, "interrupt" | "output-error"),
         );
         assert!(!stdout.contains(&0x1b));
-        assert_eq!(before, tcgetattr(&slave)?);
+        assert_restored_mode(&before, &tcgetattr(&slave)?, mode);
     }
     Ok(())
+}
+
+fn assert_restored_mode(before: &Termios, after: &Termios, mode: &str) {
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(before, after, "{mode}");
+
+    #[cfg(target_os = "macos")]
+    {
+        use nix::sys::termios::{LocalFlags, cfgetispeed, cfgetospeed};
+
+        // Darwin marks pending input for kernel reprocessing during a mode switch.
+        assert_eq!(
+            before.local_flags - LocalFlags::PENDIN,
+            after.local_flags - LocalFlags::PENDIN,
+            "{mode}"
+        );
+        assert_eq!(before.input_flags, after.input_flags, "{mode}");
+        assert_eq!(before.output_flags, after.output_flags, "{mode}");
+        assert_eq!(before.control_flags, after.control_flags, "{mode}");
+        assert_eq!(before.control_chars, after.control_chars, "{mode}");
+        assert_eq!(cfgetispeed(before), cfgetispeed(after), "{mode}");
+        assert_eq!(cfgetospeed(before), cfgetospeed(after), "{mode}");
+    }
 }
 
 #[test]
