@@ -751,7 +751,10 @@ fn prompt_focus_and_mask_preserve_layout_and_redaction() -> io::Result<()> {
         password,
         sentinel.chars().map(Key::Char).chain([Key::Enter]),
     )?;
-    assert!(matches!(answer, PromptAnswer::Text(secret) if secret == sentinel));
+    let PromptAnswer::Masked(secret) = answer else {
+        return Err(io::Error::other("expected protected input"));
+    };
+    assert_eq!(secret.into_string()?, sentinel);
     assert!(!screen.contains(sentinel));
     assert!(screen.ends_with("? Password ••••••••\r\n\x1b[?25h"));
     let (_, cancelled) = drive(password, [Key::Char('x'), Key::Cancel])?;

@@ -243,9 +243,12 @@ fn set(
             kind: PromptKind::Text { masked: true },
         })
         .map_err(|error| prompt_error(error.kind()))?;
-    let PromptAnswer::Text(value) = answer else {
+    let PromptAnswer::Masked(value) = answer else {
         return Err(SecretsError::from(SecretsErrorCode::Interrupted).into());
     };
+    let value = value
+        .into_string()
+        .map_err(|error| prompt_error(error.kind()))?;
     session
         .set(declaration, &SecretValue::new(value), &|| false)
         .map_err(|error| in_store(error, root))?;

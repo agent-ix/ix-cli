@@ -3,17 +3,25 @@
 
 //! Shared confirm, text, masked and choice prompts.
 
+use std::fmt;
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, poll, read};
 use ix_trace_rs::implements;
 use unicode_segmentation::UnicodeSegmentation;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::layout::{hanging, safe};
 use crate::terminal::RawMode;
 use crate::theme::Style;
 use crate::{LiveFrame, Renderer};
+
+const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+#[cfg(test)]
+#[path = "prompt_tests.rs"]
+mod tests;
 
 /// A selectable option. Answers return indices into the caller's slice.
 #[derive(Clone, Copy, Debug)]
@@ -64,7 +72,7 @@ pub struct Prompt<'a> {
 }
 
 /// Normalized input events, also useful with injected terminal input.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Key {
     /// Enter or Return.
     Enter,
@@ -80,6 +88,19 @@ pub enum Key {
     Char(char),
 }
 
+impl fmt::Debug for Key {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Enter => "Enter",
+            Self::Cancel => "Cancel",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Backspace => "Backspace",
+            Self::Char(_) => "Char([redacted])",
+        })
+    }
+}
+
 /// A submitted, declined, or cancelled interaction.
 #[derive(Eq, PartialEq)]
 pub enum PromptAnswer {
@@ -89,16 +110,105 @@ pub enum PromptAnswer {
     Declined,
     /// The user cancelled, or interactive input is unavailable.
     Cancelled,
-    /// Submitted text, which may contain a secret.
+    /// Submitted unmasked text.
     Text(String),
+    /// Submitted masked text, cleared on drop unless ownership is transferred.
+    Masked(MaskedInput),
     /// Submitted choice index.
     Choice(usize),
     /// Submitted choice indices, in option order.
     Choices(Vec<usize>),
 }
 
+/// A bounded masked terminal input allocation.
+#[derive(Default, Eq, PartialEq)]
+pub struct MaskedInput {
+    bytes: Zeroizing<Vec<u8>>,
+    used: usize,
+}
+
+impl MaskedInput {
+    fn new() -> Self {
+        Self {
+            bytes: Zeroizing::new(vec![0; MAX_TEXT_BYTES]),
+            used: 0,
+        }
+    }
+
+    /// Transfers the allocation to the consumer's secret-value owner.
+    ///
+    /// # Errors
+    /// Returns a content-free error if the validated input cannot be decoded.
+    pub fn into_string(mut self) -> io::Result<String> {
+        self.bytes.truncate(self.used);
+        String::from_utf8(std::mem::take(&mut *self.bytes)).map_err(|error| {
+            error.into_bytes().zeroize();
+            io::ErrorKind::InvalidData.into()
+        })
+    }
+
+    fn as_str(&self) -> &str {
+        // The initialized prefix is extended only by encode_utf8.
+        self.bytes
+            .get(..self.used)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    #[implements("FR-082-AC-5")]
+    fn erase_from(&mut self, start: usize) {
+        if let Some(deleted) = self.bytes.get_mut(start..self.used) {
+            deleted.zeroize();
+            self.used = start;
+        }
+    }
+
+    fn push(&mut self, value: char) {
+        let end = self.used + value.len_utf8();
+        if let Some(bytes) = self.bytes.get_mut(self.used..end) {
+            value.encode_utf8(bytes);
+            self.used = end;
+        }
+    }
+}
+
+enum TextInput {
+    Plain(String),
+    Masked(MaskedInput),
+}
+
+impl TextInput {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Plain(text) => text,
+            Self::Masked(text) => text.as_str(),
+        }
+    }
+
+    fn answer(&mut self) -> PromptAnswer {
+        match self {
+            Self::Plain(text) => PromptAnswer::Text(std::mem::take(text)),
+            Self::Masked(text) => PromptAnswer::Masked(std::mem::take(text)),
+        }
+    }
+
+    fn erase_from(&mut self, start: usize) {
+        match self {
+            Self::Plain(text) => text.truncate(start),
+            Self::Masked(text) => text.erase_from(start),
+        }
+    }
+
+    fn push(&mut self, value: char) {
+        match self {
+            Self::Plain(text) => text.push(value),
+            Self::Masked(text) => text.push(value),
+        }
+    }
+}
+
 struct PromptState {
-    text: String,
+    text: TextInput,
     focused: usize,
     selected: Vec<bool>,
     error: Option<&'static str>,
@@ -114,7 +224,7 @@ impl Renderer {
     ///
     /// Returns an error from the writer or supplied key reader.
     #[implements("FR-048-AC-8")]
-    #[implements("FR-048-AC-10")]
+    #[implements("FR-048-AC-10", "FR-082-AC-5")]
     pub fn prompt(
         self,
         writer: &mut impl Write,
@@ -161,6 +271,9 @@ impl Renderer {
         let mut mode = RawMode::enter()?;
         let answer = self.prompt(writer, input_terminal, prompt, terminal_key);
         let restored = mode.restore();
+        if !io::stdin().is_terminal() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         answer.and_then(|answer| restored.map(|()| answer))
     }
 
@@ -201,9 +314,9 @@ impl Renderer {
             }
             PromptKind::Text { masked } => {
                 let entered = if masked {
-                    "•".repeat(state.text.graphemes(true).count())
+                    "•".repeat(state.text.as_str().graphemes(true).count())
                 } else {
-                    safe(&state.text).into_owned()
+                    safe(state.text.as_str()).into_owned()
                 };
                 hanging(&mut out, self.width(), &input, 3, &entered, str::to_owned);
             }
@@ -285,7 +398,11 @@ impl PromptState {
         Self {
             focused,
             selected,
-            text: String::new(),
+            text: if matches!(kind, PromptKind::Text { masked: true }) {
+                TextInput::Masked(MaskedInput::new())
+            } else {
+                TextInput::Plain(String::new())
+            },
             error: None,
         }
     }
@@ -318,18 +435,16 @@ impl PromptState {
 
     fn text_key(&mut self, key: Key) -> Option<PromptAnswer> {
         match key {
-            Key::Enter if self.error.is_none() => {
-                Some(PromptAnswer::Text(std::mem::take(&mut self.text)))
-            }
+            Key::Enter if self.error.is_none() => Some(self.text.answer()),
             Key::Backspace => {
-                if let Some((start, _)) = self.text.grapheme_indices(true).next_back() {
-                    self.text.truncate(start);
+                if let Some((start, _)) = self.text.as_str().grapheme_indices(true).next_back() {
+                    self.text.erase_from(start);
                     self.error = None;
                 }
                 None
             }
             Key::Char(ch) if !ch.is_control() => {
-                if self.text.len() + ch.len_utf8() <= 16_384 {
+                if self.text.as_str().len() + ch.len_utf8() <= MAX_TEXT_BYTES {
                     self.text.push(ch);
                 } else {
                     self.error = Some("Input is too long.");
@@ -405,7 +520,7 @@ fn frozen(kind: PromptKind<'_>, answer: &PromptAnswer) -> String {
         (_, PromptAnswer::Confirmed) => "Yes".to_owned(),
         (_, PromptAnswer::Declined) => "No".to_owned(),
         (_, PromptAnswer::Cancelled) => "«cancelled»".to_owned(),
-        (PromptKind::Text { masked: true }, PromptAnswer::Text(_)) => "••••••••".to_owned(),
+        (_, PromptAnswer::Masked(_)) => "••••••••".to_owned(),
         (_, PromptAnswer::Text(text)) if text.is_empty() => "«empty»".to_owned(),
         (_, PromptAnswer::Text(text)) => safe(text).into_owned(),
         (PromptKind::Select { choices, .. }, PromptAnswer::Choice(index)) => choices

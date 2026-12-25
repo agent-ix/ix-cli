@@ -310,7 +310,12 @@ impl Providers for ProgressFixture<'_> {
             .prompt(prompt, latest)
             .map_err(HostError::OutputWrite)?;
         match (mode, answer) {
-            ("submit", PromptAnswer::Text(value)) if value == "private-fixture" => {}
+            ("submit", PromptAnswer::Masked(value)) => {
+                assert_eq!(
+                    value.into_string().map_err(HostError::OutputWrite)?,
+                    "private-fixture"
+                );
+            }
             ("cancel" | "interrupt" | "pipe" | "machine", PromptAnswer::Cancelled) => {}
             _ => return Err(HostError::InvalidInvocation("Unexpected prompt answer.")),
         }

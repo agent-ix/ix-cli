@@ -339,7 +339,9 @@ fn masked_set_keeps_input_off_the_terminal_and_rejects_invalid_mutations() -> io
         assert!(!fixture.root.join(ISOLATED).exists());
     }
     let lost = prompt(&mut fixture.isolated(&set), None)?;
-    assert!(!lost.status.success());
+    assert_eq!(lost.status.code(), Some(i32::from(Outcome::Refused.code())));
+    assert_eq!(lost.terminal.matches("secret_interrupted").count(), 1);
+    assert!(lost.terminal.contains("\x1b[?25h"));
     assert_eq!(lost.stdout, b"");
     assert!(!fixture.root.join(ISOLATED).exists());
     let captured = prompt(
@@ -521,13 +523,11 @@ fn prompt(command: &mut Command, input: Option<&[u8]>) -> io::Result<Capture> {
         }
         read_available(&mut master, &mut transcript, deadline)?;
     };
-    if input.is_some() {
-        assert_eq!(
-            before,
-            tcgetattr(&slave)?,
-            "the native prompt restores terminal mode"
-        );
-    }
+    assert_eq!(
+        before,
+        tcgetattr(&slave)?,
+        "the diagnostic terminal exits in its original mode"
+    );
     drop(slave);
     command.stdin(Stdio::null()).stderr(Stdio::null());
     match master.read_to_end(&mut transcript) {
