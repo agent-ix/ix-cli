@@ -16,17 +16,18 @@ When explicit exposure is admitted, the controller SHALL mutate only the selecte
 
 ## Behavior
 
-An umbrella exposes its declared entry subchart through `<entry>.ix-service.ingress`, and a service through `ix-service.ingress`. Missing or unsupported chart metadata refuses the operation. Resolve the exact installed version and current values from the existing deployment provider. Reuse them to build a minimal overlay. Preserve LAN-facing settings, unrelated hosts, sibling values and other owners' tunnel settings. A caller-supplied host must be a validated fully qualified name and within admitted routing authority. Store its owned contribution explicitly so removal can identify the same host. Require evidence in the admitted fixture/provider that the rendered route reaches the intended entry without exposing opted-out sibling services.
+An umbrella exposes its declared entry subchart through `<entry>.ix-service.ingress`, and a service through `ix-service.ingress`. Missing or unsupported chart metadata refuses the operation. Resolve the exact installed version and current values from the existing deployment provider. Reuse them to build a minimal overlay. Preserve LAN-facing settings, unrelated hosts, sibling values and other owners' tunnel settings. Resolve every explicit or derived host to a validated fully qualified name and require current `RoutingAdmission` binding the routing profile revision, release key, entry path and exact hostname. Apply this admission at every route mutation, including replacements after a domain change and Helm deployment overlays. A missing, revoked, changed or out-of-scope profile causes zero route writes and preserves existing intent and applied projection. The provider must verify that admitted hosts reach the intended entry and that opted-out siblings stay private.
 
-Persist pending application evidence before calling Helm. Promote to active intent only after Helm and observed routing confirm the owned projection. A denied write or ambiguous Helm outcome cannot authorize automatic new exposure.
+Persist `PendingExposure` before calling Helm. It stores the last verified owned projection, including observed absence for a first exposure, and the exact proposed owned delta with the release, entry and chart facts needed to distinguish them. Keep the last verified projection when the outcome is unresolved. Activate the proposed intent only after Helm and observed routing confirm it. A restart observes and classifies the owned projection as prior, proposed, mixed or unknown and makes zero route writes for pending application. An explicit retry requires current admission and a conclusive prior or proposed observation. It may confirm the already-present proposed projection or publish a newly verified plan based on the observed projection. Mixed or unknown evidence retains the marker and requires conclusive readback before retry.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
 | FR-127-AC-1 | Service and umbrella fixtures produce the exact intended ingress patch. Missing entry metadata and observed host conflicts cause zero Helm writes. | Test |
-| FR-127-AC-2 | Explicit and derived names reach only the selected entry, preserve unrelated values and produce the observed hostname. An unauthorized explicit host is refused. | Test |
-| FR-127-AC-3 | A post-Helm observation or state-write failure leaves pending evidence and no active intent. Restart observes pending work without silently creating a public route. | Test |
+| FR-127-AC-2 | Explicit and derived names reach only the selected entry and preserve unrelated values. An unauthorized name or a changed or unavailable profile causes zero route writes and preserves any active intent. | Test |
+| FR-127-AC-3 | After uncertain Helm outcome or final state publication on first exposure or replacement, restart distinguishes the recorded prior, proposed and mixed or unknown projections with zero route writes and retains the last verified projection. | Test |
+| FR-127-AC-4 | Explicit retry after current admission can confirm an observed proposed projection without a Helm write or plan from the conclusively observed prior projection. Mixed or unknown observations refuse with zero writes and leave pending evidence intact. | Test |
 
 ## Dependencies
 
