@@ -529,3 +529,89 @@ fn reclamation_preserves_staging_and_live_objects() {
     fixture.installer().reclaim().unwrap();
     assert!(!pinned.exists());
 }
+
+#[test]
+#[trace("FR-063-AC-3", "FR-063-AC-8")]
+fn fresh_process_recovers_either_surviving_reference() {
+    for use_predecessor in [true, false] {
+        let fixture = Fixture::new();
+        let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+        let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+        let installer = fixture.installer();
+        let previous = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+        let interruption = add(
+            &installer,
+            fixture.lock(&[&second]),
+            true,
+            &Fault(FailurePoint::ReferenceSync),
+        )
+        .unwrap_err();
+        assert_eq!(interruption.code(), LifecycleCode::PublicationUncertain);
+        let scope = fs::read_dir(
+            fixture
+                .root
+                .join("module-lifecycle")
+                .join("v1")
+                .join("scopes"),
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+        let reference = scope.join("current.json");
+        if use_predecessor {
+            fs::write(
+                &reference,
+                json!({"version": 1, "id": previous.generation}).to_string(),
+            )
+            .unwrap();
+        }
+        let expected = fs::read(&reference).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "repair_child", "--test-threads=1"])
+            .env("IX_INSTALLER_TEST_REPAIR_ROOT", &fixture.root)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert_eq!(fs::read(&reference).unwrap(), expected);
+        assert!(!scope.join("intent.json").exists());
+        assert_eq!(
+            installer.list().unwrap().len(),
+            if use_predecessor { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn repair_child() {
+    let Some(root) = std::env::var_os("IX_INSTALLER_TEST_REPAIR_ROOT") else {
+        return;
+    };
+    let scope = InstallScope::user(std::path::Path::new(&root)).unwrap();
+    let artifacts = ix_marketplace::lifecycle::LocalArtifacts::new(&[]);
+    let trust = fixture::Trust::default();
+    let reservations = std::collections::BTreeSet::new();
+    let installer = ix_marketplace::lifecycle::Installer::new(
+        scope,
+        &artifacts,
+        &trust,
+        Some(&fixture::FixtureAdmission),
+        &reservations,
+        ix_marketplace::lifecycle::ArtifactLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        installer.list().unwrap_err().code(),
+        LifecycleCode::PublicationUncertain
+    );
+    assert_eq!(
+        installer.repair(&Uninterrupted).unwrap().phase,
+        CommitPhase::Repaired
+    );
+    assert_eq!(installer.bindings().unwrap().len(), 1);
+}

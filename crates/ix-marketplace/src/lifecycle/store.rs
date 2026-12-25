@@ -240,7 +240,15 @@ impl Store {
         let snapshot = self.snapshot::<M>(true)?;
         if !self.check_enrollment()? {
             if self.authoritative()?.is_none() {
-                self.write_generation(&snapshot)?;
+                if self
+                    .generation_path(snapshot.id)
+                    .try_exists()
+                    .map_err(|_| storage())?
+                {
+                    self.generation::<M>(snapshot.id)?;
+                } else {
+                    self.write_generation(&snapshot)?;
+                }
                 write(
                     &self.pointer(),
                     &Pointer {
@@ -276,10 +284,6 @@ impl Store {
     fn write_generation<M: Serialize>(&self, snapshot: &Snapshot<M>) -> Result<()> {
         let path = self.generation_path(snapshot.id);
         if path.try_exists().map_err(|_| storage())? {
-            // Interrupted initial enrollment can leave the identical empty generation.
-            if snapshot.id.0 == 0 {
-                return Ok(());
-            }
             return Err(invalid());
         }
         write(&path, snapshot)
@@ -445,22 +449,39 @@ impl Store {
 
     fn enrolled(&self) -> Result<Vec<Self>> {
         let mut scopes = Vec::new();
-        for entry in
-            fs::read_dir(self.enrollment.parent().ok_or_else(storage)?).map_err(|_| storage())?
-        {
-            let entry = entry.map_err(|_| storage())?;
-            let record: ScopeRecord = read(&entry.path())?.ok_or_else(invalid)?;
+        for path in children(self.enrollment.parent().ok_or_else(storage)?)? {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".tmp"))
+            {
+                continue;
+            }
+            let record: ScopeRecord = read(&path)?.ok_or_else(invalid)?;
             if record.root != self.scope.state_root() {
                 return Err(invalid());
             }
             let scope = InstallScope::from_stored(&record.root, record.project.as_deref())
                 .ok_or_else(invalid)?;
             let store = Self::new_at(self.root.clone(), scope)?;
-            if store.enrollment != entry.path() {
+            if store.enrollment != path {
                 return Err(invalid());
             }
             scopes.push(store);
         }
+        for directory in children(&self.root.join("scopes"))? {
+            if scopes.iter().any(|store| store.directory == directory) {
+                continue;
+            }
+            let intent = directory.join("intent.json");
+            let pointer: Option<Pointer> = read(&directory.join("current.json"))?;
+            if intent.try_exists().map_err(|_| storage())?
+                || pointer.is_some_and(|pointer| pointer.version != FORMAT || pointer.id.0 != 0)
+            {
+                return Err(invalid());
+            }
+        }
+        scopes.sort_unstable_by(|left, right| left.directory.cmp(&right.directory));
         Ok(scopes)
     }
 
@@ -510,7 +531,12 @@ impl Store {
             return Ok(());
         }
         let mut reachable = std::collections::BTreeSet::new();
-        for store in self.enrolled()? {
+        let scopes = self.enrolled()?;
+        let writers = scopes
+            .iter()
+            .map(Self::writer)
+            .collect::<Result<Vec<_>>>()?;
+        for store in scopes {
             let gate = store.read_guard()?;
             let snapshot: Snapshot<M> = store.snapshot(gate.is_some())?;
             validate(&snapshot, store.scope())?;
@@ -534,6 +560,7 @@ impl Store {
                 remove_tree(&path)?;
             }
         }
+        drop(writers);
         Ok(())
     }
 
@@ -617,7 +644,13 @@ fn ensure_dir(directory: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let parent = directory.parent().ok_or_else(storage)?;
             ensure_dir(parent)?;
-            match fs::create_dir(directory) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(directory) {
                 Ok(()) => sync_dir(parent),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ensure_dir(directory),
                 Err(_) => Err(storage()),
