@@ -1,3 +1,5 @@
+# The module executable is an example, because `cargo install` from this repository
+# must find only the `ix` package (FR-140).
 [package]
 name = "ix-flow-adapter"
 version = "0.1.0"

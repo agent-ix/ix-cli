@@ -35,6 +35,10 @@ The base distribution contains neither module and never installs one
 implicitly. While an assigned root has no active module, its invocation
 returns `provider_unavailable` with the install command as the remedy.
 
+The module executables shall be Cargo example targets, because
+[FR-140](../host/FR-140-update-through-owner.md) allows executable targets
+in the `ix` package only.
+
 The host shall add these inherited variables to the child environment of an
 `agent-ix/auth` route, in addition to the allowlist of
 [FR-049](../host/FR-049-host-dispatch-lifecycle.md):

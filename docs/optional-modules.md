@@ -54,10 +54,10 @@ reserves for an unknown command and reports as 4.
 Put the manifest and the built executables in one directory:
 
 ```sh
-cargo build --release -p ix-auth
+cargo build --release -p ix-auth --examples
 mkdir -p build/auth/bin
 cp crates/ix-auth/module/*.toml build/auth/
-cp target/release/ix-auth-{login,logout,whoami} build/auth/bin/
+cp target/release/examples/ix-auth-{login,logout,whoami} build/auth/bin/
 ix module validate build/auth
 ix module test build/auth
 ix module package build/auth --output-dir build/catalog

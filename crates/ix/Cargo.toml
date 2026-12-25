@@ -66,20 +66,20 @@ name = "host-element-tools"
 path = "../ix-elements/tests/support/tools.rs"
 
 [[example]]
-name = "ix-auth-login"
-path = "../ix-auth/src/bin/login.rs"
+name = "packaged-ix-auth-login"
+path = "../ix-auth/examples/ix-auth-login.rs"
 
 [[example]]
-name = "ix-auth-logout"
-path = "../ix-auth/src/bin/logout.rs"
+name = "packaged-ix-auth-logout"
+path = "../ix-auth/examples/ix-auth-logout.rs"
 
 [[example]]
-name = "ix-auth-whoami"
-path = "../ix-auth/src/bin/whoami.rs"
+name = "packaged-ix-auth-whoami"
+path = "../ix-auth/examples/ix-auth-whoami.rs"
 
 [[example]]
-name = "ix-flow-adapter"
-path = "../ix-flow-adapter/src/main.rs"
+name = "packaged-ix-flow-adapter"
+path = "../ix-flow-adapter/examples/ix-flow-adapter.rs"
 
 [lints]
 workspace = true

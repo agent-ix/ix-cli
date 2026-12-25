@@ -1,3 +1,5 @@
+# The module executables are examples, because `cargo install` from this repository
+# must find only the `ix` package (FR-140).
 [package]
 name = "ix-auth"
 version = "0.1.0"
@@ -27,18 +29,6 @@ zeroize = "1.8.2"
 [dev-dependencies]
 ix-module.workspace = true
 tempfile = "3.27.0"
-
-[[bin]]
-name = "ix-auth-login"
-path = "src/bin/login.rs"
-
-[[bin]]
-name = "ix-auth-logout"
-path = "src/bin/logout.rs"
-
-[[bin]]
-name = "ix-auth-whoami"
-path = "src/bin/whoami.rs"
 
 [lints]
 workspace = true

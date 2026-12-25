@@ -117,7 +117,7 @@ impl Site {
             let stripped = Command::new("strip")
                 .arg("-o")
                 .arg(module.join("bin").join(name))
-                .arg(example(name))
+                .arg(example(&format!("packaged-{name}")))
                 .status();
             assert!(stripped.unwrap().success());
         }
