@@ -272,7 +272,7 @@ mod tests {
         let file = tempfile::tempfile()?;
         let mut metadata = fs::fstat(&file)?;
         assert_eq!(verify_file(&metadata, false), Ok(()));
-        metadata.st_uid = if geteuid().as_raw() == 0 { 1 } else { 0 };
+        metadata.st_uid = u32::from(geteuid().as_raw() == 0);
         assert_eq!(verify_file(&metadata, false), Err(Errno::ACCESS));
         Ok(())
     }

@@ -56,14 +56,14 @@ impl Authority {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 type InjectedExporter =
     std::sync::Arc<dyn Fn(Window) -> Result<Box<dyn Exporter>, ExportError> + Send + Sync>;
 
 #[derive(Clone)]
 enum Factory {
     Local,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     Injected(InjectedExporter),
 }
 
@@ -75,7 +75,7 @@ impl Factory {
     ) -> Result<Box<dyn Exporter>, ExportError> {
         match self {
             Self::Local => local::exporter(root, window),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             Self::Injected(create) => create(window),
         }
     }

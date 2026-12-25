@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::rc::Rc;
 
 use dbus::MethodErr;
@@ -21,6 +21,18 @@ const DETAIL: &str = "synthetic-dbus-detail-never-export";
 const DRIVER: &str = "telemetry::tests::credential_fault::credential_driver";
 
 struct SessionBus(Child);
+
+struct CredentialRecording(Arc<Mutex<Vec<(Value, String)>>>, Result<(), ExportError>);
+
+impl Exporter for CredentialRecording {
+    fn export(&self, event: &OperationEvent) -> Result<(), ExportError> {
+        self.0.lock().expect("record lock").push((
+            serde_json::to_value(event).expect("event JSON"),
+            format!("{event:?}"),
+        ));
+        self.1
+    }
+}
 
 impl Drop for SessionBus {
     fn drop(&mut self) {
@@ -50,6 +62,24 @@ fn new_bus() -> Result<(SessionBus, String, LocalConnection), Box<dyn std::error
     Ok((bus, address, service))
 }
 
+fn serve_until_exit(
+    mut child: Child,
+    service: &LocalConnection,
+) -> Result<ExitStatus, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = child.try_wait()? {
+            return Ok(exit);
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            let _ = child.wait()?;
+            return Err(io::Error::other("native credential fixture did not complete").into());
+        }
+        service.process(Duration::from_millis(10))?;
+    }
+}
+
 #[test]
 #[ignore = "subprocess fixture using the real native keyring adapter"]
 fn credential_driver() {
@@ -67,7 +97,7 @@ fn credential_driver() {
             } else {
                 Ok(())
             };
-            Ok(Box::new(Record(recorded.clone(), status)))
+            Ok(Box::new(CredentialRecording(recorded.clone(), status)))
         }))
     };
     let args = [
@@ -91,7 +121,7 @@ fn credential_driver() {
             factory,
         },
     );
-    let event_debug = format!("{:?}", events.lock().expect("observations"));
+    let observations = events.lock().expect("observations");
     let status = Outcome::ALL
         .iter()
         .find(|value| ExitCode::from(**value) == exit)
@@ -101,8 +131,8 @@ fn credential_driver() {
         "status": status,
         "stdout": String::from_utf8(stdout).expect("command UTF-8"),
         "stderr": String::from_utf8(stderr).expect("diagnostic UTF-8"),
-        "events": events.lock().expect("observations").as_slice(),
-        "event_debug": event_debug,
+        "events": observations.iter().map(|(wire, _)| wire).collect::<Vec<_>>(),
+        "event_debug": observations.iter().map(|(_, debug)| debug).collect::<Vec<_>>(),
     });
     fs::write(capture, serde_json::to_vec(&report).expect("fixture JSON"))
         .expect("write fixture capture");
@@ -149,7 +179,7 @@ fn native_credential_failure_redacts_before_reporting_and_export()
             revoke.set(mode == "revoked");
             seed(&consent, if mode == "disabled" { NO } else { YES })?;
             calls.set(0);
-            let mut child = Command::new(std::env::current_exe()?)
+            let child = Command::new(std::env::current_exe()?)
                 .env_clear()
                 .env("DBUS_SESSION_BUS_ADDRESS", &address)
                 .env("IX_SECRETS_BACKEND", "keyring")
@@ -161,20 +191,7 @@ fn native_credential_failure_redacts_before_reporting_and_export()
                 .args(["--ignored", "--exact", DRIVER, "--nocapture"])
                 .stdout(Stdio::null())
                 .spawn()?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let exit = loop {
-                if let Some(exit) = child.try_wait()? {
-                    break exit;
-                }
-                if Instant::now() >= deadline {
-                    child.kill()?;
-                    let _ = child.wait()?;
-                    return Err(
-                        io::Error::other("native credential fixture did not complete").into(),
-                    );
-                }
-                service.process(Duration::from_millis(10))?;
-            };
+            let exit = serve_until_exit(child, &service)?;
             assert_eq!(calls.get(), 1, "{format} {mode}");
             assert_eq!(exit.code(), Some(i32::from(Outcome::Refused.code())));
             let report = fs::read_to_string(&capture)?;
@@ -189,7 +206,7 @@ fn native_credential_failure_redacts_before_reporting_and_export()
                 .get("stderr")
                 .and_then(Value::as_str)
                 .expect("captured stderr");
-            assert!(stdout.is_empty());
+            assert_eq!(stdout, "");
             assert!(stderr.contains("keyring is unavailable"), "{stderr}");
             if format == "json" {
                 assert!(stderr.contains("secret_keyring_unavailable"));
@@ -207,7 +224,7 @@ fn native_credential_failure_redacts_before_reporting_and_export()
                 assert_eq!(events.len(), 1);
                 assert_failure_event(events.first().expect("one typed event"));
             } else {
-                assert!(events.is_empty());
+                assert_eq!(events.as_slice(), []);
             }
             if mode == "local" {
                 let event = fs::read_to_string(&local)?;
