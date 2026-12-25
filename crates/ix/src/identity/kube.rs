@@ -16,6 +16,7 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::principal::{self, OPERATOR, Principals};
 use super::{Code, Failure, Report, required, text};
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -25,11 +26,64 @@ pub(super) const SYSTEM: &str = "system";
 pub(super) struct Client<'a, E> {
     executor: &'a E,
     context: &'a Context,
+    principals: &'a dyn Principals,
 }
 
 impl<'a, E: Executor> Client<'a, E> {
-    pub(super) const fn new(executor: &'a E, context: &'a Context) -> Self {
-        Self { executor, context }
+    pub(super) fn new(executor: &'a E, context: &'a Context) -> Self {
+        Self::with_principals(executor, context, context)
+    }
+
+    pub(super) const fn with_principals(
+        executor: &'a E,
+        context: &'a Context,
+        principals: &'a dyn Principals,
+    ) -> Self {
+        Self {
+            executor,
+            context,
+            principals,
+        }
+    }
+
+    pub(super) const fn executor(&self) -> &'a E {
+        self.executor
+    }
+
+    pub(super) const fn context(&self) -> &'a Context {
+        self.context
+    }
+
+    pub(super) const fn principals(&self) -> &'a dyn Principals {
+        self.principals
+    }
+
+    /// Refuse an elevated route when the selected principal is the operator.
+    pub(super) fn require_elevated(&self) -> Result<(), Failure> {
+        principal::require_elevated(self.principals.selected()?.as_ref())
+    }
+
+    /// Every namespace of the cluster, as the selected principal lists them.
+    fn namespaces(&self) -> Result<Vec<String>, Failure> {
+        #[derive(Deserialize)]
+        struct List {
+            items: Vec<Item>,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            metadata: Name,
+        }
+        #[derive(Deserialize)]
+        struct Name {
+            name: String,
+        }
+        let bytes = self.call(&["get", "namespaces", "-o", "json"], &[], DEADLINE)?;
+        let list: List = serde_json::from_slice(&bytes).map_err(|_| Failure::protocol())?;
+        Ok(list
+            .items
+            .into_iter()
+            .map(|item| item.metadata.name)
+            .collect())
     }
 
     pub(super) fn call(
@@ -133,9 +187,16 @@ impl<'a, E: Executor> Client<'a, E> {
 
     fn verify(&self, token: SecretValue) -> Result<VerifiedOperatorToken, Failure> {
         self.executor.check_cancelled().map_err(Failure::from)?;
-        self.context
-            .verify_operator(token.expose_secret(), DEADLINE)
-            .map_err(Failure::from)?;
+        let candidate = self.principals.bearer(token.expose_secret())?;
+        if principal::subject(candidate.as_ref())? != OPERATOR {
+            return Err(Failure::new(
+                Code::Denied,
+                "The candidate credential is not the operator principal.",
+            ));
+        }
+        let namespaces = self.namespaces()?;
+        self.executor.check_cancelled().map_err(Failure::from)?;
+        principal::verify_profile(candidate.as_ref(), &namespaces)?;
         self.executor.check_cancelled().map_err(Failure::from)?;
         Ok(VerifiedOperatorToken(token))
     }
@@ -276,8 +337,15 @@ impl Issue {
         })
     }
 
-    #[implements("FR-102-AC-1", "FR-102-AC-2", "FR-102-AC-3", "FR-102-AC-4")]
+    #[implements(
+        "FR-102-AC-1",
+        "FR-102-AC-2",
+        "FR-102-AC-3",
+        "FR-102-AC-4",
+        "FR-150-AC-6"
+    )]
     pub(super) fn issue(self, client: &Client<'_, impl Executor>) -> Result<Report, Failure> {
+        client.require_elevated()?;
         let parent = self
             .path
             .parent()
@@ -520,3 +588,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "kube_profile_tests.rs"]
+mod profile_tests;
