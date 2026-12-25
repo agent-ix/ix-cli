@@ -66,6 +66,7 @@ pub(crate) fn run(
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
     let exists = roots.user().try_exists().map_err(|_| inaccessible())?;
+    // Without state there is nothing to list or recover.
     if matches!(path, ["modules"] | ["modules", "repair"]) && !exists {
         return if path.len() == 1 {
             listings(&[], args.get_flag("json"), output.stdout)

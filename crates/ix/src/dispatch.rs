@@ -548,6 +548,8 @@ mod tests {
             ("module validate .", Some(Observed::ModuleAuthoring)),
             ("modules", Some(Observed::ModuleLifecycle)),
             ("modules repair", Some(Observed::ModuleLifecycle)),
+            ("modules pin a/b", Some(Observed::ModuleLifecycle)),
+            ("modules unpin a/b", Some(Observed::ModuleLifecycle)),
             ("install a/b", Some(Observed::ModuleLifecycle)),
             ("install a/b --offline", None),
             ("link .", Some(Observed::ModuleLifecycle)),
