@@ -1,0 +1,19 @@
+{
+  "format": "native-run/1",
+  "request": {
+    "models": [],
+    "program": {
+      "source": {
+        "file": "shared-age.fsl",
+        "authority": "agent-ix",
+        "identity": "ix-cli/secrets/shared-age",
+        "document": "shared-age",
+        "formal_revision": 1
+      }
+    },
+    "call": {
+      "function": "checkAllCases",
+      "arguments": []
+    }
+  }
+}

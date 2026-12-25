@@ -663,7 +663,7 @@ fn a_notice_reads_the_source_once_per_interval() {
     assert_eq!(fixture.lookups(), 3);
 }
 
-#[trace("FR-142-AC-2")]
+#[trace("FR-142-AC-2", "FR-075-AC-6")]
 #[test]
 fn ineligible_commands_and_inactive_policies_make_no_source_call() {
     let fixture = Fixture::new();
@@ -689,14 +689,18 @@ fn ineligible_commands_and_inactive_policies_make_no_source_call() {
         ("CI", "1"),
         ("IX_UPDATE_CHECK", "false"),
         ("IX_UPDATE_CHECK", "0"),
+        ("IX_UPDATE_CHECK", "1"),
     ] {
         quiet(ELIGIBLE, &[env]);
     }
     assert!(fixture.ix(ELIGIBLE).status.success());
     assert_eq!(fixture.lookups(), 0, "piped stderr");
 
-    fixture.write("config/ix/config.yaml", "updateCheck:\n  enabled: false\n");
+    let disabled = fixture.ix(&["config", "set", "updateCheck.enabled", "false"]);
+    assert!(disabled.status.success(), "{disabled:?}");
     quiet(ELIGIBLE, &[]);
+    fixture.write("config/ix/config.yaml", "unknown: true\n");
+    quiet(ELIGIBLE, &[("IX_UPDATE_CHECK", "false")]);
     fs::remove_file(fixture.path("config/ix/config.yaml")).unwrap();
     for (selector, revision) in [("?rev=abc", INSTALLED), ("", OTHER)] {
         fixture.receipt("cargo", selector, revision);

@@ -46,9 +46,10 @@ Scripts, CI and `--offline` commands get no check and no notice.
 | `updateCheck.intervalHours` | `24` | Hours between checks |
 | `autoInstall` in `config.d/update.yaml` | `false` | Install a newer commit after a fresh check |
 
-`IX_UPDATE_CHECK=false` disables checks. `IX_UPDATE_AUTO_INSTALL=true` enables
-installation. A project file or another configuration root cannot enable
-installation.
+`updateCheck.enabled` accepts only `true` or `false`. `IX_UPDATE_CHECK=false`
+disables checks, as does any other value except `true`.
+`IX_UPDATE_AUTO_INSTALL=true` enables installation. A project file or another
+configuration root cannot enable installation.
 
 ## Doctor
 

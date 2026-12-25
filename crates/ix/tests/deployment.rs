@@ -330,6 +330,35 @@ fn settings(call: &str) -> BTreeMap<&str, &str> {
 }
 
 #[test]
+#[trace("FR-075-AC-6", "FR-108-AC-3")]
+fn external_routing_follows_the_boolean_that_was_set() -> Test {
+    let host = Host::new()?;
+    let set = |key: &str, value: &str| {
+        host.command(env!("CARGO_BIN_EXE_ix"))
+            .args(["config", "set", "local", key, value])
+            .output()
+    };
+    succeeded(&set("domain.external", "public.invalid")?)?;
+    for (value, expected) in [("true", Some("true")), ("false", None)] {
+        succeeded(&set("domain.enableExternal", value)?)?;
+        host.write("calls", "")?;
+        succeeded(&host.up(&["demo", "--from-source", "--offline", "--diff"])?)?;
+        let calls = host.calls()?;
+        let values = calls
+            .lines()
+            .find(|call| call.starts_with("helm template demo "))
+            .map(settings)
+            .ok_or("the chart was not rendered")?;
+        assert_eq!(values.get("global.enableExternalHost").copied(), expected);
+        assert_eq!(
+            values.get("global.externalBaseDomain").copied(),
+            expected.map(|_| "public.invalid")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-108-AC-3")]
 fn source_settings_hold_only_the_ingress_mount_tag_and_audience_keys() -> Test {
     let host = Host::new()?;
