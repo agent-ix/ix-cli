@@ -89,12 +89,12 @@ pub struct SearchReport {
     pub failures: Vec<SearchFailure>,
 }
 
-/// An advertised server contribution for one exact module release.
+/// An advertised named contribution for one exact module release.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ServerOffer {
+pub struct ContributionOffer {
     /// Registered catalog source ID.
     pub source: CatalogSourceId,
-    /// Qualified module and named server.
+    /// Qualified module and named contribution.
     pub contribution: ContributionRef,
     /// Full version as advertised by the index.
     pub version: Version,
@@ -104,19 +104,26 @@ pub struct ServerOffer {
     pub age_seconds: u64,
 }
 
-/// Named server offers and any source-specific discovery failures.
+/// Named offers of one contribution kind and any source-specific discovery failures.
 #[derive(Debug)]
-pub struct ServerSearchReport {
-    offers: Vec<ServerOffer>,
+pub struct ContributionSearchReport {
+    kind: ContributionKind,
+    offers: Vec<ContributionOffer>,
     failures: Vec<SearchFailure>,
     source: Option<CatalogSourceId>,
     has_query: bool,
 }
 
-impl ServerSearchReport {
+impl ContributionSearchReport {
+    /// Returns the contribution kind that was searched.
+    #[must_use]
+    pub const fn kind(&self) -> ContributionKind {
+        self.kind
+    }
+
     /// Returns offers in qualified provider order, newest release first per provider.
     #[must_use]
-    pub fn offers(&self) -> &[ServerOffer] {
+    pub fn offers(&self) -> &[ContributionOffer] {
         &self.offers
     }
 
@@ -259,7 +266,31 @@ impl<F: CatalogFetcher> Marketplace<F> {
     pub fn search_servers(
         &self,
         request: SearchRequest<'_>,
-    ) -> Result<ServerSearchReport, CatalogError> {
+    ) -> Result<ContributionSearchReport, CatalogError> {
+        self.search_offers(ContributionKind::Server, request)
+    }
+
+    /// Lists named element offers without reading any artifact or activation state.
+    ///
+    /// The optional query matches the element name or its qualified module.
+    ///
+    /// # Errors
+    /// Returns an unknown-source diagnostic for an unregistered source. Source-specific
+    /// cache and fetch failures are reported with the offers.
+    #[implements("FR-145-AC-4", "FR-145-AC-5")]
+    pub fn search_elements(
+        &self,
+        request: SearchRequest<'_>,
+    ) -> Result<ContributionSearchReport, CatalogError> {
+        self.search_offers(ContributionKind::Element, request)
+    }
+
+    /// Lists the named offers of one contribution kind.
+    fn search_offers(
+        &self,
+        kind: ContributionKind,
+        request: SearchRequest<'_>,
+    ) -> Result<ContributionSearchReport, CatalogError> {
         let mut offers = Vec::new();
         let query = request.query.map(str::to_ascii_lowercase);
         let failures = self.visit_sources(request, |source, snapshot, origin| {
@@ -273,7 +304,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
                     name: entry.name().clone(),
                 };
                 for declaration in &release.contributions {
-                    if declaration.key.kind != ContributionKind::Server
+                    if declaration.key.kind != kind
                         || query.as_ref().is_some_and(|query| {
                             !declaration.key.name.as_str().contains(query)
                                 && !module.to_string().contains(query)
@@ -281,7 +312,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
                     {
                         continue;
                     }
-                    offers.push(ServerOffer {
+                    offers.push(ContributionOffer {
                         source: source.id().clone(),
                         contribution: ContributionRef {
                             module: module.clone(),
@@ -299,7 +330,8 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 .cmp(&(&right.source, &right.contribution))
                 .then_with(|| newest_first(&left.version, &right.version))
         });
-        Ok(ServerSearchReport {
+        Ok(ContributionSearchReport {
+            kind,
             offers,
             failures,
             source: request.source.cloned(),

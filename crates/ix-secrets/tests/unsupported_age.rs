@@ -16,7 +16,7 @@ use ix_secrets::{
 use ix_trace_rs::trace;
 
 #[test]
-#[trace("FR-080-AC-6")]
+#[trace("FR-080-AC-9")]
 fn age_operations_refuse_unverified_platforms_before_creating_state()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir()?;

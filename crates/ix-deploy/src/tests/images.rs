@@ -14,8 +14,8 @@ use ix_discovery::{
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogError, CatalogSourceId, ContributionKey,
-    ContributionKind, ContributionName, ContributionRef, InstallScope, MetadataOrigin, ModuleId,
-    ModuleName, PublisherId, ServerOffer, TargetPlatform,
+    ContributionKind, ContributionName, ContributionOffer, ContributionRef, InstallScope,
+    MetadataOrigin, ModuleId, ModuleName, PublisherId, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use tempfile::TempDir;
@@ -520,7 +520,7 @@ impl ActivatedServerProvider for Activation {
     fn active_server(
         &self,
         scope: &InstallScope,
-        offer: &ServerOffer,
+        offer: &ContributionOffer,
     ) -> Result<ActiveServer<Lease>, DiscoveryError> {
         Ok(ActiveServer {
             scope: scope.clone(),
@@ -550,7 +550,7 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
             name: ContributionName::try_new("server")?,
         },
     };
-    let offer = ServerOffer {
+    let offer = ContributionOffer {
         source: CatalogSourceId::try_new("primary")?,
         contribution: contribution.clone(),
         version: "1.2.3".parse()?,

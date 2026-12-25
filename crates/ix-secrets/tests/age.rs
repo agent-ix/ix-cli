@@ -20,10 +20,52 @@ use ix_secrets::{
     SecretValue, SecretsErrorCode as Code, Session, SystemKeyring,
 };
 use ix_trace_rs::trace;
-use rustix::fs::{self as native_fs, IFlags, XattrFlags};
+use rustix::fs::{self as native_fs, IFlags, Mode, XattrFlags};
 
 const NPM_IDENTITY: &[u8] = include_bytes!("../../../tests/compatibility/age-fixture/secrets.key");
 const NPM_BLOB: &[u8] = include_bytes!("../../../tests/compatibility/age-fixture/core.age");
+/// Written by `AgeFileBackend` of `@agent-ix/ix-cli-core` 0.12.0 from [`NPM_SCALARS`].
+const NPM_SCALAR_BLOB: &[u8] =
+    include_bytes!("../../../tests/compatibility/age-fixture/scalars.age");
+/// JavaScript replaces a lone surrogate with U+FFFD when it encodes the value as UTF-8.
+const NPM_SCALARS: &[(&str, &str)] = &[
+    ("binary", "0b1010"),
+    ("signed-hex", "-0x1f"),
+    ("plus-hex", "+0x1"),
+    ("underscore", "1_000"),
+    ("date", "2024-01-01"),
+    ("line-separator", "\u{2028}starts"),
+    ("paragraph-separator", "\u{2029}p"),
+    ("next-line", "\u{85}n"),
+    ("lone-surrogate", "a\u{fffd}b"),
+    ("leading-mark", "\u{feff}x"),
+    ("embedded-mark", "a\u{feff}b"),
+    ("only-mark", "\u{feff}"),
+    ("block-mark", "one\n\u{feff}two"),
+    ("low-surrogate", "\u{fffd}"),
+    ("surrogate-quote", "\u{fffd}\"\\\u{fffd}: x"),
+    ("literal-escape", "\\ud800"),
+    ("pair", "\u{1f600}x"),
+    ("integer", "9"),
+    ("octal", "0o17"),
+    ("float", "1.5"),
+    ("infinity", ".inf"),
+    ("null-word", "null"),
+    ("tilde", "~"),
+    ("boolean", "true"),
+    ("quote", "\"x\""),
+    ("backslash", "a\\b"),
+    ("lead-tab", "\tb"),
+    ("space", " padded "),
+    ("newline", "one\ntwo\n"),
+    ("newlines", "one\n\ntwo"),
+    ("trail-newlines", "one\n\n"),
+    ("indent-first", "  one\ntwo"),
+    ("crlf", "a\r\nb\n"),
+    ("nul", "a\0b"),
+    ("empty", ""),
+    ("jwt", "eyJhbGciOiJIUzI1NiJ9.e30.abc-_"),
+];
 const ISOLATED: &str = "rust-state/age/legacy";
 
 fn age(root: &Path, isolated: bool) -> Session<SystemKeyring, fn(&str) -> Option<OsString>> {
@@ -201,7 +243,7 @@ fn apply_access_acl(file: &File, owner: u16, mask: u16) {
 
 #[test]
 #[ignore = "requires a disposable TMPDIR on a casefold-enabled Linux filesystem"]
-#[trace("FR-080-AC-6")]
+#[trace("FR-080-AC-8")]
 fn native_casefolded_directory_refuses_before_state_creation() {
     let tmp = private_tempdir();
     let directory = File::open(root(&tmp)).expect("synthetic casefold parent");
@@ -228,10 +270,256 @@ fn native_casefolded_directory_refuses_before_state_creation() {
         Code::AgeAlias
     );
     assert!(
+        fs::read_dir(&path)
+            .expect("untouched fixture")
+            .next()
+            .is_none()
+    );
+
+    fs::create_dir(&scoped).expect("existing root in a casefolded parent");
+    // A new directory inherits folding. Without it, only the parent is ineligible.
+    let child = File::open(&scoped).expect("synthetic root");
+    let inherited = native_fs::ioctl_getflags(&child).expect("inherited flags");
+    native_fs::ioctl_setflags(&child, inherited - IFlags::from_bits_retain(0x4000_0000))
+        .expect("disable casefold on the empty root");
+    protected(&scoped, 0o700);
+    protected(&path, 0o300);
+    let listing = File::open(&path).err().map(|error| error.kind());
+    let refused = session.set(&secret, &token, &|| false);
+    protected(&path, 0o700);
+    assert_eq!(
+        listing,
+        Some(std::io::ErrorKind::PermissionDenied),
+        "fixture requires an unprivileged user"
+    );
+    let refused = refused.expect_err("unlistable casefolded ancestor");
+    assert_eq!(refused.code(), Code::AgeAlias);
+    assert_eq!(refused.path(), Some(&*path));
+    assert!(
+        fs::read_dir(scoped)
+            .expect("untouched root")
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+#[ignore = "requires a disposable TMPDIR on an XFS filesystem"]
+#[trace("FR-080-AC-7")]
+fn native_xfs_directory_refuses_before_state_creation() {
+    refuses_filesystem(0x5846_5342, "xfs");
+}
+
+#[test]
+#[ignore = "requires a disposable TMPDIR on an OverlayFS filesystem"]
+#[trace("FR-080-AC-10")]
+fn native_overlay_directory_refuses_before_state_creation() {
+    refuses_filesystem(0x794c_7630, "overlayfs");
+}
+
+fn refuses_filesystem(magic: i64, name: &str) {
+    let tmp = private_tempdir();
+    let path = root(&tmp);
+    let dir = File::open(&path).expect("synthetic parent");
+    let stat = native_fs::fstatfs(&dir).expect("native filesystem type");
+    assert_eq!(stat.f_type, magic, "fixture requires {name}");
+    let session = age(&path.join("new-root"), true);
+    let secret = declaration("core.github-token");
+    let token = SecretValue::new("synthetic-fixture");
+    for error in [
+        session.which(&secret).expect_err("read"),
+        session.set(&secret, &token, &|| false).expect_err("write"),
+        session.import_age(&|| false).expect_err("import"),
+    ] {
+        assert_eq!(error.code(), Code::AgeUnavailable);
+        assert_eq!(error.filesystem(), Some(name));
+        assert!(
+            error
+                .path()
+                .is_some_and(|refused| path.starts_with(refused)),
+            "{error}"
+        );
+    }
+    assert!(
         fs::read_dir(path)
             .expect("untouched fixture")
             .next()
             .is_none()
+    );
+}
+
+#[test]
+#[trace("FR-080-AC-14")]
+fn every_npm_scalar_form_survives_reading_and_import() {
+    let tmp = private_tempdir();
+    let root = root(&tmp);
+    seed_npm(&root);
+    fixture_file(&root.join("secrets.d/scalars.age"), NPM_SCALAR_BLOB);
+    let isolated = age(&root, true);
+    isolated.import_age(&|| false).expect("isolated import");
+    let extra = declaration("scalars.added");
+    isolated
+        .set(&extra, &SecretValue::new("fixture-added"), &|| false)
+        .expect("rewrite the imported namespace");
+    for session in [age(&root, false), isolated] {
+        for (name, value) in NPM_SCALARS {
+            let resolved = session
+                .resolve(&declaration(&format!("scalars.{name}")), None)
+                .expect("readable npm value")
+                .expect("npm entry");
+            assert_eq!(resolved.value.expose_secret(), *value, "{name}");
+        }
+    }
+}
+
+#[test]
+#[trace("FR-080-AC-2", "FR-080-AC-11")]
+fn refusals_name_the_path_and_preserve_its_mode() {
+    let tmp = private_tempdir();
+    let root = root(&tmp);
+    seed_npm(&root);
+    let secret = declaration("core.github-token");
+    let token = SecretValue::new("synthetic-fixture");
+    for (object, weak, strict) in [
+        ("", 0o775, 0o700),
+        ("", 0o702, 0o700),
+        ("secrets.d", 0o750, 0o700),
+        ("secrets.key", 0o000, 0o600),
+        ("secrets.key", 0o640, 0o600),
+        ("secrets.d/core.age", 0o604, 0o600),
+    ] {
+        let path = root.join(object);
+        // Joining an empty name would add a trailing separator.
+        let path: PathBuf = path.components().collect();
+        protected(&path, weak);
+        let mut refusals = vec![
+            age(&root, false).which(&secret).expect_err("shared read"),
+            age(&root, true)
+                .import_age(&|| false)
+                .expect_err("isolated import"),
+        ];
+        if object.is_empty() {
+            refusals.push(
+                age(&root, true)
+                    .set(&secret, &token, &|| false)
+                    .expect_err("isolated write"),
+            );
+        }
+        for error in refusals {
+            assert_eq!(error.code(), Code::PermissionsDenied, "{object}");
+            assert_eq!(error.path(), Some(&*path));
+            assert!(error.to_string().contains(&path.display().to_string()));
+        }
+        assert_eq!(
+            fs::metadata(&path)
+                .expect("refused object")
+                .permissions()
+                .mode()
+                & 0o7777,
+            weak
+        );
+        protected(&path, strict);
+    }
+}
+
+#[test]
+#[trace("FR-080-AC-13")]
+fn search_only_ancestors_and_inherited_setgid_are_admitted() {
+    let tmp = private_tempdir();
+    let parent = root(&tmp);
+    let ancestor = parent.join("home");
+    let selected = ancestor.join("config");
+    fs::create_dir(&ancestor).expect("fixture ancestor");
+    fs::create_dir(&selected).expect("fixture root");
+    seed_npm(&selected);
+    for directory in [selected.clone(), selected.join("secrets.d")] {
+        protected(&directory, 0o2700);
+    }
+    protected(&ancestor, 0o311);
+    let secret = declaration("core.github-token");
+    let shared = age(&selected, false).which(&secret);
+    let isolated = age(&selected, true);
+    let imported = isolated.import_age(&|| false);
+    let written = isolated.set(
+        &declaration("core.added"),
+        &SecretValue::new("fixture-added"),
+        &|| false,
+    );
+    let absent = age(&ancestor.join("absent"), false).which(&secret);
+    protected(&ancestor, 0o700);
+
+    assert_eq!(shared.expect("shared read").as_str(), "age-file");
+    imported.expect("isolated import");
+    written.expect("isolated write");
+    let absent = absent.expect_err("absent child of an unlistable directory");
+    assert_eq!(absent.code(), Code::PermissionsDenied);
+    assert_eq!(absent.path(), Some(&*ancestor));
+
+    // A caseless name leaves the parent's case sensitivity unproven.
+    let caseless = ancestor.join("1234");
+    fs::create_dir(&caseless).expect("caseless fixture root");
+    protected(&caseless, 0o700);
+    protected(&ancestor, 0o300);
+    let refused = age(&caseless, false).which(&secret);
+    protected(&ancestor, 0o700);
+    let refused = refused.expect_err("unproven case sensitivity");
+    assert_eq!(refused.code(), Code::PermissionsDenied);
+    assert_eq!(refused.path(), Some(&*ancestor));
+
+    // Listing the selected root itself is required.
+    protected(&selected, 0o300);
+    let refused = age(&selected, false).which(&secret);
+    protected(&selected, 0o700);
+    assert_eq!(
+        refused.expect_err("unlistable root").path(),
+        Some(&*selected)
+    );
+}
+
+#[test]
+#[trace("FR-080-AC-2", "FR-080-AC-12")]
+fn links_and_special_files_in_the_store_are_aliases() {
+    let tmp = private_tempdir();
+    let parent = root(&tmp);
+    let root = parent.join("config");
+    fs::create_dir(&root).expect("fixture root");
+    seed_npm(&root);
+    let secret = declaration("core.github-token");
+    let refuses = |selected: &Path, path: &Path| {
+        let error = age(selected, false)
+            .which(&secret)
+            .expect_err("aliased object");
+        assert_eq!(error.code(), Code::AgeAlias, "{}", path.display());
+        assert_eq!(error.path(), Some(path));
+    };
+    let link = parent.join("link");
+    symlink(&root, &link).expect("root link");
+    refuses(&link, &link);
+
+    let moved = parent.join("moved");
+    for object in ["secrets.key", "secrets.d", "secrets.d/core.age"] {
+        let path = root.join(object);
+        fs::rename(&path, &moved).expect("displace the object");
+        symlink(&moved, &path).expect("object link");
+        refuses(&root, &path);
+        fs::remove_file(&path).expect("remove the link");
+        if object != "secrets.d" {
+            native_fs::mkfifoat(native_fs::CWD, &path, Mode::RUSR | Mode::WUSR)
+                .expect("fixture FIFO");
+            refuses(&root, &path);
+            fs::remove_file(&path).expect("remove the FIFO");
+            fs::create_dir(&path).expect("directory in place of a file");
+            refuses(&root, &path);
+            fs::remove_dir(&path).expect("remove the directory");
+        }
+        fs::rename(&moved, &path).expect("restore the object");
+    }
+    assert_eq!(
+        age(&root, false)
+            .which(&secret)
+            .expect("restored store")
+            .as_str(),
+        "age-file"
     );
 }
 
@@ -597,7 +885,7 @@ fn an_observed_legacy_write_refuses_import_before_publication() {
 #[test]
 #[trace("FR-081-AC-2")]
 fn a_busy_store_refuses_then_recovers_when_the_writer_releases() {
-    use rustix::fs::{self as sys, FlockOperation, Mode, OFlags};
+    use rustix::fs::{self as sys, FlockOperation, OFlags};
 
     let tmp = private_tempdir();
     let root = root(&tmp);

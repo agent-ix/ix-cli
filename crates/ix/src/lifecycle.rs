@@ -6,11 +6,13 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::Record;
+use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactLimits, Authority, AuthorityRead, GenerationId,
     Installer, LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, Publication,
@@ -43,21 +45,7 @@ pub(crate) fn run(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let roots = crate::config::invocation_roots(args)?;
-    let project = if args.get_flag("project") {
-        Some(
-            roots
-                .project()
-                .ok_or(HostError::InvalidInvocation(
-                    "Project scope is unavailable when project configuration is disabled.",
-                ))?
-                .parent()
-                .ok_or(HostError::InvalidInvocation(
-                    "The project directory is unavailable.",
-                ))?,
-        )
-    } else {
-        None
-    };
+    let project = project_directory(args, &roots)?;
     if matches!(path, ["install" | "link" | "rollback"]) {
         return Err(admission_unavailable().into());
     }
@@ -121,6 +109,26 @@ pub(crate) fn run(
         }
         _ => Err(HostError::UnknownCommand),
     }
+}
+
+/// Returns the project whose installation scope `--project` selects.
+pub(crate) fn project_directory<'a>(
+    args: &ArgMatches,
+    roots: &'a ConfigRoots,
+) -> Result<Option<&'a Path>, HostError> {
+    if !args.get_flag("project") {
+        return Ok(None);
+    }
+    roots
+        .project()
+        .ok_or(HostError::InvalidInvocation(
+            "Project scope is unavailable when project configuration is disabled.",
+        ))?
+        .parent()
+        .map(Some)
+        .ok_or(HostError::InvalidInvocation(
+            "The project directory is unavailable.",
+        ))
 }
 
 #[implements("FR-115-AC-5")]
@@ -221,7 +229,7 @@ fn listings(
     write_output(stdout, report.as_bytes())
 }
 
-fn write_json(
+pub(crate) fn write_json(
     value: &impl serde::Serialize,
     stdout: &mut impl Write,
 ) -> Result<ExitCode, HostError> {
@@ -248,7 +256,7 @@ const fn admission_unavailable() -> LifecycleError {
     )
 }
 
-struct UnavailableAdmission;
+pub(crate) struct UnavailableAdmission;
 
 impl Admission for UnavailableAdmission {
     type Manifest = ();
@@ -257,13 +265,13 @@ impl Admission for UnavailableAdmission {
         &self,
         _context: AdmissionContext<'_>,
         _identity: &ArtifactIdentity,
-        _sealed: &std::path::Path,
+        _sealed: &Path,
     ) -> Result<Admitted<Self::Manifest>, LifecycleError> {
         Err(admission_unavailable())
     }
 }
 
-struct UnavailableAuthority;
+pub(crate) struct UnavailableAuthority;
 
 impl Authority for UnavailableAuthority {
     fn read(&self) -> Result<Box<dyn AuthorityRead + '_>, LifecycleError> {

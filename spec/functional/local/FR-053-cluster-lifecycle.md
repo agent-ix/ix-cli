@@ -27,6 +27,8 @@ The local lifecycle controller SHALL preserve the shipped kind cluster routes an
 
 The [cluster authority contract](./FR-065-cluster-target-authority.md) governs every route. kind and Docker supply member and power evidence. Kubernetes supplies API and resource evidence. Helm supplies release evidence. A retry binds the target again and uses those observations to decide which effects to resume.
 
+When the bootstrap credential broker needs to provision or reconfigure a stored registry credential, it SHALL check [write authority](../secrets/FR-080-shared-age-store.md) before prompting or publishing. A shared-age refusal SHALL stop bootstrap before kind cluster creation, Kubernetes reconciliation, release deployment and administrator seeding. Read-only preflight observations are permitted.
+
 | Route | Owning contracts |
 |---|---|
 | `ix local init` | [Infrastructure and partial bootstrap](./FR-066-cluster-infrastructure-bootstrap.md), [default releases and administrator bootstrap](./FR-067-cluster-default-services-and-admin.md) |
@@ -56,6 +58,7 @@ While a required init provider is absent from the installation, `ix local init` 
 | FR-053-AC-2 | With injected providers, a permitted forced credential reconfiguration binds one fresh credential for init. Include and exclude filters select the normal release set. The administrator seed runs only after the selected dedicated identity stage is healthy. | bdd-spec-by-example |
 | FR-053-AC-3 | With an unrelated current kube context, stop/start keeps the member identities of the verified target and issues only power changes to them. The status controller and certificate refresh operate on that same target. An optional tunnel auto-start failure leaves successful start status intact. | bdd-spec-by-example |
 | FR-053-AC-4 | Decline, cluster-name mismatch and failed provider inventory make zero delete calls. An explicit bypass acts only on the selected kind cluster. Repeated teardown of a proven absent cluster succeeds without deletion. | bdd-spec-by-example |
+| FR-053-AC-5 | A recording init that requires stored registry credential setup with shared age selected receives `secret_shared_age_read_only` and publishes no credential. It records no kind creation, Kubernetes mutation, release deployment or administrator seed. A wired host run observes the same refusal through the native route. | bdd-spec-by-example |
 
 ## Dependencies
 

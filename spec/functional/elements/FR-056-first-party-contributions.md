@@ -17,7 +17,7 @@ IX shall resolve first-party contributions through the same registry and trusted
 
 ## Behavior
 
-The elements controller imports legacy tap data as source selections, retaining the root tap, duplicate handling and offline cache. Resolve an element to a trusted repository and revision, check the destination, stage and validate generated files, and publish only the requested project directory. Marketplace templates use the typed contribution reference and matching `ReceiptLease` from FR-052. The scaffold action retains the verified receipt, scope and activation and obtains current authorization before staging. Preserve existing Git and GitHub switches. An approved local cached template can scaffold offline. A retry after publication failure reports the staged or completed local state rather than replacing an existing project. The `ix-module` repository template has its own conformance fixtures.
+The elements controller reads the npm tap file as its source selections, retaining the root tap, duplicate handling and offline cache. Resolve an element to a trusted repository and revision, check the destination, stage and validate generated files, and publish only the requested project directory. Marketplace templates use the typed contribution reference and matching `ReceiptLease` from FR-052. The scaffold action retains the verified receipt, scope and activation and obtains current authorization before staging. Preserve existing Git and GitHub switches. An approved local cached template can scaffold offline. A retry after publication failure reports the staged or completed local state rather than replacing an existing project. The `ix-module` repository template has its own conformance fixtures.
 
 A profile and bundle resolve pinned contributions and defaults with no cluster mutation. Explicit deployment uses the same contribution reference and receipt lease for the profile and the selected contribution set. The planner applies contributed defaults below operator overrides and resolves local credentials through the configured provider.
 
@@ -37,5 +37,6 @@ An enabled flow route resolves an admitted adapter and pinned executable. It for
 ## Dependencies
 
 - [Elements discovery, tap and template requirements](./index.md)
+- [Tap sources](./FR-144-element-tap-sources.md), [listing](./FR-145-element-listing.md), [template pinning](./FR-146-pinned-element-templates.md), [scaffolding](./FR-147-scaffold-element-repositories.md) and [built-in templates](./FR-148-built-in-repository-templates.md) refine FR-056-AC-1
 - [Device login](../core/FR-021-ix-login.md), [whoami](../core/FR-022-ix-whoami.md), [logout](../core/FR-023-ix-logout.md)
 - [Verified marketplace contribution handoff](../host/FR-052-module-contribution-integration.md)

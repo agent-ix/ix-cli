@@ -97,6 +97,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "asn1-rs"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -868,7 +874,7 @@ version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59a98bbaacea1c0eb6a0876280051b892eb73594fd90cf3b20e9c817029c57d2"
 dependencies = [
- "toml",
+ "toml 0.5.11",
 ]
 
 [[package]]
@@ -1529,35 +1535,56 @@ dependencies = [
  "flate2",
  "hex",
  "home",
+ "ix-authoring",
  "ix-cli-kit",
  "ix-cluster",
  "ix-config",
  "ix-deploy",
  "ix-discovery",
+ "ix-elements",
  "ix-marketplace",
+ "ix-module",
  "ix-secrets",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "ix-ui",
  "nix 0.31.4",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "shlex 1.3.0",
+ "signal-hook 0.3.18",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
 ]
 
 [[package]]
+name = "ix-authoring"
+version = "0.1.0"
+dependencies = [
+ "ix-marketplace",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
+ "semver",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "ix-cli-kit"
 version = "0.1.0"
-source = "git+https://github.com/agent-ix/ix-cli-kit?branch=main#2e07d5b05b35552cd3c291cf65b74d1bea7cc798"
+source = "git+https://github.com/agent-ix/ix-cli-kit?branch=main#e42ca200aa830d530e361d972437022630d3ef31"
 dependencies = [
+ "ix-trace-rs 0.1.3",
  "keyring",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+ "zeroize",
 ]
 
 [[package]]
@@ -1565,7 +1592,7 @@ name = "ix-cluster"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "jiff",
  "reqwest",
  "rustix",
@@ -1586,7 +1613,7 @@ version = "0.1.0"
 dependencies = [
  "home",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "regex-lite",
  "rustix",
  "serde_json",
@@ -1606,7 +1633,7 @@ dependencies = [
  "ix-discovery",
  "ix-marketplace",
  "ix-secrets",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "semver",
  "serde",
  "serde_json",
@@ -1623,7 +1650,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "ix-marketplace",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "rustix",
  "rustls",
  "semver",
@@ -1637,11 +1664,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ix-elements"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ix-marketplace",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.24",
+ "ureq",
+ "url",
+ "yaml_serde",
+]
+
+[[package]]
 name = "ix-marketplace"
 version = "0.1.0"
 dependencies = [
  "hex",
- "ix-trace-rs",
+ "ix-module",
+ "ix-trace-rs 0.1.2",
  "process-wrap",
  "rustix",
  "rustls",
@@ -1649,10 +1696,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "signal-hook 0.3.18",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
  "ureq",
+ "url",
+]
+
+[[package]]
+name = "ix-module"
+version = "0.1.0"
+source = "git+https://github.com/agent-ix/ix-module?rev=bd0bf8202d2719db278810f4610bef95c3a28b5f#bd0bf8202d2719db278810f4610bef95c3a28b5f"
+dependencies = [
+ "ix-trace-rs 0.1.0",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
  "url",
 ]
 
@@ -1664,12 +1726,12 @@ dependencies = [
  "dbus-secret-service",
  "hex",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "keyring",
  "rustix",
+ "saphyr-parser",
  "security-framework 3.7.0",
- "serde",
- "serde_yaml_ng",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
@@ -1678,8 +1740,18 @@ dependencies = [
 
 [[package]]
 name = "ix-trace-rs"
+version = "0.1.0"
+source = "git+https://github.com/agent-ix/ix-trace-rs?rev=3eebaa4fc9c3366bd0a51fdc2d993f5ebada0bd6#3eebaa4fc9c3366bd0a51fdc2d993f5ebada0bd6"
+
+[[package]]
+name = "ix-trace-rs"
 version = "0.1.2"
 source = "git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.2#e29cc07f70394ff018884d12406c1e150bded5f4"
+
+[[package]]
+name = "ix-trace-rs"
+version = "0.1.3"
+source = "git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.3#9eef9db8656726039e56b185b4905a9b832e290d"
 
 [[package]]
 name = "ix-ui"
@@ -1687,7 +1759,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "ix-cli-kit",
- "ix-trace-rs",
+ "ix-trace-rs 0.1.2",
  "rustix",
  "textwrap",
  "unicode-segmentation",
@@ -1791,12 +1863,13 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.107"
+version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+checksum = "33915f1f0a132c7128a9498205a2a52446ad796544e3e3b95dda059c48b7a849"
 dependencies = [
  "cfg-if",
  "futures-util",
+ "tokio",
  "wasm-bindgen",
 ]
 
@@ -2724,6 +2797,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2890,16 +2973,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml_ng"
-version = "0.10.0"
+name = "serde_spanned"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
+ "serde_core",
 ]
 
 [[package]]
@@ -3116,9 +3195,9 @@ dependencies = [
 
 [[package]]
 name = "tar"
-version = "0.4.47"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",
@@ -3270,6 +3349,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3298,6 +3392,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"
@@ -3458,12 +3558,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
-
-[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3569,9 +3663,9 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+checksum = "18e5f814917065b8ddd19846d13f505774b4a5467eecb0bbe8d4b09212855868"
 dependencies = [
  "cfg-if",
  "rustversion",
@@ -3581,20 +3675,19 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.80"
+version = "0.4.81"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
+checksum = "251b574f4957d9436b8af2536b4a26570593b4d752187881b07d9e231d5e608c"
 dependencies = [
  "js-sys",
- "tokio",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+checksum = "d872aa2e0562d356030319721e531a8ed7d9a5993665fdbec34164f39b91b1a8"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -3602,9 +3695,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+checksum = "7ee02243e690d838d8614750216a99a50c90d06273916bfe0fc863c708b95fe1"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -3615,18 +3708,18 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.130"
+version = "0.2.131"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+checksum = "dade1fafdb9d96e4fe7a4797eab844745770c213fed7782d44f9315167bc87b4"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "web-sys"
-version = "0.3.107"
+version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
+checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

@@ -22,7 +22,7 @@ use serde_json::json;
 
 use super::{InvocationOutput, ListingRow, Route, perform, render_power_failure};
 use crate::diagnostics::HostError;
-use crate::dispatch::{BaseDistribution, BuiltinRoute, OptionalRoute, Providers};
+use crate::dispatch::{BaseDistribution, BuiltinRoute, Providers};
 use crate::terminal::Terminal;
 
 const NAME: &str = "fixture";
@@ -264,10 +264,6 @@ impl Providers for SyntheticRoute<'_> {
             path => return Err(HostError::BuiltinUnavailable(path.join(" "))),
         };
         self.kind.run(route, args, output, self.lock_root)
-    }
-
-    fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
-        None
     }
 }
 

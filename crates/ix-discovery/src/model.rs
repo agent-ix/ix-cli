@@ -6,8 +6,8 @@
 use std::fmt;
 
 use ix_marketplace::{
-    ArtifactDigest, ArtifactIdentity, CatalogSourceId, ContributionRef, InstallScope, ServerOffer,
-    ServerSearchReport,
+    ArtifactDigest, ArtifactIdentity, CatalogSourceId, ContributionKind, ContributionOffer,
+    ContributionRef, ContributionSearchReport, InstallScope,
 };
 use ix_trace_rs::implements;
 use semver::Version;
@@ -245,8 +245,8 @@ impl From<&ChartPin> for ProviderIdentity {
     }
 }
 
-impl From<&ServerOffer> for ProviderIdentity {
-    fn from(offer: &ServerOffer) -> Self {
+impl From<&ContributionOffer> for ProviderIdentity {
+    fn from(offer: &ContributionOffer) -> Self {
         Self::Marketplace {
             source: offer.source.clone(),
             contribution: offer.contribution.clone(),
@@ -339,7 +339,7 @@ pub enum DiscoveredDeployable<'a> {
     /// A chart with an exact recorded OCI revision.
     Chart(&'a Chart),
     /// An advertised server that requires an explicit activation handoff for use.
-    Server(&'a ServerOffer),
+    Server(&'a ContributionOffer),
 }
 
 impl DiscoveredDeployable<'_> {
@@ -376,14 +376,21 @@ impl DiscoveredDeployable<'_> {
 /// Selects one chart or server offer from metadata without using activation or deployment.
 ///
 /// # Errors
-/// Returns an incomplete-catalog error if a filtered or unavailable catalog prevents selection,
-/// or an ambiguous or missing error unless exactly one deployable matches.
+/// Returns an invalid-metadata error if the report is not from a server search, an
+/// incomplete-catalog error if a filtered or unavailable catalog prevents selection, or an
+/// ambiguous or missing error unless exactly one deployable matches.
 #[implements("FR-092-AC-3")]
 pub fn select_discovered<'a>(
     charts: &'a [Chart],
-    servers: &'a ServerSearchReport,
+    servers: &'a ContributionSearchReport,
     selector: DeployableSelector<'_>,
 ) -> Result<DiscoveredDeployable<'a>, DiscoveryError> {
+    if servers.kind() != ContributionKind::Server {
+        return Err(DiscoveryError::new(
+            DiscoveryErrorCode::InvalidMetadata,
+            "the marketplace report does not list servers",
+        ));
+    }
     let covered = match selector {
         DeployableSelector::Name(_) => servers.covers(None),
         DeployableSelector::MarketplaceRelease { source, .. }
