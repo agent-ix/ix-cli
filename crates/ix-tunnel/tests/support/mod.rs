@@ -75,6 +75,9 @@ impl Call {
     }
 
     fn is_write(&self) -> bool {
+        if self.args.iter().any(|arg| arg == "--dry-run=server") {
+            return false;
+        }
         let verb = self.args.first().map(String::as_str);
         match self.program {
             Program::Helm => matches!(verb, Some("upgrade" | "uninstall" | "install" | "rollback")),
@@ -161,6 +164,8 @@ pub(crate) struct Fixture {
     pub(crate) render: Cell<ChartRender>,
     pub(crate) rollout: Cell<RolloutState>,
     pub(crate) helm_fault: Cell<HelmFault>,
+    /// The releases hold other templates than the published charts of the same version.
+    pub(crate) built_from_source: Cell<bool>,
     pub(crate) read_faults: RefCell<BTreeMap<&'static str, ReadFault>>,
     /// Directory that becomes read-only once the next Helm write is applied.
     pub(crate) seal_after_helm: RefCell<Option<PathBuf>>,
@@ -172,6 +177,13 @@ pub(crate) struct Fixture {
     interrupted: Cell<bool>,
     started: Instant,
     paused: Cell<Duration>,
+}
+
+/// The rendered objects of an application release.
+fn manifest(built_from_source: bool) -> String {
+    format!(
+        "---\n# Source: ix-app/templates/service.yaml\nkind: Service\nlocal: {built_from_source}\n"
+    )
 }
 
 fn reply(code: i32, stdout: impl Into<Vec<u8>>) -> CommandResult {
@@ -373,6 +385,7 @@ impl Fixture {
             render: Cell::default(),
             rollout: Cell::default(),
             helm_fault: Cell::default(),
+            built_from_source: Cell::default(),
             read_faults: RefCell::default(),
             seal_after_helm: RefCell::default(),
             replace_secret_on_delete: Cell::new(false),
@@ -596,6 +609,23 @@ impl Fixture {
                 "--output",
                 "json",
             ] => self.history(namespace, name),
+            ["get", "manifest", _, "--revision", _, "--namespace", _] => {
+                reply(0, manifest(self.built_from_source.get()))
+            }
+            [
+                "upgrade",
+                _,
+                chart,
+                "--namespace",
+                _,
+                "--reuse-values",
+                "--dry-run=server",
+                "--output",
+                "json",
+            ] => {
+                assert!(Path::new(chart).is_absolute(), "unverified chart {chart}");
+                reply(0, json!({ "manifest": manifest(false) }).to_string())
+            }
             ["template", "cloudflared", ..] => self.render_connector(values),
             ["upgrade", "--install", "cloudflared", ..] => self.install_connector(values),
             [
