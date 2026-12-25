@@ -3,6 +3,8 @@
 
 //! Rollback refusals and generated operation sequences on real storage (IT-006).
 
+#![allow(clippy::indexing_slicing)]
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -222,13 +224,12 @@ impl Sequence {
             }
             Change::Rollback { receipt, closure } => {
                 let ids = self.select(receipt, closure);
-                Some(receipt_action(&installer, ReceiptAction::Rollback, &ids))
-                    .filter(|_| !ids.is_empty())
+                (!ids.is_empty()).then(|| receipt_action(&installer, ReceiptAction::Rollback, &ids))
             }
             Change::Uninstall { receipt, closure } => {
                 let ids = self.select(receipt, closure);
-                Some(receipt_action(&installer, ReceiptAction::Uninstall, &ids))
-                    .filter(|_| !ids.is_empty())
+                (!ids.is_empty())
+                    .then(|| receipt_action(&installer, ReceiptAction::Uninstall, &ids))
             }
             Change::Revoke { module } => {
                 self.trust[module] = None;

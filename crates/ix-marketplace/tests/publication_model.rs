@@ -13,7 +13,7 @@
 //! `Installer::authorize` and `AuthorityStore`. `tests/lifecycle/interruption.rs`
 //! checks the same boundaries on real storage.
 
-#![allow(clippy::panic, clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
