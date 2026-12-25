@@ -189,6 +189,7 @@ impl Executor for Fixture {
             .push(format!("{:?} {}", request.program, args.join(" ")));
         match (request.program, args.as_slice()) {
             (Program::Docker, ["info", ..]) => Ok(ok("fixture-daemon")),
+            (Program::Kind | Program::Kubectl, ["version", ..]) => Ok(ok("fixture-version")),
             (Program::Docker, ["inspect", "--type=container", "--", names @ ..]) => {
                 let mut containers = Vec::new();
                 for name in names {

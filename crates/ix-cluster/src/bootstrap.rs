@@ -80,7 +80,6 @@ pub struct BootstrapCapabilities<'a, C, S> {
 }
 
 /// Bootstrap options and default release selection from the shared settings snapshot.
-#[derive(Default)]
 pub struct BootstrapRequest {
     /// Required tags when there is no include override.
     pub default_tags: Vec<String>,
@@ -98,6 +97,21 @@ pub struct BootstrapRequest {
     pub skip_auth: bool,
     /// Refuse remote network and unprovided artifacts.
     pub offline: bool,
+}
+
+impl Default for BootstrapRequest {
+    fn default() -> Self {
+        Self {
+            default_tags: vec!["ix-core".into()],
+            extra_apps: Vec::new(),
+            skip_apps: Vec::new(),
+            include_tag: None,
+            exclude_tag: None,
+            reconfigure_credentials: false,
+            skip_auth: false,
+            offline: false,
+        }
+    }
 }
 
 /// A catalog entry view shared by bootstrap selection and the deployment adapter.
@@ -404,6 +418,13 @@ impl<E: Executor> Cluster<'_, E> {
                     "Offline init requires an existing kind cluster with its bootstrap images available.",
                 ));
             }
+            self.provider(Program::Kind, &argv(["version"]), &[], PROVIDER_LIMIT)?;
+            self.provider(
+                Program::Kubectl,
+                &argv(["version", "--client", "-o", "json"]),
+                &[],
+                PROVIDER_LIMIT,
+            )?;
             let credential = if request.offline && !request.reconfigure_credentials {
                 None
             } else {

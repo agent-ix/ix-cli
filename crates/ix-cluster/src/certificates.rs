@@ -263,7 +263,7 @@ pub(crate) fn desired_sans(hosts: &[String]) -> Result<BTreeSet<String>, Error> 
                 || !host.contains('.')
                 || !host
                     .split('.')
-                    .all(|label| label.len() <= 63 && dns_label(label))
+                    .all(|label| label.len() <= 63 && dns_label(&label.to_ascii_lowercase()))
         })
     {
         return Err(Error::new(

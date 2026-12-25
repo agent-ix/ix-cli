@@ -96,7 +96,7 @@ pub(crate) fn run(
             let local = snapshot(args)?;
             let auto_start = local
                 .get("tunnel.autoStart")
-                .and_then(serde_json::Value::as_bool)
+                .and_then(|value| value.as_bool())
                 .unwrap_or(false);
             let mut tunnel = MissingTunnel;
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
