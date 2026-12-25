@@ -82,12 +82,18 @@ shared infra in the four-tier namespace contract). One Deployment, one ConfigMap
 `ingress-nginx-controller.ingress-nginx.svc:443` with
 `originRequest.noTLSVerify: true` and `httpHostHeader: ""` so the
 incoming Host is preserved), one Secret holding `TUNNEL_TOKEN`. The
-chart's `tunnelToken` value is required and is passed via
-`--set-string` from the CLI; helm `tpl fail`s if it's missing.
+legacy chart requires `tunnelToken` as a Helm value. The npm CLI supplied
+it on the Helm command line. Rust requires an admitted chart that accepts
+an existing Secret reference and keeps credential bytes out of Helm
+values and release history. [FR-123](./FR-123-reconcile-cloudflared-workload.md)
 
 ### CLI surface
 
-All under the `ix tunnel` topic in `apps/ix`:
+The following spells describe the npm baseline in `apps/ix`. Native routes
+keep those spellings and apply the verified release, intent and credential
+contracts. [FR-122](./FR-122-admit-tunnel-credentials.md),
+[FR-126](./FR-126-bind-tunnel-intent-to-release.md),
+[FR-129](./FR-129-reconcile-tunnel-on-restart-and-deploy.md)
 
 | Command                    | Behavior                                                                                            |
 | -------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -135,8 +141,8 @@ both, returns `{ token, baseDomain }`. Off a TTY (CI, headless) it
 throws the same actionable error as `requireCloudflareToken`. The
 contract:
 
-- Token in env or backend AND `tunnel.baseDomain` set → no prompt,
-  no writes (idempotent).
+- Token in env or backend and a valid configured or default base domain →
+  no prompt and no writes.
 - Token missing, TTY available → `PasswordPrompt` for token, then
   `TextPrompt` for base domain (default = current schema default).
   Token persists to SecretsService; base domain persists to
@@ -145,8 +151,6 @@ contract:
   message names `IX_CF_TUNNEL_TOKEN`, `ix secrets set
   cloudflare-tunnel-token`, and notes the no-TTY refusal. CI never
   blocks on stdin.
-- Token present, base domain at schema default, TTY available →
-  prompt for base domain only.
 
 This is the only command path that prompts. `ix cluster start`
 auto-start, `ix tunnel expose`/`unexpose`, and `ix up --expose` all
@@ -420,11 +424,11 @@ traffic same-origin from the browser, so backends never see a tunnel
 `Origin` header. Including tunnel origins in CORS would weaken the
 LAN-only allow-list with no compensating benefit.
 
-The tunnel token is a bearer credential giving anyone holding it the
-ability to publish traffic on the configured Cloudflare zone.
-Resolution avoids logs (no echo, no `--set` plain string at command-line
-top-level — passed only via `--set-string tunnelToken=` to helm
-which redacts it from rendered manifests in `helm get manifest`).
+The tunnel token is a bearer credential. The legacy `--set-string`
+workflow exposes its value in process arguments and renders it into a
+Helm-managed Secret. Rust requires protected Secret publication and
+reference-only Helm inputs. [FR-122](./FR-122-admit-tunnel-credentials.md),
+[FR-123](./FR-123-reconcile-cloudflared-workload.md)
 
 ## Dependencies
 

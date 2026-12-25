@@ -1,0 +1,32 @@
+---
+id: FR-126
+title: "Bind tunnel intent to one exact release"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-055"
+    type: requires
+---
+# FR-126: Bind tunnel intent to one exact release
+
+## Description
+
+When an operation requests applying or removing a tunnel overlay, the controller SHALL resolve a verified cluster identity, exact namespace and exact Helm release name before making the change.
+
+## Behavior
+
+Reuse the deployment controller's `ReleaseKey`. Context aliases for the same live cluster resolve to one key. Replacement clusters receive a distinct key even if the kind name and route names are reused. Store typed versioned intent and operation states under the selected IX root using owner-only atomic writes. `DesiredHost` records whether the request derives from the selected domain or uses a validated explicit hostname. Record the previously applied owned projection and chart revision separately.
+
+A legacy name-only entry supplies observation or import data. It grants no automated routing authority. Accept explicit `--resolve-legacy <cluster>/<namespace>` on expose and unexpose to bind that entry only to the verified cluster and namespace. Compare the exact current legacy entry under the compatible settings lock before adopting or deleting it. Mismatch or ambiguous release selection refuses before a Helm mutation.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|----|----------|--------------|
+| FR-126-AC-1 | Aliases of the same cluster resolve to one key. Two clusters, a recreated cluster and two namespaces with the same name use distinct records. | Test |
+| FR-126-AC-2 | Automatic reconciliation does not apply a name-only entry. Valid explicit resolution binds only the intended release. A different cluster, namespace or changed legacy value is refused before Helm. | Test |
+| FR-126-AC-3 | A malformed state record or failed atomic publication yields an explicit failure. Read-only status does not rewrite the state or store credentials. | Test |
+
+## Dependencies
+
+- [FR-055](./FR-055-identity-and-tunnel-reconciliation.md) supplies the existing local contract.
+- [Verified cluster authority](./FR-065-cluster-target-authority.md) binds Kubernetes access and target selection.
