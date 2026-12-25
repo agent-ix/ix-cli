@@ -155,7 +155,10 @@ fn power_status_and_certificate_refresh_share_one_target_under_an_unrelated_cont
     );
     let state = fixture.state.borrow();
     assert_eq!(state.ids, members);
-    assert!(!state.users.is_empty());
+    assert_eq!(
+        state.users.first().map(String::as_str),
+        Some("fixture-admin")
+    );
     assert!(state.users.iter().all(|user| user == "fixture-admin"));
     Ok(())
 }
