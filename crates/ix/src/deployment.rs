@@ -347,7 +347,22 @@ impl Inputs {
         let hosts = ingress.hosts.clone();
         let development_root =
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
-        let mounts = HostMount::of_profile(&profile, &home);
+        let mut mounts = HostMount::of_profile(&profile, &home);
+        let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+        let ports_selected = ["http-port", "https-port"]
+            .iter()
+            .any(|flag| matches!(args.try_get_one::<String>(flag), Ok(Some(_))))
+            || ["IX_CLUSTER_HTTP_PORT", "IX_CLUSTER_HTTPS_PORT"]
+                .iter()
+                .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()));
+        if let Some(root) = cluster_data_root(&home, target.name(), ports_selected) {
+            let shared = home.join(".ix");
+            for mount in &mut mounts {
+                if let Ok(below) = Path::new(&mount.host).strip_prefix(&shared) {
+                    mount.host = root.join(below).display().to_string();
+                }
+            }
+        }
         Ok(Self {
             settings: helm_values(&ingress, &mounts),
             roots,
@@ -844,10 +859,40 @@ impl HostMount {
     }
 }
 
+/// Own data directory of a named cluster that runs beside the everyday one.
+///
+/// Chosen ports mark such a cluster at init. The directory that init makes marks it later.
+#[implements("FR-184-AC-4")]
+fn cluster_data_root(home: &Path, name: &str, ports_selected: bool) -> Option<PathBuf> {
+    let root = home.join(".ix/clusters").join(name);
+    (name != "platform" && (ports_selected || root.is_dir())).then_some(root)
+}
+
 fn invalid(message: &'static str) -> DeployError {
     DeployError::new(DeployErrorCode::Invalid, message)
 }
 
 fn unavailable(message: impl Into<Box<str>>) -> DeployError {
     DeployError::new(DeployErrorCode::Unavailable, message)
+}
+
+#[cfg(test)]
+mod cluster_data_tests {
+    use std::path::Path;
+
+    use ix_trace_rs::trace;
+
+    use super::cluster_data_root;
+
+    #[trace("FR-184-AC-4")]
+    #[test]
+    fn only_a_second_cluster_gets_its_own_data_directory() {
+        let home = Path::new("/nonexistent");
+        assert_eq!(cluster_data_root(home, "platform", true), None);
+        assert_eq!(cluster_data_root(home, "other", false), None);
+        assert_eq!(
+            cluster_data_root(home, "other", true),
+            Some(home.join(".ix/clusters/other"))
+        );
+    }
 }

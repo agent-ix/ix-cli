@@ -34,7 +34,7 @@ Before any provider effect the run writes an ownership record under `~/.cache/ix
 
 Each transition is reported as a typed event on standard error. A failure, the time limit, SIGINT and SIGTERM stop the current child process group and lead to teardown. `--keep` selects `Retaining`. Teardown ignores further interrupts.
 
-On failure, pod status and pod logs are saved to the log folder with cluster Secret values and credential assignments removed. The command's exit code is the run's exit code. A time limit yields 124 and an interrupt 130.
+The cluster has its own host data directory (FR-184), which is removed with it. On failure, pod status and pod logs are saved to the log folder with cluster Secret values and credential assignments removed. The command's exit code is the run's exit code. A time limit yields 124 and an interrupt 130.
 
 `ix local ephemeral cleanup` deletes each recorded cluster whose lock no running process holds, against the Docker daemon the record names. A cluster without an ownership record is never deleted by this command. A failed deletion keeps the record.
 

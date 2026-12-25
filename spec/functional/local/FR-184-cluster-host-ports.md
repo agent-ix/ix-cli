@@ -18,7 +18,7 @@ When init creates a cluster, the controller SHALL publish the node's HTTP and HT
 
 Ports apply when the cluster is created. An existing cluster keeps the ports it was created with. After init, when a selected port is not the default, init prints the selected addresses.
 
-A named cluster has its own kubeconfig context `kind-<name>` and its own in-cluster secrets.
+A named cluster has its own kubeconfig context `kind-<name>` and its own in-cluster secrets. A cluster other than `platform` whose ports are chosen at init keeps the host data that it would share under `~/.ix` in `~/.ix/clusters/<name>` instead, so that two running clusters never write one database. An explicit data directory variable still applies.
 
 ## Acceptance Criteria
 
@@ -27,3 +27,4 @@ A named cluster has its own kubeconfig context `kind-<name>` and its own in-clus
 | FR-184-AC-1 | With no flag and no variable the node publishes 80 and 443. A flag takes precedence over the variable. | Test |
 | FR-184-AC-2 | `auto` yields two different non-zero ports. Zero, a non-number, a number above 65535 and two equal ports are refused before any provider effect. | Test |
 | FR-184-AC-3 | The kind node configuration maps node ports 80 and 443 to the selected host ports. | Test |
+| FR-184-AC-4 | A named cluster with chosen ports keeps its host data under `~/.ix/clusters/<name>`. The `platform` cluster and existing clusters without chosen ports keep the shared directories. | Test |

@@ -35,9 +35,17 @@ impl Claim {
         self.directory.join("kubeconfig")
     }
 
-    /// Forget a cluster that is gone.
+    /// Forget a cluster that is gone, with its host data.
+    ///
+    /// The record goes first: files that a container owns may outlive it.
     pub(super) fn release(&self) -> io::Result<()> {
-        fs::remove_dir_all(&self.directory)
+        fs::remove_file(self.directory.join("record.json"))?;
+        if let Some(home) = home::home_dir() {
+            // Best effort, for the reason above.
+            let _ = fs::remove_dir_all(home.join(".ix/clusters").join(&self.record.name));
+        }
+        let _ = fs::remove_dir_all(&self.directory);
+        Ok(())
     }
 }
 
