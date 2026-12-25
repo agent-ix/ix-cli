@@ -390,6 +390,10 @@ fn secrets() -> Command {
         leaf("rm", "Remove a stored secret").args([id(), flag("strict")]),
         leaf("set", "Store a secret").arg(id()),
         leaf("which", "Show how a secret is resolved").arg(id()),
+        group("age", "Manage the isolated age store").subcommand(leaf(
+            "import",
+            "Stop npm age writers, then import with IX_AGE_STORE=isolated",
+        )),
     ])
 }
 
@@ -511,6 +515,7 @@ mod tests {
                 "modules repair",
                 "rollback",
                 "search",
+                "secrets age import",
                 "uninstall",
             ])
             .map(str::to_owned)

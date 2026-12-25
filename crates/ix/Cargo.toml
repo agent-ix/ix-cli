@@ -16,6 +16,7 @@ ix-cli-kit = { workspace = true, features = ["self-update"] }
 ix-config = { path = "../ix-config" }
 ix-marketplace = { path = "../ix-marketplace" }
 ix-module.workspace = true
+ix-secrets = { path = "../ix-secrets" }
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 ix-ui = { path = "../ix-ui" }
 process-wrap = { version = "10.0.1", default-features = false, features = ["std", "process-group", "job-object", "kill-on-drop"] }
@@ -36,8 +37,11 @@ sha2 = "0.11.3"
 tar = "0.4.46"
 
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", default-features = false, features = ["poll", "process", "signal", "term"] }
+nix = { version = "0.31", default-features = false, features = ["fs", "poll", "process", "signal", "term"] }
 signal-hook = { version = "0.3.18", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [lints]
 workspace = true
