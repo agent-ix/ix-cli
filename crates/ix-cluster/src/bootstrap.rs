@@ -19,7 +19,8 @@ use crate::bootstrap_images::Workloads;
 use crate::certificates::{INGRESS, WILDCARD, desired_sans};
 use crate::cluster::{Instance, PROVIDER_LIMIT, argv, changed, malformed, nap, time_left};
 use crate::{
-    Cluster, Context, DeploymentGuard, Error, ErrorCode, Executor, MemberOutcome, Power, Program,
+    Cluster, Context, DeploymentGuard, Error, ErrorCode, Executor, HostPorts, MemberOutcome, Power,
+    Program,
     Target, health,
 };
 
@@ -315,6 +316,8 @@ pub struct BootstrapConfig {
     pub mounts: Vec<Mount>,
     /// Validated LAN suffixes.
     pub hosts: Vec<String>,
+    /// Host ports of a newly created cluster.
+    pub ports: HostPorts,
     /// Pinned cert-manager source.
     pub cert_manager: ManifestSource,
     /// Pinned ingress-nginx kind source.
@@ -473,7 +476,7 @@ impl<E: Executor> Cluster<'_, E> {
             Ok((manager, ingress, offline_evidence, plan))
         })?;
         let context = progress.run(Phase::Kind, || {
-            self.init_kind(&config.mounts, offline_evidence)
+            self.init_kind(&config.mounts, config.ports, offline_evidence)
         })?;
         progress.run(Phase::CertManager, || {
             self.install_manager(&context, manager, config.cert_manager_timeout)
@@ -595,6 +598,7 @@ impl<E: Executor> Cluster<'_, E> {
     fn init_kind(
         &self,
         mounts: &[Mount],
+        ports: HostPorts,
         offline: Option<OfflineEvidence>,
     ) -> Result<Context, Error> {
         let observed = self.observe()?;
@@ -648,7 +652,7 @@ impl<E: Executor> Cluster<'_, E> {
                     })?;
                 }
             }
-            let config = kind_config(self.target.name(), mounts)?;
+            let config = kind_config(self.target.name(), ports, mounts)?;
             self.provider(
                 Program::Kind,
                 &argv([
@@ -1056,10 +1060,11 @@ struct MountBinding<'a> {
     container_path: &'a Path,
 }
 
-fn kind_config(name: &str, mounts: &[Mount]) -> Result<Vec<u8>, Error> {
-    let mapping = |port| PortMapping {
-        container_port: port,
-        host_port: port,
+#[implements("FR-184-AC-3")]
+fn kind_config(name: &str, ports: HostPorts, mounts: &[Mount]) -> Result<Vec<u8>, Error> {
+    let mapping = |container_port, host_port| PortMapping {
+        container_port,
+        host_port,
         protocol: "TCP",
     };
     serde_json::to_vec(&KindConfig {
@@ -1069,9 +1074,29 @@ fn kind_config(name: &str, mounts: &[Mount]) -> Result<Vec<u8>, Error> {
         networking: Networking { api_server_address: "127.0.0.1" },
         nodes: [KindNode {
             role: "control-plane",
-            extra_port_mappings: [mapping(80), mapping(443)],
+            extra_port_mappings: [mapping(80, ports.http()), mapping(443, ports.https())],
             kubeadm_config_patches: ["kind: InitConfiguration\nnodeRegistration:\n  kubeletExtraArgs:\n    node-labels: ingress-ready=true\n"],
             extra_mounts: mounts.iter().map(|mount| MountBinding { host_path: &mount.path, container_path: &mount.path }).collect(),
         }],
     }).map_err(|_| malformed())
+}
+
+#[cfg(test)]
+mod port_tests {
+    use ix_trace_rs::trace;
+
+    use super::{HostPorts, kind_config};
+
+    #[trace("FR-184-AC-3")]
+    #[test]
+    fn node_ports_map_to_the_selected_host_ports() -> Result<(), Box<dyn std::error::Error>> {
+        let ports = HostPorts::resolve(Some("8080"), Some("8443"))?;
+        let config: serde_json::Value = serde_json::from_slice(&kind_config("a", ports, &[])?)?;
+        for (index, container, host) in [(0, 80, 8080), (1, 443, 8443)] {
+            let mapping = &config["nodes"][0]["extraPortMappings"][index];
+            assert_eq!(mapping["containerPort"], container);
+            assert_eq!(mapping["hostPort"], host);
+        }
+        Ok(())
+    }
 }

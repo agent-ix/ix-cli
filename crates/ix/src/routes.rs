@@ -284,6 +284,7 @@ fn local() -> Command {
             leaf("status", "Show local cluster status"),
             leaf("stop", "Stop the local cluster"),
         ]),
+        ephemeral(),
         leaf("halt", "Stop selected services").args([
             services(),
             flag("from-source"),
@@ -298,6 +299,8 @@ fn local() -> Command {
             option("include-tag"),
             option("exclude-tag"),
             flag("skip-auth"),
+            option("http-port").help("Host port of HTTP on a new cluster, or auto"),
+            option("https-port").help("Host port of HTTPS on a new cluster, or auto"),
         ]),
         leaf("list", "List deployable services").args([
             flag("refresh"),
@@ -353,6 +356,28 @@ fn local() -> Command {
                 flag("json").help("Write the preview or the deployment result as JSON"),
             ])
             .group(ArgGroup::new("module").args(["profile", "bundle", "server"])),
+    ])
+}
+
+fn ephemeral() -> Command {
+    group("ephemeral", "Run commands in throwaway clusters").subcommands([
+        leaf("cleanup", "Delete throwaway clusters that no run owns"),
+        leaf("run", "Create a cluster, deploy a profile, run a command and delete it").args([
+            option("profile")
+                .value_name("PUBLISHER/MODULE:NAME")
+                .required(true),
+            option("timeout")
+                .value_name("SECONDS")
+                .value_parser(value_parser!(u64)),
+            option("logs-dir").value_parser(value_parser!(PathBuf)),
+            flag("keep").help("Keep the cluster for a look"),
+            Arg::new("command")
+                .value_name("COMMAND")
+                .value_parser(OsStringValueParser::new())
+                .num_args(1..)
+                .last(true)
+                .required(true),
+        ]),
     ])
 }
 
@@ -599,6 +624,8 @@ mod tests {
                 "marketplace search",
                 "marketplace refresh",
                 "marketplace index",
+                "local ephemeral cleanup",
+                "local ephemeral run",
                 "install",
                 "link",
                 "module new",

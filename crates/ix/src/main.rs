@@ -14,6 +14,7 @@ mod diagnostics;
 mod dispatch;
 mod doctor;
 mod elements;
+mod ephemeral;
 mod help;
 mod identity;
 mod installed;
