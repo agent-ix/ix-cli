@@ -3,6 +3,7 @@
 
 //! Dispatch parsed routes and preserve executable provider outcomes (FR-047).
 
+use std::cell::OnceCell;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -211,6 +212,7 @@ pub(crate) fn run<'modules>(
     selected: Selection<'_>,
     providers: &impl Providers,
     modules: impl FnOnce() -> &'modules ModuleRegistry<'modules>,
+    supervision: &OnceCell<Supervision>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     match selected.0 {
@@ -230,7 +232,9 @@ pub(crate) fn run<'modules>(
         } => modules::run(
             invocation,
             modules(),
-            providers.supervision(),
+            providers
+                .supervision()
+                .map(|started| supervision.get_or_init(|| started)),
             config_root,
             output,
         ),
@@ -354,7 +358,7 @@ fn completion(
     stdout: &mut impl Write,
 ) -> Result<ExitCode, HostError> {
     let mut output = Vec::new();
-    let mut definition = modules::extend(routes::command(), modules);
+    let mut definition = modules::inert(modules::extend(routes::command(), modules));
     clap_complete::generate(shell, &mut definition, "ix", &mut output);
     write_output(stdout, &output)
 }

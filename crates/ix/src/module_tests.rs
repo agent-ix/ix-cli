@@ -11,9 +11,11 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufReader, Write};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,8 +37,11 @@ use ix_module::protocol::{
     PROTOCOL_VERSION, read_frame,
 };
 use ix_trace_rs::trace;
-use nix::sys::signal::kill;
-use nix::unistd::Pid;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::pty::openpty;
+use nix::sys::signal::{Signal, kill};
+use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+use nix::unistd::{Pid, getpgrp, setsid, ttyname};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -48,6 +53,9 @@ use crate::terminal::Terminal;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
+const DRIVER_ARGS: &str = "IX_MODULE_TEST_ARGS";
+const DRIVER_SESSION: &str = "IX_MODULE_TEST_SESSION";
+const DRIVER_WORKSPACE: &str = "IX_MODULE_TEST_WORKSPACE";
 const AUDIENCE: &str = "https://catalog.example";
 const TERMINATE: usize = 15;
 const INTERRUPT: usize = 2;
@@ -88,6 +96,18 @@ fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value.get(field).and_then(Value::as_str)
 }
 
+/// Directory on the fixture's file system that holds this process's artifacts.
+fn workspace() -> Result<PathBuf> {
+    if let Some(owned_by_parent) = std::env::var_os(DRIVER_WORKSPACE) {
+        return Ok(owned_by_parent.into());
+    }
+    let tests = std::env::current_exe()?;
+    Ok(tests
+        .parent()
+        .ok_or("the test binary has no directory")?
+        .to_owned())
+}
+
 /// A synthetic verified artifact.
 struct Artifact {
     root: TempDir,
@@ -99,7 +119,7 @@ impl Artifact {
         let tests = tests.parent().ok_or("the test binary has no directory")?;
         let fixture = tests.with_file_name("examples").join("module-fixture");
         // Hard links keep an entrypoint that is never open for writing.
-        let root = tempfile::tempdir_in(tests)?;
+        let root = tempfile::tempdir_in(workspace()?)?;
         fs::write(root.path().join(MANIFEST_FILE), manifest)?;
         fs::create_dir(root.path().join("bin"))?;
         for name in ["demo", "run", "server"] {
@@ -272,6 +292,7 @@ struct Host {
     module: AdmittedModule,
     authority: Authority,
     catalog: Option<Catalog>,
+    /// Injected signals, or `None` to use the production supervision.
     pending: Option<Arc<AtomicUsize>>,
     scope: ChildScope,
     scratch: TempDir,
@@ -296,7 +317,7 @@ impl Host {
             catalog: None,
             pending: Some(Arc::default()),
             scope: ChildScope::Owned,
-            scratch: tempfile::tempdir()?,
+            scratch: tempfile::tempdir_in(workspace()?)?,
         })
     }
 
@@ -365,11 +386,11 @@ impl Providers for Host {
     }
 
     fn supervision(&self) -> io::Result<Supervision> {
+        let Some(pending) = &self.pending else {
+            return Supervision::process();
+        };
         Ok(Supervision {
-            interrupts: match &self.pending {
-                Some(pending) => Interrupts::from_pending(Arc::clone(pending)),
-                None => Interrupts::process()?,
-            },
+            interrupts: Interrupts::from_pending(Arc::clone(pending)),
             passthrough: self.scope,
         })
     }
@@ -633,7 +654,7 @@ impl Providers for Ineligible {
     }
 }
 
-#[trace("FR-049-AC-8", "FR-064-AC-3")]
+#[trace("FR-049-AC-8")]
 #[test]
 fn ineligible_roots_report_their_reason_only_when_invoked() {
     let run = |args: &[&str]| {
@@ -1146,5 +1167,380 @@ fn the_locked_graph_uses_only_public_git_sources() -> Result {
         }
     }
     assert!(contract.is_some(), "the lockfile has no ix-module revision");
+    Ok(())
+}
+
+/// Texts that run `touch MARKER` if any shell evaluates them.
+const HOSTILE: [&str; 9] = [
+    "$(touch MARKER)",
+    "`touch MARKER`",
+    "x;touch MARKER;x",
+    "\"; touch MARKER; \"",
+    "'; touch MARKER; '",
+    "x' $(touch MARKER) 'x",
+    "(touch MARKER)",
+    "x&touch MARKER&x",
+    "’; touch MARKER; ‘",
+];
+
+/// A module whose option, positional and help texts contain [`HOSTILE`].
+fn hostile_module() -> Result<Host> {
+    let help = json!(HOSTILE.join(" "));
+    let values = json!(HOSTILE.iter().chain(&["alphavalue"]).collect::<Vec<_>>());
+    Host::new(
+        &format!(
+            r#"
+            manifest_version = 1
+            id = "sample/fixture"
+            version = "1.0.0"
+            [compatibility]
+            host = "^1.0"
+            protocols = [1]
+            [[commands]]
+            root = "fixture"
+            [[commands.routes]]
+            path = ["report"]
+            help = {help}
+            executable = {{ entrypoint = "bin/run", mode = "structured" }}
+            arguments = [
+              {{ name = "choice", kind = "positional", help = {help}, completion = {{ kind = "values", values = {values} }} }},
+              {{ name = "format", kind = "option", help = {help}, completion = {{ kind = "values", values = {values} }} }},
+              {{ name = "only", kind = "option", help = {help}, completion = {{ kind = "values", values = ["$(touch MARKER)"] }} }},
+            ]
+            "#
+        ),
+        "sample/fixture",
+    )
+}
+
+#[trace("FR-049-AC-16")]
+#[test]
+fn completion_scripts_hold_only_inert_values_and_help_keeps_the_rest() -> Result {
+    let host = hostile_module()?;
+    for shell in ["bash", "zsh", "fish"] {
+        let script = host.run(&["completion", shell]);
+        assert_eq!(script.exit, ExitCode::SUCCESS, "{script:?}");
+        assert!(script.stdout.contains("alphavalue"), "{shell}");
+    }
+    let bash = host.run(&["completion", "bash"]).stdout;
+    assert!(!bash.contains("MARKER"), "{bash}");
+    // PowerShell reads each typographic quotation mark as an apostrophe.
+    let powershell = host.run(&["completion", "powershell"]).stdout;
+    assert!(!powershell.contains(['‘', '’']), "{powershell}");
+
+    let help = host.run(&["fixture", "report", "--help"]).stdout;
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for value in HOSTILE {
+        assert!(help.contains(value), "{value} is not in {help}");
+        let finished = host.run(&["fixture", "report", value, "--format", value]);
+        assert_eq!(finished.exit, ExitCode::SUCCESS, "{finished:?}");
+        let report: Value = serde_json::from_str(&finished.stdout)?;
+        assert_eq!(
+            report.pointer("/invocation/argv"),
+            Some(&json!([value, "--format", value]))
+        );
+    }
+    Ok(())
+}
+
+/// Load a completion script, complete one word and return the shell's output.
+fn complete_in(shell: &str, script: &Path, line: &str, directory: &Path) -> Result<String> {
+    let mut command = Command::new(shell);
+    command.current_dir(directory);
+    match shell {
+        "bash" => command.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            r#"source "$1"; read -r -a COMP_WORDS <<< "$2"; COMP_CWORD=${#COMP_WORDS[@]}
+               _ix ix "" "${COMP_WORDS[COMP_CWORD-1]}"; printf '%s\n' "${COMPREPLY[@]}""#,
+            "bash",
+        ]),
+        "fish" => command.args([
+            "--no-config",
+            "-c",
+            r#"source $argv[1]; complete -C "$argv[2] ""#,
+        ]),
+        _ => return complete_in_zsh(command, script, line),
+    };
+    let output = command.arg(script).arg(line).output()?;
+    assert!(output.status.success(), "{shell}: {output:?}");
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Zsh completes only from its line editor, which needs a terminal.
+fn complete_in_zsh(mut command: Command, script: &Path, line: &str) -> Result<String> {
+    let pair = openpty(None, None)?;
+    let slave = fs::File::from(pair.slave);
+    let mut master = fs::File::from(pair.master);
+    let mut child = Running(
+        command
+            .args(["-f", "-i"])
+            .env("TERM", "dumb")
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .stderr(slave)
+            .spawn()?,
+    );
+    let mut screen = String::new();
+    writeln!(
+        master,
+        "unset zle_bracketed_paste; autoload -U compinit; compinit -u -D; source '{}'; print 'loa'ded",
+        script.display()
+    )?;
+    read_screen(&mut master, &mut screen, "loaded")?;
+    screen.clear();
+    write!(master, "{line} \t")?;
+    read_screen(&mut master, &mut screen, "alphavalue")?;
+    child.0.kill()?;
+    Ok(screen)
+}
+
+fn read_screen(terminal: &mut fs::File, screen: &mut String, expected: &str) -> Result {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !screen.contains(expected) {
+        if Instant::now() > deadline {
+            return Err(format!("no {expected:?} on the screen: {screen:?}").into());
+        }
+        let mut ready = [PollFd::new(terminal.as_fd(), PollFlags::POLLIN)];
+        if poll(&mut ready, PollTimeout::from(100_u8))? > 0 {
+            let mut buffer = [0; 4096];
+            let read = io::Read::read(terminal, &mut buffer)?;
+            screen.push_str(&String::from_utf8_lossy(
+                buffer.get(..read).unwrap_or_default(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[trace("FR-049-AC-16")]
+#[test]
+fn completing_a_hostile_module_runs_nothing_in_an_installed_shell() -> Result {
+    let host = hostile_module()?;
+    for shell in ["bash", "zsh", "fish"] {
+        if Command::new(shell).arg("--version").output().is_err() {
+            assert_ne!(shell, "bash", "this test needs Bash");
+            println!("{shell} is not installed");
+            continue;
+        }
+        let script = host.scratch(shell);
+        fs::write(&script, host.run(&["completion", shell]).stdout)?;
+        for line in ["ix fixture report --format", "ix fixture report"] {
+            let directory = tempfile::tempdir_in(host.scratch.path())?;
+            let completed = complete_in(shell, &script, line, directory.path())
+                .map_err(|error| format!("{shell}: {error}"))?;
+            assert!(
+                completed.contains("alphavalue"),
+                "{shell} {line}: {completed}"
+            );
+            assert_eq!(fs::read_dir(directory.path())?.count(), 0, "{shell} {line}");
+        }
+    }
+    assert_eq!(host.authority.launches.get(), 0);
+    Ok(())
+}
+
+#[trace("FR-049-AC-11")]
+#[test]
+fn a_crash_without_a_report_always_has_the_same_reason() -> Result {
+    let host = Host::demo()?;
+    for _ in 0..60 {
+        host.run(&["demo", "inspect", "crash"]).failed(
+            Outcome::Internal,
+            "protocol_error",
+            Some("unclean_exit"),
+        );
+    }
+    Ok(())
+}
+
+/// The assembled host in its own process, with the production supervision.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Running {
+    /// Run `ix <args>`, optionally from a new session with this controlling terminal.
+    fn host(workspace: &Path, args: &[&str], session: Option<&Path>) -> Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", "module_tests::host_process", "--ignored"])
+            .env(DRIVER_WORKSPACE, workspace)
+            .env(DRIVER_ARGS, serde_json::to_string(args)?)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        if let Some(terminal) = session {
+            command.env(DRIVER_SESSION, terminal);
+        }
+        Ok(command)
+    }
+
+    fn signal(&self, signal: Signal) -> Result {
+        kill(Pid::from_raw(self.0.id().try_into()?), signal)?;
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err("the host did not end".into())
+    }
+}
+
+#[test]
+#[ignore = "started by the tests that need a separate host process"]
+fn host_process() -> Result {
+    let Ok(args) = std::env::var(DRIVER_ARGS) else {
+        return Ok(());
+    };
+    let mut terminal = None;
+    if let Some(path) = std::env::var_os(DRIVER_SESSION) {
+        setsid()?;
+        if !path.is_empty() {
+            // The first terminal that a session leader opens controls its session.
+            terminal = Some(fs::File::options().read(true).write(true).open(path)?);
+        }
+    }
+    let args = std::iter::once("ix".to_owned())
+        .chain(serde_json::from_str::<Vec<String>>(&args)?)
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    let mut host = Host::demo()?;
+    host.pending = None;
+    fs::write(host_group(&workspace()?), getpgrp().to_string())?;
+    let exit = crate::execute(
+        &args,
+        &host,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+        &Terminal::piped(),
+    );
+    drop((host, terminal));
+    let code = (0..=u8::MAX).find(|code| ExitCode::from(*code) == exit);
+    std::process::exit(code.map_or(255, i32::from))
+}
+
+fn host_group(workspace: &Path) -> PathBuf {
+    workspace.join("host-group")
+}
+
+#[trace("FR-049-AC-18", "FR-049-AC-12")]
+#[test]
+fn one_signal_ends_a_host_that_is_blocked_on_its_output() -> Result {
+    let workspace = tempfile::tempdir_in(workspace()?)?;
+    let file = workspace.path().join("pid");
+    // Nothing reads this pipe, so the host blocks once the module has filled it.
+    let (_reader, writer) = io::pipe()?;
+    let scenario = scenario_with("flood", &file);
+    let mut host = Running(
+        Running::host(workspace.path(), &["demo", "inspect", &scenario], None)?
+            .stderr(writer.try_clone()?)
+            .spawn()?,
+    );
+    wait_until(|| {
+        let mut capacity = [PollFd::new(writer.as_fd(), PollFlags::POLLOUT)];
+        file.exists() && poll(&mut capacity, PollTimeout::ZERO) == Ok(0)
+    });
+    host.signal(Signal::SIGTERM)?;
+    let started = Instant::now();
+    let status = host.wait()?;
+    assert_eq!(status.signal(), Some(15), "{status}");
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert_stopped(&file)
+}
+
+#[trace("FR-049-AC-18")]
+#[test]
+fn an_inherited_ignored_hangup_does_not_cancel_the_exchange() -> Result {
+    let workspace = tempfile::tempdir_in(workspace()?)?;
+    let gate = workspace.path().join("gate");
+    let log = workspace.path().join("log");
+    let scenario = scenario_with("gate", &gate);
+    let host = Running::host(workspace.path(), &["demo", "inspect", &scenario], None)?;
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", r#"trap "" HUP; exec "$0" "$@""#])
+        .arg(host.get_program())
+        .args(host.get_args())
+        .envs(
+            host.get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log)?);
+    let mut host = Running(command.spawn()?);
+    wait_until(|| fs::read_to_string(&log).is_ok_and(|log| log.contains("gate is closed")));
+    host.signal(Signal::SIGHUP)?;
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        host.0.try_wait()?.is_none(),
+        "{}",
+        fs::read_to_string(&log)?
+    );
+    fs::write(&gate, [])?;
+    let status = host.wait()?;
+    assert!(status.success(), "{status}: {}", fs::read_to_string(&log)?);
+    Ok(())
+}
+
+#[trace("FR-049-AC-17", "FR-049-AC-12")]
+#[test]
+fn the_controlling_terminal_decides_how_a_passthrough_child_is_signalled() -> Result {
+    let pair = openpty(None, None)?;
+    let terminal = ttyname(&pair.slave)?;
+    // An unread echo would delay the exit of a process that closes this terminal.
+    let mut quiet = tcgetattr(&pair.slave)?;
+    quiet.local_flags -= LocalFlags::ECHO;
+    tcsetattr(&pair.slave, SetArg::TCSANOW, &quiet)?;
+    let mut keyboard = fs::File::from(pair.master);
+    for controlled in [true, false] {
+        let workspace = tempfile::tempdir_in(workspace()?)?;
+        let file = workspace.path().join("group");
+        let session = if controlled {
+            terminal.as_path()
+        } else {
+            Path::new("")
+        };
+        let args = ["demo", "export", "count-signals", &file.to_string_lossy()];
+        let mut host = Running(
+            Running::host(workspace.path(), &args, Some(session))?
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        wait_until(|| file.exists());
+        let shared =
+            fs::read_to_string(&file)? == fs::read_to_string(host_group(workspace.path()))?;
+        assert_eq!(shared, controlled);
+
+        if controlled {
+            keyboard.write_all(b"\x03")?;
+        } else {
+            host.signal(Signal::SIGINT)?;
+        }
+        let interrupted = file.with_extension("interrupted");
+        wait_until(|| interrupted.exists());
+        // A second delivery would follow within one supervision interval.
+        thread::sleep(Duration::from_millis(200));
+        host.signal(Signal::SIGTERM)?;
+        let status = host.wait()?;
+        // The child reports the interrupts it counted before the termination.
+        assert_eq!(
+            status.code(),
+            Some(41),
+            "controlled: {controlled}, {status}"
+        );
+    }
     Ok(())
 }

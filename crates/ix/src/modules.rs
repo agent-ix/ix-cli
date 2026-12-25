@@ -206,6 +206,52 @@ pub(crate) fn extend(mut root: Command, registry: &ModuleRegistry<'_>) -> Comman
     commands.fold(root, |root, command| root.subcommand(definition(command)))
 }
 
+/// Make every admitted text inert in a script that the user's shell evaluates.
+///
+/// The generators place completion values where a shell expands them, and the Bash
+/// result then reaches the command line unquoted. No quoting survives all of those
+/// steps, so values that need any are left out.
+#[implements("FR-049-AC-16")]
+pub(crate) fn inert(command: Command) -> Command {
+    let command = match command.get_about().map(ToString::to_string) {
+        Some(about) => command.about(quotable(&about)),
+        None => command,
+    };
+    command
+        .mut_args(|arg| {
+            let values = arg.get_possible_values();
+            let kept = values
+                .iter()
+                .filter(|value| value.get_name().bytes().all(is_inert))
+                .cloned()
+                .collect::<Vec<_>>();
+            let help = arg.get_help().map(|help| quotable(&help.to_string()));
+            let arg = match help {
+                Some(help) => arg.help(help),
+                None => arg,
+            };
+            if kept.len() == values.len() {
+                arg
+            } else if kept.is_empty() {
+                arg.value_parser(OsStringValueParser::new())
+                    .value_hint(ValueHint::Other)
+            } else {
+                arg.value_parser(PossibleValuesParser::new(kept))
+            }
+        })
+        .mut_subcommands(inert)
+}
+
+fn is_inert(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"_-./:@+,".contains(&byte)
+}
+
+/// Spell every quotation mark that PowerShell accepts as the one that all the
+/// generators escape.
+fn quotable(help: &str) -> String {
+    help.replace(['\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'], "'")
+}
+
 fn definition(command: ModuleCommand<'_>) -> Command {
     let contribution = command.contribution();
     let routes = contribution.routes.iter().collect::<Vec<_>>();
@@ -344,7 +390,7 @@ fn arg(argument: &Argument) -> Arg {
 pub(crate) fn run(
     invocation: ModuleInvocation<'_>,
     registry: &ModuleRegistry<'_>,
-    supervision: io::Result<Supervision>,
+    supervision: io::Result<&Supervision>,
     config_root: Option<&OsStr>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
@@ -357,7 +403,7 @@ pub(crate) fn run(
     match invocation {
         ModuleInvocation::Passthrough { route, args } => {
             let status = route
-                .run_passthrough(&args, environment, &supervision)
+                .run_passthrough(&args, environment, supervision)
                 .map_err(|error| fail(error.into()))?;
             child_status(status).ok_or_else(|| fail(Failure::Status))
         }
@@ -368,7 +414,7 @@ pub(crate) fn run(
                 registry,
                 argv,
                 environment,
-                &supervision,
+                supervision,
                 output,
             )
             .map_err(|error| fail(error.into()))?;

@@ -30,7 +30,7 @@ serde_json = "1.0.151"
 tempfile = "3.27.0"
 
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", default-features = false, features = ["poll", "signal", "term"] }
+nix = { version = "0.31", default-features = false, features = ["poll", "process", "signal", "term"] }
 signal-hook = { version = "0.3.18", default-features = false }
 
 [lints]

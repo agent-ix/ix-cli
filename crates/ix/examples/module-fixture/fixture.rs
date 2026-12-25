@@ -63,6 +63,7 @@ fn passthrough(args: &[std::ffi::OsString]) -> Result<ExitCode> {
             wait_until(|| received.load(Ordering::SeqCst));
             Ok(ExitCode::from(7))
         }
+        Some("count-signals") => count_signals(path()?),
         Some("ignore-signal") => {
             let _received = ignore_termination()?;
             mark(path()?, &process::id().to_string())?;
@@ -71,6 +72,24 @@ fn passthrough(args: &[std::ffi::OsString]) -> Result<ExitCode> {
         }
         _ => record(args),
     }
+}
+
+/// Report this process's group, then count interrupts until termination.
+fn count_signals(path: &Path) -> Result<ExitCode> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&interrupted))?;
+    let terminated = ignore_termination()?;
+    mark(path, &nix::unistd::getpgrp().to_string())?;
+    let mut interrupts = 0;
+    let started = Instant::now();
+    while !terminated.load(Ordering::SeqCst) && started.elapsed() < ABANDONED {
+        if interrupted.swap(false, Ordering::SeqCst) {
+            interrupts += 1;
+            mark(&path.with_extension("interrupted"), "")?;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(ExitCode::from(40 + interrupts))
 }
 
 /// Write the native arguments and environment names after `record <path>`.
@@ -234,6 +253,19 @@ fn structured() -> Result<ExitCode> {
             return Ok(ExitCode::from(3));
         }
         "unfinished" => module.ready()?,
+        "crash" => {
+            module.ready()?;
+            return Ok(ExitCode::from(9));
+        }
+        "flood" => {
+            mark(path, &process::id().to_string())?;
+            module.ready()?;
+            // Each distinct message is a new line for a host that writes to a pipe.
+            for line in 0..200 {
+                module.progress(&format!("{line} {}", "x".repeat(4000)))?;
+            }
+            abandon();
+        }
         "descendant" => {
             let child = process::Command::new(env::current_exe()?)
                 .arg("hold")

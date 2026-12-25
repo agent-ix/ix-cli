@@ -16,7 +16,7 @@ mod modules;
 mod routes;
 mod terminal;
 
-use std::cell::LazyCell;
+use std::cell::{LazyCell, OnceCell};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -77,6 +77,8 @@ fn execute(
 ) -> ExitCode {
     // Only help, completion and roots outside the built-in tree read the registry.
     let modules = LazyCell::new(|| providers.modules());
+    // Dropped after the last write, so that a signal can end a blocked host.
+    let supervision = OnceCell::new();
     let mut command = routes::command();
     let parsed = command.try_get_matches_from_mut(args);
     let plan = match &parsed {
@@ -118,7 +120,9 @@ fn execute(
         terminal: &mut diagnostics,
     };
     let result = match plan {
-        Plan::Dispatch(selected) => dispatch::run(selected, providers, || &*modules, &mut output),
+        Plan::Dispatch(selected) => {
+            dispatch::run(selected, providers, || &*modules, &supervision, &mut output)
+        }
         Plan::Rejected(error) => Err(error),
         Plan::Parser(error) => match error.kind() {
             ErrorKind::DisplayHelp
