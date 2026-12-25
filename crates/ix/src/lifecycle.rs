@@ -39,7 +39,10 @@ pub(crate) fn selected(path: &[&str]) -> bool {
     matches!(
         path,
         ["modules" | "install" | "link" | "rollback" | "uninstall"]
-            | ["modules", "authority" | "grant" | "repair" | "revoke"]
+            | [
+                "modules",
+                "authority" | "grant" | "pin" | "repair" | "revoke" | "unpin"
+            ]
     )
 }
 
@@ -56,12 +59,21 @@ pub(crate) fn run(
     fetcher: fn() -> NativeFetcher<'static>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    match path {
+        ["modules"] if args.get_flag("outdated") => {
+            return crate::module_updates::outdated(args, fetcher, output);
+        }
+        ["modules", "pin"] => return crate::module_updates::pin(args, true, output),
+        ["modules", "unpin"] => return crate::module_updates::pin(args, false, output),
+        _ => {}
+    }
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
     let exists = roots.user().try_exists().map_err(|_| inaccessible())?;
+    // Without state there is nothing to list or recover.
     if matches!(path, ["modules"] | ["modules", "repair"]) && !exists {
         return if path.len() == 1 {
             listings(&[], args.get_flag("json"), output.stdout)
@@ -218,8 +230,13 @@ fn change(
                 resolve(args, scope, admission.platform(), &marketplace, access)?
             };
             let plan = installer.plan(lock, activate(), None)?;
-            let approval =
-                confirm_install(output, &plan, &authority, approved_release()?.as_ref())?;
+            let approval = confirm_install(
+                output,
+                &plan,
+                &authority,
+                "",
+                approved_release()?.as_ref(),
+            )?;
             installer.install(&plan, &approval, None, access, &Uninterrupted)?
         }
         ["link"] => {
@@ -233,8 +250,13 @@ fn change(
             let link = installer.capture_link(directory, &Uninterrupted)?;
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
-            let approval =
-                confirm_install(output, &plan, &authority, approved_release()?.as_ref())?;
+            let approval = confirm_install(
+                output,
+                &plan,
+                &authority,
+                "",
+                approved_release()?.as_ref(),
+            )?;
             installer.install(
                 &plan,
                 &approval,
@@ -311,15 +333,16 @@ fn module_request(value: &str) -> Option<ModuleRequest> {
 
 /// Present an install and record trust for the artifacts it newly covers.
 #[implements("FR-115-AC-2", "FR-133-AC-1")]
-fn confirm_install(
+pub(crate) fn confirm_install(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &InstallPlan,
     store: &AuthorityStore,
+    heading: &str,
     preapproved: Option<&ApprovedRelease>,
 ) -> Result<InstallApproval, HostError> {
     let mut untrusted = Vec::new();
     let mut report = format!(
-        "Install in {} at generation {}{}.",
+        "{heading}Install in {} at generation {}{}.",
         scope_directory(plan.scope()).display(),
         plan.scope().generation(),
         if plan.activates() {

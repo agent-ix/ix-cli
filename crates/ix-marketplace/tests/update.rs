@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Module standings, update planning and pins against real local catalog files (FR-184).
+
+#![allow(clippy::indexing_slicing, clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::BTreeSet;
+use std::fs;
+
+use ix_marketplace::lifecycle::{
+    ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, UpdatePlanning,
+    UpdateSelection, plan_update, standings,
+};
+use ix_marketplace::{
+    ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogEntry, CatalogError, CatalogIndex,
+    CatalogRelease, CatalogSource, CatalogSourceId, ContributionDeclaration, ContributionKey,
+    ContributionKind, ContributionName, DependencyRequirement, InstallScope, LocalCatalogPath,
+    Marketplace, ModuleId, ModuleName, ModuleRequest, NativeFetcher, PlatformArtifact, PublisherId,
+    ResolutionLock, ResolutionRequest, SearchMode, SourceLocation, TargetPlatform, write_index,
+};
+use ix_trace_rs::trace;
+use serde_json::json;
+use tempfile::{TempDir, tempdir};
+
+fn platform() -> TargetPlatform {
+    TargetPlatform::try_new("linux/x86_64").unwrap()
+}
+
+fn id(name: &str) -> ModuleId {
+    ModuleId::try_new("tools", name).unwrap()
+}
+
+fn digest() -> ArtifactDigest {
+    ArtifactDigest::try_new(&format!("sha256:{}", "a".repeat(64))).unwrap()
+}
+
+fn entry(name: &str, version: &str, dependencies: &[(&str, &str)]) -> CatalogEntry {
+    let release = CatalogRelease {
+        artifacts: vec![PlatformArtifact {
+            platform: platform(),
+            digest: digest(),
+            location: None,
+        }],
+        dependencies: dependencies
+            .iter()
+            .map(|(name, range)| DependencyRequirement {
+                module: id(name),
+                version: range.parse().unwrap(),
+                source: None,
+            })
+            .collect(),
+        contributions: vec![ContributionDeclaration {
+            key: ContributionKey {
+                kind: ContributionKind::Command,
+                name: ContributionName::try_new("run").unwrap(),
+            },
+            members: Vec::new(),
+        }],
+    };
+    CatalogEntry::new(
+        ModuleName::try_new(name).unwrap(),
+        version.parse().unwrap(),
+        vec![ContributionKind::Command],
+    )
+    .with_release(release)
+}
+
+struct Fixture {
+    temp: TempDir,
+    scope: InstallScope,
+    source: CatalogSource,
+}
+
+impl Fixture {
+    /// `alpha` and `beta` have newer versions, and so does the bundle with its member.
+    fn new() -> Self {
+        let temp = tempdir().unwrap();
+        let state = temp.path().join("state");
+        let catalog = temp.path().join("catalog");
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&catalog).unwrap();
+        let publisher = PublisherId::try_new("tools").unwrap();
+        let entries = vec![
+            entry("alpha", "1.0.0", &[]),
+            entry("alpha", "1.1.0", &[]),
+            entry("beta", "1.0.0", &[]),
+            entry("beta", "1.1.0", &[]),
+            entry("bundle", "1.0.0", &[("member", "=1.0.0")]),
+            entry("bundle", "2.0.0", &[("member", "=2.0.0")]),
+            entry("member", "1.0.0", &[]),
+            entry("member", "2.0.0", &[]),
+        ];
+        write_index(
+            &catalog,
+            &CatalogIndex::try_new(publisher.clone(), entries).unwrap(),
+        )
+        .unwrap();
+        let source = CatalogSource::new(
+            CatalogSourceId::try_new("local").unwrap(),
+            publisher,
+            SourceLocation::Local {
+                path: LocalCatalogPath::try_new(&catalog.join("ix-index.json")).unwrap(),
+            },
+        );
+        Self {
+            scope: InstallScope::user(&state).unwrap(),
+            source,
+            temp,
+        }
+    }
+
+    fn resolve(
+        &self,
+        roots: &[ModuleRequest],
+        pins: &[ArtifactIdentity],
+    ) -> Result<ResolutionLock, CatalogError> {
+        Marketplace::try_new(
+            [self.source.clone()],
+            CatalogCache::new(self.temp.path().join("cache")),
+            NativeFetcher::new(),
+        )
+        .unwrap()
+        .resolve(
+            ResolutionRequest {
+                scope: &self.scope,
+                platform: &platform(),
+                roots,
+                pins,
+            },
+            SearchMode::Refresh,
+            2,
+        )
+        .map(ix_marketplace::Resolution::into_lock)
+    }
+
+    /// Every module installed at 1.0.0 and active.
+    fn statuses(&self, pinned: &[&str]) -> Vec<ModuleStatus> {
+        let rows: Vec<_> = ["alpha", "beta", "bundle", "member", "linked"]
+            .into_iter()
+            .zip(0_u32..)
+            .map(|(name, index)| {
+                let serial = json!({"scope": vec![0_u8; 32], "generation": 1, "index": index});
+                ModuleListing {
+                    artifact: ArtifactIdentity {
+                        source: self.source.id().clone(),
+                        module: id(name),
+                        version: "1.0.0".parse().unwrap(),
+                        platform: platform(),
+                        digest: digest(),
+                    },
+                    receipt: serde_json::from_value(serial.clone()).unwrap(),
+                    activation: Some(serde_json::from_value(serial).unwrap()),
+                    ineligible: None,
+                }
+            })
+            .collect();
+        let pins: BTreeSet<_> = pinned.iter().map(|name| id(name)).collect();
+        standings(&rows, &pins, &|roots, held| self.resolve(roots, held)).unwrap()
+    }
+
+    fn plan(&self, statuses: &[ModuleStatus], selection: &UpdateSelection) -> ModuleUpdate {
+        match plan_update(statuses, selection, &|roots, held| {
+            self.resolve(roots, held)
+        })
+        .unwrap()
+        {
+            UpdatePlanning::Ready(update) => *update,
+            UpdatePlanning::NothingToMove => panic!("expected a move"),
+        }
+    }
+}
+
+fn moves(update: &ModuleUpdate) -> Vec<(String, String)> {
+    update
+        .moves
+        .iter()
+        .map(|change| (change.module.name().to_owned(), change.to.to_string()))
+        .collect()
+}
+
+fn expected(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(name, version)| ((*name).to_owned(), (*version).to_owned()))
+        .collect()
+}
+
+#[trace("FR-184-AC-1")]
+#[test]
+fn each_active_module_has_one_standing() {
+    let statuses = Fixture::new().statuses(&["beta"]);
+    let actual: Vec<_> = statuses.iter().map(|status| &status.standing).collect();
+    let behind = |version: &str| ModuleStanding::Behind {
+        available: version.parse().unwrap(),
+    };
+    assert_eq!(
+        actual,
+        [
+            &behind("1.1.0"),
+            &ModuleStanding::Pinned,
+            &behind("2.0.0"),
+            &behind("2.0.0"),
+            &ModuleStanding::Unlisted,
+        ]
+    );
+}
+
+#[trace("FR-184-AC-2", "FR-184-AC-4")]
+#[test]
+fn one_lock_moves_modules_and_a_bundle_and_holds_a_pin() {
+    let fixture = Fixture::new();
+    let update = fixture.plan(&fixture.statuses(&["beta"]), &UpdateSelection::All);
+    assert_eq!(
+        moves(&update),
+        expected(&[("alpha", "1.1.0"), ("bundle", "2.0.0"), ("member", "2.0.0")])
+    );
+    assert_eq!(update.pinned.len(), 1);
+    assert_eq!(update.pinned[0].module, id("beta"));
+}
+
+#[trace("FR-184-AC-2")]
+#[test]
+fn a_named_update_moves_only_its_own_closure() {
+    let fixture = Fixture::new();
+    let statuses = fixture.statuses(&[]);
+    let alpha = fixture.plan(&statuses, &UpdateSelection::One(id("alpha")));
+    assert_eq!(moves(&alpha), expected(&[("alpha", "1.1.0")]));
+    let bundle = fixture.plan(&statuses, &UpdateSelection::One(id("bundle")));
+    assert_eq!(
+        moves(&bundle),
+        expected(&[("bundle", "2.0.0"), ("member", "2.0.0")])
+    );
+}
+
+#[trace("FR-184-AC-4")]
+#[test]
+fn pins_belong_to_one_scope_and_can_be_removed() {
+    let fixture = Fixture::new();
+    let project = fixture.temp.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let state = fixture.scope.state_root();
+    let user = ModulePins::new(&fixture.scope);
+    let other = ModulePins::new(&InstallScope::project(state, &project).unwrap());
+    user.set(id("alpha"), true).unwrap();
+    assert_eq!(user.read().unwrap(), BTreeSet::from([id("alpha")]));
+    assert_eq!(other.read().unwrap(), BTreeSet::new());
+    user.set(id("alpha"), false).unwrap();
+    assert_eq!(user.read().unwrap(), BTreeSet::new());
+}

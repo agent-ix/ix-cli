@@ -28,6 +28,7 @@ from static discovery to receipt verification, activation, recovery and use.
 - [FR-133 Manage module trust and operation grants](./FR-133-manage-operator-authority.md)
 - [FR-180 Admit a module's deployment definition](./FR-180-module-deployment-definitions.md)
 - [FR-208 Report the lifecycle state of each module receipt](./FR-208-report-module-state.md)
+- [FR-184 Update installed modules](./FR-184-update-installed-modules.md)
 
 ## Verification
 

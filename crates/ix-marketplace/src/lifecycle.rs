@@ -14,6 +14,7 @@ mod inputs;
 mod installed;
 mod model;
 mod store;
+mod update;
 
 pub use admission::CanonicalAdmission;
 pub use artifact::{ArtifactLimits, LocalArtifacts};
@@ -37,4 +38,8 @@ pub use model::{
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
     FailurePoint, GenerationId, LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError,
     ModuleListing, Publication, ReceiptId, TrustId, Uninterrupted,
+};
+pub use update::{
+    ModuleMove, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, Replaced, Resolve,
+    UpdatePlanning, UpdateSelection, plan_update, standings,
 };

@@ -135,6 +135,9 @@ impl Providers for BaseDistribution<'_> {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["update"] if args.get_flag("modules") || args.contains_id("module") => {
+                crate::module_updates::update(args, self.catalog_fetcher, output)
+            }
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
             ["local", "ephemeral", "run"] => crate::ephemeral::run(args),
@@ -178,7 +181,7 @@ impl Providers for BaseDistribution<'_> {
         args: &ArgMatches,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) {
-        crate::update::automatic(args, output);
+        crate::update::automatic(args, self.catalog_fetcher, output);
     }
 }
 
@@ -237,9 +240,8 @@ impl Selection<'_> {
             ["tunnel", _] => Observed::Tunnel,
             ["module", _] => Observed::ModuleAuthoring,
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
-            ["install" | "link" | "uninstall" | "rollback" | "modules"] | ["modules", "repair"] => {
-                Observed::ModuleLifecycle
-            }
+            ["install" | "link" | "uninstall" | "rollback" | "modules"]
+            | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
             ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
             ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
             ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
@@ -546,6 +548,8 @@ mod tests {
             ("module validate .", Some(Observed::ModuleAuthoring)),
             ("modules", Some(Observed::ModuleLifecycle)),
             ("modules repair", Some(Observed::ModuleLifecycle)),
+            ("modules pin a/b", Some(Observed::ModuleLifecycle)),
+            ("modules unpin a/b", Some(Observed::ModuleLifecycle)),
             ("install a/b", Some(Observed::ModuleLifecycle)),
             ("install a/b --offline", None),
             ("link .", Some(Observed::ModuleLifecycle)),
