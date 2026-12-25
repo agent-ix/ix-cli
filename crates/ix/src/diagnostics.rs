@@ -12,8 +12,11 @@ use ix_cli_kit::Outcome;
 use ix_cli_kit::exit::RESERVED_COMMAND_NOT_FOUND;
 use ix_cli_kit::streams::{DiagnosticFields, DiagnosticsFormat, Record};
 use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
+use ix_marketplace::{CatalogError, CatalogErrorCode};
 use ix_trace_rs::implements;
 use ix_ui::TerminalSession;
+
+use crate::marketplace;
 
 #[derive(Clone, Copy)]
 enum ErrorCode {
@@ -23,6 +26,7 @@ enum ErrorCode {
     ProviderFailed,
     OutputFailed,
     Configuration(ConfigErrorCode),
+    Marketplace(CatalogErrorCode),
 }
 
 impl ErrorCode {
@@ -34,6 +38,7 @@ impl ErrorCode {
             Self::ProviderFailed => "provider_failed",
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
+            Self::Marketplace(reason) => reason.as_str(),
         }
     }
 }
@@ -77,6 +82,8 @@ pub(crate) enum HostError {
     OutputWrite(#[source] io::Error),
     #[error(transparent)]
     Configuration(#[from] ConfigError),
+    #[error(transparent)]
+    Marketplace(#[from] CatalogError),
 }
 
 impl HostError {
@@ -108,6 +115,7 @@ impl HostError {
             | Self::ChildStatus(_) => ErrorCode::ProviderFailed,
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
+            Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
         }
     }
 
@@ -119,6 +127,7 @@ impl HostError {
             ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
             ErrorCode::ProviderFailed | ErrorCode::OutputFailed => Outcome::Internal.into(),
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
+            ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
         }
     }
 
@@ -135,6 +144,9 @@ impl HostError {
                     "configuration",
                     &error.to_string(),
                 ));
+            }
+            Self::Marketplace(error) => {
+                return write(marketplace::record(error, &error.to_string()));
             }
             Self::OptionalUnavailable { route, activation } => DiagnosticFields {
                 subject: Some(route),

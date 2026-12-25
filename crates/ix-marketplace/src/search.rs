@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Cache-first marketplace search and exact module selection (FR-073).
+
+use std::collections::BTreeMap;
+
+use ix_trace_rs::implements;
+use semver::Version;
+use serde::Serialize;
+
+use crate::index::newest_first;
+use crate::storage::Snapshot;
+use crate::{
+    CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource,
+    CatalogSourceId, ContributionKind, ModuleName, PublisherId,
+};
+
+/// Controls whether search can obtain a new catalog snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SearchMode {
+    /// Use the last validated snapshot, fetching a missing source.
+    CacheFirst,
+    /// Use cached metadata only, with no access to catalog sources.
+    Offline,
+    /// Obtain and validate a new snapshot for each selected source.
+    Refresh,
+}
+
+/// Source scope, filter, fetch policy and invocation time for one search.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchRequest<'a> {
+    /// Optional case-insensitive substring of a name or qualified name.
+    pub query: Option<&'a str>,
+    /// Optional exact source ID to search.
+    pub source: Option<&'a CatalogSourceId>,
+    /// When to fetch the registered catalog locators.
+    pub mode: SearchMode,
+    /// Invocation time in Unix epoch seconds, used for snapshot age.
+    pub now: u64,
+}
+
+/// Whether a discovery row came from a new fetch or a previous snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataOrigin {
+    /// The current search fetched and validated this catalog.
+    Fetched,
+    /// A previous refresh or search fetched and validated this catalog.
+    Cached,
+}
+
+/// Marketplace metadata for one advertised module version.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CatalogRow {
+    /// Registered catalog source ID.
+    pub source: CatalogSourceId,
+    /// Publisher bound to the source.
+    pub publisher: PublisherId,
+    /// Unqualified module name.
+    pub name: ModuleName,
+    /// Complete version advertised by the index.
+    pub version: Version,
+    /// Types of contributions advertised by this version.
+    pub contributions: Vec<ContributionKind>,
+    /// Search provenance, independent of installation authority.
+    pub origin: MetadataOrigin,
+    /// Seconds elapsed since the snapshot was fetched.
+    pub age_seconds: u64,
+}
+
+/// A current search could not read a selected source.
+#[derive(Debug)]
+pub struct SearchFailure {
+    /// The selected source that produced the failure.
+    pub source: CatalogSourceId,
+    /// Source-specific diagnostic.
+    pub error: CatalogError,
+}
+
+/// Ordered discovery rows plus any selected sources that produced no snapshot.
+#[derive(Debug)]
+pub struct SearchReport {
+    /// Matching module versions in canonical order.
+    pub rows: Vec<CatalogRow>,
+    /// Failures in source-ID order, including in a partial search.
+    pub failures: Vec<SearchFailure>,
+}
+
+/// Catalog search over immutable operator registrations and a selected cache directory.
+pub struct Marketplace<F> {
+    sources: BTreeMap<CatalogSourceId, CatalogSource>,
+    cache: CatalogCache,
+    fetcher: F,
+}
+
+impl<F: CatalogFetcher> Marketplace<F> {
+    /// Creates a marketplace using the supplied source registrations and fetcher.
+    ///
+    /// # Errors
+    /// Returns `catalog_source_invalid` if any source ID appears more than once.
+    #[implements("FR-072-AC-1")]
+    pub fn try_new(
+        sources: impl IntoIterator<Item = CatalogSource>,
+        cache: CatalogCache,
+        fetcher: F,
+    ) -> Result<Self, CatalogError> {
+        let mut registered = BTreeMap::new();
+        for source in sources {
+            let id = source.id().clone();
+            if let std::collections::btree_map::Entry::Vacant(slot) = registered.entry(id.clone()) {
+                slot.insert(source);
+            } else {
+                return Err(CatalogError::new(
+                    CatalogErrorCode::SourceInvalid,
+                    "duplicate catalog source ID",
+                )
+                .with_context("source", id.as_str()));
+            }
+        }
+        Ok(Self {
+            sources: registered,
+            cache,
+            fetcher,
+        })
+    }
+
+    /// Returns matching rows and source diagnostics under the requested fetch policy.
+    ///
+    /// # Errors
+    /// Returns `catalog_source_unknown` if the requested source ID is unregistered.
+    /// Fetch, cache and publisher failures appear in the returned report.
+    #[implements("FR-073-AC-1", "FR-073-AC-3")]
+    pub fn search(&self, request: SearchRequest<'_>) -> Result<SearchReport, CatalogError> {
+        let mut report = SearchReport {
+            rows: Vec::new(),
+            failures: Vec::new(),
+        };
+        let query = request.query.map(str::to_ascii_lowercase);
+        if let Some(id) = request.source {
+            let source = self.sources.get(id).ok_or_else(|| {
+                CatalogError::new(CatalogErrorCode::SourceUnknown, "unknown catalog source")
+                    .with_context("source", id.as_str())
+            })?;
+            self.collect(source, request, query.as_deref(), &mut report);
+        } else {
+            for source in self.sources.values() {
+                self.collect(source, request, query.as_deref(), &mut report);
+            }
+        }
+        report.rows.sort_unstable_by(|left, right| {
+            (&left.name, &left.publisher, &left.source)
+                .cmp(&(&right.name, &right.publisher, &right.source))
+                .then_with(|| newest_first(&left.version, &right.version))
+        });
+        Ok(report)
+    }
+
+    /// Finds versions for one exact module after refusing ambiguity or incomplete results.
+    ///
+    /// Interprets `selector` as `name` or `publisher/name`. Applies the source and
+    /// fetch mode from `request` to the entire exact selection.
+    ///
+    /// # Errors
+    /// Returns the stable selection, ambiguity, conflict, or source failure code.
+    #[implements("FR-073-AC-3")]
+    pub fn select(
+        &self,
+        selector: &str,
+        source: Option<&CatalogSourceId>,
+        mode: SearchMode,
+        now: u64,
+    ) -> Result<Vec<CatalogRow>, CatalogError> {
+        let (publisher, name) = match selector.split_once('/') {
+            Some((publisher, name)) => (
+                Some(PublisherId::try_new(publisher).map_err(|_| invalid_selector())?),
+                name,
+            ),
+            None => (None, selector),
+        };
+        let name = ModuleName::try_new(name)?;
+        let report = self.search(SearchRequest {
+            query: Some(name.as_str()),
+            source,
+            mode,
+            now,
+        })?;
+        if let Some(failure) = report.failures.into_iter().next() {
+            return Err(failure.error);
+        }
+        let matches: Vec<CatalogRow> = report
+            .rows
+            .into_iter()
+            .filter(|row| {
+                row.name == name
+                    && publisher
+                        .as_ref()
+                        .is_none_or(|publisher| row.publisher == *publisher)
+            })
+            .collect();
+        let Some(first) = matches.first() else {
+            return Err(CatalogError::new(
+                CatalogErrorCode::ModuleMissing,
+                "module is absent from the selected catalogs",
+            ));
+        };
+        if matches.iter().any(|row| row.publisher != first.publisher) {
+            return Err(CatalogError::new(
+                CatalogErrorCode::ModuleAmbiguous,
+                "module name matches multiple publishers",
+            ));
+        }
+        if matches.iter().any(|row| row.source != first.source) {
+            return Err(CatalogError::new(
+                CatalogErrorCode::ResolutionConflict,
+                "qualified module is listed by multiple sources",
+            ));
+        }
+        Ok(matches)
+    }
+
+    fn collect(
+        &self,
+        source: &CatalogSource,
+        request: SearchRequest<'_>,
+        query: Option<&str>,
+        report: &mut SearchReport,
+    ) {
+        let (snapshot, origin) = match self.snapshot(source, request.mode, request.now) {
+            Ok(result) => result,
+            Err(error) => {
+                report.failures.push(SearchFailure {
+                    source: source.id().clone(),
+                    error: error.with_context("source", source.id().as_str()),
+                });
+                return;
+            }
+        };
+        let publisher = snapshot.index.publisher();
+        for entry in snapshot.index.entries() {
+            if let Some(query) = query
+                && !entry.name().as_str().contains(query)
+                && !format!("{publisher}/{}", entry.name()).contains(query)
+            {
+                continue;
+            }
+            report.rows.push(CatalogRow {
+                source: source.id().clone(),
+                publisher: publisher.clone(),
+                name: entry.name().clone(),
+                version: entry.version().clone(),
+                contributions: entry.contributions().to_vec(),
+                origin,
+                age_seconds: request.now.saturating_sub(snapshot.fetched_at),
+            });
+        }
+    }
+
+    #[implements("FR-073-AC-1", "FR-073-AC-2", "FR-073-AC-4")]
+    fn snapshot(
+        &self,
+        source: &CatalogSource,
+        mode: SearchMode,
+        now: u64,
+    ) -> Result<(Snapshot, MetadataOrigin), CatalogError> {
+        if mode != SearchMode::Refresh
+            && let Some(snapshot) = self.cache.read(source)?
+        {
+            return Ok((snapshot, MetadataOrigin::Cached));
+        }
+        if mode == SearchMode::Offline {
+            return Err(CatalogError::new(
+                CatalogErrorCode::OfflineCacheMiss,
+                "catalog source has no matching cached snapshot",
+            ));
+        }
+        let snapshot = self.fetch_snapshot(source, now)?;
+        self.cache.publish(&snapshot)?;
+        Ok((snapshot, MetadataOrigin::Fetched))
+    }
+
+    #[implements("FR-072-AC-1", "FR-073-AC-2")]
+    fn fetch_snapshot(&self, source: &CatalogSource, now: u64) -> Result<Snapshot, CatalogError> {
+        let bytes = self.fetcher.fetch(source)?;
+        let index = CatalogIndex::decode(&bytes)?;
+        if index.publisher() != source.publisher() {
+            return Err(CatalogError::new(
+                CatalogErrorCode::PublisherMismatch,
+                "publisher does not match the registered catalog source",
+            )
+            .with_context("publisher", index.publisher().as_str())
+            .with_context("expected_publisher", source.publisher().as_str()));
+        }
+        Ok(Snapshot::new(source.clone(), now, index))
+    }
+}
+
+fn invalid_selector() -> CatalogError {
+    CatalogError::new(
+        CatalogErrorCode::SelectionInvalid,
+        "invalid exact marketplace module selection",
+    )
+}

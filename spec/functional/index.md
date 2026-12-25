@@ -7,6 +7,7 @@ description: "Index of artifacts in this directory."
 
 ## Contents
 
+* [Marketplace catalogs](./catalog/index.md) - Discovery and index generation.
 * [Core](./core/index.md) - Core artifacts.
 * [Elements](./elements/index.md) - Elements artifacts.
 * [Local](./local/index.md) - Local artifacts.

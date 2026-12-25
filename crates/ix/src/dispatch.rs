@@ -19,6 +19,7 @@ use serde::Serialize;
 
 use crate::LONG_VERSION;
 use crate::diagnostics::HostError;
+use crate::marketplace;
 use crate::routes::{self, ALIASES};
 
 pub(crate) struct InvocationOutput<'a, 'writer, W: Write, E: Write> {
@@ -45,7 +46,14 @@ pub(crate) trait Providers {
 pub(crate) struct BaseDistribution;
 
 impl Providers for BaseDistribution {
-    #[implements("FR-077-AC-1", "FR-077-AC-2", "FR-077-AC-3")]
+    #[implements(
+        "FR-072-AC-4",
+        "FR-073-AC-5",
+        "FR-074-AC-3",
+        "FR-077-AC-1",
+        "FR-077-AC-2",
+        "FR-077-AC-3"
+    )]
     fn builtin(
         &self,
         route: BuiltinRoute<'_>,
@@ -54,7 +62,11 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
-            _ => Err(HostError::BuiltinUnavailable(route.0.join(" "))),
+            path => {
+                let selected = marketplace::Route::from_path(path)
+                    .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;
+                marketplace::Invocation::bind(selected, args)?.run(output)
+            }
         }
     }
 
@@ -128,29 +140,43 @@ pub(crate) struct Selection<'a>(Operation<'a>);
 
 impl Selection<'_> {
     pub(crate) fn machine_result(&self) -> bool {
-        matches!(self.0, Operation::Version(VersionFormat::Json))
+        match &self.0 {
+            Operation::Version(VersionFormat::Json) => true,
+            Operation::Builtin(invocation) => marketplace::Route::from_path(&invocation.route.0)
+                .is_some_and(|route| route.machine_result(invocation.args)),
+            _ => false,
+        }
     }
 }
 
 #[implements("FR-048-AC-7")]
 pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
     let mut args = args.iter().skip(1);
+    let supports_json = match route_token(&mut args) {
+        Some("version" | "search") => true,
+        Some("marketplace") => {
+            matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
+        }
+        _ => false,
+    };
+    supports_json
+        && args
+            .take_while(|arg| *arg != "--")
+            .any(|arg| arg == "--json")
+}
+
+fn route_token<'a>(args: &mut impl Iterator<Item = &'a OsString>) -> Option<&'a str> {
     while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--") | None => return false,
-            Some("--config-root" | "--diagnostics-format") => {
+        match arg.to_str()? {
+            "--" => return None,
+            "--config-root" | "--diagnostics-format" => {
                 args.next();
             }
-            Some(value) if value.starts_with('-') => {}
-            Some("version") => {
-                return args
-                    .take_while(|arg| *arg != "--")
-                    .any(|arg| arg == "--json");
-            }
-            Some(_) => return false,
+            value if value.starts_with('-') => {}
+            value => return Some(value),
         }
     }
-    false
+    None
 }
 
 #[derive(Clone, Copy)]
