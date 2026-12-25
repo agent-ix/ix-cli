@@ -42,3 +42,7 @@ in.
 | FR-187-AC-2 | The unattended setting approves only the exact named release; malformed values are refused. | Test |
 | FR-187-AC-3 | A removed starter module is not restored by an update, and set update and rollback act on all members together. | Test |
 | FR-187-AC-4 | A standalone `quoin` or `quire` is reported and left unchanged. | Test |
+
+## Dependencies
+
+- [FR-186](./FR-186-official-catalog.md) supplies the catalog that lists the bundle.

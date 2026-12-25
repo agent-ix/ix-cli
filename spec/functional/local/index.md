@@ -86,7 +86,7 @@ description: "Index of artifacts in this directory."
 * [FR-183 Admit tunnel changes from an approved routing profile](./FR-183-admit-tunnel-from-approved-profile.md)
 * [FR-184 Choose the host ports of each local cluster](./FR-184-cluster-host-ports.md)
 * [FR-185 Run a command in a throwaway local environment](./FR-185-throwaway-environment.md)
-* [FR-190 Report the running local cluster as JSON](./FR-190-local-inventory-report.md)
+* [FR-190 Report the apps of the local cluster as JSON](./FR-190-local-inventory-report.md)
 * [FR-209 Report the state of the selected cluster](./FR-209-report-cluster-state.md)
 * [FR-210 Report the state of each local release](./FR-210-report-release-state.md)
 * [FR-211 Resolve the identity bootstrap state before a write](./FR-211-resolve-identity-bootstrap-state.md)

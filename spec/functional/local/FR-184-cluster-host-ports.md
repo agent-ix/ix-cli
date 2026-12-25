@@ -28,3 +28,7 @@ A named cluster has its own kubeconfig context `kind-<name>` and its own in-clus
 | FR-184-AC-2 | `auto` yields two different non-zero ports. Zero, a non-number, a number above 65535 and two equal ports are refused before any provider effect. | Test |
 | FR-184-AC-3 | The kind node configuration maps node ports 80 and 443 to the selected host ports. | Test |
 | FR-184-AC-4 | A named cluster with chosen ports keeps its host data under `~/.ix/clusters/<name>`. The `platform` cluster and existing clusters without chosen ports keep the shared directories. | Test |
+
+## Dependencies
+
+- [FR-066](./FR-066-cluster-infrastructure-bootstrap.md) creates the cluster.

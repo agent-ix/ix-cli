@@ -47,3 +47,8 @@ The cluster has its own host data directory (FR-184), which is removed with it. 
 | FR-185-AC-3 | `--keep` leaves the cluster and its record. A failed deletion reports `Leftover` and keeps the record. | Test |
 | FR-185-AC-4 | Cleanup selects only records with an `ix-e2e-` name whose lock is free. | Test |
 | FR-185-AC-5 | Saved diagnostics contain neither a cluster Secret value nor a password, token or authorization value. | Test |
+
+## Dependencies
+
+- [FR-184](./FR-184-cluster-host-ports.md) chooses free host ports.
+- [FR-181](./FR-181-plan-installed-profiles.md) deploys the selected profile.

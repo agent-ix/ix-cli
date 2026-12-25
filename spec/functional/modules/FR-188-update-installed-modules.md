@@ -29,7 +29,11 @@ newer catalog version and move them forward in one approved activation.
 - Before any change the host shall present every module that moves, from which version to which, and every pinned module, and ask once.
 - The update publishes one activation generation. A refused, failed or interrupted update leaves the earlier active set.
 - After an update the host shall print the `ix rollback` command that selects the earlier receipts.
-- If admission refuses a newer version, for example because it needs a newer `ix`, then the host shall report that reason and install nothing.
+- If a newer version needs a newer `ix`, then the host shall hold that module, and each module whose newer version needs it, at the installed version. It shall update the other modules, name each held module and its refused version, and say to run `ix update`. When the operator named that module, the host shall refuse with the same reason and install nothing.
+- The host shall ask again only when the update without the held modules contains an artifact that the operator did not approve.
+- If admission refuses a newer version for another reason, then the host shall report that reason and install nothing.
+- The host shall read the standings from the sources that search and install read, with the official catalog of [FR-186](../catalog/FR-186-official-catalog.md).
+- The host shall hold one lock from the read to the write of the pins, so that two pin commands both take effect.
 - After an eligible command, the notice of [FR-142](../host/FR-142-cached-update-notices.md) shall also report modules with newer versions in the cached catalog. It follows the same settings and silence, and contacts no source.
 - The host shall update no module without this request. `update.autoInstall` does not cover modules.
 
@@ -41,8 +45,9 @@ newer catalog version and move them forward in one approved activation.
 | FR-188-AC-2 | Two modules and a bundle update after one approval in one generation, and the printed `ix rollback` command restores the earlier versions. | Test |
 | FR-188-AC-3 | A declined approval or a missing artifact leaves the earlier active set. | Test |
 | FR-188-AC-4 | A pinned module keeps its version through `ix update --modules` and is listed as pinned. | Test |
-| FR-188-AC-5 | A newer version whose manifest needs a newer host reports that reason and is not installed. | Test |
+| FR-188-AC-5 | Of two `behind` modules, one needs a newer host. The other one is updated after one approval, the held one keeps its version, and the report names it and `ix update`. A request for only the held module is refused and changes nothing. | Test |
 | FR-188-AC-6 | The module notice appears only when automatic checks are active and the cached catalog has a newer version, and it causes zero source calls. | Test |
+| FR-188-AC-7 | Two concurrent pin commands for different modules leave both pins. | Test |
 
 ## Dependencies
 

@@ -1,44 +1,55 @@
 ---
 id: FR-190
-title: "Report the running local cluster as JSON"
+title: "Report the apps of the local cluster as JSON"
 type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/usecase/US-005"
     type: satisfies
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-065"
     type: requires
-  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-071"
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-209"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-210"
     type: requires
 ---
 
+# Report the apps of the local cluster as JSON
+
 ## Description
 
-When the operator invokes `ix local status --json` or `ix local list --json`, the controller SHALL write one report of what is running in the verified selected cluster, using read-only observations.
-
-## Outputs
-
-The report follows [the published schema](../../../docs/schemas/local-report.schema.json): `schema_version`, `cluster` (name and `reachable`, `absent` or `unreachable` state) and `apps`. Each app has a name, namespace, chart version, images with digests, health (`healthy`, `degraded`, `stopped` or `unknown`), storage volumes and addresses.
-
-Every part that depends on an observation is either `read` with its value or `unreadable` with a reason from a closed set.
+When the operator asks for local status as JSON, the controller shall list each app of the selected cluster with its name, namespace, version, images, volumes and addresses.
 
 ## Behavior
 
-The app name SHALL be the Helm release name of its workloads, else their `app.kubernetes.io/instance` label, else the workload name. Deployments, stateful sets and daemon sets with the same namespace and name form one app.
+[FR-209](./FR-209-report-cluster-state.md) owns the document `LocalReport`, the cluster state, the commands that write the document and their exit codes. [FR-210](./FR-210-report-release-state.md) owns the state of an app. This requirement owns the other members of an app.
 
-If an observation fails or cannot be decoded, then the report SHALL mark each dependent part `unreadable`, and SHALL NOT present it as an empty list or as healthy.
+The document follows [the published schema](../../../docs/schemas/local-report.schema.json).
 
-The controller SHALL NOT read Secrets or ConfigMaps, and SHALL NOT report environment values or chart values.
+The name of an app is the Helm release name of its workloads, else their `app.kubernetes.io/instance` label, else the workload name. Deployments, stateful sets and daemon sets with the same namespace and name form one app.
 
-The controller SHALL exit 0 when every part was read, and SHALL exit 1 after writing the report when any part was unreadable.
+Each value that depends on an observation has one of these forms:
 
-Without `--json`, both commands keep their existing output. `ix local list --json` SHALL refuse the catalog options `--refresh`, `--role`, `--category` and `--tag`.
+- `read` with the value.
+- `not_read` with the reason `cluster_absent` or `cluster_halted`. The controller sent no request.
+- `not_stated` with the reason `not_reported` or `ambiguous`. The read succeeded, and the objects state no value or more than one value.
+- `unreadable` with the reason `cluster_unreadable`, `query_failed` or `malformed`. The read failed.
+
+If a read fails or cannot be decoded, then the controller shall mark each value that depends on it `unreadable`. It shall not present that value as an empty list. Only an `unreadable` value makes the report incomplete.
+
+The controller shall not read Secrets or ConfigMaps. The report shall not contain environment values or chart values.
+
+Without `--json`, `ix local list` keeps its catalog output. `ix local list --json` shall refuse the catalog options `--refresh`, `--role`, `--category` and `--tag`.
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-190-AC-1 | `ix local status --json` and `ix local list --json` write the same report shape, and it conforms to the published schema. | Test |
-| FR-190-AC-2 | Each observed app reports its name, namespace, chart version, image digests, health, volumes and addresses. | Test |
-| FR-190-AC-3 | An absent or unreachable cluster reports `apps` as `unreadable` and exits 1. | Test |
-| FR-190-AC-4 | A failed pod, volume claim, service or ingress observation marks only the dependent parts `unreadable`, and a failed workload observation marks `apps` `unreadable`. | Test |
-| FR-190-AC-5 | The report holds no Secret data, environment value or chart value, and no Secret or ConfigMap is requested. | Test |
+| FR-190-AC-1 | Reports of a ready, a halted and an unreadable cluster conform to the published schema. | Test |
+| FR-190-AC-2 | Each observed app reports its name, namespace, chart version, image digests, volumes and addresses. | Test |
+| FR-190-AC-3 | An app without a chart label reports its version as `not_stated`, and the report stays complete. | Test |
+| FR-190-AC-4 | A failed pod, volume claim, service or ingress read marks only the dependent values `unreadable`. A failed workload read marks `apps` `unreadable`. | Test |
+| FR-190-AC-5 | The report contains no environment value or chart value, and no Secret or ConfigMap is requested. | Test |
+
+## Dependencies
+
+- [FR-065](./FR-065-cluster-target-authority.md) verifies the selected cluster.
