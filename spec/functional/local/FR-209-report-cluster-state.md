@@ -44,7 +44,7 @@ This requirement replaces the pod filter that [FR-071](./FR-071-cluster-health-o
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-209-AC-1 | A pod with the phase `Running` and a false `Ready` condition appears as unhealthy. The state is `degraded`, no healthy summary is printed, and text and JSON exit 0. | Test |
-| FR-209-AC-2 | An absent target reports `absent`. A cluster with all members stopped reports `halted`. Both send no Kubernetes request, report the other parts as `not_read` and exit 0. One stopped member of two reports `degraded` and exits 0. | Test |
+| FR-209-AC-2 | An absent target reports `absent`. A cluster with all members stopped reports `halted`. Both send no Kubernetes request, report the other parts as `not_read` and exit 0. One stopped worker beside a running control plane reports `degraded` and exits 0. A stopped control plane beside a running worker reports `unknown` with `api_unreadable` and exits 1. | Test |
 | FR-209-AC-3 | Deny or corrupt the member, node and pod reads in turn. Each reports `unknown` with its reason and code, keeps the proved parts and exits 1. A failed read of one app part marks only that part `unreadable` and exits 1. | Test |
 | FR-209-AC-4 | Hold the lease in a second process. Status reports `held`, returns without waiting and leaves the lease with its holder. A mutation that starts during repeated status checks obtains the lease. | Test |
 | FR-209-AC-5 | The three commands write the same `LocalReport` for one observation. A document with an unknown member is refused by the shared decoder. | Test |
