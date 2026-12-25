@@ -16,9 +16,9 @@ The `ix local ephemeral run` command SHALL create a uniquely named cluster, brin
 
 ## Behavior
 
-`ix local ephemeral run --profile PUBLISHER/MODULE:NAME [--timeout SECONDS] [--keep] [--logs-dir DIR] -- COMMAND...`
+`ix local ephemeral run --profile PUBLISHER/MODULE:NAME [--timeout SECONDS] [--keep] [--skip-auth] [--logs-dir DIR] -- COMMAND...`
 
-The cluster name is `ix-e2e-` followed by random hexadecimal digits. Its ports are chosen by `auto` (FR-184). Its kubeconfig is a private file, so the operator's kubeconfig is not changed. The command receives `KUBECONFIG`, `IX_KIND_CLUSTER_NAME`, `IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`. The URLs are on the loopback address. Child processes get no standard input. Settings, installed modules and stored registry credentials are the operator's: every child reads the configuration root that the run selected, and `--no-project-config` applies to every stage.
+The cluster name is `ix-e2e-` followed by random hexadecimal digits. Its ports are chosen by `auto` (FR-184). Its kubeconfig is a private file, so the operator's kubeconfig is not changed. The command receives `KUBECONFIG`, `IX_KIND_CLUSTER_NAME`, `IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`. The URLs are on the loopback address. Child processes get no standard input. Settings, installed modules and stored registry credentials are the operator's: every child reads the configuration root that the run selected, and `--no-project-config` applies to every stage. `--skip-auth` creates the cluster without the identity service, as `ix local init --skip-auth` does, for a profile that does not need it.
 
 Before any provider effect the run resolves the Docker endpoint and daemon ID, writes them with the cluster name to an ownership record under `~/.cache/ix/ephemeral/<name>`, and holds its lock. Every child uses that endpoint, whatever Docker context is selected later. The environment moves through these states.
 
@@ -51,7 +51,7 @@ Deletion is complete only when the recorded daemon answers with the recorded ID,
 | FR-185-AC-5 | Saved diagnostics contain neither a cluster Secret value nor a password, token or authorization value. | Test |
 | FR-185-AC-6 | With another daemon at the recorded endpoint, cleanup reports the cluster as not deleted, exits nonzero and keeps the record. With another Docker variable in its environment, it still uses the recorded endpoint. | Test |
 | FR-185-AC-7 | Host data that remains after the cluster is gone keeps the record, and the report names its path. | Test |
-| FR-185-AC-8 | The children receive the selected configuration root and `--no-project-config`, and none of the four data directory variables. | Test |
+| FR-185-AC-8 | The children receive the selected configuration root and `--no-project-config`, the init stage receives `--skip-auth`, and none of the four data directory variables. | Test |
 
 ## Dependencies
 
