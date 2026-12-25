@@ -428,7 +428,7 @@ fn a_failed_application_upgrade_keeps_its_own_changes() -> TestResult {
             let exposed = world.cluster.release(APPS, "docs").ok_or("no release")?;
             let fail = |deployed: Release| {
                 let mut next = deployed.clone();
-                next.chart = chart.to_owned();
+                chart.clone_into(&mut next.chart);
                 if chart == deployed.chart {
                     next = next.set("/credentials/database", json!("rotated"));
                 }

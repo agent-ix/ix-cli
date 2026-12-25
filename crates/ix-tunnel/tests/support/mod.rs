@@ -684,7 +684,7 @@ impl Fixture {
         };
         merge(&mut next.values, overlay);
         if matches!(fault, HelmFault::Rejected | HelmFault::RejectedLate) {
-            next.status = "failed".to_owned();
+            "failed".clone_into(&mut next.status);
             next.applied = fault == HelmFault::RejectedLate;
             next.deployed = Some(Box::new(release.reused().clone()));
             *release = next;
