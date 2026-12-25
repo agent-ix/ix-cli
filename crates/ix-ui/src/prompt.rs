@@ -265,11 +265,23 @@ impl Renderer {
         input_terminal: bool,
         prompt: Prompt<'_>,
     ) -> io::Result<PromptAnswer> {
+        self.terminal_prompt_with_cancellation(writer, input_terminal, prompt, None)
+    }
+
+    pub(crate) fn terminal_prompt_with_cancellation(
+        self,
+        writer: &mut impl Write,
+        input_terminal: bool,
+        prompt: Prompt<'_>,
+        mut cancelled: Option<&mut dyn FnMut() -> bool>,
+    ) -> io::Result<PromptAnswer> {
         if !input_terminal || !self.capabilities.interactive() {
             return Ok(PromptAnswer::Cancelled);
         }
         let mut mode = RawMode::enter()?;
-        let answer = self.prompt(writer, input_terminal, prompt, terminal_key);
+        let answer = self.prompt(writer, input_terminal, prompt, || {
+            terminal_key(&mut cancelled)
+        });
         let restored = mode.restore();
         if !io::stdin().is_terminal() {
             return Err(io::ErrorKind::UnexpectedEof.into());
@@ -543,8 +555,11 @@ fn frozen(kind: PromptKind<'_>, answer: &PromptAnswer) -> String {
 }
 
 #[implements("FR-082-AC-2")]
-fn terminal_key() -> io::Result<Key> {
+fn terminal_key(cancelled: &mut Option<&mut dyn FnMut() -> bool>) -> io::Result<Key> {
     loop {
+        if cancelled.as_mut().is_some_and(|check| check()) {
+            return Ok(Key::Cancel);
+        }
         if !io::stdin().is_terminal() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }

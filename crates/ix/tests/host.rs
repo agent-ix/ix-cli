@@ -48,6 +48,51 @@ fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
     json
 }
 
+#[trace("FR-066-AC-7", "FR-069-AC-1")]
+#[test]
+fn unavailable_init_and_unconfirmed_down_refuse_before_provider_dispatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let config = root.path().join("sentinel-kubeconfig");
+    std::fs::write(&config, b"do not touch this fixture")?;
+    for args in [&["local", "init"][..], &["local", "cluster", "down"]] {
+        let output = Command::new(BIN)
+            .env_clear()
+            .arg("--diagnostics-format=json")
+            .arg("--config-root")
+            .arg(root.path())
+            .args(args)
+            .env("HOME", root.path())
+            .env("KUBECONFIG", &config)
+            .env("PATH", root.path().join("no-provider-in-this-path"))
+            .env("IX_GHCR_TOKEN", "fixture-registry-credential")
+            .output()?;
+        diagnostic(&output, 1, "cluster_unavailable");
+        assert_eq!(std::fs::read(&config)?, b"do not touch this fixture");
+        assert!(!root.path().join(".cache/ix/cluster-locks").exists());
+    }
+    Ok(())
+}
+
+#[trace("FR-065-AC-1", "FR-071-AC-1")]
+#[test]
+fn cluster_status_aliases_apply_the_same_target_validation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    for route in [&["local", "cluster", "status"][..], &["local", "status"]] {
+        let output = Command::new(BIN)
+            .arg("--diagnostics-format=json")
+            .args(route)
+            .env("HOME", root.path())
+            .env("PATH", root.path().join("no-provider-in-this-path"))
+            .env("IX_KIND_CLUSTER_NAME", "--unsafe")
+            .output()?;
+        diagnostic(&output, 1, "cluster_invalid");
+        assert!(!root.path().join(".cache/ix/cluster-locks").exists());
+    }
+    Ok(())
+}
+
 #[trace("FR-047-AC-1", "FR-047-AC-14")]
 #[test]
 fn registers_all_baseline_builtin_routes_and_flags() {

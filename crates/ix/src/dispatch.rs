@@ -18,6 +18,7 @@ use ix_ui::{Renderer, TerminalSession};
 use serde::Serialize;
 
 use crate::LONG_VERSION;
+use crate::cluster::{self, Route as ClusterRoute};
 use crate::diagnostics::HostError;
 use crate::marketplace;
 use crate::modules::{self, ModuleError, ModuleInvocation, ModuleSelection};
@@ -87,6 +88,16 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["local", "init"] => cluster::init(args),
+            ["local", "status"] | ["local", "cluster", "status"] => {
+                cluster::run(ClusterRoute::Status, args, output)
+            }
+            ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
+            ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
+            ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
+            ["local", "cluster", "refresh-cert"] => {
+                cluster::run(ClusterRoute::Refresh, args, output)
+            }
             ["elements", route @ ..] => crate::elements::run(route, args, output),
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
@@ -226,7 +237,7 @@ enum UpdateMode {
 
 /// A canonical path in the native registry, with aliases resolved.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct BuiltinRoute<'a>(Vec<&'a str>);
+pub(crate) struct BuiltinRoute<'a>(pub(crate) Vec<&'a str>);
 
 struct BuiltinInvocation<'a> {
     route: BuiltinRoute<'a>,

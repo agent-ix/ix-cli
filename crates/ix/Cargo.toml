@@ -11,9 +11,11 @@ publish = false
 [dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "string"] }
 clap_complete = "4.6.12"
+home = "0.5.12"
 ix-authoring = { path = "../ix-authoring" }
 ix-cli-kit.workspace = true
 ix-config = { path = "../ix-config" }
+ix-cluster = { path = "../ix-cluster" }
 ix-elements = { path = "../ix-elements" }
 ix-marketplace = { path = "../ix-marketplace" }
 ix-module.workspace = true
