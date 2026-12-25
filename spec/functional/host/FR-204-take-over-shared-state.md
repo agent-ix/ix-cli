@@ -89,6 +89,7 @@ the keyring with `ix secrets set`, use the credential's environment variable,
 move the config root to an admitted Linux filesystem, or stay on the last
 TypeScript version. No `ix` command exports stored values, so moving to the
 keyring needs them entered again.
+The macOS rule here and in AC-7 is for a build without the `macos-age` feature of [FR-080](../secrets/FR-080-shared-age-store.md); amend both before that feature is on.
 
 ## Acceptance Criteria
 
