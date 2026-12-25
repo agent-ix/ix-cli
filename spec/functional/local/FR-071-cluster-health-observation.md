@@ -35,6 +35,6 @@ The controller SHALL neither change kubeconfig nor start nodes, alter releases, 
 
 ## Dependencies
 
-[FR-202](./FR-202-report-cluster-state.md) replaces the phase-only pod filter and the healthy summary of FR-071-AC-1 and FR-071-AC-2.
+[FR-209](./FR-209-report-cluster-state.md) replaces the phase-only pod filter and the healthy summary of FR-071-AC-1 and FR-071-AC-2.
 
 The two npm routes call `cluster-status.tsx` with ambient kubeconfig. Rust shares the status projection while binding both routes to the verified local target.

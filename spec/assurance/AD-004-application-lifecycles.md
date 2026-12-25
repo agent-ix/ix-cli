@@ -373,13 +373,13 @@ Every code has one of four meanings for the operator: correct the request, satis
 
 | Requirement | Subject |
 |---|---|
-| [FR-200](../functional/host/FR-200-emit-lifecycle-events.md) | Typed events and their consumers |
-| [FR-201](../functional/modules/FR-201-report-module-state.md) | Module state in listings |
-| [FR-202](../functional/local/FR-202-report-cluster-state.md) | Cluster state and status JSON |
-| [FR-203](../functional/local/FR-203-report-release-state.md) | Release state with its reason |
-| [FR-204](../functional/local/FR-204-resolve-identity-bootstrap-state.md) | Identity bootstrap state |
-| [FR-205](../functional/local/FR-205-report-unproven-exposures.md) | Tunnel exposures without evidence |
-| [FR-206](../functional/host/FR-206-recover-interrupted-update.md) | Interrupted self-update |
+| [FR-207](../functional/host/FR-207-emit-lifecycle-events.md) | Typed events and their consumers |
+| [FR-208](../functional/modules/FR-208-report-module-state.md) | Module state in listings |
+| [FR-209](../functional/local/FR-209-report-cluster-state.md) | Cluster state and status JSON |
+| [FR-210](../functional/local/FR-210-report-release-state.md) | Release state with its reason |
+| [FR-211](../functional/local/FR-211-resolve-identity-bootstrap-state.md) | Identity bootstrap state |
+| [FR-212](../functional/local/FR-212-report-unproven-exposures.md) | Tunnel exposures without evidence |
+| [FR-213](../functional/host/FR-213-recover-interrupted-update.md) | Interrupted self-update |
 
 ## Risks
 
@@ -398,21 +398,21 @@ The order is the order of work. Paths are relative to `crates/`. Line numbers re
 
 | ID | Gap | Files | Target |
 |---|---|---|---|
-| G-01 | *Defect.* Cluster status hides a `Running` pod that is not ready, such as one that crash-loops. It then prints "All pods healthy." FR-071 kept this filter from npm. | `ix-cluster/src/health.rs:109`, `ix/src/cluster.rs:368`, `ix/src/deployment/operations.rs:281` | FR-202 |
-| G-02 | *Defect.* Tunnel status shows only recorded hosts that are served. An `Active` exposure that is not served has no row, and the summary is successful. | `ix-tunnel/src/status.rs:135`, `ix/src/tunnel.rs:581` | FR-205 |
-| G-03 | *Defect.* A hard kill during self-update leaves a new, unverified binary and an orphan copy. Nothing reports them. | `ix/src/update/install.rs:163`, `ix/src/doctor.rs` | FR-206 |
-| G-04 | Preflight explains an unfinished revision and names the halt. The later observation of the same release drops that reason, because `ReleaseObservation::Unknown` has none. | `ix-deploy/src/live.rs:566`, `ix-deploy/src/plan.rs:274`, `ix-deploy/src/plan.rs:705` | FR-203 |
+| G-01 | *Defect.* Cluster status hides a `Running` pod that is not ready, such as one that crash-loops. It then prints "All pods healthy." FR-071 kept this filter from npm. | `ix-cluster/src/health.rs:109`, `ix/src/cluster.rs:368`, `ix/src/deployment/operations.rs:281` | FR-209 |
+| G-02 | *Defect.* Tunnel status shows only recorded hosts that are served. An `Active` exposure that is not served has no row, and the summary is successful. | `ix-tunnel/src/status.rs:135`, `ix/src/tunnel.rs:581` | FR-212 |
+| G-03 | *Defect.* A hard kill during self-update leaves a new, unverified binary and an orphan copy. Nothing reports them. | `ix/src/update/install.rs:163`, `ix/src/doctor.rs` | FR-213 |
+| G-04 | Preflight explains an unfinished revision and names the halt. The later observation of the same release drops that reason, because `ReleaseObservation::Unknown` has none. | `ix-deploy/src/live.rs:566`, `ix-deploy/src/plan.rs:274`, `ix-deploy/src/plan.rs:705` | FR-210 |
 | G-05 | *Defect.* An unreadable update cache is shown as no cached check, and a clock before the epoch becomes zero. | `ix/src/update/check.rs:36`, `ix/src/update/check.rs:83`, `ix/src/update.rs:127` | `Unknown` head |
-| G-06 | No shared `Transition`, `EventSink` or `Clock` exists. | new `ix-lifecycle/`, `Cargo.toml` | FR-200 |
-| G-07 | A module receipt is only present and optionally active. `Installed` and `Superseded` look the same. `ModuleListing` has an optional activation in place of a state. | `ix-marketplace/src/lifecycle/model.rs:416`, `ix-marketplace/src/lifecycle/model.rs:504`, `ix-marketplace/src/lifecycle/store.rs:49`, `ix/src/lifecycle.rs:462` | FR-201 |
-| G-08 | Module publication emits no event. `FailurePoint` names the boundaries, and only fault injection reads them. | `ix-marketplace/src/lifecycle/engine.rs:416`, `ix-marketplace/src/lifecycle/model.rs:456` | FR-200 |
-| G-09 | No cluster state type exists. State is a `running` boolean per member, an optional `api_ready` boolean and an error. A halted cluster ends status in an error. | `ix-cluster/src/cluster.rs:250`, `ix-cluster/src/cluster.rs:339`, `ix-cluster/src/health.rs:16` | FR-202 |
-| G-10 | Cluster power and teardown emit no event. Bootstrap uses a closure over `InitProgress`. | `ix-cluster/src/cluster.rs:856`, `ix-cluster/src/cluster.rs:1011`, `ix-cluster/src/bootstrap.rs:391` | FR-200 |
+| G-06 | No shared `Transition`, `EventSink` or `Clock` exists. | new `ix-lifecycle/`, `Cargo.toml` | FR-207 |
+| G-07 | A module receipt is only present and optionally active. `Installed` and `Superseded` look the same. `ModuleListing` has an optional activation in place of a state. | `ix-marketplace/src/lifecycle/model.rs:416`, `ix-marketplace/src/lifecycle/model.rs:504`, `ix-marketplace/src/lifecycle/store.rs:49`, `ix/src/lifecycle.rs:462` | FR-208 |
+| G-08 | Module publication emits no event. `FailurePoint` names the boundaries, and only fault injection reads them. | `ix-marketplace/src/lifecycle/engine.rs:416`, `ix-marketplace/src/lifecycle/model.rs:456` | FR-207 |
+| G-09 | No cluster state type exists. State is a `running` boolean per member, an optional `api_ready` boolean and an error. A halted cluster ends status in an error. | `ix-cluster/src/cluster.rs:250`, `ix-cluster/src/cluster.rs:339`, `ix-cluster/src/health.rs:16` | FR-209 |
+| G-10 | Cluster power and teardown emit no event. Bootstrap uses a closure over `InitProgress`. | `ix-cluster/src/cluster.rs:856`, `ix-cluster/src/cluster.rs:1011`, `ix-cluster/src/bootstrap.rs:391` | FR-207 |
 | G-11 | Cluster and tunnel status have no JSON output. Module operations define their own `Node`, `Pod`, `Release` and `Deployable` copies. | `ix/src/cluster.rs:321`, `ix/src/deployment/operations.rs:275`, `ix/src/tunnel.rs:535`, `ix/src/routes.rs` | `ClusterStatus`, `ReleaseStatus`, `TunnelStatus` |
-| G-12 | No release state type joins the observation, revision and workload enums. The console derives a row state from workloads itself. | `ix-deploy/src/plan.rs:274`, `ix-deploy/src/revision.rs:29`, `ix-deploy/src/live.rs:67`, `ix/src/deployment/progress.rs:69` | FR-203 |
+| G-12 | No release state type joins the observation, revision and workload enums. The console derives a row state from workloads itself. | `ix-deploy/src/plan.rs:274`, `ix-deploy/src/revision.rs:29`, `ix-deploy/src/live.rs:67`, `ix/src/deployment/progress.rs:69` | FR-210 |
 | G-13 | Reports carry conditions as text: a tunnel warning, a halt cleanup failure, a halt message, a pod phase and an age. | `ix-cluster/src/cluster.rs:345`, `ix-deploy/src/live/halt.rs:54`, `ix-cluster/src/health.rs:24` | typed codes and values |
 | G-14 | Identity logic, its code enum and its provider traits are private to the binary. | `ix/src/identity.rs`, `ix/src/identity/` | new `ix-identity/` |
-| G-15 | Bootstrap evidence has types and no source. The observer always answers that nothing is known, so a repeated bootstrap is always `Unresolved`. | `ix/src/identity/admin.rs:507`, `ix/src/identity/admin.rs:570` | FR-204 |
+| G-15 | Bootstrap evidence has types and no source. The observer always answers that nothing is known, so a repeated bootstrap is always `Unresolved`. | `ix/src/identity/admin.rs:507`, `ix/src/identity/admin.rs:570` | FR-211 |
 | G-16 | The stages of a settings change exist as messages and in a test enum. | `ix/src/identity/settings.rs:865`, `ix/src/identity/settings.rs:1126` | `IdentityEvent::Settings` |
 | G-17 | Two `ReleaseKey` types exist. One includes the cluster identity. | `ix-tunnel/src/release.rs:17`, `ix-deploy/src/plan.rs:60` | the tunnel record holds `ClusterIdentity` and the deploy key |
 | G-18 | The connector stage is private and becomes text. `Workload` repeats `Rollout`. Tunnel operations emit no event. | `ix-tunnel/src/connector.rs:104`, `ix-tunnel/src/connector.rs:284`, `ix-tunnel/src/status.rs:19`, `ix-tunnel/src/controller.rs` | `TunnelEvent` |

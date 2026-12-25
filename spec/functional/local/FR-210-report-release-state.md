@@ -1,5 +1,5 @@
 ---
-id: FR-203
+id: FR-210
 title: "Report the state of each local release"
 type: FR
 relationships:
@@ -33,10 +33,10 @@ The outcome of an attempt shall stay a separate value. A blocked or unstarted re
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-203-AC-1 | Fixtures for no revision, a matching ready revision, a failed revision, a failed workload, a pending workload and another intent report the exact state and reason of AD-004. | Test |
-| FR-203-AC-2 | Fixtures for a pending revision, another chart, an unreadable list and an unrecorded intent report `unknown` with four distinct reasons and dispatch no Helm command. | Test |
-| FR-203-AC-3 | The report for a pending revision names the exact halt command. That halt removes the release, and a later read reports `absent`. | Test |
-| FR-203-AC-4 | Interrupt Helm after dispatch. The final state comes from the next observation. If that observation fails, the state is `unknown`. | Test |
+| FR-210-AC-1 | Fixtures for no revision, a matching ready revision, a failed revision, a failed workload, a pending workload and another intent report the exact state and reason of AD-004. | Test |
+| FR-210-AC-2 | Fixtures for a pending revision, another chart, an unreadable list and an unrecorded intent report `unknown` with four distinct reasons and dispatch no Helm command. | Test |
+| FR-210-AC-3 | The report for a pending revision names the exact halt command. That halt removes the release, and a later read reports `absent`. | Test |
+| FR-210-AC-4 | Interrupt Helm after dispatch. The final state comes from the next observation. If that observation fails, the state is `unknown`. | Test |
 
 ## Dependencies
 

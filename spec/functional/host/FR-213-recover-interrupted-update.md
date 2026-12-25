@@ -1,5 +1,5 @@
 ---
-id: FR-206
+id: FR-213
 title: "Recover an interrupted self-update"
 type: FR
 relationships:
@@ -31,11 +31,11 @@ If the update cache is unreadable, then the host shall report it as unreadable a
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-206-AC-1 | Kill the updater after each phase. A later `ix doctor` reports the interruption and changes no file. | Test |
-| FR-206-AC-2 | After a kill with a valid new executable, `ix update` keeps it and removes the copy and journal. After a kill with a broken executable, it restores the copy byte for byte. | Test |
-| FR-206-AC-3 | A malformed journal, an unknown format and a missing copy each change no file and report the path. | Test |
-| FR-206-AC-4 | A second update during a live one is refused and does not treat it as interrupted. | Test |
-| FR-206-AC-5 | A malformed update cache is reported as unreadable. | Test |
+| FR-213-AC-1 | Kill the updater after each phase. A later `ix doctor` reports the interruption and changes no file. | Test |
+| FR-213-AC-2 | After a kill with a valid new executable, `ix update` keeps it and removes the copy and journal. After a kill with a broken executable, it restores the copy byte for byte. | Test |
+| FR-213-AC-3 | A malformed journal, an unknown format and a missing copy each change no file and report the path. | Test |
+| FR-213-AC-4 | A second update during a live one is refused and does not treat it as interrupted. | Test |
+| FR-213-AC-5 | A malformed update cache is reported as unreadable. | Test |
 
 ## Dependencies
 

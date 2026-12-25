@@ -27,5 +27,5 @@ description: "Requirements for the Rust IX host."
 * [FR-141 Restore the previous binary after a failed update](./FR-141-restore-previous-binary.md)
 * [FR-142 Show cached update notices and install only by opt-in](./FR-142-cached-update-notices.md)
 * [FR-143 Diagnose the environment for a command surface](./FR-143-environment-doctor.md)
-* [FR-200 Emit typed lifecycle events](./FR-200-emit-lifecycle-events.md)
-* [FR-206 Recover an interrupted self-update](./FR-206-recover-interrupted-update.md)
+* [FR-207 Emit typed lifecycle events](./FR-207-emit-lifecycle-events.md)
+* [FR-213 Recover an interrupted self-update](./FR-213-recover-interrupted-update.md)

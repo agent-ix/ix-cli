@@ -1,5 +1,5 @@
 ---
-id: FR-201
+id: FR-208
 title: "Report the lifecycle state of each module receipt"
 type: FR
 relationships:
@@ -31,11 +31,11 @@ The record shall use a new state format version. If a generation has the former 
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-201-AC-1 | Install one version without activation, activate it, then activate a second version. The listings report `installed`, then `active`, then `superseded` and `active`. | Test |
-| FR-201-AC-2 | Roll back to the first version. The states swap in one generation. Interrupt the publication at each `FailurePoint`. A fresh reader sees both former states, both new states or `publication_uncertain`. | Test |
-| FR-201-AC-3 | Revoke trust of the active receipt. The listing keeps `active` and adds the refusal code. | Test |
-| FR-201-AC-4 | Read a former-format generation with an inactive receipt. The listing reports `unknown` with `history_unrecorded`. A later activation reports `active`. | Test |
-| FR-201-AC-5 | Read a generation of an unsupported format. The command returns `state_invalid` and the store bytes are unchanged. | Test |
+| FR-208-AC-1 | Install one version without activation, activate it, then activate a second version. The listings report `installed`, then `active`, then `superseded` and `active`. | Test |
+| FR-208-AC-2 | Roll back to the first version. The states swap in one generation. Interrupt the publication at each `FailurePoint`. A fresh reader sees both former states, both new states or `publication_uncertain`. | Test |
+| FR-208-AC-3 | Revoke trust of the active receipt. The listing keeps `active` and adds the refusal code. | Test |
+| FR-208-AC-4 | Read a former-format generation with an inactive receipt. The listing reports `unknown` with `history_unrecorded`. A later activation reports `active`. | Test |
+| FR-208-AC-5 | Read a generation of an unsupported format. The command returns `state_invalid` and the store bytes are unchanged. | Test |
 
 ## Dependencies
 

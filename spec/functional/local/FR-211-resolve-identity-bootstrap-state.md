@@ -1,5 +1,5 @@
 ---
-id: FR-204
+id: FR-211
 title: "Resolve the identity bootstrap state before a write"
 type: FR
 relationships:
@@ -31,10 +31,10 @@ From `unresolved` only an explicit recovery shall change the state.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-204-AC-1 | Lose the reply of the seed command and, separately, of the Secret write. Both report `unresolved`. A repeated bootstrap sends no seed command that can create a second administrator and names recovery. | Test |
-| FR-204-AC-2 | A provider that reports the published generation and one that reports the consumed generation let a repeated bootstrap succeed with no write. | Test |
-| FR-204-AC-3 | A provider without generation evidence gives `unresolved` with `generation_unreported`. | Test |
-| FR-204-AC-4 | Deny each needed right in turn. No seed or recovery command starts and the former state is kept. | Test |
+| FR-211-AC-1 | Lose the reply of the seed command and, separately, of the Secret write. Both report `unresolved`. A repeated bootstrap sends no seed command that can create a second administrator and names recovery. | Test |
+| FR-211-AC-2 | A provider that reports the published generation and one that reports the consumed generation let a repeated bootstrap succeed with no write. | Test |
+| FR-211-AC-3 | A provider without generation evidence gives `unresolved` with `generation_unreported`. | Test |
+| FR-211-AC-4 | Deny each needed right in turn. No seed or recovery command starts and the former state is kept. | Test |
 
 ## Dependencies
 

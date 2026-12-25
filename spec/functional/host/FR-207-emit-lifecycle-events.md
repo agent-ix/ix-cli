@@ -1,5 +1,5 @@
 ---
-id: FR-200
+id: FR-207
 title: "Emit typed lifecycle events"
 type: FR
 relationships:
@@ -31,11 +31,11 @@ Events are not a recovery record. A new process shall read the authority of each
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-200-AC-1 | Install and activate a module, stop and start a cluster, apply and halt a release, seed identity, expose and unexpose a host. Each emits the exact ordered transitions of AD-004 and one `Finished` event. | Test |
-| FR-200-AC-2 | Fail each operation at each effect. No event claims a state whose evidence is missing. `Finished` carries the partial report and the stable code. | Test |
-| FR-200-AC-3 | Use a sink whose output is closed. The provider requests and the exit code equal those of a working sink. | Test |
-| FR-200-AC-4 | Put canary credentials in every credential source and in provider replies. No encoded event contains a canary. | Test |
-| FR-200-AC-5 | Encode one event of each variant and decode it with the published schema. A document with an unknown member or variant is refused. | Test |
+| FR-207-AC-1 | Install and activate a module, stop and start a cluster, apply and halt a release, seed identity, expose and unexpose a host. Each emits the exact ordered transitions of AD-004 and one `Finished` event. | Test |
+| FR-207-AC-2 | Fail each operation at each effect. No event claims a state whose evidence is missing. `Finished` carries the partial report and the stable code. | Test |
+| FR-207-AC-3 | Use a sink whose output is closed. The provider requests and the exit code equal those of a working sink. | Test |
+| FR-207-AC-4 | Put canary credentials in every credential source and in provider replies. No encoded event contains a canary. | Test |
+| FR-207-AC-5 | Encode one event of each variant and decode it with the published schema. A document with an unknown member or variant is refused. | Test |
 
 ## Dependencies
 

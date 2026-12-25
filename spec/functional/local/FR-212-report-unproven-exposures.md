@@ -1,5 +1,5 @@
 ---
-id: FR-205
+id: FR-212
 title: "Report recorded exposures that are not proven"
 type: FR
 relationships:
@@ -29,10 +29,10 @@ The status shall be successful only when the connector is ready and every report
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-205-AC-1 | Remove the Ingress of an active exposure. Status lists the exposure as `drifted` with the missing host and prints no success summary. | Test |
-| FR-205-AC-2 | Return undecodable release values and an undecodable Ingress in turn. Each exposure is `unknown` with a distinct reason. | Test |
-| FR-205-AC-3 | A record of a replaced cluster instance is counted and stays unchanged. | Test |
-| FR-205-AC-4 | A ready connector with only proven exposures reports success in text and in JSON. | Test |
+| FR-212-AC-1 | Remove the Ingress of an active exposure. Status lists the exposure as `drifted` with the missing host and prints no success summary. | Test |
+| FR-212-AC-2 | Return undecodable release values and an undecodable Ingress in turn. Each exposure is `unknown` with a distinct reason. | Test |
+| FR-212-AC-3 | A record of a replaced cluster instance is counted and stays unchanged. | Test |
+| FR-212-AC-4 | A ready connector with only proven exposures reports success in text and in JSON. | Test |
 
 ## Dependencies
 

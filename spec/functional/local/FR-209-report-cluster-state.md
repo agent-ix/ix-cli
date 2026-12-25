@@ -1,5 +1,5 @@
 ---
-id: FR-202
+id: FR-209
 title: "Report the state of the selected cluster"
 type: FR
 relationships:
@@ -37,11 +37,11 @@ This requirement replaces the pod filter that [FR-071](./FR-071-cluster-health-o
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-202-AC-1 | A pod with the phase `Running` and a false `Ready` condition appears as unhealthy. The state is `degraded` and no healthy summary is printed. | Test |
-| FR-202-AC-2 | An absent target reports `absent`. A cluster with all members stopped reports `halted`. Neither sends a Kubernetes request. One stopped member of two reports `degraded`. | Test |
-| FR-202-AC-3 | Deny or corrupt the member, node and pod reads in turn. Each reports `unknown` with its code, keeps the proved parts and exits 1. | Test |
-| FR-202-AC-4 | Hold the lease in a second process. Status reports `held`, returns without waiting and leaves the lease with its holder. A mutation that starts during repeated status checks obtains the lease. | Test |
-| FR-202-AC-5 | The CLI JSON and the result of the granted module operation are equal for the same observation. A document with an unknown member is refused by the shared decoder. | Test |
+| FR-209-AC-1 | A pod with the phase `Running` and a false `Ready` condition appears as unhealthy. The state is `degraded` and no healthy summary is printed. | Test |
+| FR-209-AC-2 | An absent target reports `absent`. A cluster with all members stopped reports `halted`. Neither sends a Kubernetes request. One stopped member of two reports `degraded`. | Test |
+| FR-209-AC-3 | Deny or corrupt the member, node and pod reads in turn. Each reports `unknown` with its code, keeps the proved parts and exits 1. | Test |
+| FR-209-AC-4 | Hold the lease in a second process. Status reports `held`, returns without waiting and leaves the lease with its holder. A mutation that starts during repeated status checks obtains the lease. | Test |
+| FR-209-AC-5 | The CLI JSON and the result of the granted module operation are equal for the same observation. A document with an unknown member is refused by the shared decoder. | Test |
 
 ## Dependencies
 
