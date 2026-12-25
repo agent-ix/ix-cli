@@ -528,6 +528,16 @@ pub(super) fn read_value(
     Ok(client.read(Object::Config)?.data.remove(key))
 }
 
+/// Whether `identity-secrets` holds `key`; only key names are inspected.
+#[implements("FR-097-AC-6")]
+pub(super) fn secret_declares(
+    client: &Client<'_, impl Executor>,
+    key: &str,
+) -> Result<bool, Failure> {
+    client.allow("get", "secrets/identity-secrets", AUTH)?;
+    Ok(client.read(Object::Secret)?.data.contains_key(key))
+}
+
 fn require_settings_bindings(deployment: &serde_json::Value) -> Result<(), Failure> {
     let containers = deployment
         .pointer("/spec/template/spec/containers")

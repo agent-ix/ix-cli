@@ -16,7 +16,9 @@ use super::kube::{AUTH, Client, SYSTEM};
 use super::{Code, Failure, Report, accounts, settings};
 
 const DEPLOYMENT: &str = "deployment/identity";
+const CONTAINER: &str = "identity";
 const SECRET: &str = "secret/admin-bootstrap";
+const PUBLIC_BASE: &str = "IDENTITY_PUBLIC_BASE_URL";
 
 pub(super) enum Selector {
     Email(String),
@@ -220,7 +222,13 @@ fn remote_failure(result: &ProtectedCommandResult) -> Option<String> {
     }
 }
 
-#[implements("FR-096-AC-1", "FR-096-AC-3", "FR-097-AC-1", "FR-097-AC-2")]
+#[implements(
+    "FR-096-AC-1",
+    "FR-096-AC-3",
+    "FR-097-AC-1",
+    "FR-097-AC-2",
+    "FR-097-AC-5"
+)]
 fn execute(
     client: &Client<'_, impl Executor>,
     menu: Menu,
@@ -237,6 +245,8 @@ fn execute(
         "-n",
         AUTH,
         DEPLOYMENT,
+        "--container",
+        CONTAINER,
         "--",
         "python",
         "-m",
@@ -290,17 +300,66 @@ fn execute(
     }
 }
 
+fn unavailable() -> Failure {
+    Failure::new(
+        Code::Unavailable,
+        "Configure an HTTPS public base URL for the selected identity deployment before administrator seed or recovery.",
+    )
+}
+
+/// Reads the public origin the container inherits from `envFrom`, where a later
+/// source overrides an earlier one.
+#[implements("FR-097-AC-6")]
+fn inherited_public_base(
+    client: &Client<'_, impl Executor>,
+    target: &serde_json::Value,
+) -> Result<String, Failure> {
+    let sources = target
+        .get("envFrom")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(unavailable)?;
+    let prefix = |source: &serde_json::Value| match source.get("prefix") {
+        None => Ok(String::new()),
+        Some(value) => value.as_str().map(str::to_owned).ok_or_else(unavailable),
+    };
+    let mut later = Vec::new();
+    let mut configured = false;
+    for source in sources.iter().rev() {
+        let prefix = prefix(source)?;
+        if prefix.is_empty()
+            && source
+                .pointer("/configMapRef/name")
+                .and_then(serde_json::Value::as_str)
+                == Some("identity-config")
+        {
+            configured = true;
+            break;
+        }
+        later.push((source, prefix));
+    }
+    if !configured {
+        return Err(unavailable());
+    }
+    for (source, prefix) in later {
+        let Some(key) = PUBLIC_BASE.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        let chart_secret = source.get("configMapRef").is_none()
+            && source
+                .pointer("/secretRef/name")
+                .and_then(serde_json::Value::as_str)
+                == Some("identity-secrets");
+        if !chart_secret || settings::secret_declares(client, key)? {
+            return Err(unavailable());
+        }
+    }
+    settings::read_value(client, PUBLIC_BASE)?.ok_or_else(unavailable)
+}
+
 struct LoginUrl(url::Url);
 
 impl LoginUrl {
     fn read(client: &Client<'_, impl Executor>) -> Result<Self, Failure> {
-        const PUBLIC_BASE: &str = "IDENTITY_PUBLIC_BASE_URL";
-        let unavailable = || {
-            Failure::new(
-                Code::Unavailable,
-                "Configure an HTTPS public base URL for the selected identity deployment before administrator seed or recovery.",
-            )
-        };
         let deployment = settings::deployment(client)?;
         let mut targets = deployment
             .pointer("/spec/template/spec/containers")
@@ -308,7 +367,7 @@ impl LoginUrl {
             .into_iter()
             .flatten()
             .filter(|container| {
-                container.get("name").and_then(serde_json::Value::as_str) == Some("identity")
+                container.get("name").and_then(serde_json::Value::as_str) == Some(CONTAINER)
             });
         let target = targets.next().ok_or_else(unavailable)?;
         if targets.next().is_some() {
@@ -332,25 +391,7 @@ impl LoginUrl {
                 .ok_or_else(unavailable)?
                 .to_owned()
         } else {
-            let configured = target
-                .get("envFrom")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|sources| {
-                    sources.iter().any(|source| {
-                        source
-                            .get("prefix")
-                            .and_then(serde_json::Value::as_str)
-                            .is_none_or(str::is_empty)
-                            && source
-                                .pointer("/configMapRef/name")
-                                .and_then(serde_json::Value::as_str)
-                                == Some("identity-config")
-                    })
-                });
-            if !configured {
-                return Err(unavailable());
-            }
-            settings::read_value(client, PUBLIC_BASE)?.ok_or_else(unavailable)?
+            inherited_public_base(client, target)?
         };
         let mut url = url::Url::parse(&base)
             .ok()
@@ -584,6 +625,16 @@ mod tests {
         publish_fails: bool,
         has_bootstrap_secret: bool,
         public_base: Option<&'static str>,
+        containers: Option<serde_json::Value>,
+        secret_key: Option<&'static str>,
+        denied_resource: Option<&'static str>,
+    }
+
+    fn chart_sources() -> serde_json::Value {
+        serde_json::json!([
+            {"configMapRef":{"name":"identity-config"}},
+            {"secretRef":{"name":"identity-secrets"}}
+        ])
     }
 
     impl ExecutorFixture {
@@ -599,6 +650,34 @@ mod tests {
                 },
             )?
             .identity_context()
+        }
+
+        fn deployment_reply(&self) -> Result<Vec<u8>, Error> {
+            let containers = self.containers.clone().unwrap_or_else(
+                || serde_json::json!([{"name":"identity","envFrom":chart_sources()}]),
+            );
+            serde_json::to_vec(&serde_json::json!({
+                "metadata":{"name":"identity","namespace":"auth"},
+                "spec":{"template":{
+                    "metadata":{"annotations":{"kubectl.kubernetes.io/default-container":"sidecar"}},
+                    "spec":{"containers":containers}
+                }}
+            }))
+            .map_err(|_| Error::new(ErrorCode::Failed, "Fixture deployment encode failed."))
+        }
+
+        fn settings_secret_reply(&self) -> Result<Vec<u8>, Error> {
+            let mut data = serde_json::Map::new();
+            data.insert("IDENTITY_POSTGRES_PASSWORD".into(), "Zml4dHVyZQ==".into());
+            if let Some(key) = self.secret_key {
+                data.insert(key.into(), "aHR0cDovL292ZXJyaWRl".into());
+            }
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion":"v1","kind":"Secret","type":"Opaque",
+                "metadata":{"name":"identity-secrets","namespace":"auth","resourceVersion":"4"},
+                "data":data
+            }))
+            .map_err(|_| Error::new(ErrorCode::Failed, "Fixture secret encode failed."))
         }
     }
 
@@ -617,7 +696,9 @@ mod tests {
                 | (Program::Kubectl, ["config", "view", ..]) => KUBECONFIG.to_vec(),
                 (Program::Kubectl, ["--context", "kind-platform", "auth", "can-i", ..]) => {
                     assert!(request.kubeconfig.is_some());
-                    if self.deny {
+                    if self.deny
+                        || self.denied_resource.is_some_and(|resource| args.contains(&resource))
+                    {
                         b"no".to_vec()
                     } else {
                         b"yes".to_vec()
@@ -632,8 +713,10 @@ mod tests {
                         "deployment/identity",
                         ..,
                     ],
-                ) => br#"{"metadata":{"name":"identity","namespace":"auth"},
-                    "spec":{"template":{"spec":{"containers":[{"name":"identity","envFrom":[{"configMapRef":{"name":"identity-config"}}]}]}}}}"#.to_vec(),
+                ) => self.deployment_reply()?,
+                (Program::Kubectl, ["--context", "kind-platform", "get", "secret/identity-secrets", ..]) => {
+                    self.settings_secret_reply()?
+                }
                 (Program::Kubectl, ["--context", "kind-platform", "get", "configmap/identity-config", ..]) => {
                     serde_json::to_vec(&serde_json::json!({
                         "apiVersion":"v1","kind":"ConfigMap",
@@ -709,6 +792,8 @@ mod tests {
                 "-n",
                 AUTH,
                 DEPLOYMENT,
+                "--container",
+                "identity",
                 "--",
                 "python",
                 "-m",
@@ -935,6 +1020,142 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("identity.cli"))
         );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-097-AC-5")]
+    fn seed_and_reset_exec_the_admitted_container_despite_a_default_sidecar()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fixture = ExecutorFixture {
+            containers: Some(serde_json::json!([
+                {"name":"sidecar"},
+                {"name":"identity","envFrom":chart_sources()}
+            ])),
+            ..ExecutorFixture::default()
+        };
+        fixture
+            .replies
+            .borrow_mut()
+            .push_back(error_reply(4, "no_admin_found"));
+        fixture.replies.borrow_mut().push_back(credential_reply()?);
+        let context = fixture.context(dir.path())?;
+        recover(&Client::new(&fixture, &context), None, "example.test")?;
+        let log = fixture.log.borrow();
+        let execs = log
+            .iter()
+            .filter(|line| line.contains("identity.cli"))
+            .collect::<Vec<_>>();
+        assert_eq!(execs.len(), 2);
+        assert!(
+            execs
+                .iter()
+                .all(|line| line.contains("deployment/identity --container identity -- "))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-097-AC-6")]
+    fn overriding_origin_sources_refuse_before_exec() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let config = serde_json::json!({"configMapRef":{"name":"identity-config"}});
+        let chart_secret = serde_json::json!({"secretRef":{"name":"identity-secrets"}});
+        let cases = [
+            (
+                serde_json::json!([config, chart_secret]),
+                Some("IDENTITY_PUBLIC_BASE_URL"),
+            ),
+            (
+                serde_json::json!([config, {"prefix":"IDENTITY_","secretRef":{"name":"identity-secrets"}}]),
+                Some("PUBLIC_BASE_URL"),
+            ),
+            (
+                serde_json::json!([config, {"secretRef":{"name":"operator-overrides"}}]),
+                None,
+            ),
+            (
+                serde_json::json!([config, {"configMapRef":{"name":"operator-overrides"}}]),
+                None,
+            ),
+            (
+                serde_json::json!([config, {"prefix":"IDENTITY_","configMapRef":{"name":"operator-overrides"}}]),
+                None,
+            ),
+        ];
+        for (sources, secret_key) in cases {
+            let fixture = ExecutorFixture {
+                containers: Some(serde_json::json!([{"name":"identity","envFrom":sources}])),
+                secret_key,
+                ..ExecutorFixture::default()
+            };
+            let context = fixture.context(dir.path())?;
+            let client = Client::new(&fixture, &context);
+            assert_eq!(
+                recover(&client, None, "example.test")
+                    .err()
+                    .map(|error| error.code),
+                Some(Code::Unavailable),
+                "{sources}"
+            );
+            assert!(seed_admin(&fixture, &context, "example.test").is_err());
+            assert_eq!(*fixture.writes.borrow(), 0);
+            assert!(
+                !fixture
+                    .log
+                    .borrow()
+                    .iter()
+                    .any(|line| line.contains("identity.cli")),
+                "{sources}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-097-AC-6")]
+    fn denied_secret_observation_refuses_before_exec() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fixture = ExecutorFixture {
+            denied_resource: Some("secrets/identity-secrets"),
+            ..ExecutorFixture::default()
+        };
+        let context = fixture.context(dir.path())?;
+        assert_eq!(
+            recover(&Client::new(&fixture, &context), None, "example.test")
+                .err()
+                .map(|error| error.code),
+            Some(Code::Denied)
+        );
+        assert!(
+            !fixture
+                .log
+                .borrow()
+                .iter()
+                .any(|line| line.contains("identity.cli"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-097-AC-6")]
+    fn sources_that_cannot_override_the_origin_are_admitted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fixture = ExecutorFixture {
+            containers: Some(serde_json::json!([{"name":"identity","envFrom":[
+                {"secretRef":{"name":"operator-overrides"}},
+                {"configMapRef":{"name":"identity-config"}},
+                {"secretRef":{"name":"identity-secrets"}},
+                {"prefix":"EXTRA_","configMapRef":{"name":"operator-overrides"}}
+            ]}])),
+            ..ExecutorFixture::default()
+        };
+        fixture.replies.borrow_mut().push_back(credential_reply()?);
+        let context = fixture.context(dir.path())?;
+        recover(&Client::new(&fixture, &context), None, "example.test")?;
+        assert_eq!(*fixture.writes.borrow(), 1);
         Ok(())
     }
 
