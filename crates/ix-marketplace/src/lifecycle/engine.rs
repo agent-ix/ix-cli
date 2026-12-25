@@ -1228,6 +1228,41 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
     }
 
+    /// Resolves the contributions of a selected profile or bundle to exact bindings.
+    ///
+    /// A bundle includes the members of its profiles. Each contribution appears once, in
+    /// the canonical order of its declaration. A member of another module is bound to the
+    /// receipt that the dependency closure pins. Other contributions have no members.
+    ///
+    /// # Errors
+    /// Denies a stale, inactive or untrusted selection, or returns a typed state failure.
+    #[implements("FR-171-AC-2")]
+    pub fn members(&self, selection: &ContributionBinding) -> Result<Vec<MemberBinding>> {
+        if selection.scope != *self.store.scope() {
+            return Err(stale_binding());
+        }
+        self.require_admission()?;
+        let authority = self.authority.read()?;
+        let gate = self.store.read_guard()?;
+        let snapshot = self.snapshot(gate.is_some())?;
+        let activation = current_activation(&snapshot, selection)?;
+        self.check_activation(&snapshot, activation, authority.as_ref())?;
+        let direct = declared_members(&snapshot, selection)?;
+        let mut members = Vec::new();
+        for binding in direct {
+            if binding.contribution.kind == ContributionKind::Profile {
+                for member in declared_members(&snapshot, &binding)? {
+                    add_member(&mut members, &snapshot, member, Some(&binding))?;
+                }
+            } else {
+                let profile =
+                    (selection.contribution.kind == ContributionKind::Profile).then_some(selection);
+                add_member(&mut members, &snapshot, binding, profile)?;
+            }
+        }
+        Ok(members)
+    }
+
     /// Acquires final authority for a selected executable or data contribution.
     ///
     /// # Errors
@@ -1264,15 +1299,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         let authority = self.authority.read()?;
         let gate = self.store.read_guard()?.ok_or_else(stale_binding)?;
         let snapshot = self.snapshot(true)?;
-        let activation = snapshot
-            .active
-            .iter()
-            .find(|activation| {
-                activation.module == binding.module
-                    && activation.receipt == binding.receipt
-                    && activation.id == binding.activation
-            })
-            .ok_or_else(stale_binding)?;
+        let activation = current_activation(&snapshot, binding)?;
         self.check_activation(&snapshot, activation, authority.as_ref())?;
         let receipt = snapshot
             .receipt(binding.receipt)
@@ -1350,6 +1377,17 @@ impl<'a, A: Admission> Installer<'a, A> {
     }
 }
 
+/// One contribution reached from a selected profile or bundle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemberBinding {
+    /// Exact current binding of the contribution.
+    pub binding: ContributionBinding,
+    /// Artifact that declares the contribution.
+    pub artifact: ArtifactIdentity,
+    /// Profiles that name the contribution, each with its own exact binding.
+    pub profiles: Vec<ContributionBinding>,
+}
+
 /// One active receipt and whether its content is currently eligible.
 pub(super) struct ActiveModule {
     pub(super) artifact: ArtifactIdentity,
@@ -1368,6 +1406,85 @@ fn locked_node(receipt: &Receipt, scope: &InstallScope) -> Result<LockedArtifact
         .find(|node| node.identity() == &receipt.artifact)
         .cloned()
         .ok_or_else(invalid)
+}
+
+fn current_activation<'s>(
+    snapshot: &'s Snapshot,
+    binding: &ContributionBinding,
+) -> Result<&'s Activation> {
+    snapshot
+        .active
+        .iter()
+        .find(|activation| {
+            activation.module == binding.module
+                && activation.receipt == binding.receipt
+                && activation.id == binding.activation
+        })
+        .ok_or_else(stale_binding)
+}
+
+/// Binds the direct members of a contribution through its receipt's pinned closure.
+fn declared_members(
+    snapshot: &Snapshot,
+    owner: &ContributionBinding,
+) -> Result<Vec<ContributionBinding>> {
+    let receipt = snapshot.receipt(owner.receipt).ok_or_else(invalid)?;
+    let node = locked_node(receipt, &owner.scope)?;
+    let declaration = node
+        .contributions()
+        .iter()
+        .find(|item| item.key == owner.contribution)
+        .ok_or_else(stale_binding)?;
+    declaration
+        .members
+        .iter()
+        .map(|member| {
+            let id = if member.module == owner.module {
+                owner.receipt
+            } else {
+                receipt
+                    .dependencies
+                    .iter()
+                    .find(|(module, _)| *module == member.module)
+                    .map(|(_, id)| *id)
+                    .ok_or_else(invalid)?
+            };
+            let activation = snapshot
+                .active
+                .iter()
+                .find(|activation| activation.receipt == id)
+                .ok_or_else(|| activation_rejected(LifecycleCause::DependencyInactive))?;
+            Ok(ContributionBinding {
+                scope: owner.scope.clone(),
+                module: member.module.clone(),
+                receipt: id,
+                activation: activation.id,
+                contribution: ContributionKey {
+                    kind: member.kind.into(),
+                    name: ContributionName::try_new(&member.name).map_err(|_| invalid())?,
+                },
+            })
+        })
+        .collect()
+}
+
+fn add_member(
+    members: &mut Vec<MemberBinding>,
+    snapshot: &Snapshot,
+    binding: ContributionBinding,
+    profile: Option<&ContributionBinding>,
+) -> Result<()> {
+    if let Some(known) = members.iter_mut().find(|known| known.binding == binding) {
+        known.profiles.extend(profile.cloned());
+        return Ok(());
+    }
+    let receipt = snapshot.receipt(binding.receipt).ok_or_else(invalid)?;
+    members.push(MemberBinding {
+        artifact: receipt.artifact.clone(),
+        profiles: profile.cloned().into_iter().collect(),
+        binding,
+    });
+    Ok(())
 }
 
 fn declares(

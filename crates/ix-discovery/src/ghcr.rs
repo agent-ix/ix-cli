@@ -677,7 +677,7 @@ struct Manifest {
     #[serde(default)]
     layers: Vec<Descriptor>,
     #[serde(default)]
-    annotations: Annotations,
+    annotations: ChartAnnotations,
 }
 
 #[derive(Deserialize)]
@@ -688,8 +688,9 @@ struct Descriptor {
     size: Option<u64>,
 }
 
-#[derive(Default, Deserialize)]
-struct Annotations {
+/// Deployment annotations that a chart declares for discovery.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ChartAnnotations {
     #[serde(rename = "org.agent-ix.deployable")]
     role: Option<String>,
     #[serde(rename = "org.agent-ix.namespace")]
@@ -704,6 +705,39 @@ struct Annotations {
     source: Option<String>,
     #[serde(rename = "org.agent-ix.entry")]
     entry: Option<String>,
+}
+
+impl ChartAnnotations {
+    /// Normalizes the annotations, or returns none for a chart that is not deployable.
+    ///
+    /// # Errors
+    /// Refuses an invalid namespace.
+    pub fn metadata(self) -> Result<Option<DeploymentMetadata>, DiscoveryError> {
+        let role = match self.role.as_deref() {
+            Some("app") => DeployableRole::App,
+            Some("service") => DeployableRole::Service,
+            _ => return Ok(None),
+        };
+        let mut seen = HashSet::new();
+        let tags = self
+            .tags
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty() && seen.insert(*tag))
+            .map(str::to_owned)
+            .collect();
+        Ok(Some(DeploymentMetadata {
+            role,
+            namespace: Namespace::from_annotation(self.namespace.as_deref())?,
+            title: self.title,
+            category: self.category,
+            tags,
+            source: self.source,
+            entry: self.entry.filter(|_| role == DeployableRole::App),
+        }))
+    }
 }
 
 fn latest_tag(
@@ -755,11 +789,8 @@ fn chart_metadata(manifest: Manifest) -> Result<Option<DeploymentMetadata>, Disc
     {
         return Ok(None);
     }
-    let annotations = manifest.annotations;
-    let role = match annotations.role.as_deref() {
-        Some("app") => DeployableRole::App,
-        Some("service") => DeployableRole::Service,
-        _ => return Ok(None),
+    let Some(metadata) = manifest.annotations.metadata()? else {
+        return Ok(None);
     };
     if !manifest
         .layers
@@ -770,23 +801,7 @@ fn chart_metadata(manifest: Manifest) -> Result<Option<DeploymentMetadata>, Disc
             "annotated Helm manifest has no chart content layer",
         ));
     }
-    let raw_tags = annotations.tags.as_deref().unwrap_or_default();
-    let mut seen = HashSet::new();
-    let tags = raw_tags
-        .split(',')
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty() && seen.insert(*tag))
-        .map(str::to_owned)
-        .collect();
-    Ok(Some(DeploymentMetadata {
-        role,
-        namespace: Namespace::from_annotation(annotations.namespace.as_deref())?,
-        title: annotations.title,
-        category: annotations.category,
-        tags,
-        source: annotations.source,
-        entry: annotations.entry.filter(|_| role == DeployableRole::App),
-    }))
+    Ok(Some(metadata))
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, DiscoveryError> {

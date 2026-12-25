@@ -123,6 +123,15 @@ impl From<SecretsError> for HostError {
     }
 }
 
+impl From<ix_deploy::ModulePlanError> for HostError {
+    fn from(error: ix_deploy::ModulePlanError) -> Self {
+        match error {
+            ix_deploy::ModulePlanError::Lifecycle(error) => error.into(),
+            ix_deploy::ModulePlanError::Deployment(error) => error.into(),
+        }
+    }
+}
+
 impl HostError {
     pub(crate) fn invalid_invocation(kind: ErrorKind) -> Self {
         // Parser text can repeat values, including credentials and malformed secret arguments.

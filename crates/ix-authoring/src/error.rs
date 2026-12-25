@@ -5,7 +5,7 @@
 
 use std::io;
 
-use ix_marketplace::lifecycle::{LifecycleCode, LifecycleError};
+use ix_marketplace::lifecycle::{LifecycleCause, LifecycleCode, LifecycleError};
 use ix_marketplace::{CatalogError, CatalogErrorCode};
 use ix_module::manifest::{ManifestError, ManifestErrorCode};
 use thiserror::Error;
@@ -157,8 +157,9 @@ impl AuthoringError {
     /// Returns the condition behind the code, when the code covers several.
     #[must_use]
     pub fn reason(&self) -> Option<&'static str> {
-        match self.code() {
-            AuthoringErrorCode::AdmissionRejected(code) => Some(code.as_str()),
+        match self {
+            Self::Admission(error) => Some(error.code().as_str()),
+            Self::Artifact(error) => error.cause().map(LifecycleCause::as_str),
             _ => None,
         }
     }

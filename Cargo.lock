@@ -1640,6 +1640,7 @@ dependencies = [
  "ix-cluster",
  "ix-discovery",
  "ix-marketplace",
+ "ix-module",
  "ix-secrets",
  "ix-trace-rs 0.1.2",
  "semver",
@@ -1708,6 +1709,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
  "ureq",
  "url",
 ]

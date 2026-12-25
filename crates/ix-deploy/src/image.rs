@@ -11,8 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use aws_lc_rs::digest::{SHA256, digest};
 use flate2::read::GzDecoder;
 use ix_discovery::{
-    Chart, ChartArtifact, ChartTag, DeployableOrigin, DeployableRole, DeploymentMetadata,
-    Namespace, PinnedServer,
+    Chart, ChartAnnotations, ChartArtifact, ChartTag, DeployableOrigin, DeployableRole,
+    DeploymentMetadata, Namespace, PinnedServer,
 };
 use ix_marketplace::{ArtifactDigest, ArtifactIdentity, ContributionRef};
 use ix_trace_rs::implements;
@@ -58,6 +58,8 @@ pub struct ServerPackage<'a, L> {
     pub server: PinnedServer<L>,
     /// Definition from the admitted artifact, when it supplies one.
     pub chart: Option<AdmittedChart<'a>>,
+    /// Contributed values applied above chart defaults and below the operator's.
+    pub defaults: Option<Values>,
     /// Operator-owned values captured before artifact access, when present.
     pub site: Option<(PathBuf, Values)>,
 }
@@ -84,6 +86,7 @@ struct Metadata {
     version: Option<String>,
     #[serde(default)]
     dependencies: Vec<Subchart>,
+    annotations: Option<yaml_serde::Value>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +236,15 @@ pub fn plan_server<L: 'static>(
     package: ServerPackage<'_, L>,
     options: &ImageOptions<'_>,
 ) -> Result<Plan, DeployError> {
+    Plan::new(cluster, vec![server_release(package, options)?])
+}
+
+/// Prepare one marketplace release that owns its exact handoff.
+#[implements("FR-105-AC-1", "FR-171-AC-3")]
+pub(crate) fn server_release<L: 'static>(
+    package: ServerPackage<'_, L>,
+    options: &ImageOptions<'_>,
+) -> Result<DesiredRelease, DeployError> {
     let deployable = package.server.deployable();
     let DeployableOrigin::Marketplace {
         artifact,
@@ -274,8 +286,9 @@ pub fn plan_server<L: 'static>(
         package.site,
         options,
     )?;
+    release.layers.splice(..0, package.defaults);
     release.authority = Some(Box::new(package.server));
-    Plan::new(cluster, vec![release])
+    Ok(release)
 }
 
 /// Chart bytes that already matched their selected identity.
@@ -445,6 +458,19 @@ fn matches_digest(bytes: &[u8], expected: &ArtifactDigest) -> bool {
         }
     }
     actual == expected.as_str()
+}
+
+/// Deployment metadata that a packaged chart declares through its annotations.
+#[implements("FR-171-AC-4")]
+pub(crate) fn declared_metadata(bytes: &[u8]) -> Result<DeploymentMetadata, DeployError> {
+    inspect(bytes, 0, &mut { MAX_ENTRIES }, &mut { MAX_UNPACKED })?
+        .metadata
+        .annotations
+        .and_then(|value| yaml_serde::from_value::<ChartAnnotations>(value).ok())
+        .and_then(|annotations| annotations.metadata().ok().flatten())
+        .ok_or_else(|| {
+            invalid("The packaged chart declares no valid deployable role and namespace.")
+        })
 }
 
 /// Name and version that a packaged chart declares for itself.

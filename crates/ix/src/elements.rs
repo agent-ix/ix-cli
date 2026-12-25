@@ -19,12 +19,10 @@ use ix_elements::{
     TemplateAccess, TemplateStore, Tools, element_repository, element_selector, module_repository,
     require_vacant, scaffold,
 };
-use ix_marketplace::lifecycle::{
-    ArtifactLimits, AuthorityStore, Installer, LifecycleCode, LifecycleError, LocalArtifacts,
-};
+use ix_marketplace::lifecycle::{ArtifactLimits, AuthorityStore, Installer, LocalArtifacts};
 use ix_marketplace::{
-    CatalogCache, CatalogError, CatalogSources, ContributionSearchReport, InstallScope,
-    Marketplace, MetadataOrigin, NativeFetcher, SearchMode, SearchRequest,
+    CatalogCache, CatalogError, CatalogSources, ContributionSearchReport, Marketplace,
+    MetadataOrigin, NativeFetcher, SearchMode, SearchRequest,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow};
@@ -287,19 +285,7 @@ impl<'a> Elements<'a> {
     fn init_contribution(&self, selector: &str, project: &Project) -> Result<PathBuf, HostError> {
         let contribution = element_selector(selector)?;
         require_vacant(&project.output.join(project.name.slug()))?;
-        let state = self.roots.user();
-        let directory = lifecycle::project_directory(self.args, &self.roots)?;
-        if !state.is_dir() {
-            return Err(LifecycleError::new(
-                LifecycleCode::ReceiptMissing,
-                "The module is not installed in the selected scope.",
-            )
-            .into());
-        }
-        let scope = match directory {
-            Some(directory) => InstallScope::project(state, directory),
-            None => InstallScope::user(state),
-        }?;
+        let scope = lifecycle::installed_scope(self.args, &self.roots)?;
         let artifacts = LocalArtifacts::new(&[]);
         let authority = AuthorityStore::new(&scope);
         let admission = installed::admission()?;

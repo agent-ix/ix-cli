@@ -13,6 +13,7 @@ mod helm;
 mod image;
 mod local_image;
 mod makefile;
+mod module;
 mod plan;
 mod render;
 mod source;
@@ -33,6 +34,7 @@ pub use image::{
 pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
+pub use module::{ModuleAuthority, ModulePlanError, ModuleReceipts, ModuleServers};
 pub use plan::{
     ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
     Plan, PreparedImage, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,

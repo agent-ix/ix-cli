@@ -572,6 +572,7 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
                 ServerPackage {
                     server,
                     chart,
+                    defaults: None,
                     site: None,
                 },
                 options,

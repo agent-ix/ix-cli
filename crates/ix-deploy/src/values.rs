@@ -8,13 +8,14 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::Path;
 
+use ix_marketplace::lifecycle::MAX_DEPLOYMENT_INPUT_BYTES;
 use ix_trace_rs::implements;
 use yaml_serde::{Mapping, Value};
 
 use crate::DeployError;
 use crate::error::invalid;
 
-pub(crate) const MAX_INPUT: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_INPUT: u64 = MAX_DEPLOYMENT_INPUT_BYTES as u64;
 
 /// An admitted YAML values mapping. Contents are private provider input.
 #[derive(Clone)]

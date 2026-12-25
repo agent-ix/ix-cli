@@ -103,6 +103,8 @@ pub enum LifecycleCause {
     LockMismatch,
     /// The manifest declares another version than the resolved identity.
     VersionMismatch,
+    /// The artifact's deployment definition is invalid.
+    DeploymentDefinition,
     /// Canonical module admission refused the manifest.
     Manifest(ManifestErrorCode),
 }
@@ -118,6 +120,7 @@ impl LifecycleCause {
             Self::DependencyInactive => "dependency_inactive",
             Self::LockMismatch => "lock_mismatch",
             Self::VersionMismatch => "version_mismatch",
+            Self::DeploymentDefinition => "invalid_deployment_definition",
             Self::Manifest(code) => code.as_str(),
         }
     }
