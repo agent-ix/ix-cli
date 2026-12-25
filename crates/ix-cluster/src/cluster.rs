@@ -154,6 +154,12 @@ impl ClusterIdentity {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// Whether this instance took the place of `earlier` on the same daemon under the same name.
+    #[must_use]
+    pub fn replaces(&self, earlier: &Self) -> bool {
+        self.daemon == earlier.daemon && self.name == earlier.name && self.nodes != earlier.nodes
+    }
 }
 
 impl std::fmt::Display for ClusterIdentity {

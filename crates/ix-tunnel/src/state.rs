@@ -78,6 +78,13 @@ impl Document {
         self.exposures.iter().find(|record| record.key == *key)
     }
 
+    /// Records of the same release on instances that the key's cluster replaced.
+    pub(crate) fn replaced<'d>(&'d self, key: &'d ReleaseKey) -> impl Iterator<Item = &'d Record> {
+        self.exposures
+            .iter()
+            .filter(|record| key.supersedes(&record.key))
+    }
+
     pub(crate) fn cleanup(&self, cluster: &ClusterIdentity) -> Option<&SecretIdentity> {
         self.cleanups
             .iter()
@@ -119,8 +126,14 @@ impl StateStore {
         })
     }
 
+    /// Delete the record of a release and those of the instances that its cluster replaced.
+    #[implements("FR-126-AC-4")]
     pub(crate) fn remove(&self, key: &ReleaseKey) -> Result<(), Error> {
-        self.update(|document| document.exposures.retain(|record| record.key != *key))
+        self.update(|document| {
+            document
+                .exposures
+                .retain(|record| record.key != *key && !key.supersedes(&record.key));
+        })
     }
 
     /// Record or clear the credential that a removed connector leaves behind.

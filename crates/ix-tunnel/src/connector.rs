@@ -30,8 +30,9 @@ const MANAGER_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGER: &str = "ix";
 const OWNER_ANNOTATION: &str = "org.agent-ix.tunnel.release";
 const OWNER: &str = "platform/cloudflared";
-/// Names the Secret version that a replacement superseded. The connector carries the same value
-/// on its pod template once it was restarted for that replacement.
+/// Identifies one publication of the Secret that running pods do not have yet. It holds the
+/// superseded Secret version, or the Deployment version when the Secret was missing. The connector
+/// carries the same value on its pod template once it was restarted for that publication.
 const ROTATION_ANNOTATION: &str = "org.agent-ix.tunnel.rotation";
 const ROLLOUT_LIMIT: Duration = Duration::from_mins(10);
 const ROLLOUT_INTERVAL: Duration = Duration::from_secs(2);
@@ -145,7 +146,10 @@ struct Deployment {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DeploymentMetadata {
+    #[serde(default)]
+    resource_version: String,
     #[serde(default)]
     generation: u64,
 }
@@ -361,19 +365,21 @@ impl<E: Executor> Provider<'_, E> {
 
     /// Create the Secret, or replace exactly the observed version. The token travels on stdin.
     #[implements("FR-123-AC-6")]
-    fn publish_secret(&self, encoded: &str, current: Option<&SecretIdentity>) -> Result<(), Error> {
+    fn publish_secret(
+        &self,
+        encoded: &str,
+        current: Option<&SecretIdentity>,
+        rotation: Option<&str>,
+    ) -> Result<(), Error> {
         let mut annotations = Map::new();
         annotations.insert(OWNER_ANNOTATION.to_owned(), OWNER.into());
+        annotations.extend(rotation.map(|value| (ROTATION_ANNOTATION.to_owned(), value.into())));
         let mut metadata = json!({
             "name": SECRET,
             "namespace": NAMESPACE,
             "labels": { MANAGER_LABEL: MANAGER },
         });
         if let (Some(current), Some(metadata)) = (current, metadata.as_object_mut()) {
-            annotations.insert(
-                ROTATION_ANNOTATION.to_owned(),
-                current.resource_version.clone().into(),
-            );
             metadata.insert("uid".to_owned(), current.uid.clone().into());
             metadata.insert(
                 "resourceVersion".to_owned(),
@@ -639,23 +645,24 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
             Some(_) => provider.holds_token(&encoded)?,
             None => false,
         };
+        let rotation = match (&secret, &deployment) {
+            (Some(secret), _) if current => secret.rotation.clone(),
+            (Some(secret), _) => Some(secret.identity.resource_version.clone()),
+            (None, Some(deployment)) => Some(deployment.metadata.resource_version.clone()),
+            (None, None) => None,
+        };
         let mut changed = false;
         if !current {
             let identity = secret.as_ref().map(|secret| &secret.identity);
             provider
                 .ensure_namespace()
-                .and_then(|()| provider.publish_secret(&encoded, identity))
+                .and_then(|()| provider.publish_secret(&encoded, identity, rotation.as_deref()))
                 .map_err(|error| Stage::Admitted.wrap(&error))?;
             changed = true;
         }
         // The credential is in use again, so an earlier deferred cleanup no longer applies.
         self.withdraw_cleanup()
             .map_err(|error| Stage::Secret.wrap(&error))?;
-        let rotation = if current {
-            secret.and_then(|secret| secret.rotation)
-        } else {
-            secret.map(|secret| secret.identity.resource_version)
-        };
 
         if !release.is_some_and(|release| {
             release.is_deployed() && release.chart == chart.chart && deployment.is_some()
@@ -684,7 +691,7 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
         })
     }
 
-    /// Restart the connector once for each replacement of the credential Secret.
+    /// Restart the connector once for each publication that its running pods do not have.
     #[implements("FR-123-AC-6")]
     fn converge_rotation(&self, rotation: Option<&str>, changed: &mut bool) -> Result<(), Error> {
         let Some(rotation) = rotation else {

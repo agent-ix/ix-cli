@@ -346,6 +346,8 @@ fn a_domain_change_moves_only_admitted_derived_hosts() -> TestResult {
 fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
     let cases = [
         (HelmFault::Refused, Classification::Prior),
+        (HelmFault::Rejected, Classification::Prior),
+        (HelmFault::RejectedLate, Classification::Mixed),
         (HelmFault::LostReply, Classification::Proposed),
         (HelmFault::Partial, Classification::Mixed),
     ];
@@ -410,6 +412,127 @@ fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
                 );
                 assert!(world.exposure()?.get("active").is_some());
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-127-AC-5")]
+fn a_failed_application_upgrade_keeps_its_own_changes() -> TestResult {
+    for applied in [false, true] {
+        for chart in ["ix-app-1.2.3", "ix-app-1.3.0"] {
+            let world = World::new()?;
+            world.cluster.install(APPS, "docs", Release::service());
+            world.expose(&selector("docs"), None)??;
+            let exposed = world.cluster.release(APPS, "docs").ok_or("no release")?;
+            let fail = |deployed: Release| {
+                let mut next = deployed.clone();
+                next.chart = chart.to_owned();
+                if chart == deployed.chart {
+                    next = next.set("/credentials/database", json!("rotated"));
+                }
+                world
+                    .cluster
+                    .install(APPS, "docs", deployed.failed(next, applied));
+            };
+            fail(exposed);
+            world.cluster.reset_calls();
+            assert_eq!(
+                outcome(&world.up()??.rows, "docs"),
+                Some(&host("docs.example.dev"))
+            );
+            let again = world.expose(&selector("docs"), None)??;
+            assert_eq!(again.outcome, ExposeOutcome::Unchanged);
+            let active = world.exposure()?;
+
+            // A write would start from the deployed revision and drop the failed change.
+            let stored = |world: &World| {
+                world
+                    .cluster
+                    .release(APPS, "docs")
+                    .map(|release| (release.revision, release.values))
+            };
+            let before = stored(&world);
+            assert_eq!(
+                code(&world.expose(&selector("docs"), Some("next.example.dev"))?),
+                Some(ErrorCode::Conflict)
+            );
+            assert_eq!(
+                code(&world.unexpose(&selector("docs"))?),
+                Some(ErrorCode::Conflict)
+            );
+            assert_eq!(stored(&world), before);
+
+            fail(Release::service());
+            let before = stored(&world);
+            let report = world.up()??;
+            assert!(matches!(
+                outcome(&report.rows, "docs"),
+                Some(RowOutcome::Failed(error)) if error.code() == ErrorCode::Conflict
+            ));
+            assert_eq!(world.route_writes(), [] as [Value; 0]);
+            assert_eq!(world.exposure()?, active);
+            assert_eq!(stored(&world), before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-127-AC-5")]
+fn a_rollback_resolves_a_partly_applied_exposure() -> TestResult {
+    for retry in [true, false] {
+        let world = World::new()?;
+        world.cluster.install(APPS, "docs", Release::service());
+        world.cluster.helm_fault.set(HelmFault::RejectedLate);
+        assert!(world.expose(&selector("docs"), None)?.is_err());
+        let refused = world.unexpose(&selector("docs"))?;
+        assert_eq!(code(&refused), Some(ErrorCode::Pending));
+        let message = refused.err().map(|error| error.to_string());
+        assert!(message.unwrap_or_default().contains("helm rollback"));
+        world.cluster.roll_back(APPS, "docs");
+        if retry {
+            let exposed = world.expose(&selector("docs"), None)??;
+            assert_eq!(exposed.outcome, ExposeOutcome::Applied);
+            assert!(world.exposure()?.get("active").is_some());
+        } else {
+            world.unexpose(&selector("docs"))??;
+            assert_eq!(world.cluster.hosts(APPS, "docs", "docs"), ["docs.dev.ix"]);
+            assert_eq!(world.state()?.get("exposures"), Some(&json!([])));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-127-AC-1")]
+fn a_sibling_toggle_of_any_type_blocks_the_shared_domain() -> TestResult {
+    const TOGGLE: &str = "/api/ix-service/ingress/exposeOnTunnel";
+    let cases = [
+        (TOGGLE, json!("true"), false),
+        (TOGGLE, json!("false"), false),
+        (TOGGLE, json!(1), false),
+        ("/api/ix-service/ingress", json!("on"), false),
+        ("/api/ix-service", json!([1]), false),
+        (TOGGLE, json!(""), true),
+        (TOGGLE, Value::Null, true),
+        ("/api/ix-service/ingress", Value::Null, true),
+    ];
+    for (pointer, value, admitted) in cases {
+        let world = World::new()?;
+        let entries = &world.profile.entries;
+        entries
+            .borrow_mut()
+            .insert("portal".to_owned(), "web".to_owned());
+        let release = Release::umbrella().set(pointer, value.clone());
+        world.cluster.install(APPS, "portal", release);
+        let exposed = world.expose(&selector("portal"), None)?;
+        if admitted {
+            exposed?;
+        } else {
+            assert_eq!(code(&exposed), Some(ErrorCode::Conflict), "{value}");
+            assert_eq!(world.cluster.write_lines(), [] as [String; 0], "{value}");
         }
     }
     Ok(())

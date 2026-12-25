@@ -46,6 +46,10 @@ pub(crate) struct Release {
     pub(crate) status: String,
     pub(crate) revision: u64,
     pub(crate) values: Value,
+    /// The last deployed revision below a failed one. Helm reuses its values.
+    pub(crate) deployed: Option<Box<Release>>,
+    /// Whether the objects of a failed revision reached the cluster.
+    pub(crate) applied: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +92,10 @@ pub(crate) enum HelmFault {
     None,
     /// Helm fails before it changes anything.
     Refused,
+    /// The cluster rejects the change, and Helm stores a failed revision.
+    Rejected,
+    /// The Ingress changes before the cluster rejects a later object.
+    RejectedLate,
     /// Helm applies the change and its reply is lost.
     LostReply,
     /// Helm stores the values, but only the toggle and domain reach the cluster.
@@ -231,6 +239,30 @@ impl Release {
             status: "deployed".to_owned(),
             revision: 1,
             values,
+            deployed: None,
+            applied: true,
+        }
+    }
+
+    /// The revision that `helm upgrade --reuse-values` starts from.
+    pub(crate) fn reused(&self) -> &Self {
+        self.deployed.as_deref().unwrap_or(self)
+    }
+
+    /// The revision whose objects the cluster serves.
+    fn served(&self) -> &Self {
+        if self.applied { self } else { self.reused() }
+    }
+
+    /// A failed upgrade to `next` on top of this deployed release.
+    #[must_use]
+    pub(crate) fn failed(self, next: Self, applied: bool) -> Self {
+        Self {
+            status: "failed".to_owned(),
+            revision: self.revision + 1,
+            applied,
+            deployed: Some(Box::new(self)),
+            ..next
         }
     }
 
@@ -288,7 +320,11 @@ impl Release {
                 }
             };
             fan(on("/ingress/exposeExtraHosts"), "extraBaseDomains");
-            fan(on("/ingress/exposeOnTunnel"), "tunnelBaseDomains");
+            let toggle = service.pointer("/ingress/exposeOnTunnel");
+            let toggle = toggle.is_some_and(|value| {
+                ![json!(false), json!(""), json!(0), Value::Null].contains(value)
+            });
+            fan(toggle, "tunnelBaseDomains");
             hosts.extend(strings(service.pointer("/ingress/extraHosts")));
             rendered.insert(name, hosts);
         }
@@ -358,8 +394,25 @@ impl Fixture {
     /// Hosts that the cluster serves for one Ingress of a release.
     pub(crate) fn hosts(&self, namespace: &str, release: &str, ingress: &str) -> Vec<String> {
         self.release(namespace, release)
-            .and_then(|found| found.hosts(release).remove(ingress))
+            .and_then(|found| found.served().hosts(release).remove(ingress))
             .unwrap_or_default()
+    }
+
+    /// Return a release to its last deployed revision, as `helm rollback` does.
+    pub(crate) fn roll_back(&self, namespace: &str, name: &str) {
+        if let Some(release) = self.release(namespace, name)
+            && let Some(deployed) = release.deployed
+        {
+            let revision = release.revision + 1;
+            self.install(
+                namespace,
+                name,
+                Release {
+                    revision,
+                    ..*deployed
+                },
+            );
+        }
     }
 
     /// Replace the cluster by a new one of the same name.
@@ -506,13 +559,51 @@ impl Fixture {
                 "--all",
                 "--output",
                 "json",
+                "--revision",
+                revision,
                 "--namespace",
                 namespace,
                 name,
-            ] => match self.release(namespace, name) {
-                Some(release) => reply(0, release.values.to_string()),
-                None => reply(1, ""),
-            },
+            ] => {
+                let release = self.release(namespace, name);
+                let found = release
+                    .iter()
+                    .flat_map(|release| [release, release.reused()])
+                    .find(|release| release.revision.to_string() == *revision);
+                match found {
+                    Some(release) => reply(0, release.values.to_string()),
+                    None => reply(1, ""),
+                }
+            }
+            [
+                "history",
+                name,
+                "--namespace",
+                namespace,
+                "--output",
+                "json",
+            ] => {
+                let Some(release) = self.release(namespace, name) else {
+                    return Ok(Some(reply(1, "")));
+                };
+                let revisions: Vec<_> = release
+                    .deployed
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .chain([&release])
+                    .map(|release| {
+                        json!({
+                            "revision": release.revision,
+                            "updated": "2026-01-01T00:00:00Z",
+                            "status": release.status,
+                            "chart": release.chart,
+                            "app_version": "",
+                            "description": "",
+                        })
+                    })
+                    .collect();
+                reply(0, Value::Array(revisions).to_string())
+            }
             ["template", "cloudflared", ..] => self.render_connector(values),
             ["upgrade", "--install", "cloudflared", ..] => {
                 let revision = self
@@ -526,6 +617,8 @@ impl Fixture {
                         status: "deployed".to_owned(),
                         revision,
                         values: values.cloned().unwrap_or_default(),
+                        deployed: None,
+                        applied: true,
                     },
                 );
                 let annotations = self
@@ -581,8 +674,19 @@ impl Fixture {
         if fault == HelmFault::Refused {
             return Ok(reply(1, ""));
         }
-        merge(&mut release.values, overlay);
-        release.revision += 1;
+        let mut next = Release {
+            revision: release.revision + 1,
+            ..release.reused().clone()
+        };
+        merge(&mut next.values, overlay);
+        if matches!(fault, HelmFault::Rejected | HelmFault::RejectedLate) {
+            next.status = "failed".to_owned();
+            next.applied = fault == HelmFault::RejectedLate;
+            next.deployed = Some(Box::new(release.reused().clone()));
+            *release = next;
+            return Ok(reply(1, ""));
+        }
+        *release = next;
         self.partial.set(fault == HelmFault::Partial);
         if let Some(directory) = self.seal_after_helm.borrow_mut().take() {
             seal(&directory, true);
@@ -623,6 +727,7 @@ impl Fixture {
         let releases = self.releases.borrow();
         let owned = releases.iter().flat_map(|((namespace, name), release)| {
             release
+                .served()
                 .hosts(name)
                 .into_iter()
                 .map(move |(ingress, mut hosts)| {
@@ -747,7 +852,11 @@ impl Fixture {
                 "--patch",
                 patch,
             ] => {
-                let patch: Value = serde_json::from_str(patch).ok()?;
+                let mut patch: Value = serde_json::from_str(patch).ok()?;
+                merge(
+                    &mut patch,
+                    &json!({ "metadata": { "resourceVersion": self.version().to_string() } }),
+                );
                 merge(self.connector.borrow_mut().as_mut()?, &patch);
                 reply(0, "")
             }
@@ -834,7 +943,10 @@ pub(crate) fn connector_deployment(values: Option<&Value>) -> Value {
     };
     json!({
         "apiVersion": "apps/v1", "kind": "Deployment",
-        "metadata": {"name": "cloudflared", "namespace": "platform", "generation": 1},
+        "metadata": {
+            "name": "cloudflared", "namespace": "platform", "generation": 1,
+            "resourceVersion": "1",
+        },
         "spec": {
             "replicas": 1,
             "template": {
@@ -883,7 +995,7 @@ impl Executor for Fixture {
         });
         let parts: Vec<_> = args.iter().map(String::as_str).collect();
         if request.program == Program::Helm
-            && matches!(parts.first(), Some(&("list" | "get")))
+            && matches!(parts.first(), Some(&("list" | "get" | "history")))
             && let Some(fault) = self.read_faults.borrow().get("helm")
         {
             return Ok(match fault {

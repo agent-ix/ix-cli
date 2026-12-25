@@ -165,7 +165,9 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         let releases = self.provider.releases()?;
         let state = self.store.load()?;
         let key = self.select(selector, &releases, &[])?;
-        let release = find(&releases, &key).ok_or_else(|| absent(&key))?;
+        let release = &self
+            .installed(&releases, &key)?
+            .ok_or_else(|| absent(&key))?;
         let record = state.record(&key);
         let legacy = self.bind_legacy(selector, &key, &state)?;
         let adopted = record.is_none().then_some(legacy.as_ref()).flatten();
@@ -225,7 +227,8 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         let releases = self.provider.releases()?;
         let state = self.store.load()?;
         let key = self.select(selector, &releases, &state.exposures)?;
-        let release = find(&releases, &key);
+        let release = self.installed(&releases, &key)?;
+        let release = release.as_ref();
         let legacy = self.bind_legacy(selector, &key, &state)?;
         let projection = match (state.record(&key).map(|record| &record.exposure), &legacy) {
             (Some(Exposure::Active(intent)), _) => Some(intent.projection.clone()),
@@ -247,6 +250,13 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 }
                 None => None,
             },
+            (None, None) if state.replaced(&key).next().is_some() => {
+                self.store.remove(&key)?;
+                return Ok(UnexposeOutcome {
+                    key,
+                    hosts: Vec::new(),
+                });
+            }
             (None, None) => {
                 return Err(Error::new(
                     ErrorCode::Absent,
@@ -259,9 +269,11 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         };
         // Every admission that the Helm call needs comes before the first durable write.
         if let (Some(release), Some(projection)) = (release, &projection) {
-            let view = self.provider.view(release, projection.entry.as_deref())?;
+            let entry = projection.entry.as_deref();
+            let view = self.provider.view(release, entry)?;
             if view.holds_any(&view.withdrawn(Some(projection), None)) {
                 self.installed_chart(release)?;
+                self.provider.admit_reuse(release, entry)?;
             }
         }
         self.verify_binding(&key, legacy.as_ref(), &state)?;
@@ -330,8 +342,8 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         let recorded = &intent.projection;
         let releases = self.provider.releases()?;
         let entry = recorded.entry.as_deref();
-        let view = match find(&releases, key) {
-            Some(release) => self.provider.view(release, entry)?,
+        let view = match self.installed(&releases, key)? {
+            Some(release) => self.provider.view(&release, entry)?,
             None => ReleaseView {
                 label: recorded.label.clone(),
                 enabled: true,
@@ -377,12 +389,12 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             return Ok(());
         };
         let releases = self.provider.releases()?;
-        let release = find(&releases, key);
+        let release = self.installed(&releases, key)?;
+        let release = release.as_ref();
         match &record.exposure {
             Exposure::Active(_) => Ok(()),
             Exposure::Removing { .. } => self.settle_removal(record, release, &state),
             Exposure::Applying { prior, proposed } => {
-                let release = release.ok_or_else(|| absent(key))?;
                 self.confirm(record, release, prior.as_ref(), proposed)
             }
         }
@@ -430,7 +442,9 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 records
                     .iter()
                     .filter(|record| {
-                        record.key.cluster == *self.identity && record.key.name == selector.name
+                        let cluster = &record.key.cluster;
+                        (cluster == self.identity || self.identity.replaces(cluster))
+                            && record.key.name == selector.name
                     })
                     .map(|record| &record.key.namespace),
             )
@@ -462,7 +476,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     }
 
     /// The shared legacy entry that applies to this release, if it is resolved.
-    #[implements("FR-126-AC-2", "FR-128-AC-1")]
+    #[implements("FR-126-AC-2", "FR-126-AC-4", "FR-128-AC-1")]
     fn bind_legacy(
         &self,
         selector: &Selector,
@@ -519,7 +533,8 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             .iter()
             .filter(|(name, entry)| {
                 !state.exposures.iter().any(|record| {
-                    record.key.name.as_str() == name.as_str()
+                    !self.identity.replaces(&record.key.cluster)
+                        && record.key.name.as_str() == name.as_str()
                         && record.legacy.as_ref() == Some(*entry)
                 })
             })
@@ -551,6 +566,19 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                  ambiguous.",
             ))
         }
+    }
+
+    /// The present release of a key, at the revision that an upgrade reuses.
+    fn installed(
+        &self,
+        releases: &[InstalledRelease],
+        key: &ReleaseKey,
+    ) -> Result<Option<InstalledRelease>, Error> {
+        releases
+            .iter()
+            .find(|release| release.is(key))
+            .map(|release| self.provider.reusable(release))
+            .transpose()
     }
 
     fn installed_chart(&self, release: &InstalledRelease) -> Result<AdmittedChart, Error> {
@@ -635,6 +663,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             }
             return Ok((host, ExposeOutcome::Unchanged));
         }
+        self.provider.admit_reuse(release, chart.entry.as_deref())?;
         let withdrawn = view.withdrawn(owned, Some(&proposed.projection));
         let overlay = view.overlay(
             chart.entry.as_deref(),
@@ -658,7 +687,8 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         };
         self.store.put(applying.clone())?;
         self.provider.upgrade(release, &chart.path, &overlay)?;
-        self.confirm(&applying, release, prior.as_ref(), &proposed)?;
+        let current = self.installed(&self.provider.releases()?, &applying.key)?;
+        self.confirm(&applying, current.as_ref(), prior.as_ref(), &proposed)?;
         Ok((host, ExposeOutcome::Applied))
     }
 
@@ -667,15 +697,14 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     fn confirm(
         &self,
         record: &Record,
-        release: &InstalledRelease,
+        current: Option<&InstalledRelease>,
         prior: Option<&Intent>,
         proposed: &Intent,
     ) -> Result<(), Error> {
-        let releases = self.provider.releases()?;
-        let current = find(&releases, &record.key).ok_or_else(|| absent(&record.key))?;
+        let current = current.ok_or_else(|| absent(&record.key))?;
         let view = self
             .provider
-            .view(release, proposed.projection.entry.as_deref())?;
+            .view(current, proposed.projection.entry.as_deref())?;
         let observed = view.classify(prior.map(|prior| &prior.projection), &proposed.projection);
         if !current.is_deployed() || observed != Classification::Proposed {
             return Err(Error::new(
@@ -721,9 +750,13 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 let withdrawn = view.withdrawn(Some(projection), None);
                 if view.holds_any(&withdrawn) {
                     let chart = self.installed_chart(release)?;
+                    self.provider.admit_reuse(release, entry)?;
                     let overlay = view.overlay(entry, &withdrawn, &BTreeSet::new());
                     self.provider.upgrade(release, &chart.path, &overlay)?;
-                    if self.provider.view(release, entry)?.holds_any(&withdrawn) {
+                    let current = self
+                        .installed(&self.provider.releases()?, key)?
+                        .ok_or_else(still_served)?;
+                    if self.provider.view(&current, entry)?.holds_any(&withdrawn) {
                         return Err(still_served());
                     }
                 }
@@ -753,17 +786,24 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         for record in &state.exposures {
             let key = &record.key;
             let removing = matches!(record.exposure, Exposure::Removing { .. });
-            if key.cluster.name() != self.identity.name() || removing != removals {
+            let current = key.cluster == *self.identity;
+            if !(current || self.identity.replaces(&key.cluster)) || removing != removals {
                 continue;
             }
-            let outcome = if key.cluster == *self.identity {
-                match self.reconcile_record(record, find(releases, key), state) {
+            let outcome = if current {
+                match self
+                    .installed(releases, key)
+                    .and_then(|release| self.reconcile_record(record, release.as_ref(), state))
+                {
                     Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
                     Err(error) => RowOutcome::Failed(error),
                     Ok(outcome) => outcome,
                 }
             } else {
-                RowOutcome::Skipped("The record belongs to an earlier cluster of this name.")
+                RowOutcome::Skipped(
+                    "The record belongs to an earlier cluster of this name. `ix tunnel unexpose` \
+                     deletes it.",
+                )
             };
             rows.push(ReconcileRow {
                 name: key.name.as_str().to_owned(),
@@ -854,21 +894,18 @@ fn confirmed<'r>(
         Classification::Mixed => Err(Error::new(
             ErrorCode::Pending,
             "The observed routing matches neither recorded state of the pending exposure. IX \
-             changed nothing.",
+             changed nothing. Roll the release back with `helm rollback`, then repeat the command.",
         )),
     }
 }
 
 fn bound_elsewhere(state: &Document, key: &ReleaseKey, entry: &LegacyEntry) -> bool {
     state.exposures.iter().any(|record| {
-        record.key != *key && record.key.name == key.name && record.legacy.as_ref() == Some(entry)
+        record.key != *key
+            && !key.cluster.replaces(&record.key.cluster)
+            && record.key.name == key.name
+            && record.legacy.as_ref() == Some(entry)
     })
-}
-
-fn find<'r>(releases: &'r [InstalledRelease], key: &ReleaseKey) -> Option<&'r InstalledRelease> {
-    releases
-        .iter()
-        .find(|release| release.name == key.name && release.namespace == key.namespace)
 }
 
 fn absent(key: &ReleaseKey) -> Error {

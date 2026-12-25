@@ -20,12 +20,15 @@ use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
 use crate::projection::{ReleaseView, Rules};
-use crate::{Error, ErrorCode, InstalledRelease};
+use crate::{Error, ErrorCode, FailedRevision, InstalledRelease};
 
 const READ_LIMIT: Duration = Duration::from_secs(30);
 const WRITE_LIMIT: Duration = Duration::from_secs(300);
 const RELEASE_NAME: &str = "meta.helm.sh/release-name";
 const RELEASE_NAMESPACE: &str = "meta.helm.sh/release-namespace";
+const SERVICE: &str = "ix-service";
+/// Entry values that a tunnel route changes.
+const ROUTE_VALUES: [&str; 2] = ["exposeOnTunnel", "extraHosts"];
 
 /// Bound request port. No argument or values file ever carries a credential.
 pub(crate) struct Provider<'a, E: Executor> {
@@ -125,14 +128,84 @@ impl<'a, E: Executor> Provider<'a, E> {
                     chart: release.chart,
                     revision: release.revision.parse().map_err(|_| malformed())?,
                     status: release.status,
+                    failed: None,
                 })
             })
             .collect()
     }
 
-    /// Computed values of a release, which may hold application credentials.
-    pub(crate) fn values(&self, release: &InstalledRelease) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let mut args = args(["get", "values", "--all", "--output", "json", "--namespace"]);
+    /// Describe a listed release by the revision that `helm upgrade --reuse-values` starts from.
+    ///
+    /// That is the last deployed revision when the newest one failed.
+    #[implements("FR-127-AC-5")]
+    pub(crate) fn reusable(&self, latest: &InstalledRelease) -> Result<InstalledRelease, Error> {
+        #[derive(Deserialize)]
+        struct HistoryEntry {
+            revision: u64,
+            status: String,
+            chart: String,
+        }
+
+        if latest.status != "failed" {
+            return Ok(latest.clone());
+        }
+        let mut args = args(["history", latest.name.as_str(), "--namespace"]);
+        args.push(latest.namespace.as_str().into());
+        args.extend(["--output", "json"].map(Into::into));
+        let history: Vec<HistoryEntry> = decode(&self.read_helm(args)?)?;
+        let deployed = history
+            .into_iter()
+            .filter(|revision| revision.status == "deployed")
+            .max_by_key(|revision| revision.revision);
+        Ok(match deployed {
+            Some(deployed) => InstalledRelease {
+                chart: deployed.chart,
+                revision: deployed.revision,
+                status: deployed.status,
+                failed: Some(FailedRevision {
+                    revision: latest.revision,
+                    chart: latest.chart.clone(),
+                }),
+                ..latest.clone()
+            },
+            None => latest.clone(),
+        })
+    }
+
+    /// Require that reusing the described revision discards no other change of a failed one.
+    #[implements("FR-127-AC-5")]
+    pub(crate) fn admit_reuse(
+        &self,
+        release: &InstalledRelease,
+        entry: Option<&str>,
+    ) -> Result<(), Error> {
+        let Some(failed) = &release.failed else {
+            return Ok(());
+        };
+        let reused = self.values(release, release.revision)?;
+        let latest = self.values(release, failed.revision)?;
+        let path: Vec<&str> = entry.into_iter().chain([SERVICE, "ingress"]).collect();
+        if failed.chart == release.chart
+            && same_except(text(&reused)?, text(&latest)?, &path, &ROUTE_VALUES)
+        {
+            Ok(())
+        } else {
+            Err(Error::conflict(
+                "The last Helm upgrade of this release failed with changes other than the tunnel \
+                 route. Roll the release back with `helm rollback`, then repeat the command.",
+            ))
+        }
+    }
+
+    /// Computed values of one revision, which may hold application credentials.
+    fn values(
+        &self,
+        release: &InstalledRelease,
+        revision: u64,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let mut args = args(["get", "values", "--all", "--output", "json", "--revision"]);
+        args.push(revision.to_string().into());
+        args.push("--namespace".into());
         args.push(release.namespace.as_str().into());
         args.push(release.name.as_str().into());
         self.read_helm(args)
@@ -161,7 +234,7 @@ impl<'a, E: Executor> Provider<'a, E> {
         release: &InstalledRelease,
         entry: Option<&str>,
     ) -> Result<ReleaseView, Error> {
-        let values = self.values(release)?;
+        let values = self.values(release, release.revision)?;
         let mut view = decode_values(&values, release, entry)?;
         let ingresses = self.ingresses()?;
         let owned = |ingress: &Ingress| ingress.is_owned_by(release);
@@ -324,6 +397,65 @@ struct GlobalValues {
 
 type Sections<'a> = BTreeMap<String, &'a RawValue>;
 
+fn text(bytes: &[u8]) -> Result<&str, Error> {
+    std::str::from_utf8(bytes).map_err(|_| malformed())
+}
+
+/// Borrowed text of one section, so that no value is copied out of the cleared buffer.
+fn raw<'v>(sections: &Sections<'v>, name: &str) -> &'v str {
+    sections
+        .get(name)
+        .copied()
+        .map_or("null", |value: &'v RawValue| value.get())
+}
+
+/// Whether two value documents are equal apart from the owned keys at the end of `path`.
+///
+/// Helm copies `global` into every subchart, so its tunnel domains are left out at each level.
+fn same_except(one: &str, other: &str, path: &[&str], owned: &[&str]) -> bool {
+    if one == other {
+        return true;
+    }
+    let sections = |text| serde_json::from_str::<Option<Sections<'_>>>(text);
+    let (Ok(one), Ok(other)) = (sections(one), sections(other)) else {
+        return false;
+    };
+    let (one, other) = (one.unwrap_or_default(), other.unwrap_or_default());
+    one.keys().chain(other.keys()).all(|key| {
+        let (path, owned): (&[&str], &[&str]) = match path.split_first() {
+            None if owned.contains(&key.as_str()) => return true,
+            _ if key == "global" => (&[], &["tunnelBaseDomains"]),
+            Some((first, rest)) if *first == key.as_str() => (rest, owned),
+            _ => (&[], &[]),
+        };
+        same_except(raw(&one, key), raw(&other, key), path, owned)
+    })
+}
+
+/// One field of a values section. A null section or field counts as absent.
+fn field<'v>(section: &'v RawValue, name: &str) -> Result<Option<&'v RawValue>, serde_json::Error> {
+    let sections: Option<Sections<'v>> = serde_json::from_str(section.get())?;
+    Ok(sections
+        .and_then(|sections| sections.get(name).copied())
+        .filter(|value| value.get() != "null"))
+}
+
+/// Whether a chart template would see the tunnel toggle of a service as set.
+///
+/// Values of an unexpected shape count as set, so that they cannot hide a published host.
+#[implements("FR-127-AC-1")]
+fn is_published(service: &RawValue) -> bool {
+    let toggle = || -> Result<Option<&RawValue>, serde_json::Error> {
+        match field(service, "ingress")? {
+            Some(ingress) => field(ingress, "exposeOnTunnel"),
+            None => Ok(None),
+        }
+    };
+    toggle().map_or(true, |toggle| {
+        toggle.is_some_and(|value| !matches!(value.get(), "false" | "0" | "\"\""))
+    })
+}
+
 /// Pick the ingress values out of the computed release values.
 ///
 /// Sections are borrowed from the cleared input buffer, so other values are never copied.
@@ -333,8 +465,6 @@ fn decode_values(
     release: &InstalledRelease,
     entry: Option<&str>,
 ) -> Result<ReleaseView, Error> {
-    const SERVICE: &str = "ix-service";
-
     let unsupported = || {
         Error::conflict(
             "The installed chart has no supported ingress values for the selected entry.",
@@ -359,12 +489,12 @@ fn decode_values(
         .filter(|(name, _)| *name != own)
         .filter_map(|(name, section)| {
             if name == SERVICE {
-                service(Some(section))
+                Some(*section)
             } else {
-                nested(section)
+                field(section, SERVICE).ok().flatten()
             }
         })
-        .any(|values| values.ingress.expose_on_tunnel);
+        .any(is_published);
     let global = match sections.get("global") {
         Some(global) => serde_json::from_str::<Option<GlobalValues>>(global.get())
             .map_err(|_| unsupported())?

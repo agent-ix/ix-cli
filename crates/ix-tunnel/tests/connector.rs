@@ -235,6 +235,31 @@ fn a_changed_token_replaces_the_secret_and_restarts_once() -> TestResult {
 }
 
 #[test]
+#[trace("FR-123-AC-6")]
+fn a_recreated_secret_restarts_the_running_connector_once() -> TestResult {
+    let world = World::new()?;
+    start_with(&world, "first-token")?;
+    for token in ["second-token", "third-token"] {
+        world.cluster.secrets.borrow_mut().remove(SECRET);
+        world.cluster.reset_calls();
+        assert_eq!(start_with(&world, token)?, ConnectorOutcome::Reconciled);
+        let lines = world.cluster.write_lines();
+        let [create, patch] = &lines[..] else {
+            return Err(format!("unexpected writes: {lines:?}").into());
+        };
+        assert_eq!(create, "create --filename -");
+        assert!(
+            patch.starts_with("patch deployments.apps cloudflared"),
+            "{patch}"
+        );
+        world.cluster.reset_calls();
+        assert_eq!(start_with(&world, token)?, ConnectorOutcome::Retained);
+        assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-122-AC-1")]
 fn a_registry_chart_is_fetched_with_the_registry_credential() -> TestResult {
     let world = World::new()?;

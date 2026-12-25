@@ -5,6 +5,7 @@
 
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -68,6 +69,14 @@ fn the_base_domain_is_read_and_changed_without_a_provider() -> TestResult {
     let busy = ix(root.path(), &["tunnel", "domain", "other.dev"])?;
     assert!(!busy.status.success());
     std::fs::remove_file(&lock)?;
+    assert_eq!(std::fs::read_to_string(&settings)?, stored);
+    let directory = root.path().join("ix/config.d");
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500))?;
+    let refused = ix(root.path(), &["tunnel", "domain", "other.dev"]);
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    let refused = refused?;
+    assert!(!refused.status.success());
+    assert_eq!(text(&refused.stdout), "");
     assert_eq!(std::fs::read_to_string(&settings)?, stored);
     Ok(())
 }

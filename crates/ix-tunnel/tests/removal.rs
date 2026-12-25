@@ -206,6 +206,8 @@ fn removal_takes_exactly_the_owned_parts() -> TestResult {
 fn removal_resolves_an_uncertain_replacement() -> TestResult {
     for (fault, removable) in [
         (HelmFault::Refused, true),
+        (HelmFault::Rejected, true),
+        (HelmFault::RejectedLate, false),
         (HelmFault::LostReply, true),
         (HelmFault::Partial, false),
     ] {
@@ -256,5 +258,79 @@ fn an_uninstalled_release_can_still_be_unexposed() -> TestResult {
     assert_eq!(removed.key.namespace.as_str(), APPS);
     assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
     assert_eq!(world.state()?.get("exposures"), Some(&json!([])));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-127-AC-5", "FR-128-AC-2")]
+fn a_rejected_removal_can_be_repeated() -> TestResult {
+    for fault in [HelmFault::Rejected, HelmFault::RejectedLate] {
+        let world = World::new()?;
+        world.cluster.install(APPS, "docs", Release::service());
+        world.expose(&selector("docs"), None)??;
+        world.cluster.helm_fault.set(fault);
+        assert!(world.unexpose(&selector("docs"))?.is_err());
+        assert!(world.exposure()?.get("removing").is_some());
+        world.unexpose(&selector("docs"))??;
+        assert_eq!(world.cluster.hosts(APPS, "docs", "docs"), ["docs.dev.ix"]);
+        assert_eq!(world.state()?.get("exposures"), Some(&json!([])));
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-126-AC-4")]
+fn records_of_a_recreated_cluster_end_with_unexpose() -> TestResult {
+    let recreated = |hostname: Option<&str>| -> Result<World, Box<dyn std::error::Error>> {
+        let world = World::new()?;
+        world.set_legacy("docs", hostname)?;
+        world.cluster.install(APPS, "docs", Release::service());
+        world.expose(&legacy("docs", "dev/apps"), None)??;
+        world.cluster.recreate();
+        world.cluster.install(APPS, "docs", Release::service());
+        Ok(world)
+    };
+    for rebound in [false, true] {
+        let world = recreated(None)?;
+        let report = world.up()??;
+        let skipped = report
+            .rows
+            .iter()
+            .filter(|row| matches!(row.outcome, RowOutcome::Skipped(_)));
+        assert_eq!(skipped.count(), 2);
+        assert_eq!(world.status()??.unresolved_legacy, ["docs"]);
+        assert_eq!(
+            code(&world.unexpose(&selector("docs"))?),
+            Some(ErrorCode::Conflict)
+        );
+        if rebound {
+            world.expose(&legacy("docs", "dev/apps"), None)??;
+            world.unexpose(&selector("docs"))??;
+        } else {
+            world.unexpose(&legacy("docs", "dev/apps"))??;
+        }
+        assert_eq!(world.legacy_entries()?, json!({}));
+        assert_eq!(world.state()?.get("exposures"), Some(&json!([])));
+        assert_eq!(world.cluster.hosts(APPS, "docs", "docs"), ["docs.dev.ix"]);
+    }
+
+    // Without a shared entry, only the old record is left to delete.
+    let world = recreated(None)?;
+    world.set("tunnel.exposed", "{}")?;
+    world.cluster.uninstall(APPS, "docs");
+    world.cluster.reset_calls();
+    assert_eq!(world.unexpose(&selector("docs"))??.hosts, []);
+    assert_eq!(world.state()?.get("exposures"), Some(&json!([])));
+    assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
+
+    // A cluster of another name is no replacement.
+    let world = recreated(None)?;
+    let other = support::Fixture::new("other");
+    other.install(APPS, "docs", Release::service());
+    let refused = world.run_on(&other, |tunnel, _| {
+        tunnel.expose(&legacy("docs", "other/apps"), None)
+    })?;
+    assert_eq!(code(&refused), Some(ErrorCode::Conflict));
+    assert_eq!(other.write_lines(), [] as [String; 0]);
     Ok(())
 }
