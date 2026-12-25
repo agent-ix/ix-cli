@@ -339,6 +339,7 @@ fn release(
         prerequisites: Vec::new(),
         site_path,
         source_build: SourceBuild::None,
+        local_build: None,
         refresh_dependencies: false,
         source: false,
         provenance: artifact.provenance,

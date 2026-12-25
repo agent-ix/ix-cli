@@ -14,8 +14,8 @@ use serde::Deserialize;
 
 use crate::constraint::satisfies;
 use crate::error::{conflict, invalid, unavailable};
-use crate::makefile::source_build;
-use crate::plan::{SourceBuild, add_part};
+use crate::makefile::{loaded_images, source_build};
+use crate::plan::{LocalBuild, SourceBuild, add_part};
 use crate::values::{MAX_INPUT, read_bounded};
 use crate::{DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, Values, read_values};
 
@@ -184,6 +184,7 @@ fn prepare(
         makefile: optional(&checked(&checkout, Path::new("Makefile"))?)?,
         contract: optional(&checked(&checkout, Path::new("ix-local.secrets.yaml"))?)?,
         provenance: chart.display().to_string(),
+        checkout,
     };
     release(name, captured, overlay, site, options)
 }
@@ -194,6 +195,7 @@ struct CapturedSource {
     makefile: Option<Vec<u8>>,
     contract: Option<Vec<u8>>,
     provenance: String,
+    checkout: PathBuf,
 }
 
 /// Derive a release from captured inputs only.
@@ -254,6 +256,17 @@ fn release(
         .makefile
         .as_deref()
         .map_or(SourceBuild::None, source_build);
+    let local_build = captured
+        .makefile
+        .filter(|_| source_build == SourceBuild::Bound)
+        .and_then(|makefile| {
+            let images = loaded_images(&makefile)?;
+            Some(LocalBuild {
+                checkout: captured.checkout,
+                makefile,
+                images,
+            })
+        });
     let mut settings = options.settings.clone();
     settings.insert("global.imageTag".to_owned(), options.image_tag.to_owned());
     if name.as_str() == "auth-service" {
@@ -274,6 +287,7 @@ fn release(
         prerequisites: Vec::new(),
         site_path,
         source_build,
+        local_build,
         refresh_dependencies,
         source: true,
         provenance: captured.provenance,

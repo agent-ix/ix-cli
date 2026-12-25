@@ -15,6 +15,7 @@ use serde::Serialize;
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
+use crate::makefile::LoadedImages;
 use crate::{
     CredentialRequirement, DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad,
     NodeLoadReport, ObjectKey, RenderMode, RenderScope, SecretContract, SecretDestination, Values,
@@ -83,6 +84,13 @@ pub(crate) enum SourceBuild {
     Unbound,
 }
 
+/// Checkout inputs of a source build that IX runs itself.
+pub(crate) struct LocalBuild {
+    pub(crate) checkout: PathBuf,
+    pub(crate) makefile: Vec<u8>,
+    pub(crate) images: LoadedImages,
+}
+
 /// Exact staged chart inputs, validated values, and inter-release prerequisites.
 pub struct DesiredRelease {
     pub(crate) key: ReleaseKey,
@@ -93,6 +101,7 @@ pub struct DesiredRelease {
     pub(crate) prerequisites: Vec<ReleaseKey>,
     pub(crate) site_path: Option<PathBuf>,
     pub(crate) source_build: SourceBuild,
+    pub(crate) local_build: Option<LocalBuild>,
     pub(crate) refresh_dependencies: bool,
     pub(crate) source: bool,
     pub(crate) provenance: String,

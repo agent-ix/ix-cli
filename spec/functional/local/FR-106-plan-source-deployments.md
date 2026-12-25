@@ -92,8 +92,9 @@ the captured Makefile:
 A line that starts with a tab is a command only while a rule is certainly open.
 Otherwise Make reads it as Makefile syntax, and these rules apply to it. An
 assignment closes a rule. A line that starts with a Make directive, such as
-`vpath`, `export` or `include`, never opens a rule, even when it contains a colon. A rule that opens inside a conditional branch is not
-certainly open after that branch.
+`vpath`, `export` or `include`, never opens a rule, even when it contains a
+colon. A rule that opens inside a conditional branch is not certainly open after
+that branch.
 
 After a proven build, IX itself loads each named image with one
 `kind load docker-image` command per bound node that needs it, and compares the
