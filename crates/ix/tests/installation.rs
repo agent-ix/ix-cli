@@ -261,7 +261,7 @@ impl Fixture {
     }
 
     fn keeps_installed_binary(&self) -> bool {
-        fs::read(self.installed()).unwrap() == fs::read(BIN).unwrap()
+        is_previous(&self.installed())
             && fs::metadata(self.installed()).unwrap().permissions().mode() & 0o111 != 0
             && self.private_copies() == 0
     }
@@ -273,6 +273,10 @@ impl Fixture {
     fn npm_is_untouched(&self) -> bool {
         self.calls("npm").is_empty() && self.calls("npm-ix").is_empty()
     }
+}
+
+fn is_previous(binary: &Path) -> bool {
+    fs::read(binary).unwrap() == fs::read(BIN).unwrap()
 }
 
 fn collect(directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -613,7 +617,7 @@ fn a_failed_restore_keeps_the_previous_binary_and_names_it() {
     let record = failure(&output, Outcome::Internal, "update_restore_failed");
     let copy = Path::new(text(&record, "path"));
     assert_eq!(copy.parent(), Some(directory.as_path()));
-    assert!(fs::read(copy).unwrap() == fs::read(BIN).unwrap());
+    assert!(is_previous(copy));
 }
 
 #[trace("FR-141-AC-7")]
