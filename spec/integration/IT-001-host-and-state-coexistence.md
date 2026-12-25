@@ -52,11 +52,11 @@ The [baseline command fixture](../../tests/compatibility/argv.tsv), initial conf
 4. Interrupt an interactive operation with progress and a pending prompt. Retry with stdin and stderr connected to the PTY and stdout captured by a separate pipe. Then pipe stderr and replay progress.
    - IT-001-SC-04: Terminal mode and cursor return to their prior state. The mixed fixture accepts the interactive prompt on stdin/stderr and keeps stdout plain. Piped stderr emits one plain transition per change.
 5. Run the Rust host with project-only, operator opt-in, invalid environment, revoked and offline consent scenarios.
-   - IT-001-SC-05: Only the run with active operator consent and no offline flag delivers a local event. Its fields are allowlisted. Sink failure preserves command output and status.
+   - IT-001-SC-05: Only the run with active operator consent and no offline flag delivers a local event. Its fields are allowlisted. A failed or stalled sink preserves command output and status. The stalled fixture exits within the telemetry shutdown contract while the stall is still held.
 6. Write separate local concurrency keys through npm and Rust against the same user root. Repeat with two Rust writers under a controlled npm-format lock and attempt a staged whole-file repair.
    - IT-001-SC-06: Both versions read both values. The lock preserves concurrent updates. The staged repair leaves the committed file intact until validation succeeds.
 7. Run the assembled Rust credential and private catalog routes with the synthetic failures specified by [FR-090](../functional/host/FR-090-credential-failure-telemetry-redaction.md).
-   - IT-001-SC-07: The failures reach the expected typed diagnostics. With telemetry enabled, the captured event records the expected operation and outcome. Output, event data and cache content omit the injected sentinels.
+   - IT-001-SC-07: The failures reach the expected typed diagnostics and emit the expected opted-in operation and outcome. Output and event data omit the injected sentinels. The private endpoint observes the exact synthetic authorization before refusing the request. The failing source preserves any prior snapshot and publishes nothing new.
 
 ## Expected Results
 
