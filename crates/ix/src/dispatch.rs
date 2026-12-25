@@ -254,13 +254,16 @@ pub(crate) struct BuiltinRoute<'a>(pub(crate) Vec<&'a str>);
 impl BuiltinRoute<'_> {
     /// Whether a notice or an automatic update may follow this route.
     ///
-    /// A module test supervises children. It leaves signal actions that would end
-    /// the host in the middle of an installation.
+    /// A module test leaves signal actions that would end the host in the middle of
+    /// an installation. A cluster command leaves interrupts without any effect.
     #[implements("FR-142-AC-2")]
     fn allows_automatic_work(&self) -> bool {
         !matches!(
             self.0.as_slice(),
-            ["update" | "doctor"] | ["module", "test"]
+            ["update" | "doctor"]
+                | ["module", "test"]
+                | ["local", "status"]
+                | ["local", "cluster", ..]
         )
     }
 }
@@ -466,11 +469,17 @@ mod tests {
 
     #[trace("FR-142-AC-2")]
     #[test]
-    fn automatic_work_follows_no_update_doctor_or_module_test() {
+    fn automatic_work_follows_no_update_doctor_module_test_or_cluster_command() {
         for (route, allowed) in [
             (vec!["update"], false),
             (vec!["doctor"], false),
             (vec!["module", "test"], false),
+            (vec!["local", "status"], false),
+            (vec!["local", "cluster", "status"], false),
+            (vec!["local", "cluster", "start"], false),
+            (vec!["local", "cluster", "stop"], false),
+            (vec!["local", "cluster", "down"], false),
+            (vec!["local", "cluster", "refresh-cert"], false),
             (vec!["module", "validate"], true),
             (vec!["marketplace", "list"], true),
         ] {
