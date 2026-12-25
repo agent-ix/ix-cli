@@ -75,6 +75,18 @@ error_catalog! {
     ModuleMissing => "module_missing",
     /// An exact selection has an invalid name or qualification.
     SelectionInvalid => "catalog_selection_invalid",
+    /// No release satisfies the requested platform, version, digest or contributions.
+    IncompatibleCandidate => "incompatible_candidate",
+    /// The selected dependency graph is cyclic.
+    DependencyCycle => "dependency_cycle",
+    /// No root or another invalid resolution request was supplied.
+    ResolutionRequestInvalid => "resolution_request_invalid",
+    /// The resolver exhausted its graph or choice allowance.
+    ResolutionLimit => "resolution_limit",
+    /// A lockfile has invalid contents or belongs to another scope.
+    ResolutionLockInvalid => "resolution_lock_invalid",
+    /// A lockfile exceeds its encoded size limit.
+    ResolutionLockTooLarge => "resolution_lock_too_large",
 }
 
 /// A marketplace error with a stable code and structured diagnostic context.

@@ -3,7 +3,7 @@
 
 //! Versioned source snapshots and atomic publication under an IX-owned directory (FR-073, FR-074).
 
-use std::fs::{self, File};
+use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -58,13 +58,29 @@ impl CatalogCache {
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
     pub(crate) fn publish(&self, snapshot: &Snapshot) -> Result<(), CatalogError> {
         let bytes = encode(snapshot, MAX_SNAPSHOT_BYTES)?;
-        fs::create_dir_all(&self.0).map_err(|error| write_failed(&error))?;
+        create_private_dir(&self.0)?;
         publish_bytes(&self.0, &self.path(snapshot.source.id()), &bytes)
     }
 
     fn path(&self, source: &CatalogSourceId) -> PathBuf {
         self.0.join(format!("{source}.json"))
     }
+}
+
+/// Creates each missing directory with owner-only access under any umask.
+///
+/// The directory can hold the credential stores, which refuse a root that others can write.
+#[implements("FR-072-AC-6")]
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), CatalogError> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|error| write_failed(&error))
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -154,6 +170,10 @@ impl Snapshot {
             index,
         }
     }
+
+    pub(crate) fn source_id(&self) -> &CatalogSourceId {
+        self.source.id()
+    }
 }
 
 /// Writes the complete canonical index to `directory/ix-index.json`.
@@ -162,8 +182,40 @@ impl Snapshot {
 /// Returns an encoding, size or write error if the index cannot be published.
 #[implements("FR-074-AC-1", "FR-074-AC-2")]
 pub fn write_index(directory: &Path, index: &CatalogIndex) -> Result<(), CatalogError> {
-    let bytes = encode(index, MAX_INDEX_BYTES)?;
-    publish_bytes(directory, &directory.join(INDEX_FILENAME), &bytes)
+    StagedIndex::new(directory, index)?.publish()
+}
+
+/// Complete index bytes that wait beside the index they replace.
+///
+/// Stage the index before publishing the files that it names. An index that cannot
+/// be encoded or stored is then refused while those files are still unpublished.
+/// Dropping the value removes the staged bytes.
+pub struct StagedIndex {
+    temporary: NamedTempFile,
+    destination: PathBuf,
+}
+
+impl StagedIndex {
+    /// Encodes `index` and stores its bytes in `directory` under a temporary name.
+    ///
+    /// # Errors
+    /// Returns an encoding, size or write error. The current index is unchanged.
+    #[implements("FR-138-AC-3")]
+    pub fn new(directory: &Path, index: &CatalogIndex) -> Result<Self, CatalogError> {
+        let bytes = encode(index, MAX_INDEX_BYTES)?;
+        Ok(Self {
+            temporary: stage_bytes(directory, &bytes)?,
+            destination: directory.join(INDEX_FILENAME),
+        })
+    }
+
+    /// Replaces the directory's `ix-index.json` in one step.
+    ///
+    /// # Errors
+    /// Returns a write error. The current index is unchanged.
+    pub fn publish(self) -> Result<(), CatalogError> {
+        persist(self.temporary, &self.destination)
+    }
 }
 
 pub(crate) fn publish_bytes(
@@ -171,6 +223,10 @@ pub(crate) fn publish_bytes(
     destination: &Path,
     bytes: &[u8],
 ) -> Result<(), CatalogError> {
+    persist(stage_bytes(directory, bytes)?, destination)
+}
+
+fn stage_bytes(directory: &Path, bytes: &[u8]) -> Result<NamedTempFile, CatalogError> {
     let mut temporary = NamedTempFile::new_in(directory).map_err(|error| write_failed(&error))?;
     temporary
         .write_all(bytes)
@@ -179,6 +235,10 @@ pub(crate) fn publish_bytes(
         .as_file()
         .sync_all()
         .map_err(|error| write_failed(&error))?;
+    Ok(temporary)
+}
+
+fn persist(temporary: NamedTempFile, destination: &Path) -> Result<(), CatalogError> {
     temporary
         .persist(destination)
         .map_err(|error| write_failed(&error.error))?;

@@ -4,7 +4,8 @@
 //! Authenticated HTTPS readiness for the verified kind kubeconfig.
 
 use std::error::Error as StdError;
-use std::io::Read as _;
+use std::io::{self, Read as _};
+use std::iter;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -82,7 +83,11 @@ pub(crate) fn probe(
     if let Principal::Bearer(token) = principal {
         request = request.header(AUTHORIZATION, bearer(token)?);
     }
-    let response = request.send().map_err(|error| request_failed(&error))?;
+    let response = match request.send() {
+        Ok(response) => response,
+        Err(error) if awaiting_api(&error) => return Ok(ApiReadiness::Pending),
+        Err(error) => return Err(request_failed(&error)),
+    };
     match response.status() {
         StatusCode::OK => {
             let mut body = Vec::new();
@@ -215,23 +220,48 @@ fn review_operator(
 }
 
 fn request_failed(error: &reqwest::Error) -> Error {
-    let mut source = error.source();
-    while let Some(cause) = source {
-        if cause.is::<rustls::Error>() {
-            return trust_failed();
-        }
-        source = if let Some(inner) = cause
-            .downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::get_ref)
-        {
-            Some(inner)
-        } else {
-            cause.source()
-        };
+    if causes(error).any(<dyn StdError>::is::<rustls::Error>) {
+        return trust_failed();
     }
     Error::new(
         ErrorCode::Provider,
         "Could not read readiness from the verified Kubernetes API.",
+    )
+}
+
+/// Walk an error's causes, including those that nested I/O errors omit from `source`.
+fn causes(error: &reqwest::Error) -> impl Iterator<Item = &(dyn StdError + 'static)> {
+    iter::successors(error.source(), |&cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn StdError + 'static))
+            .or_else(|| cause.source())
+    })
+}
+
+/// Whether a request without a response shows an API that has not started serving yet.
+///
+/// Connection errors precede a verified TLS session. A rejected certificate has another kind.
+#[implements("FR-068-AC-4")]
+fn awaiting_api(error: &reqwest::Error) -> bool {
+    error.is_timeout()
+        || error.is_connect()
+            && causes(error)
+                .filter_map(|cause| cause.downcast_ref::<io::Error>())
+                .any(|cause| not_serving(cause.kind()))
+}
+
+/// Whether a failed connection attempt can succeed once the endpoint is served.
+pub(crate) fn not_serving(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::TimedOut
     )
 }
 
@@ -258,8 +288,8 @@ fn invalid_reply() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, BufRead as _, BufReader, Write as _};
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::Arc;
     use std::thread;
     use std::time::Instant;
@@ -270,6 +300,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::{ApiConnection, Cancellation, Executor as _, SystemExecutor};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const CA: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-ca.der");
@@ -335,6 +366,54 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    #[trace("FR-068-AC-4")]
+    fn a_port_that_accepts_before_the_api_serves_stays_pending() -> Result<(), Box<dyn StdError>> {
+        let listener = loopback()?;
+        let endpoint = listener.local_addr()?;
+        let ca_data = ca_data(CA);
+        let user = json!({"token":"fixture-selected"});
+        let executor = SystemExecutor::new(Cancellation::default());
+
+        // A published port accepts and closes while nothing listens behind it.
+        assert_eq!(
+            executor.connect_api(endpoint, TIMEOUT)?,
+            ApiConnection::Connected
+        );
+        drop(accept(&listener)?);
+        thread::scope(|scope| {
+            let proxy = scope.spawn(|| accept(&listener).map(drop));
+            assert_eq!(
+                probe(endpoint, &ca_data, &user, TIMEOUT)?,
+                ApiReadiness::Pending
+            );
+            proxy
+                .join()
+                .map_err(|_| io::Error::other("proxy fixture panicked"))??;
+            Ok::<_, Box<dyn StdError>>(())
+        })?;
+
+        // A port that accepts and never answers uses up only its own attempt.
+        assert_eq!(
+            probe(endpoint, &ca_data, &user, Duration::from_millis(100))?,
+            ApiReadiness::Pending
+        );
+        drop(accept(&listener)?);
+
+        let config = server_config()?;
+        thread::scope(|scope| {
+            let server = scope.spawn(|| respond(&listener, config, "200 OK", "", "ok"));
+            assert_eq!(
+                probe(endpoint, &ca_data, &user, TIMEOUT)?,
+                ApiReadiness::Ready
+            );
+            server
+                .join()
+                .map_err(|_| io::Error::other("TLS fixture panicked"))??;
+            Ok::<_, Box<dyn StdError>>(())
+        })
     }
 
     #[test]
@@ -462,13 +541,7 @@ mod tests {
         ))
     }
 
-    fn respond(
-        listener: &TcpListener,
-        config: Arc<ServerConfig>,
-        status: &str,
-        headers: &str,
-        body: &str,
-    ) -> io::Result<String> {
+    fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
         let deadline = Instant::now() + TIMEOUT;
         let socket = loop {
             match listener.accept() {
@@ -481,6 +554,19 @@ mod tests {
                 Err(error) => return Err(error),
             }
         };
+        // Darwin's accepted sockets inherit the listener's nonblocking mode.
+        socket.set_nonblocking(false)?;
+        Ok(socket)
+    }
+
+    fn respond(
+        listener: &TcpListener,
+        config: Arc<ServerConfig>,
+        status: &str,
+        headers: &str,
+        body: &str,
+    ) -> io::Result<String> {
+        let socket = accept(listener)?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
         let server = ServerConnection::new(config).map_err(io::Error::other)?;
