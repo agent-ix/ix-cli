@@ -36,7 +36,7 @@ Administrator seed, administrator recovery, kubeconfig issuance and identity set
 
 The check describes the cluster at issuance. It does not detect rights that an administrator grants later.
 
-[AGE-2369](https://linear.app/agent-ix/issue/AGE-2369) owns this requirement and stays open until every criterion holds in the native route. Once the check is built, issuance refuses every chart that does not carry this exact profile.
+Issuance refuses every chart that does not carry this exact profile.
 
 ## Acceptance Criteria
 

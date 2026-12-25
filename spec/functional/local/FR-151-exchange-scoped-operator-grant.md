@@ -51,7 +51,7 @@ The host SHALL keep both tokens in protected memory for one invocation only. If 
 | FR-151-CON-2 | An admitted auth-service validates the subject token through TokenReview with the exact exchange audience, and maps the exact ServiceAccount to configured scopes and tenants. | Security | Integration Test |
 | FR-151-CON-3 | An admitted auth-service rejects a grant configuration that contains a wildcard subject, scope or tenant. | Security | Integration Test |
 
-[AGE-2369](https://linear.app/agent-ix/issue/AGE-2369) owns this requirement and stays open until every criterion holds in the native route. Until then the scoped routes refuse before any request.
+A route refuses before any identity request when the installed release cannot make this exchange.
 
 ## Acceptance Criteria
 

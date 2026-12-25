@@ -30,6 +30,8 @@ pub enum Program {
     Helm,
     /// Make for the build of an explicitly selected source checkout.
     Make,
+    /// Local browser credential vault.
+    Browser,
 }
 
 impl Program {
@@ -40,6 +42,7 @@ impl Program {
             Self::Kubectl => "kubectl",
             Self::Helm => "helm",
             Self::Make => "make",
+            Self::Browser => "agent-browser",
         }
     }
 }
