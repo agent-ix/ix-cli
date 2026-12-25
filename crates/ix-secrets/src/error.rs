@@ -77,7 +77,7 @@ error_codes! {
     /// The identity is malformed or unsupported.
     IdentityInvalid => ("secret_identity_invalid", "Restore a valid age identity from backup"),
     /// The store contains a file or directory with unsafe ownership or access.
-    PermissionsDenied => ("secret_permissions_denied", "Restore owner-only access to the reported path: 0700 for a directory, 0600 for a file"),
+    PermissionsDenied => ("secret_permissions_denied", "Access to the reported path is unsafe or cannot be verified. The config root and credential directories need mode 0700, and credential files need 0600. If the path is above the config root, select another root"),
     /// A blob failed age authentication or plaintext decoding.
     CiphertextInvalid => ("secret_ciphertext_invalid", "Restore the encrypted credentials from backup"),
     /// An age path is outside the admitted layout or contains an alias.

@@ -18,6 +18,7 @@ use crate::{SecretsError, SecretsErrorCode};
 pub(super) const MAX_IDENTITY: u64 = 4 * 1024;
 pub(super) const MAX_BLOB: u64 = 16 * 1024 * 1024;
 
+const BYTE_ORDER_MARK: [u8; 3] = [0xef, 0xbb, 0xbf];
 const ESCAPED_REPLACEMENT: &[u8; 6] = b"\\uFFFD";
 
 #[derive(Default)]
@@ -158,12 +159,67 @@ enum Malformed {
 
 #[implements("FR-080-AC-2", "FR-080-AC-14")]
 fn decode(mut plaintext: Zeroizing<Vec<u8>>) -> Result<Secrets, SecretsError> {
-    if plaintext.is_empty() {
+    // UTF-8 decoding drops one byte order mark at the start of the text.
+    let start = if plaintext.starts_with(&BYTE_ORDER_MARK) {
+        BYTE_ORDER_MARK.len()
+    } else {
+        0
+    };
+    let text = plaintext.get_mut(start..).unwrap_or_default();
+    if text.is_empty() {
         return Ok(Secrets::default());
     }
+    if !contains(text, BYTE_ORDER_MARK) {
+        return decode_entries(text);
+    }
+    // The YAML scanner refuses a mark inside a document, where npm writes it unquoted.
+    let stand_in = unused_character(text).ok_or(SecretsErrorCode::CiphertextInvalid)?;
+    replace_all(text, BYTE_ORDER_MARK, stand_in);
+    let mut secrets = decode_entries(text)?;
+    for value in secrets.0.values_mut() {
+        let mut bytes = Zeroizing::new(std::mem::take(&mut **value).into_bytes());
+        replace_all(&mut bytes, stand_in, BYTE_ORDER_MARK);
+        **value = String::from_utf8(std::mem::take(&mut *bytes))
+            .map_err(|_| SecretsErrorCode::CiphertextInvalid)?;
+    }
+    Ok(secrets)
+}
+
+fn contains(text: &[u8], character: [u8; 3]) -> bool {
+    text.windows(3).any(|bytes| bytes == character)
+}
+
+/// Finds a private-use character that the text neither contains nor escapes.
+///
+/// Every candidate has the length of a byte order mark, so it can replace one in place.
+fn unused_character(text: &[u8]) -> Option<[u8; 3]> {
+    ('\u{e000}'..='\u{f8ff}').find_map(|candidate| {
+        let mut encoded = [0; 3];
+        candidate.encode_utf8(&mut encoded);
+        let escape = format!("{:04x}", u32::from(candidate));
+        let escaped = text
+            .windows(escape.len())
+            .any(|bytes| bytes.eq_ignore_ascii_case(escape.as_bytes()));
+        (!escaped && !contains(text, encoded)).then_some(encoded)
+    })
+}
+
+fn replace_all(mut text: &mut [u8], from: [u8; 3], to: [u8; 3]) {
+    while let Some(index) = text.windows(3).position(|bytes| bytes == from) {
+        let (found, rest) = text
+            .get_mut(index..)
+            .unwrap_or_default()
+            .split_at_mut_checked(3)
+            .unwrap_or_default();
+        found.copy_from_slice(&to);
+        text = rest;
+    }
+}
+
+fn decode_entries(plaintext: &mut [u8]) -> Result<Secrets, SecretsError> {
     loop {
         let text =
-            std::str::from_utf8(&plaintext).map_err(|_| SecretsErrorCode::CiphertextInvalid)?;
+            std::str::from_utf8(plaintext).map_err(|_| SecretsErrorCode::CiphertextInvalid)?;
         let stopped = match parse(text) {
             Ok(secrets) => return Ok(secrets),
             Err(Malformed::Shape) => return Err(SecretsErrorCode::CiphertextInvalid.into()),
@@ -402,6 +458,38 @@ mod tests {
                 Some(SecretsErrorCode::CiphertextInvalid)
             );
         }
+    }
+
+    #[test]
+    #[trace("FR-080-AC-14")]
+    fn byte_order_marks_after_the_start_are_ordinary_characters() {
+        let secrets = text(concat!(
+            "\u{feff}leading: \u{feff}x\n",
+            "embedded: a\u{feff}\u{feff}b\n",
+            "alone: \u{feff}\n",
+            "quoted: \"\u{feff}\\ufeff\\ud800\"\n",
+            "block: |-\n  one\n  \u{feff}two\n",
+            "private: \u{e000}\n",
+            "escaped: \"\\uE001 \\U0000e002\"\n",
+        ))
+        .expect("marks do not hide a namespace");
+        for (name, value) in [
+            ("leading", "\u{feff}x"),
+            ("embedded", "a\u{feff}\u{feff}b"),
+            ("alone", "\u{feff}"),
+            ("quoted", "\u{feff}\u{feff}\u{fffd}"),
+            ("block", "one\n\u{feff}two"),
+            ("private", "\u{e000}"),
+            ("escaped", "\u{e001} \u{e002}"),
+        ] {
+            assert_eq!(
+                secrets.0.get(name).map(|value| value.as_str()),
+                Some(value),
+                "{name}"
+            );
+        }
+        assert!(text("\u{feff}").expect("empty text").0.is_empty());
+        assert!(text("na\u{feff}me: x\n").is_err());
     }
 
     #[test]
