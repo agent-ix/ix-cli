@@ -1,0 +1,57 @@
+---
+id: FR-106
+title: "Resolve source deployment inputs"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-105"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-030"
+    type: derives_from
+---
+
+# Resolve source deployment inputs
+
+## Description
+
+When the operator selects source mode, IX shall resolve the selected checkouts
+and charts under the admitted local source root.
+
+## Behavior
+
+A source app at `<root>/<app>/helm/<app>/Chart.yaml` has separate child Helm
+releases, identified by the app chart's dependencies. Use each child's existing
+standalone `<root>/<child>/helm` checkout first. If the standalone checkout is
+absent, use `<root>/<app>/helm/<child>`. A broken existing standalone checkout
+is an error. A source service uses `<root>/<service>/helm`. Apply tag predicates
+to selected services using their own annotations. Include-tag requires a match
+and exclude-tag rejects a match. Preserve an empty matched-set diagnostic.
+
+Bind the chart, ordered values and selected build inputs to a captured local
+revision with verified content identity. An explicitly selected development
+checkout may contain local edits. Path validation covers chart and dependency
+paths, values, secret declarations, executable source inputs and symlinks. IX
+uses exact staged inputs or refuses a change before the corresponding effect.
+Refresh dependency bytes in private staging and use the validated result for
+render and install. A missing vendored dependency requests resolution.
+`--refresh` requests resolution even when dependencies are vendored. A request
+that requires remote resolution cannot proceed offline.
+
+When a source checkout declares both `make build` and `make kind-load`, schedule
+the existing build and load phases against the captured source and verified Docker
+and kind target. When it declares neither or only one, skip the pair. Refuse a
+build or load that cannot honor the exact bound target. After a successful source
+Helm upgrade, restart the matching Deployments, StatefulSets and DaemonSets once
+for that applied revision, then observe those workloads.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-106-AC-1 | A source app with standalone and embedded children chooses the standalone when present, applies each child's tag filters, and emits independent child release actions in dependency order. A broken standalone chart, escaping path or symlink, or changed captured input returns a typed refusal before its affected effect. | Test |
+| FR-106-AC-2 | With all dependencies vendored, ordinary source mode skips dependency updates. Missing dependencies or online `--refresh` stage resolved bytes before Helm apply. Offline requirements needing remote resolution fail before a remote or mutating call. | Test |
+| FR-106-AC-3 | A fixture with both make targets records build before load, load before Helm, and an exact target-bound restart for each matched supported workload after upgrade. A Makefile whose load target would fall back to another cluster is refused with no build, load or Helm mutation. A source without both targets skips the pair. | Test |
+
+## Dependencies
+
+- [Typed deployment plan](./FR-105-typed-deployment-plan.md)
+- [Source dependency refresh and rollout restart](./FR-030-up-refresh.md)

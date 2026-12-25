@@ -1,0 +1,107 @@
+---
+id: AD-003
+title: "Local deployment planner and Helm provider"
+type: ArchitectureDescription
+status: proposed
+owner: "IX CLI local deployment"
+system: "Agent IX CLI local deployment"
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/assurance/AD-001"
+    type: references
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-105"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-106"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-107"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-108"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-109"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-110"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-111"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-112"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-113"
+    type: realizes
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-114"
+    type: realizes
+---
+
+# Local deployment planner and Helm provider
+
+## System Boundary
+
+[AGE-2351](https://linear.app/agent-ix/issue/AGE-2351) owns local deployment
+planning, Helm chart preparation and application, and release-level recovery.
+Cluster lifecycle and authority, catalog discovery and activation, source
+repositories, credential storage, and tunnel intent each have existing owners.
+AGE-2352 owns route composition, lifecycle presentation, readiness details and
+halt. AGE-2354 owns tunnel intent and its release mutation. The planner consumes
+their typed contracts and emits status or previews for the host to render.
+
+## Views
+
+| Boundary | Proposed interface and ownership |
+|---|---|
+| Selection | The host passes `ix_discovery::Chart` or `PinnedServer<L>` from AGE-2350 at `9a86b05`. Reuse `ChartPin`, `DeploymentMetadata`, `Namespace`, and provider identity. Source selection adds a validated checkout and captured input identity at the deployment boundary. Neither discovered chart metadata nor a server offer conveys verified chart bytes. `PinnedServer` retains its opaque receipt lease and has no chart field. The host must supply the exact admitted chart declaration or refuse the marketplace action. |
+| Cluster authority | Use `ix_cluster::Target`, `Context`, and the supervised provider lifetime at AGE-2349 `8ad5eba`. `Context` already exposes the owner-only kubeconfig and verified context name. Request an opaque cluster-instance identity and a guarded execution entrypoint from `ix-cluster` because `Cluster::existing`, `context`, `lease` and `kube` are crate-private. The per-user guard uses daemon and kind target across config roots. A borrowed guard covers init or start-hook composition that already holds it. |
+| Plan and apply | Keep `DeploymentPlan`, `ReleaseKey`, action prerequisites, applied outcomes and a redacted report projection in the local deployment owner. Construct the plan from typed inputs with validated paths, values, exact chart payload and effect scope. Keep immutable resources alive for apply. The CLI consumes the report type and never decodes the internal plan as authority. Keep declarations and the bounded chart bytes behind the concrete adapter. |
+| Chart provider | Use a small typed adapter that prepares and renders one staged chart, observes one exact release, and invokes one scoped install or upgrade for a validated action. It translates ordered values files and string overrides to Helm and maps results to typed observations. Reuse the provider supervision and cancellation conventions of `ix_cluster::Executor`. Its current `Program` admits Docker, kind and kubectl. Add a narrow supervised Helm entrypoint in the owning boundary. A generic Helm command forwarding API would bypass locks, values validation and output policy. |
+| Other providers | Use the host receipt authorization boundary and existing `ix_secrets::Declaration`, `Session` and `SecretValue` conventions. GHCR `RegistryCredentialLookup` from discovery belongs to its API client. The host may use the same credential source for a separately authorized artifact read or image pull Secret. Use typed Kubernetes observations and operations for Namespace, Secret, workload and failed hook Job effects under the bound context. |
+
+The apply sequence is local input validation, exact candidate and chart
+preparation, comprehensive render validation, guarded re-observation and
+credential preflight, then each eligible action and its result observation.
+Cold private chart acquisition may require a narrowly scoped read credential
+after validation of every local input and current contribution authorization.
+Helm never pulls a second copy during apply. Source dependencies are prepared
+in private staging. An offline source plan either already has the required local
+inputs, including the build image when applicable, or carries a missing
+prerequisite. A Makefile without an enforceable offline contract cannot run in
+offline mode. Raw provider responses are internal decoding input.
+
+The first allowed deployment effect follows the whole-plan check of
+determinable required credentials. If a prerequisite Secret is produced by
+another planned release, the plan records that dependency and admits the
+consumer only after observing the exact source. If receipt authority can change
+between stages, check the current matching host grant at each new protected
+operation start. Stage explicit chart passwords or tokens with protected input
+and avoid passing deployment credential material into Helm rendering or values.
+
+## Decisions
+
+| Concern | Proposed decision and baseline evidence |
+|---|---|
+| Umbrella release and namespace | `runAppInstallPipeline` resolves the declared namespace for Helm, hook Jobs and ingress. `planImageModeUp` puts an override on the child bindings and pull Secrets only. The legacy CLI help says it applies to all installs. Keep the observed release identity. Permit an explicit split only when the validated render supports every affected child namespace. Refuse inconsistency before mutation. A new meaning that moves the umbrella release requires a separate operator migration decision. |
+| Umbrella children | `runUp` filters the expanded child rows and updates their displayed versions for `--latest`. `runAppInstallPipeline` still upgrades the same bundled umbrella tarball. Keep that boundary and distinguish advertised metadata from actual bundled versions. Render validates enabled dependencies, chart conditions and aliases. Derived workload identity and namespace limit the legacy `app.kubernetes.io/instance` query to the chart's rendered objects. Source can retain `app.kubernetes.io/part-of` observations with the same scope check. |
+| Helm arguments and values | `buildHelmInstallArgs`, `buildUmbrellaInstallArgs` and `buildLocalHelmArgs` preserve `upgrade --install`, file precedence, string-valued overlays, mode-specific image tags, hook behavior and external readiness. Avoid Helm-wide `--wait` and `--atomic` so partial state and per-workload readiness remain visible. Preserve `--create-namespace` only within the admitted namespace scope. Restrict legacy `--take-ownership` to a verified, explicitly admitted migration. Standard apply must refuse ownership collisions. |
+| Dependencies and local builds | `resolveLocalInstalls` prefers standalone source children and derives sources from the app `Chart.yaml`. `shouldDependencyUpdate` probes vendored dependencies and `--refresh` forces reacquisition. Stage validated dependencies before mutation. Helm owns package dependency ordering and release rendering. The planner orders actual inter-release prerequisites and keeps declared order for ties. Local `filament-site` and `filament-docs` Makefiles use `kubectl config current-context` and can fall back to `platform`. Supply verified Docker and kubeconfig inputs, and require the build/load contract to select the bound target. The `ix-relay` chart demonstrates a declared namespace and a chart-local Secret contract. These local reads establish inputs for fixtures without running the Makefiles or charts. |
+| Recovery evidence | Hold the lifecycle guard through provider cleanup and observe state after it returns. Compare the exact staged inputs and effective values to known applied intent and observed Helm status and revision, then check the required workload effects. Prototype an opaque operation ID in Helm release metadata and an owner-only pre-effect entry keyed by operation and release. Verify the matching revision from Helm after a lost reply. Verify source restart with a revision-correlated marker on each exact workload, guarded by UID or equivalent precondition. Local evidence records progress only and conveys neither authority nor provider success. Unknown evidence produces an indeterminate result. |
+| Nonmutating modes | Use isolated local render with a deterministic capability snapshot, scoped read-only release observation, and structured outcome rendering. Prefer these surfaces over Helm upgrade dry-run modes that can read external state or expose manifests and values. When the chart requires cluster-specific rendering facts or Helm `lookup` that the preview cannot safely supply, report unavailable evidence rather than promising equivalence. Before Helm mutation the adapter must verify the install render's admitted scope, covering hooks and any effects outside the post-renderer path. |
+
+### Conformance evidence
+
+Use pure planner fixtures for input selection, dependency order, value
+projections and refusal cases. Exercise the real Helm argument builder and
+result decoder through a supervised process fixture. Verify with temporary
+roots, synthetic credentials and an isolated kind environment using an OCI
+fixture and a same-name sentinel release in another namespace or cluster.
+Use [IT-003](../integration/IT-003-local-environment-lifecycle.md) scenarios
+02 and 03 for value precedence, whole-plan refusal, reauthorization and retry.
+Add focused cases for the umbrella namespace split, lock contention and a lost
+provider response. Trace focused verification to each criterion during
+implementation.
+
+## Risks
+
+| Unresolved point | Owner and checkpoint |
+|---|---|
+| Neither the current AGE-2349 API nor the current `TunnelHook` provides the public guarded, reentrant-by-borrow authority needed by another controller. | AGE-2349, AGE-2351 and AGE-2354 agree on the smallest shared lease and cluster binding before implementation. AGE-2352 uses the same guard for halt. |
+| The public discovery handoff pins server metadata and a lease, while the admitted chart and authorization grant must come from the host contract. | AGE-2350 and module host ownership confirm the selected admitted chart accessor and current authorization before enabling marketplace apply. GHCR and source work can use their own typed inputs. |
+| The baseline installs with broad `--take-ownership`. Some charts may rely on transitional child release ownership, hard-coded namespaces, or cluster-scoped hooks. | AGE-2351 and AGE-2352 test a genuine transitional fixture before enabling any adoption policy. Require a separate explicit admission for cross-namespace or cluster-scoped effects. Confirm actual chart conditions, aliases and labels in the focused fixture. |
+| A portable Helm metadata marker and a revision-correlated workload restart are design proposals. Helm chart `lookup`, generated template values or hook rendering can defeat a client-only equivalence check. | AGE-2351 and AGE-2352 prove bounded supervised apply can enforce admitted scope and distinguish interrupted success from an unknown effect before selecting the mechanism. Until then the affected action returns a typed refusal or indeterminate outcome. |
+| TypeScript umbrella exploration swallows some contract errors and continues when a subchart Secret apply fails. Source defaults an unmatched app-level contract to `apps`. | AGE-2351 treats malformed or determinably unavailable required credentials as whole-plan failures. Review published fixtures for explicitly scoped shared contracts and record this deliberate safety deviation before implementation. |
+| Shipped `--latest` and tag help implies an umbrella content change while the executable only changes child metadata and reporting. | AGE-2351 preserves observed content and makes the limit visible. AGE-2352 owns the route and help wording. |
