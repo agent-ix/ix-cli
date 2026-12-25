@@ -29,7 +29,7 @@ use semver::VersionReq;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::secrets::catalog::{CatalogCredentials, registry};
+use crate::secrets::catalog::{CatalogCredentials, configured_sources};
 
 pub(crate) fn selected(path: &[&str]) -> bool {
     matches!(
@@ -169,7 +169,7 @@ fn change(
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install"]) {
-        registry(roots.user()).list()?
+        configured_sources(roots.user())?
     } else {
         Vec::new()
     };

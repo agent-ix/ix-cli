@@ -29,6 +29,14 @@ pub(crate) fn registry(root: &Path) -> CatalogSources {
     CatalogSources::new(root.join("marketplace"))
 }
 
+/// The official registration followed by the operator's own, as discovery and install read them.
+#[implements("FR-184-AC-1")]
+pub(crate) fn configured_sources(root: &Path) -> Result<Vec<CatalogSource>, CatalogError> {
+    let mut sources = vec![CatalogSource::official()?];
+    sources.extend(registry(root).list()?);
+    Ok(sources)
+}
+
 /// Lazy credential port. Public and cached reads leave the session uninitialized.
 pub(crate) struct CatalogCredentials<'a, K = SystemKeyring> {
     roots: &'a ConfigRoots,
