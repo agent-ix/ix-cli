@@ -7,8 +7,6 @@ relationships:
     type: "satisfies"
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-047"
     type: "depends_on"
-  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
-    type: "depends_on"
   - target: "ix://agent-ix/ix-cli/spec/non-functional/local/NFR-002"
     type: "depends_on"
 ---
@@ -38,7 +36,7 @@ One progress session shall own redraws or transition logging for its diagnostic 
 
 The session shall freeze its last frame on completion and restore the prior cursor state. If a draw fails or the controller cancels, the session shall attempt cursor restoration before relinquishing its writer. The renderer shall restore the prior terminal input mode when an interactive prompt returns, including on cancellation and I/O failure. The caller supplies the initial cursor state when it already owns the terminal.
 
-The host shall construct one diagnostic terminal session per invocation as described in [FR-051](./FR-051-settings-credentials-and-observability.md). That session owns stderr while a progress view, prompt or diagnostic writes to it. To prompt mid-progress, the live view yields the writer and clears its redraw region. When the prompt returns, the view resumes from the latest semantic snapshot. When stderr uses machine diagnostics, the session serializes the typed kit record without human framing.
+The host shall construct one diagnostic terminal session before dispatch and give native handlers that session and the result writer. This implements the terminal capability and recovery portion of [FR-051](./FR-051-settings-credentials-and-observability.md). The session owns stderr while a progress view, prompt or diagnostic writes to it. To prompt mid-progress, the live view yields the writer and clears its redraw region. When the prompt returns, the view resumes from the latest semantic snapshot. When the handler finishes by rendering a terminal error, the session records that delivery and the route boundary propagates the status without emitting the error again.
 
 ### Theme and layout
 
@@ -64,7 +62,7 @@ Each diagnostic shall state the failed action or invalid input and its subject i
 
 Successful human reports and help go to stdout. An interactive report may style its presentation when stdout is a terminal. Primary payload bytes, including version and machine output, use the kit's unstyled result writer. Host warnings, errors, prompts and live progress go to stderr. Keep any command-specific stdout payload or completion summary required by [ADR-001](../../architecture/ADR-001-rust-ix-host.md) on stdout. On a successful progress run with ingress results, finish the live stderr frame before writing the ingress block to human stdout.
 
-Resolve capabilities per stream. Human TTY surfaces shall use the kit's automatic color decision with `NO_COLOR`. Redirected reports keep their static layout as plain text and suppress terminal controls, even if the other stream is interactive. Piped progress emits `[T+<seconds>s] <service>: <phase> <state>` once per state transition, in arrival order, with elapsed seconds to one decimal place. Requested machine output uses the same plain progress and diagnostic formats on stderr even when stderr is a TTY. Structured module events use the host renderer. Executable passthrough follows the byte and stream contract in [FR-047](./FR-047-rust-host-contract.md).
+Resolve capabilities per stream. Human TTY surfaces shall use the kit's automatic color decision with `NO_COLOR`. Redirected reports keep their static layout as plain text and suppress terminal controls, even if the other stream is interactive. Piped progress emits `[T+<seconds>s] <service>: <phase> <state>` once per state transition, in arrival order, with elapsed seconds to one decimal place. A machine result request, including a malformed request that selects machine result mode, shall suppress styling and cursor controls on stderr. The diagnostic format is selected independently. Explicit JSON diagnostics serialize the typed kit record when requested alone or together with a machine result. Human diagnostics use plain text when a machine result is requested. Structured module events use the host renderer. Executable passthrough follows the byte and stream contract in [FR-047](./FR-047-rust-host-contract.md).
 
 An interactive prompt shall require terminal input and terminal stderr. For destructive cluster teardown the first prompt names the target and defaults to No, then an affirmative answer requires an exact case-sensitive name match. Decline, cancellation and unavailable interaction exit successfully with zero destructive calls. A mismatched name returns the nonzero outcome in [FR-006](../local/FR-006-cluster-down.md). An accepted `--yes` bypasses both prompts.
 
@@ -72,22 +70,22 @@ An interactive prompt shall require terminal input and terminal stderr. For dest
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-048-AC-1 | At 80 columns, an isolated `ix elements tap list` with only the default tap matches the listing fixture below on stdout and has empty stderr. Assert the color and connector tokens separately on the colored terminal. Empty body fixtures omit the body connector and keep one blank line before the completion. | Test |
+| FR-048-AC-1 | At 80 columns, render the default-tap listing data and compare the result with the listing fixture below. Assert the color and connector tokens separately on the colored terminal. Empty body fixtures omit the body connector and keep one blank line before the completion. | Test |
 | FR-048-AC-2 | Render the same listing, warning and failure with `IX_THEME=dark`, `light`, and `auto`, supplying light, dark and unspecified backgrounds. Strip styling and compare the full layout for equality. Assert the palette above for bracket, accent, warning and error spans. With `NO_COLOR` set, the same TTY captures contain zero styling sequences. | Test |
-| FR-048-AC-3 | Render `ix local cluster status` with ready and unready nodes and an unhealthy pod. Assert the `NAME ROLE STATUS AGE` and `NAMESPACE NAME PHASE RESTARTS` headings, matching border positions per table and right edges for restart counts `2` and `12` in a two-pod case. Render names containing `界` and `é` at 80 and 40 cells. Assert no clipped name or value, and compare column positions by terminal cells. | Test |
-| FR-048-AC-4 | Drive `ix up auth` through pending, queued, running, done and failed snapshots using a fake clock. Read the 80-column screen at fixed ticks and after exit. Assert the header `ix local up · auth` stays at the same column, the registry appears in preflight, and mixed-width service names share a status column and elapsed right edge. Success freezes `elapsed 12.1s · 2/2 ready`. A failure shows `1 service failed` once with a row detail. With URLs for `dev.ix` and `apps.dev.ix`, assert the grouped success output follows longest suffix and source order. | Test |
+| FR-048-AC-3 | Render a cluster-status fixture with ready and unready nodes and unhealthy pods. Assert the `NAME ROLE STATUS AGE` and `NAMESPACE NAME PHASE RESTARTS` headings, matching border positions per table and right edges for restart counts `2` and `12`. Render names containing `界` and `é` at 80 and 40 cells. At nine cells, verify a long label and value fit the stacked layout without clipping. | Test |
+| FR-048-AC-4 | Drive a deployment progress fixture through pending, queued, running, done and failed snapshots using a fake clock. Apply redraws to an 80-column test screen at fixed ticks and after completion. Assert the header `ix local up · auth` stays at the same column, the registry appears in preflight, and mixed-width service names share a status column and elapsed right edge. Success freezes `elapsed 12.1s · 2/2 ready`. A failure shows `1 service failed` once with a row detail. With URLs for `dev.ix` and `apps.dev.ix`, assert grouping follows longest suffix and source order. | Test |
 | FR-048-AC-5 | Capture root help, `ix local cluster --help` and `ix local init --help` at 80 and 40 columns. Assert usage, heading order, continuation alignment and agreement with the static registry, including the cluster routes and init flags from [FR-047](./FR-047-rust-host-contract.md). Repeat with an invalid optional installation and assert identical help and zero provider calls. | Test |
-| FR-048-AC-6 | Compare the visible screen and piped stderr for an unknown route, malformed known invocation, inactive provider and failed tap removal. Assert a single primary diagnostic and at most one remedy per cause, empty stdout and no raw subprocess stack trace or injected secret sentinel. Assert command-not-found, Invalid and Refused, respectively, for the first three cases. The failed tap removal exits nonzero and matches the refusal fixture below. | Test |
-| FR-048-AC-7 | Capture stdout and stderr separately with both piped, stdout piped and stderr TTY, and stdout TTY and stderr piped. Verify a plain result on a stdout pipe and a styled human report on terminal stdout, diagnostic placement on stderr, and exactly one progress line per transition on a stderr pipe. For example, advancing `auth` to `install running` after 1.2 seconds emits `[T+1.2s] auth: install running` and an unchanged snapshot emits zero lines. With TTY capabilities on both streams, assert machine stdout remains byte-for-byte equal to the expected payload. | Test |
-| FR-048-AC-8 | At an 80-column PTY drive `ix local cluster down` through Enter at the default, Escape, wrong name, and exact name. Assert the question names `'ix'`, the next row starts with ` › (y/N)`, and only the exact name or `--yes` reaches the destructive double. Prompt displays go to stderr. An input pipe returns without reading a confirmation or calling the double. | Test |
+| FR-048-AC-6 | Compare the visible screen and piped stderr for an unknown route, malformed known invocation and inactive provider. Assert a single primary diagnostic and at most one remedy per cause, empty stdout and no raw subprocess stack trace or injected secret sentinel. Assert command-not-found, Invalid and Refused, respectively. Feed the tap refusal record to the renderer and compare it to the frame and plain fixture below. | Test |
+| FR-048-AC-7 | Capture stdout and stderr separately with both piped, stdout piped and stderr TTY, and stdout TTY and stderr piped. Verify a plain result on a stdout pipe and a styled human report on terminal stdout, diagnostic placement on stderr, and exactly one progress line per transition on a stderr pipe. Assert machine stdout matches the expected bytes. On terminal stderr, a malformed `ix version --json` request emits a plain human diagnostic. Adding `--diagnostics-format=json` emits just the typed diagnostic record. | Test |
+| FR-048-AC-8 | Drive a reusable confirmation prompt that names `'ix'`. Verify ` › (y/N)` on the next line, that Enter returns decline, that Escape returns cancellation, and that an input pipe returns without reading a key. | Test |
 | FR-048-AC-9 | Render an equivalent listing, diagnostic, help page and progress snapshot from a test consumer that imports the UI library without the host, router or providers. Verify matching rendered bytes for identical view data and capabilities. Inspect the dependency graph and callers for one owner of palette, layout and terminal controls. | Test |
 | FR-048-AC-10 | Drive the reusable prompts with default choices and a password sentinel. Assert the focused single-select row starts with `› ` and retains label alignment as focus moves. Toggle a multi-select row and verify `[ ]` changes to `[•]` with the label at the same column. Verify the frozen password summary displays eight bullets with zero occurrences of the sentinel in captured bytes. Check restored cursor and input mode after submission and Escape. | Test |
 | FR-048-AC-11 | Drive a terminal progress session at successive 80 ms ticks and finish with a final snapshot. Assert one current frame, a final frame left on screen, and restoration of the supplied cursor state. Interrupt an active renderer with an injected writer error and assert it attempts cursor restoration. Interrupt a real terminal prompt with an output error, then compare terminal input attributes before and after. | Test |
-| FR-048-AC-12 | At the host entrypoint, redirect stdout while stdin and stderr share an 80-column PTY. Assert help and version output on stdout stays plain and a human diagnostic on terminal stderr retains its enabled styling. In the same host terminal composition seam, start a live stderr view, interrupt it with a prompt, submit or send Ctrl-C, and assert one resumed snapshot and restored terminal attributes. With stderr redirected or explicitly requested as JSON, assert static output and no cursor controls. | Test |
+| FR-048-AC-12 | At the host entrypoint, redirect stdout while stdin and stderr share an 80-column PTY. Assert help and version output on stdout stays plain and a human diagnostic on terminal stderr retains its enabled styling. Through the same dispatch path, drive an injected native handler that uses the invocation session to yield progress to a prompt and resume after submission or Ctrl-C. Verify restored terminal attributes, one resumed snapshot, and one final error when the handler both renders and returns an error. With stderr redirected or explicitly requested as JSON, assert static output and no cursor controls. | Test |
 
 ### FR-048-AC-1
 
-Compare this stdout as terminal cells after applying terminal controls. Capture with width 80, a UTF-8 locale and no user tap configuration.
+Compare the rendered listing as terminal cells at width 80 in a UTF-8 locale.
 
 ```text
   ⊙  [ ix elements tap list ]
@@ -99,7 +97,7 @@ Compare this stdout as terminal cells after applying terminal controls. Capture 
 
 ### FR-048-AC-6
 
-The terminal stderr completion for `ix elements tap remove github.com/agent-ix` uses the failed frame.
+The tap refusal fixture renders the failed frame.
 
 ```text
   ⊗  [ ix elements tap remove ]
@@ -108,6 +106,15 @@ The terminal stderr completion for `ix elements tap remove github.com/agent-ix` 
 ```
 
 When stderr is a pipe the same failure emits `error: Cannot remove the root tap 'github.com/agent-ix'.` followed by a newline. A bare diagnostic on a colored terminal uses the same `⊗ ` prefix without the frame header. `ix local cluster up` uses the command-not-found outcome with the remedy `Try: ix local init`.
+
+### Native command verification
+
+| Controller owner | Command acceptance |
+|------------------|--------------------|
+| [AGE-2355](https://linear.app/agent-ix/issue/AGE-2355) | Verify the installed `ix elements tap list` reports the default tap on stdout with empty stderr. Verify root-tap removal exits nonzero, emits the refusal once on stderr, and leaves stdout empty. |
+| [AGE-2349](https://linear.app/agent-ix/issue/AGE-2349) | Verify `ix local cluster status` renders the node and pod tables from observed state. Verify teardown through its real PTY route with default decline, Escape, wrong name, exact name, `--yes`, and unavailable interaction. Only the exact name after confirmation or `--yes` permits the destructive call. |
+| [AGE-2352](https://linear.app/agent-ix/issue/AGE-2352) | Verify `ix up auth` drives the rendered phase lifecycle from real controller snapshots and emits only rendered ingress URLs. |
+| [AGE-2339](https://linear.app/agent-ix/issue/AGE-2339) and [AGE-2340](https://linear.app/agent-ix/issue/AGE-2340) | Verify config and secrets route failures use stderr once and preserve their machine stdout contracts. |
 
 ## Dependencies
 
