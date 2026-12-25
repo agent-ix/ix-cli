@@ -167,9 +167,7 @@ fn request(installed: &ArtifactIdentity, operator: &str) -> Result<ModuleRequest
     };
     Ok(ModuleRequest {
         name: ModuleName::try_new(installed.module.name()).map_err(|_| invalid())?,
-        publisher: Some(
-            PublisherId::try_new(installed.module.publisher()).map_err(|_| invalid())?,
-        ),
+        publisher: Some(PublisherId::try_new(installed.module.publisher()).map_err(|_| invalid())?),
         version: VersionReq::parse(&format!("{operator}{}", installed.version))
             .map_err(|_| invalid())?,
         source: Some(installed.source.clone()),

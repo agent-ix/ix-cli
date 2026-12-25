@@ -35,7 +35,10 @@ pub(crate) fn selected(path: &[&str]) -> bool {
     matches!(
         path,
         ["modules" | "install" | "link" | "rollback" | "uninstall"]
-            | ["modules", "authority" | "grant" | "pin" | "repair" | "revoke" | "unpin"]
+            | [
+                "modules",
+                "authority" | "grant" | "pin" | "repair" | "revoke" | "unpin"
+            ]
     )
 }
 

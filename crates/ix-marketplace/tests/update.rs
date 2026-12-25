@@ -160,7 +160,11 @@ impl Fixture {
     }
 
     fn plan(&self, statuses: &[ModuleStatus], selection: &UpdateSelection) -> ModuleUpdate {
-        match plan_update(statuses, selection, &|roots, held| self.resolve(roots, held)).unwrap() {
+        match plan_update(statuses, selection, &|roots, held| {
+            self.resolve(roots, held)
+        })
+        .unwrap()
+        {
             UpdatePlanning::Ready(update) => *update,
             UpdatePlanning::NothingToMove => panic!("expected a move"),
         }

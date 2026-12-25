@@ -239,9 +239,7 @@ impl Selection<'_> {
             ["module", _] => Observed::ModuleAuthoring,
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
             ["install" | "link" | "uninstall" | "rollback" | "modules"]
-            | ["modules", "repair" | "pin" | "unpin"] => {
-                Observed::ModuleLifecycle
-            }
+            | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
             ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
             ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
             ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
