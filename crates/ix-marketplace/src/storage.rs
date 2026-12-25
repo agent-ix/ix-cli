@@ -145,6 +145,10 @@ fn decode_snapshot_index<'de, D: Deserializer<'de>>(
 }
 
 impl Snapshot {
+    pub(crate) fn source_id(&self) -> &CatalogSourceId {
+        self.source.id()
+    }
+
     pub(crate) fn new(source: &CatalogSource, fetched_at: u64, index: CatalogIndex) -> Self {
         let source = SnapshotSource::bind(source);
         Self {

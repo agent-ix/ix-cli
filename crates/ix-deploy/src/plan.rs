@@ -13,7 +13,7 @@ use serde::Serialize;
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid};
-use crate::{DeployError, DeployErrorCode, Values};
+use crate::{DeployError, DeployErrorCode, HelmUpgrade, Values};
 
 /// A DNS-compatible Helm release name validated against Helm's length limit.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -328,16 +328,16 @@ impl Plan {
         provider: &mut impl ApplySession,
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
-        let intents = self
+        let prepared = self
             .releases
             .iter()
-            .map(DesiredRelease::intent)
+            .map(|release| Ok((release.intent()?, crate::helm::upgrade(release)?)))
             .collect::<Result<Vec<_>, _>>()?;
         provider.preflight(self)?;
         let mut outcomes = BTreeMap::new();
         let mut reports = Vec::with_capacity(self.releases.len());
         let mut stopped = false;
-        for (release, intent) in self.releases.iter().zip(intents) {
+        for (release, (intent, command)) in self.releases.iter().zip(prepared) {
             let blocked = release.prerequisites.iter().any(|key| {
                 outcomes
                     .get(key)
@@ -348,7 +348,7 @@ impl Plan {
             } else if stopped {
                 ApplyReport::new(release, Stage::Preflight, Outcome::Unstarted)
             } else {
-                apply_release(provider, release, intent)
+                apply_release(provider, release, intent, &command)
             };
             if report.outcome == Outcome::Unchanged {
                 report.stage = Stage::Complete;
@@ -388,6 +388,7 @@ fn apply_release(
     provider: &mut impl ApplySession,
     release: &DesiredRelease,
     intent: Intent,
+    command: &HelmUpgrade,
 ) -> ApplyReport {
     let current = match provider.observe(release) {
         Ok(current) => current,
@@ -395,12 +396,24 @@ fn apply_release(
             return ApplyReport::diagnostic(release, Stage::Observe, error, Outcome::Indeterminate);
         }
     };
-    match classify(intent, current) {
-        Change::Unchanged => ApplyReport::new(release, Stage::Complete, Outcome::Unchanged),
+    let change = classify(intent, current);
+    if change == Change::Indeterminate {
+        return ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate);
+    }
+    let images = if release.requires_local_build() {
+        match provider.prepare_image(release) {
+            Ok(images) => images,
+            Err(error) => return ApplyReport::diagnostic(release, Stage::BuildLoad, error, Outcome::Indeterminate),
+        }
+    } else {
+        ImageChange::Unchanged
+    };
+    match change {
+        Change::Unchanged if images == ImageChange::Unchanged => ApplyReport::new(release, Stage::Complete, Outcome::Unchanged),
+        Change::Unchanged | Change::Observe => finish(provider, release, current, images),
         Change::Indeterminate => ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate),
-        Change::Observe => finish(provider, release, current),
         change @ (Change::Install | Change::Upgrade) => {
-            let sent = provider.dispatch(release, change, current);
+            let sent = provider.dispatch(release, change, current, command);
             match (provider.observe(release), sent) {
                 (
                     Ok(
@@ -410,7 +423,7 @@ fn apply_release(
                         },
                     ),
                     _,
-                ) if applied == intent => finish(provider, release, observed),
+                ) if applied == intent => finish(provider, release, observed, images),
                 (Ok(ReleaseObservation::Absent | ReleaseObservation::Failed), Err(error)) => {
                     ApplyReport::diagnostic(release, Stage::Helm, error, Outcome::Failed)
                 }
@@ -424,6 +437,7 @@ fn finish(
     provider: &mut impl ApplySession,
     release: &DesiredRelease,
     observed: ReleaseObservation,
+    images: ImageChange,
 ) -> ApplyReport {
     let ReleaseObservation::Deployed {
         revision, ready, ..
@@ -431,10 +445,10 @@ fn finish(
     else {
         return ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate);
     };
-    let mut report = if ready {
+    let mut report = if ready && images == ImageChange::Unchanged {
         ApplyReport::new(release, Stage::Complete, Outcome::Converged)
     } else {
-        match provider.finish(release, revision) {
+        match provider.finish(release, revision, images) {
             Ok(()) => ApplyReport::new(release, Stage::Complete, Outcome::Converged),
             Err(error) => {
                 let outcome = if error.code() == DeployErrorCode::Indeterminate {
@@ -448,6 +462,15 @@ fn finish(
     };
     report.revision = Some(revision);
     report
+}
+
+/// Whether a newly verified local image requires workload reconciliation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImageChange {
+    /// Exact image inputs match the already observed release intent.
+    Unchanged,
+    /// A different image is verified on all destination nodes.
+    Changed,
 }
 
 /// Contract for an invocation that can guard live mutations and report authoritative observations.
@@ -464,6 +487,14 @@ pub trait ApplySession {
     /// Returns unavailable or indeterminate provider evidence.
     fn observe(&mut self, release: &DesiredRelease) -> Result<ReleaseObservation, DeployError>;
 
+    /// Capture or reuse the exact source build and verify its loaded image on each target node.
+    ///
+    /// # Errors
+    /// Returns a typed refusal when the image or node observations are incomplete.
+    fn prepare_image(&mut self, _release: &DesiredRelease) -> Result<ImageChange, DeployError> {
+        Err(crate::error::unavailable("The guarded source image provider is unavailable."))
+    }
+
     /// Start the selected Helm effect through the provider's guarded write path.
     ///
     /// # Errors
@@ -473,13 +504,14 @@ pub trait ApplySession {
         release: &DesiredRelease,
         change: Change,
         expected: ReleaseObservation,
+        command: &HelmUpgrade,
     ) -> Result<(), DeployError>;
 
     /// Verify remaining workload effects for one confirmed Helm revision.
     ///
     /// # Errors
     /// Returns the failure without undoing verified effects.
-    fn finish(&mut self, release: &DesiredRelease, revision: u64) -> Result<(), DeployError>;
+    fn finish(&mut self, release: &DesiredRelease, revision: u64, images: ImageChange) -> Result<(), DeployError>;
 }
 
 /// Stage that owns a deployment outcome.
@@ -490,6 +522,8 @@ pub enum Stage {
     Preflight,
     /// Read of authoritative release or workload state.
     Observe,
+    /// Source image build and per-node load.
+    BuildLoad,
     /// One scoped Helm dispatch and its result observation.
     Helm,
     /// Workload convergence.

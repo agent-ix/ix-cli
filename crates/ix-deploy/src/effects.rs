@@ -3,7 +3,7 @@
 
 //! Explicit resource admission and guarded write evidence (FR-112 and FR-113).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
@@ -168,7 +168,12 @@ pub struct Effect {
 }
 
 /// Admitted writes for exact targets and versions. Payloads stay with the provider.
-pub struct EffectSet(BTreeMap<ObjectKey, Vec<(EffectKind, WritePrecondition)>>);
+pub struct EffectSet(BTreeMap<ObjectKey, EffectPermit>);
+
+struct EffectPermit {
+    owner: EffectOwner,
+    steps: VecDeque<(EffectKind, WritePrecondition)>,
+}
 
 impl EffectSet {
     /// Retrieve the precondition for a listed write only.
@@ -176,8 +181,23 @@ impl EffectSet {
     pub fn precondition(&self, key: &ObjectKey, kind: EffectKind) -> Option<&WritePrecondition> {
         self.0
             .get(key)?
-            .iter()
-            .find_map(|(known, expected)| (*known == kind).then_some(expected))
+            .steps
+            .front()
+            .and_then(|(known, expected)| (*known == kind).then_some(expected))
+    }
+
+    /// Advance a target after its conditional write is verified by the server.
+    ///
+    /// # Errors
+    /// Refuses an unlisted or out-of-order write.
+    pub fn confirm(&mut self, key: &ObjectKey, kind: EffectKind) -> Result<(), DeployError> {
+        if self.precondition(key, kind).is_none() {
+            return Err(conflict("The deployment write is outside its admitted sequence."));
+        }
+        if let Some(permit) = self.0.get_mut(key) {
+            permit.steps.pop_front();
+        }
+        Ok(())
     }
 }
 
@@ -203,14 +223,20 @@ pub fn admit_effects(effects: Vec<Effect>) -> Result<EffectSet, DeployError> {
                 "A deployment write conflicts with observed resource ownership or state.",
             ));
         }
-        let writes: &mut Vec<(EffectKind, WritePrecondition)> =
-            allowed.entry(effect.key).or_default();
-        if !writes.is_empty() {
+        let permit = allowed.entry(effect.key).or_insert_with(|| EffectPermit {
+            owner: effect.owner.clone(),
+            steps: VecDeque::new(),
+        });
+        let follows_cleanup = matches!(permit.steps.front(), Some((EffectKind::DeleteFailedHook, _)))
+            && permit.steps.len() == 1
+            && effect.kind == EffectKind::Create
+            && permit.owner == effect.owner;
+        if !permit.steps.is_empty() && !follows_cleanup {
             return Err(conflict(
                 "Multiple deployment writes target the same object during preflight.",
             ));
         }
-        writes.push((effect.kind, effect.precondition));
+        permit.steps.push_back((effect.kind, effect.precondition));
     }
     Ok(EffectSet(allowed))
 }

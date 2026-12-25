@@ -45,6 +45,29 @@ pub struct Helm<'a, E> {
     executor: &'a E,
 }
 
+/// An upgrade invocation prepared from the exact chart staged by the planner.
+pub struct HelmUpgrade(Vec<OsString>);
+
+impl HelmUpgrade {
+    /// Native Helm arguments. A provider may execute them only with its guarded API.
+    #[must_use]
+    pub fn args(&self) -> &[OsString] {
+        &self.0
+    }
+}
+
+pub(crate) fn upgrade(release: &DesiredRelease) -> Result<HelmUpgrade, DeployError> {
+    if release.requires_dependency_resolution() {
+        return Err(unavailable("The staged chart requires a verified dependency resolution."));
+    }
+    let mut command = args(["upgrade", "--install", release.key.name().as_str()]);
+    command.push(release.chart.as_os_str().to_owned());
+    command.extend(options(release));
+    command.push(OsString::from("--skip-crds"));
+    command.extend(values_args(release)?);
+    Ok(HelmUpgrade(command))
+}
+
 impl<'a, E: Executor> Helm<'a, E> {
     /// Bind Helm reads to the same supervision and cancellation scope as other providers.
     #[must_use]
