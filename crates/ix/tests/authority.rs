@@ -30,6 +30,7 @@ use tempfile::TempDir;
 
 const DEMO: &str = "agent-ix/demo-tools";
 const EXTRA: &str = "agent-ix/extra";
+const PARTNER: &str = "partner/linked";
 const AUDIENCE: &str = "https://catalog.example";
 const GRANT: &[&str] = &[
     "modules",
@@ -414,6 +415,54 @@ fn grants_need_approval_and_a_declared_active_command() {
     assert_eq!(revoked.get("grants"), Some(&json!([])));
     assert_eq!(revoked.get("trust"), authority.get("trust"));
     assert_eq!(operate(), Err(LifecycleCode::CapabilityDenied));
+}
+
+#[test]
+#[trace("FR-133-AC-4", "FR-133-AC-5", "FR-131-AC-3")]
+fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
+    let site = Site::new();
+    site.publish(DEMO, "demo", &[]);
+    let directory = site.path("linked");
+    fs::create_dir_all(directory.join("bin")).unwrap();
+    fs::hard_link(executable(), directory.join("bin/demo")).unwrap();
+    fs::write(
+        directory.join("ix-module.toml"),
+        manifest(PARTNER, "linked"),
+    )
+    .unwrap();
+    site.approve(&["link", directory.to_str().unwrap()]);
+    let kept = site.authority();
+    let demo = &["demo", "export", "exit", "6"];
+    let linked = &["linked", "export", "exit", "5"];
+
+    for (option, member) in [
+        ("--source", "/artifact/source"),
+        ("--publisher", ""),
+        ("--artifact", "/artifact/digest"),
+    ] {
+        site.approve(&["install", DEMO]);
+        assert_eq!(site.run(demo).status.code(), Some(6), "{option}");
+        let before = site.authority();
+        let trust = before.get("trust").and_then(Value::as_array).unwrap();
+        let [_, decision] = trust.as_slice() else {
+            panic!("{trust:?}");
+        };
+        let value = if member.is_empty() {
+            "agent-ix"
+        } else {
+            decision.pointer(member).and_then(Value::as_str).unwrap()
+        };
+        let revoke = &["modules", "revoke", option, value];
+        let report = site.unapproved(revoke, "module_revocation_plan");
+        assert!(report.contains(DEMO), "{report}");
+        assert!(!report.contains(PARTNER), "{report}");
+        assert_eq!(site.authority(), before, "{option}");
+
+        site.approve(revoke);
+        assert_eq!(site.authority(), kept, "{option}");
+        assert_eq!(last_kind(&site.refused(demo)), Some("trust_denied"));
+        assert_eq!(site.run(linked).status.code(), Some(5), "{option}");
+    }
 }
 
 #[test]

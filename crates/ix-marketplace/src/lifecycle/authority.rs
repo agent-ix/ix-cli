@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use ix_module::protocol::Operation;
@@ -233,25 +234,36 @@ impl AuthorityStore {
         Ok(record)
     }
 
+    /// Reads the record under its shared lock.
+    ///
+    /// The first change creates the lock before the record. An absent record
+    /// authorizes nothing and needs no lock, and a record without a lock is damaged.
+    #[implements("FR-130-AC-5", "FR-130-AC-6")]
     fn lease(&self) -> Result<AuthorityLease> {
-        let guard = match open_read(&self.lock()) {
-            Ok(file) => {
-                file.lock_shared().map_err(|_| storage())?;
-                Some(file)
-            }
-            // The first change creates the lock before the record.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(storage()),
-        };
+        if !exists(&self.record())? {
+            return Ok(AuthorityLease {
+                record: AuthorityRecord::empty(&self.root),
+                _guard: None,
+            });
+        }
+        let guard = open_read(&self.lock()).map_err(|error| match error.kind() {
+            ErrorKind::NotFound | ErrorKind::InvalidData => invalid(),
+            _ => storage(),
+        })?;
+        guard.lock_shared().map_err(|_| storage())?;
         Ok(AuthorityLease {
             record: self.load()?,
-            _guard: guard,
+            _guard: Some(guard),
         })
     }
 
-    #[implements("FR-130-AC-5")]
+    #[implements("FR-130-AC-5", "FR-130-AC-6")]
     fn change<T>(&self, edit: impl FnOnce(&mut AuthorityRecord) -> Result<T>) -> Result<T> {
         ensure_dir(&self.directory)?;
+        // A new lock would not exclude a lease that still holds the missing one.
+        if exists(&self.record())? && !exists(&self.lock())? {
+            return Err(invalid());
+        }
         let _guard = exclusive(&self.lock())?;
         let mut record = self.load()?;
         let result = edit(&mut record)?;
@@ -355,6 +367,10 @@ impl AuthorityStore {
             })
         })
     }
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    path.try_exists().map_err(|_| storage())
 }
 
 struct AuthorityLease {

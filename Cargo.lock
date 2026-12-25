@@ -499,6 +499,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "clap_complete",
+ "clap_lex",
  "hex",
  "ix-cli-kit",
  "ix-config",

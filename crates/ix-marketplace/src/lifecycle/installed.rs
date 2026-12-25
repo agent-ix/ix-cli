@@ -66,6 +66,9 @@ struct InstalledModule {
 
 impl InstalledModules {
     /// Composes the selected scopes without starting a process.
+    ///
+    /// One unreadable scope makes every module unavailable, because it could own
+    /// a root that another scope also declares.
     #[must_use]
     #[implements("FR-131-AC-2", "FR-131-AC-3", "FR-131-AC-4")]
     pub fn compose(host: ModuleHost, scopes: &[InstallScope]) -> Self {
@@ -81,7 +84,7 @@ impl InstalledModules {
                         installed.add(&host, scope, module);
                     }
                 }
-                Err(error) => installed.unavailable = Some(denial(error.code())),
+                Err(error) => return Self::unavailable(denial(error.code())),
             }
         }
         installed

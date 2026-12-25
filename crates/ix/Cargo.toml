@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "string"] }
 clap_complete = "4.6.12"
+clap_lex = "1.1.2"
 ix-cli-kit.workspace = true
 ix-config = { path = "../ix-config" }
 ix-marketplace = { path = "../ix-marketplace" }

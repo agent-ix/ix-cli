@@ -339,6 +339,47 @@ fn an_altered_record_authorizes_nothing_and_accepts_no_change() {
 }
 
 #[test]
+#[trace("FR-130-AC-6")]
+fn a_record_authorizes_nothing_without_its_readable_lock() {
+    let fixture = Fixture::new();
+    let binding = activate(&fixture, "1.0.0");
+    let user = &fixture.catalog.scope;
+    let store = AuthorityStore::new(user);
+    let tool = identity("fixture", "fixture/tool", 'a');
+    let other = identity("fixture", "fixture/other", 'b');
+    let trust = store.trust(&[catalog(user, &tool)]).unwrap();
+    store.grant(grant_for(&binding)).unwrap();
+    let path = record(&fixture.root);
+    let lock = path.with_extension("lock");
+    let valid = fs::read(&path).unwrap();
+    let read = || {
+        (
+            authorization(&store, catalog(user, &tool)),
+            granted(&store, &binding, &command(&binding), "read", 1).map(|_| ()),
+        )
+    };
+    let refused = |code: LifecycleCode| {
+        assert_eq!(read(), (Err(code), Err(code)));
+        let addition = store.trust(&[catalog(user, &other)]);
+        assert_eq!(addition.unwrap_err().code(), code);
+        let withdrawal = store.revoke(&Revocation::Artifact(tool.digest.clone()));
+        assert_eq!(withdrawal.unwrap_err().code(), code);
+    };
+
+    fs::remove_file(&lock).unwrap();
+    refused(LifecycleCode::StateInvalid);
+    assert!(!lock.exists());
+    fs::write(&lock, "").unwrap();
+    for unreadable in [&lock, &path] {
+        fs::set_permissions(unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        refused(LifecycleCode::StorageUnavailable);
+        fs::set_permissions(unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(fs::read(&path).unwrap(), valid);
+    assert_eq!(read(), (Ok(*trust.first().unwrap()), Ok(())));
+}
+
+#[test]
 #[trace("FR-130-AC-5", "FR-064-AC-4")]
 fn a_change_waits_for_a_lease_in_another_process() {
     let fixture = Fixture::new();

@@ -447,6 +447,78 @@ fn a_superseded_selection_starts_nothing() -> Result {
     assert_starts(&state.user_host()?, &["demo", "inspect"], &file)
 }
 
+#[trace("FR-131-AC-4")]
+#[test]
+fn one_damaged_scope_refuses_the_commands_of_every_scope() -> Result {
+    let state = State::new()?;
+    let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
+    let extra = state.publish(&module(EXTRA, "extra", "1.0.0"), &[])?;
+    let project = state.project("project")?;
+    state.install(&state.user, &[&demo])?;
+    state.install(&project, &[&extra])?;
+    let scopes = [state.user.clone(), project];
+    let routes = [["demo", "inspect"], ["extra", "inspect"]];
+    let file = state.scratch("pid");
+
+    let lifecycle = state.user.state_root().join("module-lifecycle/v1");
+    let mut records = vec![lifecycle.join("authority.json")];
+    for scope in fs::read_dir(lifecycle.join("scopes"))? {
+        records.push(scope?.path().join("current.json"));
+    }
+    assert_eq!(records.len(), 3);
+    for record in records {
+        let valid = fs::read(&record)?;
+        fs::write(&record, "{}")?;
+        let host = state.host(&scopes)?;
+        for route in &routes {
+            assert_refused(&host, route, &file, BrokerFailure::StateInvalid);
+        }
+        for builtin in [&["--help"][..], &["version"], &["completion", "bash"]] {
+            let finished = host.run(builtin);
+            assert_eq!(finished.exit, ExitCode::SUCCESS, "{finished:?}");
+            assert!(!finished.stdout.contains(DEMO), "{finished:?}");
+        }
+        fs::write(&record, valid)?;
+        let host = state.host(&scopes)?;
+        for route in &routes {
+            assert_starts(&host, route, &file)?;
+        }
+    }
+    Ok(())
+}
+
+#[trace("FR-132-AC-3", "FR-132-AC-4")]
+#[test]
+fn a_linked_or_unreadable_configuration_file_starts_nothing() -> Result {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let state = State::new()?;
+    let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
+    state.install(&state.user, &[&demo])?;
+    let host = state.user_host()?;
+    let file = state.scratch("pid");
+    let route = &["demo", "configured"];
+    let path = module_config_file(&state.user, DEMO_STORAGE);
+    fs::create_dir_all(path.parent().ok_or("the file has no directory")?)?;
+    let valid = json!({
+        "endpoint": "https://service.example", "use-cache": false, "port": 8080, "timeout": 1.5,
+    });
+    let target = state.scratch("settings.json");
+    fs::write(&target, valid.to_string())?;
+
+    for linked in [target.as_path(), Path::new("absent")] {
+        symlink(linked, &path)?;
+        assert_refused(&host, route, &file, BrokerFailure::StateInvalid);
+        assert_starts(&host, &["demo", "inspect"], &file)?;
+        fs::remove_file(&path)?;
+    }
+    fs::copy(&target, &path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+    assert_refused(&host, route, &file, BrokerFailure::StorageUnavailable);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert_starts(&host, route, &file)
+}
+
 #[trace("FR-132-AC-1", "FR-132-AC-3")]
 #[test]
 fn required_configuration_must_match_every_declared_kind() -> Result {

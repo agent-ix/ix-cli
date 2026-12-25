@@ -631,6 +631,83 @@ fn trust_revocation_stops_waiting_starts_in_every_affected_scope() {
 }
 
 #[test]
+#[trace("FR-064-AC-1", "FR-064-AC-5")]
+fn a_superseded_binding_reaches_no_consumer_and_no_provider() {
+    let fixture = Fixture::new();
+    let contributions = || {
+        Manifest::declaring(json!([
+            declaration("command", "run"),
+            declaration("profile", "development"),
+            declaration("server", "docs"),
+        ]))
+    };
+    let first = fixture.publish("tool", "1.0.0", contributions());
+    let second = fixture.publish("tool", "2.0.0", contributions());
+    let installer = fixture.installer();
+    let selected = || ["run", "development", "docs"].map(|name| bound(&installer, "tool", name));
+    let starts = Cell::new(0);
+    let consume = |binding: &ContributionBinding| {
+        installer
+            .authorize(binding)
+            .and_then(|lease| {
+                lease.start(|_| {
+                    starts.set(starts.get() + 1);
+                    Ok(())
+                })
+            })
+            .map(|_| ())
+            .map_err(|error| error.code())
+    };
+    let lookups = Cell::new(0);
+
+    let installed = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    let cached = selected();
+    let [command, ..] = &cached;
+    fixture.trust.grant("session", command, "read");
+    assert_eq!(request(&installer, command, &lookups), Ok(()));
+    for binding in &cached {
+        assert_eq!(consume(binding), Ok(()));
+    }
+    assert_eq!((starts.get(), lookups.get()), (3, 1));
+
+    add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    let current = selected();
+    let stale = || {
+        for (old, new) in cached.iter().zip(&current) {
+            // Neither the old receipt nor the old activation alone confers use.
+            let mixed = [
+                old.clone(),
+                ContributionBinding {
+                    receipt: old.receipt,
+                    ..new.clone()
+                },
+                ContributionBinding {
+                    activation: old.activation,
+                    ..new.clone()
+                },
+            ];
+            for binding in &mixed {
+                assert_eq!(consume(binding), Err(LifecycleCode::ActivationStale));
+            }
+        }
+        assert_eq!(
+            request(&installer, command, &lookups),
+            Err(LifecycleCode::ActivationStale)
+        );
+    };
+    stale();
+    assert_eq!((starts.get(), lookups.get()), (3, 1));
+    for binding in &current {
+        assert_eq!(consume(binding), Ok(()));
+    }
+
+    // Returning to the first receipt does not revive its earlier activation.
+    receipt_action(&installer, ReceiptAction::Rollback, &installed.receipts).unwrap();
+    stale();
+    assert_eq!((starts.get(), lookups.get()), (6, 1));
+}
+
+#[test]
 #[trace("FR-115-AC-2")]
 fn install_approval_covers_the_exact_dependency_closure_and_scope() {
     let fixture = Fixture::new();
