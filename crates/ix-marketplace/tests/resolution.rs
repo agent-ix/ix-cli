@@ -872,3 +872,288 @@ fn lock_decode_normalizes_order_and_refuses_invalid_graphs_and_wire_data() {
         CatalogErrorCode::ResolutionLockTooLarge,
     );
 }
+
+#[trace("FR-084-AC-2", "FR-085-AC-2", "FR-086-AC-2")]
+#[test]
+fn qualified_storage_namespace_is_checked_at_each_install_boundary() {
+    let f = Fixture::new();
+    let publisher = "abcdefghij";
+    let boundary = "a".repeat(46);
+    let overlong = "a".repeat(47);
+    let legacy_name = "z".repeat(64);
+    let exact = entry(&boundary, "1.0.0", release(Vec::new()));
+    let legacy = CatalogEntry::new(
+        module_name(&legacy_name),
+        Version::new(1, 0, 0),
+        vec![ContributionKind::Command],
+    );
+    let source = f.catalog("local", publisher, vec![legacy, exact]);
+    let market = f.marketplace(from_ref(&source));
+    let rows = market
+        .search(SearchRequest {
+            query: Some(&legacy_name),
+            source: None,
+            mode: SearchMode::Refresh,
+            now: 1,
+        })
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].name, module_name(&legacy_name));
+
+    let mut bundle = declaration(ContributionKind::Bundle, "all");
+    bundle.members.push(ContributionRef {
+        module: id(publisher, &overlong),
+        key: declaration(ContributionKind::Command, "run").key,
+    });
+    let invalid = [
+        entry(&overlong, "1.0.0", release(Vec::new())),
+        entry(
+            "dep",
+            "1.0.0",
+            release(vec![dependency(publisher, &overlong, "*")]),
+        ),
+        entry(
+            "bundle",
+            "1.0.0",
+            CatalogRelease {
+                contributions: vec![bundle],
+                ..release(Vec::new())
+            },
+        ),
+    ];
+    for item in invalid {
+        assert_eq!(
+            CatalogIndex::try_new(publisher_id(publisher), vec![item.clone()])
+                .unwrap_err()
+                .code(),
+            CatalogErrorCode::IndexInvalid,
+        );
+        let bytes = serde_json::to_vec(&json!({
+            "schema_version": 1, "publisher": publisher, "entries": [item],
+        }))
+        .unwrap();
+        assert_eq!(
+            CatalogIndex::decode(&bytes).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid
+        );
+    }
+
+    for request in [
+        root(Some(publisher), &overlong, "*"),
+        root(None, &legacy_name, "*"),
+    ] {
+        assert_eq!(
+            f.resolve(from_ref(&source), &[request], &[])
+                .unwrap_err()
+                .code(),
+            CatalogErrorCode::ResolutionRequestInvalid,
+        );
+    }
+    let roots = [root(Some(publisher), &boundary, "*")];
+    let malformed_pin = pin("local", publisher, &overlong, "1.0.0", 'a');
+    assert_eq!(
+        f.resolve(from_ref(&source), &roots, &[malformed_pin])
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::ResolutionRequestInvalid,
+    );
+    let lock = f.resolve(from_ref(&source), &roots, &[]).unwrap();
+    let bytes = lock.encode().unwrap();
+    assert_eq!(ResolutionLock::decode(&bytes, &f.scope).unwrap(), lock);
+    let mut candidate: Value = serde_json::from_slice(&bytes).unwrap();
+    candidate["roots"][0]["name"] = json!(overlong);
+    candidate["artifacts"][0]["artifact"]["module"]["name"] = json!(overlong);
+    assert_eq!(
+        ResolutionLock::decode(&serde_json::to_vec(&candidate).unwrap(), &f.scope)
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::ResolutionLockInvalid,
+    );
+}
+
+#[trace("FR-085-AC-1")]
+#[test]
+fn equal_precedence_versions_have_total_build_metadata_order() {
+    let f = Fixture::new();
+    let builds = [
+        "", "+0", "+00", "+1", "+1.alpha", "+01", "+2", "+10", "+alpha", "+alpha.1",
+    ];
+    let expected = builds.map(|suffix| format!("1.0.0{suffix}"));
+    let entries: Vec<_> = expected
+        .iter()
+        .rev()
+        .map(|version| entry("tool", version, release(Vec::new())))
+        .collect();
+    let index = CatalogIndex::try_new(publisher_id("team"), entries.clone()).unwrap();
+    assert_eq!(
+        index
+            .entries()
+            .iter()
+            .map(|item| item.version().to_string())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let permutation = CatalogIndex::try_new(
+        publisher_id("team"),
+        entries.iter().rev().cloned().collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&index).unwrap(),
+        serde_json::to_vec(&permutation).unwrap()
+    );
+    let source = f.catalog("local", "team", entries);
+    let roots = [root(None, "tool", "*")];
+    let lock = f.resolve(&[source], &roots, &[]).unwrap();
+    assert_eq!(
+        lock.artifacts()[0].identity().version,
+        Version::new(1, 0, 0)
+    );
+}
+
+#[trace("FR-085-AC-3")]
+#[test]
+fn established_cycles_do_not_consume_choices_for_independent_modules() {
+    let f = Fixture::new();
+    let mut releases = vec![
+        entry(
+            "app",
+            "2.0.0",
+            release(vec![dependency("team", "app", "*")]),
+        ),
+        entry("app", "1.0.0", release(Vec::new())),
+    ];
+    for number in 0..64 {
+        let version = format!("1.0.{number}");
+        for name in ["tool-one", "tool-two"] {
+            releases.push(entry(name, &version, release(Vec::new())));
+        }
+    }
+    let source = f.catalog("local", "team", releases);
+    let roots = [
+        root(None, "app", "*"),
+        root(None, "tool-one", "*"),
+        root(None, "tool-two", "*"),
+    ];
+    let lock = f.resolve(&[source], &roots, &[]).unwrap();
+    let selected: Vec<_> = lock
+        .artifacts()
+        .iter()
+        .map(|item| item.identity().version.clone())
+        .collect();
+    assert_eq!(
+        selected,
+        [
+            Version::new(1, 0, 0),
+            Version::new(1, 0, 63),
+            Version::new(1, 0, 63)
+        ]
+    );
+}
+
+#[trace("FR-085-AC-4")]
+#[test]
+fn joint_contribution_conflicts_are_distinct_from_absent_members() {
+    let f = Fixture::new();
+    let first = declaration(ContributionKind::Server, "first");
+    let second = declaration(ContributionKind::Server, "second");
+    let absent = declaration(ContributionKind::Server, "absent");
+    let bundle = |name, second: &ContributionDeclaration| {
+        let mut bundle = declaration(ContributionKind::Bundle, name);
+        bundle.members = [&first, second]
+            .into_iter()
+            .map(|member| ContributionRef {
+                module: id("team", "service"),
+                key: member.key.clone(),
+            })
+            .collect();
+        CatalogRelease {
+            contributions: vec![bundle],
+            ..release(Vec::new())
+        }
+    };
+    let source = f.catalog(
+        "local",
+        "team",
+        vec![
+            entry("both", "1.0.0", bundle("both", &second)),
+            entry("missing", "1.0.0", bundle("missing", &absent)),
+            entry(
+                "service",
+                "1.0.0",
+                CatalogRelease {
+                    contributions: vec![first],
+                    ..release(Vec::new())
+                },
+            ),
+            entry(
+                "service",
+                "2.0.0",
+                CatalogRelease {
+                    contributions: vec![second],
+                    ..release(Vec::new())
+                },
+            ),
+        ],
+    );
+    for (request, code) in [
+        ("both", CatalogErrorCode::ResolutionConflict),
+        ("missing", CatalogErrorCode::IncompatibleCandidate),
+    ] {
+        assert_eq!(
+            f.resolve(from_ref(&source), &[root(None, request, "*")], &[])
+                .unwrap_err()
+                .code(),
+            code,
+        );
+    }
+}
+
+#[trace("FR-085-AC-3", "FR-086-AC-2")]
+#[test]
+fn v1_lock_and_resolver_enforce_the_128_artifact_boundary() {
+    let f = Fixture::new();
+    let names: Vec<_> = (0..129).map(|number| format!("part-{number:03}")).collect();
+    let source = f.catalog(
+        "local",
+        "team",
+        names
+            .iter()
+            .map(|name| entry(name, "1.0.0", release(Vec::new())))
+            .collect(),
+    );
+    let roots: Vec<_> = names
+        .iter()
+        .map(|name| root(Some("team"), name, "*"))
+        .collect();
+    let (allowed, extra) = roots.split_at(128);
+    let lock = f.resolve(from_ref(&source), allowed, &[]).unwrap();
+    assert_eq!(lock.roots().len(), 128);
+    assert_eq!(lock.artifacts().len(), 128);
+    let bytes = lock.encode().unwrap();
+    assert_eq!(ResolutionLock::decode(&bytes, &f.scope).unwrap(), lock);
+    assert_eq!(
+        f.resolve(from_ref(&source), &roots, &[])
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::ResolutionLimit,
+    );
+
+    let extra_lock = f.resolve(from_ref(&source), extra, &[]).unwrap();
+    let mut oversized: Value = serde_json::from_slice(&bytes).unwrap();
+    let extra: Value = serde_json::to_value(extra_lock).unwrap();
+    oversized["roots"]
+        .as_array_mut()
+        .unwrap()
+        .push(extra["roots"][0].clone());
+    oversized["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .push(extra["artifacts"][0].clone());
+    assert_eq!(
+        ResolutionLock::decode(&serde_json::to_vec(&oversized).unwrap(), &f.scope)
+            .unwrap_err()
+            .code(),
+        CatalogErrorCode::ResolutionLockInvalid,
+    );
+}

@@ -15,6 +15,8 @@ use crate::{
 };
 
 /// Qualified identity of a module across releases and installation scopes.
+///
+/// Marketplace representation pending the public module contract handover.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModuleId {
@@ -22,6 +24,25 @@ pub struct ModuleId {
     pub publisher: PublisherId,
     /// Module name within the publisher's namespace.
     pub name: ModuleName,
+}
+
+const MAX_MODULE_NAMESPACE_BYTES: usize = 64;
+
+impl ModuleId {
+    pub(crate) fn fits_storage_namespace(&self) -> bool {
+        Self::components_fit_storage_namespace(&self.publisher, &self.name)
+    }
+
+    pub(crate) fn components_fit_storage_namespace(
+        publisher: &PublisherId,
+        name: &ModuleName,
+    ) -> bool {
+        let publisher = publisher.as_str().len();
+        let length_digits = if publisher < 10 { 1 } else { 2 };
+        // The individual identifiers are ASCII. ADR-001 adds two delimiters after `mod-`.
+        "mod-".len() + length_digits + publisher + 2 + name.as_str().len()
+            <= MAX_MODULE_NAMESPACE_BYTES
+    }
 }
 
 impl fmt::Display for ModuleId {
@@ -215,6 +236,18 @@ impl CatalogRelease {
         {
             return Err(index_invalid("invalid marketplace release metadata"));
         }
+        if self
+            .dependencies
+            .iter()
+            .any(|item| !item.module.fits_storage_namespace())
+            || self
+                .members()
+                .any(|member| !member.module.fits_storage_namespace())
+        {
+            return Err(index_invalid(
+                "release reference exceeds the module storage namespace limit",
+            ));
+        }
         let mut kinds: Vec<_> = self
             .contributions
             .iter()
@@ -227,6 +260,10 @@ impl CatalogRelease {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn members(&self) -> impl Iterator<Item = &ContributionRef> + Clone {
+        self.contributions.iter().flat_map(|item| &item.members)
     }
 }
 

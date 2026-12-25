@@ -252,6 +252,7 @@ impl ResolutionLock {
 }
 
 impl LockDocument {
+    #[implements("FR-086-AC-2")]
     fn canonicalize(&mut self) -> Result<(), CatalogError> {
         if self.schema_version != SCHEMA_VERSION
             || self.roots.is_empty()
@@ -273,7 +274,8 @@ impl LockDocument {
         }
         for artifact in &mut self.artifacts {
             artifact.dependencies.sort_unstable();
-            if artifact.artifact.platform != self.platform
+            if !artifact.artifact.module.fits_storage_namespace()
+                || artifact.artifact.platform != self.platform
                 || duplicates(&artifact.dependencies)
                 || !canonicalize_contributions(&mut artifact.contributions)
             {
@@ -307,7 +309,11 @@ impl LockDocument {
                 "resolution lock contains an unreachable artifact",
             ));
         }
-        check_cycles(&artifacts)
+        check_cycles(
+            artifacts
+                .into_iter()
+                .map(|(id, artifact)| (id, artifact.dependencies.iter())),
+        )
     }
 }
 
@@ -339,16 +345,22 @@ fn validate_members(
     Ok(())
 }
 
-fn check_cycles(artifacts: &BTreeMap<&ModuleId, &LockedArtifact>) -> Result<(), CatalogError> {
-    let mut remaining = artifacts.clone();
+#[implements("FR-085-AC-3", "FR-086-AC-2")]
+pub(crate) fn check_cycles<'a, E>(
+    nodes: impl IntoIterator<Item = (&'a ModuleId, E)>,
+) -> Result<(), CatalogError>
+where
+    E: Iterator<Item = &'a ModuleId> + Clone,
+{
+    let mut remaining: BTreeMap<_, _> = nodes.into_iter().collect();
+    let selected: BTreeSet<_> = remaining.keys().copied().collect();
     let mut complete = BTreeSet::new();
     while !remaining.is_empty() {
         let previous = remaining.len();
-        remaining.retain(|module, artifact| {
-            if artifact
-                .dependencies
-                .iter()
-                .all(|dependency| complete.contains(dependency))
+        remaining.retain(|module, dependencies| {
+            if dependencies
+                .clone()
+                .all(|dependency| !selected.contains(dependency) || complete.contains(dependency))
             {
                 complete.insert(*module);
                 false

@@ -9,7 +9,7 @@ use ix_trace_rs::implements;
 use semver::VersionReq;
 
 use crate::index::newest_first;
-use crate::lock::MAX_LOCK_ARTIFACTS;
+use crate::lock::{MAX_LOCK_ARTIFACTS, check_cycles};
 use crate::storage::Snapshot;
 use crate::{
     ArtifactIdentity, CatalogEntry, CatalogError, CatalogErrorCode, CatalogRelease,
@@ -82,6 +82,31 @@ struct Choice<'a> {
     artifact: &'a PlatformArtifact,
 }
 
+impl Choice<'_> {
+    fn dependencies<'a>(
+        &'a self,
+        module: &'a ModuleId,
+    ) -> impl Iterator<Item = &'a ModuleId> + Clone {
+        self.release
+            .dependencies
+            .iter()
+            .map(|item| &item.module)
+            .chain(
+                self.release
+                    .members()
+                    .map(|member| &member.module)
+                    .filter(move |target| *target != module),
+            )
+    }
+
+    fn has_member(self, key: &ContributionKey) -> bool {
+        self.release
+            .contributions
+            .binary_search_by(|item| item.key.cmp(key))
+            .is_ok()
+    }
+}
+
 #[derive(Clone, Default)]
 struct Requirements<'a> {
     versions: Vec<&'a VersionReq>,
@@ -123,6 +148,7 @@ pub(crate) fn resolve(
 }
 
 impl<'a> Resolver<'a> {
+    #[implements("FR-085-AC-2")]
     fn bind_roots(&self) -> Result<Constraints<'a>, CatalogError> {
         let mut requests: Vec<_> = self.request.roots.iter().collect();
         requests.sort_unstable_by(|left, right| {
@@ -135,6 +161,7 @@ impl<'a> Resolver<'a> {
         let mut roots = BTreeMap::<_, Requirements<'_>>::new();
         for root in requests {
             let module = self.root_identity(root)?;
+            validate_requested_module(&module)?;
             roots
                 .entry(module)
                 .or_default()
@@ -184,12 +211,7 @@ impl<'a> Resolver<'a> {
                     .or_default()
                     .add(&dependency.version, dependency.source.as_ref());
             }
-            for member in choice
-                .release
-                .contributions
-                .iter()
-                .flat_map(|item| &item.members)
-            {
+            for member in choice.release.members() {
                 constraints
                     .entry(member.module.clone())
                     .or_default()
@@ -200,11 +222,17 @@ impl<'a> Resolver<'a> {
         constraints
     }
 
+    #[implements("FR-085-AC-3")]
     fn solve(
         &self,
         selected: &mut Selections<'a>,
         remaining_choices: &mut usize,
     ) -> Result<Resolution, CatalogError> {
+        check_cycles(
+            selected
+                .iter()
+                .map(|(module, choice)| (module, choice.dependencies(module))),
+        )?;
         let Some((module, choices)) = self.next_choices(selected)? else {
             return self.lock(selected);
         };
@@ -336,19 +364,7 @@ impl<'a> Resolver<'a> {
             .iter()
             .map(|(module, choice)| {
                 let release = choice.release;
-                let dependencies: BTreeSet<_> = release
-                    .dependencies
-                    .iter()
-                    .map(|dependency| &dependency.module)
-                    .chain(
-                        release
-                            .contributions
-                            .iter()
-                            .flat_map(|contribution| &contribution.members)
-                            .map(|member| &member.module)
-                            .filter(|target| *target != module),
-                    )
-                    .collect();
+                let dependencies: BTreeSet<_> = choice.dependencies(module).collect();
                 LockedArtifact {
                     artifact: ArtifactIdentity {
                         source: choice.candidate.source.clone(),
@@ -402,6 +418,7 @@ fn collect_pins(
     let mut pins = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
     for pin in request.pins {
+        validate_requested_module(&pin.module)?;
         if pins
             .insert(&pin.module, pin)
             .is_some_and(|previous| previous != pin)
@@ -415,54 +432,62 @@ fn collect_pins(
     Ok(pins)
 }
 
+#[implements("FR-085-AC-3", "FR-085-AC-4")]
 fn matching_choices<'a>(
     module: &ModuleId,
     requirements: &Requirements<'_>,
     pin: Option<&ArtifactIdentity>,
     available: &[Choice<'a>],
 ) -> Result<Vec<Choice<'a>>, CatalogError> {
+    let available = available.iter().copied().filter(|choice| {
+        pin.is_none_or(|pin| {
+            pin.version == *choice.candidate.entry.version() && pin.digest == choice.artifact.digest
+        })
+    });
     let matching: Vec<_> = available
-        .iter()
-        .copied()
+        .clone()
         .filter(|choice| {
-            let version = choice.candidate.entry.version();
-            pin.is_none_or(|pin| pin.version == *version && pin.digest == choice.artifact.digest)
+            requirements
+                .versions
+                .iter()
+                .all(|range| range.matches(choice.candidate.entry.version()))
                 && requirements
-                    .versions
+                    .members
                     .iter()
-                    .all(|range| range.matches(version))
-                && requirements.members.iter().all(|key| {
-                    choice
-                        .release
-                        .contributions
-                        .binary_search_by(|item| item.key.cmp(key))
-                        .is_ok()
-                })
+                    .all(|key| choice.has_member(key))
         })
         .collect();
     if !matching.is_empty() {
         return Ok(matching);
     }
-    if pin.is_none()
-        && requirements.versions.len() > 1
+    if available.clone().next().is_some()
         && requirements.versions.iter().all(|range| {
             available
-                .iter()
+                .clone()
                 .any(|choice| range.matches(choice.candidate.entry.version()))
         })
-        && !available.iter().any(|choice| {
-            requirements
-                .versions
-                .iter()
-                .all(|range| range.matches(choice.candidate.entry.version()))
-        })
+        && requirements
+            .members
+            .iter()
+            .all(|key| available.clone().any(|choice| choice.has_member(key)))
     {
         return Err(conflict(
             module,
-            "version requirements have no candidate in common",
+            "version and contribution requirements have no candidate in common",
         ));
     }
     Err(incompatible(module))
+}
+
+fn validate_requested_module(module: &ModuleId) -> Result<(), CatalogError> {
+    if !module.fits_storage_namespace() {
+        return Err(module_error(
+            CatalogErrorCode::ResolutionRequestInvalid,
+            "requested module exceeds the storage namespace limit",
+            module,
+        ));
+    }
+    Ok(())
 }
 
 fn module_error(

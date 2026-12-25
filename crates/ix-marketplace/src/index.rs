@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::release::present;
 use crate::storage::{open_regular, read_bounded};
-use crate::{CatalogError, CatalogErrorCode, CatalogRelease, ModuleName, PublisherId};
+use crate::{CatalogError, CatalogErrorCode, CatalogRelease, ModuleId, ModuleName, PublisherId};
 
 /// Name of the generated index alongside other publisher catalogs.
 pub const INDEX_FILENAME: &str = "ix-index.json";
@@ -190,6 +190,11 @@ impl CatalogIndex {
                 ));
             }
             if let Some(release) = &mut entry.release {
+                if !ModuleId::components_fit_storage_namespace(&document.publisher, &entry.name) {
+                    return Err(index_invalid(
+                        "release exceeds the module storage namespace limit",
+                    ));
+                }
                 release.validate(&entry.contributions)?;
             }
         }
@@ -217,6 +222,7 @@ impl<'de> Deserialize<'de> for CatalogIndex {
 pub(crate) fn newest_first(left: &Version, right: &Version) -> Ordering {
     right
         .cmp_precedence(left)
+        // BuildMetadata orders numeric identifiers by value and breaks equal-value ties by width.
         .then_with(|| left.build.cmp(&right.build))
 }
 
