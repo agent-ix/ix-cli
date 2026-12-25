@@ -23,6 +23,7 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{Winsize, openpty};
 use nix::sys::termios::{Termios, tcgetattr};
 
+use crate::cluster::tests::SyntheticKind;
 use crate::diagnostics::HostError;
 use crate::dispatch::{BuiltinRoute, InvocationOutput, OptionalRoute, Providers};
 
@@ -188,6 +189,87 @@ fn teardown_prompt_restores_terminal_on_external_signal() -> io::Result<()> {
 }
 
 #[test]
+#[trace("FR-053-AC-4", "FR-069-AC-1", "FR-069-AC-2")]
+fn teardown_route_deletes_only_after_the_exact_name_or_bypass() -> io::Result<()> {
+    const DELETE: &str = "Delete kind cluster 'fixture'";
+    const NAME: &str = "Type the cluster name 'fixture'";
+    for (mode, replies, deletions, ending) in [
+        (
+            "teardown-decline",
+            &[(DELETE, "\r")][..],
+            0,
+            "Cancelled. Cluster not deleted.",
+        ),
+        (
+            "teardown-escape",
+            &[(DELETE, "\x1b")],
+            0,
+            "Cancelled. Cluster not deleted.",
+        ),
+        (
+            "teardown-name-escape",
+            &[(DELETE, "y"), (NAME, "\x1b")],
+            0,
+            "Cancelled. Cluster not deleted.",
+        ),
+        (
+            "teardown-mismatch",
+            &[(DELETE, "y"), (NAME, "FIXTURE\r")],
+            0,
+            "Name did not match 'fixture'. Cluster was not deleted.",
+        ),
+        (
+            "teardown-exact",
+            &[(DELETE, "y"), (NAME, "fixture\r")],
+            1,
+            "Cluster fixture deleted.",
+        ),
+        ("teardown-yes", &[], 1, "Cluster fixture deleted."),
+    ] {
+        let pair = openpty(
+            Some(&Winsize {
+                ws_row: 24,
+                ws_col: 100,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            }),
+            None,
+        )?;
+        let slave = File::from(pair.slave);
+        let before = tcgetattr(&slave)?;
+        let mut master = File::from(pair.master);
+        let mut child = PromptProcess(
+            Command::new(env::current_exe()?)
+                .args(["--exact", FIXTURE, "--color", "never"])
+                .env(DRIVER, mode)
+                .env("TERM", "xterm-256color")
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::from(slave.try_clone()?))
+                .stdout(Stdio::from(slave.try_clone()?))
+                .stderr(Stdio::from(slave.try_clone()?))
+                .spawn()?,
+        );
+        let mut transcript = Vec::new();
+        for (question, reply) in replies {
+            read_until(&mut master, &mut transcript, question)?;
+            master.write_all(reply.as_bytes())?;
+        }
+        read_until(&mut master, &mut transcript, ending)?;
+        read_until(
+            &mut master,
+            &mut transcript,
+            &format!("kind deletions: {deletions}"),
+        )?;
+        assert!(child.0.wait()?.success(), "{mode}");
+        assert_restored_mode(&before, &tcgetattr(&slave)?, mode);
+        let captured = String::from_utf8_lossy(&transcript);
+        assert_eq!(captured.contains(DELETE), !replies.is_empty(), "{mode}");
+        assert_eq!(captured.contains(NAME), replies.len() == 2, "{mode}");
+    }
+    Ok(())
+}
+
+#[test]
 #[trace("FR-048-AC-7", "FR-048-AC-12", "FR-051-AC-4")]
 fn redirected_diagnostics_emit_only_plain_phase_transitions() -> io::Result<()> {
     let output = Command::new(env::current_exe()?)
@@ -255,6 +337,14 @@ fn prompt_driver(mode: &str) {
     if mode == "machine" {
         args.push("--diagnostics-format=json".into());
     }
+    if mode.starts_with("teardown-") {
+        args = ["ix", "local", "cluster", "down"]
+            .map(OsString::from)
+            .to_vec();
+    }
+    if mode == "teardown-yes" {
+        args.push("--yes".into());
+    }
     let mut stderr = stderr.lock();
     let exit = if mode == "output-error" {
         let mut writer = FailFrameOnce {
@@ -281,6 +371,7 @@ fn prompt_driver(mode: &str) {
         "output-error" => Outcome::Internal.into(),
         "interrupt" => Outcome::Invalid.into(),
         "teardown-signal" => ExitCode::from(130),
+        "teardown-mismatch" => ExitCode::from(1),
         _ => ExitCode::SUCCESS,
     };
     assert_eq!(exit, expected);
@@ -296,7 +387,7 @@ impl Providers for ProgressFixture<'_> {
     fn builtin(
         &self,
         _route: BuiltinRoute<'_>,
-        _args: &ArgMatches,
+        args: &ArgMatches,
         output: &mut InvocationOutput<'_, '_, impl io::Write, impl io::Write>,
     ) -> Result<ExitCode, HostError> {
         let mode = self.0;
@@ -306,6 +397,16 @@ impl Providers for ProgressFixture<'_> {
             return Err(HostError::InvalidInvocation(
                 "Expected the teardown signal.",
             ));
+        }
+        if mode.starts_with("teardown-") {
+            let kind = SyntheticKind::default();
+            let locks = tempfile::tempdir().map_err(HostError::OutputWrite)?;
+            let result = kind.run(crate::cluster::Route::Down, args, output, locks.path());
+            crate::dispatch::write_output(
+                output.stdout,
+                format!("kind deletions: {}\n", kind.deletions()).as_bytes(),
+            )?;
+            return result;
         }
         if mode == "listing" {
             return crate::dispatch::write_output(

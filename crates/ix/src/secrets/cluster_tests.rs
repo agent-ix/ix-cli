@@ -122,7 +122,7 @@ impl BootstrapServices<SharedBroker<'_>> for RecordingServices {
 }
 
 #[test]
-#[trace("FR-080-AC-4")]
+#[trace("FR-067-AC-2", "FR-080-AC-4")]
 fn shared_age_refuses_recording_bootstrap_before_any_provider_effect()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;

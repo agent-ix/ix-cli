@@ -10,7 +10,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
 
@@ -105,6 +106,16 @@ pub trait Executor {
     /// # Errors
     /// Returns an interruption diagnostic.
     fn check_cancelled(&self) -> Result<(), Error>;
+
+    /// Read the monotonic clock that bounds waits between provider requests.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    /// Pause between observations. Callers check cancellation around each short pause.
+    fn pause(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
 }
 
 /// Cancellation scoped to one invocation.
