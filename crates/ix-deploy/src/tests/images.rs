@@ -645,7 +645,7 @@ fn aliases(items: usize, count: usize) -> String {
 
 #[test]
 #[trace("FR-171-AC-3")]
-fn values_expand_aliases_only_within_the_limit() -> Test {
+fn values_expand_aliases_only_within_the_limit() {
     assert!(Values::parse(aliases(10, 10).as_bytes()).is_ok());
     assert!(Values::parse(b"tagged: !custom {key: [1, 2.5, true, null, text]}\n").is_ok());
     let text = format!(
@@ -659,7 +659,6 @@ fn values_expand_aliases_only_within_the_limit() -> Test {
             Some(DeployErrorCode::Invalid)
         );
     }
-    Ok(())
 }
 
 #[test]
