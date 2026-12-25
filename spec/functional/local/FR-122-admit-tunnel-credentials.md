@@ -14,9 +14,9 @@ When an invocation requests cloudflared startup, the tunnel controller SHALL adm
 
 ## Behavior
 
-Resolve `local.cloudflare-tunnel-token` with nonempty `IX_CF_TUNNEL_TOKEN` first, then the selected secret backend. Resolve registry authority separately through the existing registry credential policy. An already admitted local chart artifact uses its existing offline contract. Headless explicit up refuses missing required input before mutation. Cluster auto-start uses silent lookup and reports a warning. Only explicit up can use terminal prompts.
+Admit the connector chart from FR-123 before any credential work, so that an unsupported installation refuses without a prompt. Resolve `local.cloudflare-tunnel-token` with nonempty `IX_CF_TUNNEL_TOKEN` first, then the selected secret backend. Resolve registry authority separately through the existing registry credential policy. An already admitted local chart artifact uses its existing offline contract and needs no registry credential. Headless explicit up refuses missing required input before mutation. Cluster auto-start uses silent lookup and reports a warning. Only explicit up can use terminal prompts.
 
-First run checks backend write authority before prompting for missing material. Capture the masked token and validated domain before durable writes. Store the chosen domain using its existing config transaction, then the token through the selected secrets backend. If token publication fails, report the saved domain and incomplete credential setup with zero Helm or Kubernetes mutations. A usable existing token and default or configured domain cause zero prompts and writes.
+First run checks backend write authority before prompting for missing material. Resolve the registry credential before prompting. Capture the masked token and validated domain before durable writes. Store the chosen domain using its existing config transaction, then the token through the selected secrets backend. If token publication fails, report the saved domain and incomplete credential setup with zero Helm or Kubernetes mutations. A usable existing token and default or configured domain cause zero prompts and writes.
 
 ## Acceptance Criteria
 

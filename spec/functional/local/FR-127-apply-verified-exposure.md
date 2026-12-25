@@ -18,6 +18,17 @@ When explicit exposure is admitted, the controller SHALL mutate only the selecte
 
 An umbrella exposes its declared entry subchart through `<entry>.ix-service.ingress`, and a service through `ix-service.ingress`. Missing or unsupported chart metadata refuses the operation. Resolve the exact installed version and current values from the existing deployment provider. Reuse them to build a minimal overlay. Preserve LAN-facing settings, unrelated hosts, sibling values and other owners' tunnel settings. Resolve every explicit or derived host to a validated fully qualified name and require current `RoutingAdmission` binding the routing profile revision, release key, entry path and exact hostname. Apply this admission at every route mutation, including replacements after a domain change and Helm deployment overlays. A missing, revoked, changed or out-of-scope profile causes zero route writes and preserves existing intent and applied projection. The provider must verify that admitted hosts reach the intended entry and that opted-out siblings stay private.
 
+The owned projection contains only the values and rendered hosts that the exposure adds.
+
+| Desired host | Values in the overlay | Rendered host |
+|---|---|---|
+| Derived from the base domain | The domain in `global.tunnelBaseDomains` and `exposeOnTunnel: true` on the entry | The entry's full name under the domain |
+| Explicit hostname | The hostname in `extraHosts` on the entry | The hostname |
+
+An explicit hostname sets no toggle, so it does not also publish the derived name. The entry's full name is its `fullnameOverride`, or the release name when no override is set. The overlay carries complete lists for the changed list keys and nothing else. A value that is already present without recorded ownership is a conflict. Turning on the toggle while another tunnel domain is present, or adding a domain while a sibling has the toggle on, would publish an unadmitted host and is a conflict. The same hostname, a matching wildcard or a default rule on any other Ingress is a conflict. A disabled entry ingress is refused.
+
+Read the routing admission again immediately before the durable write. A changed profile revision refuses.
+
 Persist `PendingExposure` before calling Helm. It stores the last verified owned projection, including observed absence for a first exposure, and the exact proposed owned delta with the release, entry and chart facts needed to distinguish them. Keep the last verified projection when the outcome is unresolved. Activate the proposed intent only after Helm and observed routing confirm it. A restart observes and classifies the owned projection as prior, proposed, mixed or unknown and makes zero route writes for pending application. An explicit retry requires current admission and a conclusive prior or proposed observation. It may confirm the already-present proposed projection or publish a newly verified plan based on the observed projection. Mixed or unknown evidence retains the marker and requires conclusive readback before retry.
 
 ## Acceptance Criteria

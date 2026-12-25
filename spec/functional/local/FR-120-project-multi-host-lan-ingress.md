@@ -16,9 +16,9 @@ When a local environment resolves ingress, the deployment controller SHALL bind 
 
 ## Behavior
 
-The existing settings and environment precedence resolve the primary suffix and ordered extras. The singular legacy environment override takes precedence over the plural override, the persisted list and the default. Keep `publicBaseUrl` independent and validate the external enablement and suffix together. Pass the primary suffix through `global.internalBaseDomain` and additional suffixes through `global.extraBaseDomains`. Only services with `ingress.exposeExtraHosts` enabled receive extra generated LAN hosts. Tunnel settings confer no LAN opt-in.
+The existing settings and environment precedence resolve the primary suffix and ordered extras. The singular legacy environment override takes precedence over the plural override, the persisted list and the default. Keep `publicBaseUrl` independent and validate the external enablement and suffix together. Pass the primary suffix through `global.internalBaseDomain` and additional suffixes through `global.extraBaseDomains`. Only services with `ingress.exposeExtraHosts` enabled receive extra generated LAN hosts. Tunnel settings confer no LAN opt-in. One shared projection of the resolved settings supplies these chart values to every deployment route.
 
-Use the same captured suffix set for the existing wildcard certificate controller and DNS guidance. Before a native image or source `up`, invoke the existing conditional refresh under the verified target. Report refresh failure as a warning and preserve the deployment route's existing outcome policy. The explicit certificate route keeps its own failure result.
+Use the same captured suffix set for the existing wildcard certificate controller and DNS guidance. Before a native image or source `up`, invoke the existing conditional refresh under the verified target. Report refresh failure as a warning and preserve the deployment route's existing outcome policy. An interruption ends the invocation. The explicit certificate route keeps its own failure result.
 
 ## Acceptance Criteria
 

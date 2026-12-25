@@ -16,7 +16,11 @@ When an operation requests applying or removing a tunnel overlay, the controller
 
 Reuse the deployment controller's `ReleaseKey`. Context aliases for the same live cluster resolve to one key. Replacement clusters receive a distinct key even if the kind name and route names are reused. Store typed versioned intent and operation states under the selected IX root using owner-only atomic writes. `DesiredHost` records whether the request derives from the selected domain or uses a validated explicit hostname. Record the previously applied owned projection and chart revision separately.
 
-A legacy name-only entry supplies observation or import data. It grants no automated routing authority. Accept explicit `--resolve-legacy <cluster>/<namespace>` on expose and unexpose to bind that entry only to the verified cluster and namespace. Compare the exact current legacy entry under the compatible settings lock before adopting or deleting it. Mismatch or ambiguous release selection refuses before a Helm mutation.
+Find the release by its exact name among the Helm releases of the verified cluster. Accept `--namespace <namespace>` on expose and unexpose to select one of several releases with the same name. Without it, more than one match refuses. A recorded key remains selectable after its release is gone.
+
+The cluster identity consists of the Docker daemon, the kind name and the member container identities. Stopping and starting the nodes preserves it. Recreating the cluster changes it.
+
+A legacy name-only entry supplies observation or import data. It grants no automated routing authority. Accept explicit `--resolve-legacy <cluster>/<namespace>` on expose and unexpose to bind that entry only to the verified cluster and namespace. Compare the exact current legacy entry under the compatible settings lock before adopting or deleting it. Mismatch or ambiguous release selection refuses before a Helm mutation. A bound entry stays in the shared settings with its exact value recorded in the native record, and is removed by unexpose. A legacy entry supplied by the project layer cannot be bound or cleared.
 
 ## Acceptance Criteria
 
