@@ -750,3 +750,71 @@ fn stored_packages_keep_the_selected_pin_after_a_tag_change_and_offline() {
     );
     assert_eq!(fs::read(&first.package).unwrap(), b"altered");
 }
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-091-AC-5")]
+fn caches_create_private_directories_and_keep_existing_modes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    const FIXTURE: &str = "IX_FIXTURE_CACHE_ROOT";
+    const NAME: &str = "caches_create_private_directories_and_keep_existing_modes";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let cache = PathBuf::from(root).join("cache/deployments");
+        let org = GhcrOrganization::try_new("fixture").unwrap();
+        ChartCache::new(cache.join("metadata"))
+            .load(&ChartFixture::default(), &org, DiscoveryMode::Refresh, 1)
+            .unwrap();
+        let registry = Registry {
+            tagged: b"first".to_vec(),
+            stored: vec![],
+            refusal: None,
+            calls: Cell::new(0),
+        };
+        let repository = ChartRepository::try_new("charts/demo").unwrap();
+        ChartPackages::new(cache.join("charts"))
+            .select(Some(&registry), &org, &repository)
+            .unwrap();
+        return;
+    }
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let directory = tempdir().unwrap();
+    let existing = directory.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o775)).unwrap();
+    for (root, expected) in [
+        (directory.path().join("fresh/config"), 0o700),
+        (existing, 0o775),
+    ] {
+        // The umask belongs to the process, so the cache runs in one of its own.
+        let output = Command::new("/bin/sh")
+            .args(["-c", "umask 0002; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(FIXTURE, &root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}"
+        );
+        assert_eq!(mode(&root), expected);
+        let mut pending = vec![root.join("cache")];
+        let mut created = 0;
+        while let Some(path) = pending.pop() {
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+            created += 1;
+            pending.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.is_dir()),
+            );
+        }
+        assert!(created >= 6, "both caches were written");
+    }
+    assert_eq!(mode(&directory.path().join("fresh")), 0o700);
+}

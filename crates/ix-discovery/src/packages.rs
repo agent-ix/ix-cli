@@ -3,7 +3,6 @@
 
 //! Local store of digest-verified OCI chart bytes (FR-107).
 
-use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -11,7 +10,7 @@ use ix_marketplace::ArtifactDigest;
 use ix_trace_rs::implements;
 use tempfile::NamedTempFile;
 
-use crate::cache::{cache_invalid, cache_write, open_regular};
+use crate::cache::{cache_invalid, cache_write, create_private_dir, open_regular};
 use crate::ghcr::digest_of;
 use crate::{
     Chart, ChartArtifact, ChartPin, ChartRepository, DiscoveryError, DiscoveryErrorCode,
@@ -156,7 +155,7 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, DiscoveryError> {
 
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), DiscoveryError> {
     let directory = path.parent().ok_or_else(cache_write)?;
-    fs::create_dir_all(directory).map_err(|_| cache_write())?;
+    create_private_dir(directory)?;
     let mut file = NamedTempFile::new_in(directory).map_err(|_| cache_write())?;
     file.write_all(bytes).map_err(|_| cache_write())?;
     file.as_file().sync_all().map_err(|_| cache_write())?;
