@@ -4,7 +4,6 @@
 //! Bounded process execution for the kind, Docker and Kubernetes provider ports.
 
 use std::ffi::{OsStr, OsString};
-use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{
     Arc,
@@ -69,9 +68,9 @@ pub struct CommandResult {
 /// Connection state at the verified API endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApiConnection {
-    /// The local endpoint accepted a connection.
+    /// The local endpoint accepted a connection, which may come from a port proxy.
     Connected,
-    /// The local endpoint refused the connection or did not answer in time.
+    /// The local endpoint refused, dropped or did not answer the connection.
     Pending,
 }
 
@@ -80,7 +79,7 @@ pub enum ApiConnection {
 pub enum ApiReadiness {
     /// The API confirmed readiness.
     Ready,
-    /// The verified API is still initializing.
+    /// The API is still initializing, or nothing serves its published port yet.
     Pending,
 }
 
@@ -213,14 +212,7 @@ impl Executor for SystemExecutor {
         self.check_cancelled()?;
         match connection {
             Ok(_) => Ok(ApiConnection::Connected),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
-                ) =>
-            {
-                Ok(ApiConnection::Pending)
-            }
+            Err(error) if crate::readiness::not_serving(error.kind()) => Ok(ApiConnection::Pending),
             Err(_) => Err(Error::new(
                 ErrorCode::Provider,
                 "Could not connect to the verified Kubernetes endpoint.",

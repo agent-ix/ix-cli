@@ -61,6 +61,16 @@ writes. If the resulting registry or dependency closure fails validation,
 then the marketplace shall return `activation_rejected` with its typed
 cause. All these refusals preserve the current active set.
 
+| Cause | Condition |
+|---|---|
+| `reserved_route` | A proposed command route is reserved by the host. |
+| `route_conflict` | Another module in the resulting scope, or a scope checked against it, owns a proposed command route. |
+| `module_conflict` | The selection contains two receipts of one module. |
+| `dependency_inactive` | An exact dependency receipt of a module active in the resulting scope would not be active. |
+
+The host shall report a typed cause as the diagnostic's machine-readable
+reason.
+
 ### Rollback rejection order
 
 After validating the expected scope generation and explicit rollback
@@ -72,7 +82,7 @@ the current generation unchanged.
 | Order | Failing condition | Result |
 |---|---|---|
 | 1 | A selected receipt ID or its exact dependency receipt is unavailable in this scope. | `receipt_missing` |
-| 2 | A selected receipt or dependency lacks current trust for its exact source, publisher and artifact identity. | `trust_denied` |
+| 2 | A selected receipt or dependency lacks current trust for its exact source, publisher and artifact identity, or an active dependency receipt outside the selection is bound to a [superseded trust authorization](./FR-064-authorize-module-use.md). | `trust_denied` |
 | 3 | Required immutable artifact bytes, manifest or entrypoint are missing or differ from verified content. | `artifact_mismatch` |
 | 4 | The target fails current host, platform, manifest version or protocol compatibility. | `incompatible_candidate` |
 | 5 | The proposed registry conflicts with reservations or ownership, or cannot activate the exact dependency receipts without invalidating retained active modules. | `activation_rejected` with its typed cause |
@@ -103,12 +113,13 @@ writes from these operations.
 | FR-062-AC-2 | After receipt publication and before activation, a reader lists the candidate as installed and sees the old active set. A reader after activation sees matching new routes and data contributions under one generation. | Test |
 | FR-062-AC-3 | Two writers start from one generation and race for the same scope lock. Hold the second at the writer boundary until the first commits. The second returns `scope_changed`, and neither its receipts nor its bindings appear. Different project scopes use distinct state. | Test |
 | FR-062-AC-4 | Upgrade preserves exact historical receipts. Rollback to a still-trusted target creates fresh activation IDs, including when the fixture pins previously used bytes. An identical active install retry keeps its IDs and writes no generation. | Test |
-| FR-062-AC-5 | Rollback fixtures for missing receipt, absent trust, damaged artifact, incompatibility and registry or closure conflict return `receipt_missing`, `trust_denied`, `artifact_mismatch`, `incompatible_candidate` and `activation_rejected`, respectively. A target both damaged and revoked returns `trust_denied`. A rollback set with a missing selected receipt and a different damaged target returns `receipt_missing`. Each preserves the committed generation. | Test |
+| FR-062-AC-5 | Rollback fixtures for missing receipt, absent trust, damaged artifact, incompatibility and registry or closure conflict return `receipt_missing`, `trust_denied`, `artifact_mismatch`, `incompatible_candidate` and `activation_rejected`, respectively. A target both damaged and revoked returns `trust_denied`. An unselected active dependency that is damaged and bound to a superseded trust authorization also returns `trust_denied`. A rollback set with a missing selected receipt and a different damaged target returns `receipt_missing`. Each preserves the committed generation. | Test |
 | FR-062-AC-6 | Removing a dependency of any retained receipt returns `dependency_in_use` without mutation, including after its dependant is inactive. Removing an unneeded receipt removes its bindings without activating another version. Repeating removal changes no generation. | Test |
 | FR-062-AC-7 | Install, list, link, rollback, uninstall and recovery produce zero child, deployment, apply or scaffold calls and leave sentinel legacy and downstream state byte-identical. An explicit selection obtains the pinned contribution from the active receipt. | Test |
-| FR-062-AC-8 | Race a project writer against a user writer invoked outside the project with the same route root. Run both serialized orders. The later activation returns `activation_rejected` and composing the project registry exposes only the first owner. Independent projects may own the same route if neither conflicts with the user scope. | Test |
+| FR-062-AC-8 | Race a project writer against a user writer invoked outside the project with the same route root. Run both serialized orders. The later activation returns `activation_rejected` with cause `route_conflict`, and composing the project registry exposes only the first owner. Independent projects may own the same route if neither conflicts with the user scope. | Test |
 | FR-062-AC-9 | Two retained dependency receipts share an artifact identity but select different child receipts. Activating or rolling back the dependant with its selected receipt inactive and the alternate active returns `activation_rejected`. Publishing the full pinned closure succeeds. Uninstalling the pinned receipt returns `dependency_in_use` even when the alternate is available. | Test |
 | FR-062-AC-10 | Activate a module with two commands and a data contribution, then replace that module. All three bindings share one ID per activation and switch together to a fresh ID. Both old command grants are denied, and a fresh grant for one command cannot authorize the other. An unaffected module keeps its ID and grants. | Test |
+| FR-062-AC-11 | Activations that take a reserved route, take a route of another module in the scope, select two receipts of one module, or leave an exact dependency receipt inactive each return `activation_rejected` with the matching cause and preserve the active set. The host diagnostic carries the cause. | Test |
 
 ## Dependencies
 

@@ -36,6 +36,8 @@ pub(crate) struct SyntheticKind {
     refuse_worker: bool,
     kubeconfig: Kubeconfig,
     readiness: ApiReadiness,
+    nodes: Observation,
+    pods: Observation,
     started: Instant,
     paused: Cell<Duration>,
     deletions: Cell<usize>,
@@ -49,6 +51,27 @@ enum Kubeconfig {
     TimedOut,
 }
 
+/// Provider answer to one status read.
+#[derive(Clone, Debug)]
+enum Observation {
+    Reply(String),
+    Refused,
+    TimedOut,
+}
+
+impl Observation {
+    fn read(&self) -> Result<CommandResult, Error> {
+        match self {
+            Self::Reply(text) => Ok(reply(0, text.as_str())),
+            Self::Refused => Ok(reply(1, "")),
+            Self::TimedOut => Err(Error::new(
+                ErrorCode::Timeout,
+                "Synthetic Kubernetes timeout.",
+            )),
+        }
+    }
+}
+
 impl Default for SyntheticKind {
     fn default() -> Self {
         Self {
@@ -57,6 +80,8 @@ impl Default for SyntheticKind {
             refuse_worker: false,
             kubeconfig: Kubeconfig::Available,
             readiness: ApiReadiness::Ready,
+            nodes: Observation::Reply(json!({"items": []}).to_string()),
+            pods: Observation::Reply(json!({"items": []}).to_string()),
             started: Instant::now(),
             paused: Cell::new(Duration::ZERO),
             deletions: Cell::new(0),
@@ -165,6 +190,21 @@ impl Executor for SyntheticKind {
             (Program::Kubectl, ["config", "view", ..]) => {
                 reply(0, Self::client_config().to_string())
             }
+            (Program::Kubectl, ["--context", "kind-fixture", "get", "nodes", "-o", "json"]) => {
+                self.nodes.read()?
+            }
+            (
+                Program::Kubectl,
+                [
+                    "--context",
+                    "kind-fixture",
+                    "get",
+                    "pods",
+                    "-A",
+                    "-o",
+                    "json",
+                ],
+            ) => self.pods.read()?,
             (Program::Kind, ["delete", "cluster", "--name", NAME]) => {
                 self.deletions.set(self.deletions.get() + 1);
                 self.present.set(false);
@@ -214,11 +254,16 @@ struct SyntheticRoute<'a> {
 impl Providers for SyntheticRoute<'_> {
     fn builtin(
         &self,
-        _route: BuiltinRoute<'_>,
+        route: BuiltinRoute<'_>,
         args: &ArgMatches,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
-        self.kind.run(Route::Start, args, output, self.lock_root)
+        let route = match route.0.as_slice() {
+            ["local", "status"] | ["local", "cluster", "status"] => Route::Status,
+            ["local", "cluster", "start"] => Route::Start,
+            path => return Err(HostError::BuiltinUnavailable(path.join(" "))),
+        };
+        self.kind.run(route, args, output, self.lock_root)
     }
 
     fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
@@ -232,52 +277,35 @@ struct Outcome {
     stderr: String,
 }
 
-/// Start the synthetic cluster with `tunnel.autoStart` stored in an isolated config root.
-fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
-    let invocation = |route: &[&str]| {
-        let mut args = vec![
-            OsString::from("ix"),
-            "--no-project-config".into(),
-            "--config-root".into(),
-            root.path().into(),
-        ];
-        args.extend(route.iter().map(OsString::from));
-        args
-    };
-    let terminal = Terminal::piped();
-    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let exit = crate::execute(
-        &invocation(&[
-            "config",
-            "set",
-            "local",
-            "tunnel.autoStart",
-            if auto_start { "true" } else { "false" },
-        ]),
-        &BaseDistribution::new(),
-        &mut stdout,
-        &mut stderr,
-        &terminal,
-    );
-    assert_eq!(
-        exit,
-        ExitCode::SUCCESS,
-        "{}",
-        String::from_utf8_lossy(&stderr)
-    );
-    let lock_root = root.path().join("locks");
-    let route = SyntheticRoute {
+fn invocation(root: &Path, route: &[&str]) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("ix"),
+        "--no-project-config".into(),
+        "--config-root".into(),
+        root.into(),
+    ];
+    args.extend(route.iter().map(OsString::from));
+    args
+}
+
+/// Run a native lifecycle route against the synthetic cluster.
+fn run_route(
+    kind: &SyntheticKind,
+    root: &Path,
+    route: &[&str],
+) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let lock_root = root.join("locks");
+    let providers = SyntheticRoute {
         kind,
         lock_root: &lock_root,
     };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let exit = crate::execute(
-        &invocation(&["local", "cluster", "start"]),
-        &route,
+        &invocation(root, route),
+        &providers,
         &mut stdout,
         &mut stderr,
-        &terminal,
+        &Terminal::piped(),
     );
     assert_eq!(*kind.unexpected.borrow(), [] as [String; 0]);
     Ok(Outcome {
@@ -285,6 +313,155 @@ fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std:
         stdout: String::from_utf8(stdout)?,
         stderr: String::from_utf8(stderr)?,
     })
+}
+
+/// Start the synthetic cluster with `tunnel.autoStart` stored in an isolated config root.
+fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let value = if auto_start { "true" } else { "false" };
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let exit = crate::execute(
+        &invocation(
+            root.path(),
+            &["config", "set", "local", "tunnel.autoStart", value],
+        ),
+        &BaseDistribution::new(),
+        &mut stdout,
+        &mut stderr,
+        &Terminal::piped(),
+    );
+    assert_eq!(
+        exit,
+        ExitCode::SUCCESS,
+        "{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    run_route(kind, root.path(), &["local", "cluster", "start"])
+}
+
+const STATUS_ROUTES: [&[&str]; 2] = [&["local", "status"], &["local", "cluster", "status"]];
+
+/// A ready control plane and a worker without a true Ready condition. The creation time lies in
+/// the future, which keeps the rendered age fixed.
+fn node_list() -> String {
+    let node = |name: &str, taints: serde_json::Value, ready: &str| {
+        json!({
+            "metadata": {"name": name, "creationTimestamp": "2100-01-01T00:00:00Z"},
+            "spec": {"taints": taints},
+            "status": {"conditions": [{"type": "Ready", "status": ready}]},
+        })
+    };
+    json!({"items": [
+        node(CONTROL, json!([{"effect": "NoSchedule"}]), "True"),
+        node(WORKER, json!([]), "False"),
+    ]})
+    .to_string()
+}
+
+fn pod_list(waiting: bool) -> String {
+    let mut pods = vec![
+        json!({"metadata": {"name": "serving", "namespace": "apps"}, "status": {"phase": "Running"}}),
+        json!({"metadata": {"name": "migrated", "namespace": "apps"}, "status": {"phase": "Succeeded"}}),
+    ];
+    if waiting {
+        pods.push(json!({
+            "metadata": {"name": "waiting", "namespace": "queue"},
+            "status": {"phase": "Pending", "containerStatuses": [
+                {"restartCount": 2}, {"restartCount": 3},
+            ]},
+        }));
+    }
+    json!({ "items": pods }).to_string()
+}
+
+/// Cells of the rendered line that starts with `name`.
+fn row<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    text.lines()
+        .map(|line| {
+            line.split(|ch: char| ch.is_whitespace() || "│|".contains(ch))
+                .filter(|cell| !cell.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .find(|cells| cells.contains(&name))
+        .unwrap_or_default()
+}
+
+#[test]
+#[trace("FR-071-AC-1", "FR-071-AC-2")]
+fn both_status_routes_render_the_same_nodes_and_unhealthy_pods()
+-> Result<(), Box<dyn std::error::Error>> {
+    for waiting in [false, true] {
+        let mut rendered = Vec::new();
+        for route in STATUS_ROUTES {
+            let root = tempfile::tempdir()?;
+            let kind = SyntheticKind {
+                nodes: Observation::Reply(node_list()),
+                pods: Observation::Reply(pod_list(waiting)),
+                ..SyntheticKind::default()
+            };
+            let outcome = run_route(&kind, root.path(), route)?;
+            assert_eq!(outcome.exit, ExitCode::SUCCESS, "{}", outcome.stderr);
+            assert!(!kind.worker_running.get());
+            rendered.push(outcome.stdout);
+        }
+        let [first, second] = rendered.as_slice() else {
+            return Err("expected one report per status route".into());
+        };
+        assert_eq!(first, second);
+        assert_eq!(
+            row(first, CONTROL),
+            [CONTROL, "control-plane", "Ready", "0h"]
+        );
+        assert_eq!(row(first, WORKER), [WORKER, "worker", "NotReady", "0h"]);
+        assert!(!first.contains("serving") && !first.contains("migrated"));
+        assert_eq!(first.contains("All pods healthy."), !waiting, "{first}");
+        assert_eq!(first.contains("1 unhealthy pod(s)."), waiting, "{first}");
+        let expected: &[&str] = if waiting {
+            &["queue", "waiting", "Pending", "5"]
+        } else {
+            &[]
+        };
+        assert_eq!(row(first, "waiting"), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-071-AC-2")]
+fn failed_status_observations_exit_nonzero_without_a_report()
+-> Result<(), Box<dyn std::error::Error>> {
+    let faults = [
+        (
+            Observation::Refused,
+            "Kubernetes request failed (status 1).",
+        ),
+        (Observation::TimedOut, "Synthetic Kubernetes timeout."),
+        (
+            Observation::Reply(r#"{"items":[{}]}"#.into()),
+            "Provider returned invalid or ambiguous data.",
+        ),
+    ];
+    for route in STATUS_ROUTES {
+        for (fault, diagnostic) in &faults {
+            for (nodes, pods) in [
+                (fault.clone(), Observation::Reply(pod_list(false))),
+                (Observation::Reply(node_list()), fault.clone()),
+            ] {
+                let root = tempfile::tempdir()?;
+                let kind = SyntheticKind {
+                    nodes,
+                    pods,
+                    ..SyntheticKind::default()
+                };
+                let outcome = run_route(&kind, root.path(), route)?;
+                assert_eq!(outcome.exit, ExitCode::from(1), "{fault:?}");
+                assert_eq!(outcome.stdout, "", "{fault:?}");
+                assert!(outcome.stderr.contains(diagnostic), "{}", outcome.stderr);
+                assert!(!kind.worker_running.get());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

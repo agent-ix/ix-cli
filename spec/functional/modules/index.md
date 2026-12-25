@@ -18,6 +18,10 @@ from static discovery to receipt verification, activation, recovery and use.
 - [FR-062 Publish module activations](./FR-062-publish-module-activations.md)
 - [FR-063 Recover module publication](./FR-063-recover-module-publication.md)
 - [FR-064 Authorize module use](./FR-064-authorize-module-use.md)
+- [FR-115 Request module lifecycle changes](./FR-115-module-lifecycle-commands.md)
+- [FR-117 Bind admitted contributions to the exact lock](./FR-117-admit-locked-contributions.md)
+- [FR-118 Freeze local module links before approval](./FR-118-freeze-linked-artifacts.md)
+- [FR-119 List scoped module receipts](./FR-119-list-scoped-module-receipts.md)
 
 ## Verification
 

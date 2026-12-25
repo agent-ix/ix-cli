@@ -93,6 +93,9 @@ impl Providers for BaseDistribution {
             }
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
+            ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
+                crate::lifecycle::run(&route.0, args, output)
+            }
             path => {
                 let selected = marketplace::Route::from_path(path)
                     .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;
@@ -174,10 +177,11 @@ impl Selection<'_> {
         match &self.0 {
             Operation::Version(VersionFormat::Json) => true,
             Operation::Builtin(invocation) => {
-                matches!(invocation.route.0.as_slice(), ["local", "up"])
-                    && invocation.args.get_flag("json")
-                    || marketplace::Route::from_path(&invocation.route.0)
-                        .is_some_and(|route| route.machine_result(invocation.args))
+                marketplace::Route::from_path(&invocation.route.0)
+                    .is_some_and(|route| route.machine_result(invocation.args))
+                    || (matches!(invocation.route.0.as_slice(), ["local", "up"])
+                        || crate::lifecycle::selected(&invocation.route.0))
+                        && invocation.args.get_flag("json")
             }
             _ => false,
         }
@@ -188,7 +192,9 @@ impl Selection<'_> {
 pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
     let mut args = args.iter().skip(1);
     let supports_json = match route_token(&mut args) {
-        Some("version" | "search" | "up") => true,
+        Some(
+            "version" | "search" | "up" | "modules" | "install" | "link" | "rollback" | "uninstall",
+        ) => true,
         Some("local") => matches!(route_token(&mut args), Some("up")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
@@ -223,7 +229,7 @@ enum UpdateMode {
 
 /// A canonical path in the native registry, with aliases resolved.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct BuiltinRoute<'a>(Vec<&'a str>);
+pub(crate) struct BuiltinRoute<'a>(pub(crate) Vec<&'a str>);
 
 struct BuiltinInvocation<'a> {
     route: BuiltinRoute<'a>,
@@ -310,7 +316,9 @@ pub(crate) fn select<'a>(
         } else {
             UpdateMode::Install
         }),
-        _ if definition.has_subcommands() => Operation::Help(definition),
+        _ if definition.has_subcommands() && path.as_slice() != ["modules"] => {
+            Operation::Help(definition)
+        }
         _ => Operation::Builtin(BuiltinInvocation {
             route: canonical_route(path),
             args: parsed,

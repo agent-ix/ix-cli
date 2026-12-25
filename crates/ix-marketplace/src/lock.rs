@@ -35,6 +35,31 @@ enum Scope {
 }
 
 impl InstallScope {
+    pub(crate) fn from_stored(root: &Path, project: Option<&Path>) -> Option<Self> {
+        fn absolute(path: &Path) -> bool {
+            path.is_absolute()
+                && path.to_str().is_some()
+                && path.components().all(|component| {
+                    !matches!(
+                        component,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                })
+        }
+        if !absolute(root) || project.is_some_and(|path| !absolute(path)) {
+            return None;
+        }
+        Some(Self(match project {
+            Some(project) => Scope::Project {
+                root: root.to_owned(),
+                project: project.to_owned(),
+            },
+            None => Scope::User {
+                root: root.to_owned(),
+            },
+        }))
+    }
+
     /// Selects the user scope for an existing IX state root.
     ///
     /// # Errors

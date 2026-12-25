@@ -821,12 +821,9 @@ impl<E: Executor> Cluster<'_, E> {
                 .connect_api(context.endpoint, remaining.min(API_INTERVAL))?
                 == ApiConnection::Connected
             {
-                let remaining = time_left(self.executor, deadline).ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::Timeout,
-                        "The Kubernetes readiness response was unavailable within its deadline.",
-                    )
-                })?;
+                let Some(remaining) = time_left(self.executor, deadline) else {
+                    break;
+                };
                 if self
                     .executor
                     .api_readiness(context, remaining.min(API_INTERVAL))?

@@ -11,6 +11,7 @@ mod deployment;
 mod diagnostics;
 mod dispatch;
 mod help;
+mod lifecycle;
 mod marketplace;
 mod routes;
 mod secrets;

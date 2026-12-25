@@ -8,6 +8,7 @@
 mod error;
 mod fetch;
 mod index;
+pub mod lifecycle;
 mod lock;
 mod registry;
 mod release;
@@ -23,7 +24,8 @@ pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, Resoluti
 pub use registry::CatalogSources;
 pub use release::{
     ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
-    ContributionRef, DependencyRequirement, ModuleId, PlatformArtifact, TargetPlatform,
+    ContributionRef, DependencyRequirement, ModuleId, PackageLocation, PlatformArtifact,
+    TargetPlatform,
 };
 pub use resolve::{ModuleRequest, Resolution, ResolutionRequest};
 pub use search::{

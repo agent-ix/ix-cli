@@ -37,7 +37,7 @@ Preserve domain, status, first-run prompt and noninteractive refusal, missing-re
 | FR-055-AC-6 | Native `ix local init` deploys the dedicated `auth/identity` release after the default releases are healthy, seeds the administrator only after that deployment is healthy and prints the scoped-kubeconfig handoff. After identity commits but Secret publication fails, the result reports administrator recovery and a retry does not implicitly reset the administrator. | fault-injection |
 | FR-055-AC-7 | Native `ix local cluster start` with `tunnel.autoStart` enabled and a ready target reconciles the intent bound to that target once through the tunnel provider. A missing noninteractive credential skips reconciliation and a reconciliation error reports a warning. Both leave the start result successful. | bdd-spec-by-example |
 
-[AGE-2353](https://linear.app/agent-ix/issue/AGE-2353) owns FR-055-AC-6. [AGE-2354](https://linear.app/agent-ix/issue/AGE-2354) owns FR-055-AC-7. Until the tunnel provider is present, an enabled automatic start reports the typed unavailable warning in [FR-068-AC-5](./FR-068-cluster-node-power.md).
+[AGE-2353](https://linear.app/agent-ix/issue/AGE-2353) owns FR-055-AC-6 and stays open until it holds in the native route. It composes the seed with the `auth/identity` release that the live provider from [AGE-2352](https://linear.app/agent-ix/issue/AGE-2352) reconciles. [AGE-2354](https://linear.app/agent-ix/issue/AGE-2354) owns FR-055-AC-7. Until the tunnel provider is present, an enabled automatic start reports the typed unavailable warning in [FR-068-AC-5](./FR-068-cluster-node-power.md).
 
 ## Dependencies
 

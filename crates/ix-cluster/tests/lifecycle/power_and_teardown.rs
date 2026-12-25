@@ -87,11 +87,14 @@ fn absent_or_undiscovered_targets_fail_distinctly_without_power_changes()
 fn readiness_deadline_follows_the_target_and_never_calls_the_tunnel()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
-    for endpoint_down in [true, false] {
+    for (endpoint_down, slow_connect, requests) in
+        [(true, false, 0), (false, false, 30), (false, true, 29)]
+    {
         let fixture = Fixture::new();
         {
             let mut state = fixture.state.borrow_mut();
             state.endpoint_down = endpoint_down;
+            state.slow_connect = slow_connect;
             state.ready_reply = ReadyReply::NeverReady;
             state.powers.insert(WORKER, false);
         }
@@ -109,7 +112,7 @@ fn readiness_deadline_follows_the_target_and_never_calls_the_tunnel()
         let calls = &fixture.state.borrow().calls;
         let count = |text: &str| calls.iter().filter(|call| call.contains(text)).count();
         assert_eq!(count("Probe verified endpoint"), 30);
-        assert_eq!(count("/readyz"), if endpoint_down { 0 } else { 30 });
+        assert_eq!(count("/readyz"), requests);
     }
     Ok(())
 }
