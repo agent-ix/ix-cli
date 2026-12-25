@@ -62,9 +62,7 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
-            ["modules"]
-            | ["modules", "repair"]
-            | ["install" | "link" | "rollback" | "uninstall"] => {
+            ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
                 crate::lifecycle::run(&route.0, args, output)
             }
             path => {

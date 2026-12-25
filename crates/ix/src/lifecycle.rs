@@ -12,9 +12,9 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::Record;
 use ix_marketplace::lifecycle::{
-    Admission, AdmissionContext, Admitted, ArtifactLimits, Authority, AuthorityRead, Installer,
-    LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, Publication, ReceiptAction,
-    ReceiptId, ReceiptPlan, Uninterrupted,
+    Admission, AdmissionContext, Admitted, ArtifactLimits, Authority, AuthorityRead, GenerationId,
+    Installer, LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, Publication,
+    ReceiptAction, ReceiptId, ReceiptPlan, Uninterrupted,
 };
 use ix_marketplace::{ArtifactIdentity, InstallScope};
 use ix_trace_rs::implements;
@@ -26,7 +26,7 @@ use crate::dispatch::{InvocationOutput, write_output};
 pub(crate) fn selected(path: &[&str]) -> bool {
     matches!(
         path,
-        ["modules"] | ["modules", "repair"] | ["install" | "link" | "rollback" | "uninstall"]
+        ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"]
     )
 }
 
@@ -69,7 +69,7 @@ pub(crate) fn run(
         } else {
             publication(
                 &Publication {
-                    generation: Default::default(),
+                    generation: GenerationId::default(),
                     phase: ix_marketplace::lifecycle::CommitPhase::Unchanged,
                     receipts: Vec::new(),
                 },

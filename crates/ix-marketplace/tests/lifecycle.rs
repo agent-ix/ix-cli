@@ -7,6 +7,8 @@
 
 #[path = "lifecycle/fixture.rs"]
 mod fixture;
+#[path = "lifecycle/review_regressions.rs"]
+mod review_regressions;
 
 use std::cell::Cell;
 use std::fs;
@@ -21,7 +23,7 @@ use ix_marketplace::lifecycle::{
 use ix_trace_rs::trace;
 use serde_json::json;
 
-use fixture::{Fault, Fixture, Manifest, Package, add, receipt_action};
+use fixture::{Fault, Fixture, Manifest, Package, add, in_child, receipt_action, run_child};
 
 #[test]
 #[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
@@ -248,6 +250,23 @@ fn interrupted_publication_and_retirement_have_distinct_reopen_outcomes() {
     }
 }
 
+/// Requests cancellation once the selected boundary is reached.
+struct Cancel {
+    when: FailurePoint,
+    cancelled: Cell<bool>,
+}
+impl LifecycleControl for Cancel {
+    fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
+        if point == self.when {
+            self.cancelled.set(true);
+        }
+        Ok(())
+    }
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
 #[test]
 #[trace("FR-062-AC-3", "FR-063-AC-4")]
 fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundaries() {
@@ -279,22 +298,6 @@ fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundar
     assert!(codes.contains(&Ok(())));
     assert!(codes.contains(&Err(LifecycleCode::ScopeChanged)));
 
-    struct Cancel {
-        when: FailurePoint,
-        cancelled: Cell<bool>,
-    }
-    impl LifecycleControl for Cancel {
-        fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
-            if point == self.when {
-                self.cancelled.set(true);
-            }
-            Ok(())
-        }
-        fn cancelled(&self) -> bool {
-            self.cancelled.get()
-        }
-    }
-
     let next = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
     let first = installer.bindings().unwrap().into_iter().next().unwrap();
@@ -323,40 +326,15 @@ fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundar
 }
 
 #[test]
-#[trace("FR-117-AC-4", "FR-117-AC-6", "FR-062-AC-9")]
-fn release_constraints_include_ordinary_edges_and_member_only_edges() {
+#[trace("FR-062-AC-6", "FR-117-AC-6")]
+fn resolver_emitted_member_only_edge_binds_the_retained_receipt() {
     let fixture = Fixture::new();
     let child = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let required = fixture.publish_with(
-        "required",
-        "1.0.0",
-        Manifest::command("required"),
-        json!([
-            {"module": {"publisher":"fixture","name":"tool"}, "version":">=1.0.0"}
-        ]),
-    );
     let installer = fixture.installer();
-    let missing = fixture.lock(&[&required]);
-    assert_eq!(
-        add(&installer, missing, true, &Uninterrupted)
-            .unwrap_err()
-            .code(),
-        LifecycleCode::ResolutionConflict
-    );
-    let child_selection = fixture.publish("tool", "0.9.0", Manifest::command("tool"));
-    let incompatible = fixture.lock_with_edges(&[&required, &child_selection], &["tool"]);
-    assert_eq!(
-        add(&installer, incompatible, true, &Uninterrupted)
-            .unwrap_err()
-            .code(),
-        LifecycleCode::ResolutionConflict
-    );
-    assert!(installer.list().unwrap().is_empty());
-
-    let profile = fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
+    fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
     let retained = add(&installer, fixture.lock(&[&child]), false, &Uninterrupted).unwrap();
     fs::remove_file(&child.path).unwrap();
-    let selection = fixture.lock_with_edges(&[&profile, &child], &["tool"]);
+    let selection = fixture.catalog.resolve("profile");
     add(&installer, selection, true, &Uninterrupted).unwrap();
     let rows = installer.list().unwrap();
     let id = rows
@@ -374,7 +352,7 @@ fn release_constraints_include_ordinary_edges_and_member_only_edges() {
 }
 
 #[test]
-#[trace("FR-118-AC-1", "FR-118-AC-2", "FR-118-AC-4", "FR-064-AC-4")]
+#[trace("FR-118-AC-1", "FR-118-AC-2", "FR-118-AC-4")]
 fn local_links_capture_bytes_and_track_provenance_independently() {
     let fixture = Fixture::new();
     let installer = fixture.installer();
@@ -472,7 +450,7 @@ fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
 }
 
 #[test]
-#[trace("FR-063-AC-6", "FR-063-AC-7", "FR-064-AC-2")]
+#[trace("FR-063-AC-6")]
 fn reclamation_preserves_staging_and_live_objects() {
     let fixture = Fixture::new();
     let installer = fixture.installer();
@@ -526,18 +504,7 @@ fn fresh_process_recovers_either_surviving_reference() {
         )
         .unwrap_err();
         assert_eq!(interruption.code(), LifecycleCode::PublicationUncertain);
-        let scope = fs::read_dir(
-            fixture
-                .root
-                .join("module-lifecycle")
-                .join("v1")
-                .join("scopes"),
-        )
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        let scope = fixture.scope_directory();
         let reference = scope.join("current.json");
         if use_predecessor {
             fs::write(
@@ -547,16 +514,7 @@ fn fresh_process_recovers_either_surviving_reference() {
             .unwrap();
         }
         let expected = fs::read(&reference).unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "repair_child", "--test-threads=1"])
-            .env("IX_INSTALLER_TEST_REPAIR_ROOT", &fixture.root)
-            .output()
-            .unwrap();
-        assert!(
-            child.status.success(),
-            "{}",
-            String::from_utf8_lossy(&child.stdout)
-        );
+        run_child("repair_child", &fixture.root);
         assert_eq!(fs::read(&reference).unwrap(), expected);
         assert!(!scope.join("intent.json").exists());
         assert_eq!(
@@ -568,30 +526,15 @@ fn fresh_process_recovers_either_surviving_reference() {
 
 #[test]
 fn repair_child() {
-    let Some(root) = std::env::var_os("IX_INSTALLER_TEST_REPAIR_ROOT") else {
-        return;
-    };
-    let scope = InstallScope::user(std::path::Path::new(&root)).unwrap();
-    let artifacts = ix_marketplace::lifecycle::LocalArtifacts::new(&[]);
-    let trust = fixture::Trust::default();
-    let admission = fixture::FixtureAdmission::default();
-    let reservations = std::collections::BTreeSet::new();
-    let installer = ix_marketplace::lifecycle::Installer::new(
-        scope,
-        &artifacts,
-        &trust,
-        Some(&admission),
-        &reservations,
-        ix_marketplace::lifecycle::ArtifactLimits::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        installer.list().unwrap_err().code(),
-        LifecycleCode::PublicationUncertain
-    );
-    assert_eq!(
-        installer.repair(&Uninterrupted).unwrap().phase,
-        CommitPhase::Repaired
-    );
-    assert_eq!(installer.bindings().unwrap().len(), 1);
+    in_child(|_, installer| {
+        assert_eq!(
+            installer.list().unwrap_err().code(),
+            LifecycleCode::PublicationUncertain
+        );
+        assert_eq!(
+            installer.repair(&Uninterrupted).unwrap().phase,
+            CommitPhase::Repaired
+        );
+        assert_eq!(installer.bindings().unwrap().len(), 1);
+    });
 }

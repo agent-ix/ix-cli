@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{RwLock, RwLockReadGuard};
 
@@ -26,8 +27,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+const CHILD_ROOT: &str = "IX_INSTALLER_TEST_ROOT";
+
 pub(super) struct Fixture {
-    _temporary: TempDir,
+    temporary: TempDir,
     pub(super) root: PathBuf,
     pub(super) catalog: Catalog,
     pub(super) trust: Trust,
@@ -54,7 +57,7 @@ impl Fixture {
         .unwrap();
         let scope = InstallScope::user(&root).unwrap();
         Self {
-            _temporary: temporary,
+            temporary,
             root,
             catalog: Catalog {
                 index,
@@ -73,7 +76,7 @@ impl Fixture {
     }
 
     pub(super) fn publish(&self, name: &str, version: &str, manifest: Manifest) -> Package {
-        self.publish_with(name, version, manifest, json!([]))
+        self.publish_with(name, version, manifest, &json!([]))
     }
 
     pub(super) fn publish_with(
@@ -81,7 +84,7 @@ impl Fixture {
         name: &str,
         version: &str,
         manifest: Manifest,
-        dependencies: Value,
+        dependencies: &Value,
     ) -> Package {
         let location = format!("{name}-{version}.tar");
         let path = self.catalog.index.with_file_name(&location);
@@ -122,8 +125,26 @@ impl Fixture {
         self.catalog.lock_with_edges(packages, edges)
     }
 
+    /// The sole enrolled scope's lifecycle state directory.
+    pub(super) fn scope_directory(&self) -> PathBuf {
+        only_child(&self.root.join("module-lifecycle/v1/scopes"))
+    }
+
+    /// The manifest inside the sole promoted content object.
+    pub(super) fn installed_manifest(&self) -> PathBuf {
+        only_child(&self.root.join("module-lifecycle/v1/content")).join("manifest.json")
+    }
+
+    /// Rewrites the published index without touching any package bytes.
+    pub(super) fn edit_index(&self, edit: impl FnOnce(&mut Value)) {
+        let path = &self.catalog.index;
+        let mut index: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        edit(&mut index);
+        fs::write(path, index.to_string()).unwrap();
+    }
+
     pub(super) fn link_dir(&self, name: &str) -> PathBuf {
-        let dir = self._temporary.path().join(name);
+        let dir = self.temporary.path().join(name);
         fs::create_dir(&dir).unwrap();
         fs::write(
             dir.join("manifest.json"),
@@ -138,7 +159,7 @@ impl Fixture {
 #[derive(Clone)]
 pub(super) struct Catalog {
     pub(super) index: PathBuf,
-    source: CatalogSource,
+    pub(super) source: CatalogSource,
     pub(super) scope: InstallScope,
 }
 
@@ -427,6 +448,46 @@ pub(super) fn add(
     let plan = installer.plan(lock, activate, None)?;
     let approval = plan.authorize(|_| true)?;
     installer.install(&plan, &approval, None, ArtifactAccess::Offline, control)
+}
+
+/// Runs one test of this binary in a new process against an existing state root.
+pub(super) fn run_child(test: &str, root: &Path) {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads=1"])
+        .env(CHILD_ROOT, root)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+}
+
+/// Reopens the state root selected by [`run_child`], or does nothing in an ordinary run.
+pub(super) fn in_child(run: impl FnOnce(&Path, &Installer<'_, FixtureAdmission>)) {
+    let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let artifacts = LocalArtifacts::new(&[]);
+    let trust = Trust::default();
+    let admission = FixtureAdmission::default();
+    let reservations = BTreeSet::new();
+    let installer = Installer::new(
+        InstallScope::user(&root).unwrap(),
+        &artifacts,
+        &trust,
+        Some(&admission),
+        &reservations,
+        ArtifactLimits::default(),
+    )
+    .unwrap();
+    run(&root, &installer);
+}
+
+fn only_child(directory: &Path) -> PathBuf {
+    let mut entries = fs::read_dir(directory).unwrap();
+    let path = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none(), "{}", directory.display());
+    path
 }
 
 fn sha(bytes: &[u8]) -> ArtifactDigest {

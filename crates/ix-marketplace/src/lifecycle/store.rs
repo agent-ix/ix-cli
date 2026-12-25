@@ -413,14 +413,13 @@ impl Store {
         let _gate = self.publication_guard()?;
         let id = self.authoritative()?.ok_or_else(invalid)?;
         let intent: Option<Intent> = read(&self.marker())?;
-        if let Some(intent) = &intent {
-            if intent.version != FORMAT
+        if let Some(intent) = &intent
+            && (intent.version != FORMAT
                 || intent.scope != ScopeRecord::from(&self.scope)
                 || intent.predecessor >= intent.successor
-                || (id != intent.predecessor && id != intent.successor)
-            {
-                return Err(invalid());
-            }
+                || (id != intent.predecessor && id != intent.successor))
+        {
+            return Err(invalid());
         }
         validate(&self.generation(id)?)?;
         let committed = intent
@@ -676,7 +675,6 @@ fn uncertain() -> LifecycleError {
 fn ensure_dir(directory: &Path) -> Result<()> {
     match directory.symlink_metadata() {
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(storage()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let parent = directory.parent().ok_or_else(storage)?;
             ensure_dir(parent)?;
@@ -692,7 +690,7 @@ fn ensure_dir(directory: &Path) -> Result<()> {
                 Err(_) => Err(storage()),
             }
         }
-        Err(_) => Err(storage()),
+        Ok(_) | Err(_) => Err(storage()),
     }
 }
 

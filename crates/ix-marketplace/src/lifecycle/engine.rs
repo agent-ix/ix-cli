@@ -345,6 +345,10 @@ impl<'a, A: Admission> Installer<'a, A> {
         "FR-062-AC-4",
         "FR-115-AC-3"
     )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "installation consumes the captured stage and releases its ownership"
+    )]
     pub fn install(
         &self,
         plan: &InstallPlan,
@@ -443,13 +447,13 @@ impl<'a, A: Admission> Installer<'a, A> {
         validate_snapshot(&snapshot, self.store.scope())?;
         if self.admission.is_some() {
             for receipt in &snapshot.receipts {
-                self.stored_manifest(receipt)?;
+                Self::stored_manifest(receipt)?;
             }
         }
         Ok(snapshot)
     }
 
-    fn stored_manifest(&self, receipt: &Receipt) -> Result<A::Manifest> {
+    fn stored_manifest(receipt: &Receipt) -> Result<A::Manifest> {
         serde_json::from_str(receipt.manifest.get()).map_err(|_| invalid())
     }
 
@@ -529,21 +533,20 @@ impl<'a, A: Admission> Installer<'a, A> {
             };
             let request = self.request(node.identity(), origin);
             self.authority.read()?.authorization(request)?;
-            let stage = match link {
-                Some(link) => Sealed::Link(&link.stage),
-                None => {
-                    let release = self.artifacts.release(request, access)?;
-                    validate_release(&plan.lock, node, &release)?;
-                    if let Some(retained) = self.retained_candidate(request)? {
-                        retained
-                    } else {
-                        Sealed::Package(Stage::package(
-                            &self.store.stage_directory()?,
-                            self.artifacts.open(request, access)?,
-                            &node.identity().digest,
-                            self.limits,
-                        )?)
-                    }
+            let stage = if let Some(link) = link {
+                Sealed::Link(&link.stage)
+            } else {
+                let release = self.artifacts.release(request, access)?;
+                validate_release(&plan.lock, node, &release)?;
+                if let Some(retained) = self.retained_candidate(request)? {
+                    retained
+                } else {
+                    Sealed::Package(Stage::package(
+                        &self.store.stage_directory()?,
+                        self.artifacts.open(request, access)?,
+                        &node.identity().digest,
+                        self.limits,
+                    )?)
                 }
             };
             control
@@ -618,6 +621,12 @@ impl<'a, A: Admission> Installer<'a, A> {
                     .map(|module| selected.get(module).map(|id| (module.clone(), *id)))
                     .collect::<Option<Vec<_>>>()
                 {
+                    if let Some(stage) = item.stage.private_stage() {
+                        self.store.promote(stage, self.limits, control)?;
+                    } else {
+                        self.store.verify(item.stage.seal(), self.limits)?;
+                        self.store.confirm_content(item.stage.seal(), control)?;
+                    }
                     let id = self.select_receipt(
                         snapshot,
                         predecessor,
@@ -625,7 +634,6 @@ impl<'a, A: Admission> Installer<'a, A> {
                         dependencies,
                         &lock,
                         trust,
-                        control,
                     )?;
                     selected.insert(item.node.identity().module.clone(), id);
                 } else {
@@ -665,14 +673,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         dependencies: Vec<(ModuleId, ReceiptId)>,
         lock: &RawValue,
         trust: &dyn AuthorityRead,
-        control: &dyn LifecycleControl,
     ) -> Result<ReceiptId> {
-        if let Some(stage) = item.stage.private_stage() {
-            self.store.promote(stage, self.limits, control)?;
-        } else {
-            self.store.verify(item.stage.seal(), self.limits)?;
-            self.store.confirm_content(item.stage.seal(), control)?;
-        }
         if let Some(receipt) = snapshot.receipts.iter().find(|receipt| {
             receipt.artifact == *item.node.identity()
                 && receipt.origin == *item.origin
@@ -851,7 +852,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 .iter()
                 .find(|node| node.identity() == &receipt.artifact)
                 .ok_or_else(invalid)?;
-            if admitted.manifest != self.stored_manifest(receipt)?
+            if admitted.manifest != Self::stored_manifest(receipt)?
                 || !canonicalize_contributions(&mut admitted.contributions)
                 || admitted.contributions != node.contributions()
             {
@@ -985,7 +986,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             let ineligible = activation.and_then(|activation| {
                 authority
                     .as_ref()
-                    .map_err(|error| error.code())
+                    .map_err(LifecycleError::code)
                     .and_then(|authority| {
                         self.check_activation(&snapshot, activation, authority.as_ref())
                             .map_err(|error| error.code())
