@@ -14,6 +14,7 @@ clap_complete = "4.6.12"
 ix-cli-kit.workspace = true
 ix-config = { path = "../ix-config" }
 ix-marketplace = { path = "../ix-marketplace" }
+ix-module.workspace = true
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 ix-ui = { path = "../ix-ui" }
 serde = { version = "1.0.228", features = ["derive"] }
@@ -24,11 +25,13 @@ thiserror = "2.0.20"
 ix-cli-kit.workspace = true
 
 [dev-dependencies]
+semver = "1.0.28"
 serde_json = "1.0.151"
 tempfile = "3.27.0"
 
 [target.'cfg(unix)'.dev-dependencies]
-nix = { version = "0.31", default-features = false, features = ["poll", "term"] }
+nix = { version = "0.31", default-features = false, features = ["poll", "signal", "term"] }
+signal-hook = { version = "0.3.18", default-features = false }
 
 [lints]
 workspace = true
