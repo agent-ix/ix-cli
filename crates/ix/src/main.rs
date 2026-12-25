@@ -246,6 +246,13 @@ mod tests {
                 );
                 assert!(!baseline.is_empty());
                 assert_eq!(baseline, present);
+                assert_eq!(
+                    crate::help::requested(&args, terminal.stdout)
+                        .ok()
+                        .as_deref()
+                        .map(str::as_bytes),
+                    Some(baseline.as_slice()),
+                );
                 assert!(stderr.is_empty());
                 assert_eq!(absent.calls.get(), 0);
                 assert_eq!(invalid.calls.get(), 0);

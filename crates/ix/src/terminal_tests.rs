@@ -16,8 +16,8 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_trace_rs::trace;
 use ix_ui::{
-    Completion, FrameStatus, PhaseRow, PhaseSnapshot, PhaseState, Prompt, PromptAnswer, PromptKind,
-    Record,
+    Completion, FrameStatus, ListingRow, PhaseRow, PhaseSnapshot, PhaseState, ProgressLog, Prompt,
+    PromptAnswer, PromptKind, Record, Renderer,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{Winsize, openpty};
@@ -33,7 +33,8 @@ const FIXTURE: &str = "terminal::tests::mixed_terminal_restores_progress_and_pro
 #[trace("FR-048-AC-10", "FR-048-AC-11", "FR-048-AC-12", "FR-051-AC-4")]
 fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
     if let Ok(mode) = env::var(DRIVER) {
-        return prompt_driver(&mode);
+        prompt_driver(&mode);
+        return Ok(());
     }
     for (mode, input, ending) in [
         ("submit", "private-fixture\r", "? Password ••••••••"),
@@ -120,10 +121,55 @@ fn redirected_diagnostics_emit_only_plain_phase_transitions() -> io::Result<()> 
         output.stderr,
         b"[T+0.0s] auth: initial phase running\n[T+0.1s] auth: latest phase running\nwarning: Fixture complete.\n"
     );
+    let mut standalone = Vec::new();
+    let mut transitions = ProgressLog::default();
+    for (phase, elapsed) in [
+        ("initial phase", Duration::ZERO),
+        ("latest phase", Duration::from_millis(80)),
+    ] {
+        transitions.transition(&mut standalone, "auth", phase, PhaseState::Running, elapsed)?;
+    }
+    standalone.extend(
+        super::Terminal::piped()
+            .stdout
+            .diagnostic(Record::warning("fixture", "Fixture complete."))
+            .bytes(),
+    );
+    assert_eq!(output.stderr, standalone);
     Ok(())
 }
 
-fn prompt_driver(mode: &str) -> io::Result<()> {
+#[test]
+#[trace("FR-048-AC-1", "FR-048-AC-9")]
+fn native_handler_fixture_and_standalone_listing_agree() {
+    let args = ["ix", "elements", "tap", "list"].map(OsString::from);
+    let terminal = super::Terminal::piped();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let result = crate::execute(
+        &args,
+        &ProgressFixture("listing"),
+        &mut stdout,
+        &mut stderr,
+        &terminal,
+    );
+    assert_eq!(result, ExitCode::SUCCESS);
+    assert_eq!(stdout, tap_fixture(terminal.stdout).as_bytes());
+    assert!(stdout.ends_with("✧ 1 tap configured.\n".as_bytes()));
+    assert!(stderr.is_empty());
+}
+
+fn tap_fixture(renderer: Renderer) -> String {
+    renderer.listing(
+        "ix elements tap list",
+        FrameStatus::Passed,
+        &[],
+        &[ListingRow::Item("github.com/agent-ix", Some("(root)"))],
+        Some(Completion::Success("1 tap configured.")),
+    )
+}
+
+fn prompt_driver(mode: &str) {
     let stdout = io::stdout();
     let stderr = io::stderr();
     let terminal = super::Terminal::process(&stdout, &stderr);
@@ -159,7 +205,6 @@ fn prompt_driver(mode: &str) -> io::Result<()> {
         _ => ExitCode::SUCCESS,
     };
     assert_eq!(exit, expected);
-    Ok(())
 }
 
 struct ProgressFixture<'a>(&'a str);
@@ -176,6 +221,12 @@ impl Providers for ProgressFixture<'_> {
         output: &mut InvocationOutput<'_, '_, impl io::Write, impl io::Write>,
     ) -> Result<ExitCode, HostError> {
         let mode = self.0;
+        if mode == "listing" {
+            return crate::dispatch::write_output(
+                output.stdout,
+                tap_fixture(output.renderer).as_bytes(),
+            );
+        }
         let prompt = Prompt {
             message: "Password",
             hint: None,

@@ -277,8 +277,7 @@ fn standalone_update_reports_its_channel_and_rejects_an_npm_registry() {
 #[cfg(unix)]
 #[trace("FR-048-AC-5", "FR-048-AC-12", "FR-051-AC-4")]
 #[test]
-fn renderer_uses_the_actual_stdout_and_stderr_terminals() -> Result<(), Box<dyn std::error::Error>>
-{
+fn help_uses_the_actual_stdout_terminal_width() -> std::io::Result<()> {
     let (help, terminal) = run_in_terminal(&["--help"], false, 40)?;
     assert!(help.status.success());
     assert!(terminal.is_empty());
@@ -376,7 +375,14 @@ fn renderer_uses_the_actual_stdout_and_stderr_terminals() -> Result<(), Box<dyn 
     ] {
         assert!(help.contains(flag), "{flag} missing from {help}");
     }
+    Ok(())
+}
 
+#[cfg(unix)]
+#[trace("FR-048-AC-7", "FR-048-AC-12", "FR-051-AC-4")]
+#[test]
+fn mixed_terminals_preserve_result_and_diagnostic_modes() -> Result<(), Box<dyn std::error::Error>>
+{
     let (unknown, terminal) = run_in_terminal(&["local", "cluster", "up"], false, 80)?;
     assert_eq!(
         unknown.status.code(),
