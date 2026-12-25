@@ -17,8 +17,9 @@ pub(super) const OPERATOR: &str = "system:serviceaccount:system:ix-cli-admin";
 const REPLY_LIMIT: u64 = 1024 * 1024;
 
 /// Non-resource paths that Kubernetes lets every authenticated `ServiceAccount` read.
-const DISCOVERY: [&str; 13] = [
+const DISCOVERY: [&str; 15] = [
     "/.well-known/openid-configuration",
+    "/.well-known/openid-configuration/",
     "/api",
     "/api/*",
     "/apis",
@@ -28,6 +29,7 @@ const DISCOVERY: [&str; 13] = [
     "/openapi",
     "/openapi/*",
     "/openid/v1/jwks",
+    "/openid/v1/jwks/",
     "/readyz",
     "/version",
     "/version/",

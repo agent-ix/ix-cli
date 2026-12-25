@@ -279,6 +279,37 @@ fn an_installed_chart_needs_one_verified_package() -> TestResult {
 }
 
 #[test]
+#[trace("FR-183-AC-4")]
+fn a_source_build_with_the_published_version_keeps_its_route() -> TestResult {
+    let site = Site::new()?;
+    let cluster = &site.world.cluster;
+    cluster.install("apps", "docs", Release::service());
+    Published::new("ix-app", "1.2.3", "service", None)?.save(&site.store())?;
+    site.approve(&[DOCS])?;
+    let refused = |result: Option<ErrorCode>| {
+        assert_eq!(result, Some(ErrorCode::Unadmitted));
+        assert_eq!(cluster.write_lines(), [] as [String; 0]);
+    };
+
+    cluster.built_from_source.set(true);
+    refused(code(
+        &site.run(|tunnel, _| tunnel.expose(&selector("docs"), None))?,
+    ));
+    assert_eq!(site.host("docs"), ["docs.dev.ix"]);
+
+    cluster.built_from_source.set(false);
+    site.run(|tunnel, _| tunnel.expose(&selector("docs"), None))??;
+    let exposed = site.host("docs");
+    cluster.reset_calls();
+    cluster.built_from_source.set(true);
+    refused(code(
+        &site.run(|tunnel, _| tunnel.unexpose(&selector("docs")))?,
+    ));
+    assert_eq!(site.host("docs"), exposed);
+    Ok(())
+}
+
+#[test]
 #[trace("FR-183-AC-5", "FR-123-AC-7")]
 fn an_approved_site_starts_exposes_and_withdraws() -> TestResult {
     let site = Site::new()?;

@@ -596,6 +596,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 "Another Helm operation on this release has not finished.",
             ));
         }
+        self.provider.prove_origin(release, &chart.path)?;
         Ok(chart)
     }
 
