@@ -55,7 +55,8 @@ fn lock(directory: &Path) -> io::Result<File> {
         .truncate(false)
         .write(true)
         .open(directory.join("owner.lock"))?;
-    file.try_lock()?;
+    file.try_lock()
+        .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
     Ok(file)
 }
 

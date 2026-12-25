@@ -35,19 +35,21 @@ impl HostPorts {
     pub fn resolve(http: Option<&str>, https: Option<&str>) -> Result<Self, Error> {
         // Each listener stays open until both ports are chosen, so `auto` cannot repeat one.
         let mut held = Vec::new();
-        let mut select = |text: Option<&str>, default: u16| match text {
-            None => Ok(default),
-            Some("auto") => {
-                let listener =
-                    TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| refused())?;
-                let port = listener.local_addr().map_err(|_| refused())?.port();
-                held.push(listener);
-                Ok(port)
+        let mut select = |text: Option<&str>, default: u16| -> Result<u16, Error> {
+            match text {
+                None => Ok(default),
+                Some("auto") => {
+                    let listener =
+                        TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| refused())?;
+                    let port = listener.local_addr().map_err(|_| refused())?.port();
+                    held.push(listener);
+                    Ok(port)
+                }
+                Some(text) => text
+                    .parse::<NonZeroU16>()
+                    .map(NonZeroU16::get)
+                    .map_err(|_| refused()),
             }
-            Some(text) => text
-                .parse::<NonZeroU16>()
-                .map(NonZeroU16::get)
-                .map_err(|_| refused()),
         };
         let http = select(http, 80)?;
         let https = select(https, 443)?;
