@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Restore the supported previous binary over an installed candidate (FR-182).
+//! Restore the supported previous binary over an installed candidate (FR-192).
 
 use std::fs::{self, Permissions};
 use std::io::Write as _;
@@ -22,7 +22,7 @@ pub(crate) struct Request<'a> {
 /// Replace the candidate only after the previous binary has read the current state.
 ///
 /// `environment` prepares each probe; the operator command passes its own environment.
-#[implements("FR-182-AC-1", "FR-182-AC-2", "FR-182-AC-3", "FR-057-AC-2")]
+#[implements("FR-192-AC-1", "FR-192-AC-2", "FR-192-AC-3", "FR-057-AC-2")]
 pub(crate) fn restore(
     record: &Record,
     request: &Request<'_>,

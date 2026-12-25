@@ -46,4 +46,4 @@ A single candidate artifact per platform underlies both packaging formats. Updat
 
 ## Candidate Tool
 
-[Candidate packaging](../functional/host/FR-180-package-native-candidate.md), [verification](../functional/host/FR-181-verify-staged-candidate.md) and [rollback](../functional/host/FR-182-restore-supported-previous-binary.md) cover steps 2 and 4 for one target per run. The [release candidate procedure](../../docs/release-candidate.md) runs them.
+[Candidate packaging](../functional/host/FR-190-package-native-candidate.md), [verification](../functional/host/FR-191-verify-staged-candidate.md) and [rollback](../functional/host/FR-192-restore-supported-previous-binary.md) cover steps 2 and 4 for one target per run. The [release candidate procedure](../../docs/release-candidate.md) runs them.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Package one built binary as a native archive and an npm candidate (FR-180).
+//! Package one built binary as a native archive and an npm candidate (FR-190).
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, Permissions};
@@ -33,7 +33,7 @@ pub(crate) struct Request {
     pub(crate) source_availability: Option<String>,
 }
 
-#[implements("FR-180-AC-4")]
+#[implements("FR-190-AC-4")]
 pub(crate) fn pack(request: &Request) -> Result<(), Refusal> {
     if request.out.symlink_metadata().is_ok() {
         return Err(Refusal::StagingExists(request.out.display().to_string()));
@@ -47,7 +47,7 @@ pub(crate) fn pack(request: &Request) -> Result<(), Refusal> {
     result
 }
 
-#[implements("FR-180-AC-1", "FR-180-AC-2", "FR-180-AC-3")]
+#[implements("FR-190-AC-1", "FR-190-AC-2", "FR-190-AC-3")]
 fn stage(request: &Request) -> Result<(), Refusal> {
     let out = request
         .out

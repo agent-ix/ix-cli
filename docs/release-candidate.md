@@ -5,9 +5,9 @@ as a private npm package, with a record of its inputs. The procedure publishes,
 tags, signs and uploads nothing. The TypeScript `ix`, public channels and other
 tools' installs stay as they are.
 
-Requirements: [packaging](../spec/functional/host/FR-180-package-native-candidate.md),
-[verification](../spec/functional/host/FR-181-verify-staged-candidate.md) and
-[rollback](../spec/functional/host/FR-182-restore-supported-previous-binary.md).
+Requirements: [packaging](../spec/functional/host/FR-190-package-native-candidate.md),
+[verification](../spec/functional/host/FR-191-verify-staged-candidate.md) and
+[rollback](../spec/functional/host/FR-192-restore-supported-previous-binary.md).
 
 ## Before you start
 

@@ -1,5 +1,5 @@
 ---
-id: FR-182
+id: FR-192
 title: "Restore the supported previous binary over a candidate"
 type: FR
 relationships:
@@ -26,9 +26,9 @@ When the operator rolls back an installed candidate, the candidate tool shall re
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-182-AC-1 | A supported previous binary that reads the state replaces the candidate, and the installed bytes are the previous binary's. | Test |
-| FR-182-AC-2 | State that the previous binary cannot read refuses the rollback with the failing command, and the candidate and state are byte-for-byte unchanged. | Test |
-| FR-182-AC-3 | An installed file that is not the candidate and any other previous binary are each refused without a write. | Test |
+| FR-192-AC-1 | A supported previous binary that reads the state replaces the candidate, and the installed bytes are the previous binary's. | Test |
+| FR-192-AC-2 | State that the previous binary cannot read refuses the rollback with the failing command, and the candidate and state are byte-for-byte unchanged. | Test |
+| FR-192-AC-3 | An installed file that is not the candidate and any other previous binary are each refused without a write. | Test |
 
 ## Dependencies
 

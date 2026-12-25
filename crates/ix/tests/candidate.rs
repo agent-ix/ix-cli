@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! The release candidate tool against the built host (FR-180 through FR-182).
+//! The release candidate tool against the built host (FR-190 through FR-192).
 //!
 //! `cargo test -p ix` builds the tool and the module executables as examples. The tests
 //! need Linux, `git`, `npm` and `strip`. A test build can come from a modified tree, so
@@ -164,7 +164,7 @@ fn entry(archive: &Path, name: &str) -> Vec<u8> {
     bytes
 }
 
-#[trace("FR-180-AC-1", "FR-180-AC-2", "FR-180-AC-3")]
+#[trace("FR-190-AC-1", "FR-190-AC-2", "FR-190-AC-3")]
 #[test]
 fn one_binary_is_packed_into_both_candidates() {
     let fixture = Fixture::new();
@@ -223,7 +223,7 @@ fn one_binary_is_packed_into_both_candidates() {
     assert!(text(&package, "/name").starts_with("@agent-ix/ix-native-linux-"));
 }
 
-#[trace("FR-180-AC-4")]
+#[trace("FR-190-AC-4")]
 #[test]
 fn packing_refuses_unprovable_inputs_and_an_existing_directory() {
     let fixture = Fixture::new();
@@ -246,10 +246,10 @@ fn packing_refuses_unprovable_inputs_and_an_existing_directory() {
 }
 
 #[trace(
-    "FR-181-AC-1",
-    "FR-181-AC-2",
-    "FR-181-AC-3",
-    "FR-182-AC-1",
+    "FR-191-AC-1",
+    "FR-191-AC-2",
+    "FR-191-AC-3",
+    "FR-192-AC-1",
     "FR-057-AC-2"
 )]
 #[test]
@@ -275,7 +275,7 @@ fn a_staged_candidate_installs_activates_and_rolls_back() {
     );
 }
 
-#[trace("FR-181-AC-4")]
+#[trace("FR-191-AC-4")]
 #[test]
 fn a_changed_artifact_is_refused_without_a_report() {
     let fixture = Fixture::new();
@@ -289,7 +289,7 @@ fn a_changed_artifact_is_refused_without_a_report() {
     assert!(!fixture.path("out/verification.json").exists());
 }
 
-#[trace("FR-182-AC-1", "FR-182-AC-2", "FR-182-AC-3")]
+#[trace("FR-192-AC-1", "FR-192-AC-2", "FR-192-AC-3")]
 #[test]
 fn rollback_replaces_only_the_candidate_and_only_with_readable_state() {
     let fixture = Fixture::new();

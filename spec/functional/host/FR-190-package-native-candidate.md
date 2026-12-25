@@ -1,5 +1,5 @@
 ---
-id: FR-180
+id: FR-190
 title: "Package one binary as a native archive and an npm candidate"
 type: FR
 relationships:
@@ -27,10 +27,10 @@ When the release owner packs a built `ix` binary, the candidate tool shall write
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-180-AC-1 | The binaries in the archive and the npm package are byte-for-byte the packed binary, and every recorded digest matches its file. | Test |
-| FR-180-AC-2 | The record names the license, the binary's revision, the lock digest and Git dependencies at that revision, the previous version and revision, `private-staging` and the given or empty source-availability decision. | Test |
-| FR-180-AC-3 | The npm package is private, is restricted to the target, has no script and is not the legacy npm package name. | Test |
-| FR-180-AC-4 | A candidate binary that is not clean, an unknown revision, a previous build of the candidate's revision and an existing staging directory are each refused and leave no candidate record. | Test |
+| FR-190-AC-1 | The binaries in the archive and the npm package are byte-for-byte the packed binary, and every recorded digest matches its file. | Test |
+| FR-190-AC-2 | The record names the license, the binary's revision, the lock digest and Git dependencies at that revision, the previous version and revision, `private-staging` and the given or empty source-availability decision. | Test |
+| FR-190-AC-3 | The npm package is private, is restricted to the target, has no script and is not the legacy npm package name. | Test |
+| FR-190-AC-4 | A candidate binary that is not clean, an unknown revision, a previous build of the candidate's revision and an existing staging directory are each refused and leave no candidate record. | Test |
 
 ## Dependencies
 

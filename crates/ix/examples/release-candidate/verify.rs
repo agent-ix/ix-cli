@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Install a staged candidate into disposable prefixes and check it (FR-181).
+//! Install a staged candidate into disposable prefixes and check it (FR-191).
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -139,7 +139,7 @@ impl Sandbox {
     }
 }
 
-#[implements("FR-181-AC-4")]
+#[implements("FR-191-AC-4")]
 pub(crate) fn verify(request: &Request) -> Result<(), Refusal> {
     let report = request.candidate.join(REPORT);
     if report.exists() {
@@ -257,7 +257,7 @@ fn optional_roots(
     Ok(roots)
 }
 
-#[implements("FR-181-AC-1", "FR-057-AC-2")]
+#[implements("FR-191-AC-1", "FR-057-AC-2")]
 fn check_clean_install(
     sandbox: &Sandbox,
     record: &Record,
@@ -297,7 +297,7 @@ fn check_clean_install(
 }
 
 /// Package both optional modules from the given executables and install them.
-#[implements("FR-181-AC-2")]
+#[implements("FR-191-AC-2")]
 fn activate(sandbox: &Sandbox, request: &Request, ix: &Path) -> Result<(), Refusal> {
     let catalog = sandbox.directory("catalog")?;
     // The flow module's package check looks for the program that it adapts.
@@ -357,7 +357,7 @@ fn views(sandbox: &Sandbox, binary: &Path) -> Result<Vec<(i32, Vec<u8>)>, Refusa
     .collect()
 }
 
-#[implements("FR-181-AC-3", "FR-057-AC-2")]
+#[implements("FR-191-AC-3", "FR-057-AC-2")]
 fn check_rollback(
     sandbox: &Sandbox,
     request: &Request,

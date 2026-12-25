@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Pack, verify and roll back a private native release candidate (FR-180 through FR-182).
+//! Pack, verify and roll back a private native release candidate (FR-190 through FR-192).
 //!
 //! This is an example target so that `ix` stays the only executable a Cargo install can
 //! select (FR-140-AC-6). It publishes, tags, signs and uploads nothing.
