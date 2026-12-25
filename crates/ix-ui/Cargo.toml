@@ -9,7 +9,7 @@ description = "Reusable IX terminal reports, prompts, and progress rendering"
 publish = false
 
 [dependencies]
-crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "use-dev-tty", "windows"] }
 ix-cli-kit.workspace = true
 ix-trace-rs = { version = "0.1.2", git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2" }
 textwrap = "0.16"

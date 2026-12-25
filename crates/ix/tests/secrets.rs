@@ -505,11 +505,14 @@ fn prompt(command: &mut Command, input: Option<&[u8]>) -> io::Result<Capture> {
     while !String::from_utf8_lossy(&transcript).contains(PROMPT) {
         read_available(&mut master, &mut transcript, deadline)?;
     }
-    if let Some(input) = input {
-        input_handle
-            .as_mut()
-            .ok_or_else(|| io::Error::other("no input PTY"))?
-            .write_all(input)?;
+    input_handle
+        .as_mut()
+        .ok_or_else(|| io::Error::other("no input PTY"))?
+        .write_all(input.unwrap_or(b"x"))?;
+    if input.is_none() {
+        while !String::from_utf8_lossy(&transcript).contains('•') {
+            read_available(&mut master, &mut transcript, deadline)?;
+        }
     }
     drop(input_handle);
     let status = loop {
