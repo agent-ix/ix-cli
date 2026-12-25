@@ -58,6 +58,7 @@ fn source(root: &Path, items: &[&str], namespace: Option<Namespace>) -> Result<P
             profile: "demo",
             image_tag: "sample,v=evil",
             settings: &BTreeMap::new(),
+            auth_audience: None,
             refresh: false,
             offline: true,
         },
@@ -305,7 +306,9 @@ fn one_verified_umbrella_release_retains_namespace_split() -> Test {
         namespace: Some(Namespace::try_new("preview")?),
         image_tag: Some("latest"),
         settings: &settings,
-        children: None,
+        auth_audience: None,
+        excluded_children: &BTreeSet::new(),
+        advertised_versions: &BTreeMap::new(),
     };
     let package = || ImagePackage {
         chart: &chart,
@@ -320,8 +323,9 @@ fn one_verified_umbrella_release_retains_namespace_split() -> Test {
     assert_eq!(
         plan.preview(None)?
             .first()
-            .map(|row| row.children.as_slice()),
-        Some(&["worker".to_owned()][..])
+            .and_then(|row| row.children.first())
+            .map(|child| child.name.as_str()),
+        Some("worker")
     );
     assert!(
         Helm::new(&RenderFixture::new(RELEASE))
@@ -627,5 +631,54 @@ fn partial_node_load_recovers_only_missing_exact_image_and_stops_on_unknown() ->
         [NodeLoad::Indeterminate, NodeLoad::Missing]
     );
     assert_eq!(runtime.writes, ["second"]);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-105-AC-2", "FR-111-AC-1", "FR-113-AC-1", "FR-113-AC-2")]
+fn source_secret_references_order_release_actions_and_block_dependents() -> Test {
+    let root = TempDir::new()?;
+    project(root.path(), "consumer")?;
+    project(root.path(), "producer")?;
+    project(root.path(), "independent")?;
+    write(
+        &root.path().join("dev/producer/helm/ix-local.secrets.yaml"),
+        "secrets:\n  - name: supplied\n    namespace: apps\n    keys:\n      - secretKey: value\n        generate: uuidV4\n",
+    )?;
+    write(
+        &root.path().join("dev/consumer/helm/ix-local.secrets.yaml"),
+        "secrets:\n  - name: demanded\n    keys:\n      - secretKey: use\n        valueFrom:\n          secretKeyRef:\n            namespace: preview\n            name: supplied\n            key: value\n",
+    )?;
+    let plan = source(
+        root.path(),
+        &["consumer", "producer", "independent"],
+        Some(Namespace::try_new("preview")?),
+    )?;
+    assert_eq!(
+        plan.releases()
+            .iter()
+            .map(|release| release.key().name().as_str())
+            .collect::<Vec<_>>(),
+        ["producer", "consumer", "independent"],
+    );
+    assert!(
+        plan.secret_destinations(&BTreeSet::new())?
+            .iter()
+            .all(|secret| secret.key.namespace().as_str() == "preview")
+    );
+    let mut provider = ApplyFixture {
+        preflight_ok: true,
+        fail: Some("producer".to_owned()),
+        ..ApplyFixture::default()
+    };
+    let report = plan.apply(&mut provider, true)?;
+    assert_eq!(provider.commands, ["producer", "independent"]);
+    assert_eq!(
+        report
+            .iter()
+            .map(|outcome| outcome.outcome)
+            .collect::<Vec<_>>(),
+        [Outcome::Failed, Outcome::Blocked, Outcome::Converged]
+    );
     Ok(())
 }

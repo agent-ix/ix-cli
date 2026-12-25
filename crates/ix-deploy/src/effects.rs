@@ -246,7 +246,7 @@ pub fn admit_effects(effects: Vec<Effect>) -> Result<EffectSet, DeployError> {
 }
 
 /// One managed Secret declaration. References carry identities only.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SecretDestination {
     /// Exact Secret object.
     pub key: ObjectKey,

@@ -49,6 +49,8 @@ pub struct SourceOptions<'a> {
     pub image_tag: &'a str,
     /// Additional host-computed Helm string settings.
     pub settings: &'a BTreeMap<String, String>,
+    /// Canonical JSON allowlist applied only to auth-service.
+    pub auth_audience: Option<&'a str>,
     /// Force chart dependency resolution.
     pub refresh: bool,
     /// Refuse a dependency resolution requiring a remote provider.
@@ -156,7 +158,12 @@ fn prepare(
     options: &SourceOptions<'_>,
 ) -> Result<Option<DesiredRelease>, DeployError> {
     let standalone = checked(root, Path::new(name.as_str()))?;
-    let (chart, checkout) = if standalone.is_dir() {
+    let (chart, checkout) = if standalone.exists() {
+        if !standalone.is_dir() {
+            return Err(invalid(
+                "The selected standalone checkout is not a directory.",
+            ));
+        }
         (checked(&standalone, Path::new("helm"))?, standalone)
     } else if let Some(parent) = parent {
         let chart = checked(parent, &Path::new("helm").join(name.as_str()))?;
@@ -227,7 +234,21 @@ fn prepare(
     chart_identity.copy_from_slice(snapshot.digest.finish().as_ref());
     let mut settings = options.settings.clone();
     settings.insert("global.imageTag".to_owned(), options.image_tag.to_owned());
+    if name.as_str() == "auth-service" {
+        crate::values::auth_service(&mut settings, "", options.auth_audience);
+    }
     let key = ReleaseKey::new(name.clone(), namespace.clone());
+    let packaged_contract = staged.join("ix-local.secrets.yaml");
+    let contract = if packaged_contract.is_file() {
+        packaged_contract
+    } else {
+        checked(&checkout, Path::new("ix-local.secrets.yaml"))?
+    };
+    let secrets = if contract.is_file() {
+        crate::credentials::parse(&read_bounded(&contract)?, &key, &namespace)?
+    } else {
+        Vec::new()
+    };
     Ok(Some(DesiredRelease {
         key,
         chart: staged,
@@ -243,6 +264,8 @@ fn prepare(
         workload_namespace: namespace,
         child_rows: Vec::new(),
         chart_identity,
+        secrets,
+        pull_secret: false,
     }))
 }
 
@@ -273,6 +296,11 @@ fn effective_namespace(
 fn needs_dependencies(chart: &Path, metadata: &ChartMetadata) -> Result<bool, DeployError> {
     for dep in &metadata.dependencies {
         ReleaseName::try_new(&dep.name)?;
+        let charts = checked(chart, Path::new("charts"))?;
+        let directory = checked(&charts, Path::new(&dep.name))?;
+        if directory.is_dir() {
+            continue;
+        }
         if dep.version.is_empty()
             || !dep
                 .version
@@ -281,13 +309,11 @@ fn needs_dependencies(chart: &Path, metadata: &ChartMetadata) -> Result<bool, De
         {
             return Ok(true);
         }
-        let charts = checked(chart, Path::new("charts"))?;
-        let directory = checked(&charts, Path::new(&dep.name))?;
         let package = checked(
             &charts,
             Path::new(&format!("{}-{}.tgz", dep.name, dep.version)),
         )?;
-        if !(directory.is_dir() || package.is_file()) {
+        if !package.is_file() {
             return Ok(true);
         }
     }

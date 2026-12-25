@@ -10,14 +10,14 @@ use std::path::{Component, Path, PathBuf};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use flate2::read::GzDecoder;
-use ix_discovery::{Chart, DeployableRole, Namespace};
+use ix_discovery::{Chart, ChartTag, DeployableRole, Namespace};
 use ix_marketplace::ArtifactDigest;
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use crate::error::{conflict, invalid, unavailable};
 use crate::values::{MAX_INPUT, read_bounded};
-use crate::{DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, Values};
+use crate::{ChildPreview, DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, Values};
 
 const CHART_LAYER: &str = "application/vnd.cncf.helm.chart.content.v1.tar+gzip";
 const MAX_ENTRIES: usize = 2048;
@@ -43,8 +43,12 @@ pub struct ImageOptions<'a> {
     pub image_tag: Option<&'a str>,
     /// Additional IX-computed Helm values.
     pub settings: &'a BTreeMap<String, String>,
-    /// Child rows to include, or all chart-declared children when absent.
-    pub children: Option<&'a BTreeSet<ReleaseName>>,
+    /// Canonical JSON allowlist applied only to auth-service.
+    pub auth_audience: Option<&'a str>,
+    /// Known child rows excluded by explicit filters.
+    pub excluded_children: &'a BTreeSet<ReleaseName>,
+    /// Explicitly requested, known advertised versions for child reporting.
+    pub advertised_versions: &'a BTreeMap<ReleaseName, ChartTag>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +77,12 @@ struct Metadata {
 struct Subchart {
     name: String,
     alias: Option<String>,
+    version: Option<String>,
+}
+
+struct PackageContents {
+    metadata: Metadata,
+    contracts: Vec<Vec<u8>>,
 }
 
 /// Prepare one release per selected image chart, with no transport or credential lookup.
@@ -126,7 +136,12 @@ fn make_release(
             "The chart package does not match the pinned OCI content layer.",
         ));
     }
-    let metadata = inspect(&bytes)?;
+    let mut entries_left = MAX_ENTRIES;
+    let mut bytes_left = MAX_UNPACKED;
+    let PackageContents {
+        metadata,
+        contracts,
+    } = inspect(&bytes, 0, &mut entries_left, &mut bytes_left)?;
     let name = ReleaseName::try_new(package.chart.pin.repository.name())?;
     if metadata.name != name.as_str() {
         return Err(conflict(
@@ -164,14 +179,29 @@ fn make_release(
                     "Always".to_owned(),
                 );
             }
-            if options
-                .children
-                .is_none_or(|selected| selected.contains(&child))
-            {
-                rows.push(child.as_str().to_owned());
+            if dependency.name == "auth-service" {
+                crate::values::auth_service(
+                    &mut settings,
+                    &format!("{}.", child.as_str()),
+                    options.auth_audience,
+                );
+            }
+            let declared_name = ReleaseName::try_new(&dependency.name)?;
+            if !options.excluded_children.contains(&declared_name) {
+                rows.push(ChildPreview {
+                    name: child,
+                    declared_version: dependency.version.clone(),
+                    advertised_version: options
+                        .advertised_versions
+                        .get(&declared_name)
+                        .map(|version| version.as_str().to_owned()),
+                });
             }
         }
     } else {
+        if name.as_str() == "auth-service" {
+            crate::values::auth_service(&mut settings, "", options.auth_audience);
+        }
         if let Some(tag) = options.image_tag {
             settings.insert("ix-service.image.tag".to_owned(), tag.to_owned());
         }
@@ -194,8 +224,13 @@ fn make_release(
     let mut chart_identity = [0; 32];
     chart_identity.copy_from_slice(digest(&SHA256, &manifest_bytes).as_ref());
     let pin = &package.chart.pin;
+    let key = ReleaseKey::new(name, namespace);
+    let mut secrets = Vec::new();
+    for contract in contracts {
+        secrets.extend(crate::credentials::parse(&contract, &key, &workloads)?);
+    }
     Ok(DesiredRelease {
-        key: ReleaseKey::new(name, namespace),
+        key,
         chart,
         staging,
         layers,
@@ -214,6 +249,8 @@ fn make_release(
         workload_namespace: workloads,
         child_rows: rows,
         chart_identity,
+        secrets,
+        pull_secret: true,
     })
 }
 
@@ -228,20 +265,27 @@ fn matches_digest(bytes: &[u8], expected: &ArtifactDigest) -> bool {
     actual == expected.as_str()
 }
 
-fn inspect(bytes: &[u8]) -> Result<Metadata, DeployError> {
+fn inspect(
+    bytes: &[u8],
+    depth: usize,
+    entries_left: &mut usize,
+    bytes_left: &mut u64,
+) -> Result<PackageContents, DeployError> {
     let failure = || invalid("The selected Helm archive is malformed or exceeds its bounds.");
     let expanded = GzDecoder::new(bytes).take(MAX_UNPACKED + 1);
     let mut archive = tar::Archive::new(expanded);
     let mut root = None;
     let mut seen = BTreeSet::new();
     let mut metadata = None;
-    let mut total = 0_u64;
-    for (index, entry) in archive.entries().map_err(|_| failure())?.enumerate() {
+    let mut contracts = Vec::new();
+    for entry in archive.entries().map_err(|_| failure())? {
         let mut entry = entry.map_err(|_| failure())?;
         let kind = entry.header().entry_type();
-        if index == MAX_ENTRIES || !(kind.is_file() || kind.is_dir()) {
+        if !(kind.is_file() || kind.is_dir()) {
             return Err(failure());
         }
+        *entries_left = entries_left.checked_sub(1).ok_or_else(failure)?;
+        *bytes_left = bytes_left.checked_sub(entry.size()).ok_or_else(failure)?;
         let path = entry.path().map_err(|_| failure())?.into_owned();
         let parts = path
             .components()
@@ -254,11 +298,17 @@ fn inspect(bytes: &[u8]) -> Result<Metadata, DeployError> {
         if root.get_or_insert_with(|| first.to_owned()) != first || !seen.insert(path.clone()) {
             return Err(failure());
         }
-        total = total
-            .checked_add(entry.size())
-            .filter(|bytes| *bytes <= MAX_UNPACKED)
-            .ok_or_else(failure)?;
-        if kind.is_file() && parts.get(1..) == Some(&["Chart.yaml"]) {
+        if !kind.is_file() {
+            continue;
+        }
+        let path = parts.get(1..).ok_or_else(failure)?;
+        let metadata_file = matches!(path, ["Chart.yaml"]);
+        let contract_file = matches!(
+            path,
+            ["ix-local.secrets.yaml"] | ["charts", _, "ix-local.secrets.yaml"]
+        );
+        let bundled_archive = matches!(path, ["charts", name] if name.ends_with(".tgz"));
+        if metadata_file || contract_file || bundled_archive {
             let mut raw = Vec::new();
             (&mut entry)
                 .take(MAX_INPUT + 1)
@@ -267,8 +317,21 @@ fn inspect(bytes: &[u8]) -> Result<Metadata, DeployError> {
             if raw.len() as u64 > MAX_INPUT {
                 return Err(failure());
             }
-            metadata = Some(yaml_serde::from_slice(&raw).map_err(|_| failure())?);
+            if metadata_file {
+                metadata = Some(yaml_serde::from_slice(&raw).map_err(|_| failure())?);
+            } else if contract_file {
+                contracts.push(raw);
+            } else {
+                if depth >= 4 {
+                    return Err(failure());
+                }
+                let nested = inspect(&raw, depth + 1, entries_left, bytes_left)?;
+                contracts.extend(nested.contracts);
+            }
         }
     }
-    metadata.ok_or_else(failure)
+    Ok(PackageContents {
+        metadata: metadata.ok_or_else(failure)?,
+        contracts,
+    })
 }

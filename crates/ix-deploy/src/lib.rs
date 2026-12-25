@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod credentials;
 mod effects;
 mod error;
 mod helm;
@@ -14,6 +15,7 @@ mod plan;
 mod source;
 mod values;
 
+pub use credentials::SecretContract;
 pub use effects::{
     Effect, EffectKind, EffectOwner, EffectSet, ObjectKey, ObjectVersion, SecretDestination,
     WritePrecondition, admit_effects, admit_secrets,
@@ -25,8 +27,8 @@ pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
 pub use plan::{
-    ApplyReport, ApplySession, Change, DesiredRelease, ImageChange, Intent, Outcome, Plan, Preview,
-    ReleaseKey, ReleaseName, ReleaseObservation, Stage,
+    ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
+    Plan, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,
 };
 pub use source::{SourceOptions, SourceRequest, plan_source};
 pub use values::{Values, read_values};

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,9 +53,23 @@ pub(crate) fn run(
         &[],
     )?;
     let ingress = LocalIngress::resolve(&snapshot, &|name: &str| env::var_os(name))?;
-    let settings = helm_values(ingress);
     let home = home::home_dir()
         .ok_or_else(|| unavailable("Could not resolve the local deployment home."))?;
+    let profile = env::var("IX_PROFILE")
+        .unwrap_or_else(|_| "local".to_owned())
+        .to_ascii_lowercase();
+    if !matches!(
+        profile.as_str(),
+        "local" | "demo" | "alpha" | "beta" | "prod"
+    ) {
+        return Err(invalid("Unknown source values profile.").into());
+    }
+    let settings = helm_values(ingress, &home, &profile);
+    let auth_audience = snapshot
+        .get("auth.clientAudienceAllowlist")
+        .map(|value| ix_cli_kit::json::encode_canonical(value, false))
+        .transpose()
+        .map_err(HostError::OutputEncoding)?;
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
     let lock_root = home.join(".cache/ix/cluster-locks");
     let development_root =
@@ -81,9 +95,6 @@ pub(crate) fn run(
             .iter()
             .map(|name| ReleaseName::try_new(name))
             .collect::<Result<Vec<_>, _>>()?;
-        let profile = env::var("IX_PROFILE")
-            .unwrap_or_else(|_| "local".to_owned())
-            .to_ascii_lowercase();
         let configured_tag = env::var("IX_IMAGE_TAG").unwrap_or_else(|_| "latest".to_owned());
         plan_source(SourceRequest {
             cluster: bound.identity(),
@@ -97,6 +108,7 @@ pub(crate) fn run(
                 profile: &profile,
                 image_tag: tag.unwrap_or(&configured_tag),
                 settings: &settings,
+                auth_audience: auth_audience.as_deref(),
                 refresh: args.get_flag("refresh"),
                 offline: args.get_flag("offline"),
             },
@@ -107,9 +119,15 @@ pub(crate) fn run(
             bound.identity(),
             &names,
             &tags,
-            namespace,
-            tag,
-            &settings,
+            args.get_flag("latest"),
+            ImageOptions {
+                namespace,
+                image_tag: tag,
+                settings: &settings,
+                auth_audience: auth_audience.as_deref(),
+                excluded_children: &BTreeSet::new(),
+                advertised_versions: &BTreeMap::new(),
+            },
         )?
     };
     let helm = Helm::new(&executor);
@@ -123,9 +141,20 @@ pub(crate) fn run(
         plan.preview(None)?
     };
     if args.get_flag("dry-run") {
+        let mut chart_writes = BTreeSet::new();
         for release in plan.releases() {
-            helm.render(release)?;
+            let scope = helm.render(release)?;
+            for object in scope.objects() {
+                if !chart_writes.insert(object.clone()) {
+                    return Err(DeployError::new(
+                        DeployErrorCode::Conflict,
+                        "Two releases render writes to the same resource.",
+                    )
+                    .into());
+                }
+            }
         }
+        plan.secret_destinations(&chart_writes)?;
     }
     if !(args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run")) {
         return Err(unavailable(
@@ -165,6 +194,18 @@ pub(crate) fn run(
         }
         for prerequisite in row.prerequisites {
             let _ = writeln!(text, "Requires {prerequisite}");
+        }
+        for child in row.children {
+            let declared = child.declared_version.as_deref().unwrap_or("unspecified");
+            if let Some(advertised) = child.advertised_version {
+                let _ = writeln!(
+                    text,
+                    "  {} ({declared}, advertised {advertised})",
+                    child.name.as_str()
+                );
+            } else {
+                let _ = writeln!(text, "  {} ({declared})", child.name.as_str());
+            }
         }
     }
     write_output(output.stdout, text.as_bytes())
@@ -206,9 +247,8 @@ fn cached_images(
     cluster: String,
     names: &[String],
     tags: &Tags,
-    namespace: Option<Namespace>,
-    image_tag: Option<&str>,
-    settings: &BTreeMap<String, String>,
+    latest: bool,
+    options: ImageOptions<'_>,
 ) -> Result<Plan, DeployError> {
     let org = env::var("IX_ORG").unwrap_or_else(|_| "agent-ix".to_owned());
     let org = GhcrOrganization::try_new(&org).map_err(|_| invalid("Invalid GHCR organization."))?;
@@ -273,31 +313,39 @@ fn cached_images(
             site: values.take(),
         });
     }
-    let children = if tags.include.is_empty() && tags.exclude.is_empty() {
-        None
-    } else {
-        Some(
-            discovery
-                .charts
-                .iter()
-                .filter(|chart| tags.matches(&chart.metadata.tags))
-                .filter_map(|chart| ReleaseName::try_new(chart.pin.repository.name()).ok())
-                .collect::<BTreeSet<_>>(),
-        )
-    };
+    let mut candidates = BTreeMap::new();
+    for chart in &discovery.charts {
+        if let Ok(name) = ReleaseName::try_new(chart.pin.repository.name()) {
+            candidates
+                .entry(name)
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(chart));
+        }
+    }
+    let mut excluded_children = BTreeSet::new();
+    let mut advertised_versions = BTreeMap::new();
+    for (name, chart) in candidates {
+        if let Some(chart) = chart {
+            if !tags.matches(&chart.metadata.tags) {
+                excluded_children.insert(name.clone());
+            }
+            if latest {
+                advertised_versions.insert(name, chart.pin.version.clone());
+            }
+        }
+    }
     plan_image(
         cluster,
         packages,
         &ImageOptions {
-            namespace,
-            image_tag,
-            settings,
-            children: children.as_ref(),
+            excluded_children: &excluded_children,
+            advertised_versions: &advertised_versions,
+            ..options
         },
     )
 }
 
-fn helm_values(ingress: LocalIngress) -> BTreeMap<String, String> {
+fn helm_values(ingress: LocalIngress, home: &Path, profile: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert(
         "global.imageRegistry".to_owned(),
@@ -321,7 +369,78 @@ fn helm_values(ingress: LocalIngress) -> BTreeMap<String, String> {
     if let Some(url) = ingress.public_base_url {
         values.insert("global.publicBaseUrl".to_owned(), url);
     }
+    if profile == "local" {
+        local_mount_values(&mut values, home);
+    }
     values
+}
+
+fn local_mount_values(values: &mut BTreeMap<String, String>, home: &Path) {
+    const ENTRIES: [(&str, &str, &str, &str); 7] = [
+        ("workspace", "IX_WORKSPACE_ROOT", "dev", "/workspace"),
+        ("gcpCreds", "IX_GCP_CREDS_DIR", ".gcp", "/var/ix/gcp"),
+        (
+            "dockerSock",
+            "IX_DOCKER_SOCK",
+            "/var/run/docker.sock",
+            "/var/run/docker-host/docker.sock",
+        ),
+        (
+            "vaultKeys",
+            "IX_VAULT_KEYS_DIR",
+            ".ix/vault-keys",
+            "/var/ix/vault-keys",
+        ),
+        (
+            "paperclipData",
+            "IX_PAPERCLIP_DATA_DIR",
+            ".ix/paperclip/data",
+            "/paperclip",
+        ),
+        (
+            "paperclipDb",
+            "IX_PAPERCLIP_DB_DIR",
+            ".ix/paperclip/db",
+            "/var/lib/postgresql/data",
+        ),
+        (
+            "ageVault",
+            "IX_AGE_VAULT_DATA_DIR",
+            ".ix/age-vault/data",
+            "/vault",
+        ),
+    ];
+    for (name, environment, default, container) in ENTRIES {
+        let host = env::var(environment)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| home.join(default).display().to_string());
+        let prefix = format!("global.hostMounts.{name}");
+        let container = if name == "workspace" {
+            &host
+        } else {
+            container
+        };
+        values.insert(format!("{prefix}.type"), "hostPath".to_owned());
+        values.insert(format!("{prefix}.containerPath"), container.to_owned());
+        values.insert(format!("{prefix}.hostPath"), host);
+        match name {
+            "workspace" => {
+                values.insert(format!("{prefix}.envVar"), "WORKSPACE_ROOT".to_owned());
+            }
+            "gcpCreds" => {
+                values.insert(format!("{prefix}.readOnly"), "true".to_owned());
+            }
+            "vaultKeys" | "paperclipData" | "paperclipDb" | "ageVault" => {
+                values.insert(
+                    format!("{prefix}.hostPathType"),
+                    "DirectoryOrCreate".to_owned(),
+                );
+            }
+            _ => (),
+        }
+    }
 }
 
 fn invalid(message: &'static str) -> DeployError {

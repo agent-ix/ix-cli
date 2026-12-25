@@ -773,6 +773,41 @@ fn one_cluster_mutation_lease_spans_nested_provider_effects()
 }
 
 #[test]
+#[trace("FR-109-AC-1", "FR-109-AC-2")]
+fn deployment_guard_shares_lifecycle_exclusion_and_refuses_replaced_members()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    let cluster = fixture.cluster(tmp.path())?;
+    let bound = cluster.deployment_context()?;
+    let competing = fixture.cluster(tmp.path())?;
+    let guard = cluster.guard_deployment(&bound)?;
+    assert_eq!(guard.context().name(), bound.context().name());
+    assert_eq!(
+        competing
+            .power(Power::Stop, None)
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::Busy)
+    );
+    drop(guard);
+    fixture
+        .state
+        .borrow_mut()
+        .ids
+        .insert(CONTROL, "c".repeat(64));
+    assert_eq!(
+        cluster
+            .guard_deployment(&bound)
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::Target)
+    );
+    assert!(fixture.writes().is_empty());
+    Ok(())
+}
+
+#[test]
 #[trace("FR-065-AC-4", "FR-068-AC-6")]
 fn interrupted_power_leaves_completed_work_for_the_next_observation()
 -> Result<(), Box<dyn std::error::Error>> {

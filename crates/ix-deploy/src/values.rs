@@ -115,3 +115,20 @@ pub(crate) fn strings(settings: &BTreeMap<String, String>) -> Result<Vec<String>
     }
     Ok(args)
 }
+
+pub(crate) fn auth_service(
+    settings: &mut BTreeMap<String, String>,
+    prefix: &str,
+    audience: Option<&str>,
+) {
+    if let Some(audience) = audience {
+        settings.insert(
+            format!("{prefix}ix-service.config.enabled"),
+            "true".to_owned(),
+        );
+        settings.insert(
+            format!("{prefix}ix-service.config.data.AUTH_CLIENT_AUDIENCE_ALLOWLIST"),
+            audience.to_owned(),
+        );
+    }
+}

@@ -13,7 +13,10 @@ use serde::Serialize;
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid};
-use crate::{DeployError, DeployErrorCode, HelmUpgrade, Values};
+use crate::{
+    DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, ObjectKey, SecretContract,
+    SecretDestination, Values, admit_secrets,
+};
 
 /// A DNS-compatible Helm release name validated against Helm's length limit.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -80,8 +83,10 @@ pub struct DesiredRelease {
     pub(crate) source: bool,
     pub(crate) provenance: String,
     pub(crate) workload_namespace: Namespace,
-    pub(crate) child_rows: Vec<String>,
+    pub(crate) child_rows: Vec<ChildPreview>,
     pub(crate) chart_identity: [u8; 32],
+    pub(crate) secrets: Vec<SecretContract>,
+    pub(crate) pull_secret: bool,
 }
 
 impl DesiredRelease {
@@ -115,6 +120,12 @@ impl DesiredRelease {
         self.refresh_dependencies
     }
 
+    /// Credential declarations scoped to the selected workload namespace.
+    #[must_use]
+    pub fn secret_contracts(&self) -> &[SecretContract] {
+        &self.secrets
+    }
+
     /// Associate an observed release with this complete, private intent.
     ///
     /// # Errors
@@ -131,6 +142,13 @@ impl DesiredRelease {
         for (key, value) in &self.settings {
             add_part(&mut digest, key.as_bytes());
             add_part(&mut digest, value.as_bytes());
+        }
+        for secret in &self.secrets {
+            add_part(&mut digest, secret.destination().key.name().as_bytes());
+            for (key, reference) in &secret.destination().keys {
+                add_part(&mut digest, key.as_bytes());
+                add_part(&mut digest, reference.as_bytes());
+            }
         }
         add_part(
             &mut digest,
@@ -187,6 +205,17 @@ pub enum Change {
     Indeterminate,
 }
 
+/// A child row from a verified umbrella package and optional advertised metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ChildPreview {
+    /// Chart name or alias identifying the child row.
+    pub name: ReleaseName,
+    /// Version or range declared by the verified umbrella chart.
+    pub declared_version: Option<String>,
+    /// Separate latest advertised version, if explicitly requested and known.
+    pub advertised_version: Option<String>,
+}
+
 /// A value-free projection of a planned release.
 #[derive(Debug, Serialize)]
 pub struct Preview {
@@ -201,7 +230,7 @@ pub struct Preview {
     /// Workload namespace for this release.
     pub workload_namespace: Namespace,
     /// Selected umbrella child rows, in declaration order.
-    pub children: Vec<String>,
+    pub children: Vec<ChildPreview>,
     /// Capabilities requiring work or evidence before apply.
     pub prerequisites: Vec<&'static str>,
 }
@@ -218,11 +247,37 @@ impl Plan {
     /// # Errors
     /// Fails if any release collides, a dependency is missing or the graph has a cycle.
     #[implements("FR-105-AC-2", "FR-105-AC-3")]
-    pub fn new(cluster: String, releases: Vec<DesiredRelease>) -> Result<Self, DeployError> {
+    pub fn new(cluster: String, mut releases: Vec<DesiredRelease>) -> Result<Self, DeployError> {
         if cluster.is_empty() || releases.is_empty() {
             return Err(invalid(
                 "A deployment needs a cluster and at least one release.",
             ));
+        }
+        let secrets = collect_destinations(&releases, &BTreeSet::new())?;
+        let by_object = secrets
+            .iter()
+            .map(|secret| (&secret.key, secret))
+            .collect::<BTreeMap<_, _>>();
+        for release in &mut releases {
+            for secret in &release.secrets {
+                for source in secret.cluster_sources() {
+                    let key = source.object()?;
+                    let Some(producer) = by_object.get(&key) else {
+                        continue;
+                    };
+                    if !producer.keys.contains_key(source.key()) {
+                        return Err(conflict(
+                            "A planned Secret producer cannot provide the declared key.",
+                        ));
+                    }
+                    if let EffectOwner::Release(owner) = &producer.owner
+                        && owner != &release.key
+                        && !release.prerequisites.contains(owner)
+                    {
+                        release.prerequisites.push(owner.clone());
+                    }
+                }
+            }
         }
         let mut unique = BTreeMap::new();
         let mut pending = Vec::new();
@@ -273,6 +328,17 @@ impl Plan {
         &self.releases
     }
 
+    /// Collect and coalesce managed credentials after observing competing Secret writes.
+    ///
+    /// # Errors
+    /// Refuses a destination reserved by a chart, Helm storage or an external owner.
+    pub fn secret_destinations(
+        &self,
+        reserved: &BTreeSet<ObjectKey>,
+    ) -> Result<Vec<SecretDestination>, DeployError> {
+        collect_destinations(&self.releases, reserved)
+    }
+
     /// Produce a redacted plan or advisory comparison without invoking apply.
     ///
     /// # Errors
@@ -296,6 +362,9 @@ impl Plan {
                 }
                 if release.refresh_dependencies {
                     prerequisites.push("resolved_chart_dependencies");
+                }
+                if release.pull_secret || !release.secrets.is_empty() {
+                    prerequisites.push("scoped_deployment_credentials");
                 }
                 Ok(Preview {
                     key: release.key.clone(),
@@ -359,6 +428,34 @@ impl Plan {
         }
         Ok(reports)
     }
+}
+
+fn collect_destinations(
+    releases: &[DesiredRelease],
+    reserved: &BTreeSet<ObjectKey>,
+) -> Result<Vec<SecretDestination>, DeployError> {
+    let mut destinations = Vec::new();
+    for release in releases {
+        destinations.extend(
+            release
+                .secrets
+                .iter()
+                .map(|secret| secret.destination().clone()),
+        );
+        if release.pull_secret {
+            destinations.push(SecretDestination {
+                key: ObjectKey::try_new(
+                    "v1",
+                    "Secret",
+                    release.workload_namespace.clone(),
+                    "ghcr-creds",
+                )?,
+                owner: EffectOwner::Registry,
+                keys: BTreeMap::from([(".dockerconfigjson".to_owned(), "ghcr".to_owned())]),
+            });
+        }
+    }
+    admit_secrets(destinations, reserved)
 }
 
 fn classify(intent: Intent, current: ReleaseObservation) -> Change {
