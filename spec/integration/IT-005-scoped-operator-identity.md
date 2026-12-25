@@ -68,7 +68,7 @@ The elevated kind context, an issued operator kubeconfig, the UUIDs of tenants A
 15. Mint an extra operator token through TokenRequest. Replace the operator ServiceAccount and token Secret under the elevated context as [FR-045](../functional/local/FR-045-auth-kubeconfig-rotate.md) specifies. Retry the old kubeconfig, the extra token and a new kubeconfig.
     - IT-005-SC-15: The old kubeconfig and the extra token fail authentication. The new kubeconfig completes one tenant A lookup.
 16. Install the last `auth` chart published before the contract on a second cluster. Run `ix local auth kubeconfig issue` under its elevated context.
-    - IT-005-SC-16: Issuance reports an incompatible identity chart under FR-150 and publishes no file. Identity and auth-service receive no request.
+    - IT-005-SC-16: Issuance reports the missing operator token Secret under FR-102 and publishes no file. Identity and auth-service receive no request.
 
 ## Expected Results
 
