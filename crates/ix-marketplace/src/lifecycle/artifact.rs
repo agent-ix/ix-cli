@@ -162,7 +162,7 @@ pub(super) fn package_locator<'a>(
 }
 
 #[cfg(unix)]
-fn contained_file(directory: &Path, path: &str) -> io::Result<File> {
+pub(super) fn contained_file(directory: &Path, path: &str) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open, openat};
 
     let base = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -188,7 +188,7 @@ fn contained_file(directory: &Path, path: &str) -> io::Result<File> {
 }
 
 #[cfg(not(unix))]
-fn contained_file(_directory: &Path, _path: &str) -> io::Result<File> {
+pub(super) fn contained_file(_directory: &Path, _path: &str) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -413,23 +413,23 @@ fn set_mode(_file: &File, _execute: bool) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn executable(metadata: &fs::Metadata) -> bool {
+pub(super) fn executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(not(unix))]
-fn executable(_metadata: &fs::Metadata) -> bool {
+pub(super) fn executable(_metadata: &fs::Metadata) -> bool {
     false
 }
 
-struct Member {
-    name: String,
-    directory: bool,
-    size: u64,
+pub(super) struct Member {
+    pub(super) name: String,
+    pub(super) directory: bool,
+    pub(super) size: u64,
 }
 
-fn enumerate(root: &Path, limits: ArtifactLimits) -> Result<Vec<Member>> {
+pub(super) fn enumerate(root: &Path, limits: ArtifactLimits) -> Result<Vec<Member>> {
     let mut member_list = Vec::new();
     let mut pending = vec![String::new()];
     let mut expanded: u64 = 0;

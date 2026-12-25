@@ -20,7 +20,7 @@ use crate::{
 /// # Errors
 /// Returns `catalog_index_invalid` when the manifest declares no contribution or
 /// when a release cannot represent a declaration.
-#[implements("FR-117-AC-1")]
+#[implements("FR-117-AC-1", "FR-136-AC-4")]
 pub fn manifest_contributions(
     manifest: &ModuleManifest,
 ) -> Result<Vec<ContributionDeclaration>, CatalogError> {
@@ -92,7 +92,7 @@ mod tests {
         ModuleManifest::parse(&format!("{HEADER}{body}")).unwrap()
     }
 
-    #[trace("FR-117-AC-1")]
+    #[trace("FR-117-AC-1", "FR-136-AC-4")]
     #[test]
     fn every_contribution_kind_projects_with_its_members_in_canonical_order() {
         let source = r#"
@@ -142,7 +142,7 @@ mod tests {
         );
     }
 
-    #[trace("FR-061-AC-5")]
+    #[trace("FR-061-AC-5", "FR-136-AC-4")]
     #[test]
     fn a_manifest_without_a_representable_contribution_is_refused() {
         let long = format!(

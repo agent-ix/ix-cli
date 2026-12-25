@@ -418,6 +418,69 @@ fn grants_need_approval_and_a_declared_active_command() {
 }
 
 #[test]
+#[trace("FR-138-AC-2", "FR-131-AC-1", "FR-133-AC-1")]
+fn a_module_packaged_by_its_author_installs_and_runs_through_the_command() {
+    const PACKAGED: &str = "acme/packaged";
+    let site = Site::new();
+    site.publish(DEMO, "demo", &[]);
+    let author = site.path("author");
+    fs::create_dir_all(author.join("bin")).unwrap();
+    fs::hard_link(executable(), author.join("bin/demo")).unwrap();
+    fs::write(
+        author.join("ix-module.toml"),
+        manifest(PACKAGED, "packaged"),
+    )
+    .unwrap();
+    let out = site.path("out");
+    fs::create_dir(&out).unwrap();
+    let out = out.canonicalize().unwrap();
+    let packaged = site.run(&[
+        "module",
+        "package",
+        author.to_str().unwrap(),
+        "--output-dir",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(packaged.status.success(), "{packaged:?}");
+    let report: Value = serde_json::from_slice(&packaged.stdout).unwrap();
+    assert_eq!(report.get("module"), Some(&json!(PACKAGED)));
+    let digest = report.get("digest").and_then(Value::as_str).unwrap();
+    // The operator has only the published directory.
+    fs::remove_dir_all(author).unwrap();
+
+    let added = site.run(&[
+        "marketplace",
+        "add",
+        "local",
+        "--kind",
+        "local",
+        "--location",
+        out.join("ix-index.json").to_str().unwrap(),
+        "--publisher",
+        "acme",
+    ]);
+    assert!(added.status.success(), "{added:?}");
+    let install = &["install", PACKAGED];
+    let plan = site.unapproved(install, "module_install_plan");
+    assert!(plan.contains(digest), "{plan}");
+    site.approve(install);
+    let authority = site.authority();
+    assert_eq!(
+        authority.pointer("/trust/0/artifact/module"),
+        Some(&json!(PACKAGED))
+    );
+    assert_eq!(
+        authority.pointer("/trust/0/artifact/digest"),
+        Some(&json!(digest))
+    );
+    let exported = site.run(&["packaged", "export", "exit", "7"]);
+    assert_eq!(exported.status.code(), Some(7), "{exported:?}");
+    let inspected = site.run(&["packaged", "inspect", "partial"]);
+    assert_eq!(inspected.stdout, b"null\n", "{inspected:?}");
+}
+
+#[test]
 #[trace("FR-133-AC-4", "FR-133-AC-5", "FR-131-AC-3")]
 fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
     let site = Site::new();

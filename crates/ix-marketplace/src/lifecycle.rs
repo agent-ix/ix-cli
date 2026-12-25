@@ -6,6 +6,7 @@
 mod admission;
 mod artifact;
 mod authority;
+mod candidate;
 mod catalog;
 mod engine;
 mod inputs;
@@ -19,6 +20,7 @@ pub use authority::{
     AuthorityListing, AuthorityStore, GrantBinding, GrantDecision, GrantId, Revocation,
     TrustDecision,
 };
+pub use candidate::{ModuleCandidate, ModulePackage};
 pub use catalog::CatalogArtifacts;
 pub use engine::{
     ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, ReceiptAction,
