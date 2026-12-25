@@ -667,7 +667,7 @@ fn clearing_every_host_continues_after_a_failed_deletion() -> Result<()> {
     assert_eq!(site.session(OTHER)?, (None, vec![]));
     site.keyring.faults.arm(None);
     assert_eq!(results(&site)?, [(HOST.to_owned(), Some(Cleared::Removed))]);
-    assert!(results(&site)?.is_empty());
+    assert_eq!(results(&site)?, Vec::new());
     Ok(())
 }
 
