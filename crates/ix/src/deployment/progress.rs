@@ -239,7 +239,11 @@ impl<'t, W: Write> Console<'t, W> {
                 for row in self.of(&release) {
                     match outcome {
                         Outcome::Blocked | Outcome::Unstarted => row.end(PhaseState::Cancelled),
-                        _ if outcome.succeeded() => row.end(PhaseState::Done),
+                        _ if outcome.succeeded() => {
+                            // Success means that every workload was observed ready.
+                            row.enter("readiness");
+                            row.end(PhaseState::Done);
+                        }
                         // A child that became ready keeps its observed state.
                         _ if row.state == PhaseState::Done && !row.workloads.is_empty() => {}
                         _ => row.end(PhaseState::Failed),

@@ -4,7 +4,6 @@
 //! Live deployment under one cluster guard (FR-109 through FR-113 and FR-162).
 
 use std::cell::RefCell;
-use std::env;
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;

@@ -146,8 +146,15 @@ fn preflight_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
 
 /// The first nonblank compatible registry variable.
 pub(crate) fn legacy_ghcr_value() -> Result<Option<SecretValue>, SecretsError> {
+    compatible_ghcr_value(process_env)
+}
+
+#[implements("FR-162-AC-7")]
+pub(crate) fn compatible_ghcr_value(
+    environment: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<SecretValue>, SecretsError> {
     for name in ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"] {
-        if let Some(value) = process_env(name) {
+        if let Some(value) = environment(name) {
             let value = value.to_str().ok_or(SecretsErrorCode::EnvironmentInvalid)?;
             if !value.trim().is_empty() {
                 return Ok(Some(SecretValue::new(value)));

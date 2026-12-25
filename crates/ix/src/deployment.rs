@@ -212,7 +212,7 @@ fn describe(cluster: &str, preview: Vec<Preview>) -> String {
 /// Host configuration captured once for one invocation.
 struct Inputs {
     roots: ConfigRoots,
-    home: PathBuf,
+    development_root: PathBuf,
     profile: String,
     settings: BTreeMap<String, String>,
     auth_audience: Option<String>,
@@ -255,10 +255,12 @@ impl Inputs {
             .and_then(NonZeroUsize::new)
             .ok_or_else(|| invalid("local.concurrency.kubectlWatch must be a positive integer."))?;
         let hosts = ingress.hosts.clone();
+        let development_root =
+            env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
         Ok(Self {
             settings: helm_values(ingress, &home, &profile),
             roots,
-            home,
+            development_root,
             profile,
             auth_audience,
             hosts,
@@ -272,12 +274,10 @@ impl Inputs {
             .iter()
             .map(|name| ReleaseName::try_new(name))
             .collect::<Result<Vec<_>, _>>()?;
-        let development_root =
-            env::var_os("IX_DEV_DIR").map_or_else(|| self.home.join("dev"), PathBuf::from);
         let configured_tag = env::var("IX_IMAGE_TAG").unwrap_or_else(|_| "latest".to_owned());
         Ok(plan_source(SourceRequest {
             cluster,
-            development_root: &development_root,
+            development_root: &self.development_root,
             config_root: self.roots.user(),
             names: &names,
             options: SourceOptions {

@@ -130,10 +130,10 @@ impl ChartSource for OfflineCharts {
 }
 
 /// Requested catalog view.
-struct Filters<'a> {
-    role: Option<DeployableRole>,
-    category: Option<&'a str>,
-    tag: Option<&'a str>,
+pub(super) struct Filters<'a> {
+    pub(super) role: Option<DeployableRole>,
+    pub(super) category: Option<&'a str>,
+    pub(super) tag: Option<&'a str>,
 }
 
 impl Filters<'_> {
@@ -200,7 +200,7 @@ fn discover(args: &ArgMatches, mode: DiscoveryMode) -> Result<ChartDiscovery, Ho
 }
 
 #[implements("FR-162-AC-4")]
-fn show(
+pub(super) fn show(
     found: &ChartDiscovery,
     filters: &Filters<'_>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -265,7 +265,7 @@ fn age(found: &ChartDiscovery) -> String {
 }
 
 #[implements("FR-162-AC-5")]
-fn show_changes(
+pub(super) fn show_changes(
     found: &ChartDiscovery,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
