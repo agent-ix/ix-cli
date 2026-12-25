@@ -25,6 +25,7 @@ use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 
+#[derive(Clone, Copy)]
 pub(crate) enum Route {
     Add,
     List,
@@ -47,7 +48,7 @@ impl Route {
         }
     }
 
-    pub(crate) fn machine_result(&self, args: &ArgMatches) -> bool {
+    pub(crate) fn machine_result(self, args: &ArgMatches) -> bool {
         matches!(self, Self::List | Self::Search | Self::Refresh) && args.get_flag("json")
     }
 }
@@ -346,7 +347,7 @@ fn table<const COLUMNS: usize>(
         .iter()
         .map(|row| row.each_ref().map(String::as_str))
         .collect();
-    let values: Vec<_> = values.iter().map(|row| row.as_slice()).collect();
+    let values: Vec<_> = values.iter().map(<[&str; COLUMNS]>::as_slice).collect();
     write_output(stdout, renderer.table(&columns, &values).as_bytes())
 }
 
