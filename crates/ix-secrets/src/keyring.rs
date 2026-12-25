@@ -107,8 +107,27 @@ fn map_error(error: SecretError) -> SecretsError {
     .into()
 }
 
-#[cfg(target_os = "linux")]
 fn platform_probe() -> Result<(), SecretsError> {
+    #[cfg(target_os = "linux")]
+    {
+        probe_linux()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        probe_macos()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        probe_windows()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(SecretsErrorCode::KeyringUnavailable.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux() -> Result<(), SecretsError> {
     use dbus_secret_service::{EncryptionType, Error, SecretService};
 
     let map_probe_error = |error| match error {
@@ -125,7 +144,7 @@ fn platform_probe() -> Result<(), SecretsError> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_probe() -> Result<(), SecretsError> {
+fn probe_macos() -> Result<(), SecretsError> {
     security_framework::os::macos::keychain::SecKeychain::default()
         .map_err(|_| SecretsErrorCode::KeyringUnavailable)?;
     let scope = AppScope::try_from("ix-cli.probe").map_err(map_error)?;
@@ -137,16 +156,11 @@ fn platform_probe() -> Result<(), SecretsError> {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_probe() -> Result<(), SecretsError> {
+fn probe_windows() -> Result<(), SecretsError> {
     let scope = AppScope::try_from("ix-cli.probe").map_err(map_error)?;
     let key = SecretKey::try_from("capability").map_err(map_error)?;
     windows::Legacy.status(&scope, &key).map_err(map_error)?;
     Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn platform_probe() -> Result<(), SecretsError> {
-    Err(SecretsErrorCode::KeyringUnavailable.into())
 }
 
 #[cfg(target_os = "windows")]

@@ -19,8 +19,9 @@ mod fs;
 #[cfg(target_os = "linux")]
 mod platform;
 #[cfg(not(target_os = "linux"))]
-#[path = "unsupported.rs"]
-mod platform;
+mod unsupported;
+#[cfg(not(target_os = "linux"))]
+use unsupported as platform;
 
 /// The authority selected for age operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -101,28 +101,28 @@ impl CatalogAddress {
     }
 }
 
-#[cfg(unix)]
 fn root_bytes(path: &Path) -> Cow<'_, [u8]> {
-    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
 
-    Cow::Borrowed(path.as_os_str().as_bytes())
-}
+        Cow::Borrowed(path.as_os_str().as_bytes())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
 
-#[cfg(windows)]
-fn root_bytes(path: &Path) -> Cow<'_, [u8]> {
-    use std::os::windows::ffi::OsStrExt;
-
-    Cow::Owned(
-        path.as_os_str()
-            .encode_wide()
-            .flat_map(u16::to_le_bytes)
-            .collect(),
-    )
-}
-
-#[cfg(not(any(unix, windows)))]
-fn root_bytes(path: &Path) -> Cow<'_, [u8]> {
-    Cow::Borrowed(path.as_os_str().as_encoded_bytes())
+        Cow::Owned(
+            path.as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Cow::Borrowed(path.as_os_str().as_encoded_bytes())
+    }
 }
 
 /// The destination for one stored credential.
