@@ -7,14 +7,12 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
-use ix_marketplace::ArtifactDigest;
 use ix_marketplace::lifecycle::{
     DEPLOYMENT_FILE, DeploymentDefinition, LifecycleCause, LifecycleCode,
     MAX_DEPLOYMENT_INPUT_BYTES,
 };
 use ix_module::manifest::{ModuleId, ModuleManifest};
 use ix_trace_rs::trace;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const CHART: &[u8] = b"synthetic chart archive";
@@ -36,18 +34,12 @@ members = [
 ]
 "#;
 
-fn sha(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
-}
-
 fn valid() -> String {
-    format!(
-        r#"
+    r#"
 schema = 1
 [[servers]]
 name = "api"
 chart = "charts/api.tgz"
-digest = "{}"
 [[profiles]]
 name = "development"
 [[profiles.values]]
@@ -58,9 +50,8 @@ file = "defaults/api.yaml"
 module = "fixture/other"
 server = "store"
 file = "defaults/store.yaml"
-"#,
-        sha(CHART)
-    )
+"#
+    .to_owned()
 }
 
 /// An artifact directory that satisfies the valid definition.
@@ -103,7 +94,6 @@ fn a_definition_names_the_charts_and_defaults_of_the_declared_members() {
     let definition = read(root.path()).unwrap();
     let chart = definition.chart("api").unwrap();
     assert_eq!(chart.chart, "charts/api.tgz");
-    assert_eq!(chart.digest, ArtifactDigest::try_new(&sha(CHART)).unwrap());
     let defaults = |profile: &str, module: &str, server: &str| {
         let module = ModuleId::try_new("fixture", module).unwrap();
         definition
@@ -152,7 +142,7 @@ fn a_definition_must_match_its_schema_and_the_manifest() {
         format!(
             "{valid}\n[[profiles.values]]\nmodule = \"fixture/kit\"\nserver = \"api\"\nfile = \"defaults/store.yaml\"\n"
         ),
-        edited("digest = \"sha256:", "digest = \"sha1:"),
+        edited("chart = ", "digest = \"sha256:00\"\nchart = "),
     ] {
         fs::write(root.path().join(DEPLOYMENT_FILE), &text).unwrap();
         refused(root.path(), &text);
@@ -194,8 +184,6 @@ fn a_definition_reads_only_bounded_regular_files_of_its_artifact() {
 
     fs::write(&definition, valid()).unwrap();
     read(root.path()).unwrap();
-    fs::write(root.path().join("charts/api.tgz"), "other bytes").unwrap();
-    refused(root.path(), "another digest");
 
     let root = artifact();
     let definition = root.path().join(DEPLOYMENT_FILE);

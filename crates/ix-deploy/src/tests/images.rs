@@ -633,3 +633,129 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
     }
     Ok(())
 }
+
+/// One anchored list that `count` aliases repeat.
+fn aliases(items: usize, count: usize) -> String {
+    format!(
+        "base: &base [{}]\nlist: [{}]\n",
+        vec!["x"; items].join(","),
+        vec!["*base"; count].join(",")
+    )
+}
+
+#[test]
+#[trace("FR-171-AC-3")]
+fn values_expand_aliases_only_within_the_limit() -> Test {
+    assert!(Values::parse(aliases(10, 10).as_bytes()).is_ok());
+    assert!(Values::parse(b"tagged: !custom {key: [1, 2.5, true, null, text]}\n").is_ok());
+    let text = format!(
+        "base: &base {}\nlist: [{}]\n",
+        "x".repeat(1024 * 1024),
+        ["*base"; 16].join(",")
+    );
+    for refused in [aliases(1_000, 1_000), text] {
+        assert_eq!(
+            code(Values::parse(refused.as_bytes())),
+            Some(DeployErrorCode::Invalid)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-171-AC-7", "FR-171-AC-3")]
+fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> Test {
+    let root = TempDir::new()?;
+    let path = root.path().join("server.tgz");
+    let contribution: ContributionRef = serde_json::from_value(serde_json::json!({
+        "module": "fixture/module", "kind": "server", "name": "server",
+    }))?;
+    let artifact = ArtifactIdentity {
+        source: CatalogSourceId::try_new("primary")?,
+        module: contribution.module.clone(),
+        version: "1.2.3".parse()?,
+        platform: TargetPlatform::try_new("linux/x86_64")?,
+        digest: sha256(b"module artifact")?,
+    };
+    let settings = BTreeMap::new();
+    let attempt = |files: &[(&str, &[u8])]| -> Result<_, Box<dyn std::error::Error>> {
+        let bytes = archive(files)?;
+        write(&path, &bytes)?;
+        let server = ActiveServer {
+            scope: InstallScope::user(root.path())?,
+            artifact: artifact.clone(),
+            contribution: contribution.clone(),
+            metadata: metadata(DeployableRole::Service)?,
+            lease: (),
+        }
+        .pin()?;
+        let digest = sha256(&bytes)?;
+        Ok(defaults(&settings, |options| {
+            plan_server(
+                "fixture".to_owned(),
+                ServerPackage {
+                    server,
+                    chart: Some(AdmittedChart {
+                        artifact: &artifact,
+                        contribution: &contribution,
+                        digest: &digest,
+                        archive: &path,
+                    }),
+                    defaults: None,
+                    site: None,
+                },
+                options,
+            )
+        }))
+    };
+    let chart: (&str, &[u8]) = ("server/Chart.yaml", b"name: server\n");
+    let contract = "server/ix-local.secrets.yaml";
+    assert!(attempt(&[chart, (contract, b"secrets: []\n")])?.is_ok());
+
+    let key = |source: &str| {
+        format!(
+            "secrets:\n  - name: login\n    keys:\n      - secretKey: token\n        {source}\n"
+        )
+    };
+    let environment = key("env: [GITHUB_TOKEN]");
+    for declared in [
+        environment.clone(),
+        key("valueFrom: {secretKeyRef: {namespace: other, name: login, key: token}}"),
+        key("generate: uuidV4"),
+        "secrets:\n  - name: login\n    type: dockerconfigjson\n    registries:\n      - {host: ghcr.io, passwordEnv: GITHUB_TOKEN}\n".to_owned(),
+    ] {
+        let result = attempt(&[chart, (contract, declared.as_bytes())])?;
+        assert_eq!(code(result), Some(DeployErrorCode::Unavailable), "{declared}");
+    }
+    let bundled = attempt(&[
+        chart,
+        ("server/charts/child/Chart.yaml", b"name: child\n"),
+        (
+            "server/charts/child/ix-local.secrets.yaml",
+            environment.as_bytes(),
+        ),
+    ])?;
+    assert_eq!(code(bundled), Some(DeployErrorCode::Unavailable));
+
+    let wide = aliases(1_000, 1_000);
+    let annotated = format!("name: server\nannotations: {{}}\n{wide}");
+    for files in [
+        &[("server/Chart.yaml", annotated.as_bytes())][..],
+        &[chart, (contract, wide.as_bytes())],
+    ] {
+        assert_eq!(code(attempt(files)?), Some(DeployErrorCode::Invalid));
+    }
+
+    let render = object(
+        "server",
+        "v1",
+        "ServiceAccount",
+        "server",
+        "imagePullSecrets:\n  - name: ghcr-creds\n",
+    );
+    assert_eq!(
+        code(bind(attempt(&[chart])??, &render)),
+        Some(DeployErrorCode::Unavailable)
+    );
+    Ok(())
+}

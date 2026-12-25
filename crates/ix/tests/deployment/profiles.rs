@@ -10,7 +10,7 @@ use serde::Deserialize as _;
 use super::approval::answer;
 use super::package::{publish_files, source};
 use super::stack::{
-    API_DEFAULTS, SERVICES, STACK, chart, definition, manifest, publish_services, publish_stack,
+    API_DEFAULTS, SERVICES, STACK, definition, manifest, publish_services, publish_stack,
 };
 use super::*;
 
@@ -162,6 +162,24 @@ fn installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
     check()
 }
 
+/// Every Helm call reads or renders locally, and no kubectl call names a Secret.
+fn assert_only_reads(calls: &str) {
+    assert!(calls.contains("helm template "), "{calls}");
+    for call in calls.lines().map(str::to_ascii_lowercase) {
+        if call.starts_with("helm ") {
+            assert!(
+                ["helm list ", "helm template "]
+                    .iter()
+                    .any(|read| call.starts_with(read)),
+                "{call}"
+            );
+        }
+        if call.starts_with("kubectl ") {
+            assert!(call.starts_with("kubectl config view "), "{call}");
+        }
+    }
+}
+
 #[test]
 #[trace(
     "FR-171-AC-3",
@@ -182,6 +200,7 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
     let selection = ["--profile", &profile];
     let rows = site.preview(&[&selection[..], &["--plan"]].concat())?;
     assert_eq!(names(&rows), ["api", "store"]);
+    assert_only_reads(&site.0.calls()?);
     // The plan renders each chart too. Keep only the calls of the comparison.
     for log in ["values", "calls"] {
         fs::remove_file(site.0.path(log))?;
@@ -196,7 +215,7 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
         assert!(
             row.get("prerequisites")
                 .and_then(Value::as_array)
-                .is_some_and(|items| items.contains(&json!("scoped_deployment_credentials")))
+                .is_some_and(|items| !items.contains(&json!("scoped_deployment_credentials")))
         );
     }
     assert_eq!(
@@ -207,19 +226,7 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
         )
     );
     let calls = site.0.calls()?;
-    for call in calls.lines().filter(|call| call.starts_with("helm ")) {
-        assert!(
-            ["helm list ", "helm template "]
-                .iter()
-                .any(|read| call.starts_with(read)),
-            "{call}"
-        );
-    }
-    assert!(
-        !calls
-            .lines()
-            .any(|call| call.starts_with("kubectl ") && call.contains("secret"))
-    );
+    assert_only_reads(&calls);
     for call in calls
         .lines()
         .filter(|call| call.starts_with("helm template "))
@@ -256,13 +263,14 @@ fn an_unusable_selection_is_refused_before_helm() -> Test {
     site.approve(&["install", STACK, "--inactive"]);
     assert_eq!(missing()?.0, "module_inactive");
 
-    // `plain` has no chart, so its malformed values are reported only if they are read first.
-    site.0.write("config/values.d/plain.yaml", "- item\n")?;
+    // The first member has no chart. The malformed values of the last member are reported
+    // only if every values file is read before any chart.
+    site.0.write("config/values.d/store.yaml", "- item\n")?;
     let bare = format!("{STACK}:bare");
     let (code, message) = site.refused(&["--profile", &bare, "--project", "--plan"])?;
     assert_eq!(code, "deploy_invalid");
-    assert!(message.contains("values.d/plain.yaml"), "{message}");
-    fs::remove_file(site.0.path("config/values.d/plain.yaml"))?;
+    assert!(message.contains("values.d/store.yaml"), "{message}");
+    fs::remove_file(site.0.path("config/values.d/store.yaml"))?;
     let (code, _) = site.refused(&["--profile", &bare, "--project", "--plan"])?;
     assert_eq!(code, "deploy_unavailable");
 
@@ -285,14 +293,12 @@ fn an_unusable_selection_is_refused_before_helm() -> Test {
 #[trace("FR-170-AC-4")]
 fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
     let site = Site::new()?;
-    let packaged = chart("api", "core")?;
-    let definition = definition(&[("api", &packaged)]);
+    let definition = definition(&["api"]);
     let published = publish_files(
         &site.0.path("catalog"),
         &manifest(SERVICES, "1.0.0", &["api"]),
         &[
             ("bin/demo", b"#!/bin/sh\n", 0o500),
-            ("charts/api.tgz", b"other bytes", 0o400),
             ("ix-deploy.toml", definition.as_bytes(), 0o400),
         ],
         &[],
@@ -301,7 +307,7 @@ fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
     assert!(!install.status.success());
     let screen = String::from_utf8(install.stderr)?;
     assert!(
-        screen.contains("A deployment chart does not match its digest."),
+        screen.contains("A deployment input is not a bounded regular file in the artifact."),
         "{screen}"
     );
     assert_eq!(site.receipts()?, Vec::<String>::new());
@@ -346,5 +352,41 @@ fn a_module_with_a_valid_definition_validates_and_packages() -> Test {
     }
     assert!(fs::read_dir(output_directory)?.next().is_some());
     assert_eq!(site.0.calls()?, "");
+    Ok(())
+}
+
+#[test]
+#[trace("FR-171-AC-7", "FR-171-AC-2")]
+fn a_module_chart_gets_no_deployment_credential() -> Test {
+    let site = Site::new()?;
+    site.publish("1.0.0", API_DEFAULTS)?;
+    site.approve(&["install", STACK]);
+    for (name, expected, word) in [
+        ("guarded", "deploy_unavailable", "vault"),
+        ("twins", "deploy_conflict", "one name"),
+    ] {
+        let bundle = format!("{STACK}:{name}");
+        for mode in ["--plan", "--diff"] {
+            let (code, message) = site.refused(&["--bundle", &bundle, mode])?;
+            assert_eq!(code, expected);
+            assert!(message.contains(word), "{message}");
+            assert!(!message.contains(CREDENTIAL_SENTINEL));
+        }
+    }
+    let guarded = format!("{STACK}:guarded");
+    let others = ["--bundle", &guarded, "--plan", "--exclude-tag", "guarded"];
+    assert_eq!(names(&site.preview(&others)?), ["api", "store"]);
+
+    site.0.reply(
+        "helm-template-store",
+        "---\n# Source: store/templates/object.yaml\napiVersion: v1\nkind: ServiceAccount\n\
+         metadata:\n  name: store\nimagePullSecrets:\n  - name: ghcr-creds\n",
+    )?;
+    let development = format!("{STACK}:development");
+    let output = site.up(&["--profile", &development, "--plan"])?;
+    assert!(!output.status.success() && output.stdout.is_empty());
+    let record: Value = serde_json::from_slice(&output.stderr)?;
+    assert_eq!(record.get("kind"), Some(&json!("deploy_unavailable")));
+    assert_only_reads(&site.0.calls()?);
     Ok(())
 }

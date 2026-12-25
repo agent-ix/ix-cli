@@ -229,6 +229,8 @@ fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
                 "broken",
                 DeployErrorCode::Invalid,
             ),
+            (ContributionKind::Profile, "bomb", DeployErrorCode::Invalid),
+            (ContributionKind::Bundle, "twins", DeployErrorCode::Conflict),
             (ContributionKind::Bundle, "clash", DeployErrorCode::Conflict),
         ] {
             let result =

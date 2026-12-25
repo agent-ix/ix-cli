@@ -3,8 +3,8 @@
 
 //! Servers of installed profiles and bundles (FR-171).
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ix_discovery::{ActiveServer, DeploymentMetadata, PinnedServer};
@@ -17,7 +17,7 @@ use ix_module::manifest::{ContributionKind as MemberKind, ModuleManifest};
 use ix_trace_rs::implements;
 
 use crate::error::{conflict, invalid, unavailable};
-use crate::image::{declared_metadata, server_release};
+use crate::image::{chart_digest, declared_metadata, server_release};
 use crate::values::read_bounded;
 use crate::{AdmittedChart, DeployError, ImageOptions, Plan, ReleaseName, ServerPackage, Values};
 
@@ -118,7 +118,8 @@ impl ModuleServers {
     /// Resolves an active profile or bundle without reading a chart.
     ///
     /// # Errors
-    /// Returns the lifecycle denial, or refuses a selection that names no server.
+    /// Returns the lifecycle denial. Refuses a selection that names no server, or servers
+    /// of two modules with one name.
     #[implements("FR-171-AC-2")]
     pub fn select<A: Admission>(
         installer: &Installer<'_, A>,
@@ -135,6 +136,10 @@ impl ModuleServers {
                     .map(|name| (name, member))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let mut names = BTreeSet::new();
+        if !servers.iter().all(|(name, _)| names.insert(name)) {
+            return Err(conflict("Two selected modules declare a server with one name.").into());
+        }
         if servers.is_empty() {
             return Err(invalid("The selected profile or bundle names no server.").into());
         }
@@ -176,8 +181,9 @@ impl ModuleServers {
                 unavailable("A selected server supplies no admitted chart definition.")
             })?;
             let archive = content.join(&chart.chart);
-            let digest = chart.digest.clone();
-            let metadata = declared_metadata(&read_bounded(&archive)?)?;
+            let bytes = read_bounded(&archive)?;
+            let digest = chart_digest(&bytes)?;
+            let metadata = declared_metadata(&bytes)?;
             if !keep(&metadata) {
                 continue;
             }

@@ -77,9 +77,9 @@ contract. A declaration conveys no authority to read arbitrary host or cluster
 credentials. A chart from a marketplace module has no authority for any source,
 so its [plan is refused](./FR-171-plan-installed-profiles.md#authority-and-credentials)
 when it declares one. Resolve and materialize only scoped credentials in
-protected memory or over protected provider input. Materialize `ghcr-creds` once per distinct
-validated image workload namespace that requires GHCR pulls. Source dependency
-authentication alone does not justify a Kubernetes pull Secret. Keep raw
+protected memory or over protected provider input. Materialize `ghcr-creds` once
+per distinct validated image workload namespace that requires GHCR pulls. Source
+dependency authentication alone does not justify a Kubernetes pull Secret. Keep raw
 values out of plans, reports, protocol identifiers, subprocess arguments and
 durable deployment records. Provider login, if needed, uses an isolated
 invocation-owned store and a protected input channel.

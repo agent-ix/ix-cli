@@ -39,7 +39,6 @@ schema = 1
 [[servers]]
 name = "api"
 chart = "charts/api-1.2.0.tgz"
-digest = "sha256:<digest of the archive>"
 
 [[profiles]]
 name = "development"
@@ -53,6 +52,10 @@ file = "defaults/api.yaml"
 The chart has the name of its server, and its `Chart.yaml` carries the
 `org.agent-ix.deployable` annotation. A profile can give defaults to a server of
 another module that it lists as a member. The defaults are public, so put no
-credential in them. Declare a credential in the chart's `ix-local.secrets.yaml`.
+credential in them.
+
+A module chart cannot use the credentials of your host or cluster. IX refuses to
+plan a chart that declares one in `ix-local.secrets.yaml` or that pulls images
+with the `ghcr-creds` Secret.
 
 `ix module validate` checks the definition.

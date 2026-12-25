@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use crate::error::{conflict, invalid, unavailable};
 use crate::plan::SourceBuild;
-use crate::values::{MAX_INPUT, read_bounded};
+use crate::values::{MAX_INPUT, decode, read_bounded};
 use crate::{
     ChildPreview, DeployError, DesiredRelease, Plan, ReleaseKey, ReleaseName, RenderScope, Values,
 };
@@ -46,7 +46,7 @@ pub struct AdmittedChart<'a> {
     pub artifact: &'a ArtifactIdentity,
     /// Server contribution that declares the chart.
     pub contribution: &'a ContributionRef,
-    /// Digest of the chart archive recorded in the admitted definition.
+    /// Digest of the chart archive that the host read from the admitted artifact.
     pub digest: &'a ArtifactDigest,
     /// Local chart archive extracted from the admitted artifact.
     pub archive: &'a Path,
@@ -123,12 +123,15 @@ pub(crate) struct PendingImage {
 
 impl PendingImage {
     /// Keep only the child rows and credential contracts of rendered children.
-    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2")]
+    #[implements("FR-107-AC-1", "FR-107-AC-3", "FR-113-AC-2", "FR-171-AC-7")]
     pub(crate) fn bind(
         self,
         release: &mut DesiredRelease,
         rendered: &RenderScope,
     ) -> Result<(), DeployError> {
+        if release.authority.is_some() && rendered.registry_pull() {
+            return Err(ungranted(&release.key));
+        }
         let children = rendered.children();
         if children
             .iter()
@@ -164,6 +167,21 @@ impl PendingImage {
                 &release.key,
                 &release.workload_namespace,
             )?);
+        }
+        Ok(())
+    }
+
+    /// Refuse every declared Secret, because a module artifact grants no credential source.
+    #[implements("FR-171-AC-7")]
+    fn refuse_credentials(
+        &self,
+        key: &ReleaseKey,
+        namespace: &Namespace,
+    ) -> Result<(), DeployError> {
+        for contract in &self.contracts {
+            if !crate::credentials::parse(&contract.bytes, key, namespace)?.is_empty() {
+                return Err(ungranted(key));
+            }
         }
         Ok(())
     }
@@ -239,6 +257,13 @@ pub fn plan_server<L: 'static>(
     Plan::new(cluster, vec![server_release(package, options)?])
 }
 
+fn ungranted(release: &ReleaseKey) -> DeployError {
+    unavailable(format!(
+        "The module chart of {} needs a deployment credential, and no operator grant covers it.",
+        release.name().as_str()
+    ))
+}
+
 /// Prepare one marketplace release that owns its exact handoff.
 #[implements("FR-105-AC-1", "FR-171-AC-3")]
 pub(crate) fn server_release<L: 'static>(
@@ -264,7 +289,7 @@ pub(crate) fn server_release<L: 'static>(
     }
     let bytes = read_bounded(chart.archive)
         .map_err(|_| unavailable("The admitted chart archive is unavailable locally."))?;
-    if !matches_digest(&bytes, chart.digest) {
+    if chart_digest(&bytes)? != *chart.digest {
         return Err(conflict(
             "The chart archive does not match its admitted definition.",
         ));
@@ -286,6 +311,9 @@ pub(crate) fn server_release<L: 'static>(
         package.site,
         options,
     )?;
+    if let Some(pending) = &release.pending_image {
+        pending.refuse_credentials(&release.key, &release.workload_namespace)?;
+    }
     release.layers.splice(..0, package.defaults);
     release.authority = Some(Box::new(package.server));
     Ok(release)
@@ -449,15 +477,11 @@ fn service_settings(name: &ReleaseName, options: &ImageOptions<'_>) -> BTreeMap<
     settings
 }
 
-fn matches_digest(bytes: &[u8], expected: &ArtifactDigest) -> bool {
-    use std::fmt::Write as _;
-    let mut actual = String::from("sha256:");
-    for byte in digest(&SHA256, bytes).as_ref() {
-        if write!(&mut actual, "{byte:02x}").is_err() {
-            return false;
-        }
-    }
-    actual == expected.as_str()
+/// Identity of the exact chart archive bytes.
+pub(crate) fn chart_digest(bytes: &[u8]) -> Result<ArtifactDigest, DeployError> {
+    let digest = hex::encode(digest(&SHA256, bytes));
+    ArtifactDigest::try_new(&format!("sha256:{digest}"))
+        .map_err(|_| invalid("The chart archive has no valid digest."))
 }
 
 /// Deployment metadata that a packaged chart declares through its annotations.
@@ -547,9 +571,9 @@ fn inspect(
             }
         } else if matches!(file, ["Chart.yaml"]) {
             match parents.as_slice() {
-                [] => metadata = Some(yaml_serde::from_slice(&raw).map_err(|_| failure())?),
+                [] => metadata = Some(decode(&raw).ok_or_else(failure)?),
                 [directory] => {
-                    let child: Metadata = yaml_serde::from_slice(&raw).map_err(|_| failure())?;
+                    let child: Metadata = decode(&raw).ok_or_else(failure)?;
                     directories.insert((*directory).to_owned(), child.name);
                 }
                 _ => (),

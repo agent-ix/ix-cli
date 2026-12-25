@@ -10,12 +10,20 @@ use std::path::Path;
 
 use ix_marketplace::lifecycle::MAX_DEPLOYMENT_INPUT_BYTES;
 use ix_trace_rs::implements;
+use serde::Deserializer;
+use serde::de::{
+    DeserializeOwned, DeserializeSeed, EnumAccess, Error, MapAccess, SeqAccess, VariantAccess,
+    Visitor,
+};
 use yaml_serde::{Mapping, Value};
 
 use crate::DeployError;
 use crate::error::invalid;
 
 pub(crate) const MAX_INPUT: u64 = MAX_DEPLOYMENT_INPUT_BYTES as u64;
+
+/// Largest number of nodes in one decoded document, with every alias expanded.
+const MAX_NODES: usize = 100_000;
 
 /// An admitted YAML values mapping. Contents are private provider input.
 #[derive(Clone)]
@@ -25,11 +33,14 @@ impl Values {
     /// Read a YAML mapping from invocation-owned bytes.
     ///
     /// # Errors
-    /// Refuses malformed values, duplicate keys and non-mapping documents.
+    /// Refuses malformed values, duplicate keys, non-mapping documents and aliases that
+    /// expand past the limit.
     pub fn parse(bytes: &[u8]) -> Result<Self, DeployError> {
-        match yaml_serde::from_slice(bytes) {
-            Ok(Value::Mapping(mapping)) => Ok(Self(mapping)),
-            _ => Err(invalid("Helm values must be a YAML mapping.")),
+        match decode(bytes) {
+            Some(Value::Mapping(mapping)) => Ok(Self(mapping)),
+            _ => Err(invalid(
+                "Helm values must be a YAML mapping within the expansion limit.",
+            )),
         }
     }
 
@@ -131,5 +142,101 @@ pub(crate) fn auth_service(
             format!("{prefix}ix-service.config.data.AUTH_CLIENT_AUDIENCE_ALLOWLIST"),
             audience.to_owned(),
         );
+    }
+}
+
+/// Decode one YAML document after measuring its expanded size.
+///
+/// The parser copies an anchored node for every alias, so the input size alone does not
+/// bound the decoded size.
+#[implements("FR-171-AC-3")]
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    let mut budget = Budget {
+        nodes: MAX_NODES,
+        text: MAX_DEPLOYMENT_INPUT_BYTES,
+    };
+    (&mut budget)
+        .deserialize(yaml_serde::Deserializer::from_slice(bytes))
+        .ok()?;
+    yaml_serde::from_slice(bytes).ok()
+}
+
+/// What an expanded document may still hold. Visiting it builds nothing.
+struct Budget {
+    nodes: usize,
+    text: usize,
+}
+
+impl Budget {
+    fn charge<E: Error>(&mut self, text: usize) -> Result<(), E> {
+        self.nodes
+            .checked_sub(1)
+            .zip(self.text.checked_sub(text))
+            .map(|(nodes, text)| *self = Self { nodes, text })
+            .ok_or_else(|| E::custom("the expanded document is too large"))
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &mut Budget {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Budget {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a YAML value")
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_none<E: Error>(self) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+        self.charge(0)
+    }
+
+    fn visit_str<E: Error>(self, text: &str) -> Result<(), E> {
+        self.charge(text.len())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        self.charge(0)?;
+        while items.next_element_seed(&mut *self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
+        self.charge(0)?;
+        while entries.next_key_seed(&mut *self)?.is_some() {
+            entries.next_value_seed(&mut *self)?;
+        }
+        Ok(())
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, tagged: A) -> Result<(), A::Error> {
+        let (tag, content) = tagged.variant::<String>()?;
+        self.charge(tag.len())?;
+        content.newtype_variant_seed(self)
     }
 }

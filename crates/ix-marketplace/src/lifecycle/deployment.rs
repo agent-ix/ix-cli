@@ -11,9 +11,8 @@ use ix_module::manifest::{ContributionKind, ModuleId, ModuleManifest};
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
-use super::artifact::{contained_file, digest, validate_member};
+use super::artifact::{contained_file, validate_member};
 use super::model::{LifecycleCause, LifecycleCode, LifecycleError, Result};
-use crate::ArtifactDigest;
 use crate::storage::read_bounded;
 
 /// Optional definition next to the module manifest.
@@ -44,8 +43,6 @@ pub struct ServerChart {
     pub name: String,
     /// Chart archive relative to the artifact root.
     pub chart: String,
-    /// Digest of the chart archive.
-    pub digest: ArtifactDigest,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -126,9 +123,7 @@ impl DeploymentDefinition {
                     "A deployment chart needs one server that the module declares.",
                 ));
             }
-            if digest(&input(artifact, &entry.chart)?)? != entry.digest {
-                return Err(refused("A deployment chart does not match its digest."));
-            }
+            input(artifact, &entry.chart)?;
         }
         Ok(())
     }

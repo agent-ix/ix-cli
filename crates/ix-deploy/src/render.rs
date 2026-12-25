@@ -176,7 +176,8 @@ impl RenderScope {
         if document.trim().is_empty() {
             return Ok(());
         }
-        let input: yaml_serde::Value = yaml_serde::from_str(document).map_err(|_| malformed())?;
+        let input: yaml_serde::Value =
+            crate::values::decode(document.as_bytes()).ok_or_else(malformed)?;
         if input.is_null() {
             return Ok(());
         }
