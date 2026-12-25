@@ -573,6 +573,7 @@ dependencies = [
  "ix-marketplace",
  "ix-module",
  "ix-trace-rs 0.1.2",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
