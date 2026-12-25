@@ -64,6 +64,15 @@ enum KubeconfigFault {
     TimedOut,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LeafFault {
+    CertificateRefused,
+    CertificateMalformed,
+    SecretRefused,
+    SecretNotBase64,
+    SecretNotCertificate,
+}
+
 #[derive(Clone, Copy)]
 enum DeleteFault {
     Refused,
@@ -100,6 +109,7 @@ struct State {
     kind_kubeconfig: Option<KubeconfigFault>,
     connection_pending: bool,
     endpoint_down: bool,
+    slow_connect: bool,
     delete_fault: Option<DeleteFault>,
     webhook_down: bool,
     withhold_issuance: bool,
@@ -116,6 +126,7 @@ struct State {
     fail_export: bool,
     fail_pods: bool,
     cancel_after_leaf: bool,
+    leaf_fault: Option<(&'static str, LeafFault)>,
     leaves: BTreeMap<String, BTreeSet<String>>,
     issued: BTreeMap<String, bool>,
     calls: Vec<String>,
@@ -140,6 +151,7 @@ impl Fixture {
                 kind_kubeconfig: None,
                 connection_pending: false,
                 endpoint_down: false,
+                slow_connect: false,
                 delete_fault: None,
                 webhook_down: false,
                 withhold_issuance: false,
@@ -156,6 +168,7 @@ impl Fixture {
                 fail_export: false,
                 fail_pods: false,
                 cancel_after_leaf: false,
+                leaf_fault: None,
                 leaves: BTreeMap::new(),
                 issued: BTreeMap::new(),
                 calls: Vec::new(),
@@ -267,15 +280,14 @@ impl Executor for Fixture {
         }
     }
 
-    fn connect_api(
-        &self,
-        endpoint: SocketAddr,
-        _timeout: Duration,
-    ) -> Result<ApiConnection, Error> {
+    fn connect_api(&self, endpoint: SocketAddr, timeout: Duration) -> Result<ApiConnection, Error> {
         self.check_cancelled()?;
         assert_eq!(endpoint, SocketAddr::from(([127, 0, 0, 1], 54321)));
         let mut state = self.state.borrow_mut();
         state.calls.push("Probe verified endpoint".into());
+        if state.slow_connect {
+            self.pause(timeout);
+        }
         let pending = std::mem::take(&mut state.connection_pending) || state.endpoint_down;
         Ok(if pending {
             ApiConnection::Pending
@@ -599,6 +611,15 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             ]}))
         }
         ["get", "certificate", name @ (WILDCARD | INGRESS), ..] => {
+            match state.leaf_fault {
+                Some((leaf, LeafFault::CertificateRefused)) if leaf == *name => {
+                    return Ok(failed());
+                }
+                Some((leaf, LeafFault::CertificateMalformed)) if leaf == *name => {
+                    return Ok(ok(r#"{"metadata":{"generation":2}}"#));
+                }
+                _ => {}
+            }
             let Some(sans) = state.leaves.get(*name) else {
                 return Ok(ok(""));
             };
@@ -619,6 +640,16 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             } else {
                 INGRESS
             };
+            match state.leaf_fault {
+                Some((leaf, LeafFault::SecretRefused)) if leaf == key => return Ok(failed()),
+                Some((leaf, LeafFault::SecretNotBase64)) if leaf == key => {
+                    return Ok(ok("not base64"));
+                }
+                Some((leaf, LeafFault::SecretNotCertificate)) if leaf == key => {
+                    return Ok(ok(STANDARD.encode("not a certificate")));
+                }
+                _ => {}
+            }
             let Some(current) = state.issued.get(key) else {
                 return Ok(ok(""));
             };
@@ -1241,6 +1272,53 @@ fn certificate_retry_observes_both_actual_leaf_certs() -> Result<(), Box<dyn std
     assert_eq!(
         fixture.writes(),
         ["apply ix-dev-wildcard-cert", "apply ix-tls"]
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-070-AC-3")]
+fn unreadable_leaf_evidence_fails_refresh_without_writes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    let cluster = fixture.cluster(tmp.path())?;
+    let hosts = ["dev.ix".to_owned(), "luna.ix".to_owned()];
+    {
+        let mut state = fixture.state.borrow_mut();
+        for leaf in [WILDCARD, INGRESS] {
+            let covered = BTreeSet::from(["*.dev.ix".into(), "*.luna.ix".into()]);
+            state.leaves.insert(leaf.to_owned(), covered);
+            state.issued.insert(leaf.to_owned(), true);
+        }
+    }
+    for leaf in [WILDCARD, INGRESS] {
+        for fault in [
+            LeafFault::CertificateRefused,
+            LeafFault::CertificateMalformed,
+            LeafFault::SecretRefused,
+            LeafFault::SecretNotBase64,
+            LeafFault::SecretNotCertificate,
+        ] {
+            fixture.state.borrow_mut().leaf_fault = Some((leaf, fault));
+            for mode in [RefreshMode::IfNeeded, RefreshMode::Apply] {
+                assert_eq!(
+                    cluster
+                        .refresh(mode, &hosts, TIMEOUT)
+                        .err()
+                        .map(|error| error.code()),
+                    Some(ErrorCode::Provider),
+                    "{leaf} {fault:?} {mode:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(fixture.writes(), [] as [String; 0]);
+    fixture.state.borrow_mut().leaf_fault = None;
+    assert!(
+        !cluster
+            .refresh(RefreshMode::IfNeeded, &hosts, TIMEOUT)?
+            .applied
     );
     Ok(())
 }

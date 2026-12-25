@@ -217,7 +217,7 @@ enum UpdateMode {
 
 /// A canonical path in the native registry, with aliases resolved.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct BuiltinRoute<'a>(Vec<&'a str>);
+pub(crate) struct BuiltinRoute<'a>(pub(crate) Vec<&'a str>);
 
 struct BuiltinInvocation<'a> {
     route: BuiltinRoute<'a>,
