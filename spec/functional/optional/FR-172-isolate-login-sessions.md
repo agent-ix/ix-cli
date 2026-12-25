@@ -58,7 +58,10 @@ none. Write the access token. Publish the complete record last.
 
 ### clear
 
-Mark the record incomplete, delete both tokens, then remove the record.
+Mark the record incomplete, delete both tokens, then remove the record. If
+another command changed the record in the meantime, then the logout keeps it
+and fails with `config_conflict`.
+
 `ix logout --host <host>` clears one host, also when only its tokens remain.
 `ix logout` clears each recorded host in slug order and continues after a
 failure. If the selected store held no token of a complete session, then the
@@ -105,7 +108,7 @@ the host recovers from Incomplete.
 | FR-172-AC-1 | Log in to two fixture hosts and log out of one. The other host's record and tokens are unchanged and `whoami` still lists it. The cleared host is reported as not logged in. | Test |
 | FR-172-AC-2 | `whoami` reports host, audience and expiry, marks expired and incomplete sessions, and exits 0 for no session and for an unknown host. It makes zero credential store calls. | Test |
 | FR-172-AC-3 | A failure injected at each store and configuration write of a login leaves the previous session or an incomplete one, never a complete record with mismatched tokens. A repeated login succeeds. | Test |
-| FR-172-AC-4 | With two sessions and a deletion that fails for one, `logout` clears the other, reports the failure, exits 1 and keeps an incomplete record of the failed host. A repeated logout clears it. | Test |
+| FR-172-AC-4 | With two sessions and a deletion that fails for one, `logout` clears the other, reports the failure, exits 1 and keeps an incomplete record of the failed host. A repeated logout clears it. A record that changed during the logout stays, with `config_conflict`. | Test |
 | FR-172-AC-5 | `logout` without a session reports that nothing was stored and exits 0. Without `--host` it makes zero store calls. With `--host` it also deletes tokens that have no record. | Test |
 | FR-172-AC-6 | A shared read-only age store and an invalid configuration file each refuse a login with zero requests and no state change. An invalid configuration file also fails `whoami` and `logout`. | Test |
 | FR-172-AC-7 | Slugs equal the baseline's output for names, ports, addresses and separator variants. A record that names another host is neither overwritten nor cleared through the colliding slug. | Test |

@@ -247,6 +247,113 @@ fn initial_probe_fallback_preserves_the_reason_and_shared_authority() {
     );
 }
 
+#[test]
+#[trace("FR-078-AC-1", "FR-078-AC-7", "FR-078-AC-8")]
+fn a_failed_initial_selection_is_reused_after_keyring_recovery() {
+    let tmp = tempfile::tempdir().expect("isolated directory");
+    let root = tmp.path().join("absent");
+    let declaration = legacy();
+    let value = SecretValue::new("fixture-value");
+    for (mode, first_failure) in [
+        (BackendMode::Auto, Code::AgeSelectionInvalid),
+        (BackendMode::Keyring, Code::KeyringLocked),
+    ] {
+        let keyring = FakeKeyring::default();
+        let age = || AgeStores::new(root.clone(), Some("invalid".into()));
+        keyring.0.probe_failure.set(Some(Code::KeyringLocked));
+        let session = Session::new(mode, keyring.clone(), age(), |_: &str| None);
+
+        assert_eq!(
+            session
+                .which(&declaration)
+                .expect_err("first failure")
+                .code(),
+            first_failure,
+        );
+        keyring.0.probe_failure.set(None);
+
+        let explicit = session
+            .resolve(&declaration, Some(value.clone()))
+            .expect("explicit override bypasses the recorded failure")
+            .expect("present");
+        assert_eq!(explicit.source, CredentialSource::Explicit);
+
+        for error in [
+            session.resolve(&declaration, None).expect_err("read"),
+            session
+                .preflight_write(&declaration)
+                .expect_err("preflight"),
+            session
+                .set(&declaration, &value, &|| false)
+                .expect_err("set"),
+            session.delete(&declaration, &|| false).expect_err("delete"),
+        ] {
+            assert_eq!(error.code(), first_failure);
+        }
+        assert_eq!(keyring.0.probes.get(), 1);
+        assert_eq!(keyring.0.operations.get(), 0);
+
+        let new_session = Session::new(mode, keyring.clone(), age(), |_: &str| None);
+        assert_eq!(
+            new_session
+                .selected_backend()
+                .expect("recovered keyring")
+                .backend(),
+            Backend::Keyring,
+        );
+        assert_eq!(keyring.0.probes.get(), 2);
+    }
+    assert!(!root.exists());
+}
+
+#[test]
+#[trace("FR-080-AC-3", "FR-080-AC-5")]
+fn shared_age_refuses_all_mutations_before_consulting_the_operation() {
+    let tmp = tempfile::tempdir().expect("isolated directory");
+    let root = tmp.path().join("absent");
+    let declaration = legacy();
+    let value = SecretValue::new("fixture-value");
+    for selector in [None, Some(OsString::new())] {
+        for (mode, probes) in [(BackendMode::AgeFile, 0), (BackendMode::Auto, 1)] {
+            let keyring = FakeKeyring::default();
+            keyring.0.probe_failure.set(Some(Code::KeyringUnavailable));
+            let age = AgeStores::new(root.clone(), selector.clone());
+            let session = Session::new(mode, keyring.clone(), age, |_: &str| None);
+            let cancellation_checks = Cell::new(0);
+            let cancelled = || {
+                cancellation_checks.set(cancellation_checks.get() + 1);
+                true
+            };
+
+            assert_eq!(
+                session
+                    .import_age(&cancelled)
+                    .expect_err("shared import")
+                    .code(),
+                Code::AgeSelectionInvalid,
+            );
+            assert_eq!(keyring.0.probes.get(), 0);
+            for error in [
+                session
+                    .preflight_write(&declaration)
+                    .expect_err("preflight"),
+                session
+                    .set(&declaration, &value, &cancelled)
+                    .expect_err("set"),
+                session
+                    .delete(&declaration, &cancelled)
+                    .expect_err("delete"),
+            ] {
+                assert_eq!(error.code(), Code::SharedAgeReadOnly);
+            }
+            assert_eq!(cancellation_checks.get(), 0);
+            assert_eq!(keyring.0.probes.get(), probes);
+            assert_eq!(keyring.0.operations.get(), 0);
+            assert!(!root.exists());
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[trace("FR-078-AC-1", "FR-078-AC-5")]

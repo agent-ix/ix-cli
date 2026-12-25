@@ -224,9 +224,9 @@ impl Metadata for FaultyConfig {
         self.0.put(slug, record)
     }
 
-    fn remove(&self, slug: &str) -> std::result::Result<(), AuthError> {
+    fn remove(&self, slug: &str, expected: &TokenMetadata) -> std::result::Result<(), AuthError> {
         self.write()?;
-        self.0.remove(slug)
+        self.0.remove(slug, expected)
     }
 }
 
@@ -671,7 +671,7 @@ fn clearing_every_host_continues_after_a_failed_deletion() -> Result<()> {
     Ok(())
 }
 
-#[trace("FR-172-AC-5", "FR-172-AC-9")]
+#[trace("FR-172-AC-4", "FR-172-AC-5", "FR-172-AC-9")]
 #[test]
 fn clearing_covers_absent_sessions_orphaned_and_missing_tokens() -> Result<()> {
     let host = ServiceHost::recorded(HOST);
@@ -681,7 +681,16 @@ fn clearing_covers_absent_sessions_orphaned_and_missing_tokens() -> Result<()> {
 
     site.establish(HOST, "")?;
     let slug = host.slug();
-    open(site.directory.path())?.remove(&slug)?;
+    let config = open(site.directory.path())?;
+    let stored = config.records()?;
+    let record = stored.get(&slug).ok_or("the session has a record")?;
+    let conflict = config.remove(&slug, &TokenMetadata::incomplete(Some(HOST.to_owned())));
+    assert_eq!(
+        conflict.err().map(|error| error.code()),
+        Some("config_conflict")
+    );
+    assert_eq!(config.records()?, stored);
+    config.remove(&slug, record)?;
     assert_eq!(site.session(HOST)?.1.len(), 2);
     assert_eq!(site.sessions.clear_host(&host)?, Cleared::Removed);
     assert_eq!(site.session(HOST)?, (None, vec![]));

@@ -205,11 +205,12 @@ impl Policy {
     }
 }
 
+/// An invalid file resolves to defaults, which must not undo a disabling environment value.
 fn checks_enabled(core: &ConfigSnapshot, env: &impl Environment) -> bool {
     is_true(core, "updateCheck.enabled")
-        && !env
+        && env
             .var("IX_UPDATE_CHECK")
-            .is_some_and(|value| value == "false" || value == "0")
+            .is_none_or(|value| value.is_empty() || value == "true")
 }
 
 fn is_true(snapshot: &ConfigSnapshot, field: &str) -> bool {

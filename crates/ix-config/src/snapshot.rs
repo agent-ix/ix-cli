@@ -182,7 +182,7 @@ impl ConfigSnapshot {
                 insert_overlay(
                     &mut merged,
                     &key,
-                    Value::String(value.to_string_lossy().into_owned()),
+                    namespace.environment_value(&key, &value.to_string_lossy()),
                     Origin::Environment(name),
                     &mut raw_origins,
                 )?;
@@ -280,17 +280,6 @@ pub(crate) fn set_path(document: &mut Document, key: &[&str], value: Value) {
                 set_path(map, rest, value);
             }
         }
-    }
-}
-
-pub(crate) fn remove_path(document: &mut Document, key: &[&str]) -> bool {
-    match key {
-        [] => false,
-        [last] => document.remove(*last).is_some(),
-        [first, rest @ ..] => document
-            .get_mut(*first)
-            .and_then(Value::as_object_mut)
-            .is_some_and(|child| remove_path(child, rest)),
     }
 }
 

@@ -8,6 +8,8 @@
 mod address;
 mod age_store;
 mod error;
+#[cfg(target_os = "linux")]
+pub mod filesystem;
 mod keyring;
 pub mod policy;
 mod session;

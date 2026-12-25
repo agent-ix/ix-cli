@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 
-use ix_config::{CORE, ConfigRoots, ConfigStore, Environment, FileState, Namespace};
+use ix_config::{CORE, ConfigRoots, ConfigStore, Environment, ErrorCode, FileState, Namespace};
 use ix_secrets::{
     AgeStores, BackendMode, CredentialSource, Declaration, DeleteStatus, Keyring, LegacyId,
     SecretsError, SecretsErrorCode, Session, SystemKeyring, admitted_root,
@@ -55,7 +55,7 @@ impl TokenMetadata {
         }
     }
 
-    fn incomplete(host: Option<String>) -> Self {
+    pub(crate) fn incomplete(host: Option<String>) -> Self {
         Self {
             expires_at: 0.into(),
             audience: None,
@@ -92,7 +92,8 @@ impl TokenMetadata {
 pub(crate) trait Metadata {
     fn records(&self) -> Result<BTreeMap<String, TokenMetadata>, AuthError>;
     fn put(&self, slug: &str, record: &TokenMetadata) -> Result<(), AuthError>;
-    fn remove(&self, slug: &str) -> Result<(), AuthError>;
+    /// Removes a record that is still `expected`.
+    fn remove(&self, slug: &str, expected: &TokenMetadata) -> Result<(), AuthError>;
 }
 
 /// The operator's user configuration without project settings.
@@ -164,10 +165,19 @@ impl Metadata for UserConfig {
         Ok(())
     }
 
-    fn remove(&self, slug: &str) -> Result<(), AuthError> {
+    #[implements("FR-172-AC-4")]
+    fn remove(&self, slug: &str, expected: &TokenMetadata) -> Result<(), AuthError> {
+        let expected = serde_json::to_value(expected).map_err(std::io::Error::other)?;
         self.0
-            .remove(CORE.id().as_str(), &format!("{HOSTS}.{slug}"))?;
-        Ok(())
+            .check_entry(CORE.id().as_str(), HOSTS, slug, Some(&expected), true)
+            .map_err(|error| match error.code() {
+                ErrorCode::EditConflict => AuthError::Configuration {
+                    code: ErrorCode::EditConflict.diagnostic_kind(),
+                    message: "The login session changed during the logout. Run `ix logout` again."
+                        .to_owned(),
+                },
+                _ => error.into(),
+            })
     }
 }
 
@@ -310,12 +320,13 @@ impl<M: Metadata, K: Keyring> Sessions<M, K> {
         let ids = TokenIds::of(slug)?;
         self.credentials.preflight_write(&ids.access)?;
         let complete = record.expiry().is_some();
+        let marker = TokenMetadata::incomplete(record.host.clone());
         if complete {
-            self.metadata
-                .put(slug, &TokenMetadata::incomplete(record.host.clone()))?;
+            self.metadata.put(slug, &marker)?;
         }
         let deleted = self.delete_tokens(&ids)?;
-        self.metadata.remove(slug)?;
+        self.metadata
+            .remove(slug, if complete { &marker } else { record })?;
         Ok(if complete && !deleted {
             Cleared::TokensMissing
         } else {

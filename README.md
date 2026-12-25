@@ -38,6 +38,11 @@ external tools. See [docs/update.md](docs/update.md).
 `ix login`, `ix logout`, `ix whoami` and `ix flow` are optional modules. See
 [docs/optional-modules.md](docs/optional-modules.md).
 
+## Telemetry
+
+`ix` records nothing about your commands unless you turn telemetry on. The
+record stays on your computer. See [docs/telemetry.md](docs/telemetry.md).
+
 ## Local auth
 
 `ix local auth` manages the identity service on your local `ix-local`

@@ -23,8 +23,8 @@ use ix_marketplace::lifecycle::{
     ArtifactLimits, AuthorityStore, Installer, LifecycleCode, LifecycleError, LocalArtifacts,
 };
 use ix_marketplace::{
-    CatalogCache, CatalogError, CatalogSources, ContributionSearchReport, InstallScope,
-    Marketplace, MetadataOrigin, NativeFetcher, SearchMode, SearchRequest,
+    CatalogCache, CatalogError, ContributionSearchReport, InstallScope, Marketplace,
+    MetadataOrigin, NativeFetcher, SearchMode, SearchRequest,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow};
@@ -32,6 +32,7 @@ use ix_ui::{Completion, FrameStatus, ListingRow};
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::secrets::catalog::{CatalogCredentials, registry};
 use crate::{installed, lifecycle, marketplace, routes};
 
 const DEFAULT_ORGANIZATION: &str = "agent-ix";
@@ -41,9 +42,10 @@ const TAP_TRUST: ListingRow<'static> =
 pub(crate) fn run(
     route: &[&str],
     args: &ArgMatches,
+    fetcher: fn() -> NativeFetcher<'static>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let command = Elements::new(args)?;
+    let command = Elements::new(args, fetcher)?;
     match route {
         ["tap", action] => command.tap(action, output),
         ["list"] => command.list(output),
@@ -60,10 +62,14 @@ struct Elements<'a> {
     taps: TapStore,
     cache: ElementCache,
     tools: Tools,
+    fetcher: fn() -> NativeFetcher<'static>,
 }
 
 impl<'a> Elements<'a> {
-    fn new(args: &'a ArgMatches) -> Result<Self, HostError> {
+    fn new(
+        args: &'a ArgMatches,
+        fetcher: fn() -> NativeFetcher<'static>,
+    ) -> Result<Self, HostError> {
         let roots = invocation_roots(args)?;
         Ok(Self {
             args,
@@ -71,6 +77,7 @@ impl<'a> Elements<'a> {
             cache: ElementCache::new(roots.cache()),
             roots,
             tools: Tools::new(),
+            fetcher,
         })
     }
 
@@ -216,14 +223,17 @@ impl<'a> Elements<'a> {
         .into())
     }
 
+    #[implements("FR-145-AC-6", "FR-083-AC-1", "FR-083-AC-2")]
     fn offers(
         &self,
         mode: SearchMode,
         now: Duration,
     ) -> Result<ContributionSearchReport, CatalogError> {
-        let sources = CatalogSources::new(self.roots.user().join("marketplace")).list()?;
+        let sources = registry(self.roots.user()).list()?;
         let cache = CatalogCache::new(self.roots.cache().join("marketplace"));
-        Marketplace::try_new(sources, cache, NativeFetcher::new())?.search_elements(SearchRequest {
+        let credentials = CatalogCredentials::new(&self.roots);
+        let fetcher = (self.fetcher)().with_credentials(&credentials);
+        Marketplace::try_new(sources, cache, fetcher)?.search_elements(SearchRequest {
             query: None,
             source: None,
             mode,

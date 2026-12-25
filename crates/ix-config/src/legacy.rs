@@ -3,6 +3,8 @@
 
 //! Schemas registered by the shipped IX CLI and local runtime overrides (FR-075).
 
+use std::collections::BTreeMap;
+
 use ix_trace_rs::implements;
 use serde_json::Value;
 
@@ -61,7 +63,7 @@ pub static CORE: Namespace = Namespace::new(
         Field::new(
             "telemetry",
             Kind::Object(
-                &[Field::new("enabled", Kind::LegacyBoolean, Some("false"))
+                &[Field::new("enabled", Kind::ExactBoolean, Some("false"))
                     .with_env("IX_TELEMETRY")],
                 None,
             ),
@@ -77,7 +79,7 @@ pub static CORE: Namespace = Namespace::new(
             "updateCheck",
             Kind::Object(
                 &[
-                    Field::new("enabled", Kind::LegacyBoolean, Some("true"))
+                    Field::new("enabled", Kind::ExactBoolean, Some("true"))
                         .with_env("IX_UPDATE_CHECK"),
                     Field::new("intervalHours", Kind::Integer(1, Some(168)), Some("24"))
                         .with_env("IX_UPDATE_CHECK_INTERVAL_HOURS"),
@@ -152,7 +154,7 @@ pub static LOCAL: Namespace = Namespace::new(
                         Kind::Array(&Kind::Domain, 1),
                         Some(r#"["dev.ix"]"#),
                     ),
-                    Field::new("enableExternal", Kind::LegacyBoolean, Some("false")),
+                    Field::new("enableExternal", Kind::ExactBoolean, Some("false")),
                     Field::new("external", NULLABLE_TEXT, NULL),
                     Field::new("publicBaseUrl", Kind::Nullable(&Kind::HttpPrefix), NULL),
                 ],
@@ -284,5 +286,31 @@ impl LocalIngress {
             external_base_domain,
             public_base_url,
         })
+    }
+
+    /// Chart values that carry these settings, keyed by Helm value path.
+    ///
+    /// The first domain is canonical and the others keep their order. Tunnel domains have their
+    /// own chart scope and never appear here.
+    #[must_use]
+    #[implements("FR-120-AC-1", "FR-120-AC-2")]
+    pub fn chart_values(&self) -> BTreeMap<String, String> {
+        let mut values = BTreeMap::new();
+        if let Some((primary, extra)) = self.hosts.split_first() {
+            values.insert("global.internalBaseDomain".to_owned(), primary.clone());
+            for (index, host) in extra.iter().enumerate() {
+                values.insert(format!("global.extraBaseDomains[{index}]"), host.clone());
+            }
+        }
+        if self.external_host_enabled
+            && let Some(domain) = &self.external_base_domain
+        {
+            values.insert("global.enableExternalHost".to_owned(), "true".to_owned());
+            values.insert("global.externalBaseDomain".to_owned(), domain.clone());
+        }
+        if let Some(url) = &self.public_base_url {
+            values.insert("global.publicBaseUrl".to_owned(), url.clone());
+        }
+        values
     }
 }

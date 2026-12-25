@@ -65,6 +65,13 @@ pub(crate) const GHCR: BuiltinSecret = BuiltinSecret::new(
     Some("IX_GHCR_TOKEN"),
 );
 
+/// The tunnel token that the cloudflared connector uses.
+pub(crate) const CLOUDFLARE_TUNNEL: BuiltinSecret = BuiltinSecret::new(
+    "local.cloudflare-tunnel-token",
+    "Cloudflare Tunnel token",
+    Some("IX_CF_TUNNEL_TOKEN"),
+);
+
 const DECLARED: [BuiltinSecret; 5] = [
     BuiltinSecret::new(
         "core.auth-access-token",
@@ -81,11 +88,7 @@ const DECLARED: [BuiltinSecret; 5] = [
         "GitHub OAuth access token",
         Some("IX_GITHUB_TOKEN"),
     ),
-    BuiltinSecret::new(
-        "local.cloudflare-tunnel-token",
-        "Cloudflare Tunnel token",
-        Some("IX_CF_TUNNEL_TOKEN"),
-    ),
+    CLOUDFLARE_TUNNEL,
     GHCR,
 ];
 
@@ -107,7 +110,7 @@ pub(crate) fn preflight_cluster_init(args: &ArgMatches) -> Result<(), HostError>
         &session,
         &GHCR.declaration()?,
         args.get_flag("reconfigure-credentials"),
-        legacy_ghcr_override,
+        || Ok(legacy_ghcr_value()?.is_some()),
     )
     .map_err(|error| in_store(error, &root))
 }
@@ -128,16 +131,17 @@ fn preflight_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
     session.preflight_write(declaration)
 }
 
-fn legacy_ghcr_override() -> Result<bool, SecretsError> {
+/// The first nonblank compatible registry variable.
+pub(crate) fn legacy_ghcr_value() -> Result<Option<SecretValue>, SecretsError> {
     for name in ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"] {
         if let Some(value) = process_env(name) {
             let value = value.to_str().ok_or(SecretsErrorCode::EnvironmentInvalid)?;
             if !value.trim().is_empty() {
-                return Ok(true);
+                return Ok(Some(SecretValue::new(value)));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn session_for<K: Keyring>(
@@ -334,7 +338,7 @@ fn remove(
     write_output(output.stdout, message.as_bytes())
 }
 
-fn prompt_error(kind: io::ErrorKind) -> SecretsError {
+pub(crate) fn prompt_error(kind: io::ErrorKind) -> SecretsError {
     match kind {
         io::ErrorKind::Interrupted | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe => {
             SecretsErrorCode::Interrupted

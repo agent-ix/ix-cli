@@ -55,7 +55,7 @@ Put the manifest and the built executables in one directory:
 
 ```sh
 cargo build --release -p ix-auth --examples
-mkdir -p build/auth/bin
+mkdir -p build/auth/bin build/catalog
 cp crates/ix-auth/module/*.toml build/auth/
 cp target/release/examples/ix-auth-{login,logout,whoami} build/auth/bin/
 ix module validate build/auth

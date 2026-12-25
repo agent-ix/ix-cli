@@ -14,7 +14,7 @@ use std::sync::mpsc;
 
 use ix_config::{
     CORE, ConfigError, ConfigRoots, ConfigStore, ErrorCode, Field, FieldKind, FileState,
-    FlagOverride, LOCAL, LocalIngress, Namespace, NamespaceId, Origin,
+    FlagOverride, LOCAL, LocalIngress, Namespace, NamespaceId, Origin, OwnerFile,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -225,7 +225,7 @@ fn honors_baseline_types_defaults_and_local_ingress_precedence() -> Result<(), B
         _ => None,
     };
     let core = store.snapshot("core", &env, &[])?;
-    assert_eq!(core.get("telemetry.enabled"), Some(&json!(true)));
+    assert_eq!(core.get("telemetry.enabled"), Some(&json!(false)));
     assert_eq!(
         core.get("auth.expiresAt"),
         Some(&json!("2026-12-24T10:30:00Z"))
@@ -350,6 +350,86 @@ fn protects_prior_bytes_and_allows_explicit_repair() -> Result<(), Box<dyn Error
         Some(&json!("light"))
     );
     assert_eq!(fixture.path("user").read_dir()?.count(), 1);
+    Ok(())
+}
+
+#[trace("FR-075-AC-6", "FR-087-AC-7")]
+#[test]
+fn exact_booleans_store_only_what_was_typed() -> Result<(), Box<dyn Error>> {
+    for (namespace, parent, name, file, sibling, bound) in [
+        (
+            "core",
+            "telemetry",
+            "enabled",
+            "user/config.yaml",
+            ("theme", "dark"),
+            Some("IX_TELEMETRY"),
+        ),
+        (
+            "core",
+            "updateCheck",
+            "enabled",
+            "user/config.yaml",
+            ("theme", "dark"),
+            Some("IX_UPDATE_CHECK"),
+        ),
+        (
+            "local",
+            "domain",
+            "enableExternal",
+            "user/config.d/local.yaml",
+            ("domain.external", "public.invalid"),
+            None,
+        ),
+    ] {
+        let fixture = Fixture::new()?;
+        let store = fixture.store(true)?;
+        let key = format!("{parent}.{name}");
+        let resolved = |env: Option<&'static str>| -> Result<_, ConfigError> {
+            let env = |name: &str| env.filter(|_| bound == Some(name)).map(OsString::from);
+            Ok(store.snapshot(namespace, &env, &[])?.get(&key).cloned())
+        };
+        let stored = |value: bool| -> Result<_, std::io::Error> {
+            Ok(fs::read_to_string(fixture.path(file))?.contains(&format!("  {name}: {value}\n")))
+        };
+        for expected in [false, true] {
+            store.set(namespace, &key, &expected.to_string())?;
+            assert!(stored(expected)?, "{key} {expected}");
+            assert_eq!(resolved(None)?, Some(json!(expected)));
+        }
+        for expected in [false, true] {
+            store.set(namespace, parent, &json!({ name: expected }).to_string())?;
+            assert!(stored(expected)?, "{parent} {expected}");
+        }
+
+        let before = fs::read(fixture.path(file))?;
+        let nested = [json!("true"), json!("false"), json!(1)]
+            .map(|value| (parent, json!({ name: value }).to_string()));
+        for (key, raw) in ["0", "1", "no", "off", "TRUE", " true", ""]
+            .map(|raw| (key.as_str(), raw.to_owned()))
+            .into_iter()
+            .chain(nested)
+        {
+            let error = store
+                .set(namespace, key, &raw)
+                .expect_err("only a boolean is accepted");
+            assert_eq!(error.code(), ErrorCode::InvalidField, "{key} {raw}");
+            assert_eq!(fs::read(fixture.path(file))?, before, "{key} {raw}");
+        }
+        if bound.is_some() {
+            for (value, expected) in [("true", true), ("false", false), ("0", false), ("1", false)]
+            {
+                assert_eq!(resolved(Some(value))?, Some(json!(expected)), "{value}");
+            }
+        }
+
+        for value in ["'true'", "'false'", "1"] {
+            fixture.yaml(file, &format!("{parent}:\n  {name}: {value}\n"))?;
+            assert_eq!(resolved(None)?, Some(json!(false)), "{key} {value}");
+            store.set(namespace, sibling.0, sibling.1)?;
+            assert!(stored(false)?, "{key} {value}");
+        }
+    }
     Ok(())
 }
 
@@ -509,56 +589,66 @@ fn an_empty_or_null_edit_preserves_the_original_mapping() -> Result<(), Box<dyn 
     Ok(())
 }
 
-#[trace("FR-076-AC-5")]
 #[test]
-fn removes_one_map_entry_and_leaves_absent_entries_unwritten() -> Result<(), Box<dyn Error>> {
+#[trace("FR-126-AC-2", "FR-128-AC-1")]
+fn a_map_entry_is_removed_only_at_its_expected_value() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;
     let store = fixture.store(true)?;
-    assert!(!store.remove("core", "auth.hosts.one")?);
-    assert!(fixture.0.path().read_dir()?.next().is_none());
-
-    for host in ["one", "two"] {
-        store.set(
-            "core",
-            &format!("auth.hosts.{host}"),
-            r#"{"expiresAt": 7, "audience": "fixture"}"#,
-        )?;
-    }
-    store.set("core", "theme", "dark")?;
-    let file = fixture.path("user/config.yaml");
-    let before = fs::read(&file)?;
-    assert!(!store.remove("core", "auth.hosts.three")?);
-    for key in ["theme", "auth.hosts", "auth.hosts.one.expiresAt", ""] {
-        let error = store.remove("core", key).err();
+    let path = fixture.yaml(
+        "user/config.d/local.yaml",
+        "tunnel:\n  autoStart: true\n  exposed:\n    docs: {}\n    blog:\n      hostname: blog.test.dev\n",
+    )?;
+    let check = |name: &str, expected: Option<&serde_json::Value>, remove: bool| {
+        store.check_entry("local", "tunnel.exposed", name, expected, remove)
+    };
+    let before = fs::read_to_string(&path)?;
+    let (docs, other) = (json!({"hostname": null}), json!({"hostname": "x.test.dev"}));
+    for (name, expected) in [
+        ("docs", Some(&other)),
+        ("docs", None),
+        ("gone", Some(&docs)),
+    ] {
         assert_eq!(
-            error.map(|error| error.code()),
-            Some(ErrorCode::InvalidField),
-            "{key}"
+            check(name, expected, true).err().map(|error| error.code()),
+            Some(ErrorCode::EditConflict),
+            "{name}"
         );
     }
-    assert_eq!(fs::read(&file)?, before);
-
-    assert!(store.remove("core", "auth.hosts.one")?);
-    let snapshot = store.snapshot("core", &empty_env, &[])?;
+    check("docs", Some(&docs), false)?;
+    check("gone", None, true)?;
+    assert_eq!(fs::read_to_string(&path)?, before);
+    check("docs", Some(&docs), true)?;
+    let snapshot = store.snapshot("local", &empty_env, &[])?;
     assert_eq!(
-        snapshot.get("auth.hosts"),
-        Some(&json!({"two": {"expiresAt": 7, "audience": "fixture"}}))
+        snapshot.get("tunnel.exposed"),
+        Some(&json!({"blog": {"hostname": "blog.test.dev"}}))
     );
-    assert_eq!(snapshot.get("theme"), Some(&json!("dark")));
-    let entries = fixture.path("user").read_dir()?.count();
-    assert_eq!(entries, 1);
+    assert_eq!(snapshot.get("tunnel.autoStart"), Some(&json!(true)));
+    Ok(())
+}
 
-    for (yaml, code) in [
-        (
-            "auth:\n  hosts:\n    two: {expiresAt: 7}\nunknown: 1\n",
-            ErrorCode::InvalidField,
-        ),
-        ("auth: [\n", ErrorCode::InvalidYaml),
-    ] {
-        write_private(&file, yaml)?;
-        let error = store.remove("core", "auth.hosts.two").err();
-        assert_eq!(error.map(|error| error.code()), Some(code));
-        assert_eq!(fs::read_to_string(&file)?, yaml);
-    }
+#[cfg(unix)]
+#[test]
+#[trace("FR-126-AC-3")]
+fn an_owner_file_is_replaced_as_a_whole_or_kept() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::new()?;
+    let path = fixture.path("user/state/record.json");
+    let file = OwnerFile::new(path.clone());
+    assert_eq!(file.read()?, None);
+    assert!(!path.exists());
+    file.update::<ConfigError>(|current| {
+        assert_eq!(current, None);
+        Ok(b"first".to_vec())
+    })?;
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    let refused = file.update(|current| {
+        assert_eq!(current.as_deref(), Some(b"first".as_slice()));
+        Err(ConfigError::EditConflict(path.clone()))
+    });
+    assert!(refused.is_err());
+    assert_eq!(file.read()?.as_deref(), Some(b"first".as_slice()));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert!(file.read().is_err());
     Ok(())
 }
