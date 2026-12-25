@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Legacy-compatible namespace locking, reads and atomic publication (FR-076).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ix_trace_rs::implements;
+use tempfile::{Builder, NamedTempFile};
+
+use crate::schema::Document;
+use crate::snapshot::{set_path, unregistered};
+use crate::{
+    ConfigError, ConfigRoots, ConfigSnapshot, Environment, FlagOverride, Namespace, Origin,
+};
+
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+const LOCK_DEADLINE: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+const STALE_AGE: Duration = Duration::from_secs(30);
+const MANAGED: &str = "# Managed by ix — `ix config edit` to modify safely.\n";
+
+/// Store bound to a selected set of roots and namespace owners.
+pub struct ConfigStore<'a> {
+    roots: ConfigRoots,
+    namespaces: &'a [Namespace],
+}
+
+impl<'a> ConfigStore<'a> {
+    /// Bind storage to a registry. Duplicate namespace ownership is rejected.
+    ///
+    /// # Errors
+    /// Returns an error if the namespace IDs are not unique.
+    pub fn new(roots: ConfigRoots, namespaces: &'a [Namespace]) -> Result<Self, ConfigError> {
+        let mut ids = std::collections::BTreeSet::new();
+        if !namespaces.iter().all(|entry| ids.insert(entry.id())) {
+            return Err(ConfigError::InvalidDeclaration("duplicate namespace ID"));
+        }
+        Ok(Self { roots, namespaces })
+    }
+
+    /// Roots shared by commands in this invocation.
+    #[must_use]
+    pub const fn roots(&self) -> &ConfigRoots {
+        &self.roots
+    }
+
+    /// All admitted schemas in the invocation registry.
+    #[must_use]
+    pub const fn namespaces(&self) -> &[Namespace] {
+        self.namespaces
+    }
+
+    /// Find the owner of a caller-supplied namespace name.
+    ///
+    /// # Errors
+    /// Returns a typed error if the namespace is unregistered.
+    pub fn namespace(&self, name: &str) -> Result<Namespace, ConfigError> {
+        self.namespaces
+            .iter()
+            .find(|entry| entry.id().as_str() == name)
+            .copied()
+            .ok_or_else(|| {
+                ConfigError::UnknownNamespace(
+                    self.namespaces
+                        .iter()
+                        .map(|entry| entry.id().as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            })
+    }
+
+    /// Read this invocation's resolved settings for a registered namespace.
+    ///
+    /// # Errors
+    /// Returns an error for an unregistered namespace or inconsistent schema.
+    pub fn snapshot(
+        &self,
+        name: &str,
+        env: &impl Environment,
+        flags: &[FlagOverride<'_>],
+    ) -> Result<ConfigSnapshot, ConfigError> {
+        let namespace = self.namespace(name)?;
+        ConfigSnapshot::resolve(
+            namespace,
+            self.roots.user_file(namespace.id()),
+            self.roots.project_file(namespace.id()),
+            env,
+            flags,
+        )
+    }
+
+    /// Report unowned files by name, without reading their contents.
+    ///
+    /// # Errors
+    /// Returns an error if an enabled namespace directory cannot be listed.
+    #[implements("FR-077-AC-3")]
+    pub fn unregistered_files(&self) -> Result<Vec<(Origin, PathBuf)>, ConfigError> {
+        let mut files = Vec::new();
+        for (root, origin) in std::iter::once((self.roots.user(), Origin::User))
+            .chain(self.roots.project().map(|root| (root, Origin::Project)))
+        {
+            files.extend(
+                unregistered(root, self.namespaces)?
+                    .into_iter()
+                    .map(|path| (origin, path)),
+            );
+        }
+        Ok(files)
+    }
+
+    /// Atomically update one field in the persistent user layer.
+    ///
+    /// # Errors
+    /// Returns an error for unknown or invalid fields, unsafe or malformed files,
+    /// a busy lock or unsuccessful publication. The prior file remains intact.
+    #[implements(
+        "FR-076-AC-1",
+        "FR-076-AC-2",
+        "FR-076-AC-4",
+        "FR-051-AC-2",
+        "FR-047-AC-3"
+    )]
+    pub fn set(&self, namespace: &str, key: &str, raw: &str) -> Result<PathBuf, ConfigError> {
+        let namespace = self.namespace(namespace)?;
+        let file = self.roots.user_file(namespace.id());
+        let parts = key.split('.').collect::<Vec<_>>();
+        let value = namespace.parse_edit(&parts, raw)?;
+        ensure_parent(&file)?;
+        let _lock = WriterLock::acquire(&file)?;
+        let mut document = read_document(&file)?.unwrap_or_default();
+        namespace.validate(document.clone())?;
+        set_path(&mut document, &parts, value);
+        let validated = namespace.validate(document)?;
+        publish(&file, &encode(&file, &validated)?)?;
+        Ok(file)
+    }
+
+    /// Run an explicit whole-file editing transaction.
+    ///
+    /// The callback sees a private staging path. Other writers can run while the
+    /// callback is open. Commit requires the same user file bytes observed before
+    /// the callback and a valid staged document.
+    ///
+    /// # Errors
+    /// Returns a typed error for editor failure, invalid YAML or schema, a busy
+    /// lock, a concurrent change or unsuccessful publication.
+    #[implements("FR-076-AC-2", "FR-076-AC-3", "FR-051-AC-2", "FR-047-AC-3")]
+    pub fn edit(
+        &self,
+        namespace: &str,
+        editor: impl FnOnce(&Path) -> Result<(), ConfigError>,
+    ) -> Result<PathBuf, ConfigError> {
+        let namespace = self.namespace(namespace)?;
+        let file = self.roots.user_file(namespace.id());
+        ensure_parent(&file)?;
+        let (original, staged) = {
+            let _lock = WriterLock::acquire(&file)?;
+            let original = read_bytes(&file)?;
+            let contents = match &original {
+                Some(bytes) => bytes.clone(),
+                None => encode(&file, &namespace.validate(Document::new())?)?,
+            };
+            let mut staged = temp_file(&file)?;
+            staged
+                .write_all(&contents)
+                .map_err(|error| ConfigError::io("stage", &file, error))?;
+            (original, staged.into_temp_path())
+        };
+        editor(&staged)?;
+        let edited = read_bytes(&staged)?.ok_or(ConfigError::EditorFailed)?;
+        let _lock = WriterLock::acquire(&file)?;
+        if read_bytes(&file)? != original {
+            return Err(ConfigError::EditConflict(file));
+        }
+        namespace.validate(decode(&file, &edited)?)?;
+        publish(&file, &edited)?;
+        Ok(file)
+    }
+}
+
+pub(crate) fn read_document(path: &Path) -> Result<Option<Document>, ConfigError> {
+    read_bytes(path)?
+        .map(|bytes| decode(path, &bytes))
+        .transpose()
+}
+
+fn decode(path: &Path, bytes: &[u8]) -> Result<Document, ConfigError> {
+    yaml_serde::from_slice::<Option<Document>>(bytes)
+        .map(Option::unwrap_or_default)
+        .map_err(|_| ConfigError::InvalidYaml(path.into()))
+}
+
+fn encode(path: &Path, document: &Document) -> Result<Vec<u8>, ConfigError> {
+    let yaml = yaml_serde::to_string(document)
+        .map_err(|_| ConfigError::InvalidDeclaration("YAML serialization"))?;
+    let contents = format!("{MANAGED}{yaml}").into_bytes();
+    if u64::try_from(contents.len()).map_or(true, |length| length > MAX_FILE_BYTES) {
+        return Err(ConfigError::FileTooLarge(path.into()));
+    }
+    Ok(contents)
+}
+
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
+    let Some(file) = open_regular(path)? else {
+        return Ok(None);
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| ConfigError::io("inspect", path, error))?;
+    if !metadata.is_file() {
+        return Err(ConfigError::UnsafeFile(path.into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(ConfigError::UnsafePermissions(path.into()));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ConfigError::io("read", path, error))?;
+    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_FILE_BYTES) {
+        return Err(ConfigError::FileTooLarge(path.into()));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn open_regular(path: &Path) -> Result<Option<File>, ConfigError> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+
+    match open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(file) => Ok(Some(File::from(file))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP) => Err(ConfigError::UnsafeFile(path.into())),
+        Err(error) => Err(ConfigError::io("open", path, error.into())),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_regular(path: &Path) -> Result<Option<File>, ConfigError> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => File::open(path)
+            .map(Some)
+            .map_err(|error| ConfigError::io("open", path, error)),
+        Ok(_) => Err(ConfigError::UnsafeFile(path.into())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ConfigError::io("open", path, error)),
+    }
+}
+
+fn ensure_parent(path: &Path) -> Result<(), ConfigError> {
+    let parent = path
+        .parent()
+        .ok_or(ConfigError::RootUnavailable("namespace"))?;
+    let mut options = fs::DirBuilder::new();
+    options.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        options.mode(0o700);
+    }
+    options
+        .create(parent)
+        .map_err(|error| ConfigError::io("create parent directory for", path, error))
+}
+
+fn temp_file(path: &Path) -> Result<NamedTempFile, ConfigError> {
+    let parent = path
+        .parent()
+        .ok_or(ConfigError::RootUnavailable("namespace"))?;
+    Builder::new()
+        .prefix(".ix-config-")
+        .suffix(".yaml")
+        .tempfile_in(parent)
+        .map_err(|error| ConfigError::io("stage", path, error))
+}
+
+fn publish(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
+    let mut staged = temp_file(path)?;
+    staged
+        .write_all(contents)
+        .and_then(|()| staged.as_file().sync_all())
+        .map_err(|error| ConfigError::io("write", path, error))?;
+    staged
+        .persist(path)
+        .map_err(|error| ConfigError::io("replace", path, error.error))?;
+    Ok(())
+}
+
+struct WriterLock(PathBuf);
+
+impl WriterLock {
+    fn acquire(file: &Path) -> Result<Self, ConfigError> {
+        let lock = file.as_os_str().to_owned() + ".lock";
+        let path = PathBuf::from(lock);
+        let start = Instant::now();
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        loop {
+            match options.open(&path) {
+                Ok(mut file) => {
+                    let acquired = Self(path);
+                    writeln!(file, "{}", std::process::id())
+                        .map_err(|error| ConfigError::io("write lock for", &acquired.0, error))?;
+                    return Ok(acquired);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if start.elapsed() >= LOCK_DEADLINE {
+                        return Err(ConfigError::LockTimeout(path));
+                    }
+                    if !reclaim_stale(&path) {
+                        std::thread::sleep(LOCK_RETRY);
+                    }
+                }
+                Err(error) => return Err(ConfigError::io("lock", file, error)),
+            }
+        }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn reclaim_stale(path: &Path) -> bool {
+    let Ok(metadata) = path.symlink_metadata() else {
+        return false;
+    };
+    let old_enough = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|elapsed| elapsed >= STALE_AGE);
+    if !metadata.is_file() || !old_enough {
+        return false;
+    }
+    let mut bytes = String::new();
+    let owner = open_regular(path)
+        .ok()
+        .flatten()
+        .and_then(|file| file.take(64).read_to_string(&mut bytes).ok())
+        .and_then(|_| bytes.trim().parse::<i32>().ok())
+        .filter(|pid| *pid > 0);
+    if owner.is_some_and(process_exists) {
+        return false;
+    }
+    let Ok(current) = path.symlink_metadata() else {
+        return false;
+    };
+    same_lock(&metadata, &current) && fs::remove_file(path).is_ok()
+}
+
+#[cfg(unix)]
+fn same_lock(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    before.dev() == after.dev() && before.ino() == after.ino()
+}
+
+#[cfg(not(unix))]
+fn same_lock(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    before.created().ok() == after.created().ok() && before.modified().ok() == after.modified().ok()
+}
+
+#[cfg(unix)]
+fn process_exists(pid: i32) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+    Pid::from_raw(pid).is_some_and(|pid| test_kill_process(pid) != Err(Errno::SRCH))
+}
+
+#[cfg(not(unix))]
+fn process_exists(_pid: i32) -> bool {
+    true
+}
