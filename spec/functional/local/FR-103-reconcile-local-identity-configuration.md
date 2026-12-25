@@ -26,6 +26,8 @@ The controller SHALL condition writes on the resource versions and serialize Rus
 
 Reconcile and observe the deployment with the requested positive rollout timeout (default 120 seconds). A partial apply, unresolved write or rollout failure returns the last confirmed stage. If observation detects a later writer restored the removed reference, then the controller SHALL report a conflict and retain the secret key. Retry re-reads values and rollout state, preserves already committed or independently changed keys and does not restart a rollout already applying the same configuration.
 
+When a settings mutation writes or retains a credential reference, the controller SHALL bind the selected Secret key and value to the confirmed Secret resource version. Check that binding before applying the reference, before requesting rollout and after observed rollout. A replacement, disappearance or version conflict cannot be reported as success. Keep the bound values in protected memory and retain unrelated settings and credentials.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -35,6 +37,7 @@ Reconcile and observe the deployment with the requested positive rollout timeout
 | FR-103-AC-3 | Social add, update, list, show and removal preserve unrelated or legacy values and redact credentials. Invalid provider shape or normalized key collision fails before writing. Removing the last provider disables social login. | Test |
 | FR-103-AC-4 | Denied or malformed reads prevent writes. A conflict, failure between writes, or timeout reports the last confirmed stage. Retry observes resource versions and deployment generation, preserving unrelated concurrent values and skipping an already requested rollout. | Test |
 | FR-103-AC-5 | After social removal writes its ConfigMap change, an external writer restores the reference without changing the Secret version. The restored reference still resolves, and observing it reports conflict. Removal and a fresh retry issue zero Secret-key deletions, and a completed reference removal reports deferred cleanup. | Test |
+| FR-103-AC-6 | An external writer replaces or removes the selected credential after publication or while rollout runs. Each case returns conflict or unresolved with no success result. Before a rollout request, observed drift prevents that request. Unrelated keys survive. | Test |
 
 ## Dependencies
 

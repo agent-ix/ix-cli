@@ -22,6 +22,8 @@ The recovery authority covers both in-pod `identity.cli reset-admin` and publica
 
 Creation and reset of an administrator SHALL occur only through the installed in-pod management CLI. A definitive ambiguous result shows the safe `--user` guidance. Denial, database failure, malformed output, interruption and uncertain execution are distinct from no administrator. If the result could have committed and publication cannot be confirmed, then the host SHALL report incomplete recovery and require explicit operator action.
 
+Before invoking seed or reset, admit a usable HTTPS login URL from the selected identity deployment's declared public origin. Missing, ambiguous or HTTP-only configuration refuses before exec. The admitted URL is used both for protected Secret publication and for the final result. The in-pod result's URL is advisory because older identity versions may return HTTP even after committing. It cannot replace the preflight URL or invalidate an otherwise valid committed credential.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -29,6 +31,7 @@ Creation and reset of an administrator SHALL occur only through the installed in
 | FR-097-AC-1 | Both spellings and both supplied selector forms call the same exec-only recovery and Secret publication operation against the verified cluster. | Test |
 | FR-097-AC-2 | An unqualified definitive no-admin response invokes seed once. Named target not found, ambiguity, under-scoped access, database failure and malformed output produce zero seed calls and Secret writes. | Test |
 | FR-097-AC-3 | Losing the reply or failing Secret publication after recovery reports the affected stage and issues no second reset. No HTTP, ingress, port forward or services proxy can reach administrator creation or reset. | Test |
+| FR-097-AC-4 | The released chart's HTTP-only default refuses before seed or reset. With an admitted HTTPS origin, a committed response containing the legacy HTTP URL still publishes and reports the protected credential with only the preflight HTTPS URL. | Test |
 
 ## Dependencies
 
