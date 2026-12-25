@@ -40,7 +40,12 @@ pub(crate) fn publish(
     dependencies: &[&str],
 ) -> Result<Published, Box<dyn Error>> {
     let mut archive = tar::Builder::new(Vec::new());
-    let program = fs::read(executable)?;
+    let program = fs::read(executable).map_err(|error| {
+        format!(
+            "run `cargo test -p ix` without a test name to build {}: {error}",
+            executable.display()
+        )
+    })?;
     for (path, bytes, mode) in [
         (MANIFEST_FILE, manifest.as_bytes(), 0o400),
         ("bin/demo", &program, 0o500),
