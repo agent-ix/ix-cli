@@ -21,7 +21,6 @@ use super::{Code, Failure, Report, required, text};
 const DEADLINE: Duration = Duration::from_secs(30);
 pub(super) const AUTH: &str = "auth";
 pub(super) const SYSTEM: &str = "system";
-pub(super) const IDENTITY: &str = "identity";
 
 pub(super) struct Client<'a, E> {
     executor: &'a E,

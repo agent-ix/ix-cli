@@ -360,12 +360,14 @@ impl<E: Executor> Store for Client<'_, E> {
             self.allow("create", "configmaps", AUTH)?;
             self.allow("get", "deployments/identity", AUTH)?;
             self.allow("patch", "deployments/identity", AUTH)?;
+            self.allow("list", "deployments", AUTH)?;
             self.allow("watch", "deployments", AUTH)?;
             if uses_credentials {
                 self.allow("patch", "secrets/identity-secrets", AUTH)?;
                 self.allow("create", "secrets", AUTH)?;
             }
-            let _ = deployment(self)?;
+            let deployment = deployment(self)?;
+            require_settings_bindings(&deployment)?;
         }
         Ok(())
     }
@@ -502,6 +504,43 @@ fn deployment(client: &Client<'_, impl Executor>) -> Result<serde_json::Value, F
     Ok(deployment)
 }
 
+fn require_settings_bindings(deployment: &serde_json::Value) -> Result<(), Failure> {
+    let containers = deployment
+        .pointer("/spec/template/spec/containers")
+        .and_then(serde_json::Value::as_array);
+    let matches = containers
+        .into_iter()
+        .flatten()
+        .filter(|container| {
+            container.get("name").and_then(serde_json::Value::as_str) == Some("identity")
+                && container
+                    .get("envFrom")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|sources| {
+                        [
+                            ("/configMapRef/name", "identity-config"),
+                            ("/secretRef/name", "identity-secrets"),
+                        ]
+                        .into_iter()
+                        .all(|(path, expected)| {
+                            sources.iter().any(|source| {
+                                source.pointer(path).and_then(serde_json::Value::as_str)
+                                    == Some(expected)
+                            })
+                        })
+                    })
+        })
+        .count();
+    if matches == 1 {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            Code::Unavailable,
+            "The selected identity deployment does not declare the required settings sources.",
+        ))
+    }
+}
+
 fn providers(data: &Values) -> Result<Vec<Provider>, Failure> {
     if let Some(json) = data.get(PROVIDERS) {
         return serde_json::from_str(json).map_err(|_| Failure::protocol());
@@ -534,8 +573,17 @@ fn providers(data: &Values) -> Result<Vec<Provider>, Failure> {
 fn effective_ref(settings: &Values, candidate: &str, secrets: &Values) -> Option<String> {
     settings
         .get(candidate)
-        .filter(|key| secrets.get(*key).is_some_and(|value| !value.is_empty()))
+        .filter(|key| credential_present(secrets, key))
         .cloned()
+}
+
+fn credential_present(secrets: &Values, reference: &str) -> bool {
+    secrets.get(reference).is_some_and(|encoded| {
+        STANDARD
+            .decode(encoded)
+            .map(Zeroizing::new)
+            .is_ok_and(|value| !value.is_empty())
+    })
 }
 
 fn credential_input(
@@ -702,11 +750,9 @@ fn run_with(
                     provider.client_secret_ref.clone(),
                     credential_input(read)?.to_string(),
                 );
-            } else if let Some(entry) = existing.filter(|entry| {
-                secrets
-                    .get(&entry.client_secret_ref)
-                    .is_some_and(|value| !value.is_empty())
-            }) {
+            } else if let Some(entry) =
+                existing.filter(|entry| credential_present(&secrets, &entry.client_secret_ref))
+            {
                 provider
                     .client_secret_ref
                     .clone_from(&entry.client_secret_ref);

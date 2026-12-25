@@ -10,7 +10,13 @@ mod settings;
 
 use admin::BootstrapReport;
 
-#[expect(unused_imports, reason = "the AGE-2352 bootstrap composition consumes this callback")]
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "the AGE-2352 bootstrap composition consumes this callback"
+    )
+)]
 pub(crate) use admin::seed_admin;
 
 use std::env;

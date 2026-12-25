@@ -701,4 +701,34 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    #[trace("FR-096-AC-1", "FR-104-AC-1", "FR-104-AC-3")]
+    fn confirmed_seed_delivers_the_credential_once_after_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fixture = ExecutorFixture::default();
+        fixture.replies.borrow_mut().push_back(credential_reply()?);
+        let report =
+            super::super::seed_admin(&fixture, &fixture.context(dir.path())?, "example.test")?;
+        assert_eq!(*fixture.writes.borrow(), 1);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let terminal = crate::terminal::Terminal::piped();
+        let mut session = terminal.diagnostic_session(
+            &mut stderr,
+            ix_cli_kit::streams::DiagnosticsFormat::default(),
+        );
+        let mut output = crate::dispatch::InvocationOutput {
+            stdout: &mut stdout,
+            renderer: terminal.stdout,
+            terminal: &mut session,
+        };
+        super::super::render_bootstrap(report, &mut output)?;
+        let stdout = String::from_utf8(stdout)?;
+        assert_eq!(stdout.matches(SECRET_SENTINEL).count(), 1);
+        assert!(stdout.contains("kubeconfig issue"));
+        assert!(stderr.is_empty());
+        Ok(())
+    }
 }

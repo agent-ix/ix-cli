@@ -307,7 +307,45 @@ impl Request {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopedOperation {
+    Invite,
+    Revoke,
+    Create,
+    Reset,
+    List,
+    Add,
+    Promote,
+    Remove,
+}
+
+impl Command {
+    const fn scoped_operation(&self) -> Option<ScopedOperation> {
+        Some(match self {
+            Self::Invite(_) => ScopedOperation::Invite,
+            Self::Uninvite(_) => ScopedOperation::Revoke,
+            Self::Create(_) => ScopedOperation::Create,
+            Self::Reset { .. } => ScopedOperation::Reset,
+            Self::Membership { action, .. } => match action {
+                Membership::List => ScopedOperation::List,
+                Membership::Add { .. } => ScopedOperation::Add,
+                Membership::SetDefault(_) => ScopedOperation::Promote,
+                Membership::Remove(_) => ScopedOperation::Remove,
+            },
+            Self::Claim { .. } | Self::Rotate { .. } | Self::TestEmail(_) => return None,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ScopedActor {
+    cluster: String,
+    subject: String,
+}
+
 struct TenantGrant {
+    actor: ScopedActor,
+    operation: ScopedOperation,
     tenant: TenantId,
 }
 
@@ -328,6 +366,8 @@ enum Authority {
 /// again at account lookup and mutation. No current production provider
 /// has that contract.
 trait Transport {
+    /// The verified actor and target retained by the selected provider.
+    fn actor(&self) -> Option<&ScopedActor>;
     fn admit(&mut self, request: &Command) -> Result<Authority, Failure>;
     fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure>;
 }
@@ -335,6 +375,10 @@ trait Transport {
 pub(super) struct Unadmitted;
 
 impl Transport for Unadmitted {
+    fn actor(&self) -> Option<&ScopedActor> {
+        None
+    }
+
     fn admit(&mut self, _request: &Command) -> Result<Authority, Failure> {
         Err(Failure::missing_provider())
     }
@@ -435,6 +479,20 @@ fn run_with(
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
 ) -> Result<Report, Failure> {
     let grant = transport.admit(&request.0)?;
+    let scoped = match &grant {
+        Authority::Scoped(grant) => Some(grant),
+        Authority::Reset(admission) => Some(&admission.grant),
+        _ => None,
+    };
+    if let Some(scoped) = scoped
+        && (transport.actor() != Some(&scoped.actor)
+            || request.0.scoped_operation() != Some(scoped.operation))
+    {
+        return Err(Failure::new(
+            Code::Denied,
+            "Identity authority belongs to a different target, subject or operation.",
+        ));
+    }
     match (request.0, grant) {
         (Command::Invite(request), Authority::Scoped(grant)) => {
             let result = invite(transport, &grant, &request)?;
@@ -700,6 +758,7 @@ mod tests {
 
     struct Recorded {
         grant: Option<Authority>,
+        actor: ScopedActor,
         replies: VecDeque<Result<Reply, Failure>>,
         actions: Vec<Observation>,
     }
@@ -733,6 +792,7 @@ mod tests {
         ) -> Self {
             Self {
                 grant: Some(grant),
+                actor: actor(),
                 replies: replies.into_iter().collect(),
                 actions: Vec::new(),
             }
@@ -740,8 +800,17 @@ mod tests {
     }
 
     impl Transport for Recorded {
-        fn admit(&mut self, _request: &Command) -> Result<Authority, Failure> {
-            self.grant.take().ok_or_else(Failure::missing_provider)
+        fn actor(&self) -> Option<&ScopedActor> {
+            Some(&self.actor)
+        }
+
+        fn admit(&mut self, request: &Command) -> Result<Authority, Failure> {
+            let grant = self.grant.take().ok_or_else(Failure::missing_provider)?;
+            if let Authority::Scoped(mut grant) = grant {
+                grant.operation = request.scoped_operation().ok_or_else(Failure::protocol)?;
+                return Ok(Authority::Scoped(grant));
+            }
+            Ok(grant)
         }
 
         fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure> {
@@ -816,8 +885,17 @@ mod tests {
 
     fn scope() -> Authority {
         Authority::Scoped(TenantGrant {
+            actor: actor(),
+            operation: ScopedOperation::Invite,
             tenant: TenantId(OWN.into()),
         })
+    }
+
+    fn actor() -> ScopedActor {
+        ScopedActor {
+            cluster: "fixture-cluster".into(),
+            subject: USER.into(),
+        }
     }
 
     fn invite() -> Invite {
@@ -965,6 +1043,8 @@ mod tests {
         let reset = |expiry| {
             Authority::Reset(ResetAdmission {
                 grant: TenantGrant {
+                    actor: actor(),
+                    operation: ScopedOperation::Reset,
                     tenant: TenantId(OWN.into()),
                 },
                 expiry,
