@@ -27,6 +27,7 @@ from static discovery to receipt verification, activation, recovery and use.
 - [FR-132 Require declared module configuration and secrets](./FR-132-require-declared-module-inputs.md)
 - [FR-133 Manage module trust and operation grants](./FR-133-manage-operator-authority.md)
 - [FR-180 Admit a module's deployment definition](./FR-180-module-deployment-definitions.md)
+- [FR-201 Report the lifecycle state of each module receipt](./FR-201-report-module-state.md)
 
 ## Verification
 
@@ -39,4 +40,3 @@ Use trace tags with criterion IDs and deterministic hooks at the transition
 under test. Assert the typed result, committed snapshot and relevant
 call logs. Use isolated roots and positive synchronization events instead
 of ambient installations or timing-based race assertions.
-* [FR-201 Report the lifecycle state of each module receipt](./FR-201-report-module-state.md)

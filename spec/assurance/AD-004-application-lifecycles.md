@@ -59,7 +59,7 @@ An update is resolve, verify, install and activate of another version. It has no
 
 Eligibility is a separate condition of an `Active` receipt: `Eligible` or `Ineligible(LifecycleCode)`. Revoked trust, damaged content or an unreadable authority makes a receipt ineligible and does not change its state.
 
-**Publication.** Each scope has its own machine. [FR-063](../functional/modules/FR-063-recover-publication.md) owns its rules.
+**Publication.** Each scope has its own machine. [FR-063](../functional/modules/FR-063-recover-module-publication.md) owns its rules.
 
 | State | Evidence | Next |
 |---|---|---|
@@ -367,7 +367,7 @@ Every code has one of four meanings for the operator: correct the request, satis
 - A lease holder never writes its operation to disk for other processes. They report `Held`, because a written name can outlive its process.
 - `Superseded` is persisted. The active set alone cannot tell a former selection from a receipt that was never active.
 - `CleanupPending`, exposure intent and the update journal are persisted for the same reason.
-- Rollback accepts an `Installed` receipt as well as a `Superseded` one, as [FR-062](../functional/modules/FR-062-activate-module-receipts.md) allows.
+- Rollback accepts an `Installed` receipt as well as a `Superseded` one, as [FR-062](../functional/modules/FR-062-publish-module-activations.md) allows.
 
 ### Requirements
 
@@ -398,13 +398,13 @@ The order is the order of work. Paths are relative to `crates/`. Line numbers re
 
 | ID | Gap | Files | Target |
 |---|---|---|---|
-| G-01 | *Defect.* Cluster status hides a `Running` pod that is not ready, such as one that crash-loops. It then prints "All pods healthy." FR-071 kept this filter from npm. | `ix-cluster/src/health.rs:102`, `ix/src/cluster.rs:368`, `ix/src/deployment/operations.rs:281` | FR-202 |
+| G-01 | *Defect.* Cluster status hides a `Running` pod that is not ready, such as one that crash-loops. It then prints "All pods healthy." FR-071 kept this filter from npm. | `ix-cluster/src/health.rs:109`, `ix/src/cluster.rs:368`, `ix/src/deployment/operations.rs:281` | FR-202 |
 | G-02 | *Defect.* Tunnel status shows only recorded hosts that are served. An `Active` exposure that is not served has no row, and the summary is successful. | `ix-tunnel/src/status.rs:135`, `ix/src/tunnel.rs:581` | FR-205 |
 | G-03 | *Defect.* A hard kill during self-update leaves a new, unverified binary and an orphan copy. Nothing reports them. | `ix/src/update/install.rs:163`, `ix/src/doctor.rs` | FR-206 |
-| G-04 | *Defect.* An observation drops the reason of an unusable revision. `ReleaseObservation::Unknown` has no reason, so the halt advice is lost. | `ix-deploy/src/live.rs:566`, `ix-deploy/src/plan.rs:274`, `ix-deploy/src/plan.rs:705` | FR-203 |
+| G-04 | Preflight explains an unfinished revision and names the halt. The later observation of the same release drops that reason, because `ReleaseObservation::Unknown` has none. | `ix-deploy/src/live.rs:566`, `ix-deploy/src/plan.rs:274`, `ix-deploy/src/plan.rs:705` | FR-203 |
 | G-05 | *Defect.* An unreadable update cache is shown as no cached check, and a clock before the epoch becomes zero. | `ix/src/update/check.rs:36`, `ix/src/update/check.rs:83`, `ix/src/update.rs:127` | `Unknown` head |
 | G-06 | No shared `Transition`, `EventSink` or `Clock` exists. | new `ix-lifecycle/`, `Cargo.toml` | FR-200 |
-| G-07 | A module receipt is only present and optionally active. `Installed` and `Superseded` look the same. `ModuleListing` has an optional activation in place of a state. | `ix-marketplace/src/lifecycle/model.rs:415`, `ix-marketplace/src/lifecycle/model.rs:500`, `ix-marketplace/src/lifecycle/store.rs:49`, `ix/src/lifecycle.rs:462` | FR-201 |
+| G-07 | A module receipt is only present and optionally active. `Installed` and `Superseded` look the same. `ModuleListing` has an optional activation in place of a state. | `ix-marketplace/src/lifecycle/model.rs:416`, `ix-marketplace/src/lifecycle/model.rs:504`, `ix-marketplace/src/lifecycle/store.rs:49`, `ix/src/lifecycle.rs:462` | FR-201 |
 | G-08 | Module publication emits no event. `FailurePoint` names the boundaries, and only fault injection reads them. | `ix-marketplace/src/lifecycle/engine.rs:416`, `ix-marketplace/src/lifecycle/model.rs:456` | FR-200 |
 | G-09 | No cluster state type exists. State is a `running` boolean per member, an optional `api_ready` boolean and an error. A halted cluster ends status in an error. | `ix-cluster/src/cluster.rs:250`, `ix-cluster/src/cluster.rs:339`, `ix-cluster/src/health.rs:16` | FR-202 |
 | G-10 | Cluster power and teardown emit no event. Bootstrap uses a closure over `InitProgress`. | `ix-cluster/src/cluster.rs:856`, `ix-cluster/src/cluster.rs:1011`, `ix-cluster/src/bootstrap.rs:391` | FR-200 |
@@ -418,7 +418,7 @@ The order is the order of work. Paths are relative to `crates/`. Line numbers re
 | G-18 | The connector stage is private and becomes text. `Workload` repeats `Rollout`. Tunnel operations emit no event. | `ix-tunnel/src/connector.rs:104`, `ix-tunnel/src/connector.rs:284`, `ix-tunnel/src/status.rs:19`, `ix-tunnel/src/controller.rs` | `TunnelEvent` |
 | G-19 | Automatic start turns each tunnel error into two cluster codes and text. | `ix/src/tunnel.rs:671`, `ix-cluster/src/cluster.rs:231` | the hook returns a typed warning |
 | G-20 | The host spells the cluster codes. Module and update failures reach the host as strings. `ExportError` has no `as_str`. | `ix/src/diagnostics.rs:44`, `ix/src/diagnostics.rs:329`, `ix/src/modules.rs:85`, `ix/src/update/install.rs:77`, `ix-telemetry/src/lib.rs:223` | one code enum per crate |
-| G-21 | Helm status is compared as text in two crates. | `ix-deploy/src/helm.rs:284`, `ix-tunnel/src/controller.rs:593`, `ix-tunnel/src/connector.rs:736`, `ix-tunnel/src/provider.rs:149` | one `RevisionState` decoder in `ix-deploy` |
+| G-21 | Helm status is compared as text in two crates. | `ix-deploy/src/helm.rs:290`, `ix-tunnel/src/controller.rs:593`, `ix-tunnel/src/connector.rs:736`, `ix-tunnel/src/provider.rs:149` | one `RevisionState` decoder in `ix-deploy` |
 | G-22 | Undecodable release values and Ingress evidence become absent. | `ix-tunnel/src/provider.rs:225`, `ix-tunnel/src/provider.rs:261` | `Unknown(reason)` |
 | G-23 | The age store phase is implied by files, and its file effects have no trait. The commands pass a cancellation check that never fires. | `ix-secrets/src/age_store/platform.rs:334`, `ix/src/secrets.rs:373`, `ix/src/secrets.rs:387`, `ix/src/secrets.rs:433` | `SecretEvent`, `AgeFiles` |
 | G-24 | Lifecycle code reads the clock directly. `ix-auth` has a private `Clock`. | `ix-cluster/src/health.rs:68`, `ix/src/lifecycle.rs:275`, `ix/src/update/check.rs:34`, `ix/src/identity/admin.rs:85`, `ix/src/marketplace.rs:215`, `ix-auth/src/transport.rs:97` | `Clock` |

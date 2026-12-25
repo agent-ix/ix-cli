@@ -19,7 +19,7 @@ When the operator asks for tunnel status, the controller shall report every expo
 
 ## Behavior
 
-An `Active` record whose release values or served hosts differ shall be reported as `drifted`, with each expected host that is missing. If the release or its Ingress cannot be read or decoded, then the exposure shall be `unknown` with a stable reason.
+If the release values or served hosts of an `Active` record differ, then the controller shall report `drifted` with each missing host. If the release or its Ingress cannot be read or decoded, then the exposure shall be `unknown` with a stable reason.
 
 The controller shall report the number of records that belong to another instance of the cluster. It shall not change them.
 

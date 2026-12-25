@@ -42,7 +42,7 @@ The Rust application already models many conditions as closed enums. Module publ
 
 - Events are not a journal. A crash loses them, and recovery reads the authority again.
 - JSON consumers get a versioned contract. Text output can change without a contract change.
-- The persisted receipt format gains one field, which needs a new format version. See gap G-02 in AD-004.
+- The persisted receipt format gains one field, which needs a new format version. See gap G-07 in AD-004.
 - The host loses its identity logic to a library crate. The binary keeps composition, parsing and presentation.
 
 ## Alternatives Considered

@@ -15,15 +15,15 @@ relationships:
 
 ## Description
 
-When the operator requests identity bootstrap or recovery, the identity owner shall resolve the bootstrap state of AD-004 and shall permit only its transitions.
+When the operator requests identity bootstrap or recovery, the identity owner shall resolve the bootstrap state of AD-004. It permits only the transitions of that lifecycle.
 
 ## Behavior
 
 The owner shall run the seed command only from `unseeded`. It shall check every right that the seed and the publication need before that command.
 
-After a confirmed seed, the owner shall report `published` only when the credential Secret was confirmed for the same generation. If the publication is not confirmed, then the state shall be `unresolved`. The owner shall not repeat the seed.
+When the seed is confirmed, the owner shall report `published` only when the credential Secret was confirmed for the same generation. If the publication is not confirmed, then the state shall be `unresolved`. The owner shall not repeat the seed.
 
-When an administrator exists, the owner shall ask the provider for the credential generation and compare it with the Secret. A match shall be `published` or `operational`, and bootstrap shall succeed without a write. If the provider cannot report a generation, then the state shall be `unresolved` with the reason `generation_unreported`.
+When an administrator exists, the owner shall ask the provider for the credential generation and compare it with the Secret. For a match, the state is `published` or `operational`, and bootstrap succeeds without a write. If the provider cannot report a generation, then the state shall be `unresolved` with the reason `generation_unreported`.
 
 From `unresolved` only an explicit recovery shall change the state.
 

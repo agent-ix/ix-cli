@@ -19,13 +19,13 @@ When a self-update starts, the host shall record its phase durably, so that a la
 
 ## Behavior
 
-Before the package manager starts, the host shall make a private copy of the executable and a journal durable. The journal shall contain the format version, phase, executable path, copy path and former revision. The host shall update the phase before each effect. It shall remove the journal after the copy was removed or restored.
+When an update is authorized, the host shall make a private copy of the executable and a journal durable. The package manager starts only after both are durable. The journal shall contain the format version, phase, executable path, copy path and former revision. The host shall update the phase before each effect. It shall remove the journal after the copy was removed or restored.
 
 An update shall hold an exclusive lock for its executable. If a journal exists and the lock is free, then the update was interrupted. `ix doctor` and the update check shall report this without a change.
 
 When the operator runs `ix update` after an interruption, the host shall verify the present executable first. If the verification passes, then the host shall remove the copy and the journal. If it fails, then the host shall restore the copy and report `update_rolled_back`. If the journal is unreadable or the copy is missing, then the host shall change nothing and report the exact path.
 
-An unreadable update cache shall be reported as unreadable. It shall not be reported as a missing check.
+If the update cache is unreadable, then the host shall report it as unreadable and not as a missing check.
 
 ## Acceptance Criteria
 
