@@ -1522,6 +1522,7 @@ dependencies = [
  "ix-ui",
  "jiff",
  "nix 0.31.4",
+ "process-wrap",
  "rustls",
  "semver",
  "serde",
@@ -1532,6 +1533,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.24",
+ "toml 1.2.3+spec-1.1.0",
  "url",
  "zeroize",
 ]
@@ -1553,7 +1555,7 @@ dependencies = [
 [[package]]
 name = "ix-cli-kit"
 version = "0.1.0"
-source = "git+https://github.com/agent-ix/ix-cli-kit?branch=main#e42ca200aa830d530e361d972437022630d3ef31"
+source = "git+https://github.com/agent-ix/ix-cli-kit?branch=main#2aa534686198b19d4c582c2f9f918d3e9eb0f645"
 dependencies = [
  "ix-trace-rs 0.1.3",
  "keyring",

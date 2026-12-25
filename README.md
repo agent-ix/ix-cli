@@ -28,6 +28,11 @@ the [ix-agent-skills README](../ix-agent-skills/README.md).
 `values.d/<app>.yaml` in the ix config directory. See
 [docs/site-values.md](docs/site-values.md).
 
+## Updates
+
+`ix update` updates the Rust `ix` through Cargo, and `ix doctor` checks its
+external tools. See [docs/update.md](docs/update.md).
+
 ## Local auth
 
 `ix local auth` manages the identity service on your local `ix-local`

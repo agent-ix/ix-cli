@@ -11,6 +11,7 @@ mod cluster;
 mod config;
 mod diagnostics;
 mod dispatch;
+mod doctor;
 mod elements;
 mod help;
 mod identity;
@@ -20,9 +21,11 @@ mod marketplace;
 #[cfg(all(test, unix))]
 mod module_tests;
 mod modules;
+mod probe;
 mod routes;
 mod secrets;
 mod terminal;
+mod update;
 
 use std::cell::{LazyCell, OnceCell};
 use std::ffi::OsString;

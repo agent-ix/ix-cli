@@ -32,5 +32,6 @@ The candidate records a supported previous Rust version and persistence formats.
 
 ## Dependencies
 
+- [Update owner](./FR-139-prove-update-owner.md), [explicit update](./FR-140-update-through-owner.md), [restore](./FR-141-restore-previous-binary.md), [automatic policy](./FR-142-cached-update-notices.md) and [environment doctor](./FR-143-environment-doctor.md)
 - [Release governance and ownership](../../assurance/AD-001-ix-application.md)
 - [Compatibility baseline](../../../docs/compatibility.md)

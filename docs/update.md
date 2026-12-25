@@ -1,0 +1,58 @@
+# Update the Rust `ix` and check its environment
+
+The Rust `ix` updates itself only when Cargo installed it from
+`https://github.com/agent-ix/ix-cli`. For any other installation, it prints the
+command to run and changes nothing.
+
+```sh
+ix update --check            # report the available commit
+ix update --check --offline  # report the last cached check
+ix update                    # update through Cargo
+ix doctor                    # check the installation and its external tools
+```
+
+## Ownership and pins
+
+`ix update` compares three facts: the path of the running binary, Cargo's install
+root and Cargo's receipt. If they do not agree, the owner is unconfirmed and the
+report names the fact that failed.
+
+An installation made with `--rev`, `--tag` or `--branch` is pinned. `ix` never
+replaces a pinned binary. To drop the pin, install without a selector:
+
+```sh
+cargo install --git https://github.com/agent-ix/ix-cli --locked --force ix
+```
+
+## Rollback
+
+`ix` keeps the previous binary until the new one reports the commit in Cargo's
+receipt. If the new binary fails that check, `ix` restores the previous one and
+returns `update_rolled_back`. The receipt then names the rejected commit, so
+updates stop until you run the `cargo install` command in the message.
+
+After a successful update, the report shows the command that returns to the
+previous commit. That command pins the installation.
+
+## Notices and automatic installation
+
+After a successful command in a terminal, `ix` can report a newer commit. It reads
+the repository at most once per `updateCheck.intervalHours` and caches the result.
+Scripts, CI and `--offline` commands get no check and no notice.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `updateCheck.enabled` | `true` | Check for a newer commit |
+| `updateCheck.intervalHours` | `24` | Hours between checks |
+| `autoInstall` in `config.d/update.yaml` | `false` | Install a newer commit after a fresh check |
+
+`IX_UPDATE_CHECK=false` disables checks. `IX_UPDATE_AUTO_INSTALL=true` enables
+installation. A project file or another configuration root cannot enable
+installation.
+
+## Doctor
+
+`ix doctor` accepts the surfaces `update`, `local`, `tunnel`, `elements` and
+`marketplace`. It runs only the local version command of each tool that those
+surfaces need, and prints a remedy for each problem. Any problem gives the partial
+exit status.

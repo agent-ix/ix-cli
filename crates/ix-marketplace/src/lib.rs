@@ -24,7 +24,8 @@ pub use ix_module::manifest::{ContributionRef, ModuleId};
 
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
-    CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, NativeFetcher, PackageFetcher,
+    CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MINIMUM_GIT, NativeFetcher,
+    PackageFetcher, read_repository_head,
 };
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
