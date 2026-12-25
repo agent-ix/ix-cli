@@ -16,7 +16,7 @@ The Rust host shall dispatch the four shipped configuration commands with the pi
 ## Behavior
 
 - `config get [plugin] <key>` shall default to `core`, print the resolved value or an unset listing on stdout, and identify the value's origin. Arrays and objects use compact JSON. An unknown namespace returns a typed failure.
-- `config set [plugin] <key> <value>` shall default to `core`, coerce scalars through the schema and accept JSON for arrays and objects. It shall report a successful update on stdout. The displayed key or value must be a declared configuration field.
+- `config set [plugin] <key> <value>` shall default to `core`, coerce scalars through the schema and accept JSON for arrays and objects. It shall report a successful update on stdout with the declared field and submitted value.
 - `config edit [plugin]` shall default to `core` and run the first selected editor from `VISUAL`, `EDITOR`, or `vi` with the staging path. The editor inherits the terminal streams. A completed valid edit reports success on stdout.
 - `config doctor` shall report registered user and project layers as valid, absent, or invalid and list unregistered YAML paths without reading their contents. Its origin metadata shall come from the same resolution as `config get`. It returns status `1` with its completed report when a registered input is invalid or unreadable. Unregistered files alone leave the status successful. Diagnostics use stderr, with stable error codes and sanitized field, layer and remedy information. Piped results contain no terminal control sequences.
 
