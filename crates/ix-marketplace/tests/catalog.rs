@@ -9,12 +9,14 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
+use std::thread;
 
 use ix_marketplace::{
     CatalogCache, CatalogEntry, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex,
-    CatalogSource, CatalogSourceId, ContributionKind, GitRevision, HttpsEndpoint, INDEX_FILENAME,
-    LocalCatalogPath, MAX_INDEX_BYTES, Marketplace, MetadataOrigin, ModuleName, NativeFetcher,
-    PublisherId, SearchMode, SearchReport, SearchRequest, SourceLocation, write_index,
+    CatalogSource, CatalogSourceId, CatalogSources, ContributionKind, GitRevision, HttpsEndpoint,
+    INDEX_FILENAME, LocalCatalogPath, MAX_INDEX_BYTES, Marketplace, MetadataOrigin, ModuleName,
+    NativeFetcher, PublisherId, SearchMode, SearchReport, SearchRequest, SourceLocation,
+    write_index,
 };
 use tempfile::tempdir;
 
@@ -23,6 +25,36 @@ const BETA: &[u8] = include_bytes!("fixtures/beta.json");
 
 fn id(value: &str) -> CatalogSourceId {
     CatalogSourceId::try_new(value).unwrap()
+}
+
+/// Trace: FR-072-AC-4
+#[test]
+fn concurrent_registrations_merge_their_independent_source_ids() {
+    let root = tempdir().unwrap();
+    let store = CatalogSources::new(root.path());
+    let first = https("alpha", "alpha", "https://alpha.example.test/");
+    let second = https("beta", "beta", "https://beta.example.test/");
+    let start = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let left = scope.spawn(|| {
+            start.wait();
+            store.add(first)
+        });
+        let right = scope.spawn(|| {
+            start.wait();
+            store.add(second)
+        });
+        left.join().unwrap().unwrap();
+        right.join().unwrap().unwrap();
+    });
+    let sources = store.list().unwrap();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.id().as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta"]
+    );
 }
 
 fn publisher(value: &str) -> PublisherId {
