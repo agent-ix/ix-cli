@@ -221,8 +221,10 @@ fn installation(owner: &Owner, policy: &Policy) -> Vec<(String, String)> {
         (None, Err(reason)) => reason.as_str().to_owned(),
         (None, Ok(interval)) => format!("every {} hours", interval / 3600),
     };
-    let install = if !policy.auto_install {
+    let install = if !policy.opt_in {
         "off".to_owned()
+    } else if !policy.operator_checks {
+        "on, but the default settings disable checks".to_owned()
     } else if unsupported.is_none() && policy.checks.is_ok() {
         "on".to_owned()
     } else {

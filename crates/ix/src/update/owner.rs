@@ -37,7 +37,7 @@ pub(crate) enum Owner {
 pub(crate) struct CargoInstall {
     /// Canonical path that Cargo replaces.
     pub(crate) executable: PathBuf,
-    /// Effective install root with the receipt.
+    /// Install root with the receipt.
     pub(crate) root: PathBuf,
     /// Commit in both the receipt and the running binary.
     pub(crate) revision: GitRevision,
@@ -65,12 +65,14 @@ pub(crate) enum Unconfirmed {
     NpmPath,
     #[error("the binary records no source commit")]
     BuildRevision,
-    #[error("Cargo's install root cannot be resolved")]
+    #[error("Cargo's install root cannot be resolved to an absolute path")]
     RootUnavailable,
     #[error("the Cargo configuration at {} cannot be evaluated", .0.display())]
     CargoConfiguration(PathBuf),
     #[error("Cargo installs into {}, not beside this executable", .0.display())]
     OutsideRoot(PathBuf),
+    #[error("{} is a symbolic link, which Cargo would replace", .0.display())]
+    SymbolicLink(PathBuf),
     #[error("{} has no Cargo receipt", .0.display())]
     ReceiptMissing(PathBuf),
     #[error("the Cargo receipt in {} is malformed", .0.display())]
@@ -89,27 +91,30 @@ pub(crate) struct Evidence<'a, E> {
     pub(crate) executable: &'a Path,
     /// Source revision built into the running binary.
     pub(crate) revision: &'a str,
-    /// Working directory that selects Cargo's configuration files.
-    pub(crate) cwd: &'a Path,
     /// Inherited environment.
     pub(crate) env: &'a E,
 }
 
 /// Classify the running process without starting a process or writing a file.
 pub(crate) fn current() -> Owner {
-    let (Ok(executable), Ok(cwd)) = (std::env::current_exe(), std::env::current_dir()) else {
+    let Ok(executable) = std::env::current_exe() else {
         return Owner::Unconfirmed(Unconfirmed::Executable);
     };
     classify(&Evidence {
         executable: &executable,
         revision: env!("IX_SOURCE_REVISION"),
-        cwd: &cwd,
         env: &crate::config::process_env,
     })
 }
 
-/// Prove the owner from the executable, Cargo's effective root and its receipt.
-#[implements("FR-139-AC-1", "FR-139-AC-2", "FR-139-AC-3", "FR-047-AC-13")]
+/// Prove the owner from the executable, Cargo's install root and its receipt.
+#[implements(
+    "FR-139-AC-1",
+    "FR-139-AC-2",
+    "FR-139-AC-3",
+    "FR-139-AC-4",
+    "FR-047-AC-13"
+)]
 pub(crate) fn classify(evidence: &Evidence<'_, impl Environment>) -> Owner {
     prove(evidence).unwrap_or_else(Owner::Unconfirmed)
 }
@@ -121,12 +126,15 @@ fn prove(evidence: &Evidence<'_, impl Environment>) -> Result<Owner, Unconfirmed
     }
     let revision =
         GitRevision::try_new(evidence.revision).map_err(|_| Unconfirmed::BuildRevision)?;
-    let root = install_root(evidence.cwd, evidence.env)?;
+    let root = install_root(evidence.env)?;
     let owned = root
         .join("bin")
         .join(format!("{PACKAGE}{}", std::env::consts::EXE_SUFFIX));
-    if fs::canonicalize(owned).ok().as_ref() != Some(&executable) {
+    if fs::canonicalize(&owned).ok().as_ref() != Some(&executable) {
         return Err(Unconfirmed::OutsideRoot(root));
+    }
+    if owned.is_symlink() {
+        return Err(Unconfirmed::SymbolicLink(owned));
     }
     let receipt = read_receipt(&root)?;
     if receipt.revision != revision {
@@ -226,25 +234,29 @@ fn parse_pin(query: &str) -> Option<Pin> {
     })
 }
 
-/// Resolve the root that `cargo install` would use from `cwd`.
-#[implements("FR-139-AC-2")]
-fn install_root(cwd: &Path, env: &impl Environment) -> Result<PathBuf, Unconfirmed> {
+/// Resolve the root that `cargo install` uses for a Git source.
+///
+/// Cargo then reads its configuration from its home directory, not from the
+/// caller's working directory.
+#[implements("FR-139-AC-2", "FR-139-AC-4")]
+fn install_root(env: &impl Environment) -> Result<PathBuf, Unconfirmed> {
     if let Some(root) = env.var("CARGO_INSTALL_ROOT") {
-        return Ok(cwd.join(root));
+        return absolute(root.into());
     }
     let cargo_home = env
         .var("CARGO_HOME")
         .filter(|home| !home.is_empty())
-        .map(|home| cwd.join(home))
+        .map(PathBuf::from)
         .or_else(|| {
             env.var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .filter(|home| !home.is_empty())
                 .map(PathBuf::from)
                 .or_else(std::env::home_dir)
-                .map(|home| cwd.join(home).join(".cargo"))
+                .map(|home| home.join(".cargo"))
         })
-        .ok_or(Unconfirmed::RootUnavailable)?;
-    let directories = cwd
+        .ok_or(Unconfirmed::RootUnavailable)
+        .and_then(absolute)?;
+    let directories = cargo_home
         .ancestors()
         .map(|directory| directory.join(".cargo"))
         .chain([cargo_home.clone()]);
@@ -266,6 +278,14 @@ fn install_root(cwd: &Path, env: &impl Environment) -> Result<PathBuf, Unconfirm
         }
     }
     Ok(cargo_home)
+}
+
+fn absolute(path: PathBuf) -> Result<PathBuf, Unconfirmed> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(Unconfirmed::RootUnavailable)
+    }
 }
 
 enum ConfiguredRoot {
@@ -326,11 +346,14 @@ mod tests {
         /// A Cargo home with the executable and the receipt of a plain Git install.
         fn new() -> Self {
             let fixture = Self(tempfile::tempdir().unwrap());
-            for root in ["home", "other", "work/nested"] {
+            for root in ["nested/home", "other"] {
                 fs::create_dir_all(fixture.path(root).join("bin")).unwrap();
                 fs::write(fixture.executable(root), "binary").unwrap();
             }
-            fixture.receipt("home", &format!("ix 0.1.0 (git+{REPOSITORY}#{REVISION})"));
+            fixture.receipt(
+                "nested/home",
+                &format!("ix 0.1.0 (git+{REPOSITORY}#{REVISION})"),
+            );
             fixture
         }
 
@@ -357,12 +380,11 @@ mod tests {
             classify(&Evidence {
                 executable,
                 revision: REVISION,
-                cwd: &self.path("work/nested"),
                 env: &|name: &str| -> Option<OsString> {
                     env.iter()
                         .find(|(key, _)| *key == name)
                         .map(|(_, value)| value.clone().into())
-                        .or_else(|| (name == "CARGO_HOME").then(|| self.path("home").into()))
+                        .or_else(|| (name == "CARGO_HOME").then(|| self.path("nested/home").into()))
                 },
             })
         }
@@ -384,12 +406,16 @@ mod tests {
             format!("{REPOSITORY}.git"),
             format!("{REPOSITORY}/"),
         ] {
-            fixture.receipt("home", &format!("ix 0.1.0 (git+{source}#{REVISION})"));
-            let Owner::Cargo(install) = fixture.classify(&fixture.executable("home"), &[]) else {
+            fixture.receipt(
+                "nested/home",
+                &format!("ix 0.1.0 (git+{source}#{REVISION})"),
+            );
+            let Owner::Cargo(install) = fixture.classify(&fixture.executable("nested/home"), &[])
+            else {
                 panic!("{source} must confirm Cargo");
             };
-            assert_eq!(install.executable, fixture.executable("home"));
-            assert_eq!(install.root, fixture.path("home"));
+            assert_eq!(install.executable, fixture.executable("nested/home"));
+            assert_eq!(install.root, fixture.path("nested/home"));
             assert_eq!(install.revision.as_str(), REVISION);
         }
     }
@@ -398,8 +424,8 @@ mod tests {
     #[test]
     fn each_failed_fact_leaves_the_installation_unconfirmed_with_its_reason() {
         let fixture = Fixture::new();
-        let home = fixture.path("home");
-        let executable = fixture.executable("home");
+        let home = fixture.path("nested/home");
+        let executable = fixture.executable("nested/home");
 
         assert_eq!(
             fixture.reason(&fixture.executable("other"), &[]),
@@ -440,7 +466,7 @@ mod tests {
                 Unconfirmed::ReceiptInvalid(home.clone()),
             ),
         ] {
-            fixture.receipt("home", &package);
+            fixture.receipt("nested/home", &package);
             assert_eq!(fixture.reason(&executable, &[]), expected, "{package}");
         }
 
@@ -463,7 +489,6 @@ mod tests {
         let owner = classify(&Evidence {
             executable: &executable,
             revision: "unknown",
-            cwd: &fixture.path("work"),
             env: &|_: &str| None,
         });
         assert!(matches!(
@@ -472,42 +497,79 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[trace("FR-139-AC-1")]
+    #[test]
+    fn a_link_in_the_install_root_is_not_owned_by_cargo() {
+        let fixture = Fixture::new();
+        let link = fixture.executable("nested/home");
+        let target = fixture.executable("other");
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for executable in [&link, &target] {
+            assert_eq!(
+                fixture.reason(executable, &[]),
+                Unconfirmed::SymbolicLink(link.clone())
+            );
+        }
+    }
+
     #[trace("FR-139-AC-2")]
     #[test]
-    fn the_effective_root_follows_cargo_precedence() {
+    fn the_install_root_follows_cargo_precedence_from_its_home() {
         let fixture = Fixture::new();
-        let home = fixture.executable("home");
+        let home = fixture.executable("nested/home");
         let other = fixture.executable("other");
         fixture.receipt("other", &format!("ix 0.1.0 (git+{REPOSITORY}#{REVISION})"));
-        let configuration = fixture.path("work/.cargo/config.toml");
-        fs::create_dir_all(configuration.parent().unwrap()).unwrap();
-
-        // A relative root starts at the directory that holds `.cargo`.
-        fs::write(&configuration, "[install]\nroot = \"../other\"\n").unwrap();
-        assert!(matches!(fixture.classify(&other, &[]), Owner::Cargo(_)));
-        assert!(matches!(
-            fixture.reason(&home, &[]),
-            Unconfirmed::OutsideRoot(_)
-        ));
-        let flag = [("CARGO_INSTALL_ROOT", fixture.path("home"))];
+        // Each file is nearer to the start of the search than the one before it.
+        let configurations = [
+            fixture.path("nested/home/config.toml"),
+            fixture.path(".cargo/config.toml"),
+            fixture.path("nested/home/.cargo/config.toml"),
+        ];
+        for (index, configuration) in configurations.iter().enumerate() {
+            fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+            let (selected, rejected) = if index % 2 == 0 {
+                (&other, &home)
+            } else {
+                (&home, &other)
+            };
+            let root = selected.parent().and_then(Path::parent).unwrap();
+            fs::write(
+                configuration,
+                format!("[install]\nroot = '{}'\n", root.display()),
+            )
+            .unwrap();
+            assert!(
+                matches!(fixture.classify(selected, &[]), Owner::Cargo(_)),
+                "{configuration:?}"
+            );
+            assert!(matches!(
+                fixture.reason(rejected, &[]),
+                Unconfirmed::OutsideRoot(_)
+            ));
+        }
+        let flag = [("CARGO_INSTALL_ROOT", fixture.path("nested/home"))];
         assert!(matches!(fixture.classify(&home, &flag), Owner::Cargo(_)));
 
-        // The nearest configuration wins.
-        let nearest = fixture.path("work/nested/.cargo/config.toml");
-        fs::create_dir_all(nearest.parent().unwrap()).unwrap();
-        fs::write(
-            &nearest,
-            format!("[install]\nroot = '{}'\n", fixture.path("home").display()),
-        )
-        .unwrap();
-        assert!(matches!(fixture.classify(&home, &[]), Owner::Cargo(_)));
+        // A relative root starts at the directory that holds `.cargo`.
+        let nearest = &configurations[2];
+        fs::write(nearest, "[install]\nroot = \"../../other\"\n").unwrap();
+        assert!(matches!(fixture.classify(&other, &[]), Owner::Cargo(_)));
 
         for malformed in ["[install\n", "include = [\"more.toml\"]\n", "install = 1\n"] {
-            fs::write(&nearest, malformed).unwrap();
+            fs::write(nearest, malformed).unwrap();
             assert_eq!(
                 fixture.reason(&home, &[]),
                 Unconfirmed::CargoConfiguration(nearest.clone()),
                 "{malformed}"
+            );
+        }
+        for name in ["CARGO_INSTALL_ROOT", "CARGO_HOME"] {
+            fs::remove_file(nearest).ok();
+            assert_eq!(
+                fixture.reason(&home, &[(name, PathBuf::from("nested/home"))]),
+                Unconfirmed::RootUnavailable
             );
         }
     }
@@ -522,10 +584,11 @@ mod tests {
             ("branch=next".to_owned(), "branch next".to_owned()),
         ] {
             fixture.receipt(
-                "home",
+                "nested/home",
                 &format!("ix 0.1.0 (git+{REPOSITORY}?{query}#{REVISION})"),
             );
-            let Owner::Pinned(_, pin) = fixture.classify(&fixture.executable("home"), &[]) else {
+            let Owner::Pinned(_, pin) = fixture.classify(&fixture.executable("nested/home"), &[])
+            else {
                 panic!("{query} must be a pin");
             };
             assert_eq!(pin.to_string(), display);

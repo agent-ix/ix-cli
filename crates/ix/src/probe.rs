@@ -32,8 +32,8 @@ pub(crate) enum ProbeError {
 
 /// Run one local version command and return its standard output.
 ///
-/// The command runs outside the caller's working directory, because a project
-/// toolchain file there could make a version command install a toolchain.
+/// The command starts in the program's own directory. A toolchain file in the
+/// caller's project could otherwise select or install another program.
 pub(crate) fn version_output(
     program: &Path,
     args: &[&str],
@@ -42,10 +42,13 @@ pub(crate) fn version_output(
     let deadline = Instant::now() + limit;
     let mut output = tempfile::tempfile().map_err(|_| ProbeError::Output)?;
     let stdout = output.try_clone().map_err(|_| ProbeError::Output)?;
+    let directory = program
+        .parent()
+        .ok_or(ProbeError::Start(io::ErrorKind::NotFound))?;
     let mut command = CommandWrap::with_new(program, |command| {
         command
             .args(args)
-            .current_dir(std::env::temp_dir())
+            .current_dir(directory)
             .env("RUSTUP_AUTO_INSTALL", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))

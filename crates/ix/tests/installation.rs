@@ -31,7 +31,7 @@ const INSTALLED: &str = env!("IX_SOURCE_REVISION");
 const NEXT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const REPOSITORY: &str = "https://github.com/agent-ix/ix-cli";
-const CARGO_CALL: &str = "install --git https://github.com/agent-ix/ix-cli --force";
+const CARGO_CALL: &str = "install --git https://github.com/agent-ix/ix-cli --locked --force";
 const ELIGIBLE: &[&str] = &["marketplace", "list"];
 const TOOLS: [&str; 6] = ["git", "cargo", "docker", "kind", "kubectl", "helm"];
 
@@ -444,6 +444,42 @@ fn an_update_calls_cargo_once_and_reports_the_return_command() {
     }
 }
 
+#[trace("FR-140-AC-7", "FR-139-AC-4")]
+#[test]
+fn a_project_directory_does_not_influence_an_update() {
+    for configuration in [
+        "[install]\nroot = \"elsewhere\"\n",
+        "include = [\"more.toml\"]\n",
+        "[install\n",
+    ] {
+        let fixture = Fixture::new();
+        fixture.write("work/.cargo/config.toml", configuration);
+        fixture.script("work/cargo", "project-cargo", "exit 1");
+        let directory = fixture.path("calls/directory");
+        fixture.cargo(&format!(
+            "pwd -P > '{}'\n{}",
+            directory.display(),
+            fixture.replace()
+        ));
+        let output = fixture
+            .command()
+            .args(["--diagnostics-format=json", "update"])
+            .env(
+                "PATH",
+                std::env::join_paths([PathBuf::from("."), fixture.path("tools")]).unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(succeeded(&output).contains("IX is updated."));
+        assert_eq!(fixture.calls("cargo"), [CARGO_CALL], "{configuration}");
+        assert!(fixture.calls("project-cargo").is_empty());
+        assert_eq!(
+            fs::read_to_string(directory).unwrap().trim_end(),
+            fixture.path("cargo/bin").to_str().unwrap()
+        );
+    }
+}
+
 #[trace("FR-140-AC-3")]
 #[test]
 fn an_update_at_the_head_starts_no_manager() {
@@ -559,6 +595,43 @@ fn an_update_without_room_for_the_private_copy_starts_no_manager() {
     failure(&output, Outcome::Internal, "update_failed");
     assert!(fixture.calls("cargo").is_empty());
     assert!(fixture.keeps_installed_binary());
+}
+
+#[trace("FR-141-AC-6")]
+#[test]
+fn a_failed_restore_keeps_the_previous_binary_and_names_it() {
+    let fixture = Fixture::new();
+    let directory = fixture.path("cargo/bin");
+    fixture.stage(&replacement(OTHER), NEXT);
+    fixture.cargo(&format!(
+        "{}\n/bin/chmod 555 '{}'",
+        fixture.replace(),
+        directory.display()
+    ));
+    let output = fixture.ix(&["update"]);
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    let record = failure(&output, Outcome::Internal, "update_restore_failed");
+    let copy = Path::new(text(&record, "path"));
+    assert_eq!(copy.parent(), Some(directory.as_path()));
+    assert!(fs::read(copy).unwrap() == fs::read(BIN).unwrap());
+}
+
+#[trace("FR-141-AC-7")]
+#[test]
+fn an_interrupted_update_keeps_or_restores_the_previous_binary() {
+    for signal in ["INT", "TERM"] {
+        for (replaces, kind) in [(false, "update_failed"), (true, "update_rolled_back")] {
+            let fixture = Fixture::new();
+            let replace = if replaces {
+                fixture.replace()
+            } else {
+                String::new()
+            };
+            fixture.cargo(&format!("{replace}\nkill -{signal} \"$PPID\"\nexit 130"));
+            failure(&fixture.ix(&["update"]), Outcome::Internal, kind);
+            assert!(fixture.keeps_installed_binary(), "{signal} {kind}");
+        }
+    }
 }
 
 #[trace("FR-142-AC-1")]
@@ -683,27 +756,52 @@ fn an_inapplicable_record_supplies_no_notice() {
 #[trace("FR-142-AC-5")]
 #[test]
 fn only_the_operator_enables_automatic_installation() {
+    const DEFAULT_UPDATE: &str = "config/ix/config.d/update.yaml";
+    const DEFAULT_CORE: &str = "config/ix/config.yaml";
     let opt_in = "autoInstall: true\n";
-    let fixture = Fixture::new();
-    fixture.write("work/.ix/config.d/update.yaml", opt_in);
-    fixture.write("other/config.d/update.yaml", opt_in);
-    let other = fixture.path("other");
-    let other = other.to_str().unwrap();
-    let flag = format!("--config-root={other}");
-    let flagged = [&[flag.as_str()], ELIGIBLE].concat();
-    for (args, env) in [
-        (ELIGIBLE, &[][..]),
-        (&flagged, &[]),
-        (ELIGIBLE, &[("IX_CONFIG_ROOT", other)]),
+    let enabled = "updateCheck:\n  enabled: true\n";
+    let disabled = "updateCheck:\n  enabled: false\n";
+    for (operator, project, other) in [
+        // Only the project or the overridden root opts in.
+        (
+            &[][..],
+            ("work/.ix/config.d/update.yaml", opt_in),
+            ("other/config.d/update.yaml", opt_in),
+        ),
+        // The operator opts in and disables checks.
+        (
+            &[(DEFAULT_UPDATE, opt_in), (DEFAULT_CORE, disabled)],
+            ("work/.ix/config.yaml", enabled),
+            ("other/config.yaml", enabled),
+        ),
     ] {
-        let (_, terminal) = fixture.terminal(args, env);
-        assert!(terminal.contains("is available"), "{terminal}");
-        assert!(fixture.calls("cargo").is_empty(), "{args:?} {env:?}");
+        for (source, (location, contents)) in
+            [("project", project), ("flag", other), ("env", other)]
+        {
+            // A separate fixture makes each lookup live.
+            let fixture = Fixture::new();
+            for (location, contents) in operator {
+                fixture.write(location, contents);
+            }
+            fixture.write(location, contents);
+            let root = fixture.path("other");
+            let root = root.to_str().unwrap();
+            let flag = format!("--config-root={root}");
+            let (_, terminal) = match source {
+                "flag" => fixture.terminal(&[&[flag.as_str()], ELIGIBLE].concat(), &[]),
+                "env" => fixture.terminal(ELIGIBLE, &[("IX_CONFIG_ROOT", root)]),
+                _ => fixture.terminal(ELIGIBLE, &[]),
+            };
+            assert!(terminal.contains("is available"), "{source}: {terminal}");
+            assert_eq!(fixture.lookups(), 1, "{source} {operator:?}");
+            assert!(fixture.calls("cargo").is_empty(), "{source} {operator:?}");
+        }
     }
-    assert!(fixture.lookups() >= 2);
 
-    // The cached candidate from the first run authorizes nothing.
-    fixture.write("config/ix/config.d/update.yaml", opt_in);
+    let fixture = Fixture::new();
+    fixture.cache(NEXT, now());
+    // A cached candidate authorizes nothing.
+    fixture.write(DEFAULT_UPDATE, opt_in);
     let (_, terminal) = fixture.terminal(ELIGIBLE, &[]);
     assert!(terminal.contains("is available"), "{terminal}");
     assert!(fixture.calls("cargo").is_empty());

@@ -14,6 +14,7 @@ use ix_cli_kit::self_update::{
     run_for_source,
 };
 use ix_marketplace::GitRevision;
+use ix_marketplace::execution::Deferral;
 use ix_trace_rs::implements;
 use ix_ui::{DiagnosticFields, Record, Severity};
 use tempfile::TempPath;
@@ -55,7 +56,7 @@ pub(crate) enum Rejection {
 pub(crate) enum UpdateError {
     #[error("An update needs the network. The installed IX is unchanged.")]
     Offline,
-    #[error("Could not keep a copy of the installed IX ({}). It is unchanged.", .0.kind())]
+    #[error("Could not prepare the update ({}). The installed IX is unchanged.", .0.kind())]
     Backup(io::Error),
     #[error("Cargo could not update IX. The installed IX is unchanged. {0}")]
     Manager(#[source] SelfUpdateError),
@@ -153,10 +154,15 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
     "FR-141-AC-1",
     "FR-141-AC-2",
     "FR-141-AC-3",
+    "FR-140-AC-7",
     "FR-141-AC-5",
+    "FR-141-AC-6",
+    "FR-141-AC-7",
     "FR-047-AC-13"
 )]
 pub(crate) fn install(install: &CargoInstall) -> Result<GitRevision, UpdateError> {
+    // The private copy must be removed or restored even if the operator interrupts Cargo.
+    let _deferral = Deferral::start().map_err(UpdateError::Backup)?;
     let previous = keep_copy(&install.executable).map_err(UpdateError::Backup)?;
     let updated = run_for_source(&KIT, &SelfUpdateOpts::default(), InstallSource::Cargo);
     let reason = match updated {

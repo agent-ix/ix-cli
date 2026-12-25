@@ -230,7 +230,7 @@ pub(crate) fn automatic(
             }),
         );
     // Only the head read in this invocation can authorize the installation.
-    if !(live && policy.auto_install) {
+    if !(live && policy.opt_in && policy.operator_checks) {
         return;
     }
     let _ = match install::install(&install) {

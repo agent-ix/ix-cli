@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
-use ix_config::{CORE, ConfigRoots, ConfigStore, Environment, UPDATE};
+use ix_config::{CORE, ConfigRoots, ConfigSnapshot, ConfigStore, Environment, UPDATE};
 use ix_marketplace::{CatalogError, GitRevision, HttpsEndpoint, read_repository_head};
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
@@ -135,7 +135,9 @@ pub(crate) struct Policy {
     /// Seconds between checks, or the reason that none run.
     pub(crate) checks: Result<u64, Inactive>,
     /// Whether the operator allows installation without `ix update`.
-    pub(crate) auto_install: bool,
+    pub(crate) opt_in: bool,
+    /// Whether the operator's own settings also enable checks.
+    pub(crate) operator_checks: bool,
     /// Namespaces whose invalid input fell back to defaults.
     pub(crate) invalid: Vec<&'static str>,
 }
@@ -155,13 +157,7 @@ impl Policy {
         if core.incident().is_some() {
             invalid.push(CORE.id().as_str());
         }
-        let enabled = core
-            .get("updateCheck.enabled")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-            && !env
-                .var("IX_UPDATE_CHECK")
-                .is_some_and(|value| value == "false" || value == "0");
+        let enabled = checks_enabled(&core, env);
         let interval = core
             .get("updateCheck.intervalHours")
             .and_then(serde_json::Value::as_u64);
@@ -176,34 +172,48 @@ impl Policy {
                 .ok_or(Inactive::Disabled)
         };
 
-        // A project or an overridden root cannot replace the operator's binary.
+        // A project or an overridden root cannot replace the operator's binary,
+        // so both settings must also hold without them.
         let default_env = |name: &str| -> Option<OsString> {
             (name != "IX_CONFIG_ROOT").then(|| env.var(name)).flatten()
         };
-        let auto_install = match std::env::current_dir()
+        let (opt_in, operator_checks) = match std::env::current_dir()
             .ok()
             .and_then(|cwd| ConfigRoots::resolve(&cwd, None, true, &default_env).ok())
         {
             Some(default_roots) => {
-                let schemas = [UPDATE];
+                let schemas = [CORE, UPDATE];
                 let store = ConfigStore::new(default_roots, &schemas)?;
                 let update = store.snapshot(UPDATE.id().as_str(), env, &[])?;
                 if update.incident().is_some() {
                     invalid.push(UPDATE.id().as_str());
                 }
-                update
-                    .get("autoInstall")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
+                let core = store.snapshot(CORE.id().as_str(), env, &[])?;
+                (
+                    is_true(&update, "autoInstall"),
+                    core.incident().is_none() && checks_enabled(&core, env),
+                )
             }
-            None => false,
+            None => (false, false),
         };
         Ok(Self {
             checks,
-            auto_install,
+            opt_in,
+            operator_checks,
             invalid,
         })
     }
+}
+
+fn checks_enabled(core: &ConfigSnapshot, env: &impl Environment) -> bool {
+    is_true(core, "updateCheck.enabled")
+        && !env
+            .var("IX_UPDATE_CHECK")
+            .is_some_and(|value| value == "false" || value == "0")
+}
+
+fn is_true(snapshot: &ConfigSnapshot, field: &str) -> bool {
+    snapshot.get(field).and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 /// Whether the selected route asked for offline work.

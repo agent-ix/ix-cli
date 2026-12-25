@@ -156,6 +156,46 @@ impl Drop for Interrupts {
     }
 }
 
+/// Keeps a signal from ending the host during a step that it must finish or undo.
+///
+/// A child receives its own signals as usual. Dropping the value restores each
+/// signal's default action.
+pub struct Deferral(Arc<AtomicBool>);
+
+impl Deferral {
+    /// Defer interrupt, quit, termination and hangup signals sent to this process.
+    ///
+    /// Only Unix defers signals. A signal that the process inherited as ignored
+    /// stays ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error when a handler cannot be installed.
+    #[implements("FR-141-AC-7")]
+    pub fn start() -> io::Result<Self> {
+        let deferral = Self(Arc::default());
+        #[cfg(unix)]
+        {
+            let ignored = unix::ignored();
+            for signal in unix::SIGNALS {
+                if !ignored.contains(&signal) {
+                    signal_hook::flag::register_conditional_default(
+                        signal,
+                        Arc::clone(&deferral.0),
+                    )?;
+                }
+            }
+        }
+        Ok(deferral)
+    }
+}
+
+impl Drop for Deferral {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A started child and the artifact it runs from.
 ///
 /// Dropping it kills a child that is still running, then releases the artifact.
