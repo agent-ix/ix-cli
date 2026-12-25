@@ -140,6 +140,7 @@ impl<'a> Invocation<'a> {
     #[implements("FR-072-AC-4", "FR-073-AC-5", "FR-074-AC-3")]
     pub(crate) fn run(
         self,
+        fetcher: impl FnOnce() -> NativeFetcher<'static>,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
         match self.action {
@@ -148,7 +149,7 @@ impl<'a> Invocation<'a> {
                 write_index(directory, &index)?;
                 line(output.stdout, &format!("Generated {INDEX_FILENAME}"))
             }
-            Action::Registry(action) => action.run(self.args, output),
+            Action::Registry(action) => action.run(self.args, fetcher, output),
         }
     }
 }
@@ -157,6 +158,7 @@ impl RegistryAction<'_> {
     fn run(
         self,
         args: &ArgMatches,
+        fetcher: impl FnOnce() -> NativeFetcher<'static>,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
         let roots = invocation_roots(args)?;
@@ -195,7 +197,7 @@ impl RegistryAction<'_> {
                 let marketplace = Marketplace::try_new(
                     registry.list()?,
                     cache,
-                    NativeFetcher::new().with_credentials(&credentials),
+                    fetcher().with_credentials(&credentials),
                 )?;
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)

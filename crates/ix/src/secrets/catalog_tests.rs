@@ -8,10 +8,13 @@ use std::fs::Permissions;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ix_cli_kit::Outcome;
 use ix_marketplace::{
     CatalogCache, CatalogFetcher, CatalogSourceId, HttpsEndpoint, Marketplace, NativeFetcher,
     PublisherId, SearchMode, SearchRequest,
@@ -22,6 +25,11 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use super::*;
+use crate::Terminal;
+use crate::dispatch::BaseDistribution;
+
+#[path = "../../tests/support/credential_pty.rs"]
+mod credential_pty;
 
 const INDEX: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/alpha.json");
 const TLS_CA: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-ca.der");
@@ -31,6 +39,9 @@ const TLS_KEY: &[u8] =
     include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-test-key.der");
 const LIMIT: Duration = Duration::from_secs(5);
 const TOKEN: &str = "Bearer synthetic-catalog-fixture";
+const DRIVER: &str = "IX_CATALOG_TEST_ROUTE";
+const DRIVER_NAME: &str = "secrets::catalog::tests::assembled_catalog_fixture_driver";
+const REFERENCE: &str = "fixture/token";
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -149,6 +160,163 @@ fn denied_registrations_leave_the_host_session_uninitialized() -> io::Result<()>
     assert!(other_lookup.session.get().is_none());
     fixture.assert_no_request();
     Ok(())
+}
+
+#[test]
+#[trace("FR-083-AC-1")]
+fn assembled_masked_provisioning_authorizes_only_the_registered_request() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.roots.user();
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let endpoint = fixture.endpoint("/index");
+    let source = private("fixture", "alpha", endpoint.clone(), reference.clone());
+    let registrations = registry(root);
+    registrations.add(source.clone()).expect("register fixture");
+
+    let input = format!("{TOKEN}\r");
+    let mut set = assembled_command(root, "set", source.id())?;
+    let provisioned = credential_pty::prompt(&mut set, Some(input.as_bytes()), TOKEN)?;
+    assert!(provisioned.status.success(), "{}", provisioned.terminal);
+    assert!(String::from_utf8_lossy(&provisioned.stdout).contains("Stored credential."));
+
+    let (result, request) = fixture.exchange("200 OK\r\n", INDEX, || {
+        assembled_command(root, "refresh", source.id())?.output()
+    })?;
+    let result = result?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stderr, b"");
+    assert_authentication(&request);
+    fixture.assert_no_request();
+
+    let other_root = Fixture::new()?;
+    registry(other_root.roots.user())
+        .add(source.clone())
+        .expect("same registration in another user root");
+    verify_assembled_refusal(
+        &fixture,
+        other_root.roots.user(),
+        source.id(),
+        Outcome::Refused,
+    )?;
+
+    for changed in [
+        private("other", "alpha", endpoint.clone(), reference.clone()),
+        private("fixture", "other", endpoint.clone(), reference.clone()),
+        private(
+            "fixture",
+            "alpha",
+            fixture.endpoint("/other"),
+            reference.clone(),
+        ),
+        private(
+            "fixture",
+            "alpha",
+            endpoint,
+            CatalogCredentialRef::try_new("fixture/other").expect("changed reference"),
+        ),
+    ] {
+        registrations
+            .remove(source.id())
+            .expect("remove original registration");
+        registrations
+            .add(changed.clone())
+            .expect("register changed tuple");
+        verify_assembled_refusal(&fixture, root, changed.id(), Outcome::Refused)?;
+        registrations
+            .remove(changed.id())
+            .expect("remove changed registration");
+        registrations
+            .add(source.clone())
+            .expect("restore original registration");
+    }
+
+    registrations
+        .remove(source.id())
+        .expect("unregister source");
+    verify_assembled_refusal(&fixture, root, source.id(), Outcome::Invalid)
+}
+
+fn verify_assembled_refusal(
+    fixture: &Fixture,
+    root: &Path,
+    id: &CatalogSourceId,
+    outcome: Outcome,
+) -> io::Result<()> {
+    let output = assembled_command(root, "refresh", id)?.output()?;
+    assert_eq!(output.status.code(), Some(i32::from(outcome.code())));
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(!diagnostic.contains(TOKEN));
+    assert!(!diagnostic.contains(&fixture.listener.local_addr()?.to_string()));
+    fixture.assert_no_request();
+    Ok(())
+}
+
+fn assembled_command(root: &Path, action: &str, id: &CatalogSourceId) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .env_clear()
+        .env(DRIVER, action)
+        .env("IX_CONFIG_ROOT", root)
+        .env("IX_SECRETS_BACKEND", "age-file")
+        .env("IX_AGE_STORE", "isolated")
+        .env("IX_CATALOG_TEST_SOURCE", id.as_str())
+        .env("TERM", "xterm-256color")
+        .env("NO_COLOR", "1")
+        .args([
+            "--ignored",
+            "--exact",
+            DRIVER_NAME,
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .stdin(Stdio::null());
+    Ok(command)
+}
+
+#[test]
+#[ignore = "Subprocess entrypoint for the assembled native catalog fixture"]
+fn assembled_catalog_fixture_driver() {
+    let action = std::env::var(DRIVER).expect("fixture action");
+    let source = std::env::var("IX_CATALOG_TEST_SOURCE").expect("fixture source");
+    let words: &[&str] = match action.as_str() {
+        "set" => &["ix", "secrets", "set", REFERENCE],
+        "refresh" => &[
+            "ix",
+            "marketplace",
+            "refresh",
+            "--source",
+            &source,
+            "--json",
+            "--diagnostics-format=json",
+        ],
+        _ => std::process::exit(255),
+    };
+    let args: Vec<_> = words.iter().map(OsString::from).collect();
+    let stdout = io::stdout();
+    let stderr = io::stderr();
+    let terminal = Terminal::process(&stdout, &stderr);
+    let base =
+        BaseDistribution::with_catalog_fixture(|| NativeFetcher::with_root_certificate(TLS_CA));
+    let exit = crate::execute(
+        &args,
+        &base,
+        &mut stdout.lock(),
+        &mut stderr.lock(),
+        &terminal,
+    );
+    let outcome = [
+        Outcome::Ok,
+        Outcome::Invalid,
+        Outcome::Refused,
+        Outcome::Internal,
+    ]
+    .into_iter()
+    .find(|outcome| exit == (*outcome).into());
+    std::process::exit(outcome.map_or(255, |value| i32::from(value.code())));
 }
 
 #[test]

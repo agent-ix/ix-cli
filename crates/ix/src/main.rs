@@ -49,7 +49,7 @@ fn main() -> ExitCode {
     let terminal = Terminal::process(&stdout, &stderr);
     execute(
         &args,
-        &dispatch::BaseDistribution,
+        &dispatch::BaseDistribution::new(),
         &mut stdout.lock(),
         &mut stderr.lock(),
         &terminal,

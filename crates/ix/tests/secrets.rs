@@ -6,23 +6,16 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)]
 
-use std::fs::{self, File, Permissions};
-use std::io::{self, Read, Write};
+use std::fs::{self, Permissions};
+use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use ix_cli_kit::Outcome;
 use ix_secrets::{AgeStores, BackendMode, Declaration, LegacyId, Session, SystemKeyring};
 use ix_trace_rs::trace;
-use nix::fcntl::{OFlag, open};
-use nix::poll::{PollFd, PollFlags, poll};
-use nix::pty::{grantpt, posix_openpt, ptsname_r, unlockpt};
-use nix::sys::stat::Mode;
-use nix::sys::termios::tcgetattr;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -31,8 +24,14 @@ const FIXTURE_IDENTITY: &[u8] =
     include_bytes!("../../../tests/compatibility/age-fixture/secrets.key");
 const FIXTURE_BLOB: &[u8] = include_bytes!("../../../tests/compatibility/age-fixture/core.age");
 const ISOLATED: &str = "rust-state/age/legacy";
-const PROMPT: &str = "Enter credential value";
 const SECRET: &str = "fixture-never-echo-credential";
+
+#[path = "support/credential_pty.rs"]
+mod credential_pty;
+
+fn prompt(command: &mut Command, input: Option<&[u8]>) -> io::Result<credential_pty::Capture> {
+    credential_pty::prompt(command, input, SECRET)
+}
 
 struct Fixture {
     _temp: TempDir,
@@ -466,121 +465,5 @@ fn catalog_commands_bind_storage_and_refuse_missing_or_changed_authority() -> io
             .kind(),
         io::ErrorKind::WouldBlock
     );
-    Ok(())
-}
-
-struct PromptChild(Child);
-
-impl Drop for PromptChild {
-    fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(None)) {
-            let _ = self.0.kill();
-        }
-        let _ = self.0.wait();
-    }
-}
-
-struct Capture {
-    status: std::process::ExitStatus,
-    stdout: Vec<u8>,
-    terminal: String,
-}
-
-fn prompt(command: &mut Command, input: Option<&[u8]>) -> io::Result<Capture> {
-    let (mut master, slave) = pty()?;
-    let (mut input_handle, input_slave) = if input.is_some() {
-        (Some(master.try_clone()?), slave.try_clone()?)
-    } else {
-        let (input_master, input_slave) = pty()?;
-        (Some(input_master), input_slave)
-    };
-    let before = tcgetattr(&slave)?;
-    let mut child = PromptChild(
-        command
-            .stdin(Stdio::from(input_slave))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(slave.try_clone()?))
-            .spawn()?,
-    );
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut transcript = Vec::new();
-    while !String::from_utf8_lossy(&transcript).contains(PROMPT) {
-        read_available(&mut master, &mut transcript, deadline)?;
-    }
-    input_handle
-        .as_mut()
-        .ok_or_else(|| io::Error::other("no input PTY"))?
-        .write_all(input.unwrap_or(b"x"))?;
-    if input.is_none() {
-        while !String::from_utf8_lossy(&transcript).contains('•') {
-            read_available(&mut master, &mut transcript, deadline)?;
-        }
-    }
-    drop(input_handle);
-    let status = loop {
-        if let Some(status) = child.0.try_wait()? {
-            break status;
-        }
-        read_available(&mut master, &mut transcript, deadline)?;
-    };
-    assert_eq!(
-        before,
-        tcgetattr(&slave)?,
-        "the diagnostic terminal exits in its original mode"
-    );
-    drop(slave);
-    command.stdin(Stdio::null()).stderr(Stdio::null());
-    match master.read_to_end(&mut transcript) {
-        Ok(_) => (),
-        Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => (),
-        Err(error) => return Err(error),
-    }
-    let mut stdout = Vec::new();
-    child
-        .0
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("missing stdout"))?
-        .read_to_end(&mut stdout)?;
-    let terminal = String::from_utf8_lossy(&transcript).into_owned();
-    assert!(!terminal.contains(SECRET));
-    assert!(!String::from_utf8_lossy(&stdout).contains(SECRET));
-    Ok(Capture {
-        status,
-        stdout,
-        terminal,
-    })
-}
-
-fn pty() -> io::Result<(File, File)> {
-    let options = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC;
-    let master = posix_openpt(options)?;
-    grantpt(&master)?;
-    unlockpt(&master)?;
-    let slave = open(ptsname_r(&master)?.as_str(), options, Mode::empty())?;
-    Ok((File::from(OwnedFd::from(master)), File::from(slave)))
-}
-
-fn read_available(
-    master: &mut File,
-    transcript: &mut Vec<u8>,
-    deadline: Instant,
-) -> io::Result<()> {
-    if Instant::now() >= deadline || transcript.len() > 128 * 1024 {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "native credential prompt did not complete within its fixture bounds",
-        ));
-    }
-    let mut fds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
-    if poll(&mut fds, 50_u16)? > 0 {
-        let mut buffer = [0; 4096];
-        let read = master.read(&mut buffer)?;
-        transcript.extend_from_slice(
-            buffer
-                .get(..read)
-                .ok_or_else(|| io::Error::other("invalid terminal read length"))?,
-        );
-    }
     Ok(())
 }

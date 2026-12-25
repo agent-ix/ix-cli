@@ -43,7 +43,24 @@ pub(crate) trait Providers {
     fn entrypoint(&self, route: OptionalRoute) -> Option<&Path>;
 }
 
-pub(crate) struct BaseDistribution;
+pub(crate) struct BaseDistribution {
+    catalog_fetcher: fn() -> ix_marketplace::NativeFetcher<'static>,
+}
+
+impl BaseDistribution {
+    pub(crate) const fn new() -> Self {
+        Self {
+            catalog_fetcher: ix_marketplace::NativeFetcher::new,
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) const fn with_catalog_fixture(
+        catalog_fetcher: fn() -> ix_marketplace::NativeFetcher<'static>,
+    ) -> Self {
+        Self { catalog_fetcher }
+    }
+}
 
 impl Providers for BaseDistribution {
     #[implements(
@@ -67,7 +84,7 @@ impl Providers for BaseDistribution {
             path => {
                 let selected = marketplace::Route::from_path(path)
                     .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;
-                marketplace::Invocation::bind(selected, args)?.run(output)
+                marketplace::Invocation::bind(selected, args)?.run(self.catalog_fetcher, output)
             }
         }
     }
