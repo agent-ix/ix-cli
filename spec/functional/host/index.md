@@ -9,6 +9,7 @@ description: "Requirements for the Rust IX host."
 ## Contents
 
 * [FR-047 Rust IX host contract](./FR-047-rust-host-contract.md)
+* [FR-048 Shared Rust terminal rendering](./FR-048-terminal-rendering.md)
 * [FR-049 Rust IX host dispatch lifecycle](./FR-049-host-dispatch-lifecycle.md)
 * [FR-050 IX composition and build topology](./FR-050-composition-and-build.md)
 * [FR-051 Invocation settings, credentials and observation](./FR-051-settings-credentials-and-observability.md)
