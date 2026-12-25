@@ -134,7 +134,7 @@ fn incompatible_charts_and_foreign_objects_cause_no_write() -> TestResult {
         refused(&|world| *world.cluster.connector.borrow_mut() = Some(literal()))?,
         conflict
     );
-    // The npm command installed the published chart with a literal token.
+    // An earlier installation holds the token in its values.
     assert_eq!(
         refused(&|world| {
             let mut release = Release::service();

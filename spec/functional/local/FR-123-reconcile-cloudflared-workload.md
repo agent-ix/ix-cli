@@ -20,7 +20,7 @@ Bind the installed release or admitted chart receipt and the selected Kubernetes
 
 Bind an exact Secret reference through typed stdin-based API writes, and pass that reference to Helm. The native Secret carries the IX manager label and the connector release annotation. Both marks are required before IX reuses, replaces or removes it. When the resolved token differs from the published one, replace the Secret with its observed resource version as a precondition and restart the connector Deployment. Wait within the documented ten-minute rollout budget and distinguish ready, failed and outcome-unknown. Retry observes release, credential binding and rollout before deciding which operation is needed. Do not take ownership of an unrelated object.
 
-The production distribution holds no admitted connector chart, installed-chart source or routing profile. The published cloudflared chart accepts only a literal token. Native `ix tunnel up`, `ix tunnel expose`, route removal and automatic start therefore refuse with a typed diagnostic until a verified provider supplies those admissions. `ix tunnel domain`, `ix tunnel status` and `ix tunnel down` need none of them.
+The production distribution holds no admitted connector chart, installed-chart source or routing profile. Native `ix tunnel up`, `ix tunnel expose`, route removal and automatic start therefore refuse with a typed diagnostic until a verified provider supplies those admissions. `ix tunnel domain`, `ix tunnel status` and `ix tunnel down` need none of them.
 
 The Cloudflare management account, edge DNS and remote tunnel configuration remain operator-managed. A ready Kubernetes workload reports workload readiness only.
 

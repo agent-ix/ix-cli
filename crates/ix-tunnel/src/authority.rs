@@ -93,8 +93,8 @@ impl Authority for Unadmitted {
     fn connector_chart(&self) -> Result<ConnectorChart, Error> {
         Err(Error::new(
             ErrorCode::Unadmitted,
-            "No verified cloudflared chart accepts a credential Secret reference. The published \
-             chart needs the literal token, so IX does not install it.",
+            "No verified cloudflared chart accepts a credential Secret reference, so IX does not \
+             install the connector.",
         ))
     }
 

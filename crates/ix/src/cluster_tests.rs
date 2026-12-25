@@ -477,7 +477,7 @@ fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result
         assert_eq!(
             outcome
                 .stderr
-                .matches("No verified cloudflared chart accepts a credential Secret reference.")
+                .matches("No verified cloudflared chart accepts a credential Secret reference")
                 .count(),
             usize::from(auto_start),
             "{}",
