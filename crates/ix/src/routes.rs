@@ -3,6 +3,7 @@
 
 //! Built-in route names and argument definitions for FR-047.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -60,6 +61,16 @@ pub(crate) fn command() -> Command {
         )
         .arg(required("shell", "SHELL").value_parser(value_parser!(Shell))),
     ])
+}
+
+/// Return every root owned by a built-in route. Modules cannot claim them.
+#[implements("FR-049-AC-8")]
+pub(crate) fn reserved_roots() -> BTreeSet<String> {
+    command()
+        .get_subcommands()
+        .map(|root| root.get_name().to_owned())
+        .chain(["help".to_owned()])
+        .collect()
 }
 
 fn config() -> Command {
