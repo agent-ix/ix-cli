@@ -44,7 +44,8 @@ environment allowlist. `IX_CONFIG_ROOT` names an empty scratch directory. Every
 mediated operation is denied with `capability_denied`, so a case reads no
 credential. A passthrough child inherits the caller's streams and runs in its own
 process group, so a case cannot depend on terminal input. IX repeats a
-structured child's stderr as diagnostics.
+structured child's stderr as diagnostics. When a case's child exits, IX terminates
+every process that remains in the case's process group before it continues.
 
 The run ends at the first case whose status differs, whose exchange fails or
 whose time limit passes, and returns `fixture_failed` with the case as the
@@ -64,6 +65,7 @@ validation.
 | FR-137-AC-2 | An unknown field, a repeated name, an undeclared route, an undeclared structured argument and a mode mismatch return `fixture_invalid`. An uncovered route returns `fixture_missing`. Each occurs with zero child starts, including when an earlier case is valid. | Test |
 | FR-137-AC-3 | A different status, a protocol violation and an expired time limit each return `fixture_failed` with the case name. After the limit the child no longer runs and later cases do not start. A termination signal during a passthrough case returns `operation_cancelled` with status 143 even when the child exits as expected. | Test |
 | FR-137-AC-4 | A child sees an empty configuration root other than the caller's. A mediated operation receives `capability_denied`. | Test |
+| FR-137-AC-5 | A background process that a passing or a failing passthrough case leaves behind no longer runs when the next case starts or the command returns. | Test |
 
 ## Dependencies
 
