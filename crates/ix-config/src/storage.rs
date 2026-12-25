@@ -132,7 +132,10 @@ impl<'a> ConfigStore<'a> {
         let value = namespace.parse_edit(&parts, raw)?;
         ensure_parent(&file)?;
         let _lock = WriterLock::acquire(&file)?;
-        let mut document = read_document(&file)?.unwrap_or_default();
+        let mut document = match read_document(&file)? {
+            ConfigFile::Absent | ConfigFile::Empty => Document::new(),
+            ConfigFile::Map(document) => document,
+        };
         namespace.validate(document.clone())?;
         set_path(&mut document, &parts, value);
         let validated = namespace.validate(document)?;
@@ -187,22 +190,35 @@ impl<'a> ConfigStore<'a> {
         if read_bytes(&file)? != original {
             return Err(ConfigError::EditConflict(file));
         }
-        namespace.validate(decode(&file, &edited)?)?;
+        namespace.validate(decode(&file, &edited)?.unwrap_or_default())?;
         publish(&file, &edited)?;
         Ok(file)
     }
 }
 
-pub(crate) fn read_document(path: &Path) -> Result<Option<Document>, ConfigError> {
-    read_bytes(path)?
-        .map(|bytes| decode(path, &bytes))
-        .transpose()
+pub(crate) enum ConfigFile {
+    Absent,
+    Empty,
+    Map(Document),
 }
 
-fn decode(path: &Path, bytes: &[u8]) -> Result<Document, ConfigError> {
-    yaml_serde::from_slice::<Option<Document>>(bytes)
-        .map(Option::unwrap_or_default)
-        .map_err(|_| ConfigError::InvalidYaml(path.into()))
+pub(crate) fn read_document(path: &Path) -> Result<ConfigFile, ConfigError> {
+    Ok(match read_bytes(path)? {
+        None => ConfigFile::Absent,
+        Some(bytes) => match decode(path, &bytes)? {
+            None => ConfigFile::Empty,
+            Some(document) => ConfigFile::Map(document),
+        },
+    })
+}
+
+fn decode(path: &Path, bytes: &[u8]) -> Result<Option<Document>, ConfigError> {
+    let invalid = |_| ConfigError::InvalidYaml(path.into());
+    yaml_serde::from_slice::<Option<yaml_serde::Mapping>>(bytes)
+        .map_err(invalid)?
+        .map(|mapping| yaml_serde::from_value(yaml_serde::Value::Mapping(mapping)))
+        .transpose()
+        .map_err(invalid)
 }
 
 fn encode(path: &Path, document: &Document) -> Result<Vec<u8>, ConfigError> {
@@ -314,7 +330,8 @@ struct WriterLock(PathBuf);
 
 impl WriterLock {
     fn acquire(file: &Path) -> Result<Self, ConfigError> {
-        let lock = file.as_os_str().to_owned() + ".lock";
+        let mut lock = file.as_os_str().to_owned();
+        lock.push(".lock");
         let path = PathBuf::from(lock);
         let start = Instant::now();
         let mut options = OpenOptions::new();
@@ -364,11 +381,22 @@ fn reclaim_stale(path: &Path) -> bool {
     if !metadata.is_file() || !old_enough {
         return false;
     }
+    let Ok(Some(file)) = open_regular(path) else {
+        return false;
+    };
+    // Serialize reclaimers on the observed inode while keeping the npm lock format.
+    if file.try_lock().is_err()
+        || !file
+            .metadata()
+            .is_ok_and(|file| same_lock(&metadata, &file))
+    {
+        return false;
+    }
     let mut bytes = String::new();
-    let owner = open_regular(path)
+    let owner = (&file)
+        .take(64)
+        .read_to_string(&mut bytes)
         .ok()
-        .flatten()
-        .and_then(|file| file.take(64).read_to_string(&mut bytes).ok())
         .and_then(|_| bytes.trim().parse::<i32>().ok())
         .filter(|pid| *pid > 0);
     if owner.is_some_and(process_exists) {

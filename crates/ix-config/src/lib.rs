@@ -5,10 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use ix_trace_rs::implements;
-
 mod error;
-#[implements("FR-075-AC-4", "FR-075-AC-5")]
 mod legacy;
 mod roots;
 mod schema;

@@ -6,6 +6,7 @@
 use std::fmt;
 use std::sync::LazyLock;
 
+use ix_trace_rs::implements;
 use regex_lite::Regex;
 use serde_json::{Map, Number, Value};
 
@@ -166,6 +167,7 @@ impl Namespace {
         paths
     }
 
+    #[implements("FR-075-AC-4", "FR-075-AC-5")]
     pub(crate) fn validate(self, document: Document) -> Result<Document, ConfigError> {
         let Value::Object(validated) = self
             .root
@@ -251,7 +253,7 @@ impl FieldKind {
         }
     }
 
-    fn validate<'a>(self, value: Value, path: &mut Vec<&'a str>) -> Result<Value, ConfigError> {
+    fn validate(self, value: Value, path: &mut Vec<&str>) -> Result<Value, ConfigError> {
         let valid = match (self, value) {
             (Self::Nullable(_), Value::Null) => Value::Null,
             (Self::Nullable(kind), value) => kind.validate(value, path)?,
@@ -323,11 +325,11 @@ impl FieldKind {
     }
 }
 
-fn validate_object<'a>(
+fn validate_object(
     fields: &'static [Field],
     additional: Option<&FieldKind>,
     mut document: Document,
-    path: &mut Vec<&'a str>,
+    path: &mut Vec<&str>,
 ) -> Result<Document, ConfigError> {
     let mut validated = Document::new();
     for field in fields {
@@ -443,7 +445,9 @@ fn utc_date_time(text: &str) -> bool {
         return false;
     };
     let days = match month {
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
         2 => 28,
         4 | 6 | 9 | 11 => 30,
         _ => 31,

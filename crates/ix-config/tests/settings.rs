@@ -383,3 +383,42 @@ fn persists_user_settings_and_preserves_other_files_and_admitted_fields()
     assert_eq!(fs::read_to_string(&changed)?, before);
     Ok(())
 }
+
+#[trace("FR-075-AC-3", "FR-077-AC-3")]
+#[test]
+fn empty_and_duplicate_yaml_inputs_fall_back_and_remain_diagnosable() -> Result<(), Box<dyn Error>>
+{
+    let fixture = Fixture::new()?;
+    let store = fixture.store(true)?;
+    for content in ["", "logLevel: debug\nlogLevel: error\n"] {
+        fixture.yaml("user/config.yaml", content)?;
+        let snapshot = store.snapshot("core", &empty_env, &[])?;
+        assert_eq!(snapshot.get("logLevel"), Some(&json!("info")));
+        assert!(snapshot.files().iter().any(|layer| matches!(&layer.state,
+            FileState::Invalid(error) if error.code() == ErrorCode::InvalidYaml)));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[trace("FR-076-AC-1", "FR-047-AC-3")]
+#[test]
+fn reclaims_an_old_lock_after_the_owner_has_exited() -> Result<(), Box<dyn Error>> {
+    use std::fs::FileTimes;
+    use std::time::{Duration, SystemTime};
+
+    let fixture = Fixture::new()?;
+    let lock = fixture.yaml("user/config.yaml.lock", &format!("{}\n", i32::MAX))?;
+    let modified = SystemTime::now()
+        .checked_sub(Duration::from_secs(31))
+        .ok_or("time underflow")?;
+    File::open(&lock)?.set_times(FileTimes::new().set_modified(modified))?;
+    let store = fixture.store(true)?;
+    store.set("core", "logLevel", "debug")?;
+    assert!(!lock.exists());
+    assert_eq!(
+        store.snapshot("core", &empty_env, &[])?.get("logLevel"),
+        Some(&json!("debug"))
+    );
+    Ok(())
+}
