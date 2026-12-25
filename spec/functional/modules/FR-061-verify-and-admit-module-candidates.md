@@ -54,6 +54,8 @@ declared entry and expanded-size limits and returns
 
 If materialization fails a path or file-kind check, then the marketplace shall return `unsafe_artifact`.
 
+If materialization cannot write its staging storage, then the marketplace shall return `storage_unavailable` and name a full disk, a used-up quota, a read-only filesystem or a denied access.
+
 If manifest, compatibility or ownership checks fail, then the marketplace shall return
 `admission_rejected` with a typed cause. The cause is the module contract's
 manifest error code, `version_mismatch` when the manifest version differs from the
@@ -80,6 +82,7 @@ the same guards.
 | FR-061-AC-4 | Traversal, absolute, link, special-file and colliding paths fail with `unsafe_artifact`. Oversized fixtures fail with `artifact_limit_exceeded`. Each preserves sentinels outside staging and publishes no receipt. | Test |
 | FR-061-AC-5 | An ID or version that differs from the resolved identity, unsupported manifest or protocol versions, unsafe entrypoints, reserved routes, duplicate contributions and namespace conflicts fail static admission with typed causes. No manifest code runs in any case. | Test |
 | FR-061-AC-6 | Link an approved fixture, edit the source and select the linked contribution. The selected bytes still match the approved snapshot. A second link changes the selected bytes only after verification, approval and activation. | Test |
+| FR-061-AC-7 | A member write that fails for a full disk, a used-up quota or a read-only filesystem returns `storage_unavailable` with that condition. A second member of one path returns `unsafe_artifact`. | Test |
 
 ## Dependencies
 

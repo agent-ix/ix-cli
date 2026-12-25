@@ -104,6 +104,8 @@ pub struct RenderScope {
     registry_pull: bool,
     /// Namespace and name of each Secret that a pod or a service account names.
     secret_references: BTreeSet<(String, String)>,
+    /// Service accounts that pods run as, by namespace and name.
+    account_references: BTreeSet<(String, String)>,
     registry_named: bool,
 }
 
@@ -115,6 +117,7 @@ impl RenderScope {
             objects: BTreeMap::new(),
             registry_pull: false,
             secret_references: BTreeSet::new(),
+            account_references: BTreeSet::new(),
             registry_named: false,
         }
     }
@@ -202,12 +205,26 @@ impl RenderScope {
     /// First Secret that a pod can read and that the release does not create.
     #[implements("FR-181-AC-8")]
     pub(crate) fn foreign_secret(&self) -> Option<(&str, &str)> {
+        self.not_created("Secret", &self.secret_references)
+    }
+
+    /// First service account that a pod runs as and that the release does not create.
+    #[implements("FR-181-AC-8")]
+    pub(crate) fn foreign_account(&self) -> Option<(&str, &str)> {
+        self.not_created("ServiceAccount", &self.account_references)
+    }
+
+    fn not_created<'a>(
+        &'a self,
+        kind: &str,
+        references: &'a BTreeSet<(String, String)>,
+    ) -> Option<(&'a str, &'a str)> {
         let created = self
             .objects()
-            .filter(|key| key.kind() == "Secret")
+            .filter(|key| key.kind() == kind)
             .map(|key| (key.namespace().as_str(), key.name()))
             .collect::<BTreeSet<_>>();
-        self.secret_references
+        references
             .iter()
             .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
             .find(|reference| !created.contains(reference))
@@ -278,6 +295,8 @@ impl RenderScope {
             .unwrap_or_else(|| self.binding.release.namespace().as_str());
         self.secret_references
             .extend(names.into_iter().map(|name| (namespace.to_owned(), name)));
+        self.account_references
+            .extend(service_account(&body).map(|name| (namespace.to_owned(), name.to_owned())));
         let hook = match hook_for(&object.metadata.annotations, self.mode)? {
             Hook::Inactive => return Ok(()),
             Hook::Regular => None,
@@ -445,6 +464,18 @@ fn readers(body: &serde_json::Value) -> Option<&serde_json::Value> {
         Some("Pod") => body.get("spec"),
         _ => POD_SPECS.iter().find_map(|pointer| body.pointer(pointer)),
     }
+}
+
+/// Service account that a pod of this object runs as, unless it is the namespace default.
+fn service_account(body: &serde_json::Value) -> Option<&str> {
+    let pod = match body.get("kind").and_then(serde_json::Value::as_str) {
+        Some("ServiceAccount") => return None,
+        _ => readers(body)?,
+    };
+    ["serviceAccountName", "serviceAccount"]
+        .iter()
+        .filter_map(|field| pod.get(field).and_then(serde_json::Value::as_str))
+        .find(|name| !matches!(*name, "" | "default"))
 }
 
 /// Collect every Secret name below one value. A reference without a name is empty.

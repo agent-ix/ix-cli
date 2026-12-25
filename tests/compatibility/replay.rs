@@ -60,6 +60,17 @@ impl Sandbox {
         self.run_with(args, &[])
     }
 
+    /// Run the Rust host under test against the same isolated roots.
+    fn rust(&self, args: &[&str]) -> Output {
+        let candidate = env::var_os("IX_CANDIDATE").expect("set IX_CANDIDATE to the built ix");
+        let candidate = fs::canonicalize(candidate).expect("resolve the Rust candidate");
+        self.command(&candidate)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("rust ix {args:?}: {error}"))
+    }
+
     fn command(&self, program: &Path) -> Command {
         let mut command = Command::new(program);
         command
@@ -569,4 +580,170 @@ fn built_in_account_commands_without_credentials() {
         "",
     );
     assert!(!sandbox.config("config.yaml").exists());
+}
+
+#[trace("FR-057-AC-3", "FR-047-AC-1")]
+#[test]
+fn the_rust_host_accepts_every_baseline_route_and_flag() {
+    let sandbox = Sandbox::new();
+    let mut mismatches = Vec::new();
+    for row in ARGV.lines() {
+        let [route, _, flags] = row.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("bad argv fixture row: {row}");
+        };
+        let mut args: Vec<_> = route.split_whitespace().collect();
+        args.push("--help");
+        let output = sandbox.rust(&args);
+        if output.status.code() != Some(0) {
+            mismatches.push(format!("{route}: help exits {:?}", output.status.code()));
+            continue;
+        }
+        let help = String::from_utf8(output.stdout).expect("UTF-8 help");
+        let offered: Vec<_> = help
+            .split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+            .collect();
+        for spelling in flags.split("; ").flat_map(|flag| flag.split(", ")) {
+            let name = spelling.split('=').next().expect("flag name");
+            if !offered.contains(&name) {
+                mismatches.push(format!("{route}: {name} is absent"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[trace("FR-075-AC-6", "FR-057-AC-3")]
+#[test]
+fn a_false_that_npm_stored_as_true_is_set_again_by_the_rust_host() {
+    let sandbox = Sandbox::new();
+    let core = sandbox.config("config.yaml");
+    let local = sandbox.config("config.d/local.yaml");
+    for (args, file, key) in [
+        (
+            ["config", "set", "telemetry.enabled", "false"].as_slice(),
+            &core,
+            "telemetry",
+        ),
+        (
+            &["config", "set", "updateCheck.enabled", "false"],
+            &core,
+            "updateCheck",
+        ),
+        (
+            &["config", "set", "local", "domain.enableExternal", "false"],
+            &local,
+            "domain",
+        ),
+    ] {
+        check(&sandbox, args, 0, "Set", "");
+        let setting = |expected: &str| {
+            let text = format!("\n{}", fs::read_to_string(file).expect("shared settings"));
+            let section = text
+                .split_once(&format!("\n{key}:\n"))
+                .expect("settings section")
+                .1;
+            let line = section
+                .lines()
+                .take_while(|line| line.starts_with(' '))
+                .find(|line| line.trim_start().starts_with("enable"))
+                .expect("boolean line");
+            assert!(line.ends_with(expected), "{args:?}: {line}");
+        };
+        // The baseline reads the text `false` as true.
+        setting(": true");
+        let output = sandbox.rust(args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "rust ix {args:?}: {output:?}"
+        );
+        setting(": false");
+    }
+}
+
+#[trace("FR-057-AC-3", "FR-075-AC-4", "FR-144-AC-1", "FR-080-AC-1")]
+#[test]
+fn each_host_reads_the_state_that_the_other_one_wrote() {
+    let sandbox = Sandbox::new();
+    let rust = |args: &[&str], expected: &str| {
+        let output = sandbox.rust(args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "rust ix {args:?}: {output:?}"
+        );
+        assert!(stdout.contains(expected), "rust ix {args:?}: {stdout}");
+        assert!(
+            !stdout.contains(SENTINEL),
+            "rust ix {args:?} disclosed a secret"
+        );
+    };
+
+    check(&sandbox, &["config", "set", "theme", "dark"], 0, "Set", "");
+    rust(&["config", "get", "theme"], "dark");
+    rust(&["config", "set", "theme", "light"], "light");
+    check(&sandbox, &["config", "get", "theme"], 0, "light", "");
+
+    let tap = "github.com/fixture/from-npm";
+    check(
+        &sandbox,
+        &["elements", "tap", "add", tap],
+        0,
+        "Added tap",
+        "",
+    );
+    rust(&["elements", "tap", "list"], tap);
+    let added = "github.com/fixture/from-rust";
+    rust(&["elements", "tap", "add", added], added);
+    check(&sandbox, &["elements", "tap", "list"], 0, added, "");
+
+    check(
+        &sandbox,
+        &["tunnel", "domain", "npm.example.test"],
+        0,
+        "CNAME",
+        "",
+    );
+    rust(&["tunnel", "domain"], "npm.example.test");
+    rust(
+        &["tunnel", "domain", "rust.example.test"],
+        "rust.example.test",
+    );
+    check(&sandbox, &["tunnel", "domain"], 0, "rust.example.test", "");
+
+    let identity = sandbox.config("secrets.key");
+    let blob = sandbox.config("secrets.d/core.age");
+    sandbox.write(&identity, include_str!("age-fixture/secrets.key"));
+    fs::create_dir_all(blob.parent().expect("secrets directory")).expect("secrets directory");
+    fs::write(&blob, include_bytes!("age-fixture/core.age")).expect("seed legacy age blob");
+    for file in [&identity, &blob] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).expect("protect fixture");
+    }
+    // The age store needs TMPDIR on ext4, Btrfs or tmpfs.
+    rust(&["secrets", "which", "core.github-token"], "age-file");
+}
+
+/// Record the startup time of both hosts. Run with `--nocapture` to read it.
+#[trace("FR-057-AC-3")]
+#[test]
+fn startup_times_of_both_hosts_are_recorded() {
+    const RUNS: u32 = 10;
+    let sandbox = Sandbox::new();
+    let measure = |run: &dyn Fn() -> Output| {
+        let mut times: Vec<_> = (0..RUNS)
+            .map(|_| {
+                let started = Instant::now();
+                assert_eq!(run().status.code(), Some(0));
+                started.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        times[times.len() / 2]
+    };
+    for args in [["--version"].as_slice(), &["config", "get", "theme"]] {
+        let npm = measure(&|| sandbox.run(args));
+        let rust = measure(&|| sandbox.rust(args));
+        eprintln!("startup median of ix {args:?}: npm {npm:?}, rust {rust:?}");
+    }
 }

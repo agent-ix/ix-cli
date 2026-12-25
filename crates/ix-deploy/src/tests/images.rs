@@ -661,6 +661,43 @@ fn values_expand_aliases_only_within_the_limit() {
     }
 }
 
+/// One rendered pod for each way in which a chart can run as the account `operator`.
+fn account_references() -> Vec<(&'static str, String)> {
+    let deployment = |pod: &str| {
+        object(
+            "server",
+            "apps/v1",
+            "Deployment",
+            "server",
+            &format!("spec:\n  template:\n    spec: {pod}\n"),
+        )
+    };
+    vec![
+        ("workload", deployment("{serviceAccountName: operator}")),
+        ("legacy field", deployment("{serviceAccount: operator}")),
+        (
+            "scheduled job",
+            object(
+                "server",
+                "batch/v1",
+                "CronJob",
+                "server",
+                "spec: {jobTemplate: {spec: {template: {spec: {serviceAccountName: operator}}}}}\n",
+            ),
+        ),
+        (
+            "inactive hook Pod",
+            object(
+                "server",
+                "v1",
+                "Pod",
+                "server",
+                "  annotations: {helm.sh/hook: test}\nspec: {serviceAccountName: operator}\n",
+            ),
+        ),
+    ]
+}
+
 /// One rendered object for each way in which a chart can name the managed registry Secret.
 fn registry_references() -> Vec<(&'static str, String)> {
     let workload = |pod: &str| {
@@ -847,6 +884,28 @@ fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> 
         &[chart, (contract, wide.as_bytes())],
     ] {
         assert_eq!(code(attempt(files)?), Some(DeployErrorCode::Invalid));
+    }
+
+    for (form, render) in account_references() {
+        let error = bind(attempt(&[chart])??, &render)
+            .err()
+            .ok_or_else(|| format!("{form} was planned"))?;
+        assert!(
+            error.to_string().contains("ServiceAccount apps/operator"),
+            "{form}: {error}"
+        );
+        let created = object("server", "v1", "ServiceAccount", "operator", "");
+        let own = format!("{render}{created}");
+        assert!(bind(attempt(&[chart])??, &own).is_ok(), "{form}");
+        // A same-named account of another namespace is not the one the pod uses.
+        let elsewhere = created.replace("metadata:\n", "metadata:\n  namespace: other\n");
+        assert_ne!(elsewhere, created, "{form}");
+        assert!(
+            bind(attempt(&[chart])??, &format!("{render}{elsewhere}")).is_err(),
+            "{form}"
+        );
+        let default = render.replace("operator", "default");
+        assert!(bind(attempt(&[chart])??, &default).is_ok(), "{form}");
     }
 
     for (form, render) in registry_references() {
