@@ -85,8 +85,14 @@ the captured Makefile:
   is one literal word, or a reference of the same kind.
 - The Makefile assigns `IX_KIND_CLUSTER_NAME` only with `?=`, so the value that IX
   supplies always wins.
-- The Makefile has no `include`, `eval`, `define` or recipe prefix change, and no
-  target or variable with a computed name.
+- The Makefile has no `include`, `eval`, `define` or recipe prefix change, no
+  target or variable with a computed name, and no other line outside a recipe that
+  contains a reference, except a conditional.
+
+A line that starts with a tab is a command only while a rule is certainly open.
+Otherwise Make reads it as Makefile syntax, and these rules apply to it. An
+assignment closes a rule. A rule that opens inside a conditional branch is not
+certainly open after that branch.
 
 Any other recipe is unbound, including one that reads the current kube context.
 A preview names that missing prerequisite and an apply refuses the whole plan
