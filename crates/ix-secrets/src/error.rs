@@ -85,7 +85,7 @@ error_codes! {
     /// A persisted or supplied value exceeded the age size or count limit.
     AgeLimit => ("secret_age_limit", "The age data exceeds the supported storage limit"),
     /// This target cannot establish age filesystem protections.
-    AgeUnavailable => ("secret_age_unavailable", "Protected age storage is unavailable on this filesystem or platform. Use the operating-system keyring, the declared environment override, or a config root on Linux ext4, Btrfs or tmpfs"),
+    AgeUnavailable => ("secret_age_unavailable", "Protected age storage is unavailable on this filesystem or platform. Use the operating-system keyring, the declared environment override, or a config root on Linux ext4, Btrfs or tmpfs or on a local macOS APFS volume"),
     /// The backend could not acquire its bounded writer lock.
     AgeBusy => ("secret_age_busy", "Wait for the current age writer and retry"),
     /// An age import had no initialized source.

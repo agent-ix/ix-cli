@@ -219,7 +219,7 @@ fn message<T>(result: Result<T, HostError>) -> String {
 }
 
 #[test]
-#[trace("FR-122-AC-1")]
+#[trace("FR-122-AC-1", "FR-055-AC-4")]
 fn environment_wins_and_missing_credentials_refuse_silently() -> TestResult {
     let keyring = || MemoryKeyring::with(TOKEN_ID, "stored-token");
     let env = Env::from([
@@ -270,13 +270,7 @@ fn an_unwritable_backend_or_refused_input_changes_nothing() -> TestResult {
     let Some(HostError::Secrets { error, .. }) = refused.err() else {
         return Err("the age backend accepted the setup".into());
     };
-    // Only Linux has an age store. Elsewhere the first read of it already refuses.
-    let expected = if cfg!(target_os = "linux") {
-        SecretsErrorCode::SharedAgeReadOnly
-    } else {
-        SecretsErrorCode::AgeUnavailable
-    };
-    assert_eq!(error.code(), expected);
+    assert_eq!(error.code(), SecretsErrorCode::SharedAgeReadOnly);
     assert_eq!(operator.prompts, 0);
     assert!(!user.exists());
 

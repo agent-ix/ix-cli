@@ -16,7 +16,7 @@ hex = "0.4.3"
 thiserror = "2.0.20"
 
 [features]
-# The macOS age adapter. Off until FR-080-AC-15 has run on a Mac.
+# The macOS age adapter (FR-080-AC-15). The `ix` and `ix-auth` executables enable it.
 macos-age = ["dep:exacl"]
 
 [target.'cfg(unix)'.dependencies]
