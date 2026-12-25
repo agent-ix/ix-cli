@@ -20,8 +20,8 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::{
     BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
-    Cluster, Context, CredentialBroker, DeploymentGuard, Error, ErrorCode, Executor, InitProgress,
-    HostPorts, InitReport, ManifestSource, Mount, Target,
+    Cluster, Context, CredentialBroker, DeploymentGuard, Error, ErrorCode, Executor, HostPorts,
+    InitProgress, InitReport, ManifestSource, Mount, Target,
 };
 use ix_config::ConfigSnapshot;
 use ix_deploy::{DeployError, DeployErrorCode, Helm, Plan, RenderMode, RenderScope};

@@ -20,8 +20,7 @@ use crate::certificates::{INGRESS, WILDCARD, desired_sans};
 use crate::cluster::{Instance, PROVIDER_LIMIT, argv, changed, malformed, nap, time_left};
 use crate::{
     Cluster, Context, DeploymentGuard, Error, ErrorCode, Executor, HostPorts, MemberOutcome, Power,
-    Program,
-    Target, health,
+    Program, Target, health,
 };
 
 const CA: &[u8] = include_bytes!("../assets/ca.yaml");

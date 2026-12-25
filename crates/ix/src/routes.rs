@@ -362,7 +362,11 @@ fn local() -> Command {
 fn ephemeral() -> Command {
     group("ephemeral", "Run commands in throwaway clusters").subcommands([
         leaf("cleanup", "Delete throwaway clusters that no run owns"),
-        leaf("run", "Create a cluster, deploy a profile, run a command and delete it").args([
+        leaf(
+            "run",
+            "Create a cluster, deploy a profile, run a command and delete it",
+        )
+        .args([
             option("profile")
                 .value_name("PUBLISHER/MODULE:NAME")
                 .required(true),

@@ -130,7 +130,10 @@ fn keep_retains_and_a_failed_deletion_is_a_leftover() {
         fail: Some(("delete", Failure::Unavailable)),
         ..Fake::default()
     };
-    assert_eq!(Session::new(fake, false, |_| {}).drive().end, State::Leftover);
+    assert_eq!(
+        Session::new(fake, false, |_| {}).drive().end,
+        State::Leftover
+    );
 }
 
 fn record(name: &str) -> Record {

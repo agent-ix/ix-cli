@@ -38,7 +38,8 @@ impl HostPorts {
         let mut select = |text: Option<&str>, default: u16| match text {
             None => Ok(default),
             Some("auto") => {
-                let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| refused())?;
+                let listener =
+                    TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| refused())?;
                 let port = listener.local_addr().map_err(|_| refused())?.port();
                 held.push(listener);
                 Ok(port)

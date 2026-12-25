@@ -83,7 +83,9 @@ pub(super) fn orphans(root: &Path) -> io::Result<Vec<Claim>> {
         let Ok(record) = serde_json::from_slice::<Record>(&bytes) else {
             continue;
         };
-        let named = directory.file_name().is_some_and(|name| name == record.name.as_str());
+        let named = directory
+            .file_name()
+            .is_some_and(|name| name == record.name.as_str());
         if !named || !record.name.starts_with(PREFIX) {
             continue;
         }

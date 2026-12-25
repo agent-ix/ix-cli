@@ -54,7 +54,10 @@ impl Redactor {
             .0
             .iter()
             .fold(text.to_owned(), |text, value| text.replace(value, MASK));
-        known.lines().map(|line| mask_assignment(line) + "\n").collect()
+        known
+            .lines()
+            .map(|line| mask_assignment(line) + "\n")
+            .collect()
     }
 }
 
