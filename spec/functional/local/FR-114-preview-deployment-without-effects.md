@@ -27,7 +27,10 @@ the exact release and reports prospective install, upgrade, unchanged or
 indeterminate. Dry-run validates all checks available without apply and reports
 the validated action and every unresolved prerequisite. Output marks the live
 comparison as advisory because state can change before apply. An unavailable
-release observation cannot be rendered as absent or unchanged. Missing verified
+release observation cannot be rendered as absent or unchanged. Compare the
+chart rendered in upgrade context with the manifest and applicable hooks stored
+for the exact observed revision. A chart that generates a value on each render
+reports an upgrade. Missing verified
 chart bytes or unavailable render evidence results in a typed prerequisite
 diagnostic. An offline preview makes zero remote calls outside the verified
 local environment.

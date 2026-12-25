@@ -26,7 +26,9 @@ may delegate through a scoped borrow. Contention returns a busy outcome. Read
 the authoritative Helm release state and needed Kubernetes resource state
 under the guard. Recheck expected identity, ownership and release revision
 before each release write. Reclassify a changed but still eligible release
-against the same validated desired state. Refuse a replacement cluster,
+against the same validated desired state. When the release changed between absent
+and deployed since its render, refuse that release, because its validated effects
+belong to the other Helm operation. Refuse a replacement cluster,
 ownership conflict, or indeterminate observation. A canceled or timed-out
 provider shall finish supervised cleanup before IX releases the guard.
 

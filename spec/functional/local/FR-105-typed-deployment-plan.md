@@ -34,6 +34,9 @@ artifact, install scope and host receipt lease together. When selecting a chart
 for an admitted server, require an exact chart definition from its admitted
 artifact. Reuse the discovered namespace type for source charts too. An
 annotation carrying a source URL is descriptive and grants no source access.
+The admitted chart definition names the artifact and contribution that supplied
+it and the digest of its chart archive. Refuse a definition that names another
+artifact or contribution, and archive bytes that do not match its digest.
 
 Compile a stable action order with every dependency before its dependents and
 preserve selection and declaration order for independent ties. Helm package

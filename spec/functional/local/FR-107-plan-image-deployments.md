@@ -27,6 +27,17 @@ for preview and apply. Offline mode requires admitted local bytes as well as
 valid metadata. A tag change or an unverified download cannot replace the
 selected artifact.
 
+An operator may select a chart as `oci://ghcr.io/<organization>/<repository>`.
+When remote reads are permitted, resolve that exact public repository
+anonymously, record the resolved pin and keep its digest-verified manifest and
+chart archive in the local chart store. Offline selection of the same reference
+uses the recorded pin and stored bytes. A short release name selects from the
+cached organization catalog, and its exact pinned bytes may be read
+anonymously. A preview never looks up a registry credential, so a private chart
+without stored bytes returns the registry's typed access refusal. Send the
+anonymous pull token only to the registry. A chart blob redirect is followed
+once, without that token, and only to the registry's fixed blob origin.
+
 An image service uses one Helm release and accepts a namespace override. An
 image umbrella uses one Helm release in the chart-declared namespace or its
 discovery fallback. Preserve its bundled dependencies and let Helm handle
@@ -35,6 +46,9 @@ their observed scope. Tag filters narrow child reporting, and `--latest` can
 update displayed child metadata. These options do not add, remove or upgrade
 bundled dependencies. Plan safety and mandatory credential checks cover all
 rendered consumers, including a child omitted from the progress report.
+A bundled child is enabled when the rendered chart contains an object from it.
+Child rows and bundled credential contracts of a disabled child are excluded. A
+contract whose chart is absent from the umbrella's dependencies is refused.
 
 For a legacy image umbrella namespace override, keep the Helm release namespace
 and requested child observation and credential namespace distinct. Confirm

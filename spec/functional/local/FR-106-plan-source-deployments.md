@@ -44,11 +44,27 @@ render and install. A missing vendored dependency requests resolution.
 `--refresh` requests resolution even when dependencies are vendored. A request
 that requires remote resolution cannot proceed offline.
 
+Capture a chart once and derive its release key, tags, values, dependencies,
+credential contract and build decision from that capture. Later edits to the
+checkout cannot change a prepared release.
+
+Resolve dependencies into the private capture with an invocation-owned registry
+login store and repository configuration that hold no host credential. Admit
+only `https://` and `oci://` repositories without embedded user information.
+Accept the result only when every declared dependency is present under its
+declared name, then capture the resolved chart again before rendering. A plan
+report names the unresolved prerequisite without resolving it.
+
 When a source checkout declares both `make build` and `make kind-load`, schedule
 the existing build and load phases against the captured source and verified Docker
 and kind target. When it declares neither or only one, skip the pair. Refuse a
 build or load that cannot honor the exact bound target and establish the
 per-node evidence required for [recovery](./FR-110-reconcile-deployment-retries.md).
+A load recipe selects the bound target when each of its commands is one
+`kind load` whose only `--name` value is `$(IX_KIND_CLUSTER_NAME)`, with no shell
+operator or substitution. Any other recipe, including one that reads the current
+kube context, is unbound. A preview names that missing prerequisite and an apply
+refuses the whole plan before its preflight.
 After a successful source Helm upgrade or a change of the exact loaded image,
 restart matching Deployments, StatefulSets and DaemonSets when the observed
 workload still requires a restart for that revision and image combination.

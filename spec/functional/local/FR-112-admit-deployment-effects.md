@@ -22,7 +22,9 @@ Perform bounded chart and schema checks and render the exact chart with its
 validated values. Resolve each namespaced effect, including rendered resources,
 workload observations, hooks and credential destinations. Where a chart's
 scope or required inputs cannot be validated, return a typed refusal before
-mutations. A cluster-scoped object or an additional namespace requires a
+mutations. Render an install and an upgrade in their own Helm release context.
+Classify every hook phase and deletion policy, exclude hooks that the selected
+operation does not run, and refuse an unknown phase or policy. A cluster-scoped object or an additional namespace requires a
 specific admitted local deployment capability. An ordinary local app selection
 grants only its validated release and workload scope.
 

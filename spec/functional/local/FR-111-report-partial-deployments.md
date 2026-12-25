@@ -25,7 +25,9 @@ unstarted dependents, interrupted actions and indeterminate effects. Carry the
 exact release key, stage and sanitized diagnostic. For an interrupted source
 load, report verified, missing or indeterminate node outcomes separately from
 the unstarted Helm action. Count a Helm revision as committed only when
-verified. Fail-fast stops scheduling new release actions
+verified. When a dispatch reply is lost or canceled, an absent or failed Helm
+revision does not prove that no hook or object write ran. Keep that release
+indeterminate with the provider's diagnostic code. Fail-fast stops scheduling new release actions
 after a failure. Continue-on-error may schedule independent eligible releases
 after a failure. A dependency failure blocks its downstream release. An
 umbrella dispatch failure applies to its shared Helm action. A child readiness
@@ -35,7 +37,8 @@ cancellation before emitting the terminal report.
 
 Planning refusals stop the entire plan before effects. Apply failures preserve
 previously committed resources. Cleanup covers operation-owned staging and
-supervised processes. A partial outcome provides recovery information and an
+supervised processes. The terminal and structured reports are two renderings of
+the same outcome record. A partial outcome provides recovery information and an
 unsuccessful command outcome. Helm rollback, uninstall and release-wide
 resource cleanup require a separate explicitly authorized operation.
 
