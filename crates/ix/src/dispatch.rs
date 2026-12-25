@@ -135,6 +135,9 @@ impl Providers for BaseDistribution<'_> {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["update"] if args.get_flag("modules") || args.contains_id("module") => {
+                crate::module_updates::update(args, self.catalog_fetcher, output)
+            }
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
             ["local", "init"] => crate::deployment::init(&Process, args, output),
@@ -176,7 +179,7 @@ impl Providers for BaseDistribution<'_> {
         args: &ArgMatches,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) {
-        crate::update::automatic(args, output);
+        crate::update::automatic(args, self.catalog_fetcher, output);
     }
 }
 
@@ -235,7 +238,8 @@ impl Selection<'_> {
             ["tunnel", _] => Observed::Tunnel,
             ["module", _] => Observed::ModuleAuthoring,
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
-            ["install" | "link" | "uninstall" | "rollback" | "modules"] | ["modules", "repair"] => {
+            ["install" | "link" | "uninstall" | "rollback" | "modules"]
+            | ["modules", "repair" | "pin" | "unpin"] => {
                 Observed::ModuleLifecycle
             }
             ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,

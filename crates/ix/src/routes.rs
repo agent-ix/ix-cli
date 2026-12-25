@@ -65,8 +65,17 @@ pub(crate) fn command() -> Command {
         marketplace_search(),
         module(),
         leaf("modules", "List installed modules")
-            .args([flag("project").global(true), flag("json").global(true)])
+            .args([
+                flag("project").global(true),
+                flag("json").global(true),
+                flag("outdated").help("List modules with a newer version, and pinned modules"),
+                flag("offline").help("Use cached catalogs only"),
+            ])
             .subcommands([
+                leaf("pin", "Keep a module at its installed version")
+                    .arg(required("module", "PUBLISHER/NAME")),
+                leaf("unpin", "Let a pinned module update again")
+                    .arg(required("module", "PUBLISHER/NAME")),
                 leaf(
                     "authority",
                     "List module trust decisions and operation grants",
@@ -98,6 +107,13 @@ pub(crate) fn command() -> Command {
         tunnel(),
         lifecycle_mutation("uninstall", "Remove selected module receipts").arg(receipt_ids()),
         leaf("update", "Check or update the Rust IX installation").args([
+            positional("module", "PUBLISHER/NAME")
+                .conflicts_with("check")
+                .help("Update one installed module"),
+            flag("modules")
+                .conflicts_with_all(["check", "module"])
+                .help("Update every installed module that has a newer version"),
+            flag("project").help("Update modules of the project scope"),
             flag("check").help("Report the available update without installing it"),
             flag("offline").help("Use the cached check without contacting the source"),
             option("registry"),
