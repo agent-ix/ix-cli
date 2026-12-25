@@ -8,6 +8,7 @@
 mod error;
 mod fetch;
 mod index;
+mod registry;
 mod search;
 mod source;
 mod storage;
@@ -15,6 +16,7 @@ mod storage;
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{CatalogFetcher, NativeFetcher};
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
+pub use registry::CatalogSources;
 pub use search::{
     CatalogRow, Marketplace, MetadataOrigin, SearchFailure, SearchMode, SearchReport, SearchRequest,
 };

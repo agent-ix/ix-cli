@@ -54,7 +54,7 @@ impl CatalogCache {
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
     pub(crate) fn publish(&self, snapshot: &Snapshot) -> Result<(), CatalogError> {
         let bytes = encode(snapshot, MAX_SNAPSHOT_BYTES)?;
-        fs::create_dir_all(&self.0).map_err(write_failed)?;
+        fs::create_dir_all(&self.0).map_err(|error| write_failed(&error))?;
         publish_bytes(&self.0, &self.path(&snapshot.source), &bytes)
     }
 
@@ -93,13 +93,22 @@ pub fn write_index(directory: &Path, index: &CatalogIndex) -> Result<(), Catalog
     publish_bytes(directory, &directory.join(INDEX_FILENAME), &bytes)
 }
 
-fn publish_bytes(directory: &Path, destination: &Path, bytes: &[u8]) -> Result<(), CatalogError> {
-    let mut temporary = NamedTempFile::new_in(directory).map_err(write_failed)?;
-    temporary.write_all(bytes).map_err(write_failed)?;
-    temporary.as_file().sync_all().map_err(write_failed)?;
+pub(crate) fn publish_bytes(
+    directory: &Path,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<(), CatalogError> {
+    let mut temporary = NamedTempFile::new_in(directory).map_err(|error| write_failed(&error))?;
+    temporary
+        .write_all(bytes)
+        .map_err(|error| write_failed(&error))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| write_failed(&error))?;
     temporary
         .persist(destination)
-        .map_err(|error| write_failed(error.error))?;
+        .map_err(|error| write_failed(&error.error))?;
     Ok(())
 }
 
@@ -153,10 +162,10 @@ fn cache_invalid() -> CatalogError {
     )
 }
 
-fn write_failed(error: io::Error) -> CatalogError {
+pub(crate) fn write_failed(error: &io::Error) -> CatalogError {
     CatalogError::new(
         CatalogErrorCode::WriteFailed,
-        "could not publish marketplace index",
+        "could not publish marketplace state",
     )
     .with_context("io", error.kind().to_string())
 }

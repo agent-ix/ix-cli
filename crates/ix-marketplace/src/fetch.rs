@@ -92,7 +92,7 @@ impl NativeFetcher {
         {
             request = request.header("authorization", value.clone());
         }
-        let response = request.call().map_err(https_error)?;
+        let response = request.call().map_err(|error| https_error(&error))?;
         if !response.status().is_success() {
             return Err(fetch_failed("HTTPS catalog returned a non-success status")
                 .with_context("status", response.status().as_u16().to_string()));
@@ -103,7 +103,7 @@ impl NativeFetcher {
             .into_with_config()
             .limit(limit)
             .read_to_vec()
-            .map_err(https_error)
+            .map_err(|error| https_error(&error))
     }
 }
 
@@ -147,7 +147,7 @@ fn fetch_failed(message: &str) -> CatalogError {
     CatalogError::new(CatalogErrorCode::FetchFailed, message)
 }
 
-fn https_error(error: ureq::Error) -> CatalogError {
+fn https_error(error: &ureq::Error) -> CatalogError {
     match error {
         ureq::Error::Timeout(_) => timed_out("HTTPS"),
         ureq::Error::BodyExceedsLimit(_) => index_too_large(),

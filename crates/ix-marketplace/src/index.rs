@@ -5,11 +5,13 @@
 
 use std::cmp::Ordering;
 use std::io::{self, Write};
+use std::path::Path;
 
 use ix_trace_rs::implements;
 use semver::Version;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::storage::{open_regular, read_bounded};
 use crate::{CatalogError, CatalogErrorCode, ModuleName, PublisherId};
 
 /// Name of the generated index alongside other publisher catalogs.
@@ -117,6 +119,22 @@ impl CatalogIndex {
             let location = format!("line {} column {}", error.line(), error.column());
             index_invalid("invalid marketplace index").with_context("location", location)
         })
+    }
+
+    /// Reads and validates a bounded index from a local regular file.
+    ///
+    /// # Errors
+    /// Returns a catalog read or validation error if the file is unavailable or invalid.
+    #[implements("FR-074-AC-3")]
+    pub fn read_file(path: &Path) -> Result<Self, CatalogError> {
+        let file = open_regular(path).map_err(|error| {
+            CatalogError::new(
+                CatalogErrorCode::FetchFailed,
+                "could not open local catalog",
+            )
+            .with_context("io", error.kind().to_string())
+        })?;
+        Self::decode(&read_bounded(file, MAX_INDEX_BYTES)?)
     }
 
     /// Returns the publisher asserted by the index.

@@ -7,6 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -264,6 +265,39 @@ impl CatalogSource {
             publisher,
             location,
         }
+    }
+
+    /// Registers the default-branch index for a public GitHub `owner/repo` name.
+    ///
+    /// # Errors
+    /// Returns `catalog_source_invalid` for a malformed name or derived source ID.
+    #[implements("FR-072-AC-4")]
+    pub fn from_repository(reference: &str) -> Result<Self, CatalogError> {
+        let invalid = || {
+            CatalogError::new(
+                CatalogErrorCode::SourceInvalid,
+                "expected a GitHub owner/repo catalog reference",
+            )
+        };
+        let reference = reference.to_ascii_lowercase();
+        let (owner, repository) = reference.split_once('/').ok_or_else(invalid)?;
+        let publisher = PublisherId::try_new(owner)?;
+        if repository.is_empty()
+            || matches!(repository, "." | "..")
+            || !repository.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'-' | b'_' | b'.')
+            })
+        {
+            return Err(invalid());
+        }
+        let id =
+            CatalogSourceId::try_new(&format!("{owner}-{}", repository.replace(['_', '.'], "-")))?;
+        let endpoint = HttpsEndpoint::try_new(&format!(
+            "https://raw.githubusercontent.com/{reference}/HEAD/ix-index.json"
+        ))?;
+        Ok(Self::new(id, publisher, SourceLocation::Https { endpoint }))
     }
 
     /// Returns the configured source ID.

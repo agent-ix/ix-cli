@@ -32,7 +32,7 @@ pub(super) fn fetch(
     revision: &GitRevision,
 ) -> Result<Vec<u8>, CatalogError> {
     let deadline = Instant::now() + FETCH_TIMEOUT;
-    let temporary = tempfile::tempdir().map_err(git_io)?;
+    let temporary = tempfile::tempdir().map_err(|error| git_io(&error))?;
     let git = Git::new(temporary.path(), deadline)?;
     let object_format = if revision.as_str().len() == 40 {
         "--object-format=sha1"
@@ -125,18 +125,18 @@ impl<'a> Git<'a> {
         if Instant::now() >= self.deadline {
             return Err(timed_out("git"));
         }
-        let mut output = tempfile::tempfile_in(self.directory).map_err(git_io)?;
-        let stdout = output.try_clone().map_err(git_io)?;
+        let mut output = tempfile::tempfile_in(self.directory).map_err(|error| git_io(&error))?;
+        let stdout = output.try_clone().map_err(|error| git_io(&error))?;
         let mut command = self.command(stdout);
         command.command_mut().args(args);
-        let mut child = command.spawn().map_err(git_io)?;
+        let mut child = command.spawn().map_err(|error| git_io(&error))?;
         let result = (|| {
             loop {
                 check()?;
                 if Instant::now() >= self.deadline {
                     return Err(timed_out("git"));
                 }
-                if let Some(status) = child.try_wait().map_err(git_io)? {
+                if let Some(status) = child.try_wait().map_err(|error| git_io(&error))? {
                     check()?;
                     return Ok(status);
                 }
@@ -150,7 +150,7 @@ impl<'a> Git<'a> {
         if !exit.success() {
             return Err(fetch_failed("Git catalog read failed"));
         }
-        output.rewind().map_err(git_io)?;
+        output.rewind().map_err(|error| git_io(&error))?;
         read_bounded(output, limit)
     }
 
@@ -199,12 +199,12 @@ impl<'a> Git<'a> {
 
 fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
     let mut bytes = 0_u64;
-    for entry in fs::read_dir(directory.join("objects/pack")).map_err(git_io)? {
-        let entry = entry.map_err(git_io)?;
+    for entry in fs::read_dir(directory.join("objects/pack")).map_err(|error| git_io(&error))? {
+        let entry = entry.map_err(|error| git_io(&error))?;
         match entry.metadata() {
             Ok(metadata) => bytes = bytes.saturating_add(metadata.len()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(git_io(error)),
+            Err(error) => return Err(git_io(&error)),
         }
         if bytes > MAX_PACK_BYTES {
             return Err(CatalogError::new(
@@ -216,7 +216,7 @@ fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
     Ok(())
 }
 
-fn git_io(error: io::Error) -> CatalogError {
+fn git_io(error: &io::Error) -> CatalogError {
     fetch_failed("could not run isolated Git catalog transport")
         .with_context("io", error.kind().to_string())
 }
