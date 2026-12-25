@@ -90,6 +90,26 @@ impl<E: Executor> Cluster<'_, E> {
         })
     }
 
+    /// Run the conditional refresh ahead of a deployment.
+    ///
+    /// Returns a warning when the certificates could not be verified or reconciled. The
+    /// deployment goes on in that case.
+    ///
+    /// # Errors
+    /// Returns only an interruption, which ends the invocation.
+    #[implements("FR-120-AC-3")]
+    pub fn refresh_for_deployment(
+        &self,
+        hosts: &[String],
+        timeout: Duration,
+    ) -> Result<Option<Error>, Error> {
+        match self.refresh(RefreshMode::IfNeeded, hosts, timeout) {
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == ErrorCode::Interrupted => Err(error),
+            Err(error) => Ok(Some(error)),
+        }
+    }
+
     pub(crate) fn apply_leaf(
         &self,
         context: &Context,

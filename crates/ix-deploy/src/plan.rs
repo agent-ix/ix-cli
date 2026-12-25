@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use aws_lc_rs::digest::{Context, SHA256};
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
@@ -22,8 +22,8 @@ use crate::{
 };
 
 /// A DNS-compatible Helm release name validated against Helm's length limit.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(try_from = "String")]
 pub struct ReleaseName(String);
 
 impl ReleaseName {
@@ -32,16 +32,24 @@ impl ReleaseName {
     /// # Errors
     /// Returns an invalid-input diagnostic for a name outside the supported grammar.
     pub fn try_new(name: &str) -> Result<Self, DeployError> {
-        if name.len() > 53 || Namespace::try_new(name).is_err() {
-            return Err(invalid("Invalid Helm release name."));
-        }
-        Ok(Self(name.to_owned()))
+        Self::try_from(name.to_owned())
     }
 
     /// The native release name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for ReleaseName {
+    type Error = DeployError;
+
+    fn try_from(name: String) -> Result<Self, DeployError> {
+        if name.len() > 53 || Namespace::try_new(&name).is_err() {
+            return Err(invalid("Invalid Helm release name."));
+        }
+        Ok(Self(name))
     }
 }
 

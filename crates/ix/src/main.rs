@@ -27,6 +27,7 @@ mod routes;
 mod secrets;
 mod telemetry;
 mod terminal;
+mod tunnel;
 mod update;
 
 use std::cell::{LazyCell, OnceCell};

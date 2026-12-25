@@ -1,0 +1,27 @@
+[package]
+name = "ix-tunnel"
+version = "0.1.0"
+description = "Target-bound ingress exposure and Cloudflare tunnel reconciliation"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+ix-cluster = { path = "../ix-cluster" }
+ix-config = { path = "../ix-config" }
+ix-deploy = { path = "../ix-deploy" }
+ix-discovery = { path = "../ix-discovery" }
+ix-secrets = { path = "../ix-secrets" }
+ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+tempfile = "3.27.0"
+thiserror = "2.0.20"
+yaml_serde = "0.10.7"
+zeroize = "1.8.2"
+
+[lints]
+workspace = true
