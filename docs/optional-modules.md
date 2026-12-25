@@ -43,7 +43,9 @@ sessions, so log out first if you no longer need them.
 ### Flow
 
 `ix flow` runs the `ix-flow` executable from `PATH` and forwards every
-argument. Install `ix-flow` separately. `ix flow --help` shows the module's
+argument. Install `ix-flow` separately. A workflow sees only the
+[variables that `ix` passes to modules](../spec/functional/host/FR-049-host-dispatch-lifecycle.md),
+so for example `GITHUB_TOKEN` and `SSH_AUTH_SOCK` are absent. `ix flow --help` shows the module's
 help. `ix-flow --help` shows the help of `ix-flow`.
 
 The exit status is that of `ix-flow`. The exception is status 5, which `ix`

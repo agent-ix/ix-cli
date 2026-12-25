@@ -6,7 +6,7 @@
 use std::fmt;
 use std::io;
 
-use ix_config::ConfigError;
+use ix_config::{ConfigError, ErrorCode};
 use ix_secrets::{SecretsError, SecretsErrorCode};
 
 /// HTTP status of a refused request, when the service answered.
@@ -44,6 +44,10 @@ pub(crate) enum AuthError {
     ExpiredToken,
     #[error("The service did not return a token ({0}).")]
     TokenFailed(Status),
+    #[error("Another command changed the login session during the logout.")]
+    SessionChanged,
+    #[error("Could not lock the login session.")]
+    LockFailed(#[source] io::Error),
     #[error("{message}")]
     Configuration { code: &'static str, message: String },
     #[error(transparent)]
@@ -80,6 +84,8 @@ impl AuthError {
             Self::AccessDenied => "access_denied",
             Self::ExpiredToken => "expired_token",
             Self::TokenFailed(_) => "token_failed",
+            Self::SessionChanged => ErrorCode::EditConflict.diagnostic_kind(),
+            Self::LockFailed(_) => "session_lock_failed",
             Self::Configuration { code, .. } => code,
             Self::Secrets(error) => error.code().as_str(),
             Self::Output(_) => "output_failed",
@@ -92,6 +98,7 @@ impl AuthError {
             Self::HostInsecure => Some("Use HTTPS, or pass --insecure for a trusted network."),
             Self::HostConflict => Some("Run `ix whoami` and log out of the other host first."),
             Self::ExpiredToken => Some("Run the login again."),
+            Self::SessionChanged => Some("Run `ix whoami`, then log out again if needed."),
             Self::Configuration { .. } => Some("Run `ix config doctor`."),
             Self::Secrets(error) if error.code() == SecretsErrorCode::SharedAgeReadOnly => {
                 Some("Set IX_AGE_STORE=isolated or use the operating-system keyring.")

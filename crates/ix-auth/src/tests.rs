@@ -7,9 +7,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use clap::ArgAction;
@@ -110,36 +113,39 @@ impl Clock for Ticks {
     }
 }
 
+fn guard<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Fails one numbered store or configuration write.
 #[derive(Clone, Default)]
 struct Faults {
-    writes: Rc<Cell<usize>>,
-    failing: Rc<Cell<Option<usize>>>,
+    writes: Arc<AtomicUsize>,
+    failing: Arc<Mutex<Option<usize>>>,
 }
 
 impl Faults {
     fn arm(&self, write: Option<usize>) {
-        self.writes.set(0);
-        self.failing.set(write);
+        self.writes.store(0, Ordering::SeqCst);
+        *guard(&self.failing) = write;
     }
 
     fn strikes(&self) -> bool {
-        let write = self.writes.get();
-        self.writes.set(write + 1);
-        self.failing.get() == Some(write)
+        let write = self.writes.fetch_add(1, Ordering::SeqCst);
+        *guard(&self.failing) == Some(write)
     }
 }
 
 #[derive(Clone, Default)]
 struct MemoryKeyring {
-    entries: Rc<RefCell<BTreeMap<String, String>>>,
-    calls: Rc<Cell<usize>>,
+    entries: Arc<Mutex<BTreeMap<String, String>>>,
+    calls: Arc<AtomicUsize>,
     faults: Faults,
 }
 
 impl MemoryKeyring {
     fn key(&self, address: &CredentialAddress) -> std::result::Result<String, SecretsError> {
-        self.calls.set(self.calls.get() + 1);
+        self.calls.fetch_add(1, Ordering::SeqCst);
         match address {
             CredentialAddress::Legacy(id) => Ok(id.as_str().to_owned()),
             CredentialAddress::Catalog(_) => Err(SecretsErrorCode::IdInvalid.into()),
@@ -164,12 +170,12 @@ impl Keyring for MemoryKeyring {
         address: &CredentialAddress,
     ) -> std::result::Result<Option<SecretValue>, SecretsError> {
         let key = self.key(address)?;
-        Ok(self.entries.borrow().get(&key).map(SecretValue::new))
+        Ok(guard(&self.entries).get(&key).map(SecretValue::new))
     }
 
     fn status(&self, address: &CredentialAddress) -> std::result::Result<Presence, SecretsError> {
         let key = self.key(address)?;
-        Ok(if self.entries.borrow().contains_key(&key) {
+        Ok(if guard(&self.entries).contains_key(&key) {
             Presence::Present
         } else {
             Presence::Absent
@@ -183,9 +189,7 @@ impl Keyring for MemoryKeyring {
     ) -> std::result::Result<(), SecretsError> {
         let key = self.key(address)?;
         self.write()?;
-        self.entries
-            .borrow_mut()
-            .insert(key, value.expose_secret().to_owned());
+        guard(&self.entries).insert(key, value.expose_secret().to_owned());
         Ok(())
     }
 
@@ -195,19 +199,34 @@ impl Keyring for MemoryKeyring {
     ) -> std::result::Result<DeleteStatus, SecretsError> {
         let key = self.key(address)?;
         self.write()?;
-        Ok(match self.entries.borrow_mut().remove(&key) {
+        Ok(match guard(&self.entries).remove(&key) {
             Some(_) => DeleteStatus::Deleted,
             None => DeleteStatus::AlreadyAbsent,
         })
     }
 }
 
-/// The real configuration file with injected write failures.
-struct FaultyConfig(UserConfig, Faults);
+/// An action that runs once at a fixed point of a command.
+type Hook = RefCell<Option<Box<dyn FnOnce()>>>;
+
+fn run(hook: &Hook) {
+    let action = hook.borrow_mut().take();
+    if let Some(action) = action {
+        action();
+    }
+}
+
+/// The real configuration file with injected write failures and overlapping commands.
+struct FaultyConfig {
+    config: UserConfig,
+    faults: Faults,
+    before_lock: Rc<Hook>,
+    after_put: Rc<Hook>,
+}
 
 impl FaultyConfig {
     fn write(&self) -> std::result::Result<(), AuthError> {
-        if self.1.strikes() {
+        if self.faults.strikes() {
             return Err(std::io::Error::other("injected").into());
         }
         Ok(())
@@ -216,54 +235,150 @@ impl FaultyConfig {
 
 impl Metadata for FaultyConfig {
     fn records(&self) -> std::result::Result<BTreeMap<String, TokenMetadata>, AuthError> {
-        self.0.records()
+        self.config.records()
     }
 
     fn put(&self, slug: &str, record: &TokenMetadata) -> std::result::Result<(), AuthError> {
         self.write()?;
-        self.0.put(slug, record)
+        self.config.put(slug, record)?;
+        run(&self.after_put);
+        Ok(())
+    }
+
+    fn lock(&self, slug: &str) -> std::result::Result<File, AuthError> {
+        run(&self.before_lock);
+        self.config.lock(slug)
     }
 
     fn remove(&self, slug: &str, expected: &TokenMetadata) -> std::result::Result<(), AuthError> {
         self.write()?;
-        self.0.remove(slug, expected)
+        self.config.remove(slug, expected)
     }
 }
+
+type TestSessions = Sessions<FaultyConfig, MemoryKeyring>;
 
 struct Site {
     directory: TempDir,
     keyring: MemoryKeyring,
-    sessions: Sessions<FaultyConfig, MemoryKeyring>,
+    sessions: TestSessions,
+    before_lock: Rc<Hook>,
+    after_put: Rc<Hook>,
+}
+
+/// Opens the sessions of one command over shared stores.
+fn command_sessions(
+    directory: &Path,
+    keyring: &MemoryKeyring,
+    before_lock: Rc<Hook>,
+    after_put: Rc<Hook>,
+) -> std::result::Result<TestSessions, AuthError> {
+    let config = FaultyConfig {
+        config: open(directory)?,
+        faults: keyring.faults.clone(),
+        before_lock,
+        after_put,
+    };
+    let credentials = credentials(
+        BackendMode::Keyring,
+        keyring.clone(),
+        AgeStores::new(directory.to_owned(), None),
+    );
+    Ok(Sessions::new(config, credentials))
+}
+
+fn login_to(
+    sessions: &TestSessions,
+    host: &str,
+    script: &Script,
+) -> std::result::Result<Timestamp, AuthError> {
+    let endpoint = Endpoint::parse(host, false)?;
+    login(&endpoint, sessions, script, &Ticks::default(), |_| Ok(()))
+}
+
+/// Another command for [`HOST`] that has reached its lock.
+struct Rival(JoinHandle<Option<&'static str>>);
+
+impl Rival {
+    fn start(
+        directory: &Path,
+        keyring: &MemoryKeyring,
+        command: impl FnOnce(&TestSessions) -> std::result::Result<(), AuthError> + Send + 'static,
+    ) -> Self {
+        let (directory, keyring) = (directory.to_owned(), keyring.clone());
+        let (arrived, arrival) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let before_lock: Hook = RefCell::new(Some(Box::new(move || {
+                let _ = arrived.send(());
+            })));
+            let sessions =
+                command_sessions(&directory, &keyring, Rc::new(before_lock), Rc::default());
+            code(sessions.and_then(|sessions| command(&sessions)))
+        });
+        assert_eq!(arrival.recv_timeout(Duration::from_secs(20)), Ok(()));
+        Self(thread)
+    }
+
+    fn login(directory: &Path, keyring: &MemoryKeyring) -> Self {
+        Self::start(directory, keyring, rival_login)
+    }
+
+    /// Returns the error code of the finished command.
+    fn finish(self) -> Option<&'static str> {
+        self.0.join().unwrap_or(Some("panicked"))
+    }
 }
 
 impl Site {
     fn new() -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let keyring = MemoryKeyring::default();
-        let config = FaultyConfig(open(directory.path())?, keyring.faults.clone());
-        let sessions = Sessions::new(
-            config,
-            credentials(
-                BackendMode::Keyring,
-                keyring.clone(),
-                AgeStores::new(directory.path().to_owned(), None),
-            ),
-        );
+        let (before_lock, after_put) = (Rc::<Hook>::default(), Rc::<Hook>::default());
+        let sessions = command_sessions(
+            directory.path(),
+            &keyring,
+            Rc::clone(&before_lock),
+            Rc::clone(&after_put),
+        )?;
         Ok(Self {
             directory,
             keyring,
             sessions,
+            before_lock,
+            after_put,
         })
     }
 
     fn login(&self, host: &str, script: &Script) -> std::result::Result<Timestamp, AuthError> {
-        login(
-            &Endpoint::parse(host, false)?,
-            &self.sessions,
-            script,
-            &Ticks::default(),
-            |_| Ok(()),
-        )
+        login_to(&self.sessions, host, script)
+    }
+
+    /// Runs `command` to its end just before the next command here takes its lock.
+    fn overtake(
+        &self,
+        command: impl FnOnce(&TestSessions) -> std::result::Result<(), AuthError> + Send + 'static,
+    ) {
+        let (directory, keyring) = (self.directory.path().to_owned(), self.keyring.clone());
+        self.before_lock.replace(Some(Box::new(move || {
+            assert_eq!(Rival::start(&directory, &keyring, command).finish(), None);
+        })));
+    }
+
+    /// Starts a login just after the next command here wrote its first record.
+    ///
+    /// The returned cell holds the login, which had to wait for the lock.
+    fn overlap(&self) -> Rc<RefCell<Option<Rival>>> {
+        let (directory, keyring) = (self.directory.path().to_owned(), self.keyring.clone());
+        let waiting = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&waiting);
+        self.after_put.replace(Some(Box::new(move || {
+            let rival = Rival::login(&directory, &keyring);
+            // Without the lock the login ends well within this time.
+            thread::sleep(Duration::from_millis(300));
+            assert!(!rival.0.is_finished(), "the login did not wait");
+            slot.replace(Some(rival));
+        })));
+        waiting
     }
 
     /// Logs in to `host` with tokens that end in `suffix`.
@@ -276,7 +391,7 @@ impl Site {
     fn session(&self, host: &str) -> Result<(Option<bool>, Vec<String>)> {
         let slug = ServiceHost::recorded(host).slug();
         let records = self.sessions.records()?;
-        let entries = self.keyring.entries.borrow();
+        let entries = guard(&self.keyring.entries);
         let tokens = ["access", "refresh"]
             .iter()
             .filter_map(|kind| entries.get(&format!("core.auth-{kind}-token-{slug}")))
@@ -604,7 +719,7 @@ fn an_interrupted_write_never_leaves_a_mismatched_complete_session() -> Result<(
 
             site.keyring.faults.arm(None);
             site.login(HOST, &script())?;
-            assert_eq!(site.keyring.faults.writes.get(), 4);
+            assert_eq!(site.keyring.faults.writes.load(Ordering::SeqCst), 4);
             assert_eq!(site.session(HOST)?, (Some(true), tokens.clone()));
         }
     }
@@ -676,8 +791,11 @@ fn clearing_every_host_continues_after_a_failed_deletion() -> Result<()> {
 fn clearing_covers_absent_sessions_orphaned_and_missing_tokens() -> Result<()> {
     let host = ServiceHost::recorded(HOST);
     let site = Site::new()?;
+    assert!(site.sessions.clear_all()?.is_empty());
+    assert_eq!(site.keyring.calls.load(Ordering::SeqCst), 0);
     assert_eq!(site.sessions.clear_host(&host)?, Cleared::Absent);
     assert!(!site.config().exists());
+    assert!(!site.directory.path().join("user/auth").exists());
 
     site.establish(HOST, "")?;
     let slug = host.slug();
@@ -696,9 +814,91 @@ fn clearing_covers_absent_sessions_orphaned_and_missing_tokens() -> Result<()> {
     assert_eq!(site.session(HOST)?, (None, vec![]));
 
     site.establish(HOST, "")?;
-    site.keyring.entries.borrow_mut().clear();
+    guard(&site.keyring.entries).clear();
     assert_eq!(site.sessions.clear_host(&host)?, Cleared::TokensMissing);
     assert_eq!(site.session(HOST)?, (None, vec![]));
+    Ok(())
+}
+
+fn rival_session() -> (Option<bool>, Vec<String>) {
+    let tokens = vec![format!("{ACCESS}-rival"), format!("{REFRESH}-rival")];
+    (Some(true), tokens)
+}
+
+fn rival_login(sessions: &TestSessions) -> std::result::Result<(), AuthError> {
+    // The clock is fixed, so another lifetime stands for a login at another time.
+    let (status, mut reply) = approved("-rival");
+    if let Some(lifetime) = reply.get_mut("expires_in") {
+        *lifetime = json!(7200);
+    }
+    let script = Script::granting(grant(), [(status, reply)]);
+    login_to(sessions, HOST, &script).map(drop)
+}
+
+#[trace("FR-172-AC-10")]
+#[test]
+fn a_logout_keeps_a_login_that_finished_before_its_lock() -> Result<()> {
+    let host = ServiceHost::recorded(HOST);
+    let one = |site: &Site| code(site.sessions.clear_host(&host));
+    let all = |site: &Site| match site.sessions.clear_all() {
+        Ok(results) => results.into_iter().find_map(|(_, result)| code(result)),
+        Err(error) => Some(error.code()),
+    };
+    for logout in [&one as &dyn Fn(&Site) -> Option<&'static str>, &all] {
+        let site = Site::new()?;
+        site.establish(HOST, "")?;
+        site.overtake(rival_login);
+        assert_eq!(logout(&site), Some("config_conflict"));
+        assert_eq!(site.session(HOST)?, rival_session());
+        assert_eq!(logout(&site), None);
+        assert_eq!(site.session(HOST)?, (None, vec![]));
+    }
+
+    // Tokens without a record can belong to a login that has not finished yet.
+    let site = Site::new()?;
+    site.establish(HOST, "")?;
+    let config = open(site.directory.path())?;
+    let slug = host.slug();
+    let records = config.records()?;
+    config.remove(&slug, records.get(&slug).ok_or("the session has a record")?)?;
+    site.overtake(rival_login);
+    assert_eq!(one(&site), Some("config_conflict"));
+    assert_eq!(site.session(HOST)?, rival_session());
+
+    let other = ServiceHost::recorded(HOST);
+    site.overtake(move |sessions| sessions.clear_host(&other).map(drop));
+    assert_eq!(site.sessions.clear_host(&host)?, Cleared::Absent);
+    assert_eq!(site.session(HOST)?, (None, vec![]));
+    Ok(())
+}
+
+#[trace("FR-172-AC-10")]
+#[test]
+fn a_login_waits_for_an_overlapping_command_of_its_host() -> Result<()> {
+    let host = ServiceHost::recorded(HOST);
+    let site = Site::new()?;
+    site.establish(HOST, "")?;
+    let rival = site.overlap();
+    assert_eq!(site.sessions.clear_host(&host)?, Cleared::Removed);
+    let rival = rival.take().ok_or("the logout wrote no record")?;
+    assert_eq!(rival.finish(), None);
+    assert_eq!(site.session(HOST)?, rival_session());
+
+    let rival = site.overlap();
+    site.establish(HOST, "-first")?;
+    let rival = rival.take().ok_or("the login wrote no record")?;
+    assert_eq!(rival.finish(), None);
+    assert_eq!(site.session(HOST)?, rival_session());
+
+    let locks = site.directory.path().join("user/auth");
+    let file = locks.join(format!("{}.lock", host.slug()));
+    assert_eq!(fs::read(&file)?, b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&locks)?.permissions().mode() & 0o777, 0o700);
+    }
     Ok(())
 }
 
@@ -716,7 +916,7 @@ fn a_record_of_another_host_survives_a_colliding_key() -> Result<()> {
     assert_eq!(code(site.login(HOST, &script)), Some("host_conflict"));
     assert_eq!(script.paths(), [""; 0]);
     assert_eq!(site.sessions.clear_host(&host)?, Cleared::Absent);
-    assert_eq!(site.keyring.calls.get(), 0);
+    assert_eq!(site.keyring.calls.load(Ordering::SeqCst), 0);
     assert_eq!(fs::read(site.config())?, before);
 
     let typed = serde_json::from_value(json!({"expiresAt": 1, "host": "HTTPS://One.Example/x"}))?;

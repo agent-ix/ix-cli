@@ -16,6 +16,7 @@ mod login_service;
 #[path = "support/package.rs"]
 mod package;
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Permissions};
 use std::io::Write as _;
@@ -30,10 +31,11 @@ use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
 use ix_marketplace::CatalogSources;
 use ix_marketplace::lifecycle::ReceiptId;
 use ix_secrets::{
-    AgeStores, BackendMode, CredentialSource, Declaration, LegacyId, Session, SystemKeyring,
+    AgeStores, BackendMode, CredentialSource, Declaration, DeleteStatus, LegacyId, Session,
+    SystemKeyring,
 };
 use ix_trace_rs::trace;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
 use approval::answer;
@@ -186,8 +188,8 @@ impl Site {
             .collect()
     }
 
-    /// Returns the recorded hosts, their records and where each access token is stored.
-    fn sessions(&self) -> Vec<(String, Value, CredentialSource)> {
+    /// Returns the session records by host key.
+    fn records(&self) -> Map<String, Value> {
         let state = self.path("state");
         let none = |_: &str| None;
         let roots = ConfigRoots::resolve(&state, Some(state.as_os_str()), true, &none).unwrap();
@@ -195,19 +197,17 @@ impl Site {
             .unwrap()
             .snapshot("core", &none, &[])
             .unwrap();
-        let credentials = Session::new(
-            BackendMode::AgeFile,
-            SystemKeyring,
-            AgeStores::new(state.canonicalize().unwrap(), Some("isolated".into())),
-            none,
-        );
         let hosts = snapshot.get("auth.hosts").and_then(Value::as_object);
-        hosts
-            .unwrap()
+        hosts.unwrap().clone()
+    }
+
+    /// Returns the recorded hosts, their records and where each access token is stored.
+    fn sessions(&self) -> Vec<(String, Value, CredentialSource)> {
+        let credentials = self.credentials();
+        self.records()
             .iter()
             .map(|(slug, record)| {
-                let id = LegacyId::try_new(&format!("core.auth-access-token-{slug}")).unwrap();
-                let declaration = Declaration::legacy(id, None).unwrap();
+                let declaration = token("access", slug);
                 let host = record.get("host").and_then(Value::as_str).unwrap();
                 (
                     host.to_owned(),
@@ -218,9 +218,29 @@ impl Site {
             .collect()
     }
 
+    /// Opens the store that the commands use.
+    fn credentials(&self) -> Session<SystemKeyring, fn(&str) -> Option<OsString>> {
+        let state = self.path("state").canonicalize().unwrap();
+        let stores = AgeStores::new(state, Some("isolated".into()));
+        Session::new(BackendMode::AgeFile, SystemKeyring, stores, |_| None)
+    }
+
+    /// Runs `action` while every read of the credential store fails.
+    fn with_unreadable_credentials(&self, action: impl FnOnce()) {
+        let store = self.path("state/rust-state/age");
+        fs::set_permissions(&store, Permissions::from_mode(0o777)).unwrap();
+        action();
+        fs::set_permissions(&store, Permissions::from_mode(0o700)).unwrap();
+    }
+
     fn config(&self) -> PathBuf {
         self.path("state/config.yaml")
     }
+}
+
+fn token(kind: &str, slug: &str) -> Declaration {
+    let id = LegacyId::try_new(&format!("core.auth-{kind}-token-{slug}")).unwrap();
+    Declaration::legacy(id, None).unwrap()
 }
 
 fn example(name: &str) -> PathBuf {
@@ -498,6 +518,141 @@ fn failure_after_page(output: &Output, code: &str) {
 }
 
 #[test]
+#[trace("FR-170-AC-3")]
+fn only_login_routes_receive_the_login_settings() {
+    const LISTED: [&str; 11] = [
+        "BROWSER",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DISPLAY",
+        "IX_AGE_STORE",
+        "IX_NO_BROWSER",
+        "IX_SECRETS_BACKEND",
+        "NO_BROWSER",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_DATA_DIRS",
+    ];
+    let site = Site::new();
+    let routes = [
+        ("login", "auth"),
+        ("logout", "auth"),
+        ("whoami", "auth"),
+        ("flow", "flow"),
+        ("other", "other"),
+    ];
+    for name in ["auth", "flow", "other"] {
+        let commands: String = routes
+            .iter()
+            .filter(|(_, module)| *module == name)
+            .map(|(root, _)| {
+                format!(
+                    r#"
+                    [[commands]]
+                    root = "{root}"
+                    [[commands.routes]]
+                    path = []
+                    help = "Record the environment"
+                    executable = {{ entrypoint = "bin/demo", mode = "passthrough" }}
+                    "#
+                )
+            })
+            .collect();
+        let manifest = format!(
+            r#"
+            manifest_version = 1
+            id = "agent-ix/{name}"
+            version = "1.0.0"
+            [compatibility]
+            host = "*"
+            {commands}
+            "#
+        );
+        package::publish(&site.catalog(), &example("module-fixture"), &manifest, &[]).unwrap();
+    }
+    site.register_catalog();
+    for name in ["auth", "flow", "other"] {
+        let id = format!("agent-ix/{name}");
+        success(&answer(site.command(&["install", &id]), "y"));
+    }
+    let received = |root: &str| -> BTreeSet<String> {
+        let record = site.path(root);
+        let mut command = site.command(&[root, "record", record.to_str().unwrap()]);
+        for name in LISTED.into_iter().chain(["UNLISTED"]) {
+            command.env(name, "synthetic");
+        }
+        success(&command.output().unwrap());
+        let record = fs::read(record).unwrap();
+        text(record.strip_prefix(b"\n").unwrap())
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect()
+    };
+    let common = received("other");
+    assert!(common.contains("PATH"), "{common:?}");
+    assert_eq!(received("flow"), common);
+    for name in LISTED.into_iter().chain(["UNLISTED"]) {
+        assert!(!common.contains(name), "{name}");
+    }
+    for root in ["login", "logout", "whoami"] {
+        let received = received(root);
+        let additional: Vec<_> = received.difference(&common).collect();
+        assert_eq!(additional, LISTED, "{root}");
+        assert!(received.is_superset(&common), "{root}");
+    }
+}
+
+#[test]
+#[trace("FR-172-AC-2", "FR-172-AC-5", "FR-172-AC-9")]
+fn session_reports_read_no_credentials_and_missing_tokens_warn() {
+    let site = Site::installed();
+    let service = LoginService::start("one");
+    success(&site.login(&service).output().unwrap());
+    let host = service.host();
+    let unreadable = |args: &[&str]| {
+        let output = site.run(args);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            text(&output.stderr).contains("error: secret_"),
+            "{output:?}"
+        );
+    };
+    site.with_unreadable_credentials(|| {
+        let whoami = site.run(&["whoami"]);
+        success(&whoami);
+        assert!(text(&whoami.stdout).contains(&host), "{whoami:?}");
+        success(&site.run(&["whoami", "--host", "absent.example"]));
+        // The same store fails a command that reads it.
+        unreadable(&["logout"]);
+    });
+
+    let credentials = site.credentials();
+    let records = site.records();
+    let slug = records.keys().next().unwrap();
+    for kind in ["access", "refresh"] {
+        let deleted = credentials.delete(&token(kind, slug), &|| false).unwrap();
+        assert_eq!(deleted, DeleteStatus::Deleted);
+    }
+    let logout = site.run(&["logout"]);
+    success(&logout);
+    assert!(text(&logout.stdout).contains(&host), "{logout:?}");
+    assert!(
+        text(&logout.stderr).contains("warning: tokens_missing: "),
+        "{logout:?}"
+    );
+    assert_eq!(site.sessions(), []);
+
+    site.with_unreadable_credentials(|| {
+        for args in [&["whoami"][..], &["logout"]] {
+            let output = site.run(args);
+            success(&output);
+            assert!(text(&output.stdout).contains("Not logged in"), "{output:?}");
+        }
+        unreadable(&["logout", "--host", &host]);
+    });
+}
+
+#[test]
 #[trace("FR-170-AC-3", "FR-171-AC-6")]
 fn a_login_starts_the_desktop_browser_once_unless_disabled() {
     let site = Site::installed();
@@ -520,7 +675,10 @@ fn a_login_starts_the_desktop_browser_once_unless_disabled() {
     let output = site.login(&service).env("DISPLAY", ":99").output().unwrap();
     success(&output);
     let started = Instant::now();
-    while !opened.exists() && started.elapsed() < Duration::from_secs(20) {
+    // The browser creates the file before it writes the line.
+    while !fs::read(&opened).is_ok_and(|page| page.ends_with(b"\n"))
+        && started.elapsed() < Duration::from_secs(20)
+    {
         std::thread::sleep(Duration::from_millis(10));
     }
     let page = format!("http://{}/approve?user_code=WXYZ-1234\n", service.host());

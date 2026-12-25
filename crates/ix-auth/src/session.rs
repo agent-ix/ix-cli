@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::path::Path;
 
 use ix_config::{CORE, ConfigRoots, ConfigStore, Environment, ErrorCode, FileState, Namespace};
@@ -92,6 +93,8 @@ impl TokenMetadata {
 pub(crate) trait Metadata {
     fn records(&self) -> Result<BTreeMap<String, TokenMetadata>, AuthError>;
     fn put(&self, slug: &str, record: &TokenMetadata) -> Result<(), AuthError>;
+    /// Waits for the exclusive lock of one host. Dropping the file releases it.
+    fn lock(&self, slug: &str) -> Result<File, AuthError>;
     /// Removes a record that is still `expected`.
     fn remove(&self, slug: &str, expected: &TokenMetadata) -> Result<(), AuthError>;
 }
@@ -165,17 +168,32 @@ impl Metadata for UserConfig {
         Ok(())
     }
 
-    #[implements("FR-172-AC-4")]
+    #[implements("FR-172-AC-10")]
+    fn lock(&self, slug: &str) -> Result<File, AuthError> {
+        let directory = self.0.roots().user().join("auth");
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+            builder.mode(0o700);
+            options.mode(0o600);
+        }
+        builder
+            .create(&directory)
+            .and_then(|()| options.open(directory.join(format!("{slug}.lock"))))
+            .and_then(|file| file.lock().map(|()| file))
+            .map_err(AuthError::LockFailed)
+    }
+
     fn remove(&self, slug: &str, expected: &TokenMetadata) -> Result<(), AuthError> {
         let expected = serde_json::to_value(expected).map_err(std::io::Error::other)?;
         self.0
             .check_entry(CORE.id().as_str(), HOSTS, slug, Some(&expected), true)
             .map_err(|error| match error.code() {
-                ErrorCode::EditConflict => AuthError::Configuration {
-                    code: ErrorCode::EditConflict.diagnostic_kind(),
-                    message: "The login session changed during the logout. Run `ix logout` again."
-                        .to_owned(),
-                },
+                ErrorCode::EditConflict => AuthError::SessionChanged,
                 _ => error.into(),
             })
     }
@@ -261,15 +279,16 @@ impl<M: Metadata, K: Keyring> Sessions<M, K> {
     }
 
     /// Replaces the session of `host`. An interruption leaves an incomplete record.
-    #[implements("FR-172-AC-1", "FR-172-AC-3")]
+    #[implements("FR-172-AC-1", "FR-172-AC-3", "FR-172-AC-10")]
     pub(crate) fn save(
         &self,
         host: &ServiceHost,
         tokens: &Tokens,
         record: &TokenMetadata,
     ) -> Result<(), AuthError> {
-        self.preflight(host)?;
         let slug = host.slug();
+        let _lock = self.metadata.lock(&slug)?;
+        self.preflight(host)?;
         let ids = TokenIds::of(&slug)?;
         self.metadata
             .put(&slug, &TokenMetadata::incomplete(Some(host.to_string())))?;
@@ -285,7 +304,7 @@ impl<M: Metadata, K: Keyring> Sessions<M, K> {
     }
 
     /// Clears `host`, also when only its tokens remain.
-    #[implements("FR-172-AC-1", "FR-172-AC-5", "FR-172-AC-7")]
+    #[implements("FR-172-AC-1", "FR-172-AC-5", "FR-172-AC-7", "FR-172-AC-10")]
     pub(crate) fn clear_host(&self, host: &ServiceHost) -> Result<Cleared, AuthError> {
         let slug = host.slug();
         match self.records()?.get(&slug) {
@@ -296,6 +315,10 @@ impl<M: Metadata, K: Keyring> Sessions<M, K> {
                 for id in [&ids.access, &ids.refresh] {
                     if self.credentials.which(id)? != CredentialSource::Unset {
                         self.credentials.preflight_write(id)?;
+                        let _lock = self.metadata.lock(&slug)?;
+                        if self.records()?.contains_key(&slug) {
+                            return Err(AuthError::SessionChanged);
+                        }
                         self.delete_tokens(&ids)?;
                         return Ok(Cleared::Removed);
                     }
@@ -315,10 +338,17 @@ impl<M: Metadata, K: Keyring> Sessions<M, K> {
             .collect())
     }
 
-    #[implements("FR-172-AC-9")]
+    /// Clears the session that the caller selected as `record`.
+    #[implements("FR-172-AC-9", "FR-172-AC-10")]
     fn clear(&self, slug: &str, record: &TokenMetadata) -> Result<Cleared, AuthError> {
         let ids = TokenIds::of(slug)?;
         self.credentials.preflight_write(&ids.access)?;
+        let _lock = self.metadata.lock(slug)?;
+        match self.records()?.get(slug) {
+            None => return Ok(Cleared::Absent),
+            Some(current) if current != record => return Err(AuthError::SessionChanged),
+            Some(_) => {}
+        }
         let complete = record.expiry().is_some();
         let marker = TokenMetadata::incomplete(record.host.clone());
         if complete {
