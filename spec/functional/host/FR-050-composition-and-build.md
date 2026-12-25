@@ -15,7 +15,7 @@ The Rust product shall assemble one command registry through one workspace entry
 
 Native routes, aliases, first-party reservations and admitted contributions enter the same registry snapshot. Parsing a route produces a typed operation. Execute a built-in handler through narrow provider ports or launch an admitted executable through the host. Treat help, version and static completion as inspection of that registry. Optional absence, incompatibility, trust refusal and runtime failure are distinct dispositions. Human and machine modes reuse kit output, provenance and outcome types. Preserve legacy exceptions classified in the compatibility baseline.
 
-The public build resolves its dependency graph without private Git access. A temporary authenticated harness may link the same host against the in-development private contract. A public full build requires the approved contract handover in AD-001 and a reproducible public lockfile.
+When an approved contract revision is publicly available, the public workspace shall lock the Rust module contract to that revision of `agent-ix/ix-module`. The standard host and its conformance target use that same revision and entrypoint. Both targets resolve and build without private source or SDK access.
 
 ## Acceptance Criteria
 
@@ -23,9 +23,9 @@ The public build resolves its dependency graph without private Git access. A tem
 |---|---|---|
 | FR-050-AC-1 | Base and extension fixtures use the same host entrypoint. Every built-in alias resolves to the same typed operation as the canonical route given identical arguments. | bdd-spec-by-example |
 | FR-050-AC-2 | Help and completion for admitted routes require no executable spawn or remote refresh. A reserved route without an active provider returns Refused with its activation instructions. | bdd-spec-by-example |
-| FR-050-AC-3 | A clean public checkout resolves and builds the standard target with no private credentials. Its resolved dependency graph and lockfile contain zero private sources. | e2e-testing |
-| FR-050-AC-4 | The authenticated conformance target invokes the same dispatcher. Its manifest and protocol conformance cases use the canonical contract types and fixtures for the tested revision. | bdd-spec-by-example |
-| FR-050-AC-5 | A post-handover source inspection finds one owner for the v1 manifest, wire types and generated schema. The public host and private SDK consume that owner without a reverse dependency. | inspection |
+| FR-050-AC-3 | A clean public checkout without private credentials resolves the locked `ix-module` revision and builds the standard and conformance targets. The workspace dependency declarations, resolved graph and lockfile contain zero private sources. | e2e-testing |
+| FR-050-AC-4 | The credential-free conformance target exercises the standard dispatcher with the canonical manifest and protocol types and fixtures from the locked `ix-module` revision. The valid executable fixture works through manifest admission and structured dispatch. Invalid manifests are rejected before spawn and invalid protocol frames yield a protocol error without a final payload. | bdd-spec-by-example |
+| FR-050-AC-5 | Source inspection identifies `agent-ix/ix-module` as the sole owner of the v1 manifest, wire types, generated schema and canonical conformance fixtures. The public host imports that contract. The contract has zero dependencies on the host or SDK-only packages. | inspection |
 
 ## Dependencies
 
