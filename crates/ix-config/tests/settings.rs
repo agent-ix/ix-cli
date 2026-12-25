@@ -345,12 +345,13 @@ fn protects_prior_bytes_and_allows_explicit_repair() -> Result<(), Box<dyn Error
 #[test]
 fn persists_user_settings_and_preserves_other_files_and_admitted_fields()
 -> Result<(), Box<dyn Error>> {
+    const EXTRA_FIELDS: &[Field] = &[Field::new("name", FieldKind::Text, Some(r#""default""#))];
     let fixture = Fixture::new()?;
     fixture.yaml(".ix/config.d/local.yaml", "concurrency:\n  dockerPull: 9\n")?;
     let private = fixture.yaml("user/config.d/private.yaml", "cannot: be [parsed\n")?;
     let owner = Namespace::new(
         NamespaceId::new("extra")?,
-        &[Field::new("name", FieldKind::Text, Some(r#""default""#))],
+        EXTRA_FIELDS,
         Some(&FieldKind::Text),
     );
     let schemas = [CORE, LOCAL, owner];
