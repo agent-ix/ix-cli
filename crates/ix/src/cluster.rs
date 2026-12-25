@@ -46,10 +46,11 @@ impl Route {
 }
 
 #[implements("FR-066-AC-7")]
-pub(crate) fn init_unavailable() -> Result<ExitCode, HostError> {
+pub(crate) fn init(args: &ArgMatches) -> Result<ExitCode, HostError> {
+    crate::secrets::preflight_cluster_init(args)?;
     Err(Error::new(
         ErrorCode::Unavailable,
-        "Local init requires native deployment, identity and credential capabilities.",
+        "Local init requires native deployment and identity providers.",
     )
     .into())
 }

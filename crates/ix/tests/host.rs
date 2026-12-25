@@ -60,11 +60,16 @@ fn unavailable_init_and_unconfirmed_down_refuse_before_provider_dispatch()
         &["local", "cluster", "down"],
     ] {
         let output = Command::new(BIN)
+            .env_clear()
             .arg("--diagnostics-format=json")
+            .arg("--config-root")
+            .arg(root.path())
             .args(args)
             .env("HOME", root.path())
             .env("KUBECONFIG", &config)
             .env("PATH", root.path().join("no-provider-in-this-path"))
+            .env("IX_SECRETS_BACKEND", "age-file")
+            .env("IX_AGE_STORE", "isolated")
             .output()?;
         diagnostic(&output, 1, "cluster_unavailable");
         assert_eq!(std::fs::read(&config)?, b"do not touch this fixture");

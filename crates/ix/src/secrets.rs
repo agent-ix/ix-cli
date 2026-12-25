@@ -5,6 +5,10 @@
 
 pub(crate) mod catalog;
 
+#[cfg(all(test, unix))]
+#[path = "secrets/cluster_tests.rs"]
+mod cluster_tests;
+
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -91,6 +95,49 @@ pub(crate) type InvocationSecrets<K = SystemKeyring> = Session<K, fn(&str) -> Op
 pub(crate) fn invocation_session(args: &ArgMatches) -> Result<InvocationSecrets, HostError> {
     let roots = invocation_roots(args)?;
     session_for(&roots, roots.user().to_owned(), SystemKeyring)
+}
+
+/// Check the registry credential write boundary before preparing local init.
+#[implements("FR-080-AC-4")]
+pub(crate) fn preflight_cluster_init(args: &ArgMatches) -> Result<(), HostError> {
+    let roots = invocation_roots(args)?;
+    let root = roots.user();
+    let session = session_for(&roots, root.to_owned(), SystemKeyring)?;
+    preflight_ghcr(
+        &session,
+        &GHCR.declaration()?,
+        args.get_flag("reconfigure-credentials"),
+        legacy_ghcr_override,
+    )
+    .map_err(|error| in_store(error, root))
+}
+
+fn preflight_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
+    session: &Session<K, E>,
+    declaration: &Declaration,
+    reconfigure: bool,
+    legacy_override: impl FnOnce() -> Result<bool, SecretsError>,
+) -> Result<(), SecretsError> {
+    if !reconfigure
+        && (session.environment_overrides(declaration)?
+            || legacy_override()?
+            || session.which(declaration)? != CredentialSource::Unset)
+    {
+        return Ok(());
+    }
+    session.preflight_write(declaration)
+}
+
+fn legacy_ghcr_override() -> Result<bool, SecretsError> {
+    for name in ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"] {
+        if let Some(value) = process_env(name) {
+            let value = value.to_str().ok_or(SecretsErrorCode::EnvironmentInvalid)?;
+            if !value.trim().is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn session_for<K: Keyring>(
