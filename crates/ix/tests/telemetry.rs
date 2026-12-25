@@ -282,16 +282,17 @@ fn check_relative_roots(fixture: &Fixture, route: &[&str], baseline: &Output) ->
 fn actual_binary_ignores_populated_account_home_without_inherited_authority() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let directory = fixture.temporary.path().canonicalize()?;
+    let sandbox_root = directory.join("sandbox-root");
+    fs::DirBuilder::new().mode(0o700).create(&sandbox_root)?;
     let account = fixture.home.join(".config/ix");
     private_file(&account.join("config.yaml"), &format!("{YES}theme: dark\n"))?;
     let passwd = directory.join("passwd");
     fs::write(
         &passwd,
         format!(
-            "ix-fixture:x:{}:{}:IX fixture:{}:/bin/false\n",
+            "ix-fixture:x:{}:{}:IX fixture:/work/home:/bin/false\n",
             rustix::process::geteuid().as_raw(),
             rustix::process::getegid().as_raw(),
-            fixture.home.display(),
         ),
     )?;
     let nss = directory.join("nsswitch.conf");
@@ -305,22 +306,30 @@ fn actual_binary_ignores_populated_account_home_without_inherited_authority() ->
                 "--die-with-parent",
                 "--unshare-user",
                 "--unshare-net",
-                "--ro-bind",
-                "/",
-                "/",
                 "--bind",
             ])
+            .arg(&sandbox_root)
+            .args(["/", "--ro-bind", "/usr", "/usr"])
+            .args(["--ro-bind-try", "/lib", "/lib"])
+            .args(["--ro-bind-try", "/lib64", "/lib64"])
+            .arg("--bind")
             .arg(&directory)
-            .arg(&directory)
-            .args(["--tmpfs", "/run", "--ro-bind"])
+            .args(["/work", "--ro-bind"])
             .arg(&passwd)
             .arg("/etc/passwd")
             .arg("--ro-bind")
             .arg(&nss)
             .arg("/etc/nsswitch.conf")
-            .arg("--chdir")
-            .arg(&fixture.project)
-            .args(["--", env!("CARGO_BIN_EXE_ix"), "config", "get", "theme"]);
+            .args(["--ro-bind", env!("CARGO_BIN_EXE_ix"), "/ix"])
+            .args([
+                "--chdir",
+                "/work/project",
+                "--",
+                "/ix",
+                "config",
+                "get",
+                "theme",
+            ]);
         command
     };
 
@@ -339,7 +348,7 @@ fn actual_binary_ignores_populated_account_home_without_inherited_authority() ->
     assert!(empty.status.success(), "{empty:?}");
     assert!(!account.join("telemetry").exists());
 
-    let explicit = sandbox().env("HOME", &fixture.home).output()?;
+    let explicit = sandbox().env("HOME", "/work/home").output()?;
     same_output(&explicit, &fallback);
     let _ = event(&account.join("telemetry/operation.json"), "config", "ok")?;
     Ok(())
