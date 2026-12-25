@@ -35,13 +35,15 @@ Where `tunnel.autoStart` is enabled and the target API is ready, start SHALL inv
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-068-AC-1 | On a cluster with several members, repeated stop and repeated start reach the same requested power state and yield one resulting row per member. A neighboring container receives zero operations, and live release, ingress and PVC data survive a stop/start. | Test |
+| FR-068-AC-1 | On a cluster with several members, repeated stop and repeated start reach the same requested power state and yield one resulting row per member. A neighboring container receives zero operations. Container start and stop on the selected members are the only provider effects. | Test |
 | FR-068-AC-2 | On an absent target or failed discovery, no node mutation occurs and the failure distinguishes absence from provider failure. | Test |
 | FR-068-AC-3 | A Docker refusal or a failed post-transition observation retains previously verified rows and allows remaining nodes to proceed after fresh membership verification. The report distinguishes failed and unknown results, preserves legacy exit 0 and retry addresses only members still needing transition. Replaced or invalid member evidence stops further effects. | Test |
 | FR-068-AC-4 | With a stale current context, the wait follows the selected target and principal. Verified HTTP 500 followed by HTTP 200 and the expected payload reaches readiness. An endpoint that stays unreachable or returns HTTP 500 throughout the deadline warns and exits 0. HTTP 401 or 403, TLS failure, unsupported authentication, redirects, a malformed reply or an unclassified provider failure produces a nonzero outcome with the observed node rows. The tunnel hook requires confirmed readiness. | Test |
-| FR-068-AC-5 | A ready target with auto-start enabled triggers the bound optional hook once. Missing credentials or a hook error leaves the cluster start result successful. With auto-start disabled, there is no hook output or invocation. | Test |
+| FR-068-AC-5 | A ready target with auto-start enabled triggers the bound optional hook once. Missing credentials or a hook error leaves the cluster start result successful. With auto-start disabled, there is no hook output or invocation. An installation without a tunnel provider reports a typed unavailable warning and exits 0. | Test |
 | FR-068-AC-6 | Interruption after a verified transition and during a later effect retains the verified row, reports the in-flight row as unknown, skips later members without issuing effects and returns exit 130. | Test |
 
 ## Dependencies
+
+[IT-003-SC-06](../../integration/IT-003-local-environment-lifecycle.md) observes that live release, ingress and PVC data survive repeated stops and starts. [FR-055-AC-7](./FR-055-identity-and-tunnel-reconciliation.md) owns the tunnel provider behind the hook.
 
 The npm start and stop runners under `packages/local/src/commands/` report individual Docker errors but label the overall listing as passed and count all nodes as started or stopped. Rust preserves the exit status and reports degraded counts from observed nodes. `cluster-start.tsx` uses ambient `kubectl get ns`; the Rust readiness probe follows the verified target.
