@@ -10,7 +10,7 @@ ix modules repair --project   # current project
 
 | Refusal | Cause | Recovery |
 |---|---|---|
-| `publication_uncertain` | An install, rollback or uninstall stopped while it was publishing | Run `ix modules repair` for the scope, then repeat the operation if `ix modules` does not show its result |
+| `publication_uncertain` or `retirement_unconfirmed` | An install, rollback or uninstall stopped while it was publishing | Run `ix modules repair` for the scope, then repeat the operation if `ix modules` does not show its result |
 | `state_invalid` with reason `authority_lock_missing` | `authority.lock` was deleted | Run `ix modules repair` |
 | `state_invalid` from `ix modules authority` without that reason | `authority.json` is damaged | [Approve the modules again](#damaged-trust-record) |
 
@@ -24,9 +24,9 @@ config directory. While `authority.lock` beside it is missing, no module runs an
 no decision can change, so `ix modules revoke` is refused too. Repair restores the
 lock, and every decision applies again.
 
-Do not create the lock yourself. Repair first waits for module commands that are
-about to start. A lock that you create does not, so a revocation could finish while
-such a command still starts.
+Do not create the lock yourself. Repair first waits for trust changes in progress and
+for module commands that are about to start. A lock that you create does not, so a
+revocation could finish while such a command still starts.
 
 ## Damaged trust record
 

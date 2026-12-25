@@ -100,9 +100,14 @@ pub(super) fn lifecycle_directory(state_root: &Path) -> PathBuf {
     state_root.join("module-lifecycle").join("v1")
 }
 
+/// Holds the guard that every publication and authority change under `root` needs.
+pub(super) fn root_guard(root: &Path) -> Result<File> {
+    exclusive(&root.join(ROOT_LOCK))
+}
+
 /// Runs `change` while no scope under `root` publishes or starts an operation.
 pub(super) fn quiesced<T>(root: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _root = exclusive(&root.join(ROOT_LOCK))?;
+    let _root = root_guard(root)?;
     let mut gates = Vec::new();
     for scope in children(&root.join("scopes"))? {
         let gate = scope.join(PUBLICATION_LOCK);
@@ -206,7 +211,7 @@ impl Store {
     }
 
     pub(super) fn root_guard(&self) -> Result<File> {
-        exclusive(&self.root.join(ROOT_LOCK))
+        root_guard(&self.root)
     }
 
     pub(super) fn writer(&self) -> Result<File> {

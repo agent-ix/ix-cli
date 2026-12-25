@@ -4,7 +4,8 @@
 //! Bounded model of module publication, recovery and operator authority (IT-006).
 //!
 //! The search visits every reachable state of two writers, one operation start,
-//! one revocation with restored trust, publication repair and authority repair.
+//! one revocation with restored trust, one unrelated authority change,
+//! publication repair and authority repair.
 //! A step is one lock change, one durable write or one visible rename, so every
 //! interleaving of those steps is covered within the bounds. The scope holds one
 //! module that depends on another, and version 1 of both is active at first.
@@ -44,6 +45,10 @@ enum Omitted {
     LeaseConfirmation,
     /// Restart the authority serial when the record was lost.
     SerialFloor,
+    /// Change the authority record without the root publication guard.
+    ChangeGuard,
+    /// Change the authority record under a lock file that was replaced.
+    ChangeConfirmation,
 }
 
 /// The guarantee that a counterexample breaks.
@@ -71,6 +76,20 @@ enum Violation {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Trust {
     id: u8,
+    issue: u8,
+}
+
+/// The authority record. Only its trust in the modelled module matters here.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Record {
+    trust: Option<Trust>,
+    serial: u8,
+}
+
+/// The authority record, if any, and the trust issue that it leaves in force.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct Authority {
+    record: Option<Record>,
     issue: u8,
 }
 
@@ -117,7 +136,7 @@ enum Step {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Process {
     step: Step,
-    /// Lock file and record read by an authority lease.
+    /// Lock file and trust read by an authority lease, or the lock file of a change.
     lease: Option<(u8, Option<Trust>)>,
     /// Planned generation of a writer or captured activation of a start.
     base: u8,
@@ -125,6 +144,8 @@ struct Process {
     next: u8,
     /// Whether this is the first of two commits, which installs receipts only.
     installing: bool,
+    /// Proposed record of an authority change.
+    staged: Option<Record>,
 }
 
 impl Process {
@@ -134,6 +155,7 @@ impl Process {
         base: 0,
         next: 0,
         installing: false,
+        staged: None,
     };
 
     fn end(&mut self) {
@@ -149,7 +171,11 @@ const ROLLBACK: usize = 1;
 const START: usize = 2;
 const REPAIR: usize = 3;
 const RESTORE: usize = 4;
-const PROCESSES: usize = 5;
+/// Revokes trust, then records it again.
+const CHANGE: usize = 5;
+/// Records a decision about something else, such as a grant.
+const UNRELATED: usize = 6;
+const PROCESSES: usize = 7;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct State {
@@ -168,13 +194,12 @@ struct State {
     /// Current authority lock file, or `None` after its loss.
     lock_file: Option<u8>,
     lock_files: u8,
-    /// Whether the authority record exists, its trust and its serial.
-    record: bool,
-    trust: Option<Trust>,
-    trust_serial: u8,
-    issues: u8,
-    /// Remaining authority changes: a revocation, then restored trust.
+    authority: Authority,
+    durable_authority: Authority,
+    /// Remaining changes of the modelled trust: a revocation, then restored trust.
     changes: u8,
+    /// Remaining authority changes about something else.
+    unrelated: u8,
     /// Remaining process stops and power losses.
     stops: u8,
     /// Remaining losses of an authority file.
@@ -190,6 +215,7 @@ struct Bounds {
     upgrade: bool,
     rollback: bool,
     changes: u8,
+    unrelated: u8,
     stops: u8,
     losses: u8,
 }
@@ -220,6 +246,13 @@ impl State {
         if !bounds.rollback {
             processes[ROLLBACK].end();
         }
+        let authority = Authority {
+            record: Some(Record {
+                trust: Some(trust),
+                serial: 1,
+            }),
+            issue: 1,
+        };
         Self {
             visible: directory,
             durable: directory,
@@ -232,11 +265,10 @@ impl State {
             gate_shared: false,
             lock_file: Some(1),
             lock_files: 1,
-            record: true,
-            trust: Some(trust),
-            trust_serial: 1,
-            issues: 1,
+            authority,
+            durable_authority: authority,
             changes: bounds.changes,
+            unrelated: bounds.unrelated,
             stops: bounds.stops,
             losses: bounds.losses,
             processes,
@@ -251,6 +283,18 @@ impl State {
     /// Whether a reader can select the committed generation now.
     fn readable(&self) -> bool {
         self.gate.is_none() && self.visible.intent.is_none()
+    }
+
+    /// Whether an authority change holds this lock file exclusively.
+    fn changing(&self, file: u8) -> bool {
+        [CHANGE, UNRELATED].iter().any(|process| {
+            let lease = self.processes[*process].lease;
+            lease.is_some_and(|(held, _)| held == file)
+        })
+    }
+
+    fn trust(&self) -> Option<Trust> {
+        self.authority.record?.trust
     }
 
     fn sync(&mut self) {
@@ -294,7 +338,9 @@ impl Model {
         self.start(state, &mut steps);
         self.repair(state, &mut steps);
         self.restore(state, &mut steps);
-        self.change_authority(state, &mut steps);
+        for process in [CHANGE, UNRELATED] {
+            self.change(state, process, &mut steps);
+        }
         Self::fail(state, &mut steps);
         steps
     }
@@ -320,10 +366,11 @@ impl Model {
                 }
             }
             // An absent record gives a lease that authorizes nothing.
-            Step::Lease => match (state.lock_file, state.record) {
-                (_, false) | (None, _) => next.end(writer),
-                (Some(file), true) => {
-                    process.lease = Some((file, state.trust));
+            Step::Lease => match (state.lock_file, state.authority.record) {
+                (_, None) | (None, _) => next.end(writer),
+                (Some(file), Some(_)) if state.changing(file) => return,
+                (Some(file), Some(record)) => {
+                    process.lease = Some((file, record.trust));
                     process.step = Step::Root;
                 }
             },
@@ -448,9 +495,10 @@ impl Model {
                 }
                 next.processes[START].base = activation;
             }
-            Step::Lease => match (state.lock_file, state.record) {
-                (Some(file), true) => {
-                    process.lease = Some((file, state.trust));
+            Step::Lease => match (state.lock_file, state.authority.record) {
+                (Some(file), Some(_)) if state.changing(file) => return,
+                (Some(file), Some(record)) => {
+                    process.lease = Some((file, record.trust));
                     process.step = Step::Gate;
                 }
                 _ => process.step = Step::Idle,
@@ -497,7 +545,9 @@ impl Model {
     /// The guarantee that an operation start in this state breaks.
     fn misuse(state: &State) -> Option<Violation> {
         let selected = state.current();
-        let withdrawn = |active: Active| active.trust.issue != state.issues;
+        // A change is in force from its report, which follows the durable write.
+        let reported = state.processes[CHANGE].step != Step::SyncReference;
+        let withdrawn = |active: Active| reported && active.trust.issue != state.authority.issue;
         if state.visible.intent.is_some() {
             Some(Violation::PendingUse)
         } else if state.durable.reference != state.visible.reference {
@@ -556,7 +606,7 @@ impl Model {
         let process = &mut next.processes[RESTORE];
         let step = process.step;
         match step {
-            Step::Idle if state.record && state.lock_file.is_none() => {
+            Step::Idle if state.authority.record.is_some() && state.lock_file.is_none() => {
                 process.step = if self.omits(Omitted::Quiescence) {
                     Step::Replace
                 } else {
@@ -584,55 +634,106 @@ impl Model {
         steps.push((format!("restore lock: {step:?}"), Ok(next)));
     }
 
-    /// A revocation or restored trust, which needs the exclusive authority lock.
-    fn change_authority(&self, state: &State, steps: &mut Vec<Successor>) {
-        if state.changes == 0 {
-            return;
-        }
+    /// One step of `AuthorityStore::change`.
+    fn change(&self, state: &State, process: usize, steps: &mut Vec<Successor>) {
         let mut next = *state;
-        let file = match state.lock_file {
-            Some(file) => file,
-            // Only the first change of an absent record creates the lock.
-            None if !state.record
-                && state.root.is_none()
-                && state.gate.is_none()
-                && !state.gate_shared =>
-            {
-                next.lock_files += 1;
-                next.lock_file = Some(next.lock_files);
-                next.lock_files
-            }
-            None => return,
-        };
-        let leased = |process: &Process| process.lease.is_some_and(|(held, _)| held == file);
-        if state.processes.iter().any(leased) {
-            return;
-        }
-        next.changes -= 1;
-        let name = if state.trust.is_some() {
-            // No activation holds the next issue until trust is restored.
-            next.trust = None;
-            "revoke"
+        let changer = &mut next.processes[process];
+        let step = changer.step;
+        let remaining = if process == CHANGE {
+            state.changes
         } else {
-            if !state.record && !self.omits(Omitted::SerialFloor) {
-                let retained = state.generations.iter().flatten();
-                let referenced =
-                    retained.flat_map(|item| [item.dependant.trust.id, item.dependency.trust.id]);
-                next.trust_serial = referenced.max().unwrap_or(0);
-            }
-            next.record = true;
-            next.trust_serial += 1;
-            next.trust = Some(Trust {
-                id: next.trust_serial,
-                issue: state.issues + 1,
-            });
-            "trust again"
+            state.unrelated
         };
-        next.issues += 1;
-        if let Some(trust) = &mut next.trust {
-            trust.issue = next.issues;
+        match step {
+            Step::Idle if remaining > 0 => match state.lock_file {
+                Some(file) => {
+                    let leased = |item: &Process| item.lease.is_some_and(|(held, _)| held == file);
+                    if state.processes.iter().any(leased) {
+                        return;
+                    }
+                    changer.lease = Some((file, None));
+                    changer.step = if self.omits(Omitted::ChangeGuard) {
+                        Step::Check
+                    } else {
+                        Step::Root
+                    };
+                }
+                // Only the first change of an absent record creates the lock.
+                None if state.authority.record.is_none()
+                    && state.root.is_none()
+                    && state.gate.is_none()
+                    && !state.gate_shared =>
+                {
+                    next.lock_files += 1;
+                    next.lock_file = Some(next.lock_files);
+                }
+                None => return,
+            },
+            Step::Root if state.root.is_none() => {
+                changer.step = Step::Check;
+                next.root = Some(process);
+            }
+            Step::Check => {
+                let held = changer.lease.map(|(file, _)| file);
+                if state.lock_file == held || self.omits(Omitted::ChangeConfirmation) {
+                    changer.staged = Some(self.edit(state, process));
+                    changer.step = Step::Replace;
+                    if process == CHANGE {
+                        next.changes -= 1;
+                    } else {
+                        next.unrelated -= 1;
+                    }
+                } else {
+                    *changer = Process::IDLE;
+                    next.release(process);
+                }
+            }
+            Step::Replace => {
+                next.authority.record = changer.staged;
+                changer.step = Step::SyncReference;
+                next.authority.issue += u8::from(process == CHANGE);
+            }
+            Step::SyncReference => {
+                *changer = Process::IDLE;
+                next.durable_authority = next.authority;
+                next.release(process);
+            }
+            _ => return,
         }
-        steps.push((name.to_owned(), Ok(next)));
+        let name = match (process, state.trust()) {
+            (UNRELATED, _) => "unrelated change",
+            (_, Some(_)) => "revoke",
+            (_, None) => "trust again",
+        };
+        steps.push((format!("{name}: {step:?}"), Ok(next)));
+    }
+
+    /// The record that a change proposes from the one that it reads under its lock.
+    fn edit(&self, state: &State, process: usize) -> Record {
+        let mut record = state.authority.record.unwrap_or_else(|| {
+            let retained = state.generations.iter().flatten();
+            let referenced =
+                retained.flat_map(|item| [item.dependant.trust.id, item.dependency.trust.id]);
+            let floor = referenced
+                .max()
+                .filter(|_| !self.omits(Omitted::SerialFloor));
+            Record {
+                trust: None,
+                serial: floor.unwrap_or(0),
+            }
+        });
+        if process == CHANGE && record.trust.is_some() {
+            record.trust = None;
+            return record;
+        }
+        record.serial += 1;
+        if process == CHANGE {
+            record.trust = Some(Trust {
+                id: record.serial,
+                issue: state.authority.issue + 1,
+            });
+        }
+        record
     }
 
     fn fail(state: &State, steps: &mut Vec<Successor>) {
@@ -643,32 +744,36 @@ impl Model {
                 next.lock_file = None;
                 steps.push(("lose authority lock".to_owned(), Ok(next)));
             }
-            if state.record {
+            if state.authority.record.is_some() {
                 let mut next = *state;
                 next.losses -= 1;
-                next.record = false;
-                next.trust = None;
-                next.trust_serial = 0;
+                next.authority.record = None;
+                next.durable_authority = next.authority;
                 steps.push(("lose authority record".to_owned(), Ok(next)));
             }
         }
         if state.stops == 0 {
             return;
         }
-        for process in [UPGRADE, ROLLBACK, REPAIR] {
+        for process in [UPGRADE, ROLLBACK, REPAIR, CHANGE, UNRELATED] {
             if matches!(state.processes[process].step, Step::Idle | Step::Ended) {
                 continue;
             }
             let mut next = *state;
             next.stops -= 1;
             next.end(process);
-            if process == REPAIR {
-                next.processes[REPAIR] = Process::IDLE;
+            if process >= REPAIR {
+                next.processes[process] = Process::IDLE;
             }
             steps.push((format!("stop process {process}"), Ok(next)));
         }
         for reference in [state.visible.reference, state.durable.reference] {
-            for intent in [state.visible.intent, state.durable.intent] {
+            for (intent, authority) in [
+                (state.visible.intent, state.authority),
+                (state.visible.intent, state.durable_authority),
+                (state.durable.intent, state.authority),
+                (state.durable.intent, state.durable_authority),
+            ] {
                 let mut next = *state;
                 next.stops -= 1;
                 for process in 0..PROCESSES {
@@ -676,21 +781,24 @@ impl Model {
                 }
                 next.processes[UPGRADE].end();
                 next.processes[ROLLBACK].end();
-                next.processes[REPAIR] = Process::IDLE;
-                next.processes[RESTORE] = Process::IDLE;
+                for process in [REPAIR, RESTORE, CHANGE, UNRELATED] {
+                    next.processes[process] = Process::IDLE;
+                }
                 next.processes[START] = Process {
                     base: state.processes[START].base,
                     ..Process::IDLE
                 };
                 next.visible = Directory { reference, intent };
                 next.sync();
+                next.authority = authority;
+                next.durable_authority = authority;
                 let result = if reference < state.reported {
                     Err(Violation::LostCommit)
                 } else {
                     Ok(next)
                 };
                 steps.push((
-                    format!("lose power, keep reference {reference} and intent {intent:?}"),
+                    format!("lose power, keep reference {reference}, intent {intent:?} and {authority:?}"),
                     result,
                 ));
             }
@@ -756,6 +864,7 @@ const PUBLICATION: Bounds = Bounds {
     upgrade: true,
     rollback: true,
     changes: 2,
+    unrelated: 0,
     stops: 2,
     losses: 0,
 };
@@ -764,6 +873,7 @@ const AUTHORITY: Bounds = Bounds {
     upgrade: false,
     rollback: true,
     changes: 2,
+    unrelated: 1,
     stops: 1,
     losses: 2,
 };
@@ -844,18 +954,24 @@ fn every_authority_loss_interleaving_keeps_revocations_in_force() {
     let states = exhausted(AUTHORITY);
     // A start, a revocation and restored trust each follow a restored lock.
     reaches(&states, |state| {
-        state.lock_files == 2 && state.record && state.trust.is_none()
+        state.lock_files == 2 && state.authority.record.is_some() && state.trust().is_none()
     });
     reaches(&states, |state| {
         state.lock_files == 2
-            && state.trust.is_some_and(|trust| trust.id == 2)
+            && state.trust().is_some_and(|trust| trust.id == 2)
             && state.current().dependant.trust.id == 2
             && state.processes[START].step == Step::Start
     });
     // Trust after a lost record is above the retained activation's authorization.
     reaches(&states, |state| {
-        state.losses < 2 && state.trust.is_some_and(|trust| trust.id == 2)
+        state.losses < 2 && state.trust().is_some_and(|trust| trust.id == 2)
     });
+    // The lock is lost while each change is between its check and its write.
+    for process in [CHANGE, UNRELATED] {
+        reaches(&states, |state| {
+            state.lock_file.is_none() && state.processes[process].step == Step::Replace
+        });
+    }
 }
 
 #[test]
@@ -881,6 +997,12 @@ fn each_omitted_protocol_step_has_a_counterexample() {
         (Omitted::Quiescence, AUTHORITY, Violation::RevokedUse),
         (Omitted::LeaseConfirmation, AUTHORITY, Violation::RevokedUse),
         (Omitted::SerialFloor, AUTHORITY, Violation::RevokedUse),
+        (Omitted::ChangeGuard, AUTHORITY, Violation::RevokedUse),
+        (
+            Omitted::ChangeConfirmation,
+            AUTHORITY,
+            Violation::RevokedUse,
+        ),
     ] {
         let model = Model {
             omitted: Some(omitted),
