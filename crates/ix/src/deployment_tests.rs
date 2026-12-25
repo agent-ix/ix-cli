@@ -53,23 +53,23 @@ use crate::module_tests::{package, stack};
 use crate::terminal::Terminal;
 
 /// Result of one operation with its two output streams.
-type Ran = Result<(Result<ExitCode, HostError>, String, String), Box<dyn Error>>;
-type Test = Result<(), Box<dyn Error>>;
+pub(super) type Ran = Result<(Result<ExitCode, HostError>, String, String), Box<dyn Error>>;
+pub(super) type Test = Result<(), Box<dyn Error>>;
 
-const CONFIG: &str =
+pub(super) const CONFIG: &str =
     "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: NAME\ndata:\n  mode: first\n";
-const WORKLOAD: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: NAME\nspec:\n  selector:\n    matchLabels:\n      app: NAME\n  template:\n    metadata:\n      labels:\n        app: NAME\n    spec:\n      containers:\n        - name: main\n          image: NAME:1\n";
+pub(super) const WORKLOAD: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: NAME\nspec:\n  selector:\n    matchLabels:\n      app: NAME\n  template:\n    metadata:\n      labels:\n        app: NAME\n    spec:\n      containers:\n        - name: main\n          image: NAME:1\n";
 const INGRESS: &str = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: NAME\nspec:\n  tls:\n    - hosts: [\"*.example.test\"]\n      secretName: tls\n  rules:\n    - host: NAME.example.test\n    - host: NAME.example.test\n    - host: NAME.plain.test\n    - host: \"*.example.test\"\n";
 
 /// Bytes that one operation wrote to its two streams.
 #[derive(Default)]
-struct Streams {
+pub(super) struct Streams {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
 impl Streams {
-    fn capture<T>(
+    pub(super) fn capture<T>(
         work: impl FnOnce(&mut InvocationOutput<'_, '_, Vec<u8>, Vec<u8>>) -> T,
     ) -> (T, String, String) {
         let terminal = Terminal::piped();
@@ -91,14 +91,16 @@ impl Streams {
 
 /// Registry double that counts its reads.
 #[derive(Default)]
-struct Registry {
-    charts: Mutex<Vec<Chart>>,
-    archive: Vec<u8>,
+pub(super) struct Registry {
+    pub(super) charts: Mutex<Vec<Chart>>,
+    pub(super) archive: Vec<u8>,
+    /// Manifest and archive of each further package.
+    pub(super) others: Vec<(Vec<u8>, Vec<u8>)>,
     unavailable: AtomicBool,
     reads: AtomicUsize,
 }
 
-fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -164,15 +166,20 @@ impl PublicChartSource for Registry {
                 "synthetic registry failure",
             ));
         }
+        for (manifest, archive) in &self.others {
+            if sha256(manifest) == pin.digest.as_str() {
+                return ChartArtifact::verify(pin, manifest.clone(), archive.clone());
+            }
+        }
         ChartArtifact::verify(pin, manifest(&self.archive), self.archive.clone())
     }
 }
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn manifest(archive: &[u8]) -> Vec<u8> {
+pub(super) fn manifest(archive: &[u8]) -> Vec<u8> {
     json!({
         "schemaVersion": 2,
         "config": {"mediaType": "application/vnd.cncf.helm.config.v1+json"},
@@ -186,24 +193,28 @@ fn manifest(archive: &[u8]) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Package an umbrella chart. Each child has a name and one template.
 fn umbrella(children: &[(&str, &str)]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut root = "apiVersion: v2\nname: suite\nversion: 1.0.0\ndependencies:\n".to_owned();
+    packaged("suite", children)
+}
+
+/// Package an umbrella chart. Each child has a name and one template.
+pub(super) fn packaged(name: &str, children: &[(&str, &str)]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut root = format!("apiVersion: v2\nname: {name}\nversion: 1.0.0\ndependencies:\n");
     let mut files = Vec::new();
     for (child, template) in children {
         root.push_str("  - name: ");
         root.push_str(child);
         root.push_str("\n    version: 1.0.0\n");
         files.push((
-            format!("suite/charts/{child}/Chart.yaml"),
+            format!("{name}/charts/{child}/Chart.yaml"),
             format!("apiVersion: v2\nname: {child}\nversion: 1.0.0\n"),
         ));
         files.push((
-            format!("suite/charts/{child}/templates/main.yaml"),
+            format!("{name}/charts/{child}/templates/main.yaml"),
             template.replace("NAME", child),
         ));
     }
-    files.push(("suite/Chart.yaml".to_owned(), root));
+    files.push((format!("{name}/Chart.yaml"), root));
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     for (path, text) in files {
         let mut header = tar::Header::new_gnu();
@@ -216,7 +227,7 @@ fn umbrella(children: &[(&str, &str)]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 /// One cataloged chart as `role/name@version#namespace`.
-fn chart(entry: &str, digest: &str) -> Result<Chart, Box<dyn Error>> {
+pub(super) fn chart(entry: &str, digest: &str) -> Result<Chart, Box<dyn Error>> {
     let (role, rest) = entry.split_once('/').ok_or("no role")?;
     let (name, rest) = rest.split_once('@').ok_or("no version")?;
     let (version, namespace) = rest.split_once('#').ok_or("no namespace")?;
@@ -294,11 +305,11 @@ impl Routes for TunnelDouble {
 }
 
 /// One operator host with source checkouts, a cluster and a chart registry.
-struct Fixture {
-    root: TempDir,
-    host: Host,
-    api: Api,
-    registry: Registry,
+pub(super) struct Fixture {
+    pub(super) root: TempDir,
+    pub(super) host: Host,
+    pub(super) api: Api,
+    pub(super) registry: Registry,
     tunnel: TunnelDouble,
     password: Option<&'static str>,
     token: Option<&'static str>,
@@ -333,7 +344,7 @@ impl Systems for Fixture {
 }
 
 impl Fixture {
-    fn new() -> Result<Self, Box<dyn Error>> {
+    pub(super) fn new() -> Result<Self, Box<dyn Error>> {
         Ok(Self {
             root: TempDir::new()?,
             host: Host::new(None),
@@ -371,7 +382,7 @@ impl Fixture {
     }
 
     /// Parse one route with the isolated configuration root of this host.
-    fn parse(&self, route: &[&str]) -> Result<ArgMatches, Box<dyn Error>> {
+    pub(super) fn parse(&self, route: &[&str]) -> Result<ArgMatches, Box<dyn Error>> {
         let root = self.root.path().join("config");
         let args = ["ix".into(), "--config-root".into(), root.into_os_string()]
             .into_iter()
@@ -490,7 +501,7 @@ impl Fixture {
     }
 }
 
-fn place(text: &str, needle: &str) -> Result<usize, Box<dyn Error>> {
+pub(super) fn place(text: &str, needle: &str) -> Result<usize, Box<dyn Error>> {
     text.find(needle)
         .ok_or_else(|| format!("{needle} is missing in:\n{text}").into())
 }
@@ -902,10 +913,7 @@ fn the_registry_token_comes_from_the_first_set_source() -> Test {
             AgeStores::new(root.path().to_owned(), None),
             |name: &str| (name == "IX_GHCR_TOKEN").then_some(own?.into()),
         );
-        let tokens = RegistryTokens {
-            session: &session,
-            compatible,
-        };
+        let tokens = RegistryTokens::new(&session, compatible);
         tokens.registry_credential(&GhcrOrganization::try_new("agent-ix")?)?;
         Ok(tokens
             .token()?

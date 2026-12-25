@@ -131,6 +131,35 @@ fn preflight_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
     session.preflight_write(declaration)
 }
 
+/// Registry variables that rank below `IX_GHCR_TOKEN`, in order.
+const COMPATIBLE_GHCR: [&str; 4] = ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"];
+
+/// The variable that outranks a stored registry credential, if one is set.
+#[implements("FR-067-AC-5")]
+pub(crate) fn overriding_ghcr_variable(
+    environment: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<&'static str> {
+    GHCR.environment
+        .into_iter()
+        .chain(COMPATIBLE_GHCR)
+        .find(|name| {
+            environment(name).is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        })
+}
+
+/// Store a registry credential that the operator entered during init.
+#[implements("FR-054-AC-6", "FR-067-AC-5")]
+pub(crate) fn replace_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
+    session: &Session<K, E>,
+    roots: &ConfigRoots,
+    value: &SecretValue,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), HostError> {
+    session
+        .replace(&GHCR.declaration()?, value, cancelled)
+        .map_err(|error| in_store(error, &admitted_root(roots.user())))
+}
+
 /// The first nonblank compatible registry variable.
 pub(crate) fn legacy_ghcr_value() -> Result<Option<SecretValue>, SecretsError> {
     compatible_ghcr_value(process_env)
@@ -140,7 +169,7 @@ pub(crate) fn legacy_ghcr_value() -> Result<Option<SecretValue>, SecretsError> {
 pub(crate) fn compatible_ghcr_value(
     environment: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Option<SecretValue>, SecretsError> {
-    for name in ["GITHUB_TOKEN", "GH_TOKEN", "GHCR_TOKEN", "CR_PAT"] {
+    for name in COMPATIBLE_GHCR {
         if let Some(value) = environment(name) {
             let value = value.to_str().ok_or(SecretsErrorCode::EnvironmentInvalid)?;
             if !value.trim().is_empty() {

@@ -48,9 +48,9 @@ fn diagnostic(output: &Output, code: u8, kind: &str) -> Value {
     json
 }
 
-#[trace("FR-066-AC-7", "FR-069-AC-1")]
+#[trace("FR-053-AC-5", "FR-066-AC-7", "FR-069-AC-1")]
 #[test]
-fn unavailable_init_and_unconfirmed_down_refuse_before_provider_dispatch()
+fn init_without_providers_and_unconfirmed_down_refuse_before_cluster_effects()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let config = root.path().join("sentinel-kubeconfig");

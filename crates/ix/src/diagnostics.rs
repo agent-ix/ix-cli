@@ -184,6 +184,7 @@ impl HostError {
                 | ErrorCode::Secrets(SecretsErrorCode::Interrupted)
                 | ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted)
                 | ErrorCode::Deployment(ix_deploy::DeployErrorCode::Interrupted)
+                | ErrorCode::Identity(crate::identity::Code::Interrupted)
         )
     }
 

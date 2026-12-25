@@ -6,6 +6,7 @@
 mod catalog;
 mod exposure;
 mod halt;
+mod init;
 mod live;
 mod operations;
 mod progress;
@@ -42,6 +43,7 @@ use ix_trace_rs::implements;
 
 pub(crate) use catalog::{list, refresh};
 pub(crate) use halt::run as halt;
+pub(crate) use init::run as init;
 pub(crate) use operations::{LocalOperation, local_operations};
 
 use crate::cluster::Ambient;
@@ -56,7 +58,7 @@ use catalog::{Catalog, OfflineCharts};
 )]
 struct Selected<'a> {
     names: Vec<String>,
-    /// Installed profile or bundle in place of names.
+    /// Installed profile, bundle or server in place of names.
     module: Option<(ModuleId, ContributionKey)>,
     from_source: bool,
     namespace: Option<Namespace>,
@@ -69,11 +71,25 @@ struct Selected<'a> {
 }
 
 impl<'a> Selected<'a> {
+    /// Cataloged releases with the defaults of every option.
+    fn releases(names: Vec<String>) -> Self {
+        Self {
+            names,
+            module: None,
+            from_source: false,
+            namespace: None,
+            tags: Tags::default(),
+            image_tag: None,
+            latest: false,
+            refresh: false,
+            offline: false,
+            expose: false,
+        }
+    }
+
     /// Read only the arguments that every operation on services accepts.
     fn named(args: &ArgMatches) -> Result<Self, DeployError> {
         Ok(Self {
-            names: collected(args, "services"),
-            module: None,
             from_source: args.get_flag("from-source") || args.get_flag("src"),
             namespace: args
                 .get_one::<String>("namespace")
@@ -82,12 +98,7 @@ impl<'a> Selected<'a> {
                 .map(Namespace::try_new)
                 .transpose()
                 .map_err(|_| invalid("Invalid requested deployment namespace."))?,
-            tags: Tags::default(),
-            image_tag: None,
-            latest: false,
-            refresh: false,
-            offline: false,
-            expose: false,
+            ..Self::releases(collected(args, "services"))
         })
     }
 
@@ -292,6 +303,8 @@ struct Inputs {
     auth_audience: Option<String>,
     /// Configured cluster hosts, canonical first.
     hosts: Vec<String>,
+    /// Host paths of the selected profile.
+    mounts: Vec<HostMount>,
     /// Workloads that one operation observes at the same time.
     watchers: NonZeroUsize,
 }
@@ -331,13 +344,15 @@ impl Inputs {
         let hosts = ingress.hosts.clone();
         let development_root =
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
+        let mounts = HostMount::of_profile(&profile, &home);
         Ok(Self {
-            settings: helm_values(&ingress, &home, &profile),
+            settings: helm_values(&ingress, &mounts),
             roots,
             development_root,
             profile,
             auth_audience,
             hosts,
+            mounts,
             watchers,
         })
     }
@@ -402,8 +417,8 @@ impl Inputs {
         self.plan_images(&catalog, &charts, selected, cluster, registry)
     }
 
-    /// Plan the servers of an installed profile or bundle from its pinned receipts.
-    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
+    /// Plan the servers of an installed module selection from its pinned receipts.
+    #[implements("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4", "FR-181-AC-10")]
     fn module_plan(
         &self,
         selected: &Selected<'_>,
@@ -435,7 +450,6 @@ impl Inputs {
     }
 
     /// Select, acquire and plan image charts. Remote reads need `registry`.
-    #[implements("FR-107-AC-2", "FR-107-AC-3", "FR-108-AC-2", "FR-114-AC-1")]
     fn plan_images(
         &self,
         catalog: &Catalog,
@@ -444,6 +458,19 @@ impl Inputs {
         cluster: String,
         registry: &dyn PublicChartSource,
     ) -> Result<Plan, HostError> {
+        let acquired = self.acquire(catalog, charts, selected, registry)?;
+        self.compile(&acquired, selected, cluster)
+    }
+
+    /// Read the operator values of every selected chart, then its verified package.
+    #[implements("FR-107-AC-2", "FR-108-AC-2", "FR-114-AC-1")]
+    fn acquire(
+        &self,
+        catalog: &Catalog,
+        charts: &[Chart],
+        selected: &Selected<'_>,
+        registry: &dyn PublicChartSource,
+    ) -> Result<Acquired, HostError> {
         let source = (!selected.offline).then_some(registry);
         let tags = &selected.tags;
         let mut selections = Vec::new();
@@ -459,7 +486,7 @@ impl Inputs {
             let site = site_values(&self.roots, &ReleaseName::try_new(release)?)?;
             selections.push((selection, site));
         }
-        let mut stored = Vec::new();
+        let mut packages = Vec::new();
         for (selection, site) in selections {
             let package: StoredChart = match selection {
                 Selection::Public(organization, repository) => {
@@ -478,19 +505,35 @@ impl Inputs {
                 )
                 .into());
             }
-            stored.push((package, site));
+            packages.push((package, site));
         }
-        let packages = stored
-            .iter_mut()
+        let (excluded_children, advertised_versions) =
+            child_reporting(charts, tags, selected.latest);
+        Ok(Acquired {
+            packages,
+            excluded_children,
+            advertised_versions,
+        })
+    }
+
+    /// Compile acquired charts into a plan for one cluster.
+    #[implements("FR-107-AC-3", "FR-108-AC-2")]
+    fn compile(
+        &self,
+        acquired: &Acquired,
+        selected: &Selected<'_>,
+        cluster: String,
+    ) -> Result<Plan, HostError> {
+        let packages = acquired
+            .packages
+            .iter()
             .map(|(package, site)| ImagePackage {
                 chart: &package.chart,
                 manifest: &package.manifest,
                 archive: &package.package,
-                site: site.take(),
+                site: site.clone(),
             })
             .collect();
-        let (excluded_children, advertised_versions) =
-            child_reporting(charts, tags, selected.latest);
         Ok(plan_image(
             cluster,
             packages,
@@ -499,11 +542,18 @@ impl Inputs {
                 image_tag: selected.image_tag,
                 settings: &self.settings,
                 auth_audience: self.auth_audience.as_deref(),
-                excluded_children: &excluded_children,
-                advertised_versions: &advertised_versions,
+                excluded_children: &acquired.excluded_children,
+                advertised_versions: &acquired.advertised_versions,
             },
         )?)
     }
+}
+
+/// Verified charts with the operator's values, independent of a cluster.
+struct Acquired {
+    packages: Vec<(StoredChart, Option<(PathBuf, Values)>)>,
+    excluded_children: BTreeSet<ReleaseName>,
+    advertised_versions: BTreeMap<ReleaseName, ChartTag>,
 }
 
 /// Run work with the lifecycle of the scope that the invocation selects.
@@ -562,17 +612,18 @@ fn cataloged<'c>(charts: &'c [Chart], name: &str) -> Result<&'c Chart, DeployErr
     }
 }
 
-/// Read the explicit profile or bundle option.
-#[implements("FR-181-AC-4")]
+/// Read the explicit profile, bundle or server option.
+#[implements("FR-181-AC-4", "FR-181-AC-10")]
 fn module_selection(args: &ArgMatches) -> Result<Option<(ModuleId, ContributionKey)>, HostError> {
     for (option, kind) in [
         ("profile", ContributionKind::Profile),
         ("bundle", ContributionKind::Bundle),
+        ("server", ContributionKind::Server),
     ] {
         if let Some(selector) = args.get_one::<String>(option) {
             return ContributionKey::qualified(kind, selector).map(Some).ok_or(
                 HostError::InvalidInvocation(
-                    "A profile or bundle is written as `<publisher>/<module>:<name>`.",
+                    "A profile, bundle or server is written as `<publisher>/<module>:<name>`.",
                 ),
             );
         }
@@ -672,84 +723,121 @@ fn child_reporting(
     (excluded, advertised)
 }
 
-fn helm_values(ingress: &LocalIngress, home: &Path, profile: &str) -> BTreeMap<String, String> {
+fn helm_values(ingress: &LocalIngress, mounts: &[HostMount]) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert(
         "global.imageRegistry".to_owned(),
         env::var("IX_IMAGE_REGISTRY").unwrap_or_else(|_| "ghcr.io/agent-ix".to_owned()),
     );
     values.extend(ingress.chart_values());
-    if profile == "local" {
-        local_mount_values(&mut values, home);
+    for mount in mounts {
+        mount.chart_values(&mut values);
     }
     values
 }
 
-fn local_mount_values(values: &mut BTreeMap<String, String>, home: &Path) {
-    const ENTRIES: [(&str, &str, &str, &str); 7] = [
-        ("workspace", "IX_WORKSPACE_ROOT", "dev", "/workspace"),
-        ("gcpCreds", "IX_GCP_CREDS_DIR", ".gcp", "/var/ix/gcp"),
-        (
-            "dockerSock",
-            "IX_DOCKER_SOCK",
-            "/var/run/docker.sock",
-            "/var/run/docker-host/docker.sock",
-        ),
-        (
-            "vaultKeys",
-            "IX_VAULT_KEYS_DIR",
-            ".ix/vault-keys",
-            "/var/ix/vault-keys",
-        ),
-        (
-            "paperclipData",
-            "IX_PAPERCLIP_DATA_DIR",
-            ".ix/paperclip/data",
-            "/paperclip",
-        ),
-        (
-            "paperclipDb",
-            "IX_PAPERCLIP_DB_DIR",
-            ".ix/paperclip/db",
-            "/var/lib/postgresql/data",
-        ),
-        (
-            "ageVault",
-            "IX_AGE_VAULT_DATA_DIR",
-            ".ix/age-vault/data",
-            "/vault",
-        ),
-    ];
-    for (name, environment, default, container) in ENTRIES {
-        let host = env::var(environment)
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| home.join(default).display().to_string());
-        let prefix = format!("global.hostMounts.{name}");
-        let container = if name == "workspace" {
-            &host
-        } else {
-            container
-        };
-        values.insert(format!("{prefix}.type"), "hostPath".to_owned());
-        values.insert(format!("{prefix}.containerPath"), container.to_owned());
-        values.insert(format!("{prefix}.hostPath"), host);
-        match name {
-            "workspace" => {
-                values.insert(format!("{prefix}.envVar"), "WORKSPACE_ROOT".to_owned());
-            }
-            "gcpCreds" => {
-                values.insert(format!("{prefix}.readOnly"), "true".to_owned());
-            }
-            "vaultKeys" | "paperclipData" | "paperclipDb" | "ageVault" => {
-                values.insert(
-                    format!("{prefix}.hostPathType"),
-                    "DirectoryOrCreate".to_owned(),
-                );
-            }
-            _ => (),
+/// Host path that a profile shares with the kind node and the charts.
+#[derive(Clone)]
+struct HostMount {
+    name: &'static str,
+    host: String,
+    /// Path in a pod, or `None` when it equals the host path.
+    container: Option<&'static str>,
+    /// Setting that only this mount has.
+    extra: Option<(&'static str, &'static str)>,
+}
+
+/// Mount type that lets a missing host directory be created.
+const CREATED: (&str, &str) = ("hostPathType", "DirectoryOrCreate");
+
+impl HostMount {
+    /// Mounts of the profile, with their path overrides from the environment.
+    #[implements("FR-066-AC-1")]
+    fn of_profile(profile: &str, home: &Path) -> Vec<Self> {
+        if profile != "local" {
+            return Vec::new();
         }
+        let mount = |name, environment, default, container, extra| Self {
+            name,
+            host: env::var(environment)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| home.join(default).display().to_string()),
+            container,
+            extra,
+        };
+        vec![
+            mount(
+                "workspace",
+                "IX_WORKSPACE_ROOT",
+                "dev",
+                None,
+                Some(("envVar", "WORKSPACE_ROOT")),
+            ),
+            mount(
+                "gcpCreds",
+                "IX_GCP_CREDS_DIR",
+                ".gcp",
+                Some("/var/ix/gcp"),
+                Some(("readOnly", "true")),
+            ),
+            mount(
+                "dockerSock",
+                "IX_DOCKER_SOCK",
+                "/var/run/docker.sock",
+                Some("/var/run/docker-host/docker.sock"),
+                None,
+            ),
+            mount(
+                "vaultKeys",
+                "IX_VAULT_KEYS_DIR",
+                ".ix/vault-keys",
+                Some("/var/ix/vault-keys"),
+                Some(CREATED),
+            ),
+            mount(
+                "paperclipData",
+                "IX_PAPERCLIP_DATA_DIR",
+                ".ix/paperclip/data",
+                Some("/paperclip"),
+                Some(CREATED),
+            ),
+            mount(
+                "paperclipDb",
+                "IX_PAPERCLIP_DB_DIR",
+                ".ix/paperclip/db",
+                Some("/var/lib/postgresql/data"),
+                Some(CREATED),
+            ),
+            mount(
+                "ageVault",
+                "IX_AGE_VAULT_DATA_DIR",
+                ".ix/age-vault/data",
+                Some("/vault"),
+                Some(CREATED),
+            ),
+        ]
+    }
+
+    fn chart_values(&self, values: &mut BTreeMap<String, String>) {
+        let mut set = |key: &str, value: &str| {
+            values.insert(
+                format!("global.hostMounts.{}.{key}", self.name),
+                value.to_owned(),
+            );
+        };
+        set("type", "hostPath");
+        set("containerPath", self.container.unwrap_or(&self.host));
+        set("hostPath", &self.host);
+        if let Some((key, value)) = self.extra {
+            set(key, value);
+        }
+    }
+
+    /// Whether bootstrap may create the host directory.
+    fn is_created(&self) -> bool {
+        self.extra == Some(CREATED)
     }
 }
 

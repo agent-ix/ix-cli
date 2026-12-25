@@ -75,10 +75,7 @@ pub(super) fn perform(
         source_releases(&inputs, &selected)?
     } else {
         let session = invocation_session(args)?;
-        let tokens = RegistryTokens {
-            session: &session,
-            compatible: legacy_ghcr_value,
-        };
+        let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
         let charts = systems.charts(&tokens)?;
         let catalog = Catalog::open(&inputs.roots)?;
         catalog_releases(&catalog, &charts, &selected, complete, output)?

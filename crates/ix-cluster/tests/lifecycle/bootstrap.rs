@@ -126,6 +126,87 @@ fn fresh_init_orders_infrastructure_before_releases_identity_and_seed()
         assert!(write.contains(expected), "{expected} missing from {write}");
     }
     assert_eq!(services.calls, ["preflight", "deploy", "identity", "seed"]);
+    let instance = fixture
+        .cluster(tmp.path())?
+        .deployment_context()?
+        .identity()
+        .to_string();
+    assert_eq!(services.guarded, [instance.clone(), instance]);
+    Ok(())
+}
+
+/// Deployment provider that competes for the cluster and then replaces its node.
+struct Replacing<'a> {
+    fixture: &'a Fixture,
+    lock_root: &'a Path,
+    contention: Option<ErrorCode>,
+    identity: bool,
+}
+
+impl BootstrapServices<Broker> for Replacing<'_> {
+    type Plan = ();
+
+    fn preflight(
+        &mut self,
+        _: &Target,
+        _: &BootstrapRequest,
+        _: Option<Reference>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn deploy_defaults(&mut self, (): &(), guard: &DeploymentGuard<'_>) -> Result<(), Error> {
+        self.contention = self
+            .fixture
+            .cluster(self.lock_root)?
+            .guard_deployment(guard.deployment())
+            .err()
+            .map(|error| error.code());
+        let mut state = self.fixture.state.borrow_mut();
+        state.ids.insert(CONTROL, "c".repeat(64));
+        Ok(())
+    }
+
+    fn deploy_identity(&mut self, (): &(), _: &DeploymentGuard<'_>) -> Result<(), Error> {
+        self.identity = true;
+        Ok(())
+    }
+
+    fn seed_admin(&mut self, (): &(), _: &Context) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[test]
+#[trace("FR-109-AC-1", "FR-109-AC-2")]
+fn init_lends_its_lease_and_refuses_a_cluster_replaced_between_deployments()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = fresh();
+    let mut services = Replacing {
+        fixture: &fixture,
+        lock_root: tmp.path(),
+        contention: None,
+        identity: false,
+    };
+    let mut events = Vec::new();
+    let result = fixture.cluster(tmp.path())?.init(
+        &BootstrapRequest::default(),
+        &bootstrap_config(tmp.path())?,
+        BootstrapCapabilities {
+            credentials: &mut Broker::available(),
+            services: &mut services,
+        },
+        |event| events.push((event.phase, event.result)),
+    );
+    assert_eq!(services.contention, Some(ErrorCode::Busy));
+    assert_eq!(
+        result.err().map(|error| error.code()),
+        Some(ErrorCode::Target)
+    );
+    assert!(!services.identity);
+    assert!(events.contains(&(Phase::Releases, PhaseResult::Completed)));
+    assert!(events.contains(&(Phase::Identity, PhaseResult::Failed)));
     Ok(())
 }
 

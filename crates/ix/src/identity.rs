@@ -8,16 +8,8 @@ mod admin;
 mod kube;
 mod settings;
 
-use admin::BootstrapReport;
-
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "the AGE-2352 bootstrap composition consumes this callback"
-    )
-)]
-pub(crate) use admin::seed_admin;
+pub(crate) use admin::BootstrapReport;
+pub(crate) use admin::{admit_render, seed_admin};
 
 use std::env;
 use std::io::{self, Write};
@@ -237,23 +229,34 @@ fn render(
     Ok(exit)
 }
 
-/// Publish only the confirmed bootstrap result after lifecycle completion.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the production deployment dependency does not yet consume the bootstrap stage"
-    )
-)]
+/// Publish the confirmed bootstrap result after lifecycle completion.
+///
+/// `dns` holds the dnsmasq rules of the observed node address. A skipped identity stage
+/// has no seed.
+#[implements("FR-054-AC-5", "FR-055-AC-6", "FR-096-AC-1")]
 pub(crate) fn render_bootstrap(
-    report: BootstrapReport,
+    seed: Option<BootstrapReport>,
+    dns: &[String],
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let mut report = report.into_report();
-    report.field(
-        "Next",
-        "ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml",
+    let seeded = seed.is_some();
+    let mut report = seed.map_or_else(
+        || Report::new("The cluster and its default releases are ready."),
+        BootstrapReport::into_report,
     );
+    for rule in dns {
+        report.field("dnsmasq", rule);
+    }
+    if dns.is_empty() {
+        report.field("DNS", "No node address was observed.");
+    }
+    if seeded {
+        report.field(
+            "Next",
+            "ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml",
+        );
+        report.field("Then", "export KUBECONFIG=~/.kube/ix-local.yaml");
+    }
     render("ix local init", report, output)
 }
 

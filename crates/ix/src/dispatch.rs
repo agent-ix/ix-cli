@@ -137,7 +137,7 @@ impl Providers for BaseDistribution<'_> {
             ["config", action] => crate::config::run(action, args, output),
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
-            ["local", "init"] => cluster::init(args),
+            ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),
             ["local", "halt"] => crate::deployment::halt(&Process, args, output),
             ["local", "list"] => crate::deployment::list(&Process, args, output),

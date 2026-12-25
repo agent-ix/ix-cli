@@ -188,6 +188,20 @@ impl RenderScope {
         addresses
     }
 
+    /// Value that a rendered `ConfigMap` declares, or `None` when the render has none.
+    #[must_use]
+    #[implements("FR-096-AC-5")]
+    pub fn config_value(&self, name: &str, key: &str) -> Option<&str> {
+        self.objects
+            .iter()
+            .find(|(object, _)| object.kind() == "ConfigMap" && object.name() == name)?
+            .1
+            .body
+            .get("data")?
+            .get(key)?
+            .as_str()
+    }
+
     pub(crate) fn children(&self) -> BTreeSet<&ReleaseName> {
         self.objects
             .values()
