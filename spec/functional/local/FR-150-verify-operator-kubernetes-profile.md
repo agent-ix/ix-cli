@@ -39,7 +39,7 @@ Administrator seed, administrator recovery, kubeconfig issuance and identity set
 | ID | Criteria | Verification |
 |----|----------|--------------|
 | FR-150-AC-1 | A fixture API returns exactly the profile rules for both namespaces. Kubeconfig issuance then publishes the file. Both reviews carry only the candidate bearer. | Test |
-| FR-150-AC-2 | Removing any one profile rule, or replacing an exact name with `identity-*`, reports an incompatible chart. A new destination stays absent and an existing file is unchanged, even with force. | Test |
+| FR-150-AC-2 | Removing any one profile rule, or replacing an exact name with a pattern, reports an incompatible chart. A new destination stays absent and an existing file is unchanged, even with force. | Test |
 | FR-150-AC-3 | Adding `pods/exec`, `pods/portforward`, a Secret read, an unnamed `services/proxy` rule or a `*` verb, group or resource reports an over-broad principal and publishes nothing. | Test |
 | FR-150-AC-4 | A denied, malformed or incomplete rules review in either namespace publishes nothing. | Test |
 | FR-150-AC-5 | A cluster administrator that selects a routine route is refused with zero TokenRequests, exchanges and identity requests. The message names the issuance command. | Test |

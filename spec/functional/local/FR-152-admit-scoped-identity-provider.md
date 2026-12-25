@@ -69,7 +69,7 @@ A provider that reports `ix-operator/1` guarantees all of the following. [IT-005
 |----|----------|--------------|
 | FR-152-AC-1 | Every route in the operations table sends the exact method, path, scope and body fields. Each request carries the scoped token in the operator header only. | Test |
 | FR-152-AC-2 | A missing grant endpoint, an unknown contract, or a mismatched subject, tenant or scope set refuses with zero account or membership requests. An inactive tenant does the same. | Test |
-| FR-152-AC-3 | A fixture with the identity v0.10.2 routes and one with the v0.11.9 routes are each refused as incompatible. Neither receives an account request. | Test |
+| FR-152-AC-3 | A fixture without the grant endpoint and one that reports another contract version are each refused as incompatible. Neither receives an account request. | Test |
 | FR-152-AC-4 | A closed registration policy, a disabled reset policy or an unsupported expiry in the grant reply refuses the matching route before its mutation. A provider refusal at commit after a policy change is reported as that policy refusal. | Test |
 | FR-152-AC-5 | An email, username, invitation token or password sentinel appears zero times in recorded request URIs. | Test |
 | FR-152-AC-6 | An acceptance reply that contains session tokens yields the user and tenant only. The session tokens appear in no output or store. | Test |

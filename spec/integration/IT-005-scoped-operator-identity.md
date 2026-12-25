@@ -59,7 +59,7 @@ The elevated kind context, an issued operator kubeconfig, the UUIDs of tenants A
     - IT-005-SC-10: No request reaches an operator handler.
 11. Mint an extra operator token through TokenRequest. Replace the operator ServiceAccount and token Secret under the elevated context as [FR-045](../functional/local/FR-045-auth-kubeconfig-rotate.md) specifies. Retry the old kubeconfig, the extra token and a new kubeconfig.
     - IT-005-SC-11: The old kubeconfig and the extra token fail authentication. The new kubeconfig completes one tenant A lookup.
-12. Install a chart with identity v0.11.9 on a second cluster and select a routine route.
+12. Install a chart that does not report `ix-operator/1` on a second cluster and select a routine route.
     - IT-005-SC-12: The host reports an incompatible provider and makes no account request.
 
 ## Expected Results
