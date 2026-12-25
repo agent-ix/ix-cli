@@ -17,7 +17,7 @@ install contracts.
 ## Behavior
 
 `agent-ix/starter` is an ordinary bundle module in the official catalog. Its
-manifest names the `ix-flow`, `quire` and `quoin` modules at exact versions that
+manifest names the `flow`, `quire` and `quoin` modules at exact versions that
 were tested together. The host has no starter-specific code path. The standard
 download carries the bundle and module archives so setup works offline; the
 small download carries `ix` alone and `ix install agent-ix/starter` completes it.
