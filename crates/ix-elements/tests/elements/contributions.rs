@@ -116,7 +116,7 @@ impl AuthorityRead for TrustRead {
 struct Modules {
     fixture: Fixture,
     trust: Trust,
-    artifacts: LocalArtifacts,
+    artifacts: LocalArtifacts<'static>,
     reservations: BTreeSet<ix_marketplace::ContributionName>,
 }
 

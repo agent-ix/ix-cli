@@ -50,10 +50,7 @@ fn the_module_repository_builds_and_passes_admission() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    assert_eq!(
-        fixture.repositories.git(&path, &["status", "--short"]),
-        "?? Cargo.lock"
-    );
+    assert_eq!(fixture.repositories.git(&path, &["status", "--short"]), "");
 
     let artifact = path.join("module");
     let id = ModuleId::try_new("fixture-org", "sample-tool").unwrap();
@@ -100,7 +97,7 @@ fn invalid_and_reserved_module_names_are_refused() {
 }
 
 #[test]
-#[trace("FR-148-AC-3", "FR-148-AC-4", "FR-013-AC-1", "FR-013-AC-2")]
+#[trace("FR-148-AC-3", "FR-148-AC-4", "FR-013-AC-2", "FR-013-AC-3")]
 fn a_new_element_is_a_usable_template() {
     let fixture = Fixture::new();
     let element: ElementType = "api-cookiecutter".parse().unwrap();

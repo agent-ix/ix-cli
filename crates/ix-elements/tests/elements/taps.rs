@@ -12,7 +12,7 @@ const FILE: &str = "elements-taps.yaml";
 const VENDOR: &str = "github.com/vendor";
 
 #[test]
-#[trace("FR-144-AC-1", "FR-012-AC-2")]
+#[trace("FR-144-AC-1", "FR-012-AC-7")]
 fn npm_files_and_missing_files_yield_the_root_and_ordered_taps() {
     let root = tempfile::tempdir().unwrap();
     let store = TapStore::new(&root.path().join("absent"));
@@ -43,7 +43,7 @@ fn npm_files_and_missing_files_yield_the_root_and_ordered_taps() {
 }
 
 #[test]
-#[trace("FR-144-AC-2", "FR-012-AC-1", "FR-012-AC-3")]
+#[trace("FR-144-AC-2", "FR-012-AC-1", "FR-012-AC-2")]
 fn additions_keep_the_npm_document_and_repeats_change_nothing() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("ix");
@@ -67,7 +67,7 @@ fn additions_keep_the_npm_document_and_repeats_change_nothing() {
 }
 
 #[test]
-#[trace("FR-144-AC-3", "FR-012-AC-5", "FR-012-AC-7")]
+#[trace("FR-144-AC-3", "FR-012-AC-3", "FR-012-AC-5")]
 fn malformed_taps_and_root_removal_are_refused() {
     for text in [
         "",

@@ -29,7 +29,7 @@ fn run(
 }
 
 #[test]
-#[trace("FR-147-AC-1", "FR-147-AC-5", "FR-011-AC-1", "FR-011-AC-5")]
+#[trace("FR-147-AC-1", "FR-147-AC-5", "FR-011-AC-3", "FR-011-AC-7")]
 fn a_project_is_published_alone_with_its_modes() {
     let fixture = fixture();
     #[cfg(unix)]
@@ -57,7 +57,7 @@ fn a_project_is_published_alone_with_its_modes() {
 }
 
 #[test]
-#[trace("FR-147-AC-2", "FR-011-AC-8")]
+#[trace("FR-147-AC-2")]
 fn unusable_names_are_refused() {
     for name in ["", " ", "--", "a/b", "a\\b", "..", "a..b", "a\nb", "é"] {
         let error = name.parse::<ProjectName>().unwrap_err();
@@ -119,7 +119,7 @@ fn occupied_destinations_are_never_replaced() {
 }
 
 #[test]
-#[trace("FR-147-AC-4", "FR-011-AC-6")]
+#[trace("FR-147-AC-4")]
 fn failed_or_ambiguous_output_leaves_no_project() {
     let fixture = fixture();
     let failing = fixture
@@ -139,9 +139,9 @@ fn failed_or_ambiguous_output_leaves_no_project() {
 #[test]
 #[trace(
     "FR-147-AC-5",
-    "FR-011-AC-2",
-    "FR-011-AC-3",
     "FR-011-AC-4",
+    "FR-011-AC-5",
+    "FR-011-AC-6",
     "FR-056-AC-1"
 )]
 fn repository_steps_follow_the_switches() {

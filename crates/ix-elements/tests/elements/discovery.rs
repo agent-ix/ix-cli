@@ -73,7 +73,7 @@ fn seed(cache: &Path, record: &Value) {
 }
 
 #[test]
-#[trace("FR-145-AC-2", "FR-010-AC-1", "FR-010-AC-3")]
+#[trace("FR-145-AC-2", "FR-010-AC-3")]
 fn npm_records_are_shared_until_they_expire() {
     let root = tempfile::tempdir().unwrap();
     let cache = ElementCache::new(root.path());
@@ -162,7 +162,7 @@ fn records_for_other_sources_are_not_used() {
 }
 
 #[test]
-#[trace("FR-145-AC-1", "FR-146-AC-2")]
+#[trace("FR-145-AC-1", "FR-146-AC-2", "FR-011-AC-1")]
 fn taps_supply_types_in_order_and_an_unread_tap_stops_the_selection() {
     let root = tempfile::tempdir().unwrap();
     let cache = ElementCache::new(root.path());

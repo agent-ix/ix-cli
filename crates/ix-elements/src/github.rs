@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-145-AC-1", "FR-010-AC-1")]
+    #[trace("FR-145-AC-1")]
     fn every_page_is_read_with_the_first_nonempty_token() {
         let (github, server) = serve(vec![
             ("200 OK", page(101, 0..100)),

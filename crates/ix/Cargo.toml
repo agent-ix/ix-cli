@@ -37,5 +37,9 @@ tempfile = "3.27.0"
 nix = { version = "0.31", default-features = false, features = ["poll", "process", "signal", "term"] }
 signal-hook = { version = "0.3.18", default-features = false }
 
+[[example]]
+name = "host-element-tools"
+path = "../ix-elements/tests/support/tools.rs"
+
 [lints]
 workspace = true
