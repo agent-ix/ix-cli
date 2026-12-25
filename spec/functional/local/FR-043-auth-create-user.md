@@ -51,14 +51,17 @@ is never visible on stdout/stderr unless the operator opts in.
    --password-stdin` piping the password via stdin.
 5. Print `{user_id, tenant_id, vault_entry: <name|null>}`.
 
-If step 3 fails after step 2 succeeds, the command emits a recovery hint
-to stderr referencing the invite token and the `uninvite` command, then
-re-raises.
+If step 3 fails after step 2 succeeds, Rust reports the pending account
+and its authorized recovery operations on stderr. The observed npm hint
+included the invite token. Rust's recovery and redaction requirements are
+[FR-099](./FR-099-claim-or-create-local-users.md) and
+[FR-104](./FR-104-protect-local-identity-secret-io.md).
 
 ## Constraints
 
-- **FR-043-CON-1**: All identity calls go via `kubectlRaw`. The
-  agent-browser shell-out runs locally.
+- **FR-043-CON-1**: Rust identity calls use the admitted private provider
+  bound to the selected tenant. The npm baseline used `kubectlRaw`.
+  The agent-browser invocation runs locally.
 - **FR-043-CON-2**: Password material flows through process memory and
   stdin pipes only. It SHALL NOT appear in argv, stdout, stderr, log
   files, telemetry, or audit records.
@@ -73,14 +76,14 @@ re-raises.
 | FR-043-AC-2 | Happy path with vault: `saveToVault` is called with `{vaultName, email, password}` derived from the email local-part. | Unit test |
 | FR-043-AC-3 | When `agent-browser` is not on PATH, the command exits 0 and emits a stderr note. | Unit test |
 | FR-043-AC-4 | When the invite step fails (e.g. 409), accept-invite is NOT called. | Unit test |
-| FR-043-AC-5 | When accept-invite fails after invite succeeded, the command emits a recovery hint mentioning the invite token and `uninvite`, and re-raises. | Unit test |
+| FR-043-AC-5 | When accept-invite fails after invite succeeded, Rust returns nonzero and reports the pending account and authorized recovery routes. An invite token sentinel appears zero times in failure output, argv or logs. The npm replay documents the earlier disclosure. | Unit test |
 | FR-043-AC-6 | The generated password never appears in argv, stdout, stderr, or ListingMock notes after a successful run. | Unit test |
 | FR-043-AC-7 | `--no-save-vault` skips the vault save even when agent-browser is on PATH. | Unit test |
 | FR-043-AC-8 | The `--tenant` flag is required; missing it is a hard CLI error. | oclif config |
 
 ## Dependencies
 
-- Upstream: identity/FR-018 (invite), identity/[FR-032](./FR-032-ghcr-creds-autoprovision.md) (accept-invite),
+- Upstream: identity/FR-018 (invite), identity/[FR-032](ix://agent-ix/identity/FR-032) (accept-invite),
   agent-browser CLI.
 - Downstream: `apps/ix/src/commands/local/auth/create-user.ts`,
   `packages/local/src/commands/auth-create-user.tsx`,

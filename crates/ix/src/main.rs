@@ -13,6 +13,7 @@ mod dispatch;
 mod doctor;
 mod elements;
 mod help;
+mod identity;
 mod lifecycle;
 mod marketplace;
 #[cfg(all(test, unix))]

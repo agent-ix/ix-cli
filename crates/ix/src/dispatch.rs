@@ -100,6 +100,8 @@ impl Providers for BaseDistribution {
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
             ["local", "init"] => cluster::init(args),
+            ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
+            ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
             ["local", "status"] | ["local", "cluster", "status"] => {
                 cluster::run(ClusterRoute::Status, args, output)
             }

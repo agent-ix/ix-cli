@@ -25,8 +25,10 @@ two-step dance previously documented as a curl snippet:
 2. `POST /users/me/password/rotate` on identity (Bearer rotate token) →
    sets new password, clears must_rotate.
 
-Both calls go through `kubectlRaw` against the appropriate in-cluster
-deployment; no public ingress.
+The npm implementation used `kubectlRaw` against the in-cluster
+deployments. Rust binds both calls to the respective private service
+proved by [FR-095](./FR-095-bind-local-identity-authority.md), with the
+distinct user authority defined in [FR-100](./FR-100-reset-and-rotate-local-user-passwords.md).
 
 ## Synopsis
 
@@ -49,12 +51,13 @@ ix local auth rotate-password <email> --current-password-stdin (--new-password-s
 |---|---|
 | `/token` 401 | "auth-service rejected the current password (HTTP 401)." |
 | `/token` 200 but no `rotate_token` | "User is not in must_rotate state; use `ix local auth reset-user` first." |
-| rotate 400 `password_policy` | Echo `detail` from identity. |
-| rotate transport failure | Surface kubectl exec error verbatim. |
+| rotate 400 `password_policy` | Rust reports password-policy rejection using the known code. The npm runner echoed identity's `detail`. |
+| rotate transport failure | Rust reports the failed stage and typed transport outcome. The npm runner surfaced the exec error. |
 
 ## Constraints
 
-- **FR-041-CON-1**: Both calls go via `kubectlRaw`. No public ingress.
+- **FR-041-CON-1**: Rust uses only the admitted private transports. The
+  npm baseline used `kubectlRaw`. Neither distribution uses public ingress.
 - **FR-041-CON-2**: Neither the current nor the new password appears in
   argv, stdout, stderr, logs, audit, or telemetry. `--show-generated`
   emits the new password to stderr exactly once.
@@ -66,7 +69,7 @@ ix local auth rotate-password <email> --current-password-stdin (--new-password-s
 | FR-041-AC-1 | Happy path: `/token` returns `rotate_token`, `/users/me/password/rotate` returns 204; command exits 0. | Unit test |
 | FR-041-AC-2 | `/token` 401 surfaces the documented message and exits non-zero. | Unit test |
 | FR-041-AC-3 | `/token` 200 without `rotate_token` suggests `ix local auth reset-user`. | Unit test |
-| FR-041-AC-4 | `/users/me/password/rotate` 400 `password_policy` echoes the detail. | Unit test |
+| FR-041-AC-4 | A `password_policy` error produces a fixed password-policy diagnostic in Rust and preserves the observed detail in the npm replay. | Unit test |
 | FR-041-AC-5 | Neither password sentinel ever appears in argv/stdout/stderr/notes after a successful run. | Unit test |
 
 ## Dependencies
