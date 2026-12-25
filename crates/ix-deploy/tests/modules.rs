@@ -91,36 +91,35 @@ impl Modules {
         )?;
         test(&installer, &authority)
     }
+}
 
-    /// Trust and activate the first package and its dependencies.
-    fn install(
-        &self,
-        installer: &Installer<'_, CanonicalAdmission>,
-        authority: &AuthorityStore,
-        packages: &[&Published],
-        activate: bool,
-    ) -> Test {
-        let nodes: Vec<_> = packages.iter().map(|package| &package.node).collect();
-        let root = nodes
-            .first()
-            .and_then(|node| node.pointer("/artifact/module"));
-        let plan = installer.scope_plan()?;
-        let document = json!({
-            "schema_version": 1, "scope": plan.scope(), "platform": format!("{OS}/{ARCH}"),
-            "roots": [root], "artifacts": nodes,
-        });
-        let lock = ResolutionLock::decode(document.to_string().as_bytes(), plan.scope())?;
-        let plan = installer.plan(lock, activate, None)?;
-        authority.trust(&plan.requests().collect::<Vec<_>>())?;
-        installer.install(
-            &plan,
-            &plan.authorize(|_| true)?,
-            None,
-            ArtifactAccess::Offline,
-            &Uninterrupted,
-        )?;
-        Ok(())
-    }
+/// Trust and retain the first package and its dependencies.
+fn install(
+    installer: &Installer<'_, CanonicalAdmission>,
+    authority: &AuthorityStore,
+    packages: &[&Published],
+    activate: bool,
+) -> Test {
+    let nodes: Vec<_> = packages.iter().map(|package| &package.node).collect();
+    let root = nodes
+        .first()
+        .and_then(|node| node.pointer("/artifact/module"));
+    let plan = installer.scope_plan()?;
+    let document = json!({
+        "schema_version": 1, "scope": plan.scope(), "platform": format!("{OS}/{ARCH}"),
+        "roots": [root], "artifacts": nodes,
+    });
+    let lock = ResolutionLock::decode(document.to_string().as_bytes(), plan.scope())?;
+    let plan = installer.plan(lock, activate, None)?;
+    authority.trust(&plan.requests().collect::<Vec<_>>())?;
+    installer.install(
+        &plan,
+        &plan.authorize(|_| true)?,
+        None,
+        ArtifactAccess::Offline,
+        &Uninterrupted,
+    )?;
+    Ok(())
 }
 
 fn select(
@@ -183,9 +182,9 @@ fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
     let services = publish_services(directory, "1.0.0")?;
     let stack = publish_stack(directory, "1.0.0", API_DEFAULTS)?;
     modules.with(&modules.scope()?, |installer, authority| {
-        modules.install(installer, authority, &[&stack, &services], true)?;
+        install(installer, authority, &[&stack, &services], true)?;
         // Another retained version of the member's module is never selected.
-        modules.install(installer, authority, &[&newer], false)?;
+        install(installer, authority, &[&newer], false)?;
 
         let profile = plan(
             installer,
@@ -257,7 +256,7 @@ fn a_plan_is_authorized_only_by_the_current_receipts_that_produced_it() -> Test 
             let servers = select(installer, ContributionKind::Bundle, "full")?;
             Ok((plan(installer, &servers)?, servers))
         };
-        modules.install(installer, authority, &[&stack, &services], true)?;
+        install(installer, authority, &[&stack, &services], true)?;
         let (current, servers) = planned()?;
         let bindings = current
             .releases()
@@ -289,7 +288,7 @@ fn a_plan_is_authorized_only_by_the_current_receipts_that_produced_it() -> Test 
             Ok(())
         })?;
 
-        modules.install(installer, authority, &[&upgrade, &services], true)?;
+        install(installer, authority, &[&upgrade, &services], true)?;
         assert_eq!(
             lifecycle(current.authorize(installer)),
             Some(LifecycleCode::ActivationStale)
