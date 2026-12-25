@@ -379,8 +379,9 @@ fn a_module_chart_gets_no_deployment_credential() -> Test {
 
     site.0.reply(
         "helm-template-store",
-        "---\n# Source: store/templates/object.yaml\napiVersion: v1\nkind: ServiceAccount\n\
-         metadata:\n  name: store\nimagePullSecrets:\n  - name: ghcr-creds\n",
+        "---\n# Source: store/templates/object.yaml\napiVersion: apps/v1\nkind: Deployment\n\
+         metadata:\n  name: store\nspec:\n  template:\n    spec:\n      volumes:\n\
+         \x20       - secret: {secretName: ghcr-creds}\n",
     )?;
     let development = format!("{STACK}:development");
     let output = site.up(&["--profile", &development, "--plan"])?;

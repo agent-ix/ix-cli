@@ -129,7 +129,7 @@ impl PendingImage {
         release: &mut DesiredRelease,
         rendered: &RenderScope,
     ) -> Result<(), DeployError> {
-        if release.authority.is_some() && rendered.registry_pull() {
+        if release.authority.is_some() && rendered.registry_named() {
             return Err(ungranted(&release.key));
         }
         let children = rendered.children();

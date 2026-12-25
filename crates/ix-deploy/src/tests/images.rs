@@ -661,6 +661,102 @@ fn values_expand_aliases_only_within_the_limit() {
     }
 }
 
+/// One rendered object for each way in which a chart can name the managed registry Secret.
+fn registry_references() -> Vec<(&'static str, String)> {
+    let workload = |pod: &str| {
+        object(
+            "server",
+            "apps/v1",
+            "Deployment",
+            "server",
+            &format!("spec:\n  template:\n    spec: {pod}\n"),
+        )
+    };
+    let container = |fields: &str| {
+        workload(&format!(
+            "{{containers: [{{name: main, image: docker.io/demo:1, {fields}}}]}}"
+        ))
+    };
+    vec![
+        (
+            "service account",
+            object(
+                "server",
+                "v1",
+                "ServiceAccount",
+                "server",
+                "imagePullSecrets: [{name: ghcr-creds}]\n",
+            ),
+        ),
+        (
+            "pull from GHCR",
+            workload(
+                "{imagePullSecrets: [{name: ghcr-creds}], containers: [{image: ghcr.io/demo:1}]}",
+            ),
+        ),
+        (
+            "pull from another registry",
+            workload(
+                "{imagePullSecrets: [{name: ghcr-creds}], containers: [{image: docker.io/demo:1}]}",
+            ),
+        ),
+        (
+            "volume",
+            workload("{volumes: [{name: login, secret: {secretName: ghcr-creds}}]}"),
+        ),
+        (
+            "projected volume",
+            workload(
+                "{volumes: [{name: login, projected: {sources: [{secret: {name: ghcr-creds}}]}}]}",
+            ),
+        ),
+        (
+            "secretKeyRef",
+            container(
+                "env: [{name: LOGIN, valueFrom: {secretKeyRef: {name: ghcr-creds, key: .dockerconfigjson}}}]",
+            ),
+        ),
+        (
+            "envFrom",
+            container("envFrom: [{secretRef: {name: ghcr-creds}}]"),
+        ),
+        (
+            "scheduled job",
+            object(
+                "server",
+                "batch/v1",
+                "CronJob",
+                "server",
+                "spec: {jobTemplate: {spec: {template: {spec: {volumes: [{name: login, secret: {secretName: ghcr-creds}}]}}}}}\n",
+            ),
+        ),
+        (
+            "ingress",
+            object(
+                "server",
+                "networking.k8s.io/v1",
+                "Ingress",
+                "server",
+                "spec: {tls: [{secretName: ghcr-creds}]}\n",
+            ),
+        ),
+        (
+            "object name",
+            object("server", "v1", "Secret", "ghcr-creds", ""),
+        ),
+        (
+            "inactive hook Pod",
+            object(
+                "server",
+                "v1",
+                "Pod",
+                "server",
+                "  annotations: {helm.sh/hook: test}\nspec: {volumes: [{name: login, secret: {secretName: ghcr-creds}}]}\n",
+            ),
+        ),
+    ]
+}
+
 #[test]
 #[trace("FR-171-AC-7", "FR-171-AC-3")]
 fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> Test {
@@ -745,17 +841,15 @@ fn a_marketplace_chart_declares_no_credential_and_expands_within_the_limit() -> 
         assert_eq!(code(attempt(files)?), Some(DeployErrorCode::Invalid));
     }
 
-    let render = object(
-        "server",
-        "v1",
-        "ServiceAccount",
-        "server",
-        "imagePullSecrets:\n  - name: ghcr-creds\n",
-    );
-    let refused = bind(attempt(&[chart])??, &render)
-        .err()
-        .and_then(|error| error.downcast::<DeployError>().ok())
-        .map(|error| error.code());
-    assert_eq!(refused, Some(DeployErrorCode::Unavailable));
+    for (form, render) in registry_references() {
+        let refused = bind(attempt(&[chart])??, &render)
+            .err()
+            .and_then(|error| error.downcast::<DeployError>().ok())
+            .map(|error| error.code());
+        assert_eq!(refused, Some(DeployErrorCode::Unavailable), "{form}");
+        // The same reference to a Secret of the chart's own needs no grant.
+        let own = render.replace("ghcr-creds", "server-login");
+        assert!(bind(attempt(&[chart])??, &own).is_ok(), "{form}");
+    }
     Ok(())
 }
