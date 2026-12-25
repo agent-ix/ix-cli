@@ -18,7 +18,7 @@ relationships:
 
 This description covers every stateful lifecycle of the Rust `ix` application. It defines states, transitions, guards, recovery, events, shared types, effect traits and error codes. [ADR-004](../architecture/ADR-004-explicit-lifecycles.md) gives the rules. [AD-001](./AD-001-ix-application.md) keeps crate ownership, trust and distribution.
 
-The target is stated in the present tense. [The gap list](#gap-list) states where the code at `d417639` differs. Existing functional requirements keep their authority. A new or changed rule has its own requirement, listed under [requirements](#requirements).
+The target is stated in the present tense. [The gap list](#gap-list) states where the code at `d417639` differs. Existing functional requirements keep their authority. FR-062, FR-065, FR-071, FR-141, FR-142 and FR-163 are amended in this change to agree with it. A new or changed rule has its own requirement, listed under [requirements](#requirements).
 
 Module, cluster, release, identity, tunnel, secret store and self-update are lifecycles. Configuration edits, catalog reads, element scaffolding and authoring are single transactions. They have results and error codes, but no retained state between invocations.
 
@@ -83,7 +83,9 @@ Absent -> Creating -> Ready <-> Degraded
              |          v          v
              |        Halting -> Halted -> Starting -> Ready
              |
-Absent <- Deleting <- any observed state
+Absent <- Deleting <- any observed state that exists
+
+Unknown -> the state that the next complete observation proves
 ```
 
 | State | Evidence |
@@ -91,25 +93,30 @@ Absent <- Deleting <- any observed state
 | `Absent` | kind answered and does not list the target. |
 | `Creating` | This process runs `init` and holds the cluster lease. |
 | `Ready` | Every member runs, the API is ready, every node is `Ready` and no pod is unhealthy. |
-| `Degraded` | The cluster exists and at least one observed part is not ready. The reasons are listed. |
+| `Degraded` | The cluster exists and at least one observed part is not ready. The reasons are listed. An API that misses the bounded wait of `init` or `start` gives `api_not_ready`. |
 | `Halting` | This process stops member nodes under the lease. |
 | `Halted` | Every member exists and none runs. |
 | `Starting` | This process starts member nodes under the lease, or waits for the API. |
 | `Deleting` | This process deletes the target under the lease. |
-| `Unknown` | An observation failed, was denied or contradicts the bound identity. The code is kept. |
+| `Unknown(reason)` | `membership_unreadable`: the daemon, kind or member evidence failed or contradicts the bound identity. `api_unreadable`: the members are proven, and a Kubernetes read failed or was denied. The code is kept. |
 
 `Creating`, `Halting`, `Starting` and `Deleting` belong to the process that holds the lease. Another process reports the last observable state with the holder `Held`. It does not guess the operation. The holder is `Idle`, `Held` or `Unknown`.
 
+Every status command has one exit rule. It exits 1 only when a read failed. `Absent`, `Halted` and `Degraded` are complete answers and exit 0.
+
 | From | To | Trigger and guard | Failure and recovery |
 |---|---|---|---|
-| `Absent`, `Degraded`, `Ready` | `Creating` | `init`. Preflight of tools, manifests, credentials and deadlines, then the lease. | The first failed stage ends the run. Later stages are `Skipped`. A new `init` observes and resumes. |
+| `Absent`, `Halted`, `Degraded`, `Ready` | `Creating` | `init`. It resumes stopped members in place and never recreates an existing cluster. Preflight of tools, manifests, credentials and deadlines, then the lease. | The first failed stage ends the run. Later stages are `Skipped`. A new `init` observes and resumes. |
 | `Creating` | `Ready` | All selected bootstrap phases completed. | `Degraded` when the cluster exists, otherwise `Absent`. Completed effects stay. |
 | `Ready`, `Degraded` | `Halting` | `stop`. The member set is unchanged. | Each node reports its own outcome. A mixed result is `Degraded`. |
 | `Halting` | `Halted` | Every member was observed stopped. | `Degraded` or `Unknown`. Run `stop` again. |
 | `Halted`, `Degraded` | `Starting` | `start`. The member set is unchanged. | Each node reports its own outcome. |
 | `Starting` | `Ready` | Members run and the API answers before its deadline. | `Degraded` with `api_not_ready`. A tunnel failure adds a warning and does not change the state. |
-| any except `Absent` | `Deleting` | `down`. Two confirmations or `--yes`, the same members as displayed. | `Unknown` until observed again. |
+| any observed state except `Absent` | `Deleting` | `down`. Two confirmations or `--yes`, the same members as displayed. | `Unknown` until observed again. |
 | `Deleting` | `Absent` | kind no longer lists the target. | `Degraded` with `cluster_failed`. |
+| `Unknown` | the proven state | The next invocation observes the cluster again. No effect is needed. | `Unknown`. |
+
+`Unknown(membership_unreadable)` refuses `init`, `start`, `stop` and `down`. `Unknown(api_unreadable)` refuses every operation that needs the Kubernetes API. `init`, `start`, `stop` and `down` rest on proven members, so they stay available and can repair the cluster.
 
 The bootstrap phases are the thirteen values of `Phase` in `ix-cluster`. Each has the result `Running`, `Completed`, `Failed`, `Skipped` or `Interrupted`.
 
@@ -130,20 +137,22 @@ Absent -> Creating -> Ready <-> Degraded
 | `Absent` | A complete revision list has no revision of this release. |
 | `Creating` | This process dispatched a Helm install. |
 | `Updating` | This process dispatched a Helm upgrade or a workload repair. |
-| `Ready` | The deployed revision records the intent, and all rendered workloads and credentials match. |
-| `Degraded(reason)` | The release exists. The reason is `helm_failed`, `workload_failed`, `workload_pending` or `intent_differs`. |
+| `Ready` | All workloads of the deployed release are ready. When the operation selected an intent, the revision records that intent and the credentials match. |
+| `Degraded(reason)` | The release exists. The reason is `helm_failed`, `workload_failed`, `workload_pending`, `scaled_to_zero` or `intent_differs`. A deployed revision of the selected chart without a recorded intent has `intent_differs`. |
 | `Halting` | This process uninstalls the release. |
 | `Halted` | This process removed the release and observed that no revision remains. A later read reports `Absent`, because claims name no release. |
-| `Unknown(reason)` | The reason is `unreadable`, `foreign_owner`, `operation_pending` or `intent_unrecorded`. |
+| `Unknown(reason)` | The reason is `unreadable`, `foreign_owner` or `operation_pending`. |
 
 | From | To | Trigger and guard | Failure and recovery |
 |---|---|---|---|
 | `Absent`, `Halted` | `Creating` | Apply. Valid whole plan, all credentials available, guard held, state observed again. | Settled by a new observation, never by the Helm exit alone. |
-| `Ready`, `Degraded` | `Updating` | Apply with another intent, a changed image or a pending workload. | As above. A verified workload restart is not repeated. |
+| `Ready`, `Degraded` | `Updating` | Apply with another or an unrecorded intent, a changed image or a pending workload. An unrecorded intent is upgraded once, as [FR-110](../functional/local/FR-110-reconcile-deployment-retries.md) requires. | As above. A verified workload restart is not repeated. |
 | `Creating`, `Updating` | `Ready` | The new revision records the intent and all workloads are ready. | `Degraded`, or `Unknown` after an interruption. Apply again. |
 | `Ready`, `Degraded` | `Halting` | Halt. The recorded chart and owner match the selection. | The row is `Failed` with a code. Other rows continue. |
 | `Halting` | `Halted` | No revision remains and owned objects are gone. | `Degraded` or `Unknown`. Halt again. |
 | `Unknown(operation_pending)` | `Halting` | An explicit halt of the release that an interrupted Helm command left behind. | Unchanged, with a code. |
+
+A status read selects no intent and reads no Secret. It classifies from workloads only and never reports `intent_differs`, `helm_failed` or `operation_pending`.
 
 `Unknown` permits no apply. `Change::Indeterminate` keeps this rule for the plan. Only the halt of a pending revision leaves `Unknown` through an effect.
 
@@ -154,32 +163,36 @@ A deployment operation also reports one `Outcome` for each release. An outcome d
 `ix-identity`, a new library crate, owns this lifecycle. The subject is the administrator of the identity release on one cluster. The identity service is the authority for the account. Kubernetes is the authority for the published Secret.
 
 ```text
-Unavailable -> Unseeded -> Seeding -> Published -> Operational
-                              |            ^
-                              v            |
-                          Unresolved -> Recovering
+Unavailable -> Unproven -> Seeding -> Published -> Operational
+                              |  ^        ^
+                              v  |        |
+                      Unresolved -> Recovering
 ```
 
 | State | Evidence |
 |---|---|
 | `Unavailable` | The identity release is not `Ready`, or its profile is not admitted. |
-| `Unseeded` | The identity service answered that no administrator exists. |
-| `Seeding` | This process ran the one irreversible seed command and has no confirmed publication. |
+| `Unproven` | The release is ready, and this process has no answer about an administrator. |
+| `Seeding` | This process sent the seed command and has no confirmed publication. |
 | `Published(generation)` | The credential Secret of this generation was confirmed. |
 | `Operational(generation)` | The administrator changed the bootstrap credential. The Secret has no use. |
-| `Unresolved` | An administrator exists and no evidence binds it to a published generation. |
-| `Recovering` | This process ran the explicit recovery command. |
+| `Unresolved` | An administrator exists or may exist, and no evidence binds it to a published generation. |
+| `Recovering` | This process sent the explicit recovery command. |
+
+The seed command is conditional. It creates an administrator only when none exists, and otherwise answers `admin_exists` without a change. Its reply is therefore the first evidence, and no separate query for absence is needed.
 
 | From | To | Trigger and guard | Failure and recovery |
 |---|---|---|---|
-| `Unavailable` | `Unseeded` | The release is ready and the elevated principal passed preflight. | Unchanged, with the refusal code. |
-| `Unseeded` | `Seeding` | Explicit identity bootstrap, cluster lease held, all rights checked before the seed command. | A refused command stays `Unseeded`. A lost reply is `Unresolved`. |
-| `Seeding` | `Published` | The Secret write was confirmed. | `Unresolved`. The credential is not shown and not retried. |
+| `Unavailable` | `Unproven` | The release is ready and the elevated principal passed preflight. | Unchanged, with the refusal code. |
+| `Unproven` | `Seeding` | Explicit identity bootstrap, cluster lease held, all rights checked before the seed command. | A command that was refused before execution stays `Unproven`. A lost reply is `Unresolved`. |
+| `Seeding` | `Published` | The command returned a credential, and the Secret write was confirmed. | `Unresolved`. The credential is not shown. |
+| `Seeding` | `Published`, `Operational` | The command answered `admin_exists`, and the provider binds the administrator to a generation. | `Unresolved` with `generation_unreported`. |
 | `Published` | `Operational` | The provider reports the generation as consumed. | Unchanged. |
-| `Unresolved`, `Published`, `Operational` | `Recovering` | `reset-admin`, elevated context, cluster lease. | `Unresolved` when the reply or the publication is lost. |
-| `Recovering` | `Published` | The new Secret was confirmed. | `Unresolved`. |
+| `Unproven`, `Unresolved`, `Published`, `Operational` | `Recovering` | `reset-admin`, elevated context, cluster lease. | `Unresolved` when the reply is lost. A missing or non-administrator named target changes nothing. |
+| `Recovering` | `Published` | The command returned a credential, and the new Secret was confirmed. | `Unresolved`. |
+| `Recovering` | `Seeding` | The recovery named no user and the definitive answer is that no administrator exists. The seed command is sent once. | `admin_exists` after this answer is a conflict and gives `Unresolved`. |
 
-A repeated `init` in `Published` or `Operational` succeeds without a change. In `Unresolved` it refuses and names recovery. ix never seeds twice to find out the state.
+One invocation sends the seed command at most once. A repeated `init` in `Published` or `Operational` succeeds without a change. In `Unresolved` it names recovery.
 
 **Settings change.** A mutation has the stages `Admitted`, `SecretWritten`, `ConfigWritten`, `RollingOut` and `Settled`. Each write is bound to the resource version that was read. A lost reply is `Unresolved` and names the stage.
 
@@ -255,18 +268,23 @@ Idle -> Checked -> BackedUp -> Installing -> Verifying -> Updated
                                                           |
                                                           v
                                                     RestoreFailed
+
+Interrupted -> Updated, RolledBack or RestoreFailed
 ```
 
 | From | To | Trigger and guard | Failure and recovery |
 |---|---|---|---|
 | `Idle` | `Checked` | The owner is confirmed and the source head was read. | `Unknown` head, with a reason. An explicit update can proceed and states this. |
 | `Checked` | `BackedUp` | Explicit command, or opt-in with a live head. A private copy and its journal are durable. | `Idle`. The binary is unchanged. |
-| `BackedUp` | `Installing` | Signals deferred, manager started. | `Idle` when the binary is byte-identical. |
-| `Installing` | `Verifying` | The manager succeeded. | `Restoring`. |
+| `BackedUp` | `Installing` | Signals deferred, manager started. | `Idle` with `update_failed`. The journal and copy are removed. |
+| `Installing` | `Verifying` | The manager succeeded. | `Idle` with `update_failed` when the binary is byte-identical. `Restoring` when it changed. |
 | `Verifying` | `Updated` | Receipt, probe and revision agree. The journal and copy are removed. | `Restoring`. |
-| `Restoring` | `RolledBack` | The copy replaced the executable. | `RestoreFailed`. The copy stays and its path is shown. |
+| `Restoring` | `RolledBack` | The copy replaced the executable. The journal is removed. | `RestoreFailed`. The journal and copy stay, and the path is shown. |
+| `Interrupted` | `Updated` | `ix update`. The present executable passes verification. | `Restoring`. |
+| `Interrupted` | `RolledBack` | The present executable is the former one, or the copy replaced it. | `RestoreFailed`. |
+| `RestoreFailed` | `Interrupted` | The updating process ended. | None. |
 
-The journal names the phase, executable, copy and former revision. A later start finds it. `BackedUp` or `Installing` without a live owner is an `Interrupted` update. `ix doctor` and `ix update` report it. `ix update` verifies the present binary, and restores the copy when the check fails.
+The journal names the phase, executable, copy and former revision. A journal whose lock is free is an `Interrupted` update in every phase. `ix doctor` reports it. `ix update` resolves it before it proves the owner, because a rejected replacement can make the owner unconfirmed. An executable that cannot start cannot resolve it. The operator then moves the copy back, as [FR-141](../functional/host/FR-141-restore-previous-binary.md) states.
 
 The owner is `Cargo`, `Pinned` or `Unconfirmed(reason)`. Only `Cargo` can leave `Checked`.
 
@@ -290,7 +308,7 @@ An operation writes its events to one `EventSink`. The event is a closed enum of
 | `UpdateEvent` | `ix` | `Phase(Transition)`, `Owner`, `Finished` |
 | `AppEvent` | `ix` | One variant for each event type above |
 
-`AppEvent` is the only input of the console, the JSON encoder and the telemetry projection. Its JSON form has the members `schema`, `operation`, `event` and `at`. `Finished` carries the shared report type, so a final JSON result is one event and never a second projection. `OperationEvent` in `ix-telemetry` stays the allowlisted projection of `Finished` under [FR-088](../functional/host/FR-088-allowlisted-operation-events.md).
+`AppEvent` is the only input of the console, the JSON encoder and the telemetry projection. It has no public encoding, and no command prints the event stream. `Finished` carries the shared report type. `--json` prints that report without an envelope. A status read changes no state and emits only `Finished`. `OperationEvent` in `ix-telemetry` stays the allowlisted projection of `Finished` under [FR-088](../functional/host/FR-088-allowlisted-operation-events.md).
 
 Rules for every event:
 
@@ -309,15 +327,17 @@ Rules for every event:
 | Server chart definition | `DeploymentDefinition` | `ix-marketplace` | deploy |
 | Deployable | `Chart`, `DeployableRole` | `ix-discovery` | deploy, tunnel, host |
 | Cluster identity and context | `ClusterIdentity`, `Context`, `DeploymentGuard` | `ix-cluster` | deploy, tunnel, identity |
-| Cluster status JSON | `ClusterStatus` | `ix-cluster` | host text, `--json`, module operations |
+| Local status JSON | `LocalReport`, which embeds `ClusterStatus` and one `ReleaseState` for each app | `ix-cluster` | host text, `--json` of `status` and `list` |
+| Module status operation | version 1 result of [FR-163](../functional/local/FR-163-provide-local-operations.md), projected from `ClusterStatus` | `ix` | granted modules |
+| Release state | `ReleaseState` and its reasons | declared in `ix-cluster`, classified from revisions in `ix-deploy` | status, apply, halt, progress |
 | Release identity | `ReleaseKey` | `ix-deploy` | tunnel, host |
-| Release status JSON | `ReleaseStatus`, `ApplyReport`, `HaltReport` | `ix-deploy` | host text, `--json`, module operations |
+| Release operation JSON | `ApplyReport`, `HaltReport` | `ix-deploy` | host text, `--json`, module operations |
 | Tunnel status JSON | `TunnelStatus` | `ix-tunnel` | host |
 | Operator identity API | `ix-operator/1` request and reply types | `ix-identity` | host, fixtures of the provider repositories |
 | Module operation requests | `OperationName` and the request and result types | `ix-module` for the envelope, the domain crate for the body | module authors |
 | Transition, sink, clock | `Transition`, `EventSink`, `Clock` | `ix-lifecycle` | every domain crate |
 
-Each JSON contract that leaves the process has a `schema` member and rejects unknown members on read. A decoder of a foreign system, such as Docker, Kubernetes, Helm or Cargo, ignores extra members. It refuses a missing or unknown value in a member that it uses.
+Each JSON contract that leaves the process has a `schema_version` member and rejects unknown members on read. A decoder of a foreign system, such as Docker, Kubernetes, Helm or Cargo, ignores extra members. It refuses a missing or unknown value in a member that it uses.
 
 ### Effect traits
 
@@ -385,10 +405,10 @@ Every code has one of four meanings for the operator: correct the request, satis
 
 | Risk | Owner and checkpoint |
 |---|---|
-| Status becomes unhealthy for clusters that passed before. | The cluster owner changes FR-071 output, its golden files and the documentation in one pull request. |
+| Status becomes degraded for clusters that passed before. The exit code stays 0. | The cluster owner changes FR-071 output, its golden files and the documentation in one pull request. |
 | The new receipt format is unreadable for an older binary. | The marketplace owner tests both directions. The older binary refuses with `state_invalid` and writes nothing. |
 | The identity provider cannot report a credential generation. | The identity provider owner adds it to `ix-operator/1`. Until then a repeated bootstrap stays `Unresolved`. |
-| Events duplicate final reports in JSON output. | The host owner encodes `Finished` only once and keeps one JSON value for commands without streaming. |
+| A later need for a JSON event stream. | The host owner adds a requirement and a published schema before a command prints events. |
 | Moving identity to a crate conflicts with open identity work. | The code lead moves files in a commit without behavior changes, after the open identity branches merge. |
 | Two cluster operations run on hosts that share one remote daemon. | The lease is local to a user. The cluster owner keeps the supported scope at one local daemon. |
 
@@ -398,17 +418,17 @@ The order is the order of work. Paths are relative to `crates/`. Line numbers re
 
 | ID | Gap | Files | Target |
 |---|---|---|---|
-| G-01 | *Defect.* Cluster status hides a `Running` pod that is not ready, such as one that crash-loops. It then prints "All pods healthy." FR-071 kept this filter from npm. | `ix-cluster/src/health.rs:109`, `ix/src/cluster.rs:368`, `ix/src/deployment/operations.rs:281` | FR-209 |
-| G-02 | *Defect.* Tunnel status shows only recorded hosts that are served. An `Active` exposure that is not served has no row, and the summary is successful. | `ix-tunnel/src/status.rs:135`, `ix/src/tunnel.rs:581` | FR-212 |
+| G-01 | *Defect.* Cluster status hides a `Running` pod that is not ready, such as one that crash-loops. It then prints "All pods healthy." FR-071 kept this filter from npm, so this is also a rule change. | `ix-cluster/src/health.rs:109`, `ix/src/cluster.rs:368`, `ix/src/deployment/operations.rs:281` | FR-209 |
+| G-02 | *Defect.* Tunnel status shows only recorded hosts that are served. An `Active` exposure that is not served has no row, and the summary is successful. The summary is also successful while an exposure is pending. | `ix-tunnel/src/status.rs:135`, `ix/src/tunnel.rs:581` | FR-212 |
 | G-03 | *Defect.* A hard kill during self-update leaves a new, unverified binary and an orphan copy. Nothing reports them. | `ix/src/update/install.rs:163`, `ix/src/doctor.rs` | FR-213 |
 | G-04 | Preflight explains an unfinished revision and names the halt. The later observation of the same release drops that reason, because `ReleaseObservation::Unknown` has none. | `ix-deploy/src/live.rs:566`, `ix-deploy/src/plan.rs:274`, `ix-deploy/src/plan.rs:705` | FR-210 |
-| G-05 | *Defect.* An unreadable update cache is shown as no cached check, and a clock before the epoch becomes zero. | `ix/src/update/check.rs:36`, `ix/src/update/check.rs:83`, `ix/src/update.rs:127` | `Unknown` head |
+| G-05 | An explicit offline check shows an unreadable update cache as no cached check, and a clock before the epoch becomes zero. FR-142 allowed the first, so this is a rule change. | `ix/src/update/check.rs:36`, `ix/src/update/check.rs:83`, `ix/src/update.rs:127` | FR-213 |
 | G-06 | No shared `Transition`, `EventSink` or `Clock` exists. | new `ix-lifecycle/`, `Cargo.toml` | FR-207 |
 | G-07 | A module receipt is only present and optionally active. `Installed` and `Superseded` look the same. `ModuleListing` has an optional activation in place of a state. | `ix-marketplace/src/lifecycle/model.rs:416`, `ix-marketplace/src/lifecycle/model.rs:504`, `ix-marketplace/src/lifecycle/store.rs:49`, `ix/src/lifecycle.rs:462` | FR-208 |
 | G-08 | Module publication emits no event. `FailurePoint` names the boundaries, and only fault injection reads them. | `ix-marketplace/src/lifecycle/engine.rs:416`, `ix-marketplace/src/lifecycle/model.rs:456` | FR-207 |
 | G-09 | No cluster state type exists. State is a `running` boolean per member, an optional `api_ready` boolean and an error. A halted cluster ends status in an error. | `ix-cluster/src/cluster.rs:250`, `ix-cluster/src/cluster.rs:339`, `ix-cluster/src/health.rs:16` | FR-209 |
 | G-10 | Cluster power and teardown emit no event. Bootstrap uses a closure over `InitProgress`. | `ix-cluster/src/cluster.rs:856`, `ix-cluster/src/cluster.rs:1011`, `ix-cluster/src/bootstrap.rs:391` | FR-207 |
-| G-11 | Cluster and tunnel status have no JSON output. Module operations define their own `Node`, `Pod`, `Release` and `Deployable` copies. | `ix/src/cluster.rs:321`, `ix/src/deployment/operations.rs:275`, `ix/src/tunnel.rs:535`, `ix/src/routes.rs` | `ClusterStatus`, `ReleaseStatus`, `TunnelStatus` |
+| G-11 | Cluster and tunnel status have no JSON output. Module operations define their own `Node`, `Pod`, `Release` and `Deployable` copies. | `ix/src/cluster.rs:321`, `ix/src/deployment/operations.rs:275`, `ix/src/tunnel.rs:535`, `ix/src/routes.rs` | `LocalReport`, `TunnelStatus`, one version 1 projection |
 | G-12 | No release state type joins the observation, revision and workload enums. The console derives a row state from workloads itself. | `ix-deploy/src/plan.rs:274`, `ix-deploy/src/revision.rs:29`, `ix-deploy/src/live.rs:67`, `ix/src/deployment/progress.rs:69` | FR-210 |
 | G-13 | Reports carry conditions as text: a tunnel warning, a halt cleanup failure, a halt message, a pod phase and an age. | `ix-cluster/src/cluster.rs:345`, `ix-deploy/src/live/halt.rs:54`, `ix-cluster/src/health.rs:24` | typed codes and values |
 | G-14 | Identity logic, its code enum and its provider traits are private to the binary. | `ix/src/identity.rs`, `ix/src/identity/` | new `ix-identity/` |

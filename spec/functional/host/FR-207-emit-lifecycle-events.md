@@ -25,6 +25,8 @@ The host shall wrap domain events in `AppEvent`. The console, the JSON encoder a
 
 An event shall not contain a credential or raw provider output. The host shall bound and sanitize text from a module before it renders that text.
 
+When `--json` is selected, the host shall print the report of `Finished` as one JSON value without an envelope. A status read shall emit only `Finished`. No command prints the event stream.
+
 Events are not a recovery record. A new process shall read the authority of each lifecycle.
 
 ## Acceptance Criteria
@@ -34,8 +36,8 @@ Events are not a recovery record. A new process shall read the authority of each
 | FR-207-AC-1 | Install and activate a module, stop and start a cluster, apply and halt a release, seed identity, expose and unexpose a host. Each emits the exact ordered transitions of AD-004 and one `Finished` event. | Test |
 | FR-207-AC-2 | Fail each operation at each effect. No event claims a state whose evidence is missing. `Finished` carries the partial report and the stable code. | Test |
 | FR-207-AC-3 | Use a sink whose output is closed. The provider requests and the exit code equal those of a working sink. | Test |
-| FR-207-AC-4 | Put canary credentials in every credential source and in provider replies. No encoded event contains a canary. | Test |
-| FR-207-AC-5 | Encode one event of each variant and decode it with the published schema. A document with an unknown member or variant is refused. | Test |
+| FR-207-AC-4 | Put canary credentials in every credential source and in provider replies. No event, rendered text or JSON report contains a canary. | Test |
+| FR-207-AC-5 | With `--json`, stdout holds exactly the report that `Finished` carried, for a successful and a failed operation. A status read emits one `Finished` event and no transition. | Test |
 
 ## Dependencies
 

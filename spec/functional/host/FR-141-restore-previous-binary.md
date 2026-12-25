@@ -20,7 +20,7 @@ When the owner's manager replaces the Rust IX binary, the host shall keep the pr
 - If verification fails, or the manager fails after it changed the installed binary, then the host shall atomically restore the previous binary and return `update_rolled_back` with the kit Internal outcome. The diagnostic names the reason and the Cargo command that reinstalls the previous commit and its receipt.
 - If the restore fails, then the host shall keep the private copy and return `update_restore_failed` with its path.
 - On Unix, a signal that would end the host shall not end it between the start of the private copy and the end of verification or restore. The manager still receives the terminal's signals. An interrupted manager is a failed manager: the binary is unchanged and the host returns `update_failed`, or the binary changed and the host restores it.
-- A signal that no process can handle leaves the private copy, named `.ix-previous-*`, beside the installed binary. The operator can move it over the installed binary.
+- A signal that no process can handle leaves the private copy, named `.ix-previous-*`, beside the installed binary. The operator can move it over the installed binary. If the installed binary can start, then `ix update` resolves the interruption under [FR-213](./FR-213-recover-interrupted-update.md).
 - After a restore, the receipt names the rejected commit. The installation is therefore unconfirmed and receives no further update, automatic or explicit, until the operator reinstalls.
 - When an update is verified, the host shall remove the private copy and report the command that returns to the previous commit. That command records a `rev` pin, which later updates honor.
 

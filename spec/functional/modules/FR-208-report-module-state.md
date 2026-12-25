@@ -39,4 +39,5 @@ The record shall use a new state format version. If a generation has the former 
 
 ## Dependencies
 
+- [FR-062](./FR-062-publish-module-activations.md) owns the transitions.
 - [FR-063](./FR-063-recover-module-publication.md) owns publication and recovery.
