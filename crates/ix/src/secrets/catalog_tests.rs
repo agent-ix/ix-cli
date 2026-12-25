@@ -684,7 +684,7 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
         if mode == "refresh" {
             assert!(stderr.contains("catalog_fetch_failed"), "{stderr}");
         } else {
-            assert!(stderr.contains("could not read HTTPS catalog"), "{stderr}");
+            assert!(stderr.contains("non-success status"), "{stderr}");
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let raw_event = std::fs::read_to_string(&record)?;

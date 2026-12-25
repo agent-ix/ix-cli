@@ -16,6 +16,7 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ix_cluster::{ClusterState, LocalReport, NotReadReason, Observed, ReleaseState};
 use ix_trace_rs::trace;
 use tempfile::TempDir;
 
@@ -181,6 +182,16 @@ impl Lab {
         Ok(String::from_utf8(output.stdout)?)
     }
 
+    /// The machine form of the local status, which every read must have proved.
+    fn report(&self) -> Test<LocalReport> {
+        let report: LocalReport = serde_json::from_str(&self.ix(&["local", "status", "--json"])?)?;
+        if report.complete() {
+            Ok(report)
+        } else {
+            Err(format!("incomplete report: {report:?}").into())
+        }
+    }
+
     /// Observe one cluster without the program under test.
     fn kubectl(&self, cluster: &str, args: &[&str]) -> Test<String> {
         run(Command::new("kubectl")
@@ -328,7 +339,10 @@ impl Drop for Lab {
     "FR-068-AC-1",
     "FR-065-AC-2",
     "FR-069-AC-2",
-    "FR-069-AC-3"
+    "FR-069-AC-3",
+    "FR-190-AC-2",
+    "FR-209-AC-2",
+    "FR-210-AC-6"
 )]
 fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     let lab = Lab::create()?;
@@ -361,7 +375,41 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         "{status}"
     );
 
-    for action in ["stop", "stop", "start", "start"] {
+    let report = lab.report()?;
+    assert_eq!(report.cluster.state, ClusterState::Ready, "{report:?}");
+    let Observed::Read { value: apps } = &report.apps else {
+        return Err(format!("the apps were not read: {report:?}").into());
+    };
+    for (namespace, name, claims) in [("data", "store", 1), ("apps", "api", 0)] {
+        let app = apps
+            .iter()
+            .find(|app| app.namespace == namespace && app.name == name)
+            .ok_or("a deployed app is missing from the report")?;
+        assert_eq!(app.state, ReleaseState::Ready {}, "{app:?}");
+        assert!(
+            matches!(&app.volumes, Observed::Read { value } if value.len() == claims),
+            "{app:?}"
+        );
+        assert!(
+            app.images
+                .iter()
+                .all(|image| matches!(image.digest, Observed::Read { .. })),
+            "{app:?}"
+        );
+    }
+
+    for action in ["stop", "stop"] {
+        lab.ix(&["local", "cluster", action])?;
+    }
+    let halted = lab.report()?;
+    assert_eq!(halted.cluster.state, ClusterState::Halted);
+    assert_eq!(
+        halted.apps,
+        Observed::NotRead {
+            reason: NotReadReason::ClusterHalted
+        }
+    );
+    for action in ["start", "start"] {
         lab.ix(&["local", "cluster", action])?;
     }
     assert_eq!(Lab::node_id(&lab.target)?, node);
@@ -404,6 +452,7 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
 
     lab.ix(&["local", "cluster", "down", "--yes"])?;
     lab.ix(&["local", "cluster", "down", "--yes"])?;
+    assert_eq!(lab.report()?.cluster.state, ClusterState::Absent);
     let clusters = run(Command::new("kind").args(["get", "clusters"]))?;
     assert!(
         !clusters.lines().any(|name| name == lab.target),
