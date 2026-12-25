@@ -39,7 +39,7 @@ fn age_operations_refuse_unverified_platforms_before_creating_state()
             code
         );
         if isolated {
-            let value = SecretValue::new("synthetic-fixture".into());
+            let value = SecretValue::new("synthetic-fixture");
             assert_eq!(
                 session
                     .set(&declaration, &value, &|| false)

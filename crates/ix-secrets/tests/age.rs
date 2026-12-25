@@ -84,7 +84,7 @@ fn reserved_age_root_spelling_variants_refuse_before_creation() {
     let tmp = private_tempdir();
     let path = root(&tmp);
     let secret = declaration("core.github-token");
-    let token = SecretValue::new("synthetic-fixture".into());
+    let token = SecretValue::new("synthetic-fixture");
     for reserved in ["rust-state/age", "Rust-State/AGE", "RUST-STATE/age"] {
         let scoped = path.join(reserved).join("nested");
         let session = age(&scoped, true);
@@ -212,7 +212,7 @@ fn native_casefolded_directory_refuses_before_state_creation() {
     let scoped = path.join("new-root");
     let session = age(&scoped, true);
     let secret = declaration("core.github-token");
-    let token = SecretValue::new("synthetic-fixture".into());
+    let token = SecretValue::new("synthetic-fixture");
     assert_eq!(
         session
             .which(&secret)
