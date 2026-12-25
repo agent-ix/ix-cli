@@ -28,6 +28,8 @@ pub struct HostSurface {
     pub protocols: Vec<u32>,
     /// Command roots that the host owns.
     pub reserved_roots: BTreeSet<String>,
+    /// Reserved command paths and the only modules that may declare them.
+    pub reserved_routes: BTreeMap<Vec<String>, ModuleId>,
 }
 
 /// A private copy of a module that passed every static check.
@@ -158,7 +160,7 @@ fn admit(
         artifact_root: content,
         verified_id: &declared,
         reserved_roots: &host.reserved_roots,
-        reserved_routes: &BTreeMap::new(),
+        reserved_routes: &host.reserved_routes,
         root_owners: &unowned,
         storage_owners: &unowned,
         reserved_storage: &BTreeSet::new(),

@@ -23,6 +23,7 @@ ix-discovery = { path = "../ix-discovery" }
 ix-cluster = { path = "../ix-cluster" }
 ix-elements = { path = "../ix-elements" }
 ix-marketplace = { path = "../ix-marketplace" }
+ix-programs = { path = "../ix-programs" }
 ix-module.workspace = true
 ix-secrets = { path = "../ix-secrets" }
 ix-telemetry = { path = "../ix-telemetry" }
@@ -48,6 +49,7 @@ nix = { version = "0.31", default-features = false, features = ["poll"] }
 ix-cli-kit.workspace = true
 
 [dev-dependencies]
+ix-auth = { path = "../ix-auth" }
 aws-lc-rs = { version = "1.20.0", default-features = false }
 flate2 = "1.1.11"
 hex = "0.4.3"
@@ -69,6 +71,22 @@ serde_json = "1.0.151"
 [[example]]
 name = "host-element-tools"
 path = "../ix-elements/tests/support/tools.rs"
+
+[[example]]
+name = "packaged-ix-auth-login"
+path = "../ix-auth/examples/ix-auth-login.rs"
+
+[[example]]
+name = "packaged-ix-auth-logout"
+path = "../ix-auth/examples/ix-auth-logout.rs"
+
+[[example]]
+name = "packaged-ix-auth-whoami"
+path = "../ix-auth/examples/ix-auth-whoami.rs"
+
+[[example]]
+name = "packaged-ix-flow-adapter"
+path = "../ix-flow-adapter/examples/ix-flow-adapter.rs"
 
 [lints]
 workspace = true

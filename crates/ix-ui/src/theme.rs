@@ -3,6 +3,7 @@
 
 //! Shared styles and per-stream capability resolution.
 
+use std::env;
 use std::io::{IsTerminal, Stderr, Stdout};
 
 use ix_cli_kit::streams::ColorChoice;
@@ -144,6 +145,31 @@ pub(crate) enum Style {
 }
 
 impl Renderer {
+    /// Resolve this process's theme and terminal settings for stdout.
+    #[must_use]
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn process_stdout(stream: &Stdout) -> Self {
+        Self::process(|controls, no_color| Capabilities::stdout(stream, controls, no_color))
+    }
+
+    /// Resolve this process's theme and terminal settings for stderr.
+    #[must_use]
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn process_stderr(stream: &Stderr) -> Self {
+        Self::process(|controls, no_color| Capabilities::stderr(stream, controls, no_color))
+    }
+
+    fn process(capabilities: impl FnOnce(bool, bool) -> Capabilities) -> Self {
+        let theme = match env::var("IX_THEME").as_deref() {
+            Ok("light") => Theme::Light,
+            Ok("dark") => Theme::Dark,
+            _ => Theme::Auto,
+        };
+        let controls = env::var_os("TERM").is_none_or(|term| term != "dumb");
+        let no_color = env::var_os("NO_COLOR").is_some();
+        Self::new(capabilities(controls, no_color), theme, None)
+    }
+
     /// Resolve the IX palette against the supplied background.
     #[must_use]
     #[implements("FR-048-AC-2")]

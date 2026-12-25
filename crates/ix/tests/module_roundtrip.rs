@@ -280,7 +280,7 @@ fn ask(installer: &Installer<'_, ContractAdmission>) -> String {
         .run_structured(
             &registry,
             vec!["ok".to_owned()],
-            child_environment(std::env::vars_os(), None),
+            child_environment(std::env::vars_os(), None, &[]),
             &supervision,
             &mut |_| {},
         )

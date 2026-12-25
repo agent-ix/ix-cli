@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use ix_module::manifest::{
-    self, AdmittedModule, MANIFEST_FILE, MAX_MANIFEST_BYTES, ManifestErrorCode, ModuleManifest,
+    self, AdmittedModule, MANIFEST_FILE, MAX_MANIFEST_BYTES, ManifestErrorCode, ModuleId,
+    ModuleManifest,
 };
 use ix_module::protocol::PROTOCOL_VERSION;
 use ix_trace_rs::implements;
@@ -32,6 +33,7 @@ pub struct CanonicalAdmission {
     host_version: Version,
     platform: TargetPlatform,
     reserved_storage: BTreeSet<String>,
+    reserved_routes: BTreeMap<Vec<String>, ModuleId>,
 }
 
 impl CanonicalAdmission {
@@ -46,7 +48,15 @@ impl CanonicalAdmission {
             host_version,
             platform,
             reserved_storage,
+            reserved_routes: BTreeMap::new(),
         }
+    }
+
+    /// Assigns exact reserved command paths to the only modules that may declare them.
+    #[must_use]
+    pub fn with_reserved_routes(mut self, routes: BTreeMap<Vec<String>, ModuleId>) -> Self {
+        self.reserved_routes = routes;
+        self
     }
 
     /// Platform for which artifacts are admitted.
@@ -73,7 +83,7 @@ impl CanonicalAdmission {
             artifact_root: artifact,
             verified_id: &identity.module,
             reserved_roots,
-            reserved_routes: &BTreeMap::new(),
+            reserved_routes: &self.reserved_routes,
             // Publication checks root owners across every scope that shares a registry.
             root_owners: &BTreeMap::new(),
             // Distinct module IDs derive distinct namespaces, so only a host

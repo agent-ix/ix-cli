@@ -222,7 +222,9 @@ fn separates_unknown_invalid_and_inactive_commands_without_echoing_input() {
         let output = ix(&["--diagnostics-format=json", route, "--help"]);
         let json = diagnostic(&output, Outcome::Refused.code(), "provider_unavailable");
         assert_eq!(field(&json, "subject"), Some(route));
-        assert!(field(&json, "remedy").is_some_and(|remedy| remedy.contains("provider")));
+        assert!(
+            field(&json, "remedy").is_some_and(|remedy| remedy.contains("ix install agent-ix/"))
+        );
     }
 }
 

@@ -33,6 +33,11 @@ the [ix-agent-skills README](../ix-agent-skills/README.md).
 `ix update` updates the Rust `ix` through Cargo, and `ix doctor` checks its
 external tools. See [docs/update.md](docs/update.md).
 
+## Optional modules
+
+`ix login`, `ix logout`, `ix whoami` and `ix flow` are optional modules. See
+[docs/optional-modules.md](docs/optional-modules.md).
+
 ## Module recovery
 
 `ix modules repair` recovers an interrupted module operation and a lost trust lock.

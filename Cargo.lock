@@ -1545,6 +1545,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "home",
+ "ix-auth",
  "ix-authoring",
  "ix-cli-kit",
  "ix-cluster",
@@ -1554,6 +1555,7 @@ dependencies = [
  "ix-elements",
  "ix-marketplace",
  "ix-module",
+ "ix-programs",
  "ix-secrets",
  "ix-telemetry",
  "ix-trace-rs 0.1.2",
@@ -1574,6 +1576,28 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "toml 1.2.3+spec-1.1.0",
+ "url",
+ "zeroize",
+]
+
+[[package]]
+name = "ix-auth"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ix-cli-kit",
+ "ix-config",
+ "ix-module",
+ "ix-programs",
+ "ix-secrets",
+ "ix-trace-rs 0.1.2",
+ "ix-ui",
+ "jiff",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "ureq",
  "url",
  "zeroize",
 ]
@@ -1701,6 +1725,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ix-flow-adapter"
+version = "0.1.0"
+dependencies = [
+ "ix-cli-kit",
+ "ix-programs",
+ "ix-trace-rs 0.1.2",
+ "ix-ui",
+]
+
+[[package]]
 name = "ix-marketplace"
 version = "0.1.0"
 dependencies = [
@@ -1735,6 +1769,14 @@ dependencies = [
  "thiserror 2.0.24",
  "toml 1.2.3+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "ix-programs"
+version = "0.1.0"
+dependencies = [
+ "ix-trace-rs 0.1.2",
+ "tempfile",
 ]
 
 [[package]]
