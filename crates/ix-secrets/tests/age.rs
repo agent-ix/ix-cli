@@ -3,7 +3,7 @@
 
 //! Synthetic verified-file and transaction tests against the real age backend.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 #![allow(clippy::expect_used)]
 
 use std::ffi::OsString;
