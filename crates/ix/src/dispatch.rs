@@ -81,6 +81,7 @@ impl Providers for BaseDistribution {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
             ["local", "init"] => cluster::init(args),
+            ["local", "up"] => crate::deployment::run(args, output),
             ["local", "status"] | ["local", "cluster", "status"] => {
                 cluster::run(ClusterRoute::Status, args, output)
             }
@@ -172,8 +173,12 @@ impl Selection<'_> {
     pub(crate) fn machine_result(&self) -> bool {
         match &self.0 {
             Operation::Version(VersionFormat::Json) => true,
-            Operation::Builtin(invocation) => marketplace::Route::from_path(&invocation.route.0)
-                .is_some_and(|route| route.machine_result(invocation.args)),
+            Operation::Builtin(invocation) => {
+                matches!(invocation.route.0.as_slice(), ["local", "up"])
+                    && invocation.args.get_flag("json")
+                    || marketplace::Route::from_path(&invocation.route.0)
+                        .is_some_and(|route| route.machine_result(invocation.args))
+            }
             _ => false,
         }
     }
@@ -183,7 +188,8 @@ impl Selection<'_> {
 pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
     let mut args = args.iter().skip(1);
     let supports_json = match route_token(&mut args) {
-        Some("version" | "search") => true,
+        Some("version" | "search" | "up") => true,
+        Some("local") => matches!(route_token(&mut args), Some("up")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
         }

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Local deployment plans, previews and guarded apply (FR-105 through FR-114).
+
+#![forbid(unsafe_code)]
+
+mod effects;
+mod error;
+mod helm;
+mod image;
+mod plan;
+mod source;
+mod values;
+
+pub use effects::{
+    Effect, EffectKind, EffectOwner, EffectSet, ObjectKey, ObjectVersion, SecretDestination,
+    WritePrecondition, admit_effects, admit_secrets,
+};
+pub use error::{DeployError, DeployErrorCode};
+pub use helm::{Helm, RenderScope};
+pub use image::{ImageOptions, ImagePackage, plan_image};
+pub use plan::{
+    ApplyReport, ApplySession, Change, DesiredRelease, Intent, Outcome, Plan, Preview, ReleaseKey,
+    ReleaseName, ReleaseObservation, Stage,
+};
+pub use source::{SourceOptions, SourceRequest, plan_source};
+pub use values::{Values, read_values};

@@ -25,6 +25,8 @@ pub enum Program {
     Kind,
     /// Kubernetes CLI.
     Kubectl,
+    /// Helm CLI in an invocation-owned environment.
+    Helm,
 }
 
 impl Program {
@@ -33,6 +35,7 @@ impl Program {
             Self::Docker => "docker",
             Self::Kind => "kind",
             Self::Kubectl => "kubectl",
+            Self::Helm => "helm",
         }
     }
 }
@@ -267,6 +270,12 @@ mod unix {
         }
         if request.program == Program::Kind {
             command.env("KIND_EXPERIMENTAL_PROVIDER", "docker");
+        }
+        if request.program == Program::Helm {
+            command.env_clear();
+            if let Some(path) = std::env::var_os("PATH") {
+                command.env("PATH", path);
+            }
         }
         if let Some(config) = request.kubeconfig {
             command.env("KUBECONFIG", config);

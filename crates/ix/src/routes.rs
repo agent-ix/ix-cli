@@ -183,6 +183,11 @@ fn local() -> Command {
             flag("latest"),
             flag("refresh"),
             flag("expose"),
+            flag("plan").conflicts_with_all(["diff", "dry-run"]),
+            flag("diff").conflicts_with("dry-run"),
+            flag("dry-run"),
+            flag("offline"),
+            flag("json"),
         ]),
     ])
 }

@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Operator values and umbrella child projection (FR-108).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::Path;
+
+use ix_trace_rs::implements;
+use yaml_serde::{Mapping, Value};
+
+use crate::DeployError;
+use crate::error::invalid;
+
+pub(crate) const MAX_INPUT: u64 = 8 * 1024 * 1024;
+
+/// An admitted YAML values mapping. Contents are private provider input.
+#[derive(Clone)]
+pub struct Values(Mapping);
+
+impl Values {
+    /// Read a YAML mapping from invocation-owned bytes.
+    ///
+    /// # Errors
+    /// Refuses malformed values, duplicate keys and non-mapping documents.
+    pub fn parse(bytes: &[u8]) -> Result<Self, DeployError> {
+        match yaml_serde::from_slice(bytes) {
+            Ok(Value::Mapping(mapping)) => Ok(Self(mapping)),
+            _ => Err(invalid("Helm values must be a YAML mapping.")),
+        }
+    }
+
+    pub(crate) fn child(&self, child: &str) -> Result<Option<Self>, DeployError> {
+        let mut layer = Mapping::new();
+        let global_key = Value::String("global".to_owned());
+        if let Some(global) = self.0.get(&global_key) {
+            if !global.is_mapping() {
+                return Err(invalid("The global values projection must be a mapping."));
+            }
+            layer.insert(global_key, global.clone());
+        }
+        match self.0.get(Value::String(child.to_owned())) {
+            Some(Value::Mapping(mapping)) => layer.extend(mapping.clone()),
+            None | Some(Value::Null) => (),
+            _ => return Err(invalid("The child values projection must be a mapping.")),
+        }
+        Ok((!layer.is_empty()).then_some(Self(layer)))
+    }
+
+    pub(crate) fn yaml(&self) -> Result<Vec<u8>, DeployError> {
+        yaml_serde::to_string(&self.0)
+            .map(String::into_bytes)
+            .map_err(|_| invalid("Helm values cannot be encoded."))
+    }
+}
+
+/// Load an optional site values file without retaining a mutable caller path as input.
+///
+/// # Errors
+/// Reports the path for an invalid, unreadable or non-mapping site values file.
+#[implements("FR-108-AC-1", "FR-108-AC-2")]
+pub fn read_values(path: &Path) -> Result<Option<Values>, DeployError> {
+    let failure = || {
+        invalid(format!(
+            "Invalid or unreadable values file {}.",
+            path.display()
+        ))
+    };
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(failure()),
+    };
+    if !metadata.is_file() {
+        return Err(failure());
+    }
+    let bytes = read_bounded(path).map_err(|_| failure())?;
+    Values::parse(&bytes).map(Some).map_err(|_| failure())
+}
+
+pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, DeployError> {
+    let fail = || invalid("A required input is unreadable or exceeds the input limit.");
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| fail())?
+        .take(MAX_INPUT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| fail())?;
+    if bytes.len() as u64 > MAX_INPUT {
+        return Err(fail());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn strings(settings: &BTreeMap<String, String>) -> Result<Vec<String>, DeployError> {
+    let mut args = Vec::new();
+    for (key, value) in settings {
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-[]_".contains(&byte))
+            || value.chars().any(char::is_control)
+        {
+            return Err(invalid("A computed Helm setting has invalid characters."));
+        }
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace(',', "\\,")
+            .replace('{', "\\{")
+            .replace('}', "\\}");
+        args.push("--set-string".to_owned());
+        args.push(format!("{key}={escaped}"));
+    }
+    Ok(args)
+}

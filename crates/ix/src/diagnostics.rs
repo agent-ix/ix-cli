@@ -28,6 +28,7 @@ enum ErrorCode {
     OutputFailed,
     Configuration(ConfigErrorCode),
     Cluster(ix_cluster::ErrorCode),
+    Deployment(ix_deploy::DeployErrorCode),
     Marketplace(CatalogErrorCode),
     Secrets(SecretsErrorCode),
 }
@@ -42,6 +43,7 @@ impl ErrorCode {
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
             Self::Cluster(reason) => cluster_kind(reason),
+            Self::Deployment(reason) => reason.as_str(),
             Self::Marketplace(reason) => reason.as_str(),
             Self::Secrets(reason) => reason.as_str(),
         }
@@ -90,6 +92,8 @@ pub(crate) enum HostError {
     #[error(transparent)]
     Cluster(#[from] ix_cluster::Error),
     #[error(transparent)]
+    Deployment(#[from] ix_deploy::DeployError),
+    #[error(transparent)]
     Marketplace(#[from] CatalogError),
     #[error("{error}")]
     Secrets {
@@ -134,6 +138,7 @@ impl HostError {
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
             Self::Cluster(error) => ErrorCode::Cluster(error.code()),
+            Self::Deployment(error) => ErrorCode::Deployment(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
             Self::Secrets { error, .. } => ErrorCode::Secrets(error.code()),
         }
@@ -149,6 +154,8 @@ impl HostError {
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
             ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted) => ExitCode::from(130),
             ErrorCode::Cluster(_) => ExitCode::from(1),
+            ErrorCode::Deployment(ix_deploy::DeployErrorCode::Invalid) => Outcome::Invalid.into(),
+            ErrorCode::Deployment(_) => ExitCode::from(1),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Secrets(reason) => secrets_outcome(reason).into(),
         }

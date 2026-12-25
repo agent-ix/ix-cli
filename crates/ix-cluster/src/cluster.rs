@@ -101,6 +101,54 @@ impl Context {
     }
 }
 
+/// An invocation-owned view of one verified kind instance for another controller.
+pub struct DeploymentContext {
+    instance: Instance,
+    daemon: String,
+    target: Target,
+    context: Context,
+}
+
+impl DeploymentContext {
+    /// Immutable kubeconfig and selected context used for scoped observations.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Canonical kind name for operator output.
+    #[must_use]
+    pub const fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Opaque in-process cluster instance identity for a deployment plan.
+    #[must_use]
+    pub fn identity(&self) -> String {
+        let members = self
+            .instance
+            .ids()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{}\n{}\n{members}", self.daemon, self.target.name())
+    }
+}
+
+/// Exclusive native mutation scope for a verified deployment instance.
+pub struct DeploymentGuard<'a> {
+    _lease: File,
+    context: &'a DeploymentContext,
+}
+
+impl DeploymentGuard<'_> {
+    /// Original immutable invocation context while mutation exclusion is held.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        self.context.context()
+    }
+}
+
 /// Optional start hook, composed by the deployment and tunnel providers.
 pub trait TunnelHook {
     /// Reconcile bound intent without prompting for credentials.
@@ -340,6 +388,52 @@ impl<E: Executor> Cluster<'_, E> {
         &self.target
     }
 
+    /// Capture the exact instance and its verified client context without taking a write lease.
+    ///
+    /// # Errors
+    /// Fails if the current instance or local API authority cannot be verified.
+    #[implements("FR-109-AC-2")]
+    pub fn deployment_context(&self) -> Result<DeploymentContext, Error> {
+        let instance = self.existing()?;
+        let context = self.context()?;
+        crate::readiness::verify_auth(&context.user)?;
+        if !self.existing()?.same_members(&instance) {
+            return Err(changed());
+        }
+        Ok(DeploymentContext {
+            instance,
+            daemon: self.daemon_id.clone(),
+            target: self.target.clone(),
+            context,
+        })
+    }
+
+    /// Acquire the lifecycle write lease and reverify the deployment instance.
+    ///
+    /// # Errors
+    /// Fails on contention, replacement or an unverifiable API binding.
+    #[implements("FR-109-AC-1", "FR-109-AC-2")]
+    pub fn guard_deployment<'a>(
+        &self,
+        bound: &'a DeploymentContext,
+    ) -> Result<DeploymentGuard<'a>, Error> {
+        let lease = self.lease()?;
+        let current = self.deployment_context()?;
+        if current.daemon != bound.daemon
+            || current.target != bound.target
+            || !current.instance.same_members(&bound.instance)
+            || current.context.endpoint != bound.context.endpoint
+            || current.context.ca_data != bound.context.ca_data
+            || current.context.user != bound.context.user
+        {
+            return Err(changed());
+        }
+        Ok(DeploymentGuard {
+            _lease: lease,
+            context: bound,
+        })
+    }
+
     fn daemon(&self) -> Result<String, Error> {
         let result = self.provider(
             Program::Docker,
@@ -402,6 +496,7 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Docker => "Docker request",
                 Program::Kind => "kind request",
                 Program::Kubectl => "Kubernetes request",
+                Program::Helm => "Helm request",
             },
         )
     }
