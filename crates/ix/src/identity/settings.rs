@@ -608,6 +608,13 @@ fn run_with(
                 result.summary = "Social provider observed.";
                 result.field("Provider", provider.id);
                 result.field("Display name", provider.display_name);
+                result.field(
+                    "Type",
+                    match provider.kind {
+                        ProviderType::Oidc => "oidc",
+                        ProviderType::OAuth2 => "oauth2",
+                    },
+                );
                 result.field("Client ID", provider.client_id);
                 result.field(
                     "Client secret",
@@ -615,6 +622,24 @@ fn run_with(
                         "configured"
                     } else {
                         "unset"
+                    },
+                );
+                for (label, value) in [
+                    ("Issuer", provider.issuer),
+                    ("Authorize URL", provider.authorize_url),
+                    ("Token URL", provider.token_url),
+                    ("UserInfo URL", provider.userinfo_url),
+                ] {
+                    if let Some(value) = value {
+                        result.field(label, value);
+                    }
+                }
+                result.field("Scopes", provider.scopes.join(", "));
+                result.field(
+                    "Auto-link",
+                    match provider.auto_link {
+                        Some(AutoLink::EmailMatch) => "email_match",
+                        Some(AutoLink::Never) | None => "never",
                     },
                 );
             }
@@ -807,4 +832,164 @@ fn email_report(settings: &Values) -> Report {
         report.field(label, setting.read(settings).unwrap_or(default));
     }
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorded {
+        settings: RefCell<Values>,
+        secrets: RefCell<Values>,
+        config_writes: Cell<u32>,
+        secret_writes: Cell<u32>,
+        rollouts: Cell<u32>,
+        restore_reference: Cell<bool>,
+    }
+
+    impl Store for Recorded {
+        fn preflight(&self, _: bool, _: bool) -> Result<(), Failure> {
+            Ok(())
+        }
+
+        fn read(&self, object: Object) -> Result<Versioned, Failure> {
+            let (version, data) = match object {
+                Object::Config => (self.config_writes.get(), self.settings.borrow()),
+                Object::Secret => (self.secret_writes.get(), self.secrets.borrow()),
+            };
+            Ok(Versioned {
+                version: Some(version.to_string()),
+                data: data.clone(),
+            })
+        }
+
+        fn write(&self, object: Object, before: &Versioned, after: &Values) -> Result<(), Failure> {
+            if before.data == *after {
+                return Ok(());
+            }
+            match object {
+                Object::Config => {
+                    self.config_writes.set(self.config_writes.get() + 1);
+                    if !self.restore_reference.replace(false) {
+                        self.settings.replace(after.clone());
+                    }
+                }
+                Object::Secret => {
+                    for key in before.data.keys() {
+                        assert!(after.contains_key(key));
+                    }
+                    self.secret_writes.set(self.secret_writes.get() + 1);
+                    self.secrets.replace(after.clone());
+                }
+            }
+            Ok(())
+        }
+
+        fn rollout(&self, _: &str, _: Duration) -> Result<(), Failure> {
+            self.rollouts.set(self.rollouts.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn request(command: Command) -> Request {
+        Request {
+            command,
+            timeout: Duration::from_secs(120),
+        }
+    }
+
+    #[test]
+    #[trace("FR-103-AC-3", "FR-103-AC-4", "FR-103-AC-5")]
+    fn reference_restore_race_never_deletes_its_secret() -> Result<(), Failure> {
+        let fixture = Recorded::default();
+        fixture.settings.borrow_mut().insert(PROVIDERS.into(), r#"[{
+            "id":"fixture","display_name":"Fixture","type":"oidc","client_id":"client",
+            "issuer":"https://auth.example.test","client_secret_ref":"IDENTITY_SOCIAL_FIXTURE_CLIENT_SECRET"
+        }]"#.into());
+        fixture
+            .settings
+            .borrow_mut()
+            .insert("UNRELATED".into(), "preserve".into());
+        fixture.secrets.borrow_mut().insert(
+            secret_key("fixture"),
+            STANDARD.encode("synthetic credential"),
+        );
+        fixture.restore_reference.set(true);
+        let operation = || request(Command::SocialRemove("fixture".into()));
+        let first = run_with(operation(), &fixture, || Err(Failure::protocol()));
+        assert_eq!(first.err().map(|error| error.code), Some(Code::Conflict));
+        assert!(fixture.settings.borrow().contains_key(PROVIDERS));
+        let report = run_with(operation(), &fixture, || Err(Failure::protocol()))?;
+        assert!(!fixture.settings.borrow().contains_key(PROVIDERS));
+        assert_eq!(
+            fixture
+                .settings
+                .borrow()
+                .get("UNRELATED")
+                .map(String::as_str),
+            Some("preserve")
+        );
+        assert_eq!(fixture.secret_writes.get(), 0);
+        assert!(
+            fixture
+                .secrets
+                .borrow()
+                .contains_key(&secret_key("fixture"))
+        );
+        assert!(
+            report
+                .fields
+                .iter()
+                .any(|(key, value)| *key == "Credential cleanup" && value == "deferred")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1", "FR-103-AC-2", "FR-104-AC-1")]
+    fn settings_preserve_reset_email_invariants_and_hide_password() -> Result<(), Failure> {
+        let fixture = Recorded::default();
+        let denied = run_with(request(Command::ModeSet(RESET, "email")), &fixture, || {
+            Err(Failure::protocol())
+        });
+        assert_eq!(denied.err().map(|error| error.code), Some(Code::Policy));
+        assert_eq!(fixture.config_writes.get(), 0);
+        let credential = "synthetic-smtp";
+        run_with(
+            request(Command::EmailEnable(Smtp {
+                host: "smtp.example.test".into(),
+                port: 587,
+                user: "smtp".into(),
+                from: "sender@example.test".into(),
+                starttls: true,
+                password_input: true,
+            })),
+            &fixture,
+            || Ok(Zeroizing::new(credential.into())),
+        )?;
+        let shows = run_with(request(Command::EmailShow), &fixture, || {
+            Err(Failure::protocol())
+        })?;
+        assert!(
+            shows
+                .fields
+                .iter()
+                .all(|(_, value)| !value.contains(credential))
+        );
+        run_with(request(Command::ModeSet(RESET, "email")), &fixture, || {
+            Err(Failure::protocol())
+        })?;
+        let denied = run_with(request(Command::EmailDisable), &fixture, || {
+            Err(Failure::protocol())
+        });
+        assert_eq!(denied.err().map(|error| error.code), Some(Code::Policy));
+        assert_eq!(fixture.config_writes.get(), 2);
+        assert_eq!(fixture.secret_writes.get(), 1);
+        Ok(())
+    }
 }

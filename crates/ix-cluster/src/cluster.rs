@@ -81,6 +81,7 @@ pub struct Environment<'a> {
 pub struct Context {
     file: NamedTempFile,
     name: String,
+    cluster_name: String,
     server: String,
     pub(crate) endpoint: SocketAddr,
     pub(crate) ca_data: String,
@@ -105,6 +106,12 @@ impl Context {
     #[must_use]
     pub fn server(&self) -> &str {
         &self.server
+    }
+
+    /// Name of the selected cluster in the verified kubeconfig.
+    #[must_use]
+    pub fn cluster_name(&self) -> &str {
+        &self.cluster_name
     }
 
     /// Encoded certificate authority of the verified Kubernetes API.
@@ -544,6 +551,19 @@ impl<E: Executor> Cluster<'_, E> {
     /// # Errors
     /// Returns a redacted diagnostic if the authority cannot be verified.
     pub fn context(&self) -> Result<Context, Error> {
+        self.select_context(false)
+    }
+
+    /// Bind the explicitly selected principal for standalone identity operations.
+    ///
+    /// # Errors
+    /// Refuses a current context that cannot be verified for the selected target.
+    #[implements("FR-095-AC-1")]
+    pub fn identity_context(&self) -> Result<Context, Error> {
+        self.select_context(true)
+    }
+
+    fn select_context(&self, require_current: bool) -> Result<Context, Error> {
         let kind = self
             .provider(
                 Program::Kind,
@@ -582,7 +602,7 @@ impl<E: Executor> Cluster<'_, E> {
         }
         let name = if config.identity(&config.current) == Some(expected) {
             config.current.clone()
-        } else if config.identity(&canonical) == Some(expected) {
+        } else if !require_current && config.identity(&canonical) == Some(expected) {
             canonical
         } else {
             return Err(context_error());
@@ -590,6 +610,7 @@ impl<E: Executor> Cluster<'_, E> {
         config.restrict(&name)?;
         let file = NamedTempFile::new().map_err(|_| context_error())?;
         serde_json::to_writer(file.as_file(), &config).map_err(|_| context_error())?;
+        let cluster_name = config.clusters.pop().ok_or_else(context_error)?.name;
         let user = config.users.pop().ok_or_else(context_error)?.user;
         let namespace = config
             .contexts
@@ -600,6 +621,7 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(Context {
             file,
             name,
+            cluster_name,
             server: expected.server.clone(),
             endpoint,
             ca_data: expected.certificate_authority_data.clone(),

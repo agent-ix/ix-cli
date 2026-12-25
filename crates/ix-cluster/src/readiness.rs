@@ -165,6 +165,15 @@ pub(crate) fn verify_operator(
     token: &str,
     timeout: Duration,
 ) -> Result<(), Error> {
+    review_operator(context.server(), context.ca_data(), token, timeout)
+}
+
+fn review_operator(
+    server: &str,
+    ca_data: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<(), Error> {
     const VERSION: &str = "authentication.k8s.io/v1";
     const KIND: &str = "SelfSubjectReview";
     const LIMIT: u64 = 16 * 1024;
@@ -174,14 +183,11 @@ pub(crate) fn verify_operator(
             "The verified API could not authenticate the operator credential.",
         )
     };
-    let client = trusted_client(context.ca_data(), timeout)?
+    let client = trusted_client(ca_data, timeout)?
         .build()
         .map_err(|_| trust_failed())?;
     let response = client
-        .post(format!(
-            "{}/apis/{VERSION}/selfsubjectreviews",
-            context.server()
-        ))
+        .post(format!("{server}/apis/{VERSION}/selfsubjectreviews"))
         .header(AUTHORIZATION, bearer(token)?)
         .header("content-type", "application/json")
         .body(r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#)
@@ -371,6 +377,63 @@ mod tests {
                     .accept()
                     .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-102-AC-1", "FR-102-AC-4")]
+    fn operator_review_uses_candidate_bearer_on_the_bound_api() -> Result<(), Box<dyn StdError>> {
+        let listener = loopback()?;
+        let server = format!("https://{}", listener.local_addr()?);
+        let config = server_config()?;
+        let ca = ca_data(CA);
+        for (status, principal, allowed) in [
+            (
+                "201 Created",
+                "system:serviceaccount:system:ix-cli-admin",
+                true,
+            ),
+            (
+                "201 Created",
+                "system:serviceaccount:other:ix-cli-admin",
+                false,
+            ),
+            (
+                "401 Unauthorized",
+                "system:serviceaccount:system:ix-cli-admin",
+                false,
+            ),
+            (
+                "302 Found",
+                "system:serviceaccount:system:ix-cli-admin",
+                false,
+            ),
+        ] {
+            let body = json!({
+                "apiVersion":"authentication.k8s.io/v1",
+                "kind":"SelfSubjectReview",
+                "status":{"userInfo":{"username": principal}}
+            })
+            .to_string();
+            let request = thread::scope(|scope| {
+                let fixture =
+                    scope.spawn(|| respond(&listener, Arc::clone(&config), status, "", &body));
+                let result = review_operator(&server, &ca, "fixture-candidate", TIMEOUT);
+                assert_eq!(result.is_ok(), allowed);
+                assert!(
+                    result
+                        .err()
+                        .is_none_or(|error| !error.to_string().contains("fixture-candidate"))
+                );
+                fixture
+                    .join()
+                    .map_err(|_| io::Error::other("TLS fixture panicked"))?
+            })?;
+            assert!(request.starts_with(
+                "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n"
+            ));
+            assert!(request.contains("\r\nauthorization: Bearer fixture-candidate\r\n"));
         }
         Ok(())
     }

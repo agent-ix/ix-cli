@@ -684,3 +684,390 @@ fn confirm(
         _ => Err(Failure::protocol()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    const OWN: &str = "72c658aa-34a4-4d76-925a-dbe31d72c0ad";
+    const OTHER: &str = "ab59dc9c-e055-431e-ae34-7a2023b37895";
+    const USER: &str = "d55b9574-9bd5-4d8a-98fb-25706ded5d1c";
+    const SENTINEL: &str = "fixture-invitation-secret";
+
+    struct Recorded {
+        grant: Option<Authority>,
+        replies: VecDeque<Result<Reply, Failure>>,
+        actions: Vec<Observation>,
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Observation {
+        Invite {
+            tenant_id: String,
+            expires_in_hours: u8,
+            name: Option<String>,
+            groups: Vec<String>,
+        },
+        Revoke(String),
+        Claim,
+        Reset {
+            tenant_id: String,
+            expires_in_hours: u8,
+        },
+        PasswordGrant,
+        Rotate,
+        Lookup(String),
+        Membership(String),
+        TestEmail(String),
+        Vault,
+    }
+
+    impl Recorded {
+        fn new(
+            grant: Authority,
+            replies: impl IntoIterator<Item = Result<Reply, Failure>>,
+        ) -> Self {
+            Self {
+                grant: Some(grant),
+                replies: replies.into_iter().collect(),
+                actions: Vec::new(),
+            }
+        }
+    }
+
+    impl Transport for Recorded {
+        fn admit(&mut self, _request: &Command) -> Result<Authority, Failure> {
+            self.grant.take().ok_or_else(Failure::missing_provider)
+        }
+
+        fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure> {
+            self.actions.push(match request {
+                Exchange::Invite { grant, request } => {
+                    assert!(request.email.ends_with("@example.test"));
+                    assert_eq!(request.display_name.as_deref(), Some("Fixture User"));
+                    Observation::Invite {
+                        tenant_id: grant.tenant.0.clone(),
+                        expires_in_hours: request.expires_in_hours,
+                        name: request.username.clone(),
+                        groups: request.groups.clone(),
+                    }
+                }
+                Exchange::Revoke { grant, email } => {
+                    assert_eq!(grant.tenant.0, OWN);
+                    Observation::Revoke(email.into())
+                }
+                Exchange::Claim { token, password } => {
+                    assert_eq!(token.expose_secret(), SENTINEL);
+                    assert!(!password.expose_secret().is_empty());
+                    Observation::Claim
+                }
+                Exchange::Reset { authority, email } => {
+                    assert_eq!(email, "user@example.test");
+                    Observation::Reset {
+                        tenant_id: authority.grant.tenant.0.clone(),
+                        expires_in_hours: authority.expiry.0,
+                    }
+                }
+                Exchange::PasswordGrant { email, current } => {
+                    assert_eq!(email, "user@example.test");
+                    assert_eq!(current.expose_secret(), "current password");
+                    Observation::PasswordGrant
+                }
+                Exchange::Rotate { bearer, next } => {
+                    assert_eq!(bearer.0.expose_secret(), "rotation-token");
+                    assert_eq!(next.expose_secret(), "new password");
+                    Observation::Rotate
+                }
+                Exchange::Lookup { grant, selector } => {
+                    assert_eq!(grant.tenant.0, OWN);
+                    Observation::Lookup(selector.into())
+                }
+                Exchange::Membership {
+                    grant,
+                    user,
+                    action,
+                } => {
+                    assert_eq!(grant.tenant.0, OWN);
+                    if let Membership::Add { role, default, .. } = action {
+                        assert!(matches!(role, Role::Member));
+                        assert!(!default);
+                    }
+                    Observation::Membership(user.into())
+                }
+                Exchange::TestEmail(to) => Observation::TestEmail(to.into()),
+                Exchange::Vault {
+                    name,
+                    email,
+                    password,
+                } => {
+                    assert_eq!(name, "paper");
+                    assert_eq!(email, "user@example.test");
+                    assert!(password.expose_secret().len() >= 20);
+                    Observation::Vault
+                }
+            });
+            self.replies.pop_front().ok_or_else(Failure::protocol)?
+        }
+    }
+
+    fn scope() -> Authority {
+        Authority::Scoped(TenantGrant {
+            tenant: TenantId(OWN.into()),
+        })
+    }
+
+    fn invite() -> Invite {
+        Invite {
+            email: "user@example.test".into(),
+            username: Some("fixture".into()),
+            display_name: Some("Fixture User".into()),
+            groups: vec!["readers".into()],
+            expires_in_hours: 12,
+        }
+    }
+
+    fn link() -> Result<Link, Box<dyn std::error::Error>> {
+        Ok(Link {
+            url: SecretValue::new("https://identity.example.test/invite?token=fixture"),
+            expiry: "2034-01-01T12:00:00Z".parse()?,
+        })
+    }
+
+    fn invitation() -> Result<Reply, Box<dyn std::error::Error>> {
+        Ok(Reply::Invite(InviteResult {
+            token: SecretValue::new(SENTINEL),
+            result: link()?,
+            email_sent: false,
+        }))
+    }
+
+    #[test]
+    #[trace("FR-098-AC-1", "FR-098-AC-2", "FR-098-AC-3")]
+    fn invite_uses_typed_grant_and_exact_nondefault_expiry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = Recorded::new(scope(), [Ok(invitation()?)]);
+        let report = run_with(Request(Command::Invite(invite())), &mut fixture, || {
+            Err(Failure::protocol())
+        })?;
+        assert_eq!(
+            fixture.actions,
+            [Observation::Invite {
+                tenant_id: OWN.into(),
+                expires_in_hours: 12,
+                name: Some("fixture".into()),
+                groups: vec!["readers".into()],
+            }]
+        );
+        assert!(report.fields.iter().any(|(name, _)| *name == "Invite URL"));
+        fixture.grant = Some(scope());
+        fixture.replies.push_back(Ok(Reply::Done));
+        run_with(
+            Request(Command::Uninvite("user@example.test".into())),
+            &mut fixture,
+            || Err(Failure::protocol()),
+        )?;
+        assert_eq!(
+            fixture.actions.last(),
+            Some(&Observation::Revoke("user@example.test".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-043-AC-5", "FR-099-AC-3", "FR-104-AC-1")]
+    fn failed_claim_does_not_deliver_invitation_or_attempt_vault()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut fixture = Recorded::new(
+            scope(),
+            [
+                Ok(invitation()?),
+                Err(Failure::new(Code::Policy, "Rejected.")),
+            ],
+        );
+        let report = run_with(
+            Request(Command::Create(Create {
+                invite: invite(),
+                tenant: TenantId(OWN.into()),
+                source: PasswordSource::Generated { disclose: false },
+                vault: Some("paper".into()),
+            })),
+            &mut fixture,
+            || Err(Failure::protocol()),
+        )?;
+        assert!(report.status.is_some());
+        assert!(report.disclose.is_none());
+        assert!(
+            report
+                .fields
+                .iter()
+                .all(|(_, value)| !value.contains(SENTINEL))
+        );
+        assert_eq!(fixture.actions.len(), 2);
+        assert_eq!(fixture.actions.last(), Some(&Observation::Claim));
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-099-AC-2", "FR-101-AC-1", "FR-101-AC-2", "FR-095-AC-2")]
+    fn cross_tenant_request_and_response_are_denied() -> Result<(), Failure> {
+        let mut fixture = Recorded::new(scope(), []);
+        let result = run_with(
+            Request(Command::Membership {
+                selector: "user".into(),
+                action: Membership::Add {
+                    tenant: TenantId(OTHER.into()),
+                    role: Role::Member,
+                    default: false,
+                },
+            }),
+            &mut fixture,
+            || Err(Failure::protocol()),
+        );
+        assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
+        assert!(fixture.actions.is_empty());
+        let mut fixture = Recorded::new(
+            scope(),
+            [
+                Ok(Reply::User(USER.into())),
+                Ok(Reply::Memberships(vec![MembershipRow {
+                    tenant: TenantId(OTHER.into()),
+                    label: "private".into(),
+                }])),
+            ],
+        );
+        let result = run_with(
+            Request(Command::Membership {
+                selector: "user".into(),
+                action: Membership::List,
+            }),
+            &mut fixture,
+            || Err(Failure::protocol()),
+        );
+        assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
+        assert_eq!(
+            fixture.actions,
+            [
+                Observation::Lookup("user".into()),
+                Observation::Membership(USER.into())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-100-AC-1", "FR-100-AC-2", "FR-100-AC-3")]
+    fn reset_checks_admitted_expiry_and_rotation_uses_only_rotation_bearer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reset = |expiry| {
+            Authority::Reset(ResetAdmission {
+                grant: TenantGrant {
+                    tenant: TenantId(OWN.into()),
+                },
+                expiry,
+            })
+        };
+        let request = |hours| {
+            Request(Command::Reset {
+                email: "user@example.test".into(),
+                expiry: ResetExpiry(hours),
+            })
+        };
+        let mut fixture = Recorded::new(reset(ResetExpiry(1)), []);
+        let denied = run_with(request(5), &mut fixture, || Err(Failure::protocol()));
+        assert_eq!(denied.err().map(|error| error.code), Some(Code::Denied));
+        assert!(fixture.actions.is_empty());
+        let mut fixture = Recorded::new(reset(ResetExpiry(5)), [Ok(Reply::Reset(link()?))]);
+        run_with(request(5), &mut fixture, || Err(Failure::protocol()))?;
+        assert_eq!(
+            fixture.actions,
+            [Observation::Reset {
+                tenant_id: OWN.into(),
+                expires_in_hours: 5
+            }]
+        );
+        let mut fixture = Recorded::new(
+            Authority::Rotate,
+            [
+                Ok(Reply::RotateToken(RotateToken(SecretValue::new(
+                    "rotation-token",
+                )))),
+                Ok(Reply::Done),
+            ],
+        );
+        run_with(
+            Request(Command::Rotate {
+                email: "user@example.test".into(),
+                source: PasswordSource::Stdin,
+            }),
+            &mut fixture,
+            || Ok(Zeroizing::new("current password\nnew password\n".into())),
+        )?;
+        assert_eq!(
+            fixture.actions,
+            [Observation::PasswordGrant, Observation::Rotate]
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-099-AC-1", "FR-099-AC-2", "FR-095-AC-3", "FR-103-AC-1")]
+    fn explicit_grants_drive_claim_vault_and_test_email() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let claimed = || {
+            Reply::Claim(ClaimResult {
+                user: USER.into(),
+                tenant: TenantId(OWN.into()),
+            })
+        };
+        let mut fixture = Recorded::new(Authority::Claim, [Ok(claimed())]);
+        let report = run_with(
+            Request(Command::Claim {
+                token: SecretValue::new(SENTINEL),
+                source: PasswordSource::Generated { disclose: true },
+            }),
+            &mut fixture,
+            || Err(Failure::protocol()),
+        )?;
+        assert!(report.disclose.is_some());
+        let mut fixture = Recorded::new(
+            scope(),
+            [
+                Ok(invitation()?),
+                Ok(claimed()),
+                Ok(Reply::VaultSaved(true)),
+            ],
+        );
+        let report = run_with(
+            Request(Command::Create(Create {
+                invite: invite(),
+                tenant: TenantId(OWN.into()),
+                source: PasswordSource::Generated { disclose: false },
+                vault: Some("paper".into()),
+            })),
+            &mut fixture,
+            || Err(Failure::protocol()),
+        )?;
+        assert_eq!(fixture.actions.last(), Some(&Observation::Vault));
+        assert!(
+            report
+                .fields
+                .iter()
+                .any(|(name, value)| *name == "Vault" && value == "saved")
+        );
+        let mut fixture = Recorded::new(Authority::TestEmail, [Ok(Reply::Done)]);
+        run_with(
+            Request(Command::TestEmail("user@example.test".into())),
+            &mut fixture,
+            || Err(Failure::protocol()),
+        )?;
+        assert_eq!(
+            fixture.actions,
+            [Observation::TestEmail("user@example.test".into())]
+        );
+        Ok(())
+    }
+}

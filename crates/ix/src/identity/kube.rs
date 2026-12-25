@@ -315,13 +315,13 @@ struct Server<'a> {
 }
 
 #[derive(Serialize)]
-struct ContextBlock {
-    context: Selected,
+struct ContextBlock<'a> {
+    context: Selected<'a>,
 }
 
 #[derive(Serialize)]
-struct Selected {
-    cluster: &'static str,
+struct Selected<'a> {
+    cluster: &'a str,
     user: &'static str,
 }
 
@@ -343,7 +343,7 @@ struct Kubeconfig<'a> {
     #[serde(rename = "current-context")]
     current: &'a str,
     clusters: [Named<ClusterBlock<'a>>; 1],
-    contexts: [Named<ContextBlock>; 1],
+    contexts: [Named<ContextBlock<'a>>; 1],
     users: [Named<UserBlock<'a>>; 1],
 }
 
@@ -357,7 +357,7 @@ fn encode_kubeconfig(
         kind: "Config",
         current: name,
         clusters: [Named {
-            name: "ix-local".into(),
+            name: context.cluster_name().into(),
             body: ClusterBlock {
                 cluster: Server {
                     server: context.server(),
@@ -369,7 +369,7 @@ fn encode_kubeconfig(
             name: name.into(),
             body: ContextBlock {
                 context: Selected {
-                    cluster: "ix-local",
+                    cluster: context.cluster_name(),
                     user: "ix-cli-admin",
                 },
             },
@@ -444,4 +444,60 @@ fn publish(_output: &Path, _folder: &Path, _bytes: &[u8], _force: bool) -> Resul
         Code::Unavailable,
         "Owner-only operator kubeconfig publication requires Unix.",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    #[test]
+    #[trace("FR-102-AC-2", "FR-102-AC-3")]
+    fn kubeconfig_publication_is_owner_only_and_no_clobber()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("issued");
+        publish(&output, directory.path(), b"first", false)?;
+        assert_eq!(output.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            publish(&output, directory.path(), b"second", false)
+                .err()
+                .map(|error| error.code),
+            Some(Code::Conflict)
+        );
+        assert_eq!(std::fs::read(&output)?, b"first");
+        let link = directory.path().join("alias");
+        symlink(&output, &link)?;
+        assert_eq!(
+            publish(&link, directory.path(), b"second", true)
+                .err()
+                .map(|error| error.code),
+            Some(Code::Conflict)
+        );
+        assert_eq!(std::fs::read(&output)?, b"first");
+        publish(&output, directory.path(), b"replacement", true)?;
+        assert_eq!(std::fs::read(&output)?, b"replacement");
+        assert_eq!(output.metadata()?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-102-AC-2")]
+    fn operator_secret_shape_and_encoding_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+        let make = |name: &str, token: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion":"v1","kind":"Secret","type":"kubernetes.io/service-account-token",
+                "metadata":{"name":"ix-cli-admin-token","namespace":"system","annotations":{"kubernetes.io/service-account.name":name}},
+                "data":{"token":token}
+            }))
+        };
+        let valid = make("ix-cli-admin", &STANDARD.encode("synthetic-token"))?;
+        assert_eq!(operator_token(&valid)?.expose_secret(), "synthetic-token");
+        assert!(operator_token(&make("foreign", &STANDARD.encode("synthetic-token"))?).is_err());
+        assert!(operator_token(&make("ix-cli-admin", "***")?).is_err());
+        Ok(())
+    }
 }

@@ -8,6 +8,8 @@ mod admin;
 mod kube;
 mod settings;
 
+pub(crate) use admin::{BootstrapReport, seed_admin};
+
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -114,7 +116,7 @@ impl Report {
     }
 }
 
-fn text(args: &ArgMatches, name: &str) -> Option<&str> {
+fn text<'a>(args: &'a ArgMatches, name: &str) -> Option<&'a str> {
     args.get_one::<String>(name).map(String::as_str)
 }
 
@@ -128,14 +130,7 @@ pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let request = match route {
-        ["reset-admin"] => Operation::Recover(admin::Selector::parse(text(args, "user"))?),
-        ["kubeconfig", "issue"] => Operation::Issue(kube::Issue::parse(args)?),
-        ["config", route @ ..] if route != ["email", "test"] => {
-            Operation::Settings(settings::Request::parse(route, args)?)
-        }
-        _ => Operation::Account(accounts::Request::parse(route, args)?),
-    };
+    let request = Operation::parse(route, args)?;
     let executor = SystemExecutor::process()?;
     let report = match request {
         Operation::Account(request) => accounts::run(request, &mut accounts::Unadmitted, || {
@@ -163,7 +158,7 @@ pub(crate) fn run(
                     lock_root: &lock_root,
                 },
             )?;
-            let context = cluster.context()?;
+            let context = cluster.identity_context()?;
             context.require_inline_auth()?;
             let client = kube::Client::new(&executor, &context);
             match operation {
@@ -189,7 +184,11 @@ pub(crate) fn run(
             }
         }
     };
-    render(route, report, output)
+    render(
+        &format!("ix local auth {}", route.join(" ")),
+        report,
+        output,
+    )
 }
 
 enum Operation {
@@ -199,20 +198,32 @@ enum Operation {
     Account(accounts::Request),
 }
 
+impl Operation {
+    fn parse(route: &[&str], args: &ArgMatches) -> Result<Self, Failure> {
+        Ok(match route {
+            ["reset-admin"] => Self::Recover(admin::Selector::parse(text(args, "user"))?),
+            ["kubeconfig", "issue"] => Self::Issue(kube::Issue::parse(args)?),
+            ["config", route @ ..] if route != ["email", "test"] => {
+                Self::Settings(settings::Request::parse(route, args)?)
+            }
+            _ => Self::Account(accounts::Request::parse(route, args)?),
+        })
+    }
+}
+
 #[implements("FR-104-AC-1", "FR-104-AC-3")]
 fn render(
-    route: &[&str],
+    title: &str,
     report: Report,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let title = format!("ix local auth {}", route.join(" "));
     let rows = report
         .fields
         .iter()
         .map(|(name, value)| ListingRow::Info(name, value))
         .collect::<Vec<_>>();
     let text = output.renderer.listing(
-        &title,
+        title,
         if report.status.is_some() {
             FrameStatus::Failed
         } else {
@@ -233,6 +244,19 @@ fn render(
             .map_err(HostError::OutputWrite)?;
     }
     Ok(exit)
+}
+
+/// Publish only the confirmed bootstrap result after lifecycle completion.
+pub(crate) fn render_bootstrap(
+    report: BootstrapReport,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let mut report = report.into_report();
+    report.field(
+        "Next",
+        "ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml",
+    );
+    render("ix local init", report, output)
 }
 
 #[cfg(unix)]
@@ -292,4 +316,145 @@ fn protected_input(_: &impl Executor) -> Result<zeroize::Zeroizing<String>, Fail
         Code::Unavailable,
         "Protected identity input requires Unix.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    #[test]
+    #[trace("FR-095-AC-3", "FR-097-AC-1", "FR-104-AC-3")]
+    fn all_shipped_identity_leaves_parse_to_typed_handlers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tenant = "72c658aa-34a4-4d76-925a-dbe31d72c0ad";
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["accept-invite"], &["fixture-token", "--generate"]),
+            (&["config", "email", "disable"], &[]),
+            (
+                &["config", "email", "enable"],
+                &[
+                    "--smtp-host",
+                    "smtp.example.test",
+                    "--smtp-port",
+                    "587",
+                    "--smtp-user",
+                    "mailer",
+                    "--from",
+                    "user@example.test",
+                ],
+            ),
+            (&["config", "email", "show"], &[]),
+            (&["config", "email", "test"], &["user@example.test"]),
+            (&["config", "password-reset", "set"], &["disabled"]),
+            (&["config", "password-reset", "show"], &[]),
+            (&["config", "registration", "set"], &["invite_only"]),
+            (&["config", "registration", "show"], &[]),
+            (
+                &["config", "social", "add"],
+                &[
+                    "fixture",
+                    "--display-name",
+                    "Fixture",
+                    "--type",
+                    "oidc",
+                    "--client-id",
+                    "fixture",
+                    "--issuer",
+                    "https://issuer.example.test",
+                ],
+            ),
+            (&["config", "social", "list"], &[]),
+            (&["config", "social", "remove"], &["fixture"]),
+            (&["config", "social", "show"], &["fixture"]),
+            (&["create-user"], &["user@example.test", "--tenant", tenant]),
+            (&["invite"], &["user@example.test"]),
+            (&["kubeconfig", "issue"], &["--output", "fixture.yaml"]),
+            (&["reset-admin"], &[]),
+            (&["reset-user"], &["user@example.test"]),
+            (
+                &["rotate-password"],
+                &[
+                    "user@example.test",
+                    "--current-password-stdin",
+                    "--generate",
+                ],
+            ),
+            (
+                &["tenant", "add"],
+                &["user@example.test", "--tenant", tenant],
+            ),
+            (&["tenant", "list"], &["user@example.test"]),
+            (
+                &["tenant", "remove"],
+                &["user@example.test", "--tenant", tenant],
+            ),
+            (
+                &["tenant", "set-default"],
+                &["user@example.test", "--tenant", tenant],
+            ),
+            (&["uninvite"], &["user@example.test"]),
+        ];
+        for (route, input) in cases {
+            let argv = ["ix", "local", "auth"]
+                .into_iter()
+                .chain(route.iter().copied())
+                .chain(input.iter().copied());
+            let matches = crate::routes::command().try_get_matches_from(argv)?;
+            let mut leaf = &matches;
+            for node in ["local", "auth"].into_iter().chain(route.iter().copied()) {
+                leaf = leaf
+                    .subcommand_matches(node)
+                    .ok_or_else(|| io::Error::other("Missing native identity route."))?;
+            }
+            let _ = Operation::parse(route, leaf)?;
+        }
+        let matches = crate::routes::command().try_get_matches_from([
+            "ix",
+            "local",
+            "admin-reset",
+            "--user",
+            "operator",
+        ])?;
+        let alias = matches
+            .subcommand_matches("local")
+            .and_then(|local| local.subcommand_matches("admin-reset"))
+            .ok_or_else(|| io::Error::other("Missing admin-reset alias."))?;
+        assert!(matches!(
+            Operation::parse(&["reset-admin"], alias)?,
+            Operation::Recover(Some(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-095-AC-3", "FR-104-AC-2", "FR-104-AC-3")]
+    fn native_dispatch_refuses_unadmitted_invitation_without_printing_its_token() {
+        let args = [
+            "ix",
+            "local",
+            "auth",
+            "accept-invite",
+            "synthetic-token-do-not-log",
+            "--generate",
+        ]
+        .map(OsString::from);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = crate::execute(
+            &args,
+            &crate::dispatch::BaseDistribution::new(),
+            &mut stdout,
+            &mut stderr,
+            &crate::terminal::Terminal::piped(),
+        );
+        assert_eq!(exit, ExitCode::FAILURE);
+        assert!(stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert!(stderr.contains("admitted local identity provider"));
+        assert!(!stderr.contains("synthetic-token-do-not-log"));
+    }
 }

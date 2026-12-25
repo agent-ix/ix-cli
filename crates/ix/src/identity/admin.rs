@@ -371,19 +371,30 @@ fn admin_email(domain: &str) -> Result<String, Failure> {
     accounts::email(&format!("admin@{domain}"))
 }
 
+/// Confirmed seed output retained until the bootstrap controller reaches success.
+pub(crate) struct BootstrapReport(Credential);
+
+impl BootstrapReport {
+    pub(super) fn into_report(self) -> Report {
+        self.0.report()
+    }
+}
+
 /// Identity stage for the selected deployment provider's AGE-2349 bootstrap adapter.
 #[implements("FR-096-AC-1", "FR-096-AC-2", "FR-096-AC-4")]
-pub(super) fn seed_admin(
+pub(crate) fn seed_admin(
     executor: &impl Executor,
     context: &Context,
     domain: &str,
-) -> Result<(), Error> {
+) -> Result<BootstrapReport, Error> {
+    context.require_inline_auth()?;
     let client = Client::new(executor, context);
-    let operation = || -> Result<(), Failure> {
+    let operation = || -> Result<BootstrapReport, Failure> {
         let address = admin_email(domain)?;
         preflight(&client)?;
         let credential = seed(&client, &address)?;
-        publish_credential(&client, &credential)
+        publish_credential(&client, &credential)?;
+        Ok(BootstrapReport(credential))
     };
     operation().map_err(|failure| {
         Error::new(
@@ -395,4 +406,299 @@ pub(super) fn seed_admin(
             failure.to_string(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::ffi::OsStr;
+    use std::net::SocketAddr;
+    use std::path::Path;
+
+    use ix_cluster::{
+        ApiConnection, ApiReadiness, Cluster, CommandRequest, CommandResult, Environment, Program,
+        Target,
+    };
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    const SECRET_SENTINEL: &str = "fixture-bootstrap-temporary";
+    const KUBECONFIG: &[u8] = br#"{
+      "apiVersion":"v1","kind":"Config","current-context":"kind-platform",
+      "clusters":[{"name":"selected","cluster":{"server":"https://127.0.0.1:54321","certificate-authority-data":"fixture"}}],
+      "contexts":[{"name":"kind-platform","context":{"cluster":"selected","user":"operator"}}],
+      "users":[{"name":"operator","user":{"token":"synthetic-operator"}}]
+    }"#;
+
+    #[derive(Default)]
+    struct ExecutorFixture {
+        log: RefCell<Vec<String>>,
+        replies: RefCell<VecDeque<ProtectedCommandResult>>,
+        writes: RefCell<usize>,
+        deny: bool,
+        publish_fails: bool,
+    }
+
+    impl ExecutorFixture {
+        fn context(&self, lock_root: &Path) -> Result<Context, Error> {
+            Cluster::connect(
+                self,
+                Target::try_new(None)?,
+                Environment {
+                    docker_context: None,
+                    docker_host: Some(OsStr::new("unix:///fixture/docker.sock")),
+                    kubeconfig: None,
+                    lock_root,
+                },
+            )?
+            .identity_context()
+        }
+    }
+
+    impl Executor for ExecutorFixture {
+        fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
+            let args = request
+                .args
+                .iter()
+                .map(|arg| arg.to_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            self.log.borrow_mut().push(args.join(" "));
+            assert!(!args.iter().any(|arg| arg.contains(SECRET_SENTINEL)));
+            let bytes = match (request.program, args.as_slice()) {
+                (Program::Docker, ["info", ..]) => b"fixture-daemon".to_vec(),
+                (Program::Kind, ["get", "kubeconfig", ..])
+                | (Program::Kubectl, ["config", "view", ..]) => KUBECONFIG.to_vec(),
+                (Program::Kubectl, ["--context", "kind-platform", "auth", "can-i", ..]) => {
+                    assert!(request.kubeconfig.is_some());
+                    if self.deny {
+                        b"no".to_vec()
+                    } else {
+                        b"yes".to_vec()
+                    }
+                }
+                (
+                    Program::Kubectl,
+                    [
+                        "--context",
+                        "kind-platform",
+                        "get",
+                        "deployment/identity",
+                        ..,
+                    ],
+                ) => b"{}".to_vec(),
+                (
+                    Program::Kubectl,
+                    [
+                        "--context",
+                        "kind-platform",
+                        "get",
+                        "secret/admin-bootstrap",
+                        ..,
+                    ],
+                ) => Vec::new(),
+                (Program::Kubectl, ["--context", "kind-platform", "apply", ..]) => {
+                    *self.writes.borrow_mut() += 1;
+                    let manifest: serde_json::Value = serde_json::from_slice(request.input)
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Failed, "Fixture manifest decode failed.")
+                        })?;
+                    assert_eq!(
+                        manifest.pointer("/metadata/namespace"),
+                        Some(&serde_json::json!("system"))
+                    );
+                    assert_eq!(
+                        manifest.pointer("/data/password"),
+                        Some(&serde_json::json!(STANDARD.encode(SECRET_SENTINEL)))
+                    );
+                    if self.publish_fails {
+                        return Ok(CommandResult {
+                            code: Some(1),
+                            stdout: Vec::new(),
+                        });
+                    }
+                    Vec::new()
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Provider,
+                        "Unexpected fixture request.",
+                    ));
+                }
+            };
+            Ok(CommandResult {
+                code: Some(0),
+                stdout: bytes,
+            })
+        }
+
+        fn execute_protected(
+            &self,
+            request: CommandRequest<'_>,
+        ) -> Result<ProtectedCommandResult, Error> {
+            let args = request
+                .args
+                .iter()
+                .map(|arg| arg.to_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            assert!(args.starts_with(&[
+                "--context",
+                "kind-platform",
+                "exec",
+                "-n",
+                AUTH,
+                DEPLOYMENT,
+                "--",
+                "python",
+                "-m",
+                "identity.cli"
+            ]));
+            assert!(request.kubeconfig.is_some());
+            assert!(request.input.is_empty());
+            self.log.borrow_mut().push(args.join(" "));
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| Error::new(ErrorCode::Provider, "Missing fixture response."))
+        }
+
+        fn connect_api(&self, _: SocketAddr, _: Duration) -> Result<ApiConnection, Error> {
+            Err(Error::new(
+                ErrorCode::Provider,
+                "Unexpected network probe in recorded fixture.",
+            ))
+        }
+
+        fn api_readiness(&self, _: &Context, _: Duration) -> Result<ApiReadiness, Error> {
+            Err(Error::new(
+                ErrorCode::Provider,
+                "Unexpected readiness request in recorded fixture.",
+            ))
+        }
+
+        fn check_cancelled(&self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn error_reply(code: i32, error: &str) -> ProtectedCommandResult {
+        ProtectedCommandResult {
+            code: Some(code),
+            stdout: Zeroizing::new(Vec::new()),
+            stderr: Zeroizing::new(format!(r#"{{"error":"{error}","detail":"{SECRET_SENTINEL}"}}command terminated with exit code {code}"#).into_bytes()),
+        }
+    }
+
+    fn credential_reply() -> Result<ProtectedCommandResult, serde_json::Error> {
+        Ok(ProtectedCommandResult {
+            code: Some(0),
+            stdout: Zeroizing::new(serde_json::to_vec(&serde_json::json!({
+                "user_id":"d55b9574-9bd5-4d8a-98fb-25706ded5d1c", "username":"admin",
+                "email":"admin@example.test","password": SECRET_SENTINEL,
+                "expires_at":"2099-01-01T12:00:00Z","login_url":"https://identity.example.test/login"
+            }))?),
+            stderr: Zeroizing::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    #[trace("FR-097-AC-1", "FR-097-AC-2", "FR-097-AC-3", "FR-104-AC-1")]
+    fn recovery_binds_selector_and_refuses_seed_for_named_missing_admin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let fixture = ExecutorFixture::default();
+        let context = fixture.context(dir.path())?;
+        let client = Client::new(&fixture, &context);
+        fixture
+            .replies
+            .borrow_mut()
+            .push_back(error_reply(4, "no_admin_found"));
+        let failure = recover(&client, Selector::parse(Some("operator"))?, "example.test").err();
+        assert_eq!(
+            failure.as_ref().map(|error| error.code),
+            Some(Code::Missing)
+        );
+        assert!(failure.is_some_and(|error| !error.to_string().contains(SECRET_SENTINEL)));
+        assert_eq!(*fixture.writes.borrow(), 0);
+        assert!(
+            !fixture
+                .log
+                .borrow()
+                .iter()
+                .any(|line| line.contains("init-admin"))
+        );
+        fixture.replies.borrow_mut().push_back(credential_reply()?);
+        let report = recover(
+            &client,
+            Selector::parse(Some("operator@example.test"))?,
+            "example.test",
+        )?;
+        assert_eq!(*fixture.writes.borrow(), 1);
+        assert!(
+            fixture
+                .log
+                .borrow()
+                .iter()
+                .any(|line| line.contains("--email operator@example.test"))
+        );
+        assert!(
+            report
+                .fields
+                .iter()
+                .any(|(name, value)| *name == "Temp password" && value == SECRET_SENTINEL)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-096-AC-1", "FR-096-AC-2", "FR-096-AC-4")]
+    fn fresh_bootstrap_cannot_recreate_an_unobserved_or_consumed_secret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let first = ExecutorFixture {
+            publish_fails: true,
+            ..ExecutorFixture::default()
+        };
+        first.replies.borrow_mut().push_back(credential_reply()?);
+        let error = seed_admin(&first, &first.context(dir.path())?, "example.test").err();
+        assert!(error.is_some_and(|error| error.to_string().contains("publication is unresolved")));
+        assert_eq!(*first.writes.borrow(), 1);
+        for history in ["publication failed", "credential consumed"] {
+            let retry = ExecutorFixture::default();
+            retry
+                .replies
+                .borrow_mut()
+                .push_back(error_reply(2, "admin_exists"));
+            let error = seed_admin(&retry, &retry.context(dir.path())?, "example.test").err();
+            assert!(
+                error.is_some_and(|error| error
+                    .to_string()
+                    .contains("publication could not be verified")),
+                "{history}"
+            );
+            assert_eq!(*retry.writes.borrow(), 0);
+            assert!(
+                !retry
+                    .log
+                    .borrow()
+                    .iter()
+                    .any(|line| line.contains("reset-admin"))
+            );
+        }
+        let denied = ExecutorFixture {
+            deny: true,
+            ..ExecutorFixture::default()
+        };
+        let error = seed_admin(&denied, &denied.context(dir.path())?, "example.test").err();
+        assert!(error.is_some_and(|error| error.to_string().contains("lacks")));
+        assert!(
+            !denied
+                .log
+                .borrow()
+                .iter()
+                .any(|line| line.contains("init-admin"))
+        );
+        Ok(())
+    }
 }
