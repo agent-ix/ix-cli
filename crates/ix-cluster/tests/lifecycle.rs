@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{
     ApiConnection, ApiReadiness, BootstrapCapabilities, BootstrapConfig, BootstrapRequest,
-    BootstrapServices, CatalogEntry, Cluster, CommandRequest, CommandResult, Context,
-    CredentialBroker, DownReport, Environment, Error, ErrorCode, Executor, ManifestSource,
+    BootstrapServices, CatalogEntry, Cluster, ClusterIdentity, CommandRequest, CommandResult,
+    Context, CredentialBroker, DownReport, Environment, Error, ErrorCode, Executor, ManifestSource,
     MemberOutcome, Mount, Phase, PhaseResult, Power, Program, PromptReply, Question, RefreshMode,
     Target, TunnelHook,
 };
@@ -840,8 +840,8 @@ fn power_retries_only_remaining_members_and_rejects_unowned_nodes()
 struct WarningHook;
 
 impl TunnelHook for WarningHook {
-    fn reconcile(&mut self, target: &Target, context: &Context) -> Result<(), Error> {
-        assert_eq!(target.name(), TARGET);
+    fn reconcile(&mut self, identity: &ClusterIdentity, context: &Context) -> Result<(), Error> {
+        assert_eq!(identity.name(), TARGET);
         assert_eq!(context.name(), "kind-example");
         Err(unavailable("synthetic tunnel failure"))
     }
@@ -850,7 +850,7 @@ impl TunnelHook for WarningHook {
 struct ContendingHook<'a>(&'a Cluster<'a, Fixture>);
 
 impl TunnelHook for ContendingHook<'_> {
-    fn reconcile(&mut self, _target: &Target, _context: &Context) -> Result<(), Error> {
+    fn reconcile(&mut self, _identity: &ClusterIdentity, _context: &Context) -> Result<(), Error> {
         let attempted = self.0.power(Power::Stop, None);
         assert_eq!(
             attempted.err().map(|error| error.code()),
@@ -1307,6 +1307,48 @@ fn certificate_retry_observes_both_actual_leaf_certs() -> Result<(), Box<dyn std
     assert_eq!(
         fixture.writes(),
         ["apply ix-dev-wildcard-cert", "apply ix-tls"]
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-120-AC-3")]
+fn a_deployment_refresh_warns_where_the_explicit_route_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    let cluster = fixture.cluster(tmp.path())?;
+    let hosts = ["dev.ix".to_owned(), "luna.ix".to_owned()];
+    let requested = BTreeSet::from(["*.dev.ix".into(), "*.luna.ix".into()]);
+    {
+        let mut state = fixture.state.borrow_mut();
+        for leaf in [WILDCARD, INGRESS] {
+            state.leaves.insert(leaf.to_owned(), requested.clone());
+            state.issued.insert(leaf.to_owned(), false);
+        }
+    }
+    assert!(cluster.refresh_for_deployment(&hosts, TIMEOUT)?.is_none());
+    let applied = ["apply ix-dev-wildcard-cert", "apply ix-tls"];
+    assert_eq!(fixture.writes(), applied);
+    assert!(cluster.refresh_for_deployment(&hosts, TIMEOUT)?.is_none());
+    assert_eq!(fixture.writes(), applied);
+
+    fixture.state.borrow_mut().leaf_fault = Some((INGRESS, LeafFault::SecretRefused));
+    let warning = cluster.refresh_for_deployment(&hosts, TIMEOUT)?;
+    assert_eq!(warning.map(|error| error.code()), Some(ErrorCode::Provider));
+    let explicit = cluster.refresh(RefreshMode::IfNeeded, &hosts, TIMEOUT);
+    assert_eq!(
+        explicit.err().map(|error| error.code()),
+        Some(ErrorCode::Provider)
+    );
+    fixture.state.borrow_mut().leaf_fault = None;
+    fixture.state.borrow_mut().cancelled = true;
+    assert_eq!(
+        cluster
+            .refresh_for_deployment(&hosts, TIMEOUT)
+            .err()
+            .map(|error| error.code()),
+        Some(ErrorCode::Interrupted)
     );
     Ok(())
 }

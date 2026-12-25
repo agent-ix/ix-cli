@@ -6,6 +6,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ pub(crate) mod tests;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::tunnel::AutoStart;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -45,6 +47,42 @@ impl Route {
             Self::Status => "ix local cluster status",
             Self::Refresh => "ix local cluster refresh-cert",
             Self::Down => "ix local cluster down",
+        }
+    }
+}
+
+/// Provider selection captured from the process environment.
+pub(crate) struct Ambient {
+    docker_context: Option<OsString>,
+    docker_host: Option<OsString>,
+    kubeconfig: Option<OsString>,
+    lock_root: PathBuf,
+}
+
+impl Ambient {
+    pub(crate) fn capture() -> Result<Self, Error> {
+        let set = |name| env::var_os(name).filter(|value| !value.is_empty());
+        Ok(Self {
+            docker_context: set("DOCKER_CONTEXT"),
+            docker_host: set("DOCKER_HOST"),
+            kubeconfig: set("KUBECONFIG"),
+            lock_root: home::home_dir()
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "Could not resolve the cluster lock directory.",
+                    )
+                })?
+                .join(".cache/ix/cluster-locks"),
+        })
+    }
+
+    pub(crate) fn environment(&self) -> Environment<'_> {
+        Environment {
+            docker_context: self.docker_context.as_deref(),
+            docker_host: self.docker_host.as_deref(),
+            kubeconfig: self.kubeconfig.as_deref(),
+            lock_root: &self.lock_root,
         }
     }
 }
@@ -73,28 +111,9 @@ pub(crate) fn run(
         .into());
     }
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-    let lock_root = home::home_dir()
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "Could not resolve the cluster lock directory.",
-            )
-        })?
-        .join(".cache/ix/cluster-locks");
-    let docker_context = env::var_os("DOCKER_CONTEXT").filter(|value| !value.is_empty());
-    let docker_host = env::var_os("DOCKER_HOST").filter(|value| !value.is_empty());
-    let kubeconfig = env::var_os("KUBECONFIG").filter(|value| !value.is_empty());
+    let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
-    let bound = Cluster::connect(
-        &executor,
-        target,
-        Environment {
-            docker_context: docker_context.as_deref(),
-            docker_host: docker_host.as_deref(),
-            kubeconfig: kubeconfig.as_deref(),
-            lock_root: &lock_root,
-        },
-    )?;
+    let bound = Cluster::connect(&executor, target, ambient.environment())?;
     perform(route, args, output, &bound, &executor)
 }
 
@@ -114,7 +133,9 @@ fn perform<E: Executor>(
             let auto_start = local
                 .get("tunnel.autoStart")
                 .is_some_and(|value| value.as_bool() == Some(true));
-            let mut tunnel = MissingTunnel;
+            let credentials = |chart: &_| crate::tunnel::stored_credentials(args, chart);
+            let roots = crate::config::invocation_roots(args)?;
+            let mut tunnel = AutoStart::new(roots, executor, &credentials);
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
             render_power(output, route, bound.power(Power::Start, hook))
         }
@@ -164,17 +185,6 @@ fn perform<E: Executor>(
     }
 }
 
-struct MissingTunnel;
-
-impl ix_cluster::TunnelHook for MissingTunnel {
-    fn reconcile(&mut self, _target: &Target, _context: &ix_cluster::Context) -> Result<(), Error> {
-        Err(Error::new(
-            ErrorCode::Unavailable,
-            "Tunnel auto-start is unavailable in this installation.",
-        ))
-    }
-}
-
 fn process_env(name: &str) -> Option<OsString> {
     env::var_os(name)
 }
@@ -208,7 +218,7 @@ fn certificate_timeout() -> Result<Duration, Error> {
     }
 }
 
-fn has_prompt(args: &ArgMatches) -> bool {
+pub(crate) fn has_prompt(args: &ArgMatches) -> bool {
     io::stdin().is_terminal()
         && io::stderr().is_terminal()
         && env::var_os("TERM").is_none_or(|term| term != "dumb")

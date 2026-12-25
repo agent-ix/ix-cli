@@ -54,16 +54,18 @@ tunnel: {
 }
 ```
 
-`tunnel.exposed` is operator intent: each map key is a release name
+For npm, `tunnel.exposed` is the source of operator intent. Each map key is a release name
 (equal to the umbrella name in image mode, or the entry-service name
 in source mode) that should be tunnel-routed. `hostname: null` means
 "derive `<release>.<baseDomain>`"; a string overrides with an explicit
-FQDN. The map is mutated by `ix tunnel expose` / `unexpose` and is the
-source of truth — the helm release values are the *effect*, not the
-intent. Every `ix up` install pass reads this map and emits the
+FQDN. The map is mutated by `ix tunnel expose` / `unexpose`. Every npm
+`ix up` install pass reads this map and emits the
 matching `--set-string` flags so tunnel exposure survives `ix down`
 + `ix up`. `ix tunnel up` walks the map after cloudflared is healthy
-and re-applies any drifted overlays.
+and re-applies any drifted overlays. Rust uses verified per-release intent
+and applies the legacy map only through explicit target resolution.
+[FR-126](./FR-126-bind-tunnel-intent-to-release.md),
+[FR-129](./FR-129-reconcile-tunnel-on-restart-and-deploy.md)
 
 Persisted at `~/.config/ix/config.d/local.yaml`. `ix config get/set
 local tunnel.<key>` operates through the standard `config` command
@@ -82,12 +84,18 @@ shared infra in the four-tier namespace contract). One Deployment, one ConfigMap
 `ingress-nginx-controller.ingress-nginx.svc:443` with
 `originRequest.noTLSVerify: true` and `httpHostHeader: ""` so the
 incoming Host is preserved), one Secret holding `TUNNEL_TOKEN`. The
-chart's `tunnelToken` value is required and is passed via
-`--set-string` from the CLI; helm `tpl fail`s if it's missing.
+legacy chart requires `tunnelToken` as a Helm value. The npm CLI supplied
+it on the Helm command line. Rust requires an admitted chart that accepts
+an existing Secret reference and keeps credential bytes out of Helm
+values and release history. [FR-123](./FR-123-reconcile-cloudflared-workload.md)
 
 ### CLI surface
 
-All under the `ix tunnel` topic in `apps/ix`:
+The following spells describe the npm baseline in `apps/ix`. Native routes
+keep those spellings and apply the verified release, intent and credential
+contracts. [FR-122](./FR-122-admit-tunnel-credentials.md),
+[FR-126](./FR-126-bind-tunnel-intent-to-release.md),
+[FR-129](./FR-129-reconcile-tunnel-on-restart-and-deploy.md)
 
 | Command                    | Behavior                                                                                            |
 | -------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -100,11 +108,11 @@ All under the `ix tunnel` topic in `apps/ix`:
 | `ix up <app> --expose`     | Convenience: invokes `expose` after a successful image-mode `up`. Skips `"all"` and source mode.    |
 
 After cloudflared comes up (whether via `ix tunnel up` or the
-auto-start hook), the runner reconciles every entry in
+auto-start hook), the npm runner reconciles every entry in
 `tunnel.exposed`: each release that exists gets its overlay
 reapplied (idempotent under `--reuse-values`); releases that don't
 exist yet are reported as `skipped — no release yet` and don't fail
-the reconcile.
+the reconcile. Native reconciliation follows [FR-129](./FR-129-reconcile-tunnel-on-restart-and-deploy.md).
 
 The oclif topic `"tunnel"` is registered in `apps/ix/package.json`
 under `oclif.topics`. Each command above MUST be registered as a build
@@ -135,8 +143,8 @@ both, returns `{ token, baseDomain }`. Off a TTY (CI, headless) it
 throws the same actionable error as `requireCloudflareToken`. The
 contract:
 
-- Token in env or backend AND `tunnel.baseDomain` set → no prompt,
-  no writes (idempotent).
+- Token in env or backend and a valid configured or default base domain →
+  no prompt and no writes.
 - Token missing, TTY available → `PasswordPrompt` for token, then
   `TextPrompt` for base domain (default = current schema default).
   Token persists to SecretsService; base domain persists to
@@ -145,8 +153,6 @@ contract:
   message names `IX_CF_TUNNEL_TOKEN`, `ix secrets set
   cloudflare-tunnel-token`, and notes the no-TTY refusal. CI never
   blocks on stdin.
-- Token present, base domain at schema default, TTY available →
-  prompt for base domain only.
 
 This is the only command path that prompts. `ix cluster start`
 auto-start, `ix tunnel expose`/`unexpose`, and `ix up --expose` all
@@ -198,14 +204,16 @@ Required by the [FR-037](./FR-037-multi-host-ingress-config.md) security boundar
 in must remain unreachable on the public suffix even when the
 suffix is in `global.tunnelBaseDomains`.
 
-Implementation reads the current values via
+The npm implementation reads the current values via
 `helm get values <release> -o json --all`, computes a YAML overlay,
 writes it to a temp file, and runs `helm upgrade --reuse-values -f
 <file>`. Sibling subcharts are absent from the overlay so
 `--reuse-values` keeps their existing values intact. The overlay
 merge is implemented as pure functions
 (`buildExposeOverlay`, `buildUnexposeOverlay`) so it is unit-testable
-without helm or kubectl.
+without helm or kubectl. Rust applies and removes only the proven per-release
+projection. [FR-127](./FR-127-apply-verified-exposure.md),
+[FR-128](./FR-128-remove-tunnel-exposure-durably.md)
 
 ### One-time operator setup (out of scope of CLI)
 
@@ -231,7 +239,7 @@ without helm or kubectl.
 | FR-038-AC-8 | `buildExposeOverlay({}, "agent-ix.dev", null, null)` writes `global.tunnelBaseDomains: ["agent-ix.dev"]` and `ix-service.ingress.exposeOnTunnel: true`. The toggle MUST land on the `ix-service.ingress` path because every service-wrapper chart at this org composes ix-service as a named subchart — writing at the wrapper-chart's bare `ingress.<key>` would silently no-op, which for a security gate is worse than not having the flag at all. The overlay never writes `extraBaseDomains` or `exposeExtraHosts` — those are the LAN scope and remain operator-managed. | Test |
 | FR-038-AC-9 | `buildExposeOverlay` is idempotent — re-exposing a release whose `global.tunnelBaseDomains` already contains the base domain does not duplicate it. | Test |
 | FR-038-AC-10 | When given an `entryKey`, `buildExposeOverlay` routes the ingress flip through `<entryKey>.ix-service.ingress` (the actual ix-service subchart values inside the wrapper). The overlay MUST NOT contain entries for sibling subcharts so `helm upgrade --reuse-values -f <file>` keeps their values intact. Other keys inside the same `<entryKey>.ix-service` block (e.g. `fullnameOverride`) round-trip unchanged. | Test |
-| FR-038-AC-11 | `buildUnexposeOverlay` removes the base domain from `global.tunnelBaseDomains`, sets `ingress.exposeOnTunnel: false`, and strips any `ingress.extraHosts` entries that end with `.<baseDomain>` (operator-supplied hosts under other suffixes are preserved). LAN keys (`extraBaseDomains`, `exposeExtraHosts`) are not touched. | Test |
+| FR-038-AC-11 | npm only. `buildUnexposeOverlay` removes the base domain from `global.tunnelBaseDomains`, sets `ingress.exposeOnTunnel: false`, and strips any `ingress.extraHosts` entries that end with `.<baseDomain>` (operator-supplied hosts under other suffixes are preserved). LAN keys (`extraBaseDomains`, `exposeExtraHosts`) are not touched. Native removal follows [FR-128](./FR-128-remove-tunnel-exposure-durably.md). | Test |
 | FR-038-AC-12 | `helm template charts/cloudflared --set tunnelToken=...` renders a Deployment, ConfigMap, and Secret. With `tunnelToken` empty/missing, the template fails with the exact error `cloudflared: .Values.tunnelToken is required (pass via '--set-string tunnelToken=…')`. | Test |
 | FR-038-AC-13 | With `tunnel.autoStart=false` and the cluster reachable, `runClusterStart` produces no cloudflared install call and no tunnel-related Listing. | Test |
 | FR-038-AC-14 | With `tunnel.autoStart=true` and a resolvable token, `runClusterStart` invokes `runTunnelUp(config)` after the API server is reachable and renders a `passed` tunnel Listing. | Test |
@@ -246,11 +254,11 @@ without helm or kubectl.
 | FR-038-AC-25 | `ix tunnel domain` (no arg) prints the current `tunnel.baseDomain`. `ix tunnel domain <value>` validates, persists, and reports the new value plus a reminder to verify the matching `*.<value>` CNAME in Cloudflare DNS. | Test |
 | FR-038-AC-18 | `ix tunnel down` with no installed release exits zero (idempotent). | Test |
 | FR-038-AC-19 | Every `apps/ix/src/commands/tunnel/*.ts` command has a matching `apps/ix/vite.config.ts` build entry and is emitted under `dist/commands/tunnel/*`. | Test |
-| FR-038-AC-26 | `buildTunnelSetArgs(tunnel, release, null)` returns `[]` when `tunnel.exposed[release]` is absent (so install paths can append the result unconditionally without leaking tunnel keys onto releases that have no expose intent). | Test |
-| FR-038-AC-27 | `buildTunnelSetArgs(tunnel, release, null)` for an exposed single-service release emits `global.tunnelBaseDomains[0]=<base>` and `ix-service.ingress.exposeOnTunnel=true`. With a non-null `entryKey`, the toggle is `<entryKey>.ix-service.ingress.exposeOnTunnel=true` and the wrapper-level/top-level forms are NOT set — non-entry subcharts must never inherit exposure, and a wrapper-level toggle would silently no-op (the value isn't read by ix-service). | Test |
-| FR-038-AC-28 | `buildTunnelSetArgs` with a non-null `tunnel.exposed[release].hostname` appends `<entryKey>.ix-service.ingress.extraHosts[0]=<override>` (or `ix-service.ingress.extraHosts[0]=<override>` for single-service releases). Same `ix-service.` prefix rationale as AC-8. | Test |
-| FR-038-AC-29 | `runTunnelExposeCommand` persists the release's intent into `tunnel.exposed` after the helm upgrade succeeds. `runTunnelUnexposeCommand` removes the entry. Subsequent `loadTunnelConfig()` reads reflect the change. | Test |
-| FR-038-AC-30 | After cloudflared install succeeds, `runTunnelUpCommand` reconciles every entry in `tunnel.exposed` by calling `exposeApp` (idempotent). Releases that don't exist yet produce a `skipped` row and do not fail the reconcile; helm errors produce a `failed` row and the command exits non-zero. | Test |
+| FR-038-AC-26 | npm only. `buildTunnelSetArgs(tunnel, release, null)` returns `[]` when `tunnel.exposed[release]` is absent. | Test |
+| FR-038-AC-27 | npm only. `buildTunnelSetArgs(tunnel, release, null)` for an exposed single-service release emits `global.tunnelBaseDomains[0]=<base>` and `ix-service.ingress.exposeOnTunnel=true`. With a non-null `entryKey`, it emits `<entryKey>.ix-service.ingress.exposeOnTunnel=true` and keeps wrapper, top-level and sibling values unchanged. Native entry projection follows [FR-127](./FR-127-apply-verified-exposure.md). | Test |
+| FR-038-AC-28 | npm only. `buildTunnelSetArgs` with a non-null `tunnel.exposed[release].hostname` appends `<entryKey>.ix-service.ingress.extraHosts[0]=<override>` (or `ix-service.ingress.extraHosts[0]=<override>` for single-service releases). Native host admission and projection follow [FR-127](./FR-127-apply-verified-exposure.md). | Test |
+| FR-038-AC-29 | npm only. `runTunnelExposeCommand` persists the release's intent into `tunnel.exposed` after the Helm upgrade succeeds. `runTunnelUnexposeCommand` removes the entry. Subsequent `loadTunnelConfig()` reads reflect the change. Native intent follows [FR-126](./FR-126-bind-tunnel-intent-to-release.md) through [FR-128](./FR-128-remove-tunnel-exposure-durably.md). | Test |
+| FR-038-AC-30 | npm only. After cloudflared install succeeds, `runTunnelUpCommand` reconciles every entry in `tunnel.exposed` by calling `exposeApp` (idempotent). Absent releases produce a `skipped` row, and per-release Helm errors produce a `failed` row. Native reconciliation and its nonzero failure status follow [FR-129-AC-2](./FR-129-reconcile-tunnel-on-restart-and-deploy.md#acceptance-criteria). | Test |
 
 - **FR-038-AC-1**: A missing `tunnel` group in the persisted YAML
   yields `{ autoStart: false, baseDomain: "agent-ix.dev", tunnelId:
@@ -294,12 +302,12 @@ null)` writes `global.tunnelBaseDomains: ["agent-ix.dev"]` and
   `helm upgrade --reuse-values -f <file>` keeps their values intact.
   Other keys inside the same `<entryKey>.ix-service` block (e.g.
   `fullnameOverride`) round-trip unchanged.
-- **FR-038-AC-11**: `buildUnexposeOverlay` removes the base domain
+- **FR-038-AC-11**: npm only. `buildUnexposeOverlay` removes the base domain
   from `global.tunnelBaseDomains`, sets `ingress.exposeOnTunnel:
 false`, and strips any `ingress.extraHosts` entries that end with
   `.<baseDomain>` (operator-supplied hosts under other suffixes are
   preserved). LAN keys (`extraBaseDomains`, `exposeExtraHosts`) are
-  not touched.
+  not touched. Native removal follows [FR-128](./FR-128-remove-tunnel-exposure-durably.md).
 - **FR-038-AC-12**: `helm template charts/cloudflared --set
 tunnelToken=...` renders a Deployment, ConfigMap, and Secret. With
   `tunnelToken` empty/missing, the template fails with the exact
@@ -346,32 +354,35 @@ namespace '<ns>'. Run \`ix up <app>\` first.`
 - **FR-038-AC-19**: Every `apps/ix/src/commands/tunnel/*.ts` command has
   a matching `apps/ix/vite.config.ts` build entry and is emitted under
   `dist/commands/tunnel/*`.
-- **FR-038-AC-26**: `buildTunnelSetArgs(tunnel, release, null)` returns
+- **FR-038-AC-26**: npm only. `buildTunnelSetArgs(tunnel, release, null)` returns
   `[]` when `tunnel.exposed[release]` is absent (so install paths can
   append the result unconditionally without leaking tunnel keys onto
   releases that have no expose intent).
-- **FR-038-AC-27**: `buildTunnelSetArgs(tunnel, release, null)` for an
+- **FR-038-AC-27**: npm only. `buildTunnelSetArgs(tunnel, release, null)` for an
   exposed single-service release emits
   `global.tunnelBaseDomains[0]=<base>` and
   `ix-service.ingress.exposeOnTunnel=true`. With a non-null
   `entryKey`, the toggle is `<entryKey>.ix-service.ingress.exposeOnTunnel=true`
   and the wrapper-level/top-level forms are NOT set — non-entry
   subcharts must never inherit exposure, and a wrapper-level toggle
-  would silently no-op (the value isn't read by ix-service).
-- **FR-038-AC-28**: `buildTunnelSetArgs` with a non-null
+  would silently no-op (the value isn't read by ix-service). Native entry
+  projection follows [FR-127](./FR-127-apply-verified-exposure.md).
+- **FR-038-AC-28**: npm only. `buildTunnelSetArgs` with a non-null
   `tunnel.exposed[release].hostname` appends
   `<entryKey>.ix-service.ingress.extraHosts[0]=<override>` (or
   `ix-service.ingress.extraHosts[0]=<override>` for single-service
-  releases). Same `ix-service.` prefix rationale as AC-8.
-- **FR-038-AC-29**: `runTunnelExposeCommand` persists the release's
+  releases). Native host admission and projection follow [FR-127](./FR-127-apply-verified-exposure.md).
+- **FR-038-AC-29**: npm only. `runTunnelExposeCommand` persists the release's
   intent into `tunnel.exposed` after the helm upgrade succeeds.
   `runTunnelUnexposeCommand` removes the entry. Subsequent
-  `loadTunnelConfig()` reads reflect the change.
-- **FR-038-AC-30**: After cloudflared install succeeds,
+  `loadTunnelConfig()` reads reflect the change. Native intent follows
+  [FR-126](./FR-126-bind-tunnel-intent-to-release.md) through [FR-128](./FR-128-remove-tunnel-exposure-durably.md).
+- **FR-038-AC-30**: npm only. After cloudflared install succeeds,
   `runTunnelUpCommand` reconciles every entry in `tunnel.exposed` by
   calling `exposeApp` (idempotent). Releases that don't exist yet
-  produce a `skipped` row and do not fail the reconcile; helm errors
-  produce a `failed` row and the command exits non-zero.
+  produce a `skipped` row. Per-release Helm errors produce a `failed` row.
+  Native reconciliation and its nonzero failure status follow
+  [FR-129-AC-2](./FR-129-reconcile-tunnel-on-restart-and-deploy.md#acceptance-criteria).
 
 ## Constraints
 
@@ -420,11 +431,11 @@ traffic same-origin from the browser, so backends never see a tunnel
 `Origin` header. Including tunnel origins in CORS would weaken the
 LAN-only allow-list with no compensating benefit.
 
-The tunnel token is a bearer credential giving anyone holding it the
-ability to publish traffic on the configured Cloudflare zone.
-Resolution avoids logs (no echo, no `--set` plain string at command-line
-top-level — passed only via `--set-string tunnelToken=` to helm
-which redacts it from rendered manifests in `helm get manifest`).
+The tunnel token is a bearer credential. The legacy `--set-string`
+workflow exposes its value in process arguments and renders it into a
+Helm-managed Secret. Rust requires protected Secret publication and
+reference-only Helm inputs. [FR-122](./FR-122-admit-tunnel-credentials.md),
+[FR-123](./FR-123-reconcile-cloudflared-workload.md)
 
 ## Dependencies
 
