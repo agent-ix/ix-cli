@@ -793,7 +793,7 @@ fn partial_start_preserves_reports_and_rejects_malformed_kubeconfig()
             [MemberOutcome::Running, MemberOutcome::Failed]
         );
         assert_eq!(report.api_ready, None);
-        assert!(fixture.state.borrow().users.is_empty());
+        assert_eq!(fixture.state.borrow().users, [] as [String; 0]);
     }
     Ok(())
 }

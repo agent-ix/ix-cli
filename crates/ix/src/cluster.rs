@@ -240,54 +240,6 @@ pub(crate) fn prompt(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use ix_trace_rs::trace;
-
-    use super::{Error, ErrorCode, InvocationOutput, ListingRow, Route, render_power_failure};
-    use crate::terminal::Terminal;
-
-    #[test]
-    #[trace("FR-068-AC-6")]
-    fn interrupted_power_renders_all_rows_and_keeps_interrupt_exit()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let terminal = Terminal::piped();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut session = terminal.diagnostic_session(&mut stderr, Default::default());
-        let mut output = InvocationOutput {
-            stdout: &mut stdout,
-            renderer: terminal.stdout,
-            terminal: &mut session,
-        };
-        let rows = [
-            ListingRow::Item("control-plane", Some("running")),
-            ListingRow::Item("worker", Some("transition outcome unknown")),
-            ListingRow::Item("worker2", Some("skipped")),
-        ];
-        let failure = render_power_failure(
-            &mut output,
-            Route::Start,
-            &rows,
-            Error::new(ErrorCode::Interrupted, "fixture interrupted"),
-        )
-        .err()
-        .ok_or("expected interrupt exit")?;
-        assert_eq!(failure.exit_code(), std::process::ExitCode::from(130));
-        let text = String::from_utf8(stdout)?;
-        for field in [
-            "control-plane",
-            "running",
-            "transition outcome unknown",
-            "worker2",
-            "skipped",
-        ] {
-            assert!(text.contains(field), "{field} missing from {text:?}");
-        }
-        Ok(())
-    }
-}
-
 #[implements("FR-068-AC-3", "FR-068-AC-6")]
 fn render_power(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -433,4 +385,53 @@ fn render_listing(
         Some(completion),
     );
     write_output(output.stdout, text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use ix_cli_kit::streams::DiagnosticsFormat;
+    use ix_trace_rs::trace;
+
+    use super::{Error, ErrorCode, InvocationOutput, ListingRow, Route, render_power_failure};
+    use crate::terminal::Terminal;
+
+    #[test]
+    #[trace("FR-068-AC-6")]
+    fn interrupted_power_renders_all_rows_and_keeps_interrupt_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let terminal = Terminal::piped();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut session = terminal.diagnostic_session(&mut stderr, DiagnosticsFormat::default());
+        let mut output = InvocationOutput {
+            stdout: &mut stdout,
+            renderer: terminal.stdout,
+            terminal: &mut session,
+        };
+        let rows = [
+            ListingRow::Item("control-plane", Some("running")),
+            ListingRow::Item("worker", Some("transition outcome unknown")),
+            ListingRow::Item("worker2", Some("skipped")),
+        ];
+        let failure = render_power_failure(
+            &mut output,
+            Route::Start,
+            &rows,
+            Error::new(ErrorCode::Interrupted, "fixture interrupted"),
+        )
+        .err()
+        .ok_or("expected interrupt exit")?;
+        assert_eq!(failure.exit_code(), std::process::ExitCode::from(130));
+        let text = String::from_utf8(stdout)?;
+        for field in [
+            "control-plane",
+            "running",
+            "transition outcome unknown",
+            "worker2",
+            "skipped",
+        ] {
+            assert!(text.contains(field), "{field} missing from {text:?}");
+        }
+        Ok(())
+    }
 }
