@@ -706,7 +706,8 @@ impl<'a, E: Executor> Scoped<'a, E> {
         }
     }
 
-    fn lookup(&self, selector: &str) -> Result<Option<LookupReply>, Failure> {
+    /// Find one user. A user outside the granted tenant is a protocol error.
+    fn lookup(&self, grant: &TenantGrant, selector: &str) -> Result<Option<LookupReply>, Failure> {
         let body = encode(&Selector::new(selector))?;
         let reply = self.operator(
             ApiMethod::Post,
@@ -718,8 +719,7 @@ impl<'a, E: Executor> Scoped<'a, E> {
             return Ok(None);
         }
         let found: LookupReply = decode(&Self::accepted(reply, Effect::Read)?)?;
-        let granted = self.live_session()?.map(|session| &session.tenant);
-        if !uuid(&found.user_id) || granted != Some(&tenant(&found.tenant_id)?) {
+        if !uuid(&found.user_id) || grant.tenant != tenant(&found.tenant_id)? {
             return Err(Failure::protocol());
         }
         Ok(Some(found))
@@ -966,8 +966,8 @@ impl<E: Executor> Transport for Scoped<'_, E> {
                     email_sent: issued.email_sent,
                 }))
             }
-            Exchange::ObserveCreation { email, .. } => {
-                let observed = match self.lookup(email)? {
+            Exchange::ObserveCreation { grant, email } => {
+                let observed = match self.lookup(grant, email)? {
                     None => AccountObservation::Absent,
                     Some(found) if found.account_state == "pending" => AccountObservation::Pending,
                     Some(found) if found.account_state == "claimed" => {
@@ -980,7 +980,7 @@ impl<E: Executor> Transport for Scoped<'_, E> {
                 };
                 Ok(Reply::ObservedAccount(observed))
             }
-            Exchange::Revoke { email, .. } => {
+            Exchange::Revoke { email } => {
                 let body = encode(&serde_json::json!({"email": email}))?;
                 let reply = self.operator(
                     ApiMethod::Post,
@@ -1019,8 +1019,8 @@ impl<E: Executor> Transport for Scoped<'_, E> {
                 Self::accepted(reply, Effect::Write)?;
                 Ok(Reply::Done)
             }
-            Exchange::Lookup { selector, .. } => self
-                .lookup(selector)?
+            Exchange::Lookup { grant, selector } => self
+                .lookup(grant, selector)?
                 .map(|found| Reply::User(found.user_id))
                 .ok_or_else(|| {
                     Failure::new(Code::Missing, "No user matched in the granted tenant.")

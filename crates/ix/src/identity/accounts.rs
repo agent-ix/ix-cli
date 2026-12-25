@@ -397,7 +397,6 @@ enum Exchange<'a> {
         email: &'a str,
     },
     Revoke {
-        grant: &'a TenantGrant,
         email: &'a str,
     },
     Claim {
@@ -522,12 +521,9 @@ fn run_with(
             report.field("Email sent", if result.email_sent { "yes" } else { "no" });
             Ok(report)
         }
-        (Command::Uninvite(email), Authority::Scoped(grant)) => confirm(
+        (Command::Uninvite(email), Authority::Scoped(_)) => confirm(
             transport,
-            Exchange::Revoke {
-                grant: &grant,
-                email: &email,
-            },
+            Exchange::Revoke { email: &email },
             "Invitation revoked.",
         ),
         (Command::Claim { token, source }, Authority::Claim) => {
@@ -908,10 +904,7 @@ mod tests {
                     assert_eq!(email, "user@example.test");
                     Observation::ObserveCreation
                 }
-                Exchange::Revoke { grant, email } => {
-                    assert_eq!(grant.tenant.0, OWN);
-                    Observation::Revoke(email.into())
-                }
+                Exchange::Revoke { email } => Observation::Revoke(email.into()),
                 Exchange::Claim { token, password } => {
                     assert_eq!(token.expose_secret(), SENTINEL);
                     assert!(password.expose_secret().chars().next().is_some());
