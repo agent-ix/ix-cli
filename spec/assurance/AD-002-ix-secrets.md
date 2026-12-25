@@ -85,6 +85,16 @@ Private catalog snapshots bind the registered source ID, publisher, credential r
 
 Use traced public API tests with counting and fault-injecting port implementations, temp directories, synthetic credentials and a process/network recorder. Validate the checked-in public npm fixture and an isolated multi-namespace fixture through the real age adapter. Assert source bytes, permissions, publication state, reference boundaries and unchanged records after injected failures. Exercise the keyring mapping in provisioned per-platform test stores using the pinned npm binding in both directions. Drive PTY input, assembled routes, and the two-output-stream contract through the native binary. Tests use no real user keyring, private catalog, installed downstream CLI, or live secret.
 
+The pure decisions in `crates/ix-secrets/src/policy.rs` have finite proofs in `crates/ix-secrets/verification`. The Kani harness compiles that exact source. It has no loops, so no unwinding bound applies.
+
+| Decision | Proved domain | Evidence outside the proof |
+|---|---|---|
+| Initial and recorded backend selection | All three modes, probe and validation success or failure with any 64-bit error identity, and every recorded result shape | Session tests count real probe and operation calls through a fake keyring. |
+| Age write authority | All four pairs of selection and mutation. `shared-age.fsl` states the same truth table independently. | Session and age tests compare store bytes and check for an absent root. |
+| Catalog authorization | Present or absent registration and private reference, with any 32-bit values standing for the user root, source ID, publisher, endpoint and reference | Host tests read the actual registry, extract the private reference and count credential operations for absent, stale and unequal registrations. |
+
+The proofs do not cover filesystem, keyring, D-Bus, network or operating-system behavior.
+
 ## Risks
 
 | Risk | Owner and decision point |

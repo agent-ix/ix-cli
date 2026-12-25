@@ -3,10 +3,14 @@
 
 //! Scoped installer integration through local catalogs and real storage.
 #![cfg(unix)]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::unwrap_used)]
 
+#[path = "lifecycle/authority.rs"]
+mod authority;
 #[path = "lifecycle/boundaries.rs"]
 mod boundaries;
+#[path = "lifecycle/canonical.rs"]
+mod canonical;
 #[path = "lifecycle/fixture.rs"]
 mod fixture;
 #[path = "lifecycle/guards.rs"]
@@ -344,7 +348,7 @@ fn resolver_emitted_member_only_edge_binds_the_retained_receipt() {
     let rows = installer.list().unwrap();
     let id = rows
         .iter()
-        .find(|row| row.artifact.module.name.as_str() == "tool")
+        .find(|row| row.artifact.module.name() == "tool")
         .unwrap()
         .receipt;
     assert_eq!(&retained.receipts, &[id]);

@@ -58,7 +58,7 @@ If anything in this file disagrees with the auth or identity specs, the auth/ide
 | `ix local auth reset-user <email>` | auth/[FR-009](./FR-009-cluster-default-configuration.md), identity/[FR-020](../core/FR-020-core-plugin-schema.md) §2.2 | `kubectl create --raw …/services/proxy/internal/users/reset` (kubeconfig-gated API server proxy) |
 | `ix local auth config …` | identity/FR-024 | `kubectl apply` on `ConfigMap/Secret` + rollout |
 | `ix local auth kubeconfig issue` | ix-cli/[FR-044](./FR-044-auth-kubeconfig-issue.md), identity/[FR-034](./FR-034-refresh-changed-output.md), identity/[FR-035](./FR-035-halt-all-image-mode.md) | `kubectl get secret -n system ix-cli-admin-token` + `kubectl config view --raw --minify` + local atomic file write (mode 0600). No identity HTTP call. |
-| `ix local auth kubeconfig rotate` | ix-cli/[FR-045](./FR-045-auth-kubeconfig-rotate.md), identity/[FR-034](./FR-034-refresh-changed-output.md) | `kubectl delete secret -n system ix-cli-admin-token` + poll for SA-token controller recreate. No identity HTTP call. |
+| `ix local auth kubeconfig rotate` | ix-cli/[FR-045](./FR-045-auth-kubeconfig-rotate.md), identity/[FR-034](./FR-034-refresh-changed-output.md) | Replace `ServiceAccount system/ix-cli-admin` and create its token Secret, then wait for the token. No identity HTTP call. |
 
 > **Note — Operator Privilege Lifecycle.** `kubeconfig issue` and
 > `kubeconfig rotate` implement Phase 3 and the revocation primitive of
@@ -69,6 +69,12 @@ If anything in this file disagrees with the auth or identity specs, the auth/ide
 > revocation, lost-kubeconfig recovery, and lost-cluster-admin recovery
 > are all enumerated there; this file documents only the per-command
 > mechanism the CLI uses.
+
+> **Note — Rust transport.** The Rust host sends non-administrator routes through
+> the same kubeconfig-gated Service proxy. It uses the grant and header in
+> [FR-151](./FR-151-exchange-scoped-operator-grant.md) and [FR-152](./FR-152-admit-scoped-identity-provider.md). Administrator reset needs an elevated
+> kubeconfig under [FR-150](./FR-150-verify-operator-kubernetes-profile.md). For the Rust host, FR-150 decides which
+> principal may run each route, ahead of the upstream lifecycle text.
 
 ## Hard rule (security invariant)
 

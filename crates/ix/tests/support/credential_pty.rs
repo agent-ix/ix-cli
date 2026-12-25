@@ -39,6 +39,16 @@ pub(super) fn prompt(
     input: Option<&[u8]>,
     sentinel: &str,
 ) -> io::Result<Capture> {
+    answer(command, PROMPT, input, sentinel)
+}
+
+/// Send `input` once the terminal shows `question`.
+pub(super) fn answer(
+    command: &mut Command,
+    question: &str,
+    input: Option<&[u8]>,
+    sentinel: &str,
+) -> io::Result<Capture> {
     let (mut master, slave) = pty()?;
     let (mut input_handle, input_slave) = if input.is_some() {
         (Some(master.try_clone()?), slave.try_clone()?)
@@ -56,7 +66,7 @@ pub(super) fn prompt(
     );
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut transcript = Vec::new();
-    while !String::from_utf8_lossy(&transcript).contains(PROMPT) {
+    while !String::from_utf8_lossy(&transcript).contains(question) {
         read_available(&mut master, &mut transcript, deadline)?;
     }
     input_handle

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ix_cli_kit::Outcome;
 use ix_marketplace::{
@@ -31,11 +31,18 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use super::*;
 use crate::Terminal;
 use crate::dispatch::BaseDistribution;
+use crate::module_tests::package;
 
 #[path = "../../tests/support/credential_pty.rs"]
 mod credential_pty;
 
 const INDEX: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/alpha.json");
+const ELEMENT_INDEX: &[u8] = br#"{"schema_version":1,"publisher":"alpha","entries":[{
+    "name":"kit","version":"1.0.0","contributions":["element"],"release":{
+    "artifacts":[{"platform":"linux/x86_64",
+    "digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "location":"kit.tar"}],"dependencies":[],
+    "contributions":[{"key":{"kind":"element","name":"worker"},"members":[]}]}}]}"#;
 const TLS_CA: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-ca.der");
 const TLS_CERT: &[u8] =
     include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-server.der");
@@ -46,6 +53,7 @@ const TOKEN: &str = "Bearer synthetic-catalog-fixture";
 const DRIVER: &str = "IX_CATALOG_TEST_ROUTE";
 const DRIVER_NAME: &str = "secrets::catalog::tests::assembled_catalog_fixture_driver";
 const REFERENCE: &str = "fixture/token";
+const MODULE: &str = "agent-ix/private-tools";
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -166,48 +174,49 @@ fn denied_registrations_leave_the_host_session_uninitialized() -> io::Result<()>
     Ok(())
 }
 
+/// Counts every credential operation and reports a locked keyring to each read.
 #[derive(Clone, Copy)]
 struct LockedKeyring<'a>(&'a Cell<u32>);
 
+impl LockedKeyring<'_> {
+    fn count(self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
 impl Keyring for LockedKeyring<'_> {
     fn probe(&self) -> Result<(), SecretsError> {
+        self.count();
         Ok(())
     }
 
     fn get(&self, _: &CredentialAddress) -> Result<Option<SecretValue>, SecretsError> {
-        self.0.set(self.0.get() + 1);
+        self.count();
         Err(SecretsErrorCode::KeyringLocked.into())
     }
 
     fn status(&self, _: &CredentialAddress) -> Result<Presence, SecretsError> {
+        self.count();
         Err(SecretsErrorCode::KeyringFailed.into())
     }
 
     fn set(&self, _: &CredentialAddress, _: &SecretValue) -> Result<(), SecretsError> {
+        self.count();
         Err(SecretsErrorCode::KeyringFailed.into())
     }
 
     fn delete(&self, _: &CredentialAddress) -> Result<DeleteStatus, SecretsError> {
+        self.count();
         Err(SecretsErrorCode::KeyringFailed.into())
     }
 }
 
-#[test]
-#[trace("FR-083-AC-2")]
-fn locked_catalog_backend_refuses_before_network_or_retry() -> io::Result<()> {
-    let fixture = Fixture::new()?;
+fn locked_credentials<'a>(
+    fixture: &'a Fixture,
+    operations: &'a Cell<u32>,
+) -> CatalogCredentials<'a, LockedKeyring<'a>> {
     let root = fixture.roots.user().to_owned();
-    let source = private(
-        "fixture",
-        "alpha",
-        fixture.endpoint("/index"),
-        CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference"),
-    );
-    registry(&root)
-        .add(source.clone())
-        .expect("register fixture");
-    let reads = Cell::new(0);
-    let keyring = LockedKeyring(&reads);
+    let keyring = LockedKeyring(operations);
     let lookup = CatalogCredentials::with_keyring(&fixture.roots, keyring);
     let session = Session::new(
         BackendMode::Keyring,
@@ -216,21 +225,99 @@ fn locked_catalog_backend_refuses_before_network_or_retry() -> io::Result<()> {
         no_env as fn(&str) -> Option<OsString>,
     );
     assert!(lookup.session.set(Ok((root, session))).is_ok());
+    lookup
+}
+
+fn refusal_reason(result: Result<impl Sized, CatalogError>) -> String {
+    let error = result.err().expect("credential refusal");
+    assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
+    error.context().get("reason").cloned().expect("reason")
+}
+
+#[test]
+#[trace("FR-083-AC-2")]
+fn locked_catalog_backend_refuses_before_network_or_retry() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let source = private(
+        "fixture",
+        "alpha",
+        fixture.endpoint("/index"),
+        CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference"),
+    );
+    registry(fixture.roots.user())
+        .add(source.clone())
+        .expect("register fixture");
+    let operations = Cell::new(0);
+    let lookup = locked_credentials(&fixture, &operations);
     let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
     let error = native
         .fetch(&source)
         .expect_err("locked credential refuses before network");
-    assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
-    assert_eq!(
-        error.context().get("reason").map(String::as_str),
-        Some("secret_keyring_locked")
-    );
     assert!(
         !error
             .to_string()
             .contains(&fixture.listener.local_addr()?.to_string())
     );
-    assert_eq!(reads.get(), 1);
+    assert_eq!(refusal_reason(Err::<(), _>(error)), "secret_keyring_locked");
+    assert_eq!(operations.get(), 2, "one probe and one read");
+    fixture.assert_no_request();
+    Ok(())
+}
+
+#[test]
+#[trace("FR-083-AC-5")]
+fn unmatched_registrations_perform_no_credential_operation() -> io::Result<()> {
+    const DENIED: &str = "secret_catalog_binding_denied";
+    let fixture = Fixture::new()?;
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let other = CatalogCredentialRef::try_new("fixture/other").expect("different reference");
+    let endpoint = fixture.endpoint("/index");
+    let source = private("fixture", "alpha", endpoint.clone(), reference.clone());
+    let operations = Cell::new(0);
+    let lookup = locked_credentials(&fixture, &operations);
+    let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
+
+    assert_eq!(refusal_reason(native.fetch(&source)), DENIED);
+    assert_eq!(operations.get(), 0, "no registration");
+
+    let registrations = registry(fixture.roots.user());
+    registrations.add(source.clone()).expect("register fixture");
+    assert_eq!(
+        refusal_reason(native.fetch(&source)),
+        "secret_keyring_locked"
+    );
+    let authorized = operations.get();
+    assert_ne!(authorized, 0, "an exact registration reaches the keyring");
+
+    assert_eq!(
+        refusal_reason(lookup.authorization(&source, &other)),
+        DENIED
+    );
+    // Each replacement leaves the source from the authorized lookup stale.
+    for changed in [
+        private("fixture", "other", endpoint.clone(), reference.clone()),
+        private(
+            "fixture",
+            "alpha",
+            fixture.endpoint("/other"),
+            reference.clone(),
+        ),
+        private("fixture", "alpha", endpoint.clone(), other),
+        CatalogSource::new(
+            source.id().clone(),
+            source.publisher().clone(),
+            SourceLocation::Https { endpoint },
+        ),
+    ] {
+        registrations
+            .remove(source.id())
+            .expect("remove registration");
+        registrations.add(changed).expect("replace registration");
+        assert_eq!(refusal_reason(native.fetch(&source)), DENIED);
+    }
+    registrations.remove(source.id()).expect("unregister");
+    assert_eq!(refusal_reason(native.fetch(&source)), DENIED);
+    assert_eq!(operations.get(), authorized);
     fixture.assert_no_request();
     Ok(())
 }
@@ -313,6 +400,130 @@ fn assembled_masked_provisioning_authorizes_only_the_registered_request() -> io:
     verify_assembled_refusal(&fixture, root, source.id(), Outcome::Invalid)
 }
 
+#[test]
+#[trace("FR-116-AC-3", "FR-083-AC-1", "FR-115-AC-2")]
+fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.roots.user();
+    let release = tempfile::tempdir()?;
+    let program = release.path().join("program");
+    std::fs::write(&program, "#!/bin/sh\n")?;
+    let manifest = format!(
+        r#"
+        manifest_version = 1
+        id = "{MODULE}"
+        version = "1.0.0"
+        [compatibility]
+        host = "*"
+        [[commands]]
+        root = "private-tools"
+        [[commands.routes]]
+        path = []
+        help = "Run"
+        executable = {{ entrypoint = "bin/demo", mode = "passthrough" }}
+        "#
+    );
+    let published = package::publish(release.path(), &program, &manifest, &[])
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let index = std::fs::read(release.path().join("ix-index.json"))?;
+    let package = std::fs::read(&published.file)?;
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let source = private("fixture", "agent-ix", fixture.endpoint("/index"), reference);
+    registry(root)
+        .add(source.clone())
+        .expect("register fixture");
+
+    // Without a stored authorization the install sends no request.
+    let refused = assembled_command(root, "install", source.id())?.output()?;
+    assert!(!refused.status.success(), "{refused:?}");
+    fixture.assert_no_request();
+
+    let input = format!("{TOKEN}\r");
+    let mut set = assembled_command(root, "set", source.id())?;
+    let provisioned = credential_pty::prompt(&mut set, Some(input.as_bytes()), TOKEN)?;
+    assert!(provisioned.status.success(), "{}", provisioned.terminal);
+
+    let mut install = assembled_command(root, "install", source.id())?;
+    let (installed, requests) = thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            // The install reads the current index again before it opens the package.
+            [&index, &index, &package]
+                .map(|body| serve(&fixture.listener, "200 OK\r\n", body))
+                .into_iter()
+                .collect::<io::Result<Vec<_>>>()
+        });
+        let installed =
+            credential_pty::answer(&mut install, "Install and trust", Some(b"y"), TOKEN);
+        (installed, server.join().expect("fixture server"))
+    });
+    let installed = installed?;
+    assert!(installed.status.success(), "{}", installed.terminal);
+    for (request, path) in requests?
+        .iter()
+        .zip(["/index", "/index", "/private-tools-1.0.0.tar"])
+    {
+        assert_authenticated_read(request, path);
+    }
+    fixture.assert_no_request();
+    Ok(())
+}
+
+#[test]
+#[trace("FR-145-AC-6", "FR-083-AC-1", "FR-083-AC-2")]
+fn an_assembled_element_listing_reads_a_private_catalog_with_its_stored_authorization()
+-> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.roots.user();
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let source = private("fixture", "alpha", fixture.endpoint("/index"), reference);
+    registry(root)
+        .add(source.clone())
+        .expect("register fixture");
+    // A fresh record keeps the root tap off the network.
+    let taps = fixture.roots.cache().join("elements");
+    std::fs::create_dir_all(&taps)?;
+    let cached_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_millis();
+    std::fs::write(
+        taps.join("github_com_agent-ix.json"),
+        format!(r#"{{"cachedAt":{cached_at},"elements":[]}}"#),
+    )?;
+
+    let refused = assembled_command(root, "elements", source.id())?.output()?;
+    assert_eq!(
+        refused.status.code(),
+        Some(i32::from(Outcome::Partial.code()))
+    );
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        diagnostic.contains("catalog_credential_unavailable"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains(&fixture.listener.local_addr()?.to_string()));
+    fixture.assert_no_request();
+
+    let input = format!("{TOKEN}\r");
+    let mut set = assembled_command(root, "set", source.id())?;
+    let provisioned = credential_pty::prompt(&mut set, Some(input.as_bytes()), TOKEN)?;
+    assert!(provisioned.status.success(), "{}", provisioned.terminal);
+
+    let (listed, request) = fixture.exchange("200 OK\r\n", ELEMENT_INDEX, || {
+        assembled_command(root, "elements", source.id())?.output()
+    })?;
+    assert_authentication(&request);
+    let cached = assembled_command(root, "elements", source.id())?.output()?;
+    for listed in [listed?, cached] {
+        let report = String::from_utf8_lossy(&listed.stdout);
+        assert!(listed.status.success(), "{listed:?}");
+        assert!(report.contains("alpha/kit:worker"), "{report}");
+        assert!(!report.contains(TOKEN));
+    }
+    fixture.assert_no_request();
+    Ok(())
+}
+
 fn verify_assembled_refusal(
     fixture: &Fixture,
     root: &Path,
@@ -357,6 +568,9 @@ fn assembled_catalog_fixture_driver() {
     let source = std::env::var("IX_CATALOG_TEST_SOURCE").expect("fixture source");
     let words: &[&str] = match action.as_str() {
         "set" => &["ix", "secrets", "set", REFERENCE],
+        "refresh-human" => &["ix", "marketplace", "refresh", "--source", &source],
+        "install" => &["ix", "install", MODULE],
+        "elements" => &["ix", "elements", "list", "--diagnostics-format=json"],
         "refresh" => &[
             "ix",
             "marketplace",
@@ -372,8 +586,9 @@ fn assembled_catalog_fixture_driver() {
     let stdout = io::stdout();
     let stderr = io::stderr();
     let terminal = Terminal::process(&stdout, &stderr);
-    let base =
-        BaseDistribution::with_catalog_fixture(|| NativeFetcher::with_root_certificate(TLS_CA));
+    let base = BaseDistribution::with_catalog_fixture(&args, || {
+        NativeFetcher::with_root_certificate(TLS_CA)
+    });
     let exit = crate::execute(
         &args,
         &base,
@@ -383,6 +598,7 @@ fn assembled_catalog_fixture_driver() {
     );
     let outcome = [
         Outcome::Ok,
+        Outcome::Partial,
         Outcome::Invalid,
         Outcome::Refused,
         Outcome::Internal,
@@ -403,6 +619,100 @@ impl CatalogCredentialLookup for CountingLookup {
         self.0.set(self.0.get() + 1);
         Err(denied())
     }
+}
+
+#[test]
+#[trace("FR-083-AC-3", "FR-090-AC-2")]
+fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -> io::Result<()> {
+    const RESPONSE: &[u8] = b"synthetic-http-refusal-body";
+    let fixture = Fixture::new()?;
+    let endpoint = fixture.endpoint("/synthetic-private-locator");
+    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
+    let source = private(
+        "private-fixture",
+        "alpha",
+        endpoint.clone(),
+        reference.clone(),
+    );
+    registry(fixture.roots.user())
+        .add(source.clone())
+        .expect("register source");
+    let (declaration, root) =
+        management_declaration(&fixture.roots, &reference).expect("admit source");
+    let session = Session::new(
+        BackendMode::AgeFile,
+        SystemKeyring,
+        AgeStores::new(root.clone(), Some("isolated".into())),
+        no_env as fn(&str) -> Option<OsString>,
+    );
+    session
+        .set(&declaration, &SecretValue::new(TOKEN.to_owned()), &|| false)
+        .expect("store synthetic authorization");
+    let snapshot = fixture
+        .roots
+        .cache()
+        .join("marketplace/private-fixture.json");
+    let telemetry_root = root.join("telemetry-xdg");
+    let record = telemetry_root.join("ix/telemetry/operation.json");
+    for (mode, warm) in [("refresh", false), ("refresh-human", true)] {
+        if warm {
+            let mut seed = assembled_command(&root, "refresh", source.id())?;
+            let (output, request) = fixture.exchange("200 OK\r\n", INDEX, || seed.output())?;
+            assert!(output?.status.success());
+            assert_authenticated_read(&request, "/synthetic-private-locator");
+        }
+        let previous = warm.then(|| std::fs::read(&snapshot)).transpose()?;
+        let mut command = assembled_command(&root, mode, source.id())?;
+        command
+            .env("IX_TELEMETRY", "true")
+            .env("XDG_CONFIG_HOME", &telemetry_root);
+        let (output, request) =
+            fixture.exchange("403 Forbidden\r\n", RESPONSE, || command.output())?;
+        let output = output?;
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(Outcome::Refused.code())),
+            "{output:?}"
+        );
+        assert_authenticated_read(&request, "/synthetic-private-locator");
+        fixture.assert_no_request();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if mode == "refresh" {
+            assert!(stderr.contains("catalog_fetch_failed"), "{stderr}");
+        } else {
+            assert!(stderr.contains("could not read HTTPS catalog"), "{stderr}");
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let raw_event = std::fs::read_to_string(&record)?;
+        let event: serde_json::Value = serde_json::from_str(&raw_event)?;
+        assert_eq!(
+            event.get("operation").and_then(serde_json::Value::as_str),
+            Some("marketplace_refresh")
+        );
+        assert_eq!(
+            event.get("outcome").and_then(serde_json::Value::as_str),
+            Some("refused")
+        );
+        assert!(!raw_event.contains(source.id().as_str()));
+        for sentinel in [
+            TOKEN,
+            endpoint.as_str(),
+            "/synthetic-private-locator",
+            "alpha",
+            str::from_utf8(RESPONSE).expect("fixture body"),
+        ] {
+            assert!(!stdout.contains(sentinel));
+            assert!(!stderr.contains(sentinel));
+            assert!(!raw_event.contains(sentinel));
+        }
+        if let Some(previous) = previous {
+            assert_eq!(std::fs::read(&snapshot)?, previous);
+        } else {
+            assert!(!snapshot.exists());
+        }
+        std::fs::remove_file(&record)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -592,7 +902,11 @@ fn verify_offline_cache(
 }
 
 fn assert_authentication(request: &str) {
-    assert!(request.starts_with("GET /index HTTP/1.1\r\n"));
+    assert_authenticated_read(request, "/index");
+}
+
+fn assert_authenticated_read(request: &str, path: &str) {
+    assert!(request.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
     let headers = request.lines().filter_map(|line| line.split_once(':'));
     let authorization: Vec<_> = headers
         .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))

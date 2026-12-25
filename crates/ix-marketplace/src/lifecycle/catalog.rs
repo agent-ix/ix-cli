@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Exact artifact reads from every kind of configured catalog source.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+
+use ix_trace_rs::implements;
+
+use super::artifact::{
+    ArtifactLimits, LocalArtifacts, artifact_missing, metadata_missing, package_locator,
+    release_for, too_large,
+};
+use super::model::{ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, Result};
+use crate::{
+    CatalogCache, CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource, CatalogSourceId,
+    PackageFetcher, SourceLocation,
+};
+
+/// Artifact reads through the transport bound to each configured source.
+///
+/// Offline requests use local files and cached metadata only.
+pub struct CatalogArtifacts<'a, F> {
+    sources: &'a [CatalogSource],
+    cache: &'a CatalogCache,
+    fetcher: &'a F,
+    limits: ArtifactLimits,
+    fetched: RefCell<BTreeMap<CatalogSourceId, CatalogIndex>>,
+}
+
+impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
+    /// Binds retrieval to the operator's sources, metadata cache and transport.
+    #[must_use]
+    pub const fn new(
+        sources: &'a [CatalogSource],
+        cache: &'a CatalogCache,
+        fetcher: &'a F,
+        limits: ArtifactLimits,
+    ) -> Self {
+        Self {
+            sources,
+            cache,
+            fetcher,
+            limits,
+            fetched: RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    fn source(&self, request: ArtifactRequest<'_>) -> Result<&'a CatalogSource> {
+        if *request.origin != ArtifactOrigin::Catalog {
+            return Err(metadata_missing());
+        }
+        self.sources
+            .iter()
+            .find(|item| {
+                *item.id() == request.identity.source
+                    && item.publisher().as_str() == request.identity.module.publisher()
+            })
+            .ok_or_else(metadata_missing)
+    }
+
+    fn remote_release(
+        &self,
+        source: &CatalogSource,
+        request: ArtifactRequest<'_>,
+        access: ArtifactAccess,
+    ) -> Result<CatalogRelease> {
+        let index = match access {
+            ArtifactAccess::Offline => {
+                self.cache
+                    .read(source)
+                    .map_err(|_| metadata_missing())?
+                    .ok_or_else(metadata_missing)?
+                    .index
+            }
+            ArtifactAccess::Online => {
+                if let Some(index) = self.fetched.borrow().get(source.id()) {
+                    return release_for(index, request.identity);
+                }
+                let bytes = self.fetcher.fetch(source).map_err(|_| metadata_missing())?;
+                let index = CatalogIndex::decode(&bytes).map_err(|_| metadata_missing())?;
+                if index.publisher() != source.publisher() {
+                    return Err(metadata_missing());
+                }
+                self.fetched
+                    .borrow_mut()
+                    .insert(source.id().clone(), index.clone());
+                index
+            }
+        };
+        release_for(&index, request.identity)
+    }
+}
+
+impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
+    #[implements("FR-116-AC-3")]
+    fn release(
+        &self,
+        request: ArtifactRequest<'_>,
+        access: ArtifactAccess,
+    ) -> Result<CatalogRelease> {
+        let source = self.source(request)?;
+        if matches!(source.location(), SourceLocation::Local { .. }) {
+            return LocalArtifacts::new(self.sources).release(request, access);
+        }
+        self.remote_release(source, request, access)
+    }
+
+    #[implements("FR-061-AC-2", "FR-116-AC-3")]
+    fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
+        let source = self.source(request)?;
+        if matches!(source.location(), SourceLocation::Local { .. }) {
+            return LocalArtifacts::new(self.sources).open(request, access);
+        }
+        if access == ArtifactAccess::Offline {
+            return Err(artifact_missing(access));
+        }
+        let release = self.remote_release(source, request, access)?;
+        let locator =
+            package_locator(&release, request.identity).ok_or_else(|| artifact_missing(access))?;
+        let limit = usize::try_from(self.limits.package_bytes).unwrap_or(usize::MAX);
+        let bytes =
+            self.fetcher
+                .fetch_package(source, locator, limit)
+                .map_err(|error| match error.code() {
+                    CatalogErrorCode::IndexTooLarge => too_large(),
+                    _ => artifact_missing(access),
+                })?;
+        Ok(Box::new(Cursor::new(bytes)))
+    }
+}

@@ -3,53 +3,14 @@
 
 //! Catalog release metadata and exact identities shared with resolution locks.
 
-use std::fmt;
-
 use ix_trace_rs::implements;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::index::index_invalid;
 use crate::{
-    CatalogError, CatalogSourceId, ContributionKind, ContributionName, ModuleName, PublisherId,
+    CatalogError, CatalogSourceId, ContributionKind, ContributionName, ContributionRef, ModuleId,
 };
-
-/// Qualified identity of a module across releases and installation scopes.
-///
-/// Marketplace representation pending the public module contract handover.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModuleId {
-    /// Publisher bound by the operator's source registration.
-    pub publisher: PublisherId,
-    /// Module name within the publisher's namespace.
-    pub name: ModuleName,
-}
-
-const MAX_MODULE_NAMESPACE_BYTES: usize = 64;
-
-impl ModuleId {
-    pub(crate) fn fits_storage_namespace(&self) -> bool {
-        Self::components_fit_storage_namespace(&self.publisher, &self.name)
-    }
-
-    pub(crate) fn components_fit_storage_namespace(
-        publisher: &PublisherId,
-        name: &ModuleName,
-    ) -> bool {
-        let publisher = publisher.as_str().len();
-        let length_digits = if publisher < 10 { 1 } else { 2 };
-        // The individual identifiers are ASCII. ADR-001 adds two delimiters after `mod-`.
-        "mod-".len() + length_digits + publisher + 2 + name.as_str().len()
-            <= MAX_MODULE_NAMESPACE_BYTES
-    }
-}
-
-impl fmt::Display for ModuleId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}/{}", self.publisher, self.name)
-    }
-}
 
 /// Exact target OS and architecture, using Rust-style names.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -223,16 +184,6 @@ pub struct ContributionKey {
     pub name: ContributionName,
 }
 
-/// A named contribution on a qualified module.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContributionRef {
-    /// Module that owns the referenced contribution.
-    pub module: ModuleId,
-    /// Requested contribution within that module.
-    pub key: ContributionKey,
-}
-
 /// Catalog or lock declaration of a contribution and its members.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -275,18 +226,6 @@ impl CatalogRelease {
         {
             return Err(index_invalid("invalid marketplace release metadata"));
         }
-        if self
-            .dependencies
-            .iter()
-            .any(|item| !item.module.fits_storage_namespace())
-            || self
-                .members()
-                .any(|member| !member.module.fits_storage_namespace())
-        {
-            return Err(index_invalid(
-                "release reference exceeds the module storage namespace limit",
-            ));
-        }
         let mut kinds: Vec<_> = self
             .contributions
             .iter()
@@ -321,26 +260,35 @@ pub(crate) fn canonicalize_contributions(contributions: &mut [ContributionDeclar
             .members
             .windows(2)
             .any(|pair| matches!(pair, [a, b] if a == b))
-            || declaration
+            || !declaration
                 .members
                 .iter()
-                .any(|member| match declaration.key.kind {
-                    ContributionKind::Bundle => member.key.kind == ContributionKind::Bundle,
-                    ContributionKind::Profile => !matches!(
-                        member.key.kind,
-                        ContributionKind::Command
-                            | ContributionKind::Server
-                            | ContributionKind::Element
-                    ),
-                    ContributionKind::Command
-                    | ContributionKind::Server
-                    | ContributionKind::Element => true,
-                })
+                .all(|member| admits(declaration.key.kind, member))
         {
             return false;
         }
     }
     true
+}
+
+/// Whether a contribution of this kind may name the member.
+fn admits(kind: ContributionKind, member: &ContributionRef) -> bool {
+    let allowed = match kind {
+        ContributionKind::Bundle => true,
+        ContributionKind::Profile => {
+            ContributionKind::from(member.kind) != ContributionKind::Profile
+        }
+        ContributionKind::Command | ContributionKind::Server | ContributionKind::Element => false,
+    };
+    allowed && ContributionName::try_new(&member.name).is_ok()
+}
+
+/// Whether canonically ordered declarations include the referenced contribution.
+pub(crate) fn declares(declarations: &[ContributionDeclaration], member: &ContributionRef) -> bool {
+    let wanted = (ContributionKind::from(member.kind), member.name.as_str());
+    declarations
+        .binary_search_by(|item| (item.key.kind, item.key.name.as_str()).cmp(&wanted))
+        .is_ok()
 }
 
 pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(

@@ -41,8 +41,10 @@ read the regular blob from the configured index directory at its pinned
 commit. The source adapter shall apply its existing transport policy.
 Local and offline artifact reads shall perform zero
 remote fetches. Catalog searches never retrieve artifact packages.
-Explicit offline installation may use a local source or
-an exact cached package.
+Explicit offline installation may use a local source
+or an exact retained artifact. A remote read uses the package limit of
+[verification](../modules/FR-061-verify-and-admit-module-candidates.md) and
+stops at the first byte over it.
 
 The artifact reader shall select metadata only for the complete locked
 identity. If the trusted source lacks exact release metadata for a supplied

@@ -1,0 +1,20 @@
+[package]
+name = "ix-telemetry"
+version = "0.1.0"
+description = "Opt-in operation telemetry for Agent IX command-line applications"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ix-cli-kit.workspace = true
+ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2.0.20"
+
+[dev-dependencies]
+serde_json = "1.0.151"
+
+[lints]
+workspace = true

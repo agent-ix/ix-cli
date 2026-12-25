@@ -229,7 +229,7 @@ impl fmt::Display for ProviderIdentity {
                 write!(
                     formatter,
                     "marketplace:{source}/{}/{}",
-                    contribution.module, contribution.key.name
+                    contribution.module, contribution.name
                 )
             }
         }
@@ -292,7 +292,7 @@ impl DeployableOrigin {
     pub fn name(&self) -> &str {
         match self {
             Self::Ghcr(chart) => chart.repository.name(),
-            Self::Marketplace { contribution, .. } => contribution.key.name.as_str(),
+            Self::Marketplace { contribution, .. } => contribution.name.as_str(),
         }
     }
 }
@@ -356,7 +356,7 @@ impl DiscoveredDeployable<'_> {
         match selector {
             DeployableSelector::Name(name) => match self {
                 Self::Chart(chart) => chart.pin.repository.name() == name,
-                Self::Server(offer) => offer.contribution.key.name.as_str() == name,
+                Self::Server(offer) => offer.contribution.name.as_str() == name,
             },
             DeployableSelector::Provider(identity) => self.provider() == *identity,
             DeployableSelector::MarketplaceRelease {

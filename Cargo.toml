@@ -25,3 +25,7 @@ unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
 indexing_slicing = "warn"
+
+# Lifecycle tests hash complete module executables.
+[profile.dev.package.sha2]
+opt-level = 3

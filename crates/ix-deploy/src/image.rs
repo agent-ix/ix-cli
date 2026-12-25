@@ -261,7 +261,7 @@ pub fn plan_server<L: 'static>(
     identity.copy_from_slice(digest(&SHA256, &bytes).as_ref());
     let mut release = release(
         Artifact {
-            name: contribution.key.name.as_str(),
+            name: &contribution.name,
             metadata: &deployable.metadata,
             bytes: &bytes,
             identity,
