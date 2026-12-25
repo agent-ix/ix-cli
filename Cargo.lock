@@ -1530,9 +1530,11 @@ name = "ix"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.22.1",
  "clap",
  "clap_complete",
  "flate2",
+ "getrandom 0.4.4",
  "hex",
  "home",
  "ix-authoring",
@@ -1547,6 +1549,7 @@ dependencies = [
  "ix-secrets",
  "ix-trace-rs 0.1.2",
  "ix-ui",
+ "jiff",
  "nix 0.31.4",
  "rustls",
  "semver",
@@ -1558,6 +1561,8 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.24",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
