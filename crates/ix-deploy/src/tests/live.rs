@@ -135,7 +135,11 @@ impl Fixture {
                 rollout: Duration::from_secs(10),
             },
         );
-        Ok(work(&mut session, &self.host, &bound.identity().to_string())?)
+        Ok(work(
+            &mut session,
+            &self.host,
+            &bound.identity().to_string(),
+        )?)
     }
 
     /// Plan and apply source checkouts as one invocation.

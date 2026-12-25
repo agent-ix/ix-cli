@@ -54,7 +54,8 @@ impl<E: Executor, A: Authority> TunnelRoutes<'_, E, A> {
         bound: &DeploymentContext,
         work: impl FnOnce(&Tunnel<'_, E, A>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let store = ConfigStore::new(self.roots.clone(), &[LOCAL])?;
+        let schemas = [LOCAL];
+        let store = ConfigStore::new(self.roots.clone(), &schemas)?;
         let snapshot = store.snapshot("local", &process_env, &[])?;
         let settings = Settings::capture(&store, &snapshot)?;
         let state = StateStore::new(self.roots.user());
