@@ -450,7 +450,7 @@ fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
 }
 
 #[test]
-#[trace("FR-063-AC-6")]
+#[trace("FR-063-AC-6", "FR-064-AC-2")]
 fn reclamation_preserves_staging_and_live_objects() {
     let fixture = Fixture::new();
     let installer = fixture.installer();

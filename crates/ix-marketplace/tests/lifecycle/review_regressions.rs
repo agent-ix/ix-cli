@@ -15,7 +15,8 @@ use ix_marketplace::lifecycle::{
     TrustId, Uninterrupted,
 };
 use ix_marketplace::{
-    ArtifactIdentity, CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource, ResolutionLock,
+    ArtifactIdentity, CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource, InstallScope,
+    ResolutionLock,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -133,7 +134,7 @@ fn visible_enrollment_and_content_renames_are_synced_on_retry() {
 }
 
 #[test]
-#[trace("FR-061-AC-3", "FR-119-AC-2")]
+#[trace("FR-061-AC-3", "FR-064-AC-2", "FR-119-AC-2")]
 fn exact_package_repairs_damaged_retained_content() {
     let damages: [fn(&Path); 3] = [
         |_| {},
@@ -147,6 +148,7 @@ fn exact_package_repairs_damaged_retained_content() {
         let lock = fixture.lock(&[&tool]);
         let first = add(&installer, lock.clone(), true, &Uninterrupted).unwrap();
         let complete = fs::read(&tool.path).unwrap();
+        let binding = installer.bindings().unwrap().into_iter().next().unwrap();
         let content = fixture.installed_manifest();
         let manifest = fs::read(&content).unwrap();
         fs::remove_file(&content).unwrap();
@@ -158,6 +160,10 @@ fn exact_package_repairs_damaged_retained_content() {
             Some(LifecycleCode::ArtifactMismatch)
         );
         assert!(installer.bindings().unwrap().is_empty());
+        assert_eq!(
+            installer.authorize(&binding).err().unwrap().code(),
+            LifecycleCode::ArtifactMismatch
+        );
         fs::write(&tool.path, "wrong archive").unwrap();
         assert_eq!(
             add(&installer, lock.clone(), true, &Uninterrupted)
@@ -714,4 +720,139 @@ fn abandon_stage_child() {
         // Process exit releases ownership without running the stage's cleanup.
         std::mem::forget(candidate);
     });
+}
+
+/// Rewrites one locked module's contribution declarations.
+fn redeclare(
+    fixture: &Fixture,
+    lock: &ResolutionLock,
+    changes: &[(&str, Value)],
+) -> ResolutionLock {
+    let mut value = serde_json::to_value(lock).unwrap();
+    for node in value.get_mut("artifacts").unwrap().as_array_mut().unwrap() {
+        for (module, contributions) in changes {
+            if node.pointer("/artifact/module/name") == Some(&json!(module)) {
+                node.get_mut("contributions")
+                    .unwrap()
+                    .clone_from(contributions);
+            }
+        }
+    }
+    ResolutionLock::decode(value.to_string().as_bytes(), &fixture.catalog.scope).unwrap()
+}
+
+#[test]
+#[trace("FR-117-AC-2")]
+fn verified_artifacts_that_disagree_with_locked_declarations_publish_nothing() {
+    let fixture = Fixture::new();
+    fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
+    let lock = fixture.catalog.resolve("profile");
+    let declaration =
+        |kind: &str, name: &str| json!({"key":{"kind":kind,"name":name},"members":[]});
+    let member = |name: &str| {
+        json!([{
+            "key":{"kind":"profile","name":"development"},
+            "members":[{
+                "module":{"publisher":"fixture","name":"tool"},
+                "key":{"kind":"command","name":name},
+            }],
+        }])
+    };
+    let installer = fixture.installer();
+    for (case, changes) in [
+        (
+            "artifact adds a command",
+            vec![
+                ("tool", json!([declaration("command", "other")])),
+                ("profile", member("other")),
+            ],
+        ),
+        (
+            "artifact lacks a server",
+            vec![(
+                "tool",
+                json!([
+                    declaration("command", "tool"),
+                    declaration("server", "tool")
+                ]),
+            )],
+        ),
+        (
+            "artifact changes an external member",
+            vec![
+                (
+                    "tool",
+                    json!([
+                        declaration("command", "tool"),
+                        declaration("command", "other")
+                    ]),
+                ),
+                ("profile", member("other")),
+            ],
+        ),
+    ] {
+        let changed = redeclare(&fixture, &lock, &changes);
+        assert_eq!(
+            add(&installer, changed, true, &Uninterrupted)
+                .unwrap_err()
+                .code(),
+            LifecycleCode::AdmissionRejected,
+            "{case}"
+        );
+        assert!(installer.list().unwrap().is_empty(), "{case}");
+    }
+    add(&installer, lock, true, &Uninterrupted).unwrap();
+    assert_eq!(installer.list().unwrap().len(), 2);
+}
+
+#[test]
+#[trace("FR-115-AC-3", "FR-115-AC-4")]
+fn inactive_installs_and_exact_receipt_selection_preserve_the_active_version() {
+    let fixture = Fixture::new();
+    let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+    let installer = fixture.installer();
+    let selected = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    assert_eq!(selected.phase, CommitPhase::Active);
+    let bindings = installer.bindings().unwrap();
+
+    let interrupted = add(
+        &installer,
+        fixture.lock(&[&second]),
+        true,
+        &Fault(FailurePoint::Installed),
+    )
+    .unwrap_err();
+    let retained = interrupted.committed().unwrap().clone();
+    assert_eq!(retained.phase, CommitPhase::Installed);
+    let repeated = add(&installer, fixture.lock(&[&second]), false, &Uninterrupted).unwrap();
+    assert_eq!(repeated.phase, CommitPhase::Unchanged);
+    assert_eq!(repeated.receipts, retained.receipts);
+    assert_eq!(installer.bindings().unwrap(), bindings);
+
+    let project = fixture.root.with_file_name("project");
+    fs::create_dir(&project).unwrap();
+    let project = InstallScope::project(&fixture.root, &project).unwrap();
+    let other = fixture.catalog.for_scope(project);
+    let other = other.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
+    assert_eq!(
+        receipt_action(&other, ReceiptAction::Rollback, &selected.receipts)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ReceiptMissing
+    );
+    assert!(other.list().unwrap().is_empty());
+
+    let removed = receipt_action(&installer, ReceiptAction::Uninstall, &retained.receipts).unwrap();
+    assert_eq!(
+        receipt_action(&installer, ReceiptAction::Rollback, &retained.receipts)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ReceiptMissing
+    );
+    let absent = receipt_action(&installer, ReceiptAction::Uninstall, &retained.receipts).unwrap();
+    assert_eq!(absent.phase, CommitPhase::Unchanged);
+    assert_eq!(absent.generation, removed.generation);
+    assert_eq!(installer.bindings().unwrap(), bindings);
 }
