@@ -598,7 +598,7 @@ mod tests {
                             done.send(()).unwrap();
                             assert!(restored.unwrap());
                             if !revokes {
-                                assert!(!store.revoke(selection).unwrap().trust.is_empty());
+                                assert_ne!(store.revoke(selection).unwrap().trust, []);
                             }
                         });
                         let waiting = result.recv_timeout(Duration::from_millis(200));
