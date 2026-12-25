@@ -23,6 +23,7 @@ enum ErrorCode {
     ProviderFailed,
     OutputFailed,
     Configuration(ConfigErrorCode),
+    Cluster(ix_cluster::ErrorCode),
 }
 
 impl ErrorCode {
@@ -34,6 +35,7 @@ impl ErrorCode {
             Self::ProviderFailed => "provider_failed",
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => configuration_kind(reason),
+            Self::Cluster(reason) => cluster_kind(reason),
         }
     }
 }
@@ -77,6 +79,8 @@ pub(crate) enum HostError {
     OutputWrite(#[source] io::Error),
     #[error(transparent)]
     Configuration(#[from] ConfigError),
+    #[error(transparent)]
+    Cluster(#[from] ix_cluster::Error),
 }
 
 impl HostError {
@@ -108,6 +112,7 @@ impl HostError {
             | Self::ChildStatus(_) => ErrorCode::ProviderFailed,
             Self::OutputEncoding(_) | Self::OutputWrite(_) => ErrorCode::OutputFailed,
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
+            Self::Cluster(error) => ErrorCode::Cluster(error.code()),
         }
     }
 
@@ -119,6 +124,8 @@ impl HostError {
             ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
             ErrorCode::ProviderFailed | ErrorCode::OutputFailed => Outcome::Internal.into(),
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
+            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted) => ExitCode::from(130),
+            ErrorCode::Cluster(_) => ExitCode::from(1),
         }
     }
 
@@ -171,6 +178,23 @@ impl HostError {
             _ => DiagnosticFields::default(),
         };
         write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
+    }
+}
+
+const fn cluster_kind(reason: ix_cluster::ErrorCode) -> &'static str {
+    use ix_cluster::ErrorCode as Cluster;
+
+    match reason {
+        Cluster::Invalid => "cluster_invalid",
+        Cluster::Absent => "cluster_absent",
+        Cluster::Provider => "cluster_provider_failed",
+        Cluster::Target => "cluster_target_unverified",
+        Cluster::Busy => "cluster_busy",
+        Cluster::Interrupted => "cluster_interrupted",
+        Cluster::Timeout => "cluster_timeout",
+        Cluster::Mismatch => "cluster_name_mismatch",
+        Cluster::Unavailable => "cluster_unavailable",
+        Cluster::Failed => "cluster_failed",
     }
 }
 

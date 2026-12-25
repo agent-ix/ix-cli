@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Target-bound kind lifecycle and provider coordination (FR-065 through FR-071).
+
+#![forbid(unsafe_code)]
+
+mod bootstrap;
+mod certificates;
+mod cluster;
+mod health;
+mod process;
+
+pub use bootstrap::{
+    BootstrapCapabilities, BootstrapConfig, BootstrapRequest, BootstrapServices, CatalogEntry,
+    CredentialBroker, InitProgress, InitReport, ManifestSource, Mount, Phase, PhaseResult,
+};
+pub use certificates::{CertificateReport, RefreshMode};
+pub use cluster::{
+    Cluster, Context, DownReport, Environment, MemberReport, Power, PowerReport, PromptReply,
+    Question, Target, TunnelHook,
+};
+pub use health::{Health, NodeHealth, PodHealth};
+pub use process::{Cancellation, CommandRequest, CommandResult, Executor, Program, SystemExecutor};
+
+/// Stable cluster lifecycle failure categories.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorCode {
+    /// Invalid selection or input.
+    Invalid,
+    /// The named cluster is absent.
+    Absent,
+    /// Provider evidence could not be obtained.
+    Provider,
+    /// Provider evidence cannot authorize the effect.
+    Target,
+    /// A conflicting local invocation owns the cluster.
+    Busy,
+    /// The invocation was interrupted.
+    Interrupted,
+    /// The observation did not arrive within its deadline.
+    Timeout,
+    /// Deletion confirmation did not match.
+    Mismatch,
+    /// A configured capability could not be invoked safely.
+    Unavailable,
+    /// A required phase or external write failed.
+    Failed,
+}
+
+/// A redacted lifecycle diagnostic.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct Error {
+    code: ErrorCode,
+    message: String,
+}
+
+impl Error {
+    /// Create an error from a stable code and a message safe for operator output.
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The stable classification for this diagnostic.
+    #[must_use]
+    pub const fn code(&self) -> ErrorCode {
+        self.code
+    }
+
+    fn interrupted() -> Self {
+        Self::new(
+            ErrorCode::Interrupted,
+            "Cluster operation interrupted. Any in-flight effect may have completed.",
+        )
+    }
+}

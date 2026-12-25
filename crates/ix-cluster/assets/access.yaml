@@ -1,0 +1,61 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: auth
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: apps
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: identity
+  namespace: auth
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: identity-delete-admin-bootstrap
+  namespace: system
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["admin-bootstrap"]
+    verbs: ["delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: identity-delete-admin-bootstrap
+  namespace: system
+subjects:
+  - kind: ServiceAccount
+    name: identity
+    namespace: auth
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: identity-delete-admin-bootstrap
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: system-deny-all-ingress
+  namespace: system
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress: []

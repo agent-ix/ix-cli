@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Bounded process execution for the kind, Docker and Kubernetes provider ports.
+
+use std::ffi::{OsStr, OsString};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use ix_trace_rs::implements;
+
+use crate::{Error, ErrorCode};
+
+/// A supervised provider executable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Program {
+    /// Docker CLI.
+    Docker,
+    /// kind CLI with Docker selected.
+    Kind,
+    /// Kubernetes CLI.
+    Kubectl,
+}
+
+impl Program {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Kind => "kind",
+            Self::Kubectl => "kubectl",
+        }
+    }
+}
+
+/// Structured arguments and input for one provider call.
+pub struct CommandRequest<'a> {
+    /// Which provider is being invoked.
+    pub program: Program,
+    /// Native arguments, with no shell expansion.
+    pub args: &'a [OsString],
+    /// Optional protected input bytes for the child's stdin.
+    pub input: &'a [u8],
+    /// Bound Docker socket for Docker and kind commands.
+    pub docker_host: Option<&'a str>,
+    /// Immutable invocation kubeconfig selection.
+    pub kubeconfig: Option<&'a OsStr>,
+    /// Total execution and capture deadline.
+    pub timeout: Duration,
+}
+
+/// Provider exit status and bounded standard output. Stderr is withheld.
+pub struct CommandResult {
+    /// Zero if the provider confirmed success.
+    pub code: Option<i32>,
+    /// Output for protocol decoding, which may contain protected material.
+    pub stdout: Vec<u8>,
+}
+
+/// Execute a provider request within its deadline and cancellation scope.
+pub trait Executor {
+    /// Run one provider request.
+    ///
+    /// # Errors
+    /// Returns a typed transport, timeout or interruption failure.
+    fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error>;
+
+    /// Reject further work if cancellation has been observed.
+    ///
+    /// # Errors
+    /// Returns an interruption diagnostic.
+    fn check_cancelled(&self) -> Result<(), Error>;
+}
+
+/// Cancellation scoped to one invocation.
+#[derive(Clone, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    /// Request that the current and future provider work stop.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn check(&self) -> Result<(), Error> {
+        if self.0.load(Ordering::Relaxed) {
+            Err(Error::interrupted())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Native supervised process executor.
+pub struct SystemExecutor {
+    cancelled: Cancellation,
+    #[cfg(unix)]
+    signals: Vec<signal_hook::SigId>,
+}
+
+impl SystemExecutor {
+    /// Use an injected cancellation source without installing signal handlers.
+    #[must_use]
+    pub const fn new(cancelled: Cancellation) -> Self {
+        Self {
+            cancelled,
+            #[cfg(unix)]
+            signals: Vec::new(),
+        }
+    }
+
+    /// Create a process executor bound to the invocation's interrupt signals.
+    ///
+    /// # Errors
+    /// Returns an unavailable diagnostic if signal hooks cannot be installed.
+    pub fn process() -> Result<Self, Error> {
+        let mut executor = Self::new(Cancellation::default());
+        #[cfg(unix)]
+        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            let id = signal_hook::flag::register(signal, Arc::clone(&executor.cancelled.0))
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "Cannot install cluster cancellation handler.",
+                    )
+                })?;
+            executor.signals.push(id);
+        }
+        Ok(executor)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SystemExecutor {
+    fn drop(&mut self) {
+        for id in self.signals.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+impl Executor for SystemExecutor {
+    #[implements("FR-065-AC-4")]
+    fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
+        self.check_cancelled()?;
+        #[cfg(unix)]
+        {
+            unix::execute(&self.cancelled, request)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                "Local cluster process supervision requires a Unix installation.",
+            ))
+        }
+    }
+
+    fn check_cancelled(&self) -> Result<(), Error> {
+        self.cancelled.check()
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::io::{self, Read, Write};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Child, Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use rustix::fs::{OFlags, fcntl_setfl};
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    use super::{Cancellation, CommandRequest, CommandResult, Program};
+    use crate::{Error, ErrorCode};
+
+    const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    pub(super) fn execute(
+        cancelled: &Cancellation,
+        request: CommandRequest<'_>,
+    ) -> Result<CommandResult, Error> {
+        let mut command = Command::new(request.program.name());
+        command
+            .args(request.args)
+            .process_group(0)
+            .stdin(if request.input.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(host) = request.docker_host {
+            command
+                .env_remove("DOCKER_CONTEXT")
+                .env("DOCKER_HOST", host);
+        }
+        if request.program == Program::Kind {
+            command.env("KIND_EXPERIMENTAL_PROVIDER", "docker");
+        }
+        if let Some(config) = request.kubeconfig {
+            command.env("KUBECONFIG", config);
+        }
+        let mut child = command.spawn().map_err(|_| {
+            Error::new(
+                ErrorCode::Provider,
+                format!("Could not start {}.", request.program.name()),
+            )
+        })?;
+        let result = supervise(cancelled, &mut child, &request);
+        if result.is_err() {
+            if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                let _ = kill_process_group(group, Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
+    }
+
+    fn supervise(
+        cancelled: &Cancellation,
+        child: &mut Child,
+        request: &CommandRequest<'_>,
+    ) -> Result<CommandResult, Error> {
+        let failed = || {
+            Error::new(
+                ErrorCode::Provider,
+                format!("Could not supervise {}.", request.program.name()),
+            )
+        };
+        let mut stdout = child.stdout.take().ok_or_else(failed)?;
+        fcntl_setfl(&stdout, OFlags::NONBLOCK).map_err(|_| failed())?;
+        let mut stdin = child.stdin.take();
+        if let Some(stream) = &stdin {
+            fcntl_setfl(stream, OFlags::NONBLOCK).map_err(|_| failed())?;
+        }
+        let mut input = request.input;
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 8192];
+        let deadline = Instant::now() + request.timeout;
+        let mut eof = false;
+        loop {
+            cancelled.check()?;
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "{} did not finish before its deadline.",
+                        request.program.name()
+                    ),
+                ));
+            }
+            if let Some(stream) = &mut stdin {
+                match stream.write(input) {
+                    Ok(written) => input = input.get(written..).ok_or_else(failed)?,
+                    Err(error) if error.kind() == io::ErrorKind::BrokenPipe => input = &[],
+                    Err(error) if retry_io(&error) => {}
+                    Err(_) => return Err(failed()),
+                }
+                if input.is_empty() {
+                    stdin.take();
+                }
+            }
+            if !eof {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => eof = true,
+                    Ok(count) => {
+                        if bytes.len() + count > MAX_OUTPUT {
+                            return Err(Error::new(
+                                ErrorCode::Provider,
+                                "Provider output exceeded the capture limit.",
+                            ));
+                        }
+                        bytes.extend_from_slice(chunk.get(..count).ok_or_else(failed)?);
+                        continue;
+                    }
+                    Err(error) if retry_io(&error) => {}
+                    Err(_) => return Err(failed()),
+                }
+            }
+            if eof && let Some(status) = child.try_wait().map_err(|_| failed())? {
+                return Ok(CommandResult {
+                    code: status.code(),
+                    stdout: bytes,
+                });
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn retry_io(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        )
+    }
+}
