@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "ix-cli-kit"
 version = "0.1.0"
-source = "git+https://github.com/agent-ix/ix-cli-kit?branch=main#2e07d5b05b35552cd3c291cf65b74d1bea7cc798"
+source = "git+https://github.com/agent-ix/ix-cli-kit?branch=main#e42ca200aa830d530e361d972437022630d3ef31"
 dependencies = [
  "serde",
  "serde_json",
