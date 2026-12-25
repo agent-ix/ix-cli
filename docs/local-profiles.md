@@ -59,6 +59,7 @@ A module chart cannot use the credentials of your host or cluster. IX refuses to
 plan a chart that declares one in `ix-local.secrets.yaml`, or that names the
 `ghcr-creds` Secret anywhere in a rendered object, for example to pull an image,
 mount a volume or set an environment variable. A pod or service account of the
-chart may name another Secret only when the chart itself creates it.
+chart may name another Secret only when the chart itself creates it. A pod may
+run as the `default` service account or as one that the chart creates.
 
 `ix module validate` checks the definition.

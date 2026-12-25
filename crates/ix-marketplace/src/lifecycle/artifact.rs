@@ -14,7 +14,7 @@ use tempfile::{NamedTempFile, TempDir};
 
 use super::model::{
     ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, LifecycleCode,
-    LifecycleError, Result, storage,
+    LifecycleError, Result, storage, storage_failure,
 };
 use crate::{
     ArtifactDigest, ArtifactIdentity, CatalogIndex, CatalogRelease, CatalogSource, PackageLocation,
@@ -237,12 +237,12 @@ impl Stage {
         let directory = tempfile::Builder::new()
             .prefix("candidate-")
             .tempdir_in(staging)
-            .map_err(|_| storage())?;
-        let marker = NamedTempFile::new_in(directory.path()).map_err(|_| storage())?;
-        marker.as_file().lock().map_err(|_| storage())?;
+            .map_err(storage_failure)?;
+        let marker = NamedTempFile::new_in(directory.path()).map_err(storage_failure)?;
+        marker.as_file().lock().map_err(storage_failure)?;
         let owner = marker
             .persist(directory.path().join("owner.lock"))
-            .map_err(|_| storage())?;
+            .map_err(|error| storage_failure(error.error))?;
         Ok((directory, owner))
     }
 
@@ -275,7 +275,7 @@ impl Stage {
         }
         let (directory, owner) = Self::owned(staging)?;
         let root = directory.path().join("tree");
-        fs::create_dir(&root).map_err(|_| storage())?;
+        fs::create_dir(&root).map_err(storage_failure)?;
         extract(&root, &bytes, limits)?;
         let seal = seal_tree(&root, limits)?;
         sync_tree(&root)?;
@@ -290,12 +290,12 @@ impl Stage {
     pub(super) fn link(staging: &Path, source: &Path, limits: ArtifactLimits) -> Result<Self> {
         let (directory, owner) = Self::owned(staging)?;
         let root = directory.path().join("tree");
-        fs::create_dir(&root).map_err(|_| storage())?;
+        fs::create_dir(&root).map_err(storage_failure)?;
         let entries = enumerate(source, limits)?;
         for entry in entries {
             let target = root.join(&entry.name);
             if entry.directory {
-                fs::create_dir_all(&target).map_err(|_| storage())?;
+                fs::create_dir_all(&target).map_err(materialize_failure)?;
             } else {
                 let file = contained_file(source, &entry.name).map_err(|_| unsafe_artifact())?;
                 let executable = executable(&file.metadata().map_err(|_| unsafe_artifact())?);
@@ -359,7 +359,7 @@ fn extract(root: &Path, bytes: &[u8], limits: ArtifactLimits) -> Result<()> {
         }
         let target = root.join(name);
         if kind.is_dir() {
-            fs::create_dir_all(&target).map_err(|_| unsafe_artifact())?;
+            fs::create_dir_all(&target).map_err(materialize_failure)?;
         } else {
             let size = entry.size();
             expanded = expanded
@@ -379,21 +379,36 @@ fn extract(root: &Path, bytes: &[u8], limits: ArtifactLimits) -> Result<()> {
     Ok(())
 }
 
+/// Separates a member that the target filesystem cannot hold from a storage failure.
+#[implements("FR-061-AC-4", "FR-061-AC-7")]
+fn materialize_failure(error: io::Error) -> LifecycleError {
+    match error.kind() {
+        io::ErrorKind::AlreadyExists
+        | io::ErrorKind::NotADirectory
+        | io::ErrorKind::IsADirectory
+        | io::ErrorKind::InvalidFilename
+        | io::ErrorKind::InvalidInput
+        | io::ErrorKind::InvalidData
+        | io::ErrorKind::UnexpectedEof => unsafe_artifact(),
+        _ => storage_failure(error),
+    }
+}
+
 fn copy_member(input: impl Read, target: &Path, expected: u64, execute: bool) -> Result<()> {
     let parent = target.parent().ok_or_else(unsafe_artifact)?;
-    fs::create_dir_all(parent).map_err(|_| unsafe_artifact())?;
+    fs::create_dir_all(parent).map_err(materialize_failure)?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)
-        .map_err(|_| unsafe_artifact())?;
+        .map_err(materialize_failure)?;
     let actual = io::copy(&mut input.take(expected.saturating_add(1)), &mut output)
-        .map_err(|_| unsafe_artifact())?;
+        .map_err(materialize_failure)?;
     if actual != expected {
         return Err(unsafe_artifact());
     }
     set_mode(&output, execute)?;
-    output.sync_all().map_err(|_| storage())
+    output.sync_all().map_err(storage_failure)
 }
 
 #[cfg(unix)]
@@ -522,9 +537,9 @@ impl Write for HashWriter<'_> {
 }
 
 fn sync_tree(root: &Path) -> Result<()> {
-    for entry in fs::read_dir(root).map_err(|_| storage())? {
-        let entry = entry.map_err(|_| storage())?;
-        if entry.file_type().map_err(|_| storage())?.is_dir() {
+    for entry in fs::read_dir(root).map_err(storage_failure)? {
+        let entry = entry.map_err(storage_failure)?;
+        if entry.file_type().map_err(storage_failure)?.is_dir() {
             sync_tree(&entry.path())?;
         }
     }
@@ -534,5 +549,50 @@ fn sync_tree(root: &Path) -> Result<()> {
 pub(super) fn sync_dir(root: &Path) -> Result<()> {
     File::open(root)
         .and_then(|directory| directory.sync_all())
-        .map_err(|_| storage())
+        .map_err(storage_failure)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use ix_trace_rs::trace;
+
+    use super::*;
+
+    /// A member source that fails as a write to exhausted storage does.
+    struct Failing(io::ErrorKind);
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+
+    #[test]
+    #[trace("FR-061-AC-7", "FR-061-AC-4")]
+    fn exhausted_storage_is_not_reported_as_an_unsafe_artifact()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let staging = tempfile::tempdir()?;
+        for (index, (kind, text)) in [
+            (io::ErrorKind::StorageFull, "no space left"),
+            (io::ErrorKind::QuotaExceeded, "quota"),
+            (io::ErrorKind::ReadOnlyFilesystem, "read-only"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let target = staging.path().join(format!("member-{index}"));
+            let error = copy_member(Failing(kind), &target, 1, false)
+                .err()
+                .ok_or("the copy succeeded")?;
+            assert_eq!(error.code(), LifecycleCode::StorageUnavailable);
+            assert!(error.to_string().contains(text), "{error}");
+        }
+        // A second member of one path is the fault of the artifact.
+        let target = staging.path().join("member-0");
+        let error = copy_member(&b"x"[..], &target, 1, false)
+            .err()
+            .ok_or("the path was replaced")?;
+        assert_eq!(error.code(), LifecycleCode::UnsafeArtifact);
+        Ok(())
+    }
 }

@@ -24,6 +24,19 @@ quotes.
 If you set `IX_CONFIG_ROOT`, `ix config set` changes that other location. Prefix
 the command with `env -u IX_CONFIG_ROOT` to turn telemetry on or off.
 
+## Check the setting if you used the npm `ix`
+
+The npm `ix` reads every text you type as true. There, `ix config set
+telemetry.enabled false` stored `true`, and the Rust `ix` cannot tell that value
+from one you chose. Set it again with the Rust `ix`, which stores `false`:
+
+```sh
+ix config set telemetry.enabled false
+```
+
+[Settings the npm `ix` stored as true](./compatibility.md#settings-the-npm-ix-stored-as-true)
+lists the other two settings that have the same fault.
+
 ## Read the record
 
 ```sh

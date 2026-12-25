@@ -145,6 +145,12 @@ impl PendingImage {
                     release.key.name().as_str()
                 )));
             }
+            if let Some((namespace, name)) = rendered.foreign_account() {
+                return Err(unavailable(format!(
+                    "The module chart of {} runs a pod as ServiceAccount {namespace}/{name}, which its release does not create, and no operator grant covers it.",
+                    release.key.name().as_str()
+                )));
+            }
         }
         let children = rendered.children();
         if children
