@@ -386,8 +386,8 @@ fn pinned_and_unconfirmed_installations_only_report_the_manual_command() {
         }
         assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
     }
-    assert!(fixture.calls("cargo").is_empty());
-    assert!(fixture.calls("git").is_empty());
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
+    assert_eq!(fixture.calls("git"), [""; 0]);
     assert!(fixture.npm_is_untouched());
 }
 
@@ -416,7 +416,7 @@ fn a_check_reports_the_head_without_changing_anything() {
     failure(&output, Outcome::Partial, "update_check_failed");
     assert!(words(&output).contains(INSTALLED));
 
-    assert!(fixture.calls("cargo").is_empty());
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
     assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
 }
 
@@ -476,7 +476,7 @@ fn a_project_directory_does_not_influence_an_update() {
             .unwrap();
         assert!(succeeded(&output).contains("IX is updated."));
         assert_eq!(fixture.calls("cargo"), [CARGO_CALL], "{configuration}");
-        assert!(fixture.calls("project-cargo").is_empty());
+        assert_eq!(fixture.calls("project-cargo"), [""; 0]);
         assert_eq!(
             fs::read_to_string(directory).unwrap().trim_end(),
             fixture.path("cargo/bin").to_str().unwrap()
@@ -491,7 +491,7 @@ fn an_update_at_the_head_starts_no_manager() {
     fixture.head(INSTALLED);
     let output = fixture.ix(&["update"]);
     assert!(succeeded(&output).contains("IX is up to date."));
-    assert!(fixture.calls("cargo").is_empty());
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
 }
 
 #[trace("FR-140-AC-4")]
@@ -513,8 +513,8 @@ fn offline_modes_use_only_the_cached_check() {
 
     let output = fixture.ix(&["update", "--offline"]);
     failure(&output, Outcome::Refused, "update_offline");
-    assert!(fixture.calls("git").is_empty());
-    assert!(fixture.calls("cargo").is_empty());
+    assert_eq!(fixture.calls("git"), [""; 0]);
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
 }
 
 #[trace("FR-140-AC-5")]
@@ -597,7 +597,7 @@ fn an_update_without_room_for_the_private_copy_starts_no_manager() {
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!writable, "this test needs a user without root privileges");
     failure(&output, Outcome::Internal, "update_failed");
-    assert!(fixture.calls("cargo").is_empty());
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
     assert!(fixture.keeps_installed_binary());
 }
 
@@ -654,7 +654,7 @@ fn a_notice_reads_the_source_once_per_interval() {
     let (_, terminal) = fixture.terminal(ELIGIBLE, &[]);
     assert!(terminal.contains(NEXT), "{terminal}");
     assert_eq!(fixture.lookups(), 2);
-    assert!(fixture.calls("cargo").is_empty());
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
 
     fixture.head(INSTALLED);
     fixture.cache(OTHER, now() - 25 * 3600);
@@ -808,7 +808,7 @@ fn only_the_operator_enables_automatic_installation() {
     fixture.write(DEFAULT_UPDATE, opt_in);
     let (_, terminal) = fixture.terminal(ELIGIBLE, &[]);
     assert!(terminal.contains("is available"), "{terminal}");
-    assert!(fixture.calls("cargo").is_empty());
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
 
     fs::remove_file(fixture.path("cache/ix/update-check.json")).unwrap();
     let expected = fixture.ix(ELIGIBLE).stdout;
@@ -963,7 +963,7 @@ fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
         );
         assert!(text(record, "remedy").starts_with("Install "));
     }
-    assert!(fixture.calls("helm").is_empty());
+    assert_eq!(fixture.calls("helm"), [""; 0]);
 }
 
 #[trace("FR-143-AC-3", "FR-142-AC-5")]
