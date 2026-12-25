@@ -95,32 +95,41 @@ fn install_bounded(
         .map_err(|error| error.code())
 }
 
-#[test]
-#[trace("FR-061-AC-4")]
-fn unsafe_and_oversized_archives_preserve_everything_outside_staging() {
+/// Requires a refused install that keeps the prior generation and every file outside the store.
+fn refused_unchanged(
+    fixture: &Fixture,
+    package: &Package,
+    limits: ArtifactLimits,
+    code: LifecycleCode,
+    case: &str,
+) {
+    let generation = fixture.installer().scope_plan().unwrap().generation();
+    let before = outside_lifecycle(fixture);
+    let outcome = install_bounded(fixture, package, limits);
+    assert_eq!(outcome, Err(code), "{case}");
+    assert_eq!(outside_lifecycle(fixture), before, "{case}");
+    let after = fixture.installer().scope_plan().unwrap().generation();
+    assert_eq!(after, generation, "{case}");
+}
+
+/// A scope with one active module and an unpublished tool release.
+fn installed_prior() -> (Fixture, Package) {
     let fixture = Fixture::new();
     let prior = fixture.publish("prior", "1.0.0", Manifest::command("prior"));
     let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let installer = fixture.installer();
-    let published = add(&installer, fixture.lock(&[&prior]), true, &Uninterrupted).unwrap();
+    let lock = fixture.lock(&[&prior]);
+    add(&fixture.installer(), lock, true, &Uninterrupted).unwrap();
+    (fixture, tool)
+}
+
+#[test]
+#[trace("FR-061-AC-4")]
+fn unsafe_archives_preserve_everything_outside_staging() {
+    let (fixture, tool) = installed_prior();
     let sentinel = fixture.root.join("sentinel");
     fs::write(&sentinel, "untouched").unwrap();
     let absolute = sentinel.to_str().unwrap();
     let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
-    let preserved = |package: &Package, limits, code, case: &str| {
-        let before = outside_lifecycle(&fixture);
-        assert_eq!(
-            install_bounded(&fixture, package, limits),
-            Err(code),
-            "{case}"
-        );
-        assert_eq!(outside_lifecycle(&fixture), before, "{case}");
-        assert_eq!(
-            installer.scope_plan().unwrap().generation(),
-            published.generation,
-            "{case}"
-        );
-    };
 
     // The staged tree sits five directories below the state root.
     for (case, members) in [
@@ -158,14 +167,21 @@ fn unsafe_and_oversized_archives_preserve_everything_outside_staging() {
         let mut complete = vec![file("manifest.json", &manifest)];
         complete.extend(members);
         let package = tool.with_archive(&raw_archive(&complete));
-        preserved(
+        refused_unchanged(
+            &fixture,
             &package,
             ArtifactLimits::default(),
             LifecycleCode::UnsafeArtifact,
             case,
         );
     }
+}
 
+#[test]
+#[trace("FR-061-AC-4")]
+fn archives_over_any_limit_are_refused_and_exact_limits_are_accepted() {
+    let (fixture, tool) = installed_prior();
+    let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
     let payload = b"payload";
     let bytes = raw_archive(&[file("manifest.json", &manifest), file("payload", payload)]);
     let package = tool.with_archive(&bytes);
@@ -197,10 +213,16 @@ fn unsafe_and_oversized_archives_preserve_everything_outside_staging() {
             },
         ),
     ] {
-        preserved(&package, limits, LifecycleCode::ArtifactLimitExceeded, case);
+        refused_unchanged(
+            &fixture,
+            &package,
+            limits,
+            LifecycleCode::ArtifactLimitExceeded,
+            case,
+        );
     }
 
-    // The same package at exactly its bounds is accepted, in a scope with no other content.
+    // Limits also bound retained content, so the exact case uses a scope with no other module.
     let fresh = Fixture::new();
     let accepted = fresh
         .publish("tool", "1.0.0", Manifest::command("tool"))
@@ -776,7 +798,7 @@ fn snapshot_digests_cover_paths_bytes_and_executable_flags_only() {
     };
     let at = |name: &str| fixture.root.with_file_name(name);
     let recent = SystemTime::now();
-    let earlier = recent - Duration::from_secs(86_400);
+    let earlier = recent - Duration::from_secs(90);
     let base = [("a/run", "body", 0o700), ("b.txt", "text", 0o600)];
     let original = tree(&at("original"), &base, recent);
     let expected = digest(&original);

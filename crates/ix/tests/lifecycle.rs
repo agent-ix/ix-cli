@@ -259,9 +259,8 @@ fn noninteractive_removal_presents_its_effects_and_requires_approval() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let [plan, error] = records.as_slice() else {
-        panic!("{records:?}");
-    };
+    assert_eq!(records.len(), 2, "{records:?}");
+    let (plan, error) = (records.first().unwrap(), records.last().unwrap());
     assert_eq!(plan.get("kind").unwrap(), "module_removal_plan");
     let report = plan.get("message").unwrap().as_str().unwrap();
     for expected in [
