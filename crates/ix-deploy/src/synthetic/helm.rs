@@ -9,13 +9,15 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use crate::effects::KINDS;
 
@@ -149,13 +151,66 @@ impl Document {
     }
 }
 
-/// Render the plain templates of a chart. `$RANDOM` differs between two renders.
-fn render(chart: &Path) -> Result<Vec<Document>, Failure> {
+/// Chart directory of a source checkout, or an unpacked chart archive.
+struct Opened {
+    root: PathBuf,
+    _unpacked: Option<TempDir>,
+}
+
+impl Opened {
+    fn chart(path: &Path) -> Result<Self, Failure> {
+        if path.is_dir() {
+            return Ok(Self {
+                root: path.to_owned(),
+                _unpacked: None,
+            });
+        }
+        let unpacked = TempDir::new()?;
+        tar::Archive::new(GzDecoder::new(fs::File::open(path)?)).unpack(unpacked.path())?;
+        let root = fs::read_dir(unpacked.path())?
+            .next()
+            .ok_or("empty archive")??;
+        Ok(Self {
+            root: root.path(),
+            _unpacked: Some(unpacked),
+        })
+    }
+
+    fn name(&self) -> Result<String, Failure> {
+        let metadata: Value = yaml_serde::from_slice(&fs::read(self.root.join("Chart.yaml"))?)?;
+        Ok(metadata
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    /// Render the plain templates of the chart and of its bundled children.
+    fn render(&self) -> Result<Vec<Document>, Failure> {
+        let name = self.name()?;
+        let mut documents = render(&self.root, &name)?;
+        if let Ok(children) = fs::read_dir(self.root.join("charts")) {
+            let mut children = children
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()?;
+            children.sort();
+            for child in children {
+                let file = child.file_name().unwrap_or_default().to_string_lossy();
+                documents.extend(render(&child, &format!("{name}/charts/{file}"))?);
+            }
+        }
+        Ok(documents)
+    }
+}
+
+/// Render one template directory. A random value differs between two renders.
+fn render(chart: &Path, prefix: &str) -> Result<Vec<Document>, Failure> {
     static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let render = RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let metadata: Value = yaml_serde::from_slice(&fs::read(chart.join("Chart.yaml"))?)?;
-    let name = metadata.get("name").and_then(Value::as_str).unwrap_or("");
-    let mut files = fs::read_dir(chart.join("templates"))?
+    let Ok(templates) = fs::read_dir(chart.join("templates")) else {
+        return Ok(Vec::new());
+    };
+    let mut files = templates
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<Vec<_>, _>>()?;
     files.sort();
@@ -166,7 +221,7 @@ fn render(chart: &Path) -> Result<Vec<Document>, Failure> {
                 .replace("{{ randAlphaNum 8 | quote }}", &format!("\"r{render}\""));
             let file = file.file_name().unwrap_or_default().to_string_lossy();
             Ok(Document {
-                path: format!("{name}/templates/{file}"),
+                path: format!("{prefix}/templates/{file}"),
                 body: yaml_serde::from_str(&text)?,
                 text,
             })
@@ -175,7 +230,8 @@ fn render(chart: &Path) -> Result<Vec<Document>, Failure> {
 }
 
 pub(super) fn template(chart: &Path) -> Result<String, Failure> {
-    Ok(render(chart)?
+    Ok(Opened::chart(chart)?
+        .render()?
         .iter()
         .fold(String::new(), |mut text, document| {
             let _ = write!(
@@ -357,12 +413,12 @@ pub(super) fn upgrade(args: &[&str], kubeconfig: &Path) -> Result<(), Failure> {
     };
     let client = Client::open(kubeconfig)?;
     let namespace = option(args, "--namespace");
-    let documents = render(Path::new(chart))?;
-    let metadata: Value = yaml_serde::from_slice(&fs::read(Path::new(chart).join("Chart.yaml"))?)?;
-    let name = metadata.get("name").and_then(Value::as_str).unwrap_or("");
+    let chart = Opened::chart(Path::new(chart))?;
+    let documents = chart.render()?;
+    let name = chart.name()?;
     let history = history(&client, release, namespace)?;
     let secret = revision(
-        name,
+        &name,
         release,
         namespace,
         history.last().map_or(0, number) + 1,

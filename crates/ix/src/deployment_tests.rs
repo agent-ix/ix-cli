@@ -143,20 +143,32 @@ fn manifest(archive: &[u8]) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Package an umbrella chart whose only member is its metadata.
-fn umbrella(children: &[&str]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut text = "apiVersion: v2\nname: suite\nversion: 1.0.0\ndependencies:\n".to_owned();
-    for child in children {
-        text.push_str("  - name: ");
-        text.push_str(child);
-        text.push_str("\n    version: 1.0.0\n");
+/// Package an umbrella chart. Each child has a name and one template.
+fn umbrella(children: &[(&str, &str)]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut root = "apiVersion: v2\nname: suite\nversion: 1.0.0\ndependencies:\n".to_owned();
+    let mut files = Vec::new();
+    for (child, template) in children {
+        root.push_str("  - name: ");
+        root.push_str(child);
+        root.push_str("\n    version: 1.0.0\n");
+        files.push((
+            format!("suite/charts/{child}/Chart.yaml"),
+            format!("apiVersion: v2\nname: {child}\nversion: 1.0.0\n"),
+        ));
+        files.push((
+            format!("suite/charts/{child}/templates/main.yaml"),
+            template.replace("NAME", child),
+        ));
     }
+    files.push(("suite/Chart.yaml".to_owned(), root));
     let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-    let mut header = tar::Header::new_gnu();
-    header.set_size(text.len().try_into()?);
-    header.set_mode(0o600);
-    header.set_cksum();
-    archive.append_data(&mut header, "suite/Chart.yaml", text.as_bytes())?;
+    for (path, text) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len().try_into()?);
+        header.set_mode(0o600);
+        header.set_cksum();
+        archive.append_data(&mut header, path, text.as_bytes())?;
+    }
     Ok(archive.into_inner()?.finish()?)
 }
 
@@ -246,6 +258,7 @@ struct Fixture {
     registry: Registry,
     tunnel: TunnelDouble,
     password: Option<&'static str>,
+    token: Option<&'static str>,
 }
 
 impl Fixture {
@@ -257,6 +270,7 @@ impl Fixture {
             registry: Registry::default(),
             tunnel: TunnelDouble::default(),
             password: None,
+            token: None,
         })
     }
 
@@ -325,13 +339,17 @@ impl Fixture {
             cluster: &cluster,
             api: &|_| Ok(Box::new(self.api.clone())),
             environment: &|name| (name == "FIRST_PASSWORD").then_some(self.password?.into()),
-            token: &|| Ok(None),
+            token: &|| Ok(self.token.map(SecretValue::new)),
             interactive: false,
         })
     }
 
     fn up(&self, options: &[&str]) -> Ran {
-        let args = self.parse(&[&["local", "up", "--from-source"], options].concat())?;
+        self.deploy(&[&["--from-source"], options].concat())
+    }
+
+    fn deploy(&self, options: &[&str]) -> Ran {
+        let args = self.parse(&[&["local", "up"], options].concat())?;
         let selected = Selected::deployment(&args)?;
         let inputs = self.inputs(&args)?;
         let request = Request {
@@ -490,7 +508,7 @@ fn an_interrupted_deployment_reports_and_exits_as_interrupted() -> Test {
 }
 
 fn cataloged(fixture: &mut Fixture, entries: &[&str]) -> Test {
-    fixture.registry.archive = umbrella(&["first", "second"])?;
+    fixture.registry.archive = umbrella(&[("first", CONFIG), ("second", CONFIG)])?;
     let digest = sha256(&manifest(&fixture.registry.archive));
     let charts = entries
         .iter()
@@ -965,5 +983,58 @@ fn this_distribution_refuses_an_exposure_before_cluster_access() -> Test {
         }
         assert_eq!(stdout, "");
     }
+    Ok(())
+}
+
+#[test]
+#[trace(
+    "FR-162-AC-1",
+    "FR-162-AC-7",
+    "FR-107-AC-3",
+    "FR-113-AC-3",
+    "FR-161-AC-1"
+)]
+fn an_image_umbrella_shows_its_children_and_pulls_with_the_stored_token() -> Test {
+    const TOKEN: &str = "synthetic-registry-token";
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    let private = WORKLOAD
+        .replace(
+            "      containers:",
+            "      imagePullSecrets:\n        - name: ghcr-creds\n      containers:",
+        )
+        .replace("image: NAME:1", "image: ghcr.io/agent-ix/NAME:1");
+    fixture.registry.archive = umbrella(&[("first", WORKLOAD), ("second", &private)])?;
+    let digest = sha256(&manifest(&fixture.registry.archive));
+    fixture
+        .registry
+        .charts
+        .replace(vec![chart("app/suite@1.0.0#apps", &digest)?]);
+
+    // Without a token the pull Secret has no source, and nothing is written.
+    let (exit, _, _) = fixture.deploy(&["suite"])?;
+    assert!(matches!(exit, Err(HostError::Deployment(_))));
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+
+    fixture.token = Some(TOKEN);
+    fixture.api.state().stalled.insert("second".to_owned());
+    let (exit, stdout, stderr) = fixture.deploy(&["suite"])?;
+    assert_eq!(exit?, ExitCode::from(1));
+    place(&stderr, "suite/first: readiness done")?;
+    place(&stderr, "suite/second: readiness failed")?;
+    assert!(
+        fixture
+            .api
+            .state()
+            .get("/api/v1/namespaces/apps/secrets/ghcr-creds")
+            .is_some()
+    );
+    assert!(!stdout.contains(TOKEN) && !stderr.contains(TOKEN));
+    // The recorded catalog and the stored package served the second plan.
+    assert_eq!(fixture.registry.reads.get(), 1);
+
+    let (exit, stdout, _) = fixture.halt(&["suite"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
+    place(&stdout, "apps/suite  — removed")?;
     Ok(())
 }
