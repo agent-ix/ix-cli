@@ -126,7 +126,7 @@ pub(crate) fn probe(
 }
 
 fn request_failed(error: &reqwest::Error) -> Error {
-    if causes(error).any(|cause| cause.is::<rustls::Error>()) {
+    if causes(error).any(<dyn StdError>::is::<rustls::Error>) {
         return trust_failed();
     }
     Error::new(
