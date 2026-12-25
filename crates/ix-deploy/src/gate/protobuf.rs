@@ -9,6 +9,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use ix_trace_rs::implements;
 use serde_json::{Map, Value, json};
 
 /// Media type of these messages.
@@ -168,6 +169,7 @@ fn delete_options(input: &[u8]) -> Option<Value> {
 }
 
 /// Decode one supported message into its JSON form.
+#[implements("FR-160-AC-9")]
 pub(crate) fn decode(input: &[u8]) -> Option<Value> {
     let (mut kind, mut content) = (None, &[][..]);
     for (number, field) in fields(input.strip_prefix(MAGIC)?)? {
