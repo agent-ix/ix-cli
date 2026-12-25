@@ -17,6 +17,7 @@ use super::kube::{AUTH, Client, ObjectMetadata};
 use super::{Code, Failure, Report, accounts, required, text};
 
 const LIMIT: Duration = Duration::from_secs(30);
+const MAX_ROLLOUT_SECONDS: i64 = i64::MAX / 1_000_000_000;
 const CONFIG: &str = "configmap/identity-config";
 const SECRET: &str = "secret/identity-secrets";
 const DEPLOYMENT: &str = "deployment/identity";
@@ -267,10 +268,10 @@ impl Request {
         {
             request.timeout = u64::try_from(*value)
                 .ok()
-                .filter(|value| *value > 0 && *value < u64::MAX / 1000)
+                .filter(|_| (1..=MAX_ROLLOUT_SECONDS).contains(value))
                 .map(Duration::from_secs)
                 .ok_or_else(|| {
-                    Failure::invalid("Rollout timeout must be a positive number of seconds.")
+                    Failure::invalid("Rollout timeout is outside the supported positive range.")
                 })?;
         }
         Ok(request)
