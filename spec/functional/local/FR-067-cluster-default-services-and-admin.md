@@ -13,6 +13,8 @@ relationships:
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/secrets/FR-080"
+    type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-054"
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-055"
@@ -31,7 +33,7 @@ The init controller SHALL resolve an ordered default release set and run only th
 
 When resolving GHCR credentials in normal mode, the credential service SHALL check `IX_GHCR_TOKEN`, then `GITHUB_TOKEN`, `GH_TOKEN`, `GHCR_TOKEN`, `CR_PAT`, then the active secret backend before prompting. When `--reconfigure-credentials` is set, the controller SHALL obtain a fresh credential via masked input, store it in the active writable backend and bind that value for the entire init, including nested deployments. If the input is refused, cancelled or unusable, then the controller SHALL stop before cluster mutation.
 
-When credential setup would write to a shared legacy age store, the controller SHALL refuse before prompting or mutating the cluster. Read-only shared-store access follows the [settings and credential contract](../host/FR-051-settings-credentials-and-observability.md).
+When credential setup would write to a shared legacy age store, the controller SHALL refuse before prompting or mutating the cluster. Read-only shared-store access follows the [settings and credential contract](../host/FR-051-settings-credentials-and-observability.md) and the [shared-age write preflight](../secrets/FR-080-shared-age-store.md).
 
 The controller SHALL pass credential values only through protected input channels and redact them from process arguments, progress rows and diagnostics.
 
