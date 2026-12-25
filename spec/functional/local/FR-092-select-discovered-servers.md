@@ -5,6 +5,8 @@ type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-054"
     type: derives_from
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-091"
+    type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-084"
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-052"
@@ -47,9 +49,13 @@ key. Check for ambiguity across chart metadata and marketplace offers
 before requesting any activation lease. An ambiguous short name returns a
 typed refusal even when one match comes from each provider. A caller must
 select one exact marketplace version when multiple versions are advertised
-by one provider. If a catalog snapshot is unavailable, then reject short
-names and selections that depend on that source. An explicitly qualified
-selection can use an available source.
+by one provider. For a short name, require an unfiltered marketplace
+report spanning all configured catalog sources with no snapshot failures.
+For a qualified marketplace selection, require an unfiltered report that
+covers its exact source without a failure for that source. When filtering
+omits possible matches or a required snapshot is unavailable, return
+`discovery_catalog_incomplete`. A qualified OCI selection uses its chart
+identity independently of marketplace report coverage.
 
 ## Acceptance Criteria
 
@@ -57,7 +63,7 @@ selection can use an available source.
 |---|---|---|
 | FR-092-AC-1 | Catalog fixtures advertise multiple versions and contribution kinds. Discovery returns named server offers with unmodified version, module and source identity and cached or fetched provenance. Offline misses retain the catalog's typed errors. | Test |
 | FR-092-AC-2 | A current activation fixture normalizes a server and a chart with equivalent metadata into the common model and retains the exact artifact, scope and lease on the marketplace result. Missing or stale activation and any scope or identity mismatch produce a typed refusal. | Test |
-| FR-092-AC-3 | Two nested charts with one name and a marketplace server with that name produce an ambiguous unqualified selection with zero activation or dispatch calls. Each fully qualified selector returns its own origin independent of input order. An unknown selector returns a typed missing error. Unavailable catalogs block selection that depends on them. | Test |
+| FR-092-AC-3 | Two nested charts with one name and a marketplace server with that name produce an ambiguous unqualified selection with zero activation or dispatch calls. Each fully qualified selector returns its own origin independent of input order. An unknown selector returns a typed missing error. Separate fixtures refuse selection when a source filter omits a collision, a query omits a same-named offer, or a required source fails. A qualified selection from a covered source succeeds. | Test |
 
 ## Dependencies
 

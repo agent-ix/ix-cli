@@ -19,12 +19,18 @@ metadata published by GHCR for the selected organization.
 ## Behavior
 
 Enumerate nested organization container packages through the GitHub Packages
-API. Select the highest SemVer tag, accepting a leading `v` and preserving
-the exact tag spelling. Break equal-precedence ties by the first encountered
-tag. When there is no SemVer tag, keep the first valid registry tag. Probe
-the selected package version by its recorded SHA-256 manifest digest.
-Accept only Helm manifests declaring `org.agent-ix.deployable` as `app` or
-`service`. Preserve the full GHCR repository identity, selected tag and
+API. Select the highest SemVer tag, accepting a leading `v`. Interpret
+Helm's registry build metadata separator `_` as the SemVer separator `+`
+for comparison and preserve the exact registry tag in the pin. Break
+equal-precedence ties by the first encountered tag. When there is no SemVer
+tag, keep the first valid registry tag. Probe the selected package version
+by its recorded SHA-256 manifest digest and match the response bytes to it.
+Accept annotated Helm manifests with the Helm configuration media type and
+at least one layer of media type
+`application/vnd.cncf.helm.chart.content.v1.tar+gzip`. If a manifest
+declares Helm configuration and an `app` or `service` role in
+`org.agent-ix.deployable` but lacks the chart content layer, then IX shall
+return `discovery_metadata_invalid`. Preserve the full GHCR repository identity, selected tag and
 digest, role, title, category, source, deduplicated comma-separated tags
 and the app entry. Trim the namespace annotation and default an omitted or
 blank namespace to `apps`. A nonempty namespace must be a Kubernetes DNS
@@ -58,12 +64,13 @@ authority.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-091-AC-1 | A fixture with nested Helm and container packages yields only annotated app and service charts. The rows preserve the full reference and annotations, including the exact selected tag and digest. Version precedence, the non-SemVer fallback, namespace default and invalid namespace are exercised. | Test |
+| FR-091-AC-1 | A fixture with nested Helm and container packages yields only annotated app and service charts. The rows preserve the full reference and annotations, including the exact selected tag and digest. A Helm build metadata tag outranks a lower release while retaining its original registry spelling. The non-SemVer fallback and namespace default succeed. Invalid namespaces, manifest digest mismatches and annotated Helm manifests without a chart content layer return `discovery_metadata_invalid`. | Test |
 | FR-091-AC-2 | A live fixture exercises package pagination and package-scoped manifest reads. Credentials reach only the specified endpoints, HTTP failures disclose no credential, and a redirect triggers no next request. | Test |
 | FR-091-AC-3 | A synthetic clock verifies reuse before 3,600 seconds, fresh discovery at the boundary and forced refresh, and zero reads from the source port for offline hits, invalid caches and misses. One organization cannot read another's snapshot, and a failed refresh leaves the last snapshot readable. | Test |
-| FR-091-AC-4 | The refresh diff distinguishes same-named charts from different repositories and reports digest changes at the same tag. | Test |
+| FR-091-AC-4 | The refresh diff distinguishes same-named charts from different repositories. A forced cache refresh with the same tag and a different digest returns the old and new exact chart pins. | Test |
 
 ## Dependencies
 
 - [Deployment planning](./FR-054-deployment-planning-and-recovery.md)
 - [Per-chart refresh results](./FR-034-refresh-changed-output.md)
+- [Helm OCI tags and chart manifest](https://helm.sh/docs/v3/topics/registries/)
