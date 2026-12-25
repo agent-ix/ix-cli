@@ -403,13 +403,22 @@ fn apply_release(
     let images = if release.requires_local_build() {
         match provider.prepare_image(release) {
             Ok(images) => images,
-            Err(error) => return ApplyReport::diagnostic(release, Stage::BuildLoad, error, Outcome::Indeterminate),
+            Err(error) => {
+                return ApplyReport::diagnostic(
+                    release,
+                    Stage::BuildLoad,
+                    error,
+                    Outcome::Indeterminate,
+                );
+            }
         }
     } else {
         ImageChange::Unchanged
     };
     match change {
-        Change::Unchanged if images == ImageChange::Unchanged => ApplyReport::new(release, Stage::Complete, Outcome::Unchanged),
+        Change::Unchanged if images == ImageChange::Unchanged => {
+            ApplyReport::new(release, Stage::Complete, Outcome::Unchanged)
+        }
         Change::Unchanged | Change::Observe => finish(provider, release, current, images),
         Change::Indeterminate => ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate),
         change @ (Change::Install | Change::Upgrade) => {
@@ -492,7 +501,9 @@ pub trait ApplySession {
     /// # Errors
     /// Returns a typed refusal when the image or node observations are incomplete.
     fn prepare_image(&mut self, _release: &DesiredRelease) -> Result<ImageChange, DeployError> {
-        Err(crate::error::unavailable("The guarded source image provider is unavailable."))
+        Err(crate::error::unavailable(
+            "The guarded source image provider is unavailable.",
+        ))
     }
 
     /// Start the selected Helm effect through the provider's guarded write path.
@@ -511,7 +522,12 @@ pub trait ApplySession {
     ///
     /// # Errors
     /// Returns the failure without undoing verified effects.
-    fn finish(&mut self, release: &DesiredRelease, revision: u64, images: ImageChange) -> Result<(), DeployError>;
+    fn finish(
+        &mut self,
+        release: &DesiredRelease,
+        revision: u64,
+        images: ImageChange,
+    ) -> Result<(), DeployError>;
 }
 
 /// Stage that owns a deployment outcome.

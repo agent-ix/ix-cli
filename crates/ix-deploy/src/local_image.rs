@@ -76,11 +76,17 @@ pub fn reconcile_local_image(
     expected_image: &ArtifactDigest,
 ) -> Result<Vec<NodeLoadReport>, DeployError> {
     verify_membership(runtime, expected_nodes)?;
-    let mut reports = expected_nodes.iter().map(|node| NodeLoadReport {
-        node: node.clone(),
-        state: node_state(runtime, node, expected_image),
-    }).collect::<Vec<_>>();
-    if reports.iter().any(|report| report.state == NodeLoad::Indeterminate) {
+    let mut reports = expected_nodes
+        .iter()
+        .map(|node| NodeLoadReport {
+            node: node.clone(),
+            state: node_state(runtime, node, expected_image),
+        })
+        .collect::<Vec<_>>();
+    if reports
+        .iter()
+        .any(|report| report.state == NodeLoad::Indeterminate)
+    {
         return Ok(reports);
     }
     for report in &mut reports {
@@ -101,14 +107,24 @@ pub fn reconcile_local_image(
     Ok(reports)
 }
 
-fn verify_membership(runtime: &mut impl LocalImageRuntime, expected: &BTreeSet<String>) -> Result<(), DeployError> {
+fn verify_membership(
+    runtime: &mut impl LocalImageRuntime,
+    expected: &BTreeSet<String>,
+) -> Result<(), DeployError> {
     if expected.is_empty() || runtime.nodes()? != *expected {
-        return Err(DeployError::new(DeployErrorCode::Indeterminate, "The bound source workload node set changed."));
+        return Err(DeployError::new(
+            DeployErrorCode::Indeterminate,
+            "The bound source workload node set changed.",
+        ));
     }
     Ok(())
 }
 
-fn node_state(runtime: &mut impl LocalImageRuntime, node: &str, image: &ArtifactDigest) -> NodeLoad {
+fn node_state(
+    runtime: &mut impl LocalImageRuntime,
+    node: &str,
+    image: &ArtifactDigest,
+) -> NodeLoad {
     match runtime.observe(node) {
         Ok(NodeImage::Present(actual)) if actual == *image => NodeLoad::Verified,
         Ok(NodeImage::Absent | NodeImage::Present(_)) => NodeLoad::Missing,

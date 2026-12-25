@@ -21,10 +21,15 @@ pub use effects::{
 pub use error::{DeployError, DeployErrorCode};
 pub use helm::{Helm, HelmUpgrade, RenderScope};
 pub use image::{ImageOptions, ImagePackage, plan_image};
-pub use local_image::{LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image};
+pub use local_image::{
+    LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
+};
 pub use plan::{
     ApplyReport, ApplySession, Change, DesiredRelease, ImageChange, Intent, Outcome, Plan, Preview,
     ReleaseKey, ReleaseName, ReleaseObservation, Stage,
 };
 pub use source::{SourceOptions, SourceRequest, plan_source};
 pub use values::{Values, read_values};
+
+#[cfg(test)]
+mod tests;

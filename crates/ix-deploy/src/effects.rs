@@ -192,7 +192,9 @@ impl EffectSet {
     /// Refuses an unlisted or out-of-order write.
     pub fn confirm(&mut self, key: &ObjectKey, kind: EffectKind) -> Result<(), DeployError> {
         if self.precondition(key, kind).is_none() {
-            return Err(conflict("The deployment write is outside its admitted sequence."));
+            return Err(conflict(
+                "The deployment write is outside its admitted sequence.",
+            ));
         }
         if let Some(permit) = self.0.get_mut(key) {
             permit.steps.pop_front();
@@ -227,8 +229,10 @@ pub fn admit_effects(effects: Vec<Effect>) -> Result<EffectSet, DeployError> {
             owner: effect.owner.clone(),
             steps: VecDeque::new(),
         });
-        let follows_cleanup = matches!(permit.steps.front(), Some((EffectKind::DeleteFailedHook, _)))
-            && permit.steps.len() == 1
+        let follows_cleanup = matches!(
+            permit.steps.front(),
+            Some((EffectKind::DeleteFailedHook, _))
+        ) && permit.steps.len() == 1
             && effect.kind == EffectKind::Create
             && permit.owner == effect.owner;
         if !permit.steps.is_empty() && !follows_cleanup {

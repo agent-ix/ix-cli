@@ -139,8 +139,8 @@ pub(crate) fn run(
     if args.get_flag("json") {
         let mut json = ix_cli_kit::json::encode_canonical(&preview, false)
             .map_err(HostError::OutputEncoding)?;
-        json.push(b'\n');
-        return write_output(output.stdout, &json);
+        json.push('\n');
+        return write_output(output.stdout, json.as_bytes());
     }
     let mut text = format!("Local cluster {}\n", bound.target().name());
     use std::fmt::Write as _;

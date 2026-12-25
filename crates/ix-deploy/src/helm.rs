@@ -58,7 +58,9 @@ impl HelmUpgrade {
 
 pub(crate) fn upgrade(release: &DesiredRelease) -> Result<HelmUpgrade, DeployError> {
     if release.requires_dependency_resolution() {
-        return Err(unavailable("The staged chart requires a verified dependency resolution."));
+        return Err(unavailable(
+            "The staged chart requires a verified dependency resolution.",
+        ));
     }
     let mut command = args(["upgrade", "--install", release.key.name().as_str()]);
     command.push(release.chart.as_os_str().to_owned());
