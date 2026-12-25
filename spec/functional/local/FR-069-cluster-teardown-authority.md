@@ -44,6 +44,7 @@ If cancellation happens while provider deletion is in flight, then the controlle
 | FR-069-AC-2 | `--yes` and `-y` bypass both prompts. Confirmed deletion is scoped to the selected provider/name, makes exactly one kind deletion call, and preserves a neighboring cluster, host mount marker and unrelated kubeconfig entries. | Test |
 | FR-069-AC-3 | A target absent from successful discovery can be torn down repeatedly with zero delete calls. Provider failure and a replaced target cause distinct failures and zero delete calls. | Test |
 | FR-069-AC-4 | A provider-reported delete failure or interruption never reports confirmed deletion without evidence. Retry rereads provider state and uses fresh approval before a remaining instance can be deleted. | Test |
+| FR-069-AC-5 | External interruption during discovery or while waiting at either prompt stops without further interaction or deletion. The process exits 130 and restores terminal mode after an active prompt. | Test |
 
 ## Dependencies
 

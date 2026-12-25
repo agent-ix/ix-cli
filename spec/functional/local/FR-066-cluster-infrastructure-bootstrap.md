@@ -31,7 +31,7 @@ The controller consumes a verified target, a validated mount profile, an ordered
 
 When creation or adoption completes, init SHALL export the named kubeconfig for the initiating operator to the invocation's kubeconfig destination. The kind export selects the named context and retains unrelated cluster and credential entries. Init SHALL explicitly bind its own calls to the exported target. If requested mounts differ from immutable mounts on an existing cluster, then init SHALL report the discrepancy and retain the existing instance. Missing required bindings stop subsequent deployment. Creation, export, and readiness failure SHALL prevent later mutations.
 
-While init runs offline, preflight SHALL verify that every required manifest, image and release artifact is already available through admitted local sources or pinned cached artifacts. If any required input is missing, then preflight SHALL report it before cluster mutation. While offline, the invocation SHALL make zero remote provider calls. Local operations on the verified cluster remain available.
+While init runs offline, preflight SHALL verify that every required manifest, image and release artifact is already available through admitted local sources or pinned cached artifacts. The infrastructure preflight SHALL inspect image references from the exact manifest bytes to be applied and check the container runtime cache of every eligible node. An unknown pull policy, unsupported workload shape, missing image or unavailable cache observation blocks apply. If any required input is missing, then preflight SHALL report it before cluster mutation. While offline, the invocation SHALL make zero remote provider calls. Local operations on the verified cluster remain available.
 
 The infrastructure phases SHALL run in dependency order. Live state that satisfies the requested settings permits reuse of completed stages.
 
@@ -55,7 +55,7 @@ If validation, a provider action or its readiness bound fails, then init SHALL r
 | FR-066-AC-3 | A stopped or partly stopped existing cluster resumes in place. Changed host bind settings report the existing mount difference and cause zero recreate calls. | Test |
 | FR-066-AC-4 | An API, webhook, or certificate deadline yields a named failure and leaves later stages unattempted. Cancellation during an in-flight write yields an interrupted or unknown effect and retry observes its actual outcome. | Test |
 | FR-066-AC-5 | Both the installed narrow bootstrap role and deny-ingress policy match their declared subjects and scope. DNS guidance is printed when a node IP is available and host DNS files and trust stores receive no writes. | Test |
-| FR-066-AC-6 | Offline init with a missing required manifest or release artifact reports the missing input before cluster mutation and makes zero remote calls. | Test |
+| FR-066-AC-6 | Offline init rejects missing required manifest, image or release artifacts before cluster mutation and makes zero remote calls. A readable local manifest whose image is absent on one eligible node cannot be applied. An image policy that requires a pull is refused before provider effects. | Test |
 | FR-066-AC-7 | Init with a missing required deployment, identity or credential capability reports unavailability before starting a cluster provider or creating host bind directories. | Test |
 
 ## Dependencies
