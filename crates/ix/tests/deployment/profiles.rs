@@ -326,3 +326,23 @@ fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
     assert_eq!(site.0.calls()?, "");
     Ok(())
 }
+
+#[test]
+#[trace("FR-170-AC-1", "FR-136-AC-1")]
+fn a_module_with_a_valid_definition_validates_and_packages() -> Test {
+    let site = Site::new()?;
+    let published = publish_services(&site.0.path("catalog"), "1.0.0")?;
+    let file = published.file.display().to_string();
+    let output_directory = site.0.path("packages");
+    let destination = output_directory.display().to_string();
+    for args in [
+        &["module", "validate", &*file][..],
+        &["module", "package", &file, "--output-dir", &destination],
+    ] {
+        let output = site.run(args)?;
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert!(fs::read_dir(output_directory)?.next().is_some());
+    assert_eq!(site.0.calls()?, "");
+    Ok(())
+}

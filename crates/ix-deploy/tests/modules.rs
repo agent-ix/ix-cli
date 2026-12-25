@@ -21,7 +21,7 @@ use ix_deploy::{
 use ix_discovery::PinnedServer;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, Installer, LifecycleCode,
-    LocalArtifacts, Revocation, Uninterrupted,
+    LocalArtifacts, ReceiptAction, Revocation, Uninterrupted,
 };
 use ix_marketplace::{
     CatalogSource, ContributionKey, ContributionKind, InstallScope, ResolutionLock, TargetPlatform,
@@ -298,6 +298,23 @@ fn a_plan_is_authorized_only_by_the_current_receipts_that_produced_it() -> Test 
             Some(LifecycleCode::ActivationStale)
         );
 
+        let (removed, _) = planned()?;
+        assert_eq!(removed.authorize(installer)?.len(), 5);
+        let active: Vec<_> = installer
+            .list()?
+            .into_iter()
+            .filter(|row| row.activation.is_some() && row.artifact.digest == upgrade.digest)
+            .map(|row| row.receipt)
+            .collect();
+        assert_eq!(active.len(), 1);
+        let removal = installer.receipt_plan(ReceiptAction::Uninstall, &active)?;
+        installer.uninstall(&removal, &removal.authorize(|_| true)?, &Uninterrupted)?;
+        assert_eq!(
+            lifecycle(removed.authorize(installer)),
+            Some(LifecycleCode::ActivationStale)
+        );
+
+        install(installer, authority, &[&upgrade, &services], true)?;
         let (upgraded, _) = planned()?;
         assert_eq!(upgraded.authorize(installer)?.len(), 5);
         authority.revoke(&Revocation::Artifact(services.digest.clone()))?;
