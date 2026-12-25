@@ -563,7 +563,11 @@ fn marketplace_creates_a_root_that_age_admits_and_leaves_existing_modes() {
             Some(named.as_str())
         );
         let output = run().output().expect("human refusal");
-        assert!(String::from_utf8_lossy(&output.stderr).contains(&named));
+        // Human diagnostics wrap at the terminal width, including inside a path.
+        let unwrapped: String = String::from_utf8_lossy(&output.stderr)
+            .split_whitespace()
+            .collect();
+        assert!(unwrapped.contains(&named), "{unwrapped}");
     }
     let refresh = ["marketplace", "refresh", "--source", "fixture"];
     let diagnostic = failure(
