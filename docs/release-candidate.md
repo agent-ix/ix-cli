@@ -43,7 +43,7 @@ The staging directory then holds:
 |---|---|
 | `ix-<version>-<os>-<arch>.tar.gz` | `ix` and `LICENSE` |
 | `agent-ix-ix-native-<os>-<cpu>-<version>.tgz` | The same `ix` as a private npm package |
-| `candidate.json` | Version, target, source revision, `Cargo.lock` digest, Git dependencies, toolchain, digests, previous version, persistence formats and publication state |
+| `candidate.json` | Version, target, source revision, `Cargo.lock` digest, Git dependencies, toolchain, digests, previous build, persistence formats and publication state |
 | `verification.json` | Written only when every check passes: digests and the base and activated command inventories |
 
 `--legacy` is optional and confirms that the named executable keeps its bytes.
@@ -89,8 +89,8 @@ target/release/examples/release-candidate rollback \
   --config-root <ix-config-root>
 ```
 
-The command replaces only the recorded candidate binary, and only with the
-recorded previous revision. First the previous binary reads the configuration
+The command replaces only the recorded candidate binary, and only with the exact
+previous binary that `pack` recorded. First that binary reads the configuration
 and module state. If it cannot, the command reports `incompatible_state` and
 changes nothing. It checks user scope. Run it from a project directory to check
 that project's configuration as well.

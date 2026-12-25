@@ -28,8 +28,8 @@ pub(crate) enum Refusal {
     PreviousIsCandidate(String),
     #[error("{0} is not the candidate binary")]
     NotCandidate(String),
-    #[error("the previous binary is revision {found}; the candidate supports {supported}")]
-    WrongPrevious { found: String, supported: String },
+    #[error("{0} is not the previous binary that the candidate records")]
+    WrongPrevious(String),
     #[error("the previous binary cannot read the current state: `ix {command}` failed: {detail}")]
     Incompatible { command: String, detail: String },
     #[error("{0}")]
@@ -54,7 +54,7 @@ impl Refusal {
             Self::DigestMismatch(_) => "digest_mismatch",
             Self::PreviousIsCandidate(_) => "previous_is_candidate",
             Self::NotCandidate(_) => "not_candidate",
-            Self::WrongPrevious { .. } => "wrong_previous",
+            Self::WrongPrevious(_) => "wrong_previous",
             Self::Incompatible { .. } => "incompatible_state",
             Self::CheckFailed(_) => "check_failed",
             Self::Program { .. } => "program_failed",
@@ -90,17 +90,12 @@ pub(crate) struct Version {
 }
 
 impl Version {
-    /// Ask a binary for its version. A binary from a modified tree has no provenance.
-    pub(crate) fn clean(binary: &Path) -> Result<Self, Refusal> {
+    /// Ask a binary for its version.
+    pub(crate) fn of(binary: &Path) -> Result<Self, Refusal> {
         let mut command = Command::new(binary);
         command.env_clear().args(["version", "--json"]);
         let output = succeed(command)?;
-        let version: Self =
-            serde_json::from_slice(&output.stdout).map_err(Refusal::data("version output"))?;
-        if version.source_state != "clean" {
-            return Err(Refusal::NotClean(binary.display().to_string()));
-        }
-        Ok(version)
+        serde_json::from_slice(&output.stdout).map_err(Refusal::data("version output"))
     }
 }
 
@@ -151,6 +146,8 @@ pub(crate) struct NpmArtifact {
 pub(crate) struct Previous {
     pub(crate) version: String,
     pub(crate) revision: String,
+    /// The rollback accepts this exact file, whatever tree state it reports.
+    pub(crate) binary_sha256: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

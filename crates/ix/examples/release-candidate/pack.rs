@@ -58,8 +58,14 @@ fn stage(request: &Request) -> Result<(), Refusal> {
     let bytes = fs::read(&request.binary).map_err(Refusal::io(&request.binary))?;
     let binary = work.path().join("ix");
     write_executable(&binary, &bytes)?;
-    let version = Version::clean(&binary)?;
-    let previous = Version::clean(&request.previous)?;
+    let version = Version::of(&binary)?;
+    if version.source_state != "clean" {
+        let binary = request.binary.display().to_string();
+        return Err(Refusal::NotClean(binary));
+    }
+    // `cargo install` adds a file to its checkout, so its builds report a modified tree.
+    let previous_sha256 = file_digest(&request.previous)?;
+    let previous = Version::of(&request.previous)?;
     // A build directory shared between checkouts can stamp one revision into both builds.
     if previous.revision == version.revision {
         return Err(Refusal::PreviousIsCandidate(previous.revision));
@@ -119,6 +125,7 @@ fn stage(request: &Request) -> Result<(), Refusal> {
         previous: Previous {
             version: previous.version,
             revision: previous.revision,
+            binary_sha256: previous_sha256,
         },
         persistence: PERSISTENCE.map(str::to_owned).to_vec(),
         staging: request.out.display().to_string(),

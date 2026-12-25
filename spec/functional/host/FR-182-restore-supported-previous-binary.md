@@ -16,7 +16,7 @@ When the operator rolls back an installed candidate, the candidate tool shall re
 ## Behavior
 
 - The tool shall refuse an installed file whose digest is not the candidate record's binary digest. A legacy or unrelated executable is therefore never replaced.
-- The tool shall refuse a previous binary whose reported revision is not the recorded previous revision or whose source is not clean.
+- The tool shall refuse a previous binary whose digest is not the recorded previous digest, before it runs that binary.
 - The tool shall run the previous binary's read-only commands against the selected configuration root: the configuration check, and, when the root holds module state, the module and authority listings. It shall pass the operator's environment.
 - If any of those commands fails, then the tool shall report the failing command and leave the installed candidate and the state unchanged.
 - Otherwise it shall replace the installed binary atomically, resolving a link to the file it names.
@@ -28,7 +28,7 @@ When the operator rolls back an installed candidate, the candidate tool shall re
 |---|---|---|
 | FR-182-AC-1 | A supported previous binary that reads the state replaces the candidate, and the installed bytes are the previous binary's. | Test |
 | FR-182-AC-2 | State that the previous binary cannot read refuses the rollback with the failing command, and the candidate and state are byte-for-byte unchanged. | Test |
-| FR-182-AC-3 | An installed file that is not the candidate and a previous binary with another revision are each refused without a write. | Test |
+| FR-182-AC-3 | An installed file that is not the candidate and any other previous binary are each refused without a write. | Test |
 
 ## Dependencies
 

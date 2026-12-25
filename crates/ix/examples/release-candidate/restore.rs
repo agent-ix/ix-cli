@@ -11,7 +11,7 @@ use std::process::Command;
 
 use ix_trace_rs::implements;
 
-use crate::candidate::{Record, Refusal, Version, file_digest, output};
+use crate::candidate::{Record, Refusal, digest, file_digest, output};
 
 pub(crate) struct Request<'a> {
     pub(crate) install: &'a Path,
@@ -56,12 +56,10 @@ pub(crate) fn restore(
     // Closing the file first lets the system execute it.
     let staged = staged.into_temp_path();
 
-    let version = Version::clean(&staged)?;
-    if version.revision != record.previous.revision {
-        return Err(Refusal::WrongPrevious {
-            found: version.revision,
-            supported: record.previous.revision.clone(),
-        });
+    if digest(&bytes) != record.previous.binary_sha256 {
+        return Err(Refusal::WrongPrevious(
+            request.previous.display().to_string(),
+        ));
     }
 
     let mut probes: Vec<&[&str]> = vec![&["config", "doctor"]];

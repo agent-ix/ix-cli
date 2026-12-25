@@ -274,7 +274,7 @@ fn check_clean_install(
         check(file_digest(binary)? == record.binary_sha256, || {
             format!("{} has another binary", binary.display())
         })?;
-        check(Version::clean(binary)? == expected, || {
+        check(Version::of(binary)? == expected, || {
             format!("{} reports another version", binary.display())
         })?;
         let inventory = sandbox.inventory(binary)?;

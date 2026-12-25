@@ -33,7 +33,8 @@ impl Fixture {
     fn new() -> Self {
         let fixture = Self(tempfile::tempdir().unwrap());
         fixture.host("candidate", REVISION, "clean");
-        fixture.host("previous", PREVIOUS, "clean");
+        // As a `cargo install` build reports itself.
+        fixture.host("previous", PREVIOUS, "dirty");
         fixture
     }
 
@@ -198,6 +199,10 @@ fn one_binary_is_packed_into_both_candidates() {
         ("/source/revision", REVISION),
         ("/previous/revision", PREVIOUS),
         ("/previous/version", "0.1.0"),
+        (
+            "/previous/binary_sha256",
+            &sha256(&fixture.path("previous")),
+        ),
         ("/publication/state", "private-staging"),
     ] {
         assert_eq!(text(&record, pointer), expected, "{pointer}");
@@ -290,7 +295,7 @@ fn rollback_replaces_only_the_candidate_and_only_with_readable_state() {
     let fixture = Fixture::new();
     success(&fixture.pack("candidate", "out"));
     fixture.host("installed", REVISION, "clean");
-    fixture.host("other", PREVIOUS, "dirty");
+    fixture.host("other", &"b".repeat(40), "clean");
     fs::create_dir(fixture.path("state")).unwrap();
     let config = fixture.path("state/config.yaml");
     let candidate = sha256(&fixture.path("candidate"));
@@ -314,7 +319,7 @@ fn rollback_replaces_only_the_candidate_and_only_with_readable_state() {
         &fixture.rollback("installed", "candidate"),
         "wrong_previous",
     );
-    refused(&fixture.rollback("installed", "other"), "source_not_clean");
+    refused(&fixture.rollback("installed", "other"), "wrong_previous");
     assert_eq!(sha256(&fixture.path("installed")), candidate);
 
     success(&fixture.rollback("installed", "previous"));
