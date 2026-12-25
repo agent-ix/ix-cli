@@ -73,6 +73,14 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
             master.write_all(input.as_bytes())?;
         }
         read_until(&mut master, &mut transcript, "Fixture complete.")?;
+        if mode == "output-error" {
+            // Darwin discards unread terminal output when the last slave closes.
+            read_until(
+                &mut master,
+                &mut transcript,
+                "Could not write the IX result.",
+            )?;
+        }
         let status = child.0.wait()?;
         assert!(status.success(), "{mode} child status: {status}");
         assert_restored_mode(&before, &tcgetattr(&slave)?, mode);
@@ -319,6 +327,28 @@ fn native_handler_fixture_and_standalone_listing_agree() {
     assert_eq!(stderr, b"");
 }
 
+fn teardown_fixture(
+    mode: &str,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl io::Write, impl io::Write>,
+) -> Result<ExitCode, HostError> {
+    if mode == "teardown-signal" {
+        let executor = ix_cluster::SystemExecutor::process()?;
+        crate::cluster::prompt(output, ix_cluster::Question::Delete("fixture"), &executor)?;
+        return Err(HostError::InvalidInvocation(
+            "Expected the teardown signal.",
+        ));
+    }
+    let kind = SyntheticKind::default();
+    let locks = tempfile::tempdir().map_err(HostError::OutputWrite)?;
+    let result = kind.run(crate::cluster::Route::Down, args, output, locks.path());
+    crate::dispatch::write_output(
+        output.stdout,
+        format!("kind deletions: {}\n", kind.deletions()).as_bytes(),
+    )?;
+    result
+}
+
 fn tap_fixture(renderer: Renderer) -> String {
     renderer.listing(
         "ix elements tap list",
@@ -391,22 +421,8 @@ impl Providers for ProgressFixture<'_> {
         output: &mut InvocationOutput<'_, '_, impl io::Write, impl io::Write>,
     ) -> Result<ExitCode, HostError> {
         let mode = self.0;
-        if mode == "teardown-signal" {
-            let executor = ix_cluster::SystemExecutor::process()?;
-            crate::cluster::prompt(output, ix_cluster::Question::Delete("fixture"), &executor)?;
-            return Err(HostError::InvalidInvocation(
-                "Expected the teardown signal.",
-            ));
-        }
         if mode.starts_with("teardown-") {
-            let kind = SyntheticKind::default();
-            let locks = tempfile::tempdir().map_err(HostError::OutputWrite)?;
-            let result = kind.run(crate::cluster::Route::Down, args, output, locks.path());
-            crate::dispatch::write_output(
-                output.stdout,
-                format!("kind deletions: {}\n", kind.deletions()).as_bytes(),
-            )?;
-            return result;
+            return teardown_fixture(mode, args, output);
         }
         if mode == "listing" {
             return crate::dispatch::write_output(

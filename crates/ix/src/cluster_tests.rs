@@ -235,8 +235,7 @@ struct Outcome {
 /// Start the synthetic cluster with `tunnel.autoStart` stored in an isolated config root.
 fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
-    let invoke = |providers: &dyn Fn(&[OsString], &mut Vec<u8>, &mut Vec<u8>) -> ExitCode,
-                  route: &[&str]| {
+    let invocation = |route: &[&str]| {
         let mut args = vec![
             OsString::from("ix"),
             "--no-project-config".into(),
@@ -244,22 +243,22 @@ fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std:
             root.path().into(),
         ];
         args.extend(route.iter().map(OsString::from));
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let exit = providers(&args, &mut stdout, &mut stderr);
-        (exit, stdout, stderr)
+        args
     };
     let terminal = Terminal::piped();
-    let (exit, _, stderr) = invoke(
-        &|args, stdout, stderr| {
-            crate::execute(args, &BaseDistribution::new(), stdout, stderr, &terminal)
-        },
-        &[
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let exit = crate::execute(
+        &invocation(&[
             "config",
             "set",
             "local",
             "tunnel.autoStart",
             if auto_start { "true" } else { "false" },
-        ],
+        ]),
+        &BaseDistribution::new(),
+        &mut stdout,
+        &mut stderr,
+        &terminal,
     );
     assert_eq!(
         exit,
@@ -272,9 +271,13 @@ fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std:
         kind,
         lock_root: &lock_root,
     };
-    let (exit, stdout, stderr) = invoke(
-        &|args, stdout, stderr| crate::execute(args, &route, stdout, stderr, &terminal),
-        &["local", "cluster", "start"],
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let exit = crate::execute(
+        &invocation(&["local", "cluster", "start"]),
+        &route,
+        &mut stdout,
+        &mut stderr,
+        &terminal,
     );
     assert_eq!(*kind.unexpected.borrow(), [] as [String; 0]);
     Ok(Outcome {
