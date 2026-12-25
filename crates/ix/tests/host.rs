@@ -430,7 +430,11 @@ fn mixed_terminals_preserve_result_and_diagnostic_modes() -> Result<(), Box<dyn 
         );
         assert!(invalid.stdout.is_empty());
         assert!(!terminal.contains(&0x1b));
-        assert!(text(&terminal).starts_with("error: Unrecognized option"));
+        assert!(
+            text(&terminal).starts_with("error: Unrecognized option"),
+            "{args:?}: {:?}",
+            text(&terminal)
+        );
     }
     let (invalid, terminal) = run_in_terminal(
         &[
@@ -481,20 +485,29 @@ fn run_in_terminal(
         .args(args)
         .env("TERM", "xterm-256color")
         .env_remove("NO_COLOR")
-        .stdin(Stdio::from(slave.try_clone()?));
+        .stdin(Stdio::from(slave.try_clone()?))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if tty_stdout {
         command.stdout(Stdio::from(slave));
     } else {
         command.stderr(Stdio::from(slave));
     }
-    let output = command.output()?;
+    let child = command.spawn()?;
     drop(command);
-    let mut terminal = Vec::new();
-    let result = File::from(pty.master).read_to_end(&mut terminal);
-    match result {
-        Ok(_) => {}
-        Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => {}
-        Err(error) => return Err(error),
-    }
+    let reader = std::thread::spawn(move || {
+        let mut terminal = Vec::new();
+        match File::from(pty.master).read_to_end(&mut terminal) {
+            Ok(_) => Ok(terminal),
+            Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => {
+                Ok(terminal)
+            }
+            Err(error) => Err(error),
+        }
+    });
+    let output = child.wait_with_output()?;
+    let terminal = reader
+        .join()
+        .map_err(|_| std::io::Error::other("PTY reader failed"))??;
     Ok((output, terminal))
 }
