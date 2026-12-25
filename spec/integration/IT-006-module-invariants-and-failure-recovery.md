@@ -68,9 +68,9 @@ The model holds one scope with a module and its exact dependency. Two searches c
 | Search | Processes | Faults |
 |---|---|---|
 | Publication | One upgrade with two commits, one rollback of either receipt set, repeated operation starts, repeated repairs, one revocation and one restored trust | Two process stops or power losses |
-| Authority | The same without the upgrade, plus authority repair | One process stop or power loss, and two losses of an authority file |
+| Authority | The same without the upgrade, plus authority repair and one unrelated authority change, such as a grant | One process stop or power loss, and two losses of an authority file |
 
-Each lock change, visible rename and directory sync is one step. A power loss independently keeps or reverts the reference and the intent. Each search visits every reachable state, so its result holds for every interleaving within the bounds.
+Each lock change, visible rename and directory sync is one step. An authority change takes its lock, takes the root guard, checks its lock and reads the record, replaces the record, and syncs it in separate steps. A power loss independently keeps or reverts the reference, the intent and the authority record. Each search visits every reachable state, so its result holds for every interleaving within the bounds.
 
 The search is an explicit state search in Rust and not a symbolic proof. The protocol state is lock ownership and directory entries, which a symbolic tool would need as the same model. The model is not derived from the implementation: the process-stop tests of step 5 check its commit order against real storage.
 
@@ -96,11 +96,15 @@ Removing one protocol step at a time gives the shortest trace for each violation
 | Wait for scopes before a new authority lock appears | A revocation takes the new lock while a start still holds the missing one |
 | Refuse a lease whose lock was replaced | Trust recorded under a new lock does not stop a lease from before the loss |
 | Start the serial of a new record above every retained authorization | A new trust decision reissues the ID of a withdrawn one and revives its activation |
+| Hold the root guard during an authority change | The lock is lost and restored during a revocation, and a start under the new lock still reads the previous record |
+| Refuse a change whose lock was replaced | A revocation that waited for the root guard does not exclude a start under the new lock |
 
 ## Coverage Gaps
 
 - A power loss is simulated by editing the files that a boundary had not synced. No test cuts power to a real disk.
 - If `root.lock`, `writer.lock` or `publication.lock` is deleted while an operation holds it, a new lock file does not exclude that operation. The tests delete these files only between operations.
+- `authority.lock` can be deleted at any time. Its protection depends on `root.lock`, so losing both during one change is not covered.
+- If a process stops after an authority record became visible but before it is durable, another process can use that record, and a later power loss can still revert it. No search combines these two faults with an authority file loss.
 - An older copy of the authority record is indistinguishable from the current one, so restoring it revives decisions that were revoked since.
 - The model has one scope. Two scopes in one race are covered by the ordered fixtures of [FR-062-AC-8](../functional/modules/FR-062-publish-module-activations.md).
 - When several refusals apply to a resolution, the tests require the same diagnostic for every input order but do not predict which one is first.
