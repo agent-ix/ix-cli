@@ -27,6 +27,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
+use ix_marketplace::CatalogSources;
 use ix_marketplace::lifecycle::ReceiptId;
 use ix_secrets::{
     AgeStores, BackendMode, CredentialSource, Declaration, LegacyId, Session, SystemKeyring,
@@ -53,7 +54,7 @@ const SETTINGS: [Namespace; 1] = [CORE];
 struct Site {
     /// Beside the examples, so that a module directory can link them.
     build: TempDir,
-    /// On a filesystem that the age store supports.
+    /// On tmpfs, which the age store supports. The temporary directory can be on another filesystem.
     root: TempDir,
 }
 
@@ -63,7 +64,7 @@ impl Site {
             build: tempfile::tempdir_in(Path::new(IX).parent().unwrap()).unwrap(),
             root: tempfile::Builder::new()
                 .permissions(Permissions::from_mode(0o700))
-                .tempdir()
+                .tempdir_in("/dev/shm")
                 .unwrap(),
         };
         for name in ["state", "work", "home", "bin"] {
@@ -124,18 +125,10 @@ impl Site {
     }
 
     fn register_catalog(&self) {
-        let index = self.catalog().join("ix-index.json");
-        success(&self.run(&[
-            "marketplace",
-            "add",
-            "local",
-            "--kind",
-            "local",
-            "--location",
-            index.canonicalize().unwrap().to_str().unwrap(),
-            "--publisher",
-            "agent-ix",
-        ]));
+        let catalog = self.catalog().canonicalize().unwrap();
+        CatalogSources::new(self.path("state/marketplace"))
+            .add(package::source(&catalog).unwrap())
+            .unwrap();
     }
 
     fn catalog(&self) -> PathBuf {
@@ -335,7 +328,11 @@ fn only_the_assigned_module_may_declare_an_optional_root() {
     site.register_catalog();
     for id in ["agent-ix/other", FLOW, AUTH] {
         let output = answer(site.command(&["install", id]), "y");
-        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            text(&output.stderr).contains("manifest does not admit this artifact"),
+            "{output:?}"
+        );
     }
     assert_eq!(site.receipts(), []);
     for (root, module) in ROOTS {
