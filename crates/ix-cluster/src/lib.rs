@@ -20,8 +20,8 @@ pub use bootstrap::{
 };
 pub use certificates::{CertificateReport, RefreshMode};
 pub use cluster::{
-    Cluster, Context, DownReport, Environment, MemberOutcome, MemberReport, Power, PowerFailure,
-    PowerReport, PromptReply, Question, Target, TunnelHook,
+    Cluster, ClusterIdentity, Context, DownReport, Environment, MemberOutcome, MemberReport, Power,
+    PowerFailure, PowerReport, PromptReply, Question, Target, TunnelHook,
 };
 pub use health::{Health, NodeHealth, PodHealth};
 pub use process::{

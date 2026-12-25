@@ -17,4 +17,4 @@ pub use legacy::{CORE, LOCAL, LocalIngress};
 pub use roots::{ConfigRoots, Environment};
 pub use schema::{Field, FieldKind, Namespace, NamespaceId};
 pub use snapshot::{ConfigSnapshot, FileState, FlagOverride, Incident, LayerFile, Origin};
-pub use storage::ConfigStore;
+pub use storage::{ConfigStore, OwnerFile};

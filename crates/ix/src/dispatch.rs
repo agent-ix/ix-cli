@@ -103,6 +103,7 @@ impl Providers for BaseDistribution {
             ["elements", route @ ..] => crate::elements::run(route, args, output),
             ["secrets", action] => crate::secrets::run(action, args, output),
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
+            ["tunnel", route] => crate::tunnel::run(route, args, output),
             ["module", action] => crate::authoring::run(action, args, self, output),
             ["modules" | "install" | "link" | "rollback" | "uninstall"] | ["modules", "repair"] => {
                 crate::lifecycle::run(&route.0, args, output)

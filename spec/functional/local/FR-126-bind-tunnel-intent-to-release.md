@@ -14,7 +14,7 @@ When an operation requests applying or removing a tunnel overlay, the controller
 
 ## Behavior
 
-Reuse the deployment controller's `ReleaseKey`. Context aliases for the same live cluster resolve to one key. Replacement clusters receive a distinct key even if the kind name and route names are reused. Store typed versioned intent and operation states under the selected IX root using owner-only atomic writes. `DesiredHost` records whether the request derives from the selected domain or uses a validated explicit hostname. Record the previously applied owned projection and chart revision separately.
+A `ReleaseKey` consists of these three parts. Context aliases for the same live cluster resolve to one key. Replacement clusters receive a distinct key even if the kind name and route names are reused. Store typed versioned intent and operation states under the selected IX root using owner-only atomic writes. `DesiredHost` records whether the request derives from the selected domain or uses a validated explicit hostname. Record the previously applied owned projection and chart revision separately.
 
 Find the release by its exact name among the Helm releases of the verified cluster. Accept `--namespace <namespace>` on expose and unexpose to select one of several releases with the same name. Without it, more than one match refuses. A recorded key remains selectable after its release is gone.
 

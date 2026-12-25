@@ -136,13 +136,33 @@ impl Context {
     }
 }
 
+/// Identity of one kind instance.
+///
+/// Stopping and starting the nodes keeps it. Recreating the cluster changes it, even under the
+/// same name. No kubeconfig context name takes part in it.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterIdentity {
+    daemon: String,
+    name: String,
+    nodes: BTreeSet<String>,
+}
+
+impl ClusterIdentity {
+    /// Exact kind name of the instance.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 /// Optional start hook, composed by the deployment and tunnel providers.
 pub trait TunnelHook {
     /// Reconcile bound intent without prompting for credentials.
     ///
     /// # Errors
     /// Returns a safe warning diagnostic on reconciliation failure.
-    fn reconcile(&mut self, target: &Target, context: &Context) -> Result<(), Error>;
+    fn reconcile(&mut self, identity: &ClusterIdentity, context: &Context) -> Result<(), Error>;
 }
 
 /// Bound authority for one kind lifecycle invocation.
@@ -441,6 +461,7 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Docker => "Docker request",
                 Program::Kind => "kind request",
                 Program::Kubectl => "Kubernetes request",
+                Program::Helm => "Helm request",
             },
         )
     }
@@ -530,6 +551,31 @@ impl<E: Executor> Cluster<'_, E> {
             return Err(changed());
         }
         Ok(Some(instance))
+    }
+
+    fn identity(&self, instance: &Instance) -> ClusterIdentity {
+        ClusterIdentity {
+            daemon: self.daemon_id.clone(),
+            name: self.target.name().to_owned(),
+            nodes: instance.ids().into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    /// Bind the exact running instance together with its verified client configuration.
+    ///
+    /// The caller holds [`Cluster::lease`] when it goes on to change the cluster.
+    ///
+    /// # Errors
+    /// Fails for an absent cluster, an unverified context or a membership change in between.
+    #[implements("FR-126-AC-1")]
+    pub fn verified_context(&self) -> Result<(ClusterIdentity, Context), Error> {
+        let instance = self.existing()?;
+        let context = self.context()?;
+        context.require_inline_auth()?;
+        if !self.existing()?.same_members(&instance) {
+            return Err(changed());
+        }
+        Ok((self.identity(&instance), context))
     }
 
     pub(crate) fn existing(&self) -> Result<Instance, Error> {
@@ -694,16 +740,16 @@ impl<E: Executor> Cluster<'_, E> {
         report.api_ready = Some(ready);
         if ready && let Some(hook) = optional_hook {
             self.executor.check_cancelled()?;
-            match self.existing() {
-                Ok(current) if current.same_members(initial) => {}
+            let identity = match self.existing() {
+                Ok(current) if current.same_members(initial) => self.identity(&current),
                 Ok(_) => return Err(changed()),
                 Err(error) if observation_unavailable(&error) => {
                     report.tunnel_warning = Some(error.to_string());
                     return Ok(());
                 }
                 Err(error) => return Err(error),
-            }
-            match hook.reconcile(&self.target, &context) {
+            };
+            match hook.reconcile(&identity, &context) {
                 Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
                 Err(error) => report.tunnel_warning = Some(error.to_string()),
                 Ok(()) => {}

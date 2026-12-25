@@ -21,6 +21,7 @@ mod modules;
 mod routes;
 mod secrets;
 mod terminal;
+mod tunnel;
 
 use std::cell::{LazyCell, OnceCell};
 use std::ffi::OsString;

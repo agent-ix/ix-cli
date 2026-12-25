@@ -33,6 +33,7 @@ enum ErrorCode {
     Configuration(ConfigErrorCode),
     Cluster(ix_cluster::ErrorCode),
     Identity(crate::identity::Code),
+    Tunnel(ix_tunnel::ErrorCode),
     Element(ElementErrorCode),
     Marketplace(CatalogErrorCode),
     Secrets(SecretsErrorCode),
@@ -51,6 +52,7 @@ impl ErrorCode {
             Self::Configuration(reason) => configuration_kind(reason),
             Self::Cluster(reason) => cluster_kind(reason),
             Self::Identity(reason) => reason.as_str(),
+            Self::Tunnel(reason) => reason.as_str(),
             Self::Element(reason) => reason.as_str(),
             Self::Marketplace(reason) => reason.as_str(),
             Self::Secrets(reason) => reason.as_str(),
@@ -88,6 +90,8 @@ pub(crate) enum HostError {
     Cluster(#[from] ix_cluster::Error),
     #[error(transparent)]
     Identity(#[from] crate::identity::Failure),
+    #[error(transparent)]
+    Tunnel(#[from] ix_tunnel::Error),
     #[error(transparent)]
     Element(#[from] ElementError),
     #[error(transparent)]
@@ -138,6 +142,7 @@ impl HostError {
             Self::Configuration(error) => ErrorCode::Configuration(error.code()),
             Self::Cluster(error) => ErrorCode::Cluster(error.code()),
             Self::Identity(error) => ErrorCode::Identity(error.code),
+            Self::Tunnel(error) => ErrorCode::Tunnel(error.code()),
             Self::Element(error) => ErrorCode::Element(error.code()),
             Self::Marketplace(error) => ErrorCode::Marketplace(error.code()),
             Self::Secrets { error, .. } => ErrorCode::Secrets(error.code()),
@@ -145,6 +150,16 @@ impl HostError {
             Self::Module(error) => ErrorCode::Module(error.kind()),
             Self::Authoring(error) => ErrorCode::Authoring(error.code()),
         }
+    }
+
+    /// Whether the operator or the host stopped the operation.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        matches!(
+            self.code(),
+            ErrorCode::Tunnel(ix_tunnel::ErrorCode::Interrupted)
+                | ErrorCode::Secrets(SecretsErrorCode::Interrupted)
+                | ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted)
+        )
     }
 
     #[implements("FR-047-AC-2", "FR-047-AC-14")]
@@ -155,12 +170,16 @@ impl HostError {
         match self.code() {
             ErrorCode::CommandNotFound => ExitCode::from(RESERVED_COMMAND_NOT_FOUND),
             ErrorCode::InvalidInvocation => Outcome::Invalid.into(),
-            ErrorCode::ProviderUnavailable => Outcome::Refused.into(),
+            ErrorCode::ProviderUnavailable | ErrorCode::Tunnel(ix_tunnel::ErrorCode::Invalid) => {
+                Outcome::Refused.into()
+            }
             ErrorCode::OutputFailed | ErrorCode::Module(_) => Outcome::Internal.into(),
             ErrorCode::Configuration(reason) => configuration_outcome(reason).into(),
-            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted) => ExitCode::from(130),
+            ErrorCode::Cluster(ix_cluster::ErrorCode::Interrupted)
+            | ErrorCode::Tunnel(ix_tunnel::ErrorCode::Interrupted) => ExitCode::from(130),
             ErrorCode::Cluster(_) => ExitCode::from(1),
             ErrorCode::Identity(reason) => reason.exit(),
+            ErrorCode::Tunnel(_) => ExitCode::FAILURE,
             ErrorCode::Element(reason) => elements::outcome(reason).into(),
             ErrorCode::Marketplace(reason) => marketplace::outcome(reason).into(),
             ErrorCode::Secrets(reason) => secrets_outcome(reason).into(),

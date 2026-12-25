@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
+use serde_json::Value;
 use tempfile::{Builder, NamedTempFile};
 
 use crate::schema::Document;
@@ -134,6 +135,52 @@ impl<'a> ConfigStore<'a> {
         Ok(file)
     }
 
+    /// Check one entry of a map field in the persistent user layer, and optionally remove it.
+    ///
+    /// The comparison and the removal share one writer lock. `None` requires the entry to be
+    /// absent and never writes.
+    ///
+    /// # Errors
+    /// Returns an edit conflict when the locked entry differs from `expected`, and otherwise the
+    /// same failures as [`ConfigStore::set`]. The prior file remains intact.
+    #[implements("FR-126-AC-2", "FR-128-AC-1")]
+    pub fn check_entry(
+        &self,
+        namespace: &str,
+        map: &str,
+        name: &str,
+        expected: Option<&Value>,
+        remove: bool,
+    ) -> Result<(), ConfigError> {
+        let namespace = self.namespace(namespace)?;
+        let file = self.roots.user_file(namespace.id());
+        ensure_parent(&file)?;
+        let _lock = WriterLock::acquire(&file)?;
+        let mut document = match read_document(&file)? {
+            ConfigFile::Absent | ConfigFile::Empty => Document::new(),
+            ConfigFile::Map(document) => document,
+        };
+        // Compare the value after schema defaults, the form in which callers observed it.
+        let validated = namespace.validate(document.clone())?;
+        if entries(&validated, map).and_then(|entries| entries.get(name)) != expected {
+            return Err(ConfigError::EditConflict(file));
+        }
+        if expected.is_none() || !remove {
+            return Ok(());
+        }
+        let mut current = Some(&mut document);
+        for part in map.split('.') {
+            current = current
+                .and_then(|document| document.get_mut(part))
+                .and_then(Value::as_object_mut);
+        }
+        if let Some(entries) = current {
+            entries.remove(name);
+        }
+        namespace.validate(document.clone())?;
+        publish(&file, &encode(&file, &document)?)
+    }
+
     /// Run an explicit whole-file editing transaction.
     ///
     /// The callback sees a private staging path. Other writers can run while the
@@ -195,6 +242,64 @@ impl<'a> ConfigStore<'a> {
     }
 }
 
+/// Owner-only state document with the namespace lock, read and atomic publication rules.
+pub struct OwnerFile(PathBuf);
+
+impl OwnerFile {
+    /// Select a document path. Nothing is read or created.
+    #[must_use]
+    pub const fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    /// Read the current bytes, or `None` when no document exists.
+    ///
+    /// # Errors
+    /// Refuses a link, a special file, non-owner access, an oversized file or a read failure.
+    pub fn read(&self) -> Result<Option<Vec<u8>>, ConfigError> {
+        read_bytes(&self.0)
+    }
+
+    /// Replace the document under its writer lock.
+    ///
+    /// The callback receives the locked current bytes and returns the new contents. The
+    /// replacement and its directory entry are synchronized before this returns.
+    ///
+    /// # Errors
+    /// Returns the callback error, or a lock, read or publication failure. The earlier document
+    /// remains in place unless only the directory synchronization failed.
+    #[implements("FR-126-AC-3")]
+    pub fn update<E: From<ConfigError>>(
+        &self,
+        change: impl FnOnce(Option<Vec<u8>>) -> Result<Vec<u8>, E>,
+    ) -> Result<(), E> {
+        ensure_parent(&self.0)?;
+        let _lock = WriterLock::acquire(&self.0)?;
+        let contents = change(self.read()?)?;
+        if u64::try_from(contents.len()).map_or(true, |length| length > MAX_FILE_BYTES) {
+            return Err(ConfigError::FileTooLarge(self.0.clone()).into());
+        }
+        publish(&self.0, &contents)?;
+        sync_parent(&self.0)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> Result<(), ConfigError> {
+    let parent = path
+        .parent()
+        .ok_or(ConfigError::RootUnavailable("namespace"))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| ConfigError::io("synchronize", path, error))
+}
+
+#[cfg(not(unix))]
+fn sync_parent(_path: &Path) -> Result<(), ConfigError> {
+    Ok(())
+}
+
 pub(crate) enum ConfigFile {
     Absent,
     Empty,
@@ -208,6 +313,12 @@ pub(crate) fn read_document(path: &Path) -> Result<ConfigFile, ConfigError> {
             None => ConfigFile::Empty,
             Some(document) => ConfigFile::Map(document),
         },
+    })
+}
+
+fn entries<'a>(document: &'a Document, map: &str) -> Option<&'a Document> {
+    map.split('.').try_fold(document, |document, part| {
+        document.get(part).and_then(Value::as_object)
     })
 }
 

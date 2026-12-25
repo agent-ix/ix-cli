@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Tunnel routes, credential setup and the cluster-start hook (FR-121 through FR-129).
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::process::ExitCode;
+
+use clap::ArgMatches;
+use ix_cli_kit::streams::{Record, Severity};
+use ix_cluster::{Cluster, ClusterIdentity, Context, Executor, SystemExecutor, Target, TunnelHook};
+use ix_config::{ConfigRoots, ConfigStore, LOCAL, Namespace as Schema, Origin};
+use ix_discovery::Namespace;
+use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
+use ix_trace_rs::implements;
+use ix_tunnel::{
+    Authority, ChartOrigin, Classification, ConnectorChart, ConnectorOutcome, Credentials,
+    DeferredCleanup, Error, ErrorCode, ExposeOutcome, Hostname, LegacyScope, PendingKind,
+    ReconcileRow, ReleaseName, RowOutcome, Selector, Settings, StartReport, StateStore,
+    StatusReport, Tunnel, TunnelDomain, Unadmitted, Workload,
+};
+use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
+
+use crate::cluster::Ambient;
+use crate::config::{invocation_roots, process_env};
+use crate::diagnostics::HostError;
+use crate::dispatch::{InvocationOutput, write_output};
+use crate::secrets::{CLOUDFLARE_TUNNEL, GHCR, invocation_session, legacy_ghcr_value};
+
+#[cfg(test)]
+#[path = "tunnel_tests.rs"]
+mod tests;
+
+const DOMAIN_KEY: &str = "tunnel.baseDomain";
+const SETTINGS: [Schema; 1] = [LOCAL];
+
+/// A validated operation that needs the selected cluster.
+enum Request {
+    Up,
+    Down,
+    Status,
+    Expose(Selector, Option<Hostname>),
+    Unexpose(Selector),
+}
+
+impl Request {
+    #[implements("FR-126-AC-2", "FR-127-AC-2")]
+    fn parse(route: &str, args: &ArgMatches) -> Result<Self, HostError> {
+        let text = |name| args.get_one::<String>(name).map(String::as_str);
+        let selector = || -> Result<Selector, HostError> {
+            let app =
+                text("app").ok_or(HostError::InvalidInvocation("A release name is required."))?;
+            Ok(Selector {
+                name: ReleaseName::try_new(app)?,
+                namespace: text("namespace")
+                    .map(|name| {
+                        Namespace::try_new(name)
+                            .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid namespace."))
+                    })
+                    .transpose()?,
+                legacy: text("resolve-legacy").map(LegacyScope::parse).transpose()?,
+            })
+        };
+        Ok(match route {
+            "up" => Self::Up,
+            "down" => Self::Down,
+            "status" => Self::Status,
+            "expose" => Self::Expose(
+                selector()?,
+                text("hostname").map(Hostname::try_new).transpose()?,
+            ),
+            "unexpose" => Self::Unexpose(selector()?),
+            _ => return Err(HostError::UnknownCommand),
+        })
+    }
+}
+
+#[implements("FR-123-AC-4")]
+pub(crate) fn run(
+    route: &str,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    if route == "domain" {
+        return domain(args, output);
+    }
+    let request = Request::parse(route, args)?;
+    let authority = Unadmitted;
+    let credentials = if matches!(request, Request::Up) {
+        // Without an admitted chart nothing below is reached, not even the credential lookup.
+        let chart = authority.connector_chart()?;
+        let session = invocation_session(args)?;
+        let store = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
+        let vault = Vault {
+            session: &session,
+            registry_override: &legacy_ghcr_value,
+        };
+        let interactive = crate::cluster::has_prompt(args);
+        let mut terminal = TerminalInput(output);
+        let input = interactive.then_some(&mut terminal as &mut dyn SetupInput);
+        Some(vault.start_credentials(&chart, &store, input)?)
+    } else {
+        None
+    };
+    let executor = SystemExecutor::process()?;
+    let target = Target::try_new(std::env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+    let ambient = Ambient::capture()?;
+    let bound = Cluster::connect(&executor, target, ambient.environment())?;
+    perform(
+        &request,
+        credentials.as_ref(),
+        args,
+        output,
+        (&bound, &executor),
+        &authority,
+    )
+}
+
+/// Read or change only the tunnel base domain.
+#[implements("FR-121-AC-1", "FR-121-AC-2")]
+fn domain(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let store = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
+    let title = "ix tunnel domain";
+    if let Some(value) = args.get_one::<String>("domain") {
+        let domain = TunnelDomain::try_new(value)?;
+        let file = store.set("local", DOMAIN_KEY, domain.as_str())?;
+        let summary = format!("Set local.{DOMAIN_KEY} in {}.", file.display());
+        return render(
+            output,
+            title,
+            &[(domain.as_str().to_owned(), "tunnel base domain".to_owned())],
+            Completion::Success(&summary),
+        );
+    }
+    let snapshot = store.snapshot("local", &process_env, &[])?;
+    let settings = Settings::capture(&store, &snapshot)?;
+    let origin = if is_default_domain(&snapshot) {
+        "default"
+    } else {
+        "configured"
+    };
+    render(
+        output,
+        title,
+        &[(settings.domain_text().to_owned(), origin.to_owned())],
+        Completion::Success("New derived exposures use this domain."),
+    )
+}
+
+fn is_default_domain(snapshot: &ix_config::ConfigSnapshot) -> bool {
+    snapshot
+        .origins(DOMAIN_KEY)
+        .iter()
+        .all(|origin| matches!(origin, Origin::Default))
+}
+
+/// Operator answers of the first tunnel start.
+trait SetupInput {
+    /// Ask for the masked tunnel token.
+    fn token(&mut self) -> Result<SecretValue, HostError>;
+    /// Ask for the base domain. An empty answer keeps the shown one.
+    fn domain(&mut self, current: &str) -> Result<String, HostError>;
+}
+
+struct TerminalInput<'o, 'a, 'w, W: Write, E: Write>(&'o mut InvocationOutput<'a, 'w, W, E>);
+
+impl<W: Write, E: Write> TerminalInput<'_, '_, '_, W, E> {
+    fn ask(
+        &mut self,
+        message: &str,
+        hint: Option<&str>,
+        masked: bool,
+    ) -> Result<PromptAnswer, HostError> {
+        self.0
+            .terminal
+            .prompt(Prompt {
+                message,
+                hint,
+                kind: PromptKind::Text { masked },
+            })
+            .map_err(|error| crate::secrets::prompt_error(error.kind()).into())
+    }
+}
+
+impl<W: Write, E: Write> SetupInput for TerminalInput<'_, '_, '_, W, E> {
+    fn token(&mut self) -> Result<SecretValue, HostError> {
+        let PromptAnswer::Masked(value) =
+            self.ask("Enter the Cloudflare tunnel token", None, true)?
+        else {
+            return Err(cancelled());
+        };
+        let value = value
+            .into_string()
+            .map_err(|error| crate::secrets::prompt_error(error.kind()))?;
+        Ok(SecretValue::new(value))
+    }
+
+    fn domain(&mut self, current: &str) -> Result<String, HostError> {
+        let hint = format!("Press Enter to keep {current}.");
+        match self.ask("Enter the tunnel base domain", Some(&hint), false)? {
+            PromptAnswer::Text(text) => Ok(text),
+            _ => Err(cancelled()),
+        }
+    }
+}
+
+fn cancelled() -> HostError {
+    SecretsError::from(SecretsErrorCode::Interrupted).into()
+}
+
+/// Credential lookup of one invocation.
+struct Vault<'a, K, E> {
+    session: &'a Session<K, E>,
+    /// Compatible registry variables that rank below `IX_GHCR_TOKEN` and above the backend.
+    registry_override: &'a dyn Fn() -> Result<Option<SecretValue>, SecretsError>,
+}
+
+impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Vault<'_, K, E> {
+    fn token(&self) -> Result<Option<SecretValue>, HostError> {
+        let found = self
+            .session
+            .resolve(&CLOUDFLARE_TUNNEL.declaration()?, None)?;
+        Ok(found.map(|found| found.value).filter(usable))
+    }
+
+    #[implements("FR-122-AC-1")]
+    fn registry(&self, chart: &ConnectorChart) -> Result<Option<SecretValue>, HostError> {
+        if matches!(chart.origin, ChartOrigin::Local(_)) {
+            return Ok(None);
+        }
+        let declaration = GHCR.declaration()?;
+        if !self.session.environment_overrides(&declaration)?
+            && let Some(value) = (self.registry_override)()?
+        {
+            return Ok(Some(value));
+        }
+        match self.session.resolve(&declaration, None)? {
+            Some(found) if usable(&found.value) => Ok(Some(found.value)),
+            _ => Err(missing(
+                "The connector chart needs a registry credential. Set IX_GHCR_TOKEN or store \
+                 local.ghcr-token.",
+            )),
+        }
+    }
+
+    /// Resolve the credentials without any prompt or write.
+    #[implements("FR-122-AC-1", "FR-129-AC-1")]
+    fn silent_credentials(&self, chart: &ConnectorChart) -> Result<Credentials, HostError> {
+        let token = self.token()?.ok_or_else(|| {
+            missing(
+                "No Cloudflare tunnel token is available. Set IX_CF_TUNNEL_TOKEN or store \
+                 local.cloudflare-tunnel-token.",
+            )
+        })?;
+        Ok(Credentials {
+            token,
+            registry: self.registry(chart)?,
+        })
+    }
+
+    /// Resolve the credentials, and set up a missing token when the operator can answer.
+    #[implements("FR-122-AC-1", "FR-122-AC-2", "FR-122-AC-3")]
+    fn start_credentials(
+        &self,
+        chart: &ConnectorChart,
+        store: &ConfigStore<'_>,
+        input: Option<&mut dyn SetupInput>,
+    ) -> Result<Credentials, HostError> {
+        let (Some(input), None) = (input, self.token()?) else {
+            return self.silent_credentials(chart);
+        };
+        let declaration = CLOUDFLARE_TUNNEL.declaration()?;
+        self.session.preflight_write(&declaration)?;
+        let registry = self.registry(chart)?;
+        let snapshot = store.snapshot("local", &process_env, &[])?;
+        let token = input.token()?;
+        if !usable(&token) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "The tunnel token is empty or contains whitespace. Nothing was stored.",
+            )
+            .into());
+        }
+        let domain = if is_default_domain(&snapshot) {
+            let current = Settings::capture(store, &snapshot)?
+                .domain_text()
+                .to_owned();
+            let answer = input.domain(&current)?;
+            let answer = answer.trim();
+            if answer.is_empty() || answer == current {
+                None
+            } else {
+                Some(TunnelDomain::try_new(answer)?)
+            }
+        } else {
+            None
+        };
+        if let Some(domain) = &domain {
+            store.set("local", DOMAIN_KEY, domain.as_str())?;
+        }
+        self.session
+            .set(&declaration, &token, &|| false)
+            .map_err(|error| match &domain {
+                Some(domain) => Error::new(
+                    if error.code() == SecretsErrorCode::Interrupted {
+                        ErrorCode::Interrupted
+                    } else {
+                        ErrorCode::Credential
+                    },
+                    format!(
+                        "The domain {} is saved, but the tunnel token is not stored: {error} \
+                         Run `ix tunnel up` again.",
+                        domain.as_str()
+                    ),
+                )
+                .into(),
+                None => HostError::from(error),
+            })?;
+        Ok(Credentials { token, registry })
+    }
+}
+
+fn usable(value: &SecretValue) -> bool {
+    let text = value.expose_secret();
+    !text.is_empty() && !text.contains(char::is_whitespace)
+}
+
+fn missing(message: &'static str) -> HostError {
+    Error::new(ErrorCode::Credential, message).into()
+}
+
+/// Run one cluster operation with the given admissions.
+#[implements(
+    "FR-123-AC-3",
+    "FR-124-AC-1",
+    "FR-125-AC-2",
+    "FR-127-AC-2",
+    "FR-128-AC-1",
+    "FR-129-AC-2"
+)]
+fn perform<E: Executor>(
+    request: &Request,
+    credentials: Option<&Credentials>,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    (bound, executor): (&Cluster<'_, E>, &E),
+    authority: &impl Authority,
+) -> Result<ExitCode, HostError> {
+    let config = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
+    let snapshot = config.snapshot("local", &process_env, &[])?;
+    let settings = Settings::capture(&config, &snapshot)?;
+    let state = StateStore::new(config.roots().user());
+    let _lease = match request {
+        Request::Status => None,
+        _ => Some(bound.lease()?),
+    };
+    let (identity, context) = bound.verified_context()?;
+    let tunnel = Tunnel::new(
+        executor,
+        (&identity, &context),
+        &settings,
+        &state,
+        authority,
+    );
+    match request {
+        Request::Up => {
+            let credentials =
+                credentials.ok_or_else(|| missing("No Cloudflare tunnel token is available."))?;
+            render_start(output, &tunnel.up(credentials)?)
+        }
+        Request::Down => {
+            let removal = tunnel.down()?;
+            let summary = if removal.removed {
+                "Removed platform/cloudflared. Exposures stay recorded."
+            } else {
+                "platform/cloudflared is not installed. Exposures stay recorded."
+            };
+            let code = render(output, "ix tunnel down", &[], Completion::Success(summary))?;
+            if let Some(reason) = removal.deferred {
+                let message = format!(
+                    "The connector credential Secret stays in the cluster: {}",
+                    deferral(reason)
+                );
+                output
+                    .terminal
+                    .diagnostic(Record::warning("tunnel_cleanup_deferred", &message))
+                    .map_err(HostError::OutputWrite)?;
+            }
+            Ok(code)
+        }
+        Request::Status => render_status(output, &tunnel.status()?),
+        Request::Expose(selector, hostname) => {
+            let exposed = tunnel.expose(selector, hostname.clone())?;
+            let summary = match exposed.outcome {
+                ExposeOutcome::Applied => {
+                    "The release routes this host. Cloudflare DNS and edge routing are separate."
+                }
+                ExposeOutcome::Unchanged => "The release already routes this host.",
+            };
+            render(
+                output,
+                "ix tunnel expose",
+                &[(
+                    exposed.host.to_string(),
+                    release_label(&exposed.key.namespace, exposed.key.name.as_str()),
+                )],
+                Completion::Success(summary),
+            )
+        }
+        Request::Unexpose(selector) => {
+            let removed = tunnel.unexpose(selector)?;
+            let label = release_label(&removed.key.namespace, removed.key.name.as_str());
+            let rows: Vec<_> = removed
+                .hosts
+                .iter()
+                .map(|host| (host.to_string(), label.clone()))
+                .collect();
+            render(
+                output,
+                "ix tunnel unexpose",
+                &rows,
+                Completion::Success("The tunnel exposure is removed."),
+            )
+        }
+    }
+}
+
+fn release_label(namespace: &Namespace, name: &str) -> String {
+    format!("{}/{name}", namespace.as_str())
+}
+
+const fn deferral(reason: DeferredCleanup) -> &'static str {
+    match reason {
+        DeferredCleanup::Unfenced => {
+            "Kubernetes cannot exclude new users of the Secret during its deletion."
+        }
+        DeferredCleanup::InUse => "a workload still references it.",
+        DeferredCleanup::Changed => "it changed since IX recorded it.",
+    }
+}
+
+fn render(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    title: &str,
+    rows: &[(String, String)],
+    completion: Completion<'_>,
+) -> Result<ExitCode, HostError> {
+    let failed =
+        matches!(completion, Completion::Diagnostic(record) if record.severity == Severity::Error);
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(name, detail)| ListingRow::Item(name, Some(detail)))
+        .collect();
+    let status = if failed {
+        FrameStatus::Failed
+    } else {
+        FrameStatus::Passed
+    };
+    let text = output
+        .renderer
+        .listing(title, status, &[], &rows, Some(completion));
+    let code = write_output(output.stdout, text.as_bytes())?;
+    Ok(if failed { ExitCode::FAILURE } else { code })
+}
+
+fn describe(outcome: &RowOutcome) -> String {
+    match outcome {
+        RowOutcome::Healthy(host) => format!("serves {host}"),
+        RowOutcome::Applied(host) => format!("updated, serves {host}"),
+        RowOutcome::Removed => "removal complete".to_owned(),
+        RowOutcome::Skipped(reason) => format!("skipped: {reason}"),
+        RowOutcome::Pending(observed) => format!(
+            "pending: {}",
+            match observed {
+                Classification::Prior => {
+                    "the earlier route is in place. Repeat `ix tunnel expose` or `unexpose`."
+                }
+                Classification::Proposed => {
+                    "the requested route is in place. Repeat `ix tunnel expose` to confirm it."
+                }
+                Classification::Mixed => "the observed route matches neither recorded state.",
+            }
+        ),
+        RowOutcome::Failed(error) => format!("failed: {error}"),
+    }
+}
+
+fn row_name(row: &ReconcileRow) -> String {
+    match &row.namespace {
+        Some(namespace) => release_label(namespace, &row.name),
+        None => row.name.clone(),
+    }
+}
+
+#[implements("FR-129-AC-2")]
+fn render_start(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    report: &StartReport,
+) -> Result<ExitCode, HostError> {
+    let rows: Vec<_> = report
+        .rows
+        .iter()
+        .map(|row| (row_name(row), describe(&row.outcome)))
+        .collect();
+    let completion = if report.is_incomplete() {
+        Completion::Diagnostic(Record::error(
+            "tunnel_incomplete",
+            "The connector is ready, but some exposures were not reconciled.",
+        ))
+    } else {
+        Completion::Success(match report.connector {
+            ConnectorOutcome::Reconciled => {
+                "The connector workload is ready. Its Cloudflare connection was not checked."
+            }
+            ConnectorOutcome::Retained => {
+                "The connector workload was already ready. Its Cloudflare connection was not checked."
+            }
+        })
+    };
+    render(output, "ix tunnel up", &rows, completion)
+}
+
+#[implements("FR-125-AC-1", "FR-125-AC-2")]
+fn render_status(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    report: &StatusReport,
+) -> Result<ExitCode, HostError> {
+    let workload = match report.workload {
+        Workload::Absent => "no workload",
+        Workload::Progressing => "not ready",
+        Workload::Ready => "ready",
+        Workload::Failed => "rollout failed",
+    };
+    let installed = if report.installed {
+        "installed"
+    } else {
+        "not installed"
+    };
+    let mut rows = vec![(
+        "platform/cloudflared".to_owned(),
+        format!("{installed}, {workload}"),
+    )];
+    rows.extend(report.hosts.iter().map(|host| {
+        let basis = if host.managed {
+            "observed"
+        } else {
+            "observed, from an unresolved legacy entry"
+        };
+        (host.host.clone(), format!("{} ({basis})", host.release))
+    }));
+    rows.extend(report.pending.iter().map(|pending| {
+        let kind = match pending.kind {
+            PendingKind::Application => "exposure change pending",
+            PendingKind::Removal => "removal pending",
+        };
+        (pending.release.clone(), kind.to_owned())
+    }));
+    rows.extend(report.unresolved_legacy.iter().map(|name| {
+        (
+            name.clone(),
+            "legacy entry without a cluster or namespace".to_owned(),
+        )
+    }));
+    if report.deferred_credential {
+        rows.push((
+            "connector credential".to_owned(),
+            "cleanup pending".to_owned(),
+        ));
+    }
+    let completion = if report.installed && report.workload == Workload::Ready {
+        Completion::Success("The connector workload is ready.")
+    } else {
+        Completion::Diagnostic(Record::warning(
+            "tunnel_not_ready",
+            "The connector workload is not ready.",
+        ))
+    };
+    render(output, "ix tunnel status", &rows, completion)
+}
+
+/// Reconciliation after a cluster start that never prompts.
+pub(crate) struct AutoStart<'a, E: Executor, A: Authority> {
+    roots: ConfigRoots,
+    executor: &'a E,
+    authority: A,
+    /// Silent lookup, reached only with an admitted chart.
+    credentials: &'a dyn Fn(&ConnectorChart) -> Result<Credentials, HostError>,
+}
+
+impl<'a, E: Executor> AutoStart<'a, E, Unadmitted> {
+    /// Compose the hook with the admissions of this distribution.
+    pub(crate) const fn new(
+        roots: ConfigRoots,
+        executor: &'a E,
+        credentials: &'a dyn Fn(&ConnectorChart) -> Result<Credentials, HostError>,
+    ) -> Self {
+        Self {
+            roots,
+            executor,
+            authority: Unadmitted,
+            credentials,
+        }
+    }
+}
+
+/// Look the start credentials up in the selected stores without a prompt.
+pub(crate) fn stored_credentials(
+    args: &ArgMatches,
+    chart: &ConnectorChart,
+) -> Result<Credentials, HostError> {
+    let session = invocation_session(args)?;
+    Vault {
+        session: &session,
+        registry_override: &legacy_ghcr_value,
+    }
+    .silent_credentials(chart)
+}
+
+impl<E: Executor, A: Authority> AutoStart<'_, E, A> {
+    fn start(&self, identity: &ClusterIdentity, context: &Context) -> Result<(), HostError> {
+        let chart = self.authority.connector_chart()?;
+        context.require_inline_auth()?;
+        let credentials = (self.credentials)(&chart)?;
+        let config = ConfigStore::new(self.roots.clone(), &SETTINGS)?;
+        let snapshot = config.snapshot("local", &process_env, &[])?;
+        let settings = Settings::capture(&config, &snapshot)?;
+        let state = StateStore::new(config.roots().user());
+        let report = Tunnel::new(
+            self.executor,
+            (identity, context),
+            &settings,
+            &state,
+            &self.authority,
+        )
+        .up(&credentials)?;
+        if report.is_incomplete() {
+            let rows: Vec<_> = report
+                .rows
+                .iter()
+                .filter(|row| matches!(row.outcome, RowOutcome::Failed(_) | RowOutcome::Pending(_)))
+                .map(|row| format!("{} {}", row_name(row), describe(&row.outcome)))
+                .collect();
+            return Err(Error::new(
+                ErrorCode::Failed,
+                format!("Some exposures were not reconciled: {}", rows.join(" ")),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl<E: Executor, A: Authority> TunnelHook for AutoStart<'_, E, A> {
+    #[implements("FR-055-AC-7", "FR-129-AC-1")]
+    fn reconcile(
+        &mut self,
+        identity: &ClusterIdentity,
+        context: &Context,
+    ) -> Result<(), ix_cluster::Error> {
+        self.start(identity, context).map_err(|error| {
+            let code = if error.is_interrupted() {
+                ix_cluster::ErrorCode::Interrupted
+            } else {
+                ix_cluster::ErrorCode::Unavailable
+            };
+            ix_cluster::Error::new(code, error.to_string())
+        })
+    }
+}

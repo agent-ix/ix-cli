@@ -477,7 +477,7 @@ fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result
         assert_eq!(
             outcome
                 .stderr
-                .matches("Tunnel auto-start is unavailable in this installation.")
+                .matches("No verified cloudflared chart accepts a credential Secret reference.")
                 .count(),
             usize::from(auto_start),
             "{}",
@@ -534,7 +534,7 @@ fn unavailable_kubeconfig_after_an_unverified_worker_transition_exits_nonzero()
             "{}",
             outcome.stderr
         );
-        assert!(!outcome.stderr.contains("Tunnel auto-start"));
+        assert!(!outcome.stderr.contains("cloudflared"));
     }
     Ok(())
 }

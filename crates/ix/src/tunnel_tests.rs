@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Tunnel routes over the disposable cluster fixture.
+
+#![cfg(unix)]
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
+use std::process::ExitCode;
+
+use clap::ArgMatches;
+use ix_cluster::Power;
+use ix_config::{ConfigRoots, ConfigStore, LOCAL};
+use ix_secrets::{
+    AgeStores, BackendMode, CredentialAddress, DeleteStatus, Keyring, Presence, SecretValue,
+    SecretsError, SecretsErrorCode, Session, SystemKeyring,
+};
+use ix_trace_rs::trace;
+use ix_tunnel::{Authority as _, ChartOrigin, ConnectorChart, ErrorCode, Unadmitted};
+use tempfile::TempDir;
+
+use super::{AutoStart, HostError, Request, SetupInput, Vault, perform};
+use crate::dispatch::{BuiltinRoute, InvocationOutput, Providers};
+use crate::terminal::Terminal;
+
+#[path = "../../ix-tunnel/tests/support/mod.rs"]
+mod support;
+
+use support::{Fixture, Profile, REGISTRY_SENTINEL, Release, RolloutState, TOKEN_SENTINEL};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+/// Token and registry credential of a start.
+type Found = (String, Option<String>);
+type Env = BTreeMap<&'static str, &'static str>;
+
+/// An isolated keyring that records its accesses.
+#[derive(Default)]
+struct MemoryKeyring {
+    values: RefCell<BTreeMap<String, String>>,
+    refuse_writes: Cell<bool>,
+    reads: Cell<usize>,
+}
+
+impl MemoryKeyring {
+    fn with(id: &str, value: &str) -> Self {
+        let keyring = Self::default();
+        keyring
+            .values
+            .borrow_mut()
+            .insert(id.to_owned(), value.to_owned());
+        keyring
+    }
+}
+
+fn name(address: &CredentialAddress) -> String {
+    match address {
+        CredentialAddress::Legacy(id) => id.as_str().to_owned(),
+        CredentialAddress::Catalog(_) => "catalog".to_owned(),
+    }
+}
+
+impl Keyring for &MemoryKeyring {
+    fn probe(&self) -> Result<(), SecretsError> {
+        Ok(())
+    }
+
+    fn get(&self, address: &CredentialAddress) -> Result<Option<SecretValue>, SecretsError> {
+        self.reads.set(self.reads.get() + 1);
+        let values = self.values.borrow();
+        Ok(values.get(&name(address)).cloned().map(SecretValue::new))
+    }
+
+    fn status(&self, address: &CredentialAddress) -> Result<Presence, SecretsError> {
+        Ok(if self.values.borrow().contains_key(&name(address)) {
+            Presence::Present
+        } else {
+            Presence::Absent
+        })
+    }
+
+    fn set(&self, address: &CredentialAddress, value: &SecretValue) -> Result<(), SecretsError> {
+        if self.refuse_writes.get() {
+            return Err(SecretsErrorCode::KeyringLocked.into());
+        }
+        let value = value.expose_secret().to_owned();
+        self.values.borrow_mut().insert(name(address), value);
+        Ok(())
+    }
+
+    fn delete(&self, _address: &CredentialAddress) -> Result<DeleteStatus, SecretsError> {
+        Err(SecretsErrorCode::KeyringUnavailable.into())
+    }
+}
+
+/// Scripted operator that counts its prompts.
+struct Operator {
+    token: Option<&'static str>,
+    domain: Option<&'static str>,
+    prompts: usize,
+}
+
+impl Operator {
+    const fn new(token: Option<&'static str>, domain: Option<&'static str>) -> Self {
+        Self {
+            token,
+            domain,
+            prompts: 0,
+        }
+    }
+}
+
+impl SetupInput for Operator {
+    fn token(&mut self) -> Result<SecretValue, HostError> {
+        self.prompts += 1;
+        self.token
+            .map(SecretValue::new)
+            .ok_or_else(super::cancelled)
+    }
+
+    fn domain(&mut self, _current: &str) -> Result<String, HostError> {
+        self.prompts += 1;
+        self.domain.map(str::to_owned).ok_or_else(super::cancelled)
+    }
+}
+
+const TOKEN_ID: &str = "local.cloudflare-tunnel-token";
+
+struct Setup {
+    root: TempDir,
+    keyring: MemoryKeyring,
+    env: Env,
+}
+
+impl Setup {
+    fn new(keyring: MemoryKeyring, env: Env) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            root: TempDir::new()?,
+            keyring,
+            env,
+        })
+    }
+
+    fn roots(&self) -> Result<ConfigRoots, Box<dyn std::error::Error>> {
+        let user = self.root.path().join("ix");
+        Ok(ConfigRoots::resolve(
+            self.root.path(),
+            Some(user.as_os_str()),
+            true,
+            &|_: &str| None,
+        )?)
+    }
+
+    fn domain(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let namespaces = [LOCAL];
+        let store = ConfigStore::new(self.roots()?, &namespaces)?;
+        let snapshot = store.snapshot("local", &|_: &str| None, &[])?;
+        let domain = snapshot
+            .get("tunnel.baseDomain")
+            .and_then(|value| value.as_str());
+        Ok(domain.ok_or("no tunnel domain")?.to_owned())
+    }
+
+    /// Resolve the start credentials and return the token and registry values.
+    fn start(
+        &self,
+        origin: ChartOrigin,
+        operator: Option<&mut Operator>,
+    ) -> Result<Result<Found, HostError>, Box<dyn std::error::Error>> {
+        let env = |name: &str| self.env.get(name).map(OsString::from);
+        let session = Session::new(
+            BackendMode::Keyring,
+            &self.keyring,
+            AgeStores::new(self.root.path().join("ix"), None),
+            env,
+        );
+        let vault = Vault {
+            session: &session,
+            registry_override: &|| Ok(None),
+        };
+        let namespaces = [LOCAL];
+        let store = ConfigStore::new(self.roots()?, &namespaces)?;
+        let operator = operator.map(|operator| operator as &mut dyn SetupInput);
+        Ok(vault
+            .start_credentials(&chart(origin), &store, operator)
+            .map(|found| {
+                (
+                    found.token.expose_secret().to_owned(),
+                    found.registry.map(|value| value.expose_secret().to_owned()),
+                )
+            }))
+    }
+}
+
+fn chart(origin: ChartOrigin) -> ConnectorChart {
+    ConnectorChart {
+        chart: support::CONNECTOR_CHART.to_owned(),
+        origin,
+        secret_name_value: "tunnel.secret.name".to_owned(),
+        secret_key_value: "tunnel.secret.key".to_owned(),
+    }
+}
+
+fn local() -> ChartOrigin {
+    ChartOrigin::Local("/fixture".into())
+}
+
+fn message<T>(result: Result<T, HostError>) -> String {
+    result
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default()
+}
+
+#[test]
+#[trace("FR-122-AC-1")]
+fn environment_wins_and_missing_credentials_refuse_silently() -> TestResult {
+    let keyring = || MemoryKeyring::with(TOKEN_ID, "stored-token");
+    let env = Env::from([
+        ("IX_CF_TUNNEL_TOKEN", "env-token"),
+        ("IX_GHCR_TOKEN", "env-registry"),
+    ]);
+    let setup = Setup::new(keyring(), env)?;
+    let found = setup.start(ChartOrigin::Registry, None)??;
+    assert_eq!(found, ("env-token".into(), Some("env-registry".into())));
+    assert_eq!(setup.keyring.reads.get(), 0);
+
+    let setup = Setup::new(keyring(), Env::from([("IX_CF_TUNNEL_TOKEN", "")]))?;
+    assert_eq!(setup.start(local(), None)??, ("stored-token".into(), None));
+    let missing = message(setup.start(ChartOrigin::Registry, None)?);
+    assert!(missing.contains("IX_GHCR_TOKEN"), "{missing}");
+    // An interactive start with a usable token asks nothing.
+    let mut operator = Operator::new(None, None);
+    setup.start(local(), Some(&mut operator))??;
+    assert_eq!(operator.prompts, 0);
+
+    let setup = Setup::new(MemoryKeyring::default(), Env::new())?;
+    let missing = message(setup.start(local(), None)?);
+    assert!(missing.contains("IX_CF_TUNNEL_TOKEN"), "{missing}");
+    assert!(!setup.root.path().join("ix").exists());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-122-AC-2")]
+fn an_unwritable_backend_or_refused_input_changes_nothing() -> TestResult {
+    let root = TempDir::new()?;
+    let user = root.path().join("ix");
+    let session = Session::new(
+        BackendMode::AgeFile,
+        SystemKeyring,
+        AgeStores::new(user.clone(), None),
+        |_: &str| None,
+    );
+    let vault = Vault {
+        session: &session,
+        registry_override: &|| Ok(None),
+    };
+    let namespaces = [LOCAL];
+    let setup = Setup::new(MemoryKeyring::default(), Env::new())?;
+    let store = ConfigStore::new(setup.roots()?, &namespaces)?;
+    let mut operator = Operator::new(Some(TOKEN_SENTINEL), Some("example.dev"));
+    let refused = vault.start_credentials(&chart(local()), &store, Some(&mut operator));
+    assert!(matches!(
+        refused.err(),
+        Some(HostError::Secrets { error, .. })
+            if error.code() == SecretsErrorCode::SharedAgeReadOnly
+    ));
+    assert_eq!(operator.prompts, 0);
+    assert!(!user.exists());
+
+    for (token, domain) in [
+        (None, None),
+        (Some(TOKEN_SENTINEL), None),
+        (Some(TOKEN_SENTINEL), Some("not a domain")),
+        (Some(TOKEN_SENTINEL), Some("localhost")),
+        (Some(""), Some("example.dev")),
+        (Some("two words"), Some("example.dev")),
+    ] {
+        let mut operator = Operator::new(token, domain);
+        let refused = setup.start(local(), Some(&mut operator))?;
+        assert!(refused.is_err(), "{domain:?}");
+        assert!(!message(refused).contains(TOKEN_SENTINEL));
+        assert!(setup.keyring.values.borrow().is_empty());
+        assert!(!setup.root.path().join("ix").exists());
+    }
+    // A missing registry credential is found before the first question.
+    let mut operator = Operator::new(Some(TOKEN_SENTINEL), Some("example.dev"));
+    assert!(
+        setup
+            .start(ChartOrigin::Registry, Some(&mut operator))?
+            .is_err()
+    );
+    assert_eq!(operator.prompts, 0);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-122-AC-3")]
+fn first_run_stores_the_domain_then_the_token() -> TestResult {
+    let setup = Setup::new(MemoryKeyring::default(), Env::new())?;
+    setup.keyring.refuse_writes.set(true);
+    let mut operator = Operator::new(Some(TOKEN_SENTINEL), Some("example.dev"));
+    let failed = message(setup.start(local(), Some(&mut operator))?);
+    assert!(
+        failed.contains("example.dev is saved") && failed.contains("token is not stored"),
+        "{failed}"
+    );
+    assert!(!failed.contains(TOKEN_SENTINEL));
+    assert_eq!(setup.domain()?, "example.dev");
+
+    setup.keyring.refuse_writes.set(false);
+    // The configured domain is not asked for again.
+    let mut operator = Operator::new(Some(TOKEN_SENTINEL), None);
+    let (token, _) = setup.start(local(), Some(&mut operator))??;
+    assert_eq!(token, TOKEN_SENTINEL);
+    assert_eq!(operator.prompts, 1);
+    let mut operator = Operator::new(None, None);
+    let (token, _) = setup.start(local(), Some(&mut operator))??;
+    assert_eq!((token.as_str(), operator.prompts), (TOKEN_SENTINEL, 0));
+    Ok(())
+}
+
+/// Tunnel routes bound to the fixture cluster and a compatible provider.
+struct TunnelRoutes<'a> {
+    cluster: &'a Fixture,
+    profile: &'a Profile,
+    locks: &'a Path,
+}
+
+impl Providers for TunnelRoutes<'_> {
+    fn builtin(
+        &self,
+        route: BuiltinRoute<'_>,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) -> Result<ExitCode, HostError> {
+        let ["tunnel", route] = route.0.as_slice() else {
+            return Err(HostError::UnknownCommand);
+        };
+        let request = Request::parse(route, args)?;
+        let credentials = ix_tunnel::Credentials {
+            token: SecretValue::new(TOKEN_SENTINEL),
+            registry: Some(SecretValue::new(REGISTRY_SENTINEL)),
+        };
+        let bound = self.cluster.bind(self.locks)?;
+        perform(
+            &request,
+            Some(&credentials),
+            args,
+            output,
+            (&bound, self.cluster),
+            self.profile,
+        )
+    }
+}
+
+struct World {
+    root: TempDir,
+    cluster: Fixture,
+    profile: Profile,
+}
+
+struct Outcome {
+    exit: ExitCode,
+    stdout: String,
+    stderr: String,
+}
+
+impl World {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let root = TempDir::new()?;
+        let chart = root.path().join("chart");
+        std::fs::create_dir(&chart)?;
+        let world = Self {
+            cluster: Fixture::new("dev"),
+            profile: Profile::new(&chart, &[".example.dev"]),
+            root,
+        };
+        let namespaces = [LOCAL];
+        ConfigStore::new(world.roots()?, &namespaces)?.set(
+            "local",
+            "tunnel.baseDomain",
+            "example.dev",
+        )?;
+        Ok(world)
+    }
+
+    fn roots(&self) -> Result<ConfigRoots, Box<dyn std::error::Error>> {
+        let user = self.root.path().join("ix");
+        Ok(ConfigRoots::resolve(
+            self.root.path(),
+            Some(user.as_os_str()),
+            true,
+            &|_: &str| None,
+        )?)
+    }
+
+    fn run(&self, route: &[&str]) -> Result<Outcome, Box<dyn std::error::Error>> {
+        let mut args = vec![
+            OsString::from("ix"),
+            "--no-project-config".into(),
+            "--config-root".into(),
+            self.root.path().join("ix").into(),
+            "tunnel".into(),
+        ];
+        args.extend(route.iter().map(OsString::from));
+        let locks = self.root.path().join("locks");
+        let providers = TunnelRoutes {
+            cluster: &self.cluster,
+            profile: &self.profile,
+            locks: &locks,
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let exit = crate::execute(
+            &args,
+            &providers,
+            &mut stdout,
+            &mut stderr,
+            &Terminal::piped(),
+        );
+        let outcome = Outcome {
+            exit,
+            stdout: String::from_utf8(stdout)?,
+            stderr: String::from_utf8(stderr)?,
+        };
+        for sentinel in [TOKEN_SENTINEL, REGISTRY_SENTINEL, support::APP_SENTINEL] {
+            assert!(!outcome.stdout.contains(sentinel), "{sentinel}");
+            assert!(!outcome.stderr.contains(sentinel), "{sentinel}");
+        }
+        Ok(outcome)
+    }
+}
+
+#[test]
+#[trace("FR-125-AC-2", "FR-129-AC-2", "FR-129-AC-3")]
+fn routes_report_the_confirmed_result() -> TestResult {
+    let world = World::new()?;
+    world.cluster.install("apps", "docs", Release::service());
+    let exposed = world.run(&["expose", "docs"])?;
+    assert_eq!(exposed.exit, ExitCode::SUCCESS, "{}", exposed.stderr);
+    assert!(
+        exposed.stdout.contains("docs.example.dev"),
+        "{}",
+        exposed.stdout
+    );
+
+    let up = world.run(&["up"])?;
+    assert_eq!(up.exit, ExitCode::SUCCESS, "{}", up.stderr);
+    assert!(
+        up.stdout.contains("connection was not checked"),
+        "{}",
+        up.stdout
+    );
+    let status = world.run(&["status"])?;
+    assert!(
+        status.stdout.contains("installed, ready"),
+        "{}",
+        status.stdout
+    );
+    assert!(
+        status.stdout.contains("apps/docs (observed)"),
+        "{}",
+        status.stdout
+    );
+
+    world.cluster.rollout.set(RolloutState::Stuck);
+    let status = world.run(&["status"])?;
+    assert!(
+        status.stdout.contains("installed, not ready"),
+        "{}",
+        status.stdout
+    );
+    world.cluster.rollout.set(RolloutState::Ready);
+
+    world.profile.admit_only(&[]);
+    let refused = world.run(&["up"])?;
+    assert_eq!(refused.exit, ExitCode::FAILURE);
+    assert!(refused.stdout.contains("failed:"), "{}", refused.stdout);
+
+    let down = world.run(&["down"])?;
+    assert_eq!(down.exit, ExitCode::SUCCESS, "{}", down.stderr);
+    assert!(
+        down.stdout.contains("Exposures stay recorded"),
+        "{}",
+        down.stdout
+    );
+    let removed = world.run(&["unexpose", "docs"])?;
+    assert_eq!(removed.exit, ExitCode::SUCCESS, "{}", removed.stderr);
+    let absent = world.run(&["unexpose", "docs"])?;
+    assert_eq!(absent.exit, ExitCode::FAILURE);
+    assert!(
+        absent.stderr.contains("No managed tunnel exposure"),
+        "{}",
+        absent.stderr
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-126-AC-2", "FR-127-AC-2")]
+fn malformed_selections_are_refused_before_the_cluster() -> TestResult {
+    let world = World::new()?;
+    for route in [
+        &["expose", "Not A Release"][..],
+        &["expose", "docs", "--hostname", "localhost"],
+        &["expose", "docs", "--namespace", "Not/Valid"],
+        &["unexpose", "docs", "--resolve-legacy", "cluster-only"],
+    ] {
+        let refused = world.run(route)?;
+        assert_eq!(refused.exit, ExitCode::from(2), "{route:?}");
+    }
+    assert!(world.cluster.calls.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-123-AC-4")]
+fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
+    let world = World::new()?;
+    world.cluster.install("apps", "docs", Release::service());
+    let locks = world.root.path().join("locks");
+    let bound = world.cluster.bind(&locks)?;
+    let (identity, context) = bound.verified_context()?;
+    let namespaces = [LOCAL];
+    let store = ConfigStore::new(world.roots()?, &namespaces)?;
+    let snapshot = store.snapshot("local", &|_: &str| None, &[])?;
+    let settings = ix_tunnel::Settings::capture(&store, &snapshot)?;
+    let state = ix_tunnel::StateStore::new(store.roots().user());
+    let tunnel = ix_tunnel::Tunnel::new(
+        &world.cluster,
+        (&identity, &context),
+        &settings,
+        &state,
+        &Unadmitted,
+    );
+    let selector = ix_tunnel::Selector {
+        name: ix_tunnel::ReleaseName::try_new("docs")?,
+        namespace: None,
+        legacy: None,
+    };
+    let refused = tunnel.expose(&selector, None).err();
+    assert_eq!(
+        refused.map(|error| error.code()),
+        Some(ErrorCode::Unadmitted)
+    );
+    assert!(tunnel.status().is_ok());
+    assert!(Unadmitted.connector_chart().is_err());
+    assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
+    assert!(!world.root.path().join("ix/tunnel").exists());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-055-AC-7", "FR-129-AC-1", "FR-129-AC-4")]
+fn auto_start_is_silent_and_never_fails_the_cluster_start() -> TestResult {
+    let world = World::new()?;
+    world.cluster.install("apps", "docs", Release::service());
+    let locks = world.root.path().join("locks");
+    let start = |token: Option<&'static str>| -> Result<_, Box<dyn std::error::Error>> {
+        world.cluster.reset_calls();
+        let lookups = Cell::new(0);
+        let credentials = |_: &ConnectorChart| {
+            lookups.set(lookups.get() + 1);
+            Ok(ix_tunnel::Credentials {
+                token: token
+                    .map(SecretValue::new)
+                    .ok_or_else(|| super::missing("No Cloudflare tunnel token is available."))?,
+                registry: None,
+            })
+        };
+        let mut hook = AutoStart {
+            roots: world.roots()?,
+            executor: &world.cluster,
+            authority: Profile::new(&world.root.path().join("chart"), &[".example.dev"]),
+            credentials: &credentials,
+        };
+        let bound = world.cluster.bind(&locks)?;
+        let report = bound.power(Power::Start, Some(&mut hook))?;
+        assert_eq!(report.api_ready, Some(true));
+        assert_eq!(lookups.get(), 1);
+        Ok(report.tunnel_warning)
+    };
+    let warning = start(None)?.unwrap_or_default();
+    assert!(warning.contains("No Cloudflare tunnel token"), "{warning}");
+    assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
+
+    assert_eq!(start(Some(TOKEN_SENTINEL))?, None);
+    assert!(world.cluster.release("platform", "cloudflared").is_some());
+
+    // A domain outside the profile leaves the recorded route alone and only warns.
+    world.run(&["expose", "docs"])?;
+    let namespaces = [LOCAL];
+    ConfigStore::new(world.roots()?, &namespaces)?.set(
+        "local",
+        "tunnel.baseDomain",
+        "outside.test",
+    )?;
+    let warning = start(Some(TOKEN_SENTINEL))?.unwrap_or_default();
+    assert!(warning.contains("apps/docs"), "{warning}");
+    assert!(!warning.contains(TOKEN_SENTINEL));
+    assert_eq!(world.cluster.write_lines(), [] as [String; 0]);
+    assert_eq!(
+        world.cluster.hosts("apps", "docs", "docs"),
+        ["docs.dev.ix", "docs.example.dev"]
+    );
+
+    // Without the hook, a start makes no tunnel request at all.
+    world.cluster.reset_calls();
+    world.cluster.bind(&locks)?.power(Power::Start, None)?;
+    let helm = world
+        .cluster
+        .calls
+        .borrow()
+        .iter()
+        .any(|call| call.program == ix_cluster::Program::Helm);
+    assert!(!helm);
+    Ok(())
+}

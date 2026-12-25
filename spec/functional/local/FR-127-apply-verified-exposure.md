@@ -25,7 +25,7 @@ The owned projection contains only the values and rendered hosts that the exposu
 | Derived from the base domain | The domain in `global.tunnelBaseDomains` and `exposeOnTunnel: true` on the entry | The entry's full name under the domain |
 | Explicit hostname | The hostname in `extraHosts` on the entry | The hostname |
 
-An explicit hostname sets no toggle, so it does not also publish the derived name. The entry's full name is its `fullnameOverride`, or the release name when no override is set. The overlay carries complete lists for the changed list keys and nothing else. A value that is already present without recorded ownership is a conflict. Turning on the toggle while another tunnel domain is present, or adding a domain while a sibling has the toggle on, would publish an unadmitted host and is a conflict. The same hostname, a matching wildcard or a default rule on any other Ingress is a conflict. A disabled entry ingress is refused.
+An explicit hostname sets no toggle, so it does not also publish the derived name. The entry's full name is its `fullnameOverride`, or the release name when no override is set. The overlay carries only the keys in this table that the old or new projection owns, with complete lists for the list keys. A value that is already present without recorded ownership is a conflict. Turning on the toggle while another tunnel domain is present, or adding a domain while a sibling has the toggle on, would publish an unadmitted host and is a conflict. The same hostname, a matching wildcard or a default rule on any other Ingress is a conflict. A disabled entry ingress is refused.
 
 Read the routing admission again immediately before the durable write. A changed profile revision refuses.
 
