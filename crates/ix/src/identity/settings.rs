@@ -538,41 +538,48 @@ pub(super) fn secret_declares(
     Ok(client.read(Object::Secret)?.data.contains_key(key))
 }
 
-fn require_settings_bindings(deployment: &serde_json::Value) -> Result<(), Failure> {
-    let containers = deployment
-        .pointer("/spec/template/spec/containers")
-        .and_then(serde_json::Value::as_array);
-    let matches = containers
-        .into_iter()
-        .flatten()
+/// The single container declaring both identity settings sources, under its own name.
+#[implements("FR-097-AC-5", "FR-103-AC-7")]
+pub(super) fn identity_container(
+    deployment: &serde_json::Value,
+) -> Option<(&str, &serde_json::Value)> {
+    let mut matches = deployment
+        .pointer("/spec/template/spec/containers")?
+        .as_array()?
+        .iter()
         .filter(|container| {
-            container.get("name").and_then(serde_json::Value::as_str) == Some("identity")
-                && container
-                    .get("envFrom")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|sources| {
-                        [
-                            ("/configMapRef/name", "identity-config"),
-                            ("/secretRef/name", "identity-secrets"),
-                        ]
-                        .into_iter()
-                        .all(|(path, expected)| {
-                            sources.iter().any(|source| {
-                                source.pointer(path).and_then(serde_json::Value::as_str)
-                                    == Some(expected)
-                            })
+            container
+                .get("envFrom")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|sources| {
+                    [
+                        ("/configMapRef/name", "identity-config"),
+                        ("/secretRef/name", "identity-secrets"),
+                    ]
+                    .into_iter()
+                    .all(|(path, expected)| {
+                        sources.iter().any(|source| {
+                            source.pointer(path).and_then(serde_json::Value::as_str)
+                                == Some(expected)
                         })
                     })
-        })
-        .count();
-    if matches == 1 {
-        Ok(())
-    } else {
-        Err(Failure::new(
+                })
+        });
+    let container = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let name = container.get("name")?.as_str()?;
+    (!name.is_empty()).then_some((name, container))
+}
+
+fn require_settings_bindings(deployment: &serde_json::Value) -> Result<(), Failure> {
+    identity_container(deployment).map(|_| ()).ok_or_else(|| {
+        Failure::new(
             Code::Unavailable,
             "The selected identity deployment does not declare the required settings sources.",
-        ))
-    }
+        )
+    })
 }
 
 fn providers(data: &Values) -> Result<Vec<Provider>, Failure> {
@@ -1072,6 +1079,35 @@ mod tests {
     use ix_trace_rs::trace;
 
     use super::*;
+
+    #[test]
+    #[trace("FR-103-AC-7")]
+    fn settings_admit_the_released_container_by_its_declared_sources() {
+        let sources = serde_json::json!([
+            {"configMapRef":{"name":"identity-config"}},
+            {"secretRef":{"name":"identity-secrets"}}
+        ]);
+        let declaring = serde_json::json!({"name":"fastapi","envFrom":sources});
+        let sidecar = serde_json::json!({"name":"identity"});
+        let deployment = |containers: serde_json::Value| serde_json::json!({"spec":{"template":{"spec":{"containers":containers}}}});
+        let released = deployment(serde_json::json!([sidecar, declaring]));
+        assert!(require_settings_bindings(&released).is_ok());
+        assert_eq!(
+            identity_container(&released).map(|(name, _)| name),
+            Some("fastapi")
+        );
+        for containers in [
+            serde_json::json!([sidecar]),
+            serde_json::json!([declaring, {"name":"second","envFrom":sources}]),
+        ] {
+            assert_eq!(
+                require_settings_bindings(&deployment(containers))
+                    .err()
+                    .map(|error| error.code),
+                Some(Code::Unavailable)
+            );
+        }
+    }
 
     #[derive(Default)]
     struct Recorded {
