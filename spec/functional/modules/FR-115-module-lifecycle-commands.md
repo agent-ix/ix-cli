@@ -1,0 +1,60 @@
+---
+id: FR-115
+title: "Request module lifecycle changes"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-062"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/catalog/FR-086"
+    type: requires
+---
+
+# Request module lifecycle changes
+
+## Description
+
+When an operator invokes a module lifecycle command, the Rust host shall
+bind the requested action and its exact targets to one approved installation
+scope before publishing state.
+
+## Behavior
+
+| Command | Requested action |
+|---|---|
+| `ix install` | Install and activate the exact closure of a module request or supplied scoped resolution lock. An explicit inactive selection publishes receipts only. |
+| `ix link` | Install and activate a verified snapshot of an explicitly selected local directory. An explicit inactive selection publishes receipts only. |
+| `ix uninstall` | Remove one or more exact receipt IDs from the selected scope, using the dependency checks in [publication](./FR-062-publish-module-activations.md). |
+| `ix rollback` | Activate one or more explicitly selected retained receipt IDs under [rollback validation](./FR-062-publish-module-activations.md). |
+
+The host shall reserve these command roots. User scope uses the selected
+IX state root. An explicit project selection requires the current canonical
+project and the operator's approval for that scope. An invocation with
+`--no-project-config` cannot select a project scope.
+
+When approval is needed, the host shall present the action, canonical scope,
+planned generation, and complete exact lock or receipt selection and its
+effect on activation. An approval authorizes that plan for the selected
+action. An install lock supplied by a project, a general confirmation flag,
+and a grant of artifact trust confer no install approval. A noninteractive
+request without matching host-issued approval returns `approval_required`.
+If the selected generation changes before publication, then the host shall
+return `scope_changed` without accepting an approval for the stale plan.
+
+The commands shall report the committed phase using the host's result and
+diagnostic contract. Durable receipt publication followed by a failed
+activation identifies the installed receipts and the activation failure.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-115-AC-1 | The four built-in roots resolve to their lifecycle handlers. User selection binds the configured root, explicit project selection binds the canonical project, and project selection with `--no-project-config` performs zero lifecycle writes. | Test |
+| FR-115-AC-2 | Inspect a proposed install that contains a dependency. Approval displays both exact artifacts and their digests and binds the action and scope. Declining, omitting approval in noninteractive mode, or reusing approval with a different action, dependency digest or scope produces no receipt publication. | Test |
+| FR-115-AC-3 | Install from a matching approved lock, then request an inactive installation of a different version. The first reports the committed activation. The second reports the retained receipt and leaves the first activation selected. A failed activation after receipt commit reports that receipt as installed. | Test |
+| FR-115-AC-4 | Undo or remove by exact receipt IDs selected from the same scope. An unknown or wrong-scope rollback receipt returns `receipt_missing`. An already removed receipt reports absence and writes no generation. | Test |
+
+## Dependencies
+
+- [Scoped module receipts](./FR-060-scoped-module-receipts.md)
+- [Lifecycle publication and rollback](./FR-062-publish-module-activations.md)
+- [Scoped resolution lockfiles](../catalog/FR-086-scoped-resolution-lockfiles.md)
