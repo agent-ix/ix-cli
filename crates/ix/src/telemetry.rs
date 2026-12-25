@@ -51,22 +51,15 @@ impl Window {
         self.deadline.saturating_duration_since(now)
     }
 
-    fn now(&self) -> Instant {
+    fn check(&self) -> Result<(), ExportError> {
         #[cfg(all(test, target_os = "linux"))]
         if let Some(checks) = &self.checks {
             use std::sync::atomic::Ordering::SeqCst;
-            let live = checks.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1));
-            return if live.is_ok() {
-                Instant::now()
-            } else {
-                self.deadline
-            };
+            checks
+                .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                .map_err(|_| ExportError::Expired)?;
         }
-        Instant::now()
-    }
-
-    fn check(&self) -> Result<(), ExportError> {
-        if self.remaining_at(self.now()).is_zero() {
+        if self.remaining_at(Instant::now()).is_zero() {
             return Err(ExportError::Expired);
         }
         Ok(())

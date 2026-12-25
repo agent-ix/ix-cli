@@ -187,8 +187,7 @@ fn routes_map_to_their_registered_operations() {
         let selected = crate::dispatch::select(&command, &matches, || {
             unreachable!("a built-in route reads no module registry")
         })
-        .ok()
-        .expect("selected route");
+        .unwrap_or_else(|_| unreachable!("a built-in route is selected"));
         assert_eq!(selected.telemetry_operation(), operation, "{words:?}");
     }
 }
