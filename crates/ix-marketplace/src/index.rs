@@ -212,9 +212,7 @@ pub(crate) fn encode<T: Serialize>(value: &T, limit: usize) -> Result<Vec<u8>, C
         bytes: Vec::new(),
         limit,
     };
-    let result = serde_json::to_writer(&mut encoded, value)
-        .map_err(io::Error::from)
-        .and_then(|()| encoded.write_all(b"\n"));
+    let result = serde_json::to_writer(&mut encoded, value).map_err(io::Error::from);
     match result {
         Ok(()) => Ok(encoded.bytes),
         Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Err(index_too_large()),

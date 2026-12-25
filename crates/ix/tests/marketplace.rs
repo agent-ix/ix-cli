@@ -128,6 +128,24 @@ fn marketplace_source_commands_preserve_user_root_and_credential_reference() {
         Outcome::Invalid,
         "catalog_source_invalid",
     );
+    failure(
+        &ix(
+            root,
+            [
+                "marketplace",
+                "add",
+                "official",
+                "--kind",
+                "official",
+                "--publisher",
+                "alpha",
+                "--location",
+                "https://official.example.test/",
+            ],
+        ),
+        Outcome::Invalid,
+        "invalid_invocation",
+    );
     assert_eq!(fs::read(registry).expect("unchanged registry"), before);
     let diagnostic = failure(
         &ix(root, ["marketplace", "refresh", "--source", "private"]),

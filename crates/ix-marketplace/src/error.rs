@@ -53,6 +53,8 @@ error_catalog! {
     FetchFailed => "catalog_fetch_failed",
     /// A catalog provider exceeded its deadline.
     FetchTimedOut => "catalog_fetch_timed_out",
+    /// A supported Git executable or repository object format is unavailable.
+    GitUnavailable => "catalog_git_unavailable",
     /// A private catalog's referenced authorization is unavailable.
     CredentialUnavailable => "catalog_credential_unavailable",
     /// A valid snapshot for this source is absent offline.

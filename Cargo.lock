@@ -476,6 +476,7 @@ dependencies = [
  "ix-trace-rs",
  "process-wrap",
  "rustix",
+ "rustls",
  "semver",
  "serde",
  "serde_json",

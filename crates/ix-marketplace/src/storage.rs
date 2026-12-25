@@ -8,7 +8,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use ix_trace_rs::implements;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use tempfile::NamedTempFile;
 
 use crate::index::{encode, index_too_large};
@@ -69,7 +70,16 @@ pub(crate) struct Snapshot {
     version: u8,
     pub(crate) source: CatalogSource,
     pub(crate) fetched_at: u64,
+    #[serde(deserialize_with = "decode_snapshot_index")]
     pub(crate) index: CatalogIndex,
+}
+
+#[implements("FR-073-AC-4")]
+fn decode_snapshot_index<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<CatalogIndex, D::Error> {
+    let index = <&RawValue>::deserialize(deserializer)?;
+    CatalogIndex::decode(index.get().as_bytes()).map_err(serde::de::Error::custom)
 }
 
 impl Snapshot {

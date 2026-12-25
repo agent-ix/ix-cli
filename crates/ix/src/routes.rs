@@ -106,7 +106,7 @@ fn marketplace() -> Command {
     group("marketplace", "Manage marketplace catalog sources").subcommands([
         leaf("add", "Register a catalog source").args([
             required("source", "OWNER/REPO OR SOURCE"),
-            choice("kind", ["official", "private", "git", "local", "https"]),
+            choice("kind", ["private", "git", "local", "https"]),
             option("location").value_name("HTTPS_URL_OR_ABSOLUTE_PATH"),
             option("publisher").value_name("PUBLISHER"),
             option("revision").value_name("GIT_COMMIT"),

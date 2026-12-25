@@ -272,9 +272,6 @@ fn parse_source(args: &ArgMatches) -> Result<CatalogSource, HostError> {
         ));
     }
     let location = match (kind, revision) {
-        ("official", None) => SourceLocation::Official {
-            endpoint: HttpsEndpoint::try_new(location)?,
-        },
         ("private", None) => SourceLocation::Private {
             endpoint: HttpsEndpoint::try_new(location)?,
             credential: credential.map(CatalogCredentialRef::try_new).transpose()?,

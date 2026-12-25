@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::index::encode;
 use crate::storage::{open_regular, publish_bytes, read_bounded, write_failed};
-use crate::{CatalogError, CatalogErrorCode, CatalogSource, CatalogSourceId};
+use crate::{CatalogError, CatalogErrorCode, CatalogSource, CatalogSourceId, SourceLocation};
 
 const REGISTRY_FILENAME: &str = "sources.json";
 const REGISTRY_VERSION: u8 = 1;
@@ -44,6 +44,12 @@ impl CatalogSources {
     /// Returns a typed registry, write or duplicate-source error.
     #[implements("FR-072-AC-4")]
     pub fn add(&self, source: CatalogSource) -> Result<(), CatalogError> {
+        if matches!(source.location(), SourceLocation::Official { .. }) {
+            return Err(CatalogError::new(
+                CatalogErrorCode::SourceInvalid,
+                "official catalog registrations require distribution provenance",
+            ));
+        }
         fs::create_dir_all(&self.0).map_err(|error| write_failed(&error))?;
         let _lock = self.lock()?;
         let mut registry = self.read()?;
@@ -107,6 +113,10 @@ impl CatalogSources {
             .sources
             .sort_unstable_by(|left, right| left.id().cmp(right.id()));
         if registry.version != REGISTRY_VERSION
+            || registry
+                .sources
+                .iter()
+                .any(|source| matches!(source.location(), SourceLocation::Official { .. }))
             || registry
                 .sources
                 .windows(2)

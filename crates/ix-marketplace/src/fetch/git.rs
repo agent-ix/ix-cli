@@ -12,6 +12,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ix_trace_rs::implements;
 use process_wrap::std::CommandWrap;
 #[cfg(windows)]
 use process_wrap::std::JobObject;
@@ -34,29 +35,24 @@ pub(super) fn fetch(
     let deadline = Instant::now() + FETCH_TIMEOUT;
     let temporary = tempfile::tempdir().map_err(|error| git_io(&error))?;
     let git = Git::new(temporary.path(), deadline)?;
-    let object_format = if revision.as_str().len() == 40 {
-        "--object-format=sha1"
-    } else {
-        "--object-format=sha256"
-    };
-    git.output(&["init", "--bare", "--template=", object_format, "."], 4096)?;
-    git.run(
-        &[
-            "fetch",
-            "--quiet",
-            "--depth=1",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--no-write-fetch-head",
-            "--no-auto-maintenance",
-            "--",
-            repository.as_str(),
-            revision.as_str(),
-        ],
-        4096,
-        || check_pack_size(temporary.path()),
-    )?;
-    git.read_index(revision)
+    git.acquire(Repository::Https(repository), revision)
+}
+
+#[derive(Clone, Copy)]
+enum Repository<'a> {
+    Https(&'a HttpsEndpoint),
+    #[cfg(test)]
+    LocalFixture(&'a str),
+}
+
+impl Repository<'_> {
+    fn acquisition_args(&self) -> (&str, &str) {
+        match self {
+            Self::Https(endpoint) => (endpoint.as_str(), "protocol.file.allow=never"),
+            #[cfg(test)]
+            Self::LocalFixture(path) => (path, "protocol.file.allow=always"),
+        }
+    }
 }
 
 struct Git<'a> {
@@ -66,22 +62,75 @@ struct Git<'a> {
 }
 
 impl<'a> Git<'a> {
+    #[implements("FR-072-AC-3")]
+    fn acquire(
+        &self,
+        repository: Repository<'_>,
+        revision: &GitRevision,
+    ) -> Result<Vec<u8>, CatalogError> {
+        self.require_supported()?;
+        let object_format = if revision.as_str().len() == 40 {
+            "--object-format=sha1"
+        } else {
+            "--object-format=sha256"
+        };
+        self.output(&["init", "--bare", "--template=", object_format, "."], 4096)
+            .map_err(git_setup_error)?;
+        let (locator, file_policy) = repository.acquisition_args();
+        self.run(
+            &[
+                "-c",
+                file_policy,
+                "fetch",
+                "--quiet",
+                "--depth=1",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--",
+                locator,
+                revision.as_str(),
+            ],
+            4096,
+            || check_pack_size(self.directory),
+        )?;
+        self.read_index(revision)
+    }
+
     fn new(directory: &'a Path, deadline: Instant) -> Result<Self, CatalogError> {
-        let path = env::var_os("PATH")
-            .ok_or_else(|| fetch_failed("Git executable path is unavailable"))?;
+        let path = env::var_os("PATH").ok_or_else(git_unavailable)?;
         let executable_path =
             env::join_paths(env::split_paths(&path).filter(|directory| directory.is_absolute()))
-                .map_err(|_| fetch_failed("Git executable path is invalid"))?;
+                .map_err(|_| git_unavailable())?;
         if executable_path.is_empty() {
-            return Err(fetch_failed(
-                "Git executable path contains no absolute directories",
-            ));
+            return Err(git_unavailable());
         }
         Ok(Self {
             directory,
             deadline,
             executable_path,
         })
+    }
+
+    fn require_supported(&self) -> Result<(), CatalogError> {
+        let version = self.output(&["--version"], 128).map_err(git_setup_error)?;
+        if !supported_version(&version) {
+            return Err(git_unavailable());
+        }
+        let exec_path = self
+            .output(&["--exec-path"], 4096)
+            .map_err(git_setup_error)?;
+        let exec_path = str::from_utf8(&exec_path).map_err(|_| git_unavailable())?;
+        let helper = if cfg!(windows) {
+            "git-remote-https.exe"
+        } else {
+            "git-remote-https"
+        };
+        if !Path::new(exec_path.trim()).join(helper).is_file() {
+            return Err(git_unavailable());
+        }
+        Ok(())
     }
 
     fn read_index(&self, revision: &GitRevision) -> Result<Vec<u8>, CatalogError> {
@@ -197,6 +246,37 @@ impl<'a> Git<'a> {
     }
 }
 
+fn supported_version(output: &[u8]) -> bool {
+    let Some(version) = str::from_utf8(output)
+        .ok()
+        .and_then(|output| output.strip_prefix("git version "))
+    else {
+        return false;
+    };
+    let Some(version) = version.split_ascii_whitespace().next() else {
+        return false;
+    };
+    let mut numbers = version.split('.');
+    let major = numbers.next().and_then(|value| value.parse::<u32>().ok());
+    let minor = numbers.next().and_then(|value| value.parse::<u32>().ok());
+    matches!((major, minor), (Some(major), Some(minor)) if (major, minor) >= (2, 38))
+}
+
+fn git_setup_error(error: CatalogError) -> CatalogError {
+    if error.code() == CatalogErrorCode::FetchTimedOut {
+        error
+    } else {
+        git_unavailable()
+    }
+}
+
+fn git_unavailable() -> CatalogError {
+    CatalogError::new(
+        CatalogErrorCode::GitUnavailable,
+        "Git catalogs require Git 2.38 or newer with HTTPS and the requested object format",
+    )
+}
+
 fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
     let mut bytes = 0_u64;
     for entry in fs::read_dir(directory.join("objects/pack")).map_err(|error| git_io(&error))? {
@@ -225,43 +305,109 @@ fn git_io(error: &io::Error) -> CatalogError {
 mod tests {
     use std::fs;
 
-    use super::{FETCH_TIMEOUT, Git, GitRevision, INDEX_FILENAME, Instant};
+    use ix_trace_rs::trace;
+
+    use super::{
+        FETCH_TIMEOUT, Git, GitRevision, INDEX_FILENAME, Instant, MAX_INDEX_BYTES, Repository,
+        supported_version,
+    };
     use crate::{CatalogErrorCode, CatalogIndex};
 
-    /// Trace: FR-072-AC-3
+    #[trace("FR-072-AC-3")]
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn git_reads_the_pinned_blob_without_reading_the_working_file() {
-        let temporary = tempfile::tempdir().unwrap();
-        let directory = temporary.path();
-        let git = Git::new(directory, Instant::now() + FETCH_TIMEOUT).unwrap();
-        git.output(&["init", "--template=", "."], 4096).unwrap();
+    fn git_acquires_a_pinned_blob_without_reading_or_checking_out_the_working_file() {
+        let publisher = tempfile::tempdir().unwrap();
+        let publisher_git = Git::new(publisher.path(), Instant::now() + FETCH_TIMEOUT).unwrap();
+        publisher_git
+            .output(&["init", "--template=", "."], 4096)
+            .unwrap();
 
         let index = include_bytes!("../../tests/fixtures/alpha.json");
-        fs::write(directory.join(INDEX_FILENAME), index).unwrap();
+        let revision = publish_fixture_revision(&publisher_git, "valid", index);
+        let oversized = publish_fixture_revision(
+            &publisher_git,
+            "oversized",
+            &vec![b'x'; MAX_INDEX_BYTES + 1],
+        );
+        fs::write(
+            publisher.path().join(INDEX_FILENAME),
+            b"working tree sentinel",
+        )
+        .unwrap();
+        let repository = Repository::LocalFixture(publisher.path().to_str().unwrap());
+        let staging = tempfile::tempdir().unwrap();
+        let git = Git::new(staging.path(), Instant::now() + FETCH_TIMEOUT).unwrap();
+        let bytes = git.acquire(repository, &revision).unwrap();
+        assert_eq!(bytes, index);
+        assert_eq!(
+            CatalogIndex::decode(&bytes).unwrap().publisher().as_str(),
+            "alpha"
+        );
+        assert!(!staging.path().join(INDEX_FILENAME).exists());
+        assert!(!staging.path().join("index").exists());
+        assert_eq!(
+            fs::read(publisher.path().join(INDEX_FILENAME)).unwrap(),
+            b"working tree sentinel"
+        );
+        assert_eq!(
+            git.acquire(repository, &oversized).unwrap_err().code(),
+            CatalogErrorCode::IndexTooLarge
+        );
+        let missing = GitRevision::try_new(&"a".repeat(40)).unwrap();
+        assert_eq!(
+            git.acquire(repository, &missing).unwrap_err().code(),
+            CatalogErrorCode::FetchFailed
+        );
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn publish_fixture_revision(git: &Git<'_>, branch: &str, bytes: &[u8]) -> GitRevision {
+        fs::write(git.directory.join(INDEX_FILENAME), bytes).unwrap();
         git.output(&["add", "--", INDEX_FILENAME], 4096).unwrap();
         let tree = git.output(&["write-tree"], 128).unwrap();
         let tree = str::from_utf8(&tree).unwrap().trim();
         let commit = format!(
             "tree {tree}\nauthor Catalog Fixture <catalog@example.test> 1700000000 +0000\ncommitter Catalog Fixture <catalog@example.test> 1700000000 +0000\n\nFixture\n"
         );
-        fs::write(directory.join("commit-object"), commit).unwrap();
+        fs::write(git.directory.join("commit-object"), commit).unwrap();
         let revision = git
             .output(&["hash-object", "-w", "-t", "commit", "commit-object"], 128)
             .unwrap();
         let revision = GitRevision::try_new(str::from_utf8(&revision).unwrap().trim()).unwrap();
-        fs::write(directory.join(INDEX_FILENAME), b"working tree sentinel").unwrap();
+        git.output(
+            &[
+                "update-ref",
+                &format!("refs/heads/{branch}"),
+                revision.as_str(),
+            ],
+            128,
+        )
+        .unwrap();
+        revision
+    }
 
-        let bytes = git.read_index(&revision).unwrap();
-        assert_eq!(bytes, index);
-        assert_eq!(
-            CatalogIndex::decode(&bytes).unwrap().publisher().as_str(),
-            "alpha"
-        );
-        let missing = GitRevision::try_new(&"a".repeat(40)).unwrap();
-        assert_eq!(
-            git.read_index(&missing).unwrap_err().code(),
-            CatalogErrorCode::FetchFailed
-        );
+    #[trace("FR-072-AC-3")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn git_refuses_an_unavailable_executable_with_a_typed_prerequisite_error() {
+        assert!(supported_version(b"git version 2.38.0\n"));
+        assert!(supported_version(b"git version 2.43.0.windows.1\n"));
+        assert!(supported_version(b"git version 3.0\n"));
+        assert!(!supported_version(b"git version 2.37.9\n"));
+        assert!(!supported_version(b"unexpected output"));
+        #[cfg(unix)]
+        {
+            let empty = tempfile::tempdir().unwrap();
+            let git = Git {
+                directory: empty.path(),
+                executable_path: empty.path().as_os_str().to_owned(),
+                deadline: Instant::now() + FETCH_TIMEOUT,
+            };
+            assert_eq!(
+                git.require_supported().unwrap_err().code(),
+                CatalogErrorCode::GitUnavailable
+            );
+        }
     }
 }

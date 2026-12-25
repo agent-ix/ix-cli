@@ -18,6 +18,7 @@ use ix_marketplace::{
     NativeFetcher, PublisherId, SearchMode, SearchReport, SearchRequest, SourceLocation,
     write_index,
 };
+use ix_trace_rs::trace;
 use tempfile::tempdir;
 
 const ALPHA: &[u8] = include_bytes!("fixtures/alpha.json");
@@ -27,7 +28,7 @@ fn id(value: &str) -> CatalogSourceId {
     CatalogSourceId::try_new(value).unwrap()
 }
 
-/// Trace: FR-072-AC-4
+#[trace("FR-072-AC-4")]
 #[test]
 fn concurrent_registrations_merge_their_independent_source_ids() {
     let root = tempdir().unwrap();
@@ -54,6 +55,37 @@ fn concurrent_registrations_merge_their_independent_source_ids() {
             .map(|source| source.id().as_str())
             .collect::<Vec<_>>(),
         ["alpha", "beta"]
+    );
+}
+
+#[trace("FR-072-AC-4")]
+#[test]
+fn operator_registry_refuses_distribution_provenance() {
+    let root = tempdir().unwrap();
+    let store = CatalogSources::new(root.path());
+    let source = CatalogSource::new(
+        id("official"),
+        publisher("alpha"),
+        SourceLocation::Official {
+            endpoint: endpoint("https://official.example.test/"),
+        },
+    );
+    assert_eq!(
+        store.add(source.clone()).unwrap_err().code(),
+        CatalogErrorCode::SourceInvalid
+    );
+    assert!(!root.path().join("sources.json").exists());
+    fs::write(
+        root.path().join("sources.json"),
+        format!(
+            r#"{{"version":1,"sources":[{}]}}"#,
+            serde_json::to_string(&source).unwrap()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        store.list().unwrap_err().code(),
+        CatalogErrorCode::RegistryInvalid
     );
 }
 
@@ -136,7 +168,7 @@ fn search<F: CatalogFetcher>(
         .unwrap()
 }
 
-/// Trace: FR-072-AC-1
+#[trace("FR-072-AC-1")]
 #[test]
 fn source_kinds_preserve_binding_and_report_invalid_registrations() {
     let root = tempdir().unwrap();
@@ -234,7 +266,7 @@ fn source_kinds_preserve_binding_and_report_invalid_registrations() {
     assert!(serde_json::from_str::<CatalogSource>(r#"{"id":"catalog","publisher":"alpha","location":{"kind":"https","endpoint":"https://example.test/","token":"invalid"}}"#).is_err());
 }
 
-/// Trace: FR-072-AC-2
+#[trace("FR-072-AC-2")]
 #[test]
 fn strict_index_decoder_rejects_malformed_index_documents() {
     let valid = str::from_utf8(ALPHA).unwrap();
@@ -270,7 +302,7 @@ fn strict_index_decoder_rejects_malformed_index_documents() {
     );
 }
 
-/// Trace: FR-072-AC-3, FR-073-AC-1
+#[trace("FR-072-AC-3", "FR-073-AC-1")]
 #[test]
 fn native_local_index_is_bounded_and_available_offline_only_from_cache() {
     let root = tempdir().unwrap();
@@ -327,7 +359,7 @@ fn native_local_index_is_bounded_and_available_offline_only_from_cache() {
     assert_eq!(offline.rows[0].age_seconds, 30);
 }
 
-/// Trace: FR-073-AC-1, FR-073-AC-2, FR-073-AC-4
+#[trace("FR-073-AC-1", "FR-073-AC-2", "FR-073-AC-4")]
 #[test]
 fn refresh_preserves_last_good_snapshot_and_recovers_invalid_cache() {
     let root = tempdir().unwrap();
@@ -404,7 +436,38 @@ fn refresh_preserves_last_good_snapshot_and_recovers_invalid_cache() {
     assert_eq!(fetcher.calls.get(), original_calls + 1);
 }
 
-/// Trace: FR-073-AC-3
+#[trace("FR-073-AC-1", "FR-073-AC-4")]
+#[test]
+fn cache_reopen_enforces_the_nested_index_wire_limit() {
+    let root = tempdir().unwrap();
+    let source = https("alpha", "alpha", "https://alpha.example.test/");
+    let catalog = str::from_utf8(ALPHA).unwrap().trim_end();
+    let catalog_body = catalog.strip_prefix('{').unwrap();
+    let padded = format!(
+        "{{{}{catalog_body}",
+        " ".repeat(MAX_INDEX_BYTES + 1 - catalog.len())
+    );
+    assert_eq!(
+        CatalogIndex::decode(padded.as_bytes()).unwrap_err().code(),
+        CatalogErrorCode::IndexTooLarge
+    );
+    let source_json = serde_json::to_string(&source).unwrap();
+    let snapshot =
+        format!(r#"{{"version":1,"source":{source_json},"fetched_at":1,"index":{padded}}}"#);
+    fs::write(root.path().join("alpha.json"), snapshot).unwrap();
+    let fetcher = FixtureFetcher::new();
+    let marketplace =
+        Marketplace::try_new([source], CatalogCache::new(root.path()), fetcher.clone()).unwrap();
+    let report = search(&marketplace, None, None, SearchMode::Offline, 31);
+    assert!(report.rows.is_empty());
+    assert_eq!(
+        report.failures[0].error.code(),
+        CatalogErrorCode::CacheInvalid
+    );
+    assert_eq!(fetcher.calls.get(), 0);
+}
+
+#[trace("FR-073-AC-3")]
 #[test]
 fn exact_selection_refuses_ambiguity_and_incomplete_views() {
     let first = tempdir().unwrap();
@@ -477,7 +540,7 @@ fn exact_selection_refuses_ambiguity_and_incomplete_views() {
     );
 }
 
-/// Trace: FR-074-AC-1, FR-074-AC-2
+#[trace("FR-074-AC-1", "FR-074-AC-2")]
 #[test]
 fn generated_indexes_round_trip_and_leave_neighboring_catalogs_unchanged() {
     let directory = tempdir().unwrap();
@@ -532,4 +595,24 @@ fn generated_indexes_round_trip_and_leave_neighboring_catalogs_unchanged() {
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(fs::read(agents_catalog).unwrap(), b"agents sentinel");
     assert_eq!(fs::read(consumer).unwrap(), b"consumer sentinel");
+}
+
+#[trace("FR-074-AC-1")]
+#[test]
+fn an_index_at_the_inclusive_limit_can_be_published_and_reopened() {
+    let directory = tempdir().unwrap();
+    let (prefix, suffix) = (
+        r#"{"schema_version":1,"publisher":"alpha","entries":[{"name":"edge","version":"1.0.0+"#,
+        r#"","contributions":["command"]}]}"#,
+    );
+    let input = format!(
+        "{prefix}{}{suffix}",
+        "a".repeat(MAX_INDEX_BYTES - prefix.len() - suffix.len())
+    );
+    let index = CatalogIndex::decode(input.as_bytes()).unwrap();
+    write_index(directory.path(), &index).unwrap();
+    let output = fs::read(directory.path().join(INDEX_FILENAME)).unwrap();
+    assert_eq!(output.len(), MAX_INDEX_BYTES);
+    assert_eq!(output, input.as_bytes());
+    assert_eq!(CatalogIndex::decode(&output).unwrap(), index);
 }
