@@ -10,11 +10,6 @@ use std::path::{Path, PathBuf};
 use ix_trace_rs::implements;
 use serde_json::value::RawValue;
 
-use crate::release::canonicalize_contributions;
-use crate::{
-    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionKind,
-    ContributionName, InstallScope, LockedArtifact, ModuleId, ResolutionLock,
-};
 use super::artifact::{ArtifactLimits, Stage, mismatch, unsafe_artifact};
 use super::model::{
     Activation, ActivationId, Admission, AdmissionContext, ArtifactAccess, ArtifactOrigin,
@@ -23,6 +18,11 @@ use super::model::{
     Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
 };
 use super::store::{Snapshot, Store, scope_key};
+use crate::release::canonicalize_contributions;
+use crate::{
+    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionKind, ContributionName,
+    InstallScope, LockedArtifact, ModuleId, ResolutionLock,
+};
 
 /// Exact scope and predecessor selected before operator approval.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,11 +34,15 @@ pub struct ScopePlan {
 impl ScopePlan {
     /// Scope used by this lifecycle plan.
     #[must_use]
-    pub fn scope(&self) -> &InstallScope { &self.scope }
+    pub fn scope(&self) -> &InstallScope {
+        &self.scope
+    }
 
     /// The committed state observed while planning.
     #[must_use]
-    pub const fn generation(&self) -> GenerationId { self.generation }
+    pub const fn generation(&self) -> GenerationId {
+        self.generation
+    }
 }
 
 /// Exact install or link selection presented to the host's approval provider.
@@ -53,26 +57,36 @@ pub struct InstallPlan {
 impl InstallPlan {
     /// Scope and predecessor covered by approval.
     #[must_use]
-    pub fn scope(&self) -> &ScopePlan { &self.scope }
+    pub fn scope(&self) -> &ScopePlan {
+        &self.scope
+    }
 
     /// Complete exact closure presented for approval.
     #[must_use]
-    pub fn lock(&self) -> &ResolutionLock { &self.lock }
+    pub fn lock(&self) -> &ResolutionLock {
+        &self.lock
+    }
 
     /// Whether the installed receipts are to become active.
     #[must_use]
-    pub const fn activates(&self) -> bool { self.activate }
+    pub const fn activates(&self) -> bool {
+        self.activate
+    }
 
     /// Provenance covered by the approval.
     #[must_use]
-    pub fn origin(&self) -> &ArtifactOrigin { &self.origin }
+    pub fn origin(&self) -> &ArtifactOrigin {
+        &self.origin
+    }
 
     /// Records the host's decision about this exact plan, after presentation.
     ///
     /// # Errors
     /// Returns `approval_required` if the host's operator declines.
     pub fn authorize(&self, approve: impl FnOnce(&Self) -> bool) -> Result<InstallApproval> {
-        if !approve(self) { return Err(approval_required()); }
+        if !approve(self) {
+            return Err(approval_required());
+        }
         Ok(InstallApproval(self.clone()))
     }
 }
@@ -90,15 +104,21 @@ pub struct LinkCandidate {
 impl LinkCandidate {
     /// Exact digest of the captured tree.
     #[must_use]
-    pub fn digest(&self) -> &ArtifactDigest { &self.stage.seal }
+    pub fn digest(&self) -> &ArtifactDigest {
+        &self.stage.seal
+    }
 
     /// Canonical local provenance distinct from the immutable content.
     #[must_use]
-    pub fn directory(&self) -> &Path { &self.directory }
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
 
     /// Sealed staging path for inert inspection by the canonical contract.
     #[must_use]
-    pub fn captured_content(&self) -> PathBuf { self.stage.content() }
+    pub fn captured_content(&self) -> PathBuf {
+        self.stage.content()
+    }
 }
 
 /// Pin holding the immutable verified object after an operation starts.
@@ -110,7 +130,9 @@ pub struct ArtifactPin {
 impl ArtifactPin {
     /// The retained content directory while this pin is live.
     #[must_use]
-    pub fn content(&self) -> &Path { &self.path }
+    pub fn content(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// Short authorization lease with a separate content pin for a selected operation.
@@ -125,7 +147,10 @@ impl ReceiptLease<'_> {
     ///
     /// # Errors
     /// Returns the caller's start error if the operation cannot begin.
-    pub fn start<T>(self, start: impl FnOnce(&ArtifactPin) -> Result<T>) -> Result<(T, ArtifactPin)> {
+    pub fn start<T>(
+        self,
+        start: impl FnOnce(&ArtifactPin) -> Result<T>,
+    ) -> Result<(T, ArtifactPin)> {
         let output = start(&self.pin)?;
         Ok((output, self.pin))
     }
@@ -154,7 +179,14 @@ impl<'a, A: Admission> Installer<'a, A> {
         reservations: &'a BTreeSet<ContributionName>,
         limits: ArtifactLimits,
     ) -> Result<Self> {
-        Ok(Self { store: Store::new(scope)?, artifacts, authority, admission, reservations, limits })
+        Ok(Self {
+            store: Store::new(scope)?,
+            artifacts,
+            authority,
+            admission,
+            reservations,
+            limits,
+        })
     }
 
     /// Observes the current generation for the selected scope.
@@ -164,26 +196,44 @@ impl<'a, A: Admission> Installer<'a, A> {
     pub fn scope_plan(&self) -> Result<ScopePlan> {
         let gate = self.store.read_guard()?;
         let snapshot = self.snapshot(gate.is_some())?;
-        Ok(ScopePlan { scope: self.store.scope().clone(), generation: snapshot.id })
+        Ok(ScopePlan {
+            scope: self.store.scope().clone(),
+            generation: snapshot.id,
+        })
     }
 
     /// Takes an explicit immutable snapshot of a development directory.
     ///
     /// # Errors
     /// Returns a typed artifact or storage condition for an unfit candidate.
-    pub fn capture_link(&self, directory: &Path, control: &dyn LifecycleControl) -> Result<LinkCandidate> {
+    pub fn capture_link(
+        &self,
+        directory: &Path,
+        control: &dyn LifecycleControl,
+    ) -> Result<LinkCandidate> {
         self.require_admission()?;
         cancellation(control)?;
         let directory = directory.canonicalize().map_err(|_| unsafe_artifact())?;
-        if self.store.scope().state_root().join("module-lifecycle").starts_with(&directory)
+        if self
+            .store
+            .scope()
+            .state_root()
+            .join("module-lifecycle")
+            .starts_with(&directory)
             || directory.starts_with(self.store.scope().state_root().join("module-lifecycle"))
         {
             return Err(unsafe_artifact());
         }
         let stage = Stage::link(&self.store.stage_directory()?, &directory, self.limits)?;
-        control.checkpoint(FailurePoint::Staged).map_err(|_| storage())?;
+        control
+            .checkpoint(FailurePoint::Staged)
+            .map_err(|_| storage())?;
         cancellation(control)?;
-        Ok(LinkCandidate { directory, scope: self.store.scope().clone(), stage })
+        Ok(LinkCandidate {
+            directory,
+            scope: self.store.scope().clone(),
+            stage,
+        })
     }
 
     /// Plans an install or a link against the current generation.
@@ -201,21 +251,36 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
         let origin = match link {
             Some(link) => {
-                if link.scope != *self.store.scope() || link_node(&lock)?.identity().digest != *link.digest() {
+                if link.scope != *self.store.scope()
+                    || link_node(&lock)?.identity().digest != *link.digest()
+                {
                     return Err(mismatch());
                 }
-                ArtifactOrigin::Link { directory: link.directory.clone() }
+                ArtifactOrigin::Link {
+                    directory: link.directory.clone(),
+                }
             }
             None => ArtifactOrigin::Catalog,
         };
-        Ok(InstallPlan { scope: self.scope_plan()?, lock, activate, origin })
+        Ok(InstallPlan {
+            scope: self.scope_plan()?,
+            lock,
+            activate,
+            origin,
+        })
     }
 
     /// Verifies and installs a host-approved exact plan.
     ///
     /// # Errors
     /// Returns the failing lifecycle condition and prior durable phase when known.
-    #[implements("FR-060-AC-1", "FR-062-AC-1", "FR-062-AC-2", "FR-062-AC-4", "FR-115-AC-3")]
+    #[implements(
+        "FR-060-AC-1",
+        "FR-062-AC-1",
+        "FR-062-AC-2",
+        "FR-062-AC-4",
+        "FR-115-AC-3"
+    )]
     pub fn install(
         &self,
         plan: &InstallPlan,
@@ -231,13 +296,14 @@ impl<'a, A: Admission> Installer<'a, A> {
         let link_binding = match (&plan.origin, link.as_ref()) {
             (ArtifactOrigin::Catalog, None) => None,
             (ArtifactOrigin::Link { directory }, Some(candidate))
-                if &candidate.directory == directory && candidate.scope == *self.store.scope() => {
-                    let node = link_node(&plan.lock)?;
-                    if node.identity().digest != *candidate.digest() {
-                        return Err(mismatch());
-                    }
-                    Some(&node.identity().module)
+                if &candidate.directory == directory && candidate.scope == *self.store.scope() =>
+            {
+                let node = link_node(&plan.lock)?;
+                if node.identity().digest != *candidate.digest() {
+                    return Err(mismatch());
                 }
+                Some(&node.identity().module)
+            }
             _ => return Err(approval_required()),
         };
         {
@@ -245,7 +311,9 @@ impl<'a, A: Admission> Installer<'a, A> {
             let gate = self.store.read_guard()?;
             let observed = self.snapshot(gate.is_some())?;
             stale(observed.id, &plan.scope)?;
-            if let Some(result) = self.install_retry(plan, &observed, link_binding, trust.as_ref())? {
+            if let Some(result) =
+                self.install_retry(plan, &observed, link_binding, trust.as_ref())?
+            {
                 return Ok(result);
             }
         }
@@ -266,27 +334,44 @@ impl<'a, A: Admission> Installer<'a, A> {
         cancellation(control)?;
         self.store.enroll::<A::Manifest>()?;
         let installation = self.install_receipts(
-            &mut snapshot, &prepared, &plan.lock, trust.as_ref(), control,
+            &mut snapshot,
+            &prepared,
+            &plan.lock,
+            trust.as_ref(),
+            control,
         )?;
         if !plan.activate {
             return Ok(installation.publication);
         }
-        control.checkpoint(FailurePoint::Installed).map_err(|_| storage().after(installation.publication.clone()))?;
-        let activation = self.activate(
-            snapshot, &installation.ids, trust.as_ref(), false, control
-        ).map_err(|error| error.after(installation.publication))?;
+        control
+            .checkpoint(FailurePoint::Installed)
+            .map_err(|_| storage().after(installation.publication.clone()))?;
+        let activation = self
+            .activate(snapshot, &installation.ids, trust.as_ref(), false, control)
+            .map_err(|error| error.after(installation.publication))?;
         let _ = control.checkpoint(FailurePoint::Activated);
         Ok(activation)
     }
 
     fn require_admission(&self) -> Result<&A> {
-        self.admission.ok_or_else(|| LifecycleError::new(
-            LifecycleCode::AdmissionUnavailable, "Canonical module admission is unavailable."
-        ))
+        self.admission.ok_or_else(|| {
+            LifecycleError::new(
+                LifecycleCode::AdmissionUnavailable,
+                "Canonical module admission is unavailable.",
+            )
+        })
     }
 
-    fn request<'b>(&'b self, identity: &'b ArtifactIdentity, origin: &'b ArtifactOrigin) -> ArtifactRequest<'b> {
-        ArtifactRequest { scope: self.store.scope(), identity, origin }
+    fn request<'b>(
+        &'b self,
+        identity: &'b ArtifactIdentity,
+        origin: &'b ArtifactOrigin,
+    ) -> ArtifactRequest<'b> {
+        ArtifactRequest {
+            scope: self.store.scope(),
+            identity,
+            origin,
+        }
     }
 
     fn snapshot(&self, gate: bool) -> Result<Snapshot<A::Manifest>> {
@@ -307,23 +392,45 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
         let mut selected = Vec::new();
         for node in plan.lock.artifacts() {
-            let origin = if link == Some(&node.identity().module) { &plan.origin } else { &ArtifactOrigin::Catalog };
-            let Some(activation) = snapshot.active.iter().find(|item| item.module == node.identity().module) else {
+            let origin = if link == Some(&node.identity().module) {
+                &plan.origin
+            } else {
+                &ArtifactOrigin::Catalog
+            };
+            let Some(activation) = snapshot
+                .active
+                .iter()
+                .find(|item| item.module == node.identity().module)
+            else {
                 return Ok(None);
             };
             let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
-            let bound_lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope()).map_err(|_| invalid())?;
-            if receipt.artifact != *node.identity() || receipt.origin != *origin || bound_lock != plan.lock
+            let bound_lock =
+                ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
+                    .map_err(|_| invalid())?;
+            if receipt.artifact != *node.identity()
+                || receipt.origin != *origin
+                || bound_lock != plan.lock
                 || self.check_activation(snapshot, activation, trust).is_err()
             {
                 return Ok(None);
             }
             selected.push(receipt.id);
         }
-        Ok(Some(Publication { generation: snapshot.id, phase: CommitPhase::Unchanged, receipts: selected }))
+        Ok(Some(Publication {
+            generation: snapshot.id,
+            phase: CommitPhase::Unchanged,
+            receipts: selected,
+        }))
     }
 
-    #[implements("FR-061-AC-2", "FR-061-AC-5", "FR-117-AC-2", "FR-117-AC-4", "FR-117-AC-6")]
+    #[implements(
+        "FR-061-AC-2",
+        "FR-061-AC-5",
+        "FR-117-AC-2",
+        "FR-117-AC-4",
+        "FR-117-AC-6"
+    )]
     fn prepare<'b>(
         &self,
         plan: &'b InstallPlan,
@@ -337,7 +444,11 @@ impl<'a, A: Admission> Installer<'a, A> {
         for node in plan.lock.artifacts() {
             cancellation(control)?;
             let link = link.filter(|_| link_module == Some(&node.identity().module));
-            let origin = if link.is_some() { &plan.origin } else { &ArtifactOrigin::Catalog };
+            let origin = if link.is_some() {
+                &plan.origin
+            } else {
+                &ArtifactOrigin::Catalog
+            };
             let request = self.request(node.identity(), origin);
             self.authority.read()?.authorization(request)?;
             let stage = match link {
@@ -346,19 +457,38 @@ impl<'a, A: Admission> Installer<'a, A> {
                     let release = self.artifacts.release(request, access)?;
                     validate_release(&plan.lock, node, &release)?;
                     Sealed::Package(Stage::package(
-                        &self.store.stage_directory()?, self.artifacts.open(request, access)?,
-                        &node.identity().digest, self.limits,
+                        &self.store.stage_directory()?,
+                        self.artifacts.open(request, access)?,
+                        &node.identity().digest,
+                        self.limits,
                     )?)
                 }
             };
-            control.checkpoint(FailurePoint::Staged).map_err(|_| storage())?;
-            let mut admitted = admission.admit(AdmissionContext {
-                scope: self.store.scope(), reserved_roots: self.reservations,
-            }, node.identity(), &stage.get().content())?;
-            if !canonicalize_contributions(&mut admitted.contributions) || admitted.contributions != node.contributions() {
-                return Err(LifecycleError::new(LifecycleCode::AdmissionRejected, "Admitted contributions differ from the exact lock."));
+            control
+                .checkpoint(FailurePoint::Staged)
+                .map_err(|_| storage())?;
+            let mut admitted = admission.admit(
+                AdmissionContext {
+                    scope: self.store.scope(),
+                    reserved_roots: self.reservations,
+                },
+                node.identity(),
+                &stage.get().content(),
+            )?;
+            if !canonicalize_contributions(&mut admitted.contributions)
+                || admitted.contributions != node.contributions()
+            {
+                return Err(LifecycleError::new(
+                    LifecycleCode::AdmissionRejected,
+                    "Admitted contributions differ from the exact lock.",
+                ));
             }
-            prepared.push(Prepared { node, stage, origin, manifest: admitted.manifest });
+            prepared.push(Prepared {
+                node,
+                stage,
+                origin,
+                manifest: admitted.manifest,
+            });
         }
         Ok(prepared)
     }
@@ -380,10 +510,21 @@ impl<'a, A: Admission> Installer<'a, A> {
             let count = remaining.len();
             let mut later = Vec::new();
             for item in remaining {
-                if let Some(dependencies) = item.node.dependencies().iter().map(|module| {
-                    selected.get(module).map(|id| (module.clone(), *id))
-                }).collect::<Option<Vec<_>>>() {
-                    let id = self.select_receipt(snapshot, predecessor, item, dependencies, &lock, trust)?;
+                if let Some(dependencies) = item
+                    .node
+                    .dependencies()
+                    .iter()
+                    .map(|module| selected.get(module).map(|id| (module.clone(), *id)))
+                    .collect::<Option<Vec<_>>>()
+                {
+                    let id = self.select_receipt(
+                        snapshot,
+                        predecessor,
+                        item,
+                        dependencies,
+                        &lock,
+                        trust,
+                    )?;
                     selected.insert(item.node.identity().module.clone(), id);
                 } else {
                     later.push(item);
@@ -400,9 +541,14 @@ impl<'a, A: Admission> Installer<'a, A> {
         } else {
             CommitPhase::Installed
         };
-        let publication = Publication { generation: snapshot.id, phase, receipts: ids.clone() };
+        let publication = Publication {
+            generation: snapshot.id,
+            phase,
+            receipts: ids.clone(),
+        };
         let publication = if phase == CommitPhase::Installed {
-            self.store.commit(predecessor, snapshot, publication, control)?
+            self.store
+                .commit(predecessor, snapshot, publication, control)?
         } else {
             publication
         };
@@ -419,9 +565,12 @@ impl<'a, A: Admission> Installer<'a, A> {
         trust: &dyn AuthorityRead,
     ) -> Result<ReceiptId> {
         if let Some(receipt) = snapshot.receipts.iter().find(|receipt| {
-            receipt.artifact == *item.node.identity() && receipt.origin == *item.origin
-                && receipt.dependencies == dependencies && receipt.seal == item.stage.get().seal
-                && receipt.manifest == item.manifest && receipt.lock.get() == lock.get()
+            receipt.artifact == *item.node.identity()
+                && receipt.origin == *item.origin
+                && receipt.dependencies == dependencies
+                && receipt.seal == item.stage.get().seal
+                && receipt.manifest == item.manifest
+                && receipt.lock.get() == lock.get()
         }) {
             self.store.verify(&receipt.seal, self.limits)?;
             return Ok(receipt.id);
@@ -431,11 +580,20 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
         let verification = trust.authorization(self.request(item.node.identity(), item.origin))?;
         self.store.promote(item.stage.get(), self.limits)?;
-        let id = ReceiptId { scope: scope_key(self.store.scope())?, generation: snapshot.id, index: index(snapshot.receipts.len())? };
+        let id = ReceiptId {
+            scope: scope_key(self.store.scope())?,
+            generation: snapshot.id,
+            index: index(snapshot.receipts.len())?,
+        };
         snapshot.receipts.push(Receipt {
-            id, artifact: item.node.identity().clone(), origin: item.origin.clone(),
-            verification, seal: item.stage.get().seal.clone(), manifest: item.manifest.clone(),
-            lock: lock.to_owned(), dependencies,
+            id,
+            artifact: item.node.identity().clone(),
+            origin: item.origin.clone(),
+            verification,
+            seal: item.stage.get().seal.clone(),
+            manifest: item.manifest.clone(),
+            lock: lock.to_owned(),
+            dependencies,
         });
         Ok(id)
     }
@@ -457,32 +615,58 @@ impl<'a, A: Admission> Installer<'a, A> {
                 return Err(activation_rejected());
             }
             let trust = self.activation_trust(&snapshot, *id, authority)?;
-            if !force && snapshot.active.iter().any(|active| active.receipt == *id && active.trust == trust) {
+            if !force
+                && snapshot
+                    .active
+                    .iter()
+                    .any(|active| active.receipt == *id && active.trust == trust)
+            {
                 continue;
             }
             proposed.push(Activation {
-                module: receipt.artifact.module.clone(), receipt: *id,
-                id: ActivationId { scope: scope_key(self.store.scope())?, generation: GenerationId(0), index: index(proposed.len())? },
+                module: receipt.artifact.module.clone(),
+                receipt: *id,
+                id: ActivationId {
+                    scope: scope_key(self.store.scope())?,
+                    generation: GenerationId(0),
+                    index: index(proposed.len())?,
+                },
                 trust,
             });
         }
         if proposed.is_empty() {
-            return Ok(Publication { generation: predecessor, phase: CommitPhase::Unchanged, receipts: ids.to_owned() });
+            return Ok(Publication {
+                generation: predecessor,
+                phase: CommitPhase::Unchanged,
+                receipts: ids.to_owned(),
+            });
         }
         cancellation(control)?;
         let id = self.store.allocate(predecessor)?;
         for mut activation in proposed {
-            snapshot.active.retain(|current| current.module != activation.module);
+            snapshot
+                .active
+                .retain(|current| current.module != activation.module);
             activation.id.generation = id;
             snapshot.active.push(activation);
         }
-        snapshot.active.sort_unstable_by(|left, right| left.module.cmp(&right.module));
+        snapshot
+            .active
+            .sort_unstable_by(|left, right| left.module.cmp(&right.module));
         snapshot.id = id;
-        validate_active(&snapshot, scope_key(self.store.scope())?).map_err(|_| activation_rejected())?;
+        validate_active(&snapshot, scope_key(self.store.scope())?)
+            .map_err(|_| activation_rejected())?;
         self.check_registries(&snapshot)?;
-        self.store.commit(predecessor, &snapshot, Publication {
-            generation: id, phase: CommitPhase::Active, receipts: ids.to_owned(),
-        }, control)
+        self.store.commit(
+            predecessor,
+            &snapshot,
+            Publication {
+                generation: id,
+                phase: CommitPhase::Active,
+                receipts: ids.to_owned(),
+            },
+            control,
+        )
     }
 
     #[implements("FR-062-AC-8")]
@@ -495,7 +679,10 @@ impl<'a, A: Admission> Installer<'a, A> {
             let gate = store.read_guard()?;
             let related: Snapshot<A::Manifest> = store.snapshot(gate.is_some())?;
             validate_snapshot(&related, store.scope())?;
-            if route_owners(&related, store.scope())?.iter().any(|root| own.contains(root)) {
+            if route_owners(&related, store.scope())?
+                .iter()
+                .any(|root| own.contains(root))
+            {
                 return Err(activation_rejected());
             }
         }
@@ -508,7 +695,9 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns the first failed whole-selection guard in rollback order.
     #[implements("FR-062-AC-4", "FR-062-AC-5", "FR-062-AC-9")]
     pub fn rollback(
-        &self, plan: &ScopePlan, ids: &[ReceiptId],
+        &self,
+        plan: &ScopePlan,
+        ids: &[ReceiptId],
         authorize: impl FnOnce(&ScopePlan, &[ReceiptId]) -> bool,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
@@ -531,13 +720,22 @@ impl<'a, A: Admission> Installer<'a, A> {
             let receipt = snapshot.receipt(*id).ok_or_else(receipt_missing)?;
             trust.authorization(self.request(&receipt.artifact, &receipt.origin))?;
         }
-        let verified: Vec<_> = closure.iter().map(|id| {
-            let receipt = snapshot.receipt(*id).ok_or_else(receipt_missing)?;
-            Ok((receipt, self.store.verify(&receipt.seal, self.limits)?))
-        }).collect::<Result<_>>()?;
+        let verified: Vec<_> = closure
+            .iter()
+            .map(|id| {
+                let receipt = snapshot.receipt(*id).ok_or_else(receipt_missing)?;
+                Ok((receipt, self.store.verify(&receipt.seal, self.limits)?))
+            })
+            .collect::<Result<_>>()?;
         for (receipt, content) in verified {
-            adapter.admit(AdmissionContext { scope: self.store.scope(), reserved_roots: self.reservations },
-                &receipt.artifact, &content)?;
+            adapter.admit(
+                AdmissionContext {
+                    scope: self.store.scope(),
+                    reserved_roots: self.reservations,
+                },
+                &receipt.artifact,
+                &content,
+            )?;
         }
         self.activate(snapshot, ids, trust.as_ref(), true, control)
     }
@@ -548,7 +746,9 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a stale plan, dependency-in-use or state failure.
     #[implements("FR-062-AC-6", "FR-115-AC-4")]
     pub fn uninstall(
-        &self, plan: &ScopePlan, ids: &[ReceiptId],
+        &self,
+        plan: &ScopePlan,
+        ids: &[ReceiptId],
         authorize: impl FnOnce(&ScopePlan, &[ReceiptId]) -> bool,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
@@ -558,8 +758,16 @@ impl<'a, A: Admission> Installer<'a, A> {
             self.snapshot(gate.is_some())?
         };
         stale(visible.id, plan)?;
-        if !visible.receipts.iter().any(|receipt| ids.contains(&receipt.id)) {
-            return Ok(Publication { generation: visible.id, phase: CommitPhase::Unchanged, receipts: Vec::new() });
+        if !visible
+            .receipts
+            .iter()
+            .any(|receipt| ids.contains(&receipt.id))
+        {
+            return Ok(Publication {
+                generation: visible.id,
+                phase: CommitPhase::Unchanged,
+                receipts: Vec::new(),
+            });
         }
         self.store.initialize()?;
         let _root = self.store.root_guard()?;
@@ -569,25 +777,49 @@ impl<'a, A: Admission> Installer<'a, A> {
             self.snapshot(gate.is_some())?
         };
         stale(snapshot.id, plan)?;
-        if snapshot.receipts.iter().any(|receipt| !ids.contains(&receipt.id)
-            && receipt.dependencies.iter().any(|(_, dependency)| ids.contains(dependency)))
-        {
-            return Err(LifecycleError::new(LifecycleCode::DependencyInUse, "A retained receipt depends on the selected receipt."));
+        if snapshot.receipts.iter().any(|receipt| {
+            !ids.contains(&receipt.id)
+                && receipt
+                    .dependencies
+                    .iter()
+                    .any(|(_, dependency)| ids.contains(dependency))
+        }) {
+            return Err(LifecycleError::new(
+                LifecycleCode::DependencyInUse,
+                "A retained receipt depends on the selected receipt.",
+            ));
         }
         let predecessor = snapshot.id;
-        let removed = snapshot.receipts.iter().filter(|receipt| ids.contains(&receipt.id))
-            .map(|receipt| receipt.id).collect();
-        snapshot.receipts.retain(|receipt| !ids.contains(&receipt.id));
-        snapshot.active.retain(|activation| !ids.contains(&activation.receipt));
+        let removed = snapshot
+            .receipts
+            .iter()
+            .filter(|receipt| ids.contains(&receipt.id))
+            .map(|receipt| receipt.id)
+            .collect();
+        snapshot
+            .receipts
+            .retain(|receipt| !ids.contains(&receipt.id));
+        snapshot
+            .active
+            .retain(|activation| !ids.contains(&activation.receipt));
         cancellation(control)?;
         snapshot.id = self.store.allocate(predecessor)?;
-        self.store.commit(predecessor, &snapshot, Publication {
-            generation: snapshot.id, phase: CommitPhase::Removed, receipts: removed,
-        }, control)
+        self.store.commit(
+            predecessor,
+            &snapshot,
+            Publication {
+                generation: snapshot.id,
+                phase: CommitPhase::Removed,
+                receipts: removed,
+            },
+            control,
+        )
     }
 
     fn selected(
-        &self, plan: &ScopePlan, ids: &[ReceiptId],
+        &self,
+        plan: &ScopePlan,
+        ids: &[ReceiptId],
         authorize: impl FnOnce(&ScopePlan, &[ReceiptId]) -> bool,
     ) -> Result<()> {
         if plan.scope != *self.store.scope() || ids.is_empty() || !authorize(plan, ids) {
@@ -602,9 +834,18 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed reference, retirement or storage failure.
     #[implements("FR-063-AC-8")]
     pub fn repair(&self, control: &dyn LifecycleControl) -> Result<Publication> {
-        self.store.repair(control, |snapshot: &Snapshot<A::Manifest>| {
-            validate_snapshot(snapshot, self.store.scope())
-        })
+        self.store
+            .repair(control, |snapshot: &Snapshot<A::Manifest>| {
+                validate_snapshot(snapshot, self.store.scope())
+            })
+    }
+
+    /// Reclaims unreachable content and abandoned staging under publication guards.
+    ///
+    /// # Errors
+    /// Refuses to reclaim shared content if any enrolled scope cannot be read safely.
+    pub fn reclaim(&self) -> Result<()> {
+        self.store.reclaim(validate_snapshot::<A::Manifest>)
     }
 
     /// Lists retained receipts from one committed generation without repair or remote I/O.
@@ -618,16 +859,30 @@ impl<'a, A: Admission> Installer<'a, A> {
         let snapshot = self.snapshot(gate.is_some())?;
         let mut rows = Vec::new();
         for receipt in &snapshot.receipts {
-            let activation = snapshot.active.iter().find(|item| item.receipt == receipt.id);
+            let activation = snapshot
+                .active
+                .iter()
+                .find(|item| item.receipt == receipt.id);
             let ineligible = activation.and_then(|activation| {
-                authority.as_ref().map_err(|error| error.code()).and_then(|authority| {
-                    self.check_activation(&snapshot, activation, authority.as_ref()).map_err(|error| error.code())
-                }).err()
+                authority
+                    .as_ref()
+                    .map_err(|error| error.code())
+                    .and_then(|authority| {
+                        self.check_activation(&snapshot, activation, authority.as_ref())
+                            .map_err(|error| error.code())
+                    })
+                    .err()
             });
-            rows.push(ModuleListing { artifact: receipt.artifact.clone(), receipt: receipt.id,
-                activation: activation.map(|item| item.id), ineligible });
+            rows.push(ModuleListing {
+                artifact: receipt.artifact.clone(),
+                receipt: receipt.id,
+                activation: activation.map(|item| item.id),
+                ineligible,
+            });
         }
-        rows.sort_unstable_by(|left, right| (&left.artifact.module, left.receipt).cmp(&(&right.artifact.module, right.receipt)));
+        rows.sort_unstable_by(|left, right| {
+            (&left.artifact.module, left.receipt).cmp(&(&right.artifact.module, right.receipt))
+        });
         Ok(rows)
     }
 
@@ -637,21 +892,37 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed state or publication error when the scope cannot be read.
     #[implements("FR-064-AC-3")]
     pub fn bindings(&self) -> Result<Vec<ContributionBinding>> {
+        self.require_admission()?;
         let authority = self.authority.read()?;
         let gate = self.store.read_guard()?;
         let snapshot = self.snapshot(gate.is_some())?;
         let mut bindings = Vec::new();
         for activation in &snapshot.active {
-            if self.check_activation(&snapshot, activation, authority.as_ref()).is_err() {
+            if self
+                .check_activation(&snapshot, activation, authority.as_ref())
+                .is_err()
+            {
                 continue;
             }
             let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
-            let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope()).map_err(|_| invalid())?;
-            let node = lock.artifacts().iter().find(|item| item.identity() == &receipt.artifact).ok_or_else(invalid)?;
-            bindings.extend(node.contributions().iter().map(|declaration| ContributionBinding {
-                scope: self.store.scope().clone(), module: activation.module.clone(),
-                receipt: receipt.id, activation: activation.id, contribution: declaration.key.clone(),
-            }));
+            let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
+                .map_err(|_| invalid())?;
+            let node = lock
+                .artifacts()
+                .iter()
+                .find(|item| item.identity() == &receipt.artifact)
+                .ok_or_else(invalid)?;
+            bindings.extend(
+                node.contributions()
+                    .iter()
+                    .map(|declaration| ContributionBinding {
+                        scope: self.store.scope().clone(),
+                        module: activation.module.clone(),
+                        receipt: receipt.id,
+                        activation: activation.id,
+                        contribution: declaration.key.clone(),
+                    }),
+            );
         }
         Ok(bindings)
     }
@@ -671,13 +942,18 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Denies unapproved authority before credential lookup or provider dispatch.
     #[implements("FR-064-AC-4", "FR-064-AC-6")]
     pub fn authorize_broker(
-        &self, binding: &ContributionBinding, grant: &str, operation: &str,
+        &self,
+        binding: &ContributionBinding,
+        grant: &str,
+        operation: &str,
     ) -> Result<ReceiptLease<'_>> {
         self.authorize_start(binding, Some((grant, operation)))
     }
 
     fn authorize_start(
-        &self, binding: &ContributionBinding, broker: Option<(&str, &str)>,
+        &self,
+        binding: &ContributionBinding,
+        broker: Option<(&str, &str)>,
     ) -> Result<ReceiptLease<'_>> {
         if binding.scope != *self.store.scope() {
             return Err(stale_binding());
@@ -686,42 +962,82 @@ impl<'a, A: Admission> Installer<'a, A> {
         let authority = self.authority.read()?;
         let gate = self.store.read_guard()?.ok_or_else(stale_binding)?;
         let snapshot = self.snapshot(true)?;
-        let activation = snapshot.active.iter().find(|activation| {
-            activation.module == binding.module && activation.receipt == binding.receipt
-                && activation.id == binding.activation
-        }).ok_or_else(stale_binding)?;
+        let activation = snapshot
+            .active
+            .iter()
+            .find(|activation| {
+                activation.module == binding.module
+                    && activation.receipt == binding.receipt
+                    && activation.id == binding.activation
+            })
+            .ok_or_else(stale_binding)?;
         self.check_activation(&snapshot, activation, authority.as_ref())?;
-        let receipt = snapshot.receipt(binding.receipt).ok_or_else(stale_binding)?;
-        let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope()).map_err(|_| invalid())?;
-        if !lock.artifacts().iter().find(|node| node.identity() == &receipt.artifact)
-            .is_some_and(|node| node.contributions().iter().any(|declaration| declaration.key == binding.contribution))
+        let receipt = snapshot
+            .receipt(binding.receipt)
+            .ok_or_else(stale_binding)?;
+        let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
+            .map_err(|_| invalid())?;
+        if !lock
+            .artifacts()
+            .iter()
+            .find(|node| node.identity() == &receipt.artifact)
+            .is_some_and(|node| {
+                node.contributions()
+                    .iter()
+                    .any(|declaration| declaration.key == binding.contribution)
+            })
         {
             return Err(stale_binding());
         }
         if let Some((grant, operation)) = broker {
             if binding.contribution.kind != ContributionKind::Command {
-                return Err(LifecycleError::new(LifecycleCode::CapabilityDenied, "The binding is not a command."));
+                return Err(LifecycleError::new(
+                    LifecycleCode::CapabilityDenied,
+                    "The binding is not a command.",
+                ));
             }
             authority.broker(binding, grant, operation)?;
         }
         let (guard, path) = self.store.pin(&receipt.seal, self.limits)?;
-        Ok(ReceiptLease { _authority: authority, _gate: gate, pin: ArtifactPin { _guard: guard, path } })
+        Ok(ReceiptLease {
+            _authority: authority,
+            _gate: gate,
+            pin: ArtifactPin {
+                _guard: guard,
+                path,
+            },
+        })
     }
 
     fn activation_trust(
-        &self, snapshot: &Snapshot<A::Manifest>, id: ReceiptId, authority: &dyn AuthorityRead,
+        &self,
+        snapshot: &Snapshot<A::Manifest>,
+        id: ReceiptId,
+        authority: &dyn AuthorityRead,
     ) -> Result<Vec<(ReceiptId, TrustId)>> {
-        receipt_closure(snapshot, id)?.into_iter().map(|id| {
-            let receipt = snapshot.receipt(id).ok_or_else(invalid)?;
-            Ok((id, authority.authorization(self.request(&receipt.artifact, &receipt.origin))?))
-        }).collect()
+        receipt_closure(snapshot, id)?
+            .into_iter()
+            .map(|id| {
+                let receipt = snapshot.receipt(id).ok_or_else(invalid)?;
+                Ok((
+                    id,
+                    authority.authorization(self.request(&receipt.artifact, &receipt.origin))?,
+                ))
+            })
+            .collect()
     }
 
     fn check_activation(
-        &self, snapshot: &Snapshot<A::Manifest>, activation: &Activation, authority: &dyn AuthorityRead,
+        &self,
+        snapshot: &Snapshot<A::Manifest>,
+        activation: &Activation,
+        authority: &dyn AuthorityRead,
     ) -> Result<()> {
         if self.activation_trust(snapshot, activation.receipt, authority)? != activation.trust {
-            return Err(LifecycleError::new(LifecycleCode::TrustDenied, "The activation's original trust authorization is no longer current."));
+            return Err(LifecycleError::new(
+                LifecycleCode::TrustDenied,
+                "The activation's original trust authorization is no longer current.",
+            ));
         }
         for (id, _) in &activation.trust {
             let receipt = snapshot.receipt(*id).ok_or_else(invalid)?;
@@ -750,61 +1066,117 @@ enum Sealed<'a> {
 
 impl Sealed<'_> {
     fn get(&self) -> &Stage {
-        match self { Self::Package(stage) => stage, Self::Link(stage) => stage }
+        match self {
+            Self::Package(stage) => stage,
+            Self::Link(stage) => stage,
+        }
     }
 }
 
 fn link_node(lock: &ResolutionLock) -> Result<&LockedArtifact> {
-    let [module] = lock.roots() else { return Err(approval_required()); };
-    lock.artifacts().iter().find(|item| &item.identity().module == module).ok_or_else(invalid)
+    let [module] = lock.roots() else {
+        return Err(approval_required());
+    };
+    lock.artifacts()
+        .iter()
+        .find(|item| &item.identity().module == module)
+        .ok_or_else(invalid)
 }
 
-fn validate_release(lock: &ResolutionLock, node: &LockedArtifact, release: &CatalogRelease) -> Result<()> {
+fn validate_release(
+    lock: &ResolutionLock,
+    node: &LockedArtifact,
+    release: &CatalogRelease,
+) -> Result<()> {
     let identity = node.identity();
-    let expected: BTreeSet<_> = release.dependencies.iter().map(|item| &item.module)
-        .chain(release.members().map(|member| &member.module).filter(|module| *module != &identity.module))
+    let expected: BTreeSet<_> = release
+        .dependencies
+        .iter()
+        .map(|item| &item.module)
+        .chain(
+            release
+                .members()
+                .map(|member| &member.module)
+                .filter(|module| *module != &identity.module),
+        )
         .collect();
-    if !release.artifacts.iter().any(|artifact| artifact.platform == identity.platform && artifact.digest == identity.digest)
-        || !expected.into_iter().eq(node.dependencies())
+    if !release.artifacts.iter().any(|artifact| {
+        artifact.platform == identity.platform && artifact.digest == identity.digest
+    }) || !expected.into_iter().eq(node.dependencies())
         || release.dependencies.iter().any(|requirement| {
-            !lock.artifacts().iter().find(|item| item.identity().module == requirement.module)
-                .is_some_and(|item| requirement.version.matches(&item.identity().version)
-                    && requirement.source.as_ref().is_none_or(|source| source == &item.identity().source))
+            !lock
+                .artifacts()
+                .iter()
+                .find(|item| item.identity().module == requirement.module)
+                .is_some_and(|item| {
+                    requirement.version.matches(&item.identity().version)
+                        && requirement
+                            .source
+                            .as_ref()
+                            .is_none_or(|source| source == &item.identity().source)
+                })
         })
     {
-        return Err(LifecycleError::new(LifecycleCode::ResolutionConflict, "Locked artifact or dependencies disagree with the exact release."));
+        return Err(LifecycleError::new(
+            LifecycleCode::ResolutionConflict,
+            "Locked artifact or dependencies disagree with the exact release.",
+        ));
     }
     Ok(())
 }
 
-fn index(length: usize) -> Result<u32> { u32::try_from(length).map_err(|_| storage()) }
+fn index(length: usize) -> Result<u32> {
+    u32::try_from(length).map_err(|_| storage())
+}
 
 fn approval_required() -> LifecycleError {
-    LifecycleError::new(LifecycleCode::ApprovalRequired, "Explicit approval of the exact scoped module plan is required.")
+    LifecycleError::new(
+        LifecycleCode::ApprovalRequired,
+        "Explicit approval of the exact scoped module plan is required.",
+    )
 }
 
 fn receipt_missing() -> LifecycleError {
-    LifecycleError::new(LifecycleCode::ReceiptMissing, "An exact scoped receipt is missing.")
+    LifecycleError::new(
+        LifecycleCode::ReceiptMissing,
+        "An exact scoped receipt is missing.",
+    )
 }
 
 fn stale_binding() -> LifecycleError {
-    LifecycleError::new(LifecycleCode::ActivationStale, "The selected module activation is stale.")
+    LifecycleError::new(
+        LifecycleCode::ActivationStale,
+        "The selected module activation is stale.",
+    )
 }
 
 fn activation_rejected() -> LifecycleError {
-    LifecycleError::new(LifecycleCode::ActivationRejected, "The proposed registry or dependency receipt selection conflicts.")
+    LifecycleError::new(
+        LifecycleCode::ActivationRejected,
+        "The proposed registry or dependency receipt selection conflicts.",
+    )
 }
 
 fn stale(current: GenerationId, plan: &ScopePlan) -> Result<()> {
-    if current == plan.generation { Ok(()) } else {
-        Err(LifecycleError::new(LifecycleCode::ScopeChanged, "The module generation changed after planning."))
+    if current == plan.generation {
+        Ok(())
+    } else {
+        Err(LifecycleError::new(
+            LifecycleCode::ScopeChanged,
+            "The module generation changed after planning.",
+        ))
     }
 }
 
 fn cancellation(control: &dyn LifecycleControl) -> Result<()> {
     if control.cancelled() {
-        Err(LifecycleError::new(LifecycleCode::OperationCancelled, "Module operation was cancelled."))
-    } else { Ok(()) }
+        Err(LifecycleError::new(
+            LifecycleCode::OperationCancelled,
+            "Module operation was cancelled.",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn receipt_closure<M>(snapshot: &Snapshot<M>, root: ReceiptId) -> Result<BTreeSet<ReceiptId>> {
@@ -826,10 +1198,16 @@ fn validate_active<M>(snapshot: &Snapshot<M>, key: [u8; 32]) -> Result<()> {
     for activation in &snapshot.active {
         let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
         let closure = receipt_closure(snapshot, activation.receipt).map_err(|_| invalid())?;
-        if activation.id.scope != key || activation.id.generation.0 == 0 || activation.id.generation > snapshot.id
-            || receipt.artifact.module != activation.module || !modules.insert(&activation.module)
-            || !ids.insert(activation.id) || !closure.is_subset(&selected)
-            || !closure.into_iter().eq(activation.trust.iter().map(|(id, _)| *id))
+        if activation.id.scope != key
+            || activation.id.generation.0 == 0
+            || activation.id.generation > snapshot.id
+            || receipt.artifact.module != activation.module
+            || !modules.insert(&activation.module)
+            || !ids.insert(activation.id)
+            || !closure.is_subset(&selected)
+            || !closure
+                .into_iter()
+                .eq(activation.trust.iter().map(|(id, _)| *id))
         {
             return Err(invalid());
         }
@@ -841,33 +1219,62 @@ fn validate_snapshot<M>(snapshot: &Snapshot<M>, scope: &InstallScope) -> Result<
     let key = scope_key(scope)?;
     let mut ids = BTreeSet::new();
     for receipt in &snapshot.receipts {
-        if receipt.id.scope != key || receipt.id.generation.0 == 0 || receipt.id.generation > snapshot.id || !ids.insert(receipt.id) {
+        if receipt.id.scope != key
+            || receipt.id.generation.0 == 0
+            || receipt.id.generation > snapshot.id
+            || !ids.insert(receipt.id)
+        {
             return Err(invalid());
         }
-        let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
-        let node = lock.artifacts().iter().find(|node| node.identity() == &receipt.artifact).ok_or_else(invalid)?;
-        if !node.dependencies().iter().eq(receipt.dependencies.iter().map(|(module, _)| module)) {
-            return Err(invalid());
-        }
-        for (module, id) in &receipt.dependencies {
-            let dependency = snapshot.receipt(*id).ok_or_else(invalid)?;
-            let expected = lock.artifacts().iter().find(|node| &node.identity().module == module).ok_or_else(invalid)?;
-            if id >= &receipt.id || expected.identity() != &dependency.artifact {
+        let lock =
+            ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
+        for id in receipt_closure(snapshot, receipt.id).map_err(|_| invalid())? {
+            let descendant = snapshot.receipt(id).ok_or_else(invalid)?;
+            let node = lock
+                .artifacts()
+                .iter()
+                .find(|node| node.identity() == &descendant.artifact)
+                .ok_or_else(invalid)?;
+            if !node
+                .dependencies()
+                .iter()
+                .eq(descendant.dependencies.iter().map(|(module, _)| module))
+            {
                 return Err(invalid());
+            }
+            for (module, dependency) in &descendant.dependencies {
+                let target = snapshot.receipt(*dependency).ok_or_else(invalid)?;
+                if dependency >= &id || target.artifact.module != *module {
+                    return Err(invalid());
+                }
             }
         }
     }
     validate_active(snapshot, key)
 }
 
-fn route_owners<M>(snapshot: &Snapshot<M>, scope: &InstallScope) -> Result<BTreeSet<ContributionName>> {
+fn route_owners<M>(
+    snapshot: &Snapshot<M>,
+    scope: &InstallScope,
+) -> Result<BTreeSet<ContributionName>> {
     let mut result = BTreeSet::new();
     for activation in &snapshot.active {
         let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
-        let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
-        let node = lock.artifacts().iter().find(|node| node.identity() == &receipt.artifact).ok_or_else(invalid)?;
-        for entry in node.contributions().iter().filter(|item| item.key.kind == ContributionKind::Command) {
-            if !result.insert(entry.key.name.clone()) { return Err(activation_rejected()); }
+        let lock =
+            ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
+        let node = lock
+            .artifacts()
+            .iter()
+            .find(|node| node.identity() == &receipt.artifact)
+            .ok_or_else(invalid)?;
+        for entry in node
+            .contributions()
+            .iter()
+            .filter(|item| item.key.kind == ContributionKind::Command)
+        {
+            if !result.insert(entry.key.name.clone()) {
+                return Err(activation_rejected());
+            }
         }
     }
     Ok(result)

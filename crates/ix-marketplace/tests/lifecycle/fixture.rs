@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Inert synthetic manifests and operator authority for lifecycle integration tests.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{RwLock, RwLockReadGuard};
+
+use ix_marketplace::lifecycle::{
+    Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactOrigin,
+    ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, FailurePoint, Installer,
+    LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, Publication, TrustId,
+};
+use ix_marketplace::{
+    ArtifactDigest, ArtifactIdentity, CatalogRelease, CatalogSource, ContributionDeclaration,
+    ContributionName, InstallScope, ResolutionLock,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+pub(super) struct Fixture {
+    _temporary: TempDir,
+    pub(super) root: PathBuf,
+    pub(super) catalog: Catalog,
+    pub(super) trust: Trust,
+    pub(super) admission: FixtureAdmission,
+    pub(super) reservations: BTreeSet<ContributionName>,
+}
+
+impl Fixture {
+    pub(super) fn new() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let directory = temporary.path().join("catalog");
+        fs::create_dir(&directory).unwrap();
+        let index = directory.join("ix-index.json");
+        fs::write(
+            &index,
+            json!({"schema_version":1,"publisher":"fixture","entries":[]}).to_string(),
+        )
+        .unwrap();
+        let source = serde_json::from_value(json!({
+            "id":"fixture", "publisher":"fixture", "location":{"kind":"local","path":index},
+        }))
+        .unwrap();
+        let scope = InstallScope::user(&root).unwrap();
+        Self {
+            _temporary: temporary,
+            root,
+            catalog: Catalog {
+                index,
+                source,
+                scope,
+            },
+            trust: Trust::default(),
+            admission: FixtureAdmission,
+            reservations: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn installer(&self) -> Installer<'_, FixtureAdmission> {
+        self.catalog
+            .installer(&self.trust, &self.admission, &self.reservations)
+    }
+
+    pub(super) fn publish(&self, name: &str, version: &str, manifest: Manifest) -> Package {
+        self.publish_with(name, version, manifest, json!([]))
+    }
+
+    pub(super) fn publish_with(
+        &self,
+        name: &str,
+        version: &str,
+        manifest: Manifest,
+        dependencies: Value,
+    ) -> Package {
+        let location = format!("{name}-{version}.tar");
+        let path = self.catalog.index.with_file_name(&location);
+        let bytes = archive(&manifest, false);
+        fs::write(&path, &bytes).unwrap();
+        let digest = sha(&bytes);
+        let kind = manifest.contributions.first().unwrap().key.kind;
+        let entry = json!({
+            "name":name,"version":version,"contributions":[kind],
+            "release":{
+                "artifacts":[{"platform":"linux/x86_64","digest":digest,"location":location}],
+                "dependencies":dependencies,"contributions":manifest.contributions,
+            }
+        });
+        let mut index: Value =
+            serde_json::from_slice(&fs::read(&self.catalog.index).unwrap()).unwrap();
+        let entries = index.get_mut("entries").unwrap().as_array_mut().unwrap();
+        entries.retain(|item| {
+            item.get("name") != Some(&json!(name)) || item.get("version") != Some(&json!(version))
+        });
+        entries.push(entry);
+        fs::write(&self.catalog.index, index.to_string()).unwrap();
+        Package {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            digest,
+            path,
+            manifest,
+            index: self.catalog.index.clone(),
+        }
+    }
+
+    pub(super) fn lock(&self, packages: &[&Package]) -> ResolutionLock {
+        self.catalog.lock(packages)
+    }
+
+    pub(super) fn lock_with_edges(&self, packages: &[&Package], edges: &[&str]) -> ResolutionLock {
+        self.catalog.lock_with_edges(packages, edges)
+    }
+
+    pub(super) fn link_dir(&self, name: &str) -> PathBuf {
+        let dir = self._temporary.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&Manifest::command("linked")).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("payload.txt"), "approved fixture").unwrap();
+        dir
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Catalog {
+    index: PathBuf,
+    source: CatalogSource,
+    pub(super) scope: InstallScope,
+}
+
+impl Catalog {
+    pub(super) fn installer<'a>(
+        &'a self,
+        trust: &'a Trust,
+        admission: &'a FixtureAdmission,
+        reservations: &'a BTreeSet<ContributionName>,
+    ) -> Installer<'a, FixtureAdmission> {
+        Installer::new(
+            self.scope.clone(),
+            self,
+            trust,
+            Some(admission),
+            reservations,
+            ArtifactLimits::default(),
+        )
+        .unwrap()
+    }
+
+    pub(super) fn lock(&self, packages: &[&Package]) -> ResolutionLock {
+        self.lock_with_edges(packages, &[])
+    }
+
+    fn lock_with_edges(&self, packages: &[&Package], edges: &[&str]) -> ResolutionLock {
+        let root = &packages.first().unwrap().name;
+        let artifacts: Vec<_> = packages
+            .iter()
+            .map(|package| {
+                let dependencies: Vec<_> = if &package.name == root {
+                    edges
+                        .iter()
+                        .map(|name| json!({"publisher":"fixture","name":name}))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                json!({"artifact":{
+                "source":"fixture", "module":{"publisher":"fixture","name":package.name},
+                "version":package.version,"platform":"linux/x86_64","digest":package.digest,
+            }, "dependencies":dependencies,"contributions":package.manifest.contributions})
+            })
+            .collect();
+        let document = json!({"schema_version":1,"scope":self.scope,"platform":"linux/x86_64",
+            "roots":[{"publisher":"fixture","name":root}],"artifacts":artifacts});
+        ResolutionLock::decode(document.to_string().as_bytes(), &self.scope).unwrap()
+    }
+}
+
+impl ArtifactProvider for Catalog {
+    fn release(
+        &self,
+        request: ArtifactRequest<'_>,
+        access: ArtifactAccess,
+    ) -> Result<CatalogRelease, LifecycleError> {
+        LocalArtifacts::new(std::slice::from_ref(&self.source)).release(request, access)
+    }
+
+    fn open(
+        &self,
+        request: ArtifactRequest<'_>,
+        access: ArtifactAccess,
+    ) -> Result<Box<dyn Read>, LifecycleError> {
+        LocalArtifacts::new(std::slice::from_ref(&self.source)).open(request, access)
+    }
+}
+
+pub(super) struct Package {
+    name: String,
+    version: String,
+    digest: ArtifactDigest,
+    pub(super) path: PathBuf,
+    manifest: Manifest,
+    index: PathBuf,
+}
+
+impl Package {
+    pub(super) fn linked(digest: &ArtifactDigest) -> Self {
+        Self {
+            name: "linked".to_owned(),
+            version: "1.0.0".to_owned(),
+            digest: digest.clone(),
+            path: PathBuf::new(),
+            manifest: Manifest::command("linked"),
+            index: PathBuf::new(),
+        }
+    }
+
+    pub(super) fn with_symlink(&self) -> Self {
+        let bytes = archive(&self.manifest, true);
+        fs::write(&self.path, &bytes).unwrap();
+        let digest = sha(&bytes);
+        let mut index: Value = serde_json::from_slice(&fs::read(&self.index).unwrap()).unwrap();
+        for item in index.get_mut("entries").unwrap().as_array_mut().unwrap() {
+            if item.get("name") == Some(&json!(self.name))
+                && item.get("version") == Some(&json!(self.version))
+            {
+                item.pointer_mut("/release/artifacts/0/digest")
+                    .unwrap()
+                    .clone_from(&json!(digest));
+            }
+        }
+        fs::write(&self.index, index.to_string()).unwrap();
+        Self {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            digest,
+            path: self.path.clone(),
+            manifest: self.manifest.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Manifest {
+    contributions: Vec<ContributionDeclaration>,
+}
+
+impl Manifest {
+    pub(super) fn command(name: &str) -> Self {
+        serde_json::from_value(
+            json!({"contributions":[{"key":{"kind":"command","name":name},"members":[]}]}),
+        )
+        .unwrap()
+    }
+
+    pub(super) fn profile(owner: &str) -> Self {
+        serde_json::from_value(json!({"contributions":[{"key":{"kind":"profile","name":"development"},
+            "members":[{"module":{"publisher":"fixture","name":owner},"key":{"kind":"command","name":owner}}]}]})).unwrap()
+    }
+}
+
+pub(super) struct FixtureAdmission;
+
+impl Admission for FixtureAdmission {
+    type Manifest = Manifest;
+
+    fn admit(
+        &self,
+        _context: AdmissionContext<'_>,
+        _identity: &ArtifactIdentity,
+        seal: &Path,
+    ) -> Result<Admitted<Self::Manifest>, LifecycleError> {
+        let bytes = fs::read(seal.join("manifest.json")).unwrap();
+        let manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
+        Ok(Admitted {
+            contributions: manifest.contributions.clone(),
+            manifest,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Trust(RwLock<BTreeSet<PathBuf>>);
+
+impl Trust {
+    pub(super) fn revoke(&self, directory: &Path) {
+        self.0.write().unwrap().insert(directory.to_path_buf());
+    }
+}
+
+impl Authority for Trust {
+    fn read(&self) -> Result<Box<dyn AuthorityRead + '_>, LifecycleError> {
+        Ok(Box::new(TrustRead(self.0.read().unwrap())))
+    }
+}
+
+struct TrustRead<'a>(RwLockReadGuard<'a, BTreeSet<PathBuf>>);
+
+impl AuthorityRead for TrustRead<'_> {
+    fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId, LifecycleError> {
+        match request.origin {
+            ArtifactOrigin::Catalog => Ok(TrustId(1)),
+            ArtifactOrigin::Link { directory } if self.0.contains(directory) => Err(
+                LifecycleError::new(LifecycleCode::TrustDenied, "Synthetic trust was revoked."),
+            ),
+            ArtifactOrigin::Link { directory } => {
+                Ok(TrustId(if directory.ends_with("one") { 2 } else { 3 }))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub(super) struct Fault(pub(super) FailurePoint);
+
+impl LifecycleControl for Fault {
+    fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
+        if point == self.0 {
+            Err(io::Error::other("injected lifecycle I/O error"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn add(
+    installer: &Installer<'_, FixtureAdmission>,
+    lock: ResolutionLock,
+    activate: bool,
+    control: &dyn LifecycleControl,
+) -> Result<Publication, LifecycleError> {
+    let plan = installer.plan(lock, activate, None)?;
+    let approval = plan.authorize(|_| true)?;
+    installer.install(&plan, &approval, None, ArtifactAccess::Offline, control)
+}
+
+fn sha(bytes: &[u8]) -> ArtifactDigest {
+    ArtifactDigest::try_new(&format!("sha256:{}", hex::encode(Sha256::digest(bytes)))).unwrap()
+}
+
+fn archive(manifest: &Manifest, symlink: bool) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    let bytes = serde_json::to_vec(manifest).unwrap();
+    let mut header = tar::Header::new_ustar();
+    header.set_size(u64::try_from(bytes.len()).unwrap());
+    header.set_mode(0o400);
+    tar.append_data(&mut header, "manifest.json", bytes.as_slice())
+        .unwrap();
+    if symlink {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(0);
+        header.set_entry_type(tar::EntryType::Symlink);
+        tar.append_link(&mut header, "link", "../outside").unwrap();
+    }
+    tar.into_inner().unwrap()
+}

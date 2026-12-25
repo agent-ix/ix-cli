@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Scoped installer integration through local catalogs and real storage.
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)]
+
+#[path = "lifecycle/fixture.rs"]
+mod fixture;
+
+use std::cell::Cell;
+use std::fs;
+use std::io;
+use std::sync::Barrier;
+
+use ix_marketplace::InstallScope;
+use ix_marketplace::lifecycle::{
+    ArtifactAccess, CommitPhase, FailurePoint, LifecycleCode, LifecycleControl, Uninterrupted,
+};
+use ix_trace_rs::trace;
+use serde_json::json;
+
+use fixture::{Catalog, Fault, Fixture, Manifest, Package, add};
+
+#[test]
+#[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
+fn offline_local_install_verifies_raw_bytes_and_rejects_unsafe_packages() {
+    let fixture = Fixture::new();
+    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let installer = fixture.installer();
+    let lock = fixture.lock(&[&package]);
+    let plan = installer.plan(lock, true, None).unwrap();
+    let approval = plan.authorize(|_| true).unwrap();
+    fs::write(&package.path, b"substituted archive").unwrap();
+    assert_eq!(
+        installer
+            .install(
+                &plan,
+                &approval,
+                None,
+                ArtifactAccess::Offline,
+                &Uninterrupted
+            )
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ArtifactMismatch,
+    );
+    assert!(installer.list().unwrap().is_empty());
+
+    let unsafe_archive = package.with_symlink();
+    let lock = fixture.lock(&[&unsafe_archive]);
+    let plan = installer.plan(lock, true, None).unwrap();
+    assert_eq!(
+        installer
+            .install(
+                &plan,
+                &plan.authorize(|_| true).unwrap(),
+                None,
+                ArtifactAccess::Offline,
+                &Uninterrupted
+            )
+            .unwrap_err()
+            .code(),
+        LifecycleCode::UnsafeArtifact,
+    );
+    assert!(installer.list().unwrap().is_empty());
+
+    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let result = add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap();
+    assert_eq!(result.phase, CommitPhase::Active);
+    let rows = installer.list().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows.first().unwrap().receipt,
+        *result.receipts.first().unwrap()
+    );
+}
+
+#[test]
+#[trace(
+    "FR-062-AC-1",
+    "FR-062-AC-4",
+    "FR-062-AC-6",
+    "FR-064-AC-1",
+    "FR-119-AC-1"
+)]
+fn exact_approval_upgrade_rollback_and_removal() {
+    let fixture = Fixture::new();
+    let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+    let installer = fixture.installer();
+    let v1 = installer.plan(fixture.lock(&[&first]), true, None).unwrap();
+    let v2 = installer
+        .plan(fixture.lock(&[&second]), true, None)
+        .unwrap();
+    let first_approval = v1.authorize(|_| true).unwrap();
+    assert_eq!(
+        installer
+            .install(
+                &v2,
+                &first_approval,
+                None,
+                ArtifactAccess::Offline,
+                &Uninterrupted
+            )
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ApprovalRequired,
+    );
+    assert_eq!(installer.list().unwrap().len(), 0);
+    let initial = installer
+        .install(
+            &v1,
+            &first_approval,
+            None,
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )
+        .unwrap();
+    let bound = installer.bindings().unwrap().into_iter().next().unwrap();
+    let upgraded = add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    assert_eq!(installer.list().unwrap().len(), 2);
+    assert_eq!(
+        installer.authorize(&bound).err().unwrap().code(),
+        LifecycleCode::ActivationStale
+    );
+    let retry = add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    assert_eq!(retry.phase, CommitPhase::Unchanged);
+    assert_eq!(retry.generation, upgraded.generation);
+    let backed = installer
+        .rollback(
+            &installer.scope_plan().unwrap(),
+            &initial.receipts,
+            |_, _| true,
+            &Uninterrupted,
+        )
+        .unwrap();
+    assert_eq!(backed.phase, CommitPhase::Active);
+    assert_ne!(
+        installer
+            .bindings()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .activation,
+        bound.activation
+    );
+    let removed = installer
+        .uninstall(
+            &installer.scope_plan().unwrap(),
+            &upgraded.receipts,
+            |_, _| true,
+            &Uninterrupted,
+        )
+        .unwrap();
+    let absent = installer
+        .uninstall(
+            &installer.scope_plan().unwrap(),
+            &upgraded.receipts,
+            |_, _| true,
+            &Uninterrupted,
+        )
+        .unwrap();
+    assert_eq!(absent.phase, CommitPhase::Unchanged);
+    assert_eq!(removed.generation, absent.generation);
+}
+
+#[test]
+#[trace(
+    "FR-063-AC-1",
+    "FR-063-AC-2",
+    "FR-063-AC-3",
+    "FR-063-AC-8",
+    "FR-063-AC-9"
+)]
+fn interrupted_publication_and_retirement_have_distinct_reopen_outcomes() {
+    for (fault, error, pending) in [
+        (
+            FailurePoint::Prepared,
+            LifecycleCode::StorageUnavailable,
+            false,
+        ),
+        (
+            FailurePoint::Installed,
+            LifecycleCode::StorageUnavailable,
+            false,
+        ),
+        (
+            FailurePoint::ReferenceSync,
+            LifecycleCode::PublicationUncertain,
+            true,
+        ),
+        (
+            FailurePoint::RetireRemove,
+            LifecycleCode::RetirementUnconfirmed,
+            true,
+        ),
+        (
+            FailurePoint::RetireSync,
+            LifecycleCode::RetirementUnconfirmed,
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+        let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+        let installer = fixture.installer();
+        add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+        let original = installer.bindings().unwrap().into_iter().next().unwrap();
+        let outcome = add(&installer, fixture.lock(&[&second]), true, &Fault(fault)).unwrap_err();
+        assert_eq!(outcome.code(), error);
+        let reopened = fixture.installer();
+        if pending {
+            assert_eq!(
+                reopened.list().unwrap_err().code(),
+                LifecycleCode::PublicationUncertain
+            );
+            assert_eq!(
+                reopened
+                    .repair(&Fault(FailurePoint::ReferenceSync))
+                    .unwrap_err()
+                    .code(),
+                LifecycleCode::PublicationUncertain
+            );
+        } else if fault == FailurePoint::Prepared {
+            assert_eq!(reopened.list().unwrap().len(), 1);
+        } else {
+            assert_eq!(reopened.list().unwrap().len(), 2);
+            assert_eq!(outcome.committed().unwrap().phase, CommitPhase::Installed);
+        }
+        reopened.repair(&Uninterrupted).unwrap();
+        assert_eq!(
+            reopened.bindings().unwrap().into_iter().next().unwrap(),
+            original
+        );
+        let repaired = reopened.repair(&Uninterrupted).unwrap();
+        assert_eq!(
+            repaired.generation,
+            reopened.scope_plan().unwrap().generation()
+        );
+        assert_eq!(
+            reopened.list().unwrap().len(),
+            if fault == FailurePoint::Prepared {
+                1
+            } else {
+                2
+            }
+        );
+    }
+}
+
+#[test]
+#[trace("FR-062-AC-3", "FR-063-AC-4")]
+fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundaries() {
+    let fixture = Fixture::new();
+    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let barrier = Barrier::new(2);
+    let codes = std::thread::scope(|threads| {
+        let run = || {
+            let installer = fixture.installer();
+            let plan = installer
+                .plan(fixture.lock(&[&package]), true, None)
+                .unwrap();
+            barrier.wait();
+            installer
+                .install(
+                    &plan,
+                    &plan.authorize(|_| true).unwrap(),
+                    None,
+                    ArtifactAccess::Offline,
+                    &Uninterrupted,
+                )
+                .map(|_| ())
+                .map_err(|error| error.code())
+        };
+        let left = threads.spawn(run);
+        let right = threads.spawn(run);
+        [left.join().unwrap(), right.join().unwrap()]
+    });
+    assert!(codes.contains(&Ok(())));
+    assert!(codes.contains(&Err(LifecycleCode::ScopeChanged)));
+
+    struct Cancel {
+        when: FailurePoint,
+        cancelled: Cell<bool>,
+    }
+    impl LifecycleControl for Cancel {
+        fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
+            if point == self.when {
+                self.cancelled.set(true);
+            }
+            Ok(())
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled.get()
+        }
+    }
+
+    let next = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+    let installer = fixture.installer();
+    let first = installer.bindings().unwrap().into_iter().next().unwrap();
+    let control = Cancel {
+        when: FailurePoint::Installed,
+        cancelled: Cell::new(false),
+    };
+    assert_eq!(
+        add(&installer, fixture.lock(&[&next]), true, &control)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::OperationCancelled
+    );
+    assert_eq!(
+        installer.bindings().unwrap().into_iter().next().unwrap(),
+        first
+    );
+    let control = Cancel {
+        when: FailurePoint::Activated,
+        cancelled: Cell::new(false),
+    };
+    let activated = add(&installer, fixture.lock(&[&next]), true, &control).unwrap();
+    assert_eq!(activated.phase, CommitPhase::Active);
+    let retry = add(&installer, fixture.lock(&[&next]), true, &Uninterrupted).unwrap();
+    assert_eq!(retry.generation, activated.generation);
+}
+
+#[test]
+#[trace("FR-117-AC-4", "FR-117-AC-6", "FR-062-AC-9")]
+fn release_constraints_include_ordinary_edges_and_member_only_edges() {
+    let fixture = Fixture::new();
+    let child = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let required = fixture.publish_with(
+        "required",
+        "1.0.0",
+        Manifest::command("required"),
+        json!([
+            {"module": {"publisher":"fixture","name":"tool"}, "version":">=1.0.0"}
+        ]),
+    );
+    let installer = fixture.installer();
+    let missing = fixture.lock(&[&required]);
+    assert_eq!(
+        add(&installer, missing, true, &Uninterrupted)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ResolutionConflict
+    );
+    let child_selection = fixture.publish("tool", "0.9.0", Manifest::command("tool"));
+    let incompatible = fixture.lock_with_edges(&[&required, &child_selection], &["tool"]);
+    assert_eq!(
+        add(&installer, incompatible, true, &Uninterrupted)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ResolutionConflict
+    );
+    assert!(installer.list().unwrap().is_empty());
+
+    let profile = fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
+    let selection = fixture.lock_with_edges(&[&profile, &child], &["tool"]);
+    add(&installer, selection, true, &Uninterrupted).unwrap();
+    let rows = installer.list().unwrap();
+    let id = rows
+        .iter()
+        .find(|row| row.artifact.module.name.as_str() == "tool")
+        .unwrap()
+        .receipt;
+    assert_eq!(
+        installer
+            .uninstall(
+                &installer.scope_plan().unwrap(),
+                &[id],
+                |_, _| true,
+                &Uninterrupted
+            )
+            .unwrap_err()
+            .code(),
+        LifecycleCode::DependencyInUse
+    );
+}
+
+#[test]
+#[trace("FR-118-AC-1", "FR-118-AC-2", "FR-118-AC-4", "FR-064-AC-4")]
+fn local_links_capture_bytes_and_track_provenance_independently() {
+    let fixture = Fixture::new();
+    let installer = fixture.installer();
+    let one = fixture.link_dir("one");
+    let two = fixture.link_dir("two");
+    let first = installer.capture_link(&one, &Uninterrupted).unwrap();
+    let second = installer.capture_link(&two, &Uninterrupted).unwrap();
+    assert_eq!(first.digest(), second.digest());
+    let package = Package::linked(first.digest());
+    let lock = fixture.lock(&[&package]);
+    let first_plan = installer.plan(lock.clone(), true, Some(&first)).unwrap();
+    fs::write(one.join("payload.txt"), "substitution").unwrap();
+    let first = installer
+        .install(
+            &first_plan,
+            &first_plan.authorize(|_| true).unwrap(),
+            Some(first),
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )
+        .unwrap();
+    let binding = installer.bindings().unwrap().into_iter().next().unwrap();
+    let (contents, _pin) = installer
+        .authorize(&binding)
+        .unwrap()
+        .start(|pin| Ok(fs::read_to_string(pin.content().join("payload.txt")).unwrap()))
+        .unwrap();
+    assert_eq!(contents, "approved fixture");
+    let second_plan = installer.plan(lock, true, Some(&second)).unwrap();
+    let second = installer
+        .install(
+            &second_plan,
+            &second_plan.authorize(|_| true).unwrap(),
+            Some(second),
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )
+        .unwrap();
+    assert_ne!(first.receipts, second.receipts);
+    fixture.trust.revoke(&one);
+    assert_eq!(
+        installer
+            .rollback(
+                &installer.scope_plan().unwrap(),
+                &first.receipts,
+                |_, _| true,
+                &Uninterrupted
+            )
+            .unwrap_err()
+            .code(),
+        LifecycleCode::TrustDenied
+    );
+    assert_eq!(
+        installer
+            .bindings()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .receipt,
+        *second.receipts.first().unwrap()
+    );
+}
+
+#[test]
+#[trace("FR-062-AC-8", "FR-060-AC-2")]
+fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
+    let fixture = Fixture::new();
+    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let project_dir = fixture.root.join("project");
+    fs::create_dir(&project_dir).unwrap();
+    let project = InstallScope::project(&fixture.root, &project_dir).unwrap();
+    let scoped_fixture = Catalog {
+        scope: project,
+        ..fixture.catalog.clone()
+    };
+    let installer =
+        scoped_fixture.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
+    let project_receipt = add(
+        &installer,
+        scoped_fixture.lock(&[&package]),
+        true,
+        &Uninterrupted,
+    )
+    .unwrap();
+    let user = fixture.installer();
+    assert_eq!(
+        add(&user, fixture.lock(&[&package]), true, &Uninterrupted)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ActivationRejected
+    );
+    assert!(user.bindings().unwrap().is_empty());
+    assert_eq!(
+        installer
+            .bindings()
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .receipt,
+        *project_receipt.receipts.first().unwrap()
+    );
+}
+
+#[test]
+#[trace("FR-063-AC-6", "FR-063-AC-7", "FR-064-AC-2")]
+fn reclamation_preserves_staging_and_live_objects() {
+    let fixture = Fixture::new();
+    let installer = fixture.installer();
+    let directory = fixture.link_dir("one");
+    let link = installer.capture_link(&directory, &Uninterrupted).unwrap();
+    let staged = link.captured_content();
+    fixture.installer().reclaim().unwrap();
+    assert!(staged.join("payload.txt").is_file());
+
+    let package = Package::linked(link.digest());
+    let plan = installer
+        .plan(fixture.lock(&[&package]), true, Some(&link))
+        .unwrap();
+    let result = installer
+        .install(
+            &plan,
+            &plan.authorize(|_| true).unwrap(),
+            Some(link),
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )
+        .unwrap();
+    let binding = installer.bindings().unwrap().into_iter().next().unwrap();
+    let (pinned, pin) = installer
+        .authorize(&binding)
+        .unwrap()
+        .start(|artifact| Ok(artifact.content().to_owned()))
+        .unwrap();
+    installer
+        .uninstall(
+            &installer.scope_plan().unwrap(),
+            &result.receipts,
+            |_, _| true,
+            &Uninterrupted,
+        )
+        .unwrap();
+    fixture.installer().reclaim().unwrap();
+    assert!(pinned.join("payload.txt").is_file());
+    drop(pin);
+    fixture.installer().reclaim().unwrap();
+    assert!(!pinned.exists());
+}

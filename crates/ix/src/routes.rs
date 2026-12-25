@@ -45,20 +45,27 @@ pub(crate) fn command() -> Command {
     root.subcommands([
         config(),
         elements(),
-        lifecycle_mutation("install", "Install a marketplace module")
-            .args([positional("module", "MODULE").required_unless_present("lock"),
-                option("lock").value_parser(value_parser!(PathBuf)).conflicts_with("module"),
-                flag("offline"), flag("inactive")]),
-        lifecycle_mutation("link", "Install a captured local module")
-            .args([required("directory", "DIRECTORY").value_parser(value_parser!(PathBuf)),
-                option("dependency-lock").value_parser(value_parser!(PathBuf)), flag("inactive")]),
+        lifecycle_mutation("install", "Install a marketplace module").args([
+            positional("module", "MODULE").required_unless_present("lock"),
+            option("lock")
+                .value_parser(value_parser!(PathBuf))
+                .conflicts_with("module"),
+            flag("offline"),
+            flag("inactive"),
+        ]),
+        lifecycle_mutation("link", "Install a captured local module").args([
+            required("directory", "DIRECTORY").value_parser(value_parser!(PathBuf)),
+            option("dependency-lock").value_parser(value_parser!(PathBuf)),
+            flag("inactive"),
+        ]),
         local,
         marketplace(),
         marketplace_search(),
         leaf("modules", "List installed modules")
             .args([flag("project").global(true), flag("json").global(true)])
             .subcommand(leaf("repair", "Recover the selected module scope")),
-        lifecycle_mutation("rollback", "Activate selected retained module receipts").arg(receipt_ids()),
+        lifecycle_mutation("rollback", "Activate selected retained module receipts")
+            .arg(receipt_ids()),
         secrets(),
         tunnel(),
         lifecycle_mutation("uninstall", "Remove selected module receipts").arg(receipt_ids()),

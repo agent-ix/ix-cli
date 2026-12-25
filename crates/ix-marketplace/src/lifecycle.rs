@@ -9,7 +9,9 @@ mod model;
 mod store;
 
 pub use artifact::{ArtifactLimits, LocalArtifacts};
-pub use engine::{ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, ReceiptLease, ScopePlan};
+pub use engine::{
+    ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, ReceiptLease, ScopePlan,
+};
 pub use model::{
     ActivationId, Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,

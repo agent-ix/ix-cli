@@ -97,7 +97,11 @@ impl LifecycleError {
     /// Constructs a diagnostic using a static, credential-free message.
     #[must_use]
     pub const fn new(code: LifecycleCode, message: &'static str) -> Self {
-        Self { code, message, committed: None }
+        Self {
+            code,
+            message,
+            committed: None,
+        }
     }
 
     /// Returns the stable lifecycle condition.
@@ -123,11 +127,17 @@ impl LifecycleError {
 pub(super) type Result<T> = std::result::Result<T, LifecycleError>;
 
 pub(super) fn invalid() -> LifecycleError {
-    LifecycleError::new(LifecycleCode::StateInvalid, "Module lifecycle state is invalid.")
+    LifecycleError::new(
+        LifecycleCode::StateInvalid,
+        "Module lifecycle state is invalid.",
+    )
 }
 
 pub(super) fn storage() -> LifecycleError {
-    LifecycleError::new(LifecycleCode::StorageUnavailable, "Module lifecycle storage is unavailable.")
+    LifecycleError::new(
+        LifecycleCode::StorageUnavailable,
+        "Module lifecycle storage is unavailable.",
+    )
 }
 
 /// A scope-local, never-reused generation serial.
@@ -169,7 +179,8 @@ impl std::str::FromStr for ReceiptId {
     type Err = LifecycleError;
 
     fn from_str(value: &str) -> Result<Self> {
-        let malformed = || LifecycleError::new(LifecycleCode::ReceiptMissing, "Receipt ID is malformed.");
+        let malformed =
+            || LifecycleError::new(LifecycleCode::ReceiptMissing, "Receipt ID is malformed.");
         let (scope, serial) = value.split_once('-').ok_or_else(malformed)?;
         let (generation, index) = serial.split_once('-').ok_or_else(malformed)?;
         let mut key = [0_u8; 32];
@@ -230,7 +241,11 @@ pub trait ArtifactProvider {
     ///
     /// # Errors
     /// Returns a typed source or metadata failure.
-    fn release(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<CatalogRelease>;
+    fn release(
+        &self,
+        request: ArtifactRequest<'_>,
+        access: ArtifactAccess,
+    ) -> Result<CatalogRelease>;
 
     /// Open the exact raw tar package as an inert byte stream.
     ///
@@ -261,7 +276,10 @@ pub trait AuthorityRead {
     /// # Errors
     /// Denies a missing, stale or mismatched grant.
     fn broker(&self, _binding: &ContributionBinding, _grant: &str, _operation: &str) -> Result<()> {
-        Err(LifecycleError::new(LifecycleCode::CapabilityDenied, "The operation has no matching grant."))
+        Err(LifecycleError::new(
+            LifecycleCode::CapabilityDenied,
+            "The operation has no matching grant.",
+        ))
     }
 }
 
@@ -375,13 +393,17 @@ pub enum FailurePoint {
 /// Injectable cancellation and I/O boundary for lifecycle operations.
 pub trait LifecycleControl {
     /// Returns whether the caller requested cancellation.
-    fn cancelled(&self) -> bool { false }
+    fn cancelled(&self) -> bool {
+        false
+    }
 
     /// Observes a boundary and optionally injects an I/O failure.
     ///
     /// # Errors
     /// Returns a synthetic error in a fault-injection caller.
-    fn checkpoint(&self, _point: FailurePoint) -> io::Result<()> { Ok(()) }
+    fn checkpoint(&self, _point: FailurePoint) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Normal operation without cancellation or failure injection.

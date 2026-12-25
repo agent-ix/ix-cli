@@ -182,10 +182,14 @@ impl TryFrom<String> for PackageLocation {
 
     #[implements("FR-116-AC-1")]
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.len() > 1_024 || !value.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        }) {
+        if value.len() > 1_024
+            || !value.split('/').all(|part| {
+                !matches!(part, "" | "." | "..")
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            })
+        {
             return Err(index_invalid("invalid source-relative artifact locator"));
         }
         Ok(Self(value))
