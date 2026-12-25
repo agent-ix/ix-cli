@@ -11,6 +11,7 @@ mod dispatch;
 mod help;
 mod marketplace;
 mod routes;
+mod secrets;
 mod terminal;
 
 use std::ffi::OsString;

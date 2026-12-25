@@ -62,6 +62,8 @@ impl Providers for BaseDistribution {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["secrets", action] => crate::secrets::run(action, args, output),
+            ["secrets", "age", "import"] => crate::secrets::import(args, output),
             path => {
                 let selected = marketplace::Route::from_path(path)
                     .ok_or_else(|| HostError::BuiltinUnavailable(path.join(" ")))?;

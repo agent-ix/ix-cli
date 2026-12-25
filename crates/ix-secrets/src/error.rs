@@ -49,10 +49,16 @@ error_codes! {
     EnvironmentInvalid => ("secret_environment_invalid", "Invalid credential environment setting"),
     /// A declared environment override prevents a stored set.
     EnvironmentOverride => ("secret_environment_override", "Clear the declared environment override before storing a value"),
+    /// Stored deletion left an effective environment override.
+    EnvironmentRetained => ("secret_environment_retained", "The declared environment still supplies this credential (which=env)"),
     /// A set supplies an empty value.
     EmptyValue => ("secret_empty_value", "Enter a nonempty credential value"),
+    /// The terminal could not complete protected input.
+    PromptFailed => ("secret_prompt_failed", "Could not read protected terminal input"),
+    /// A catalog reference has no unique authorized binding in the selected registry.
+    CatalogBindingDenied => ("secret_catalog_binding_denied", "Select a credential reference bound to exactly one registered private catalog"),
     /// A credential operation was cancelled before accessing storage.
-    Interrupted => ("secret_interrupted", "The credential operation was interrupted before storage"),
+    Interrupted => ("secret_interrupted", "Credential input was cancelled or unavailable. Use terminal stdin and stderr for protected input"),
     /// The isolated age selector is invalid or absent where required.
     AgeSelectionInvalid => ("secret_age_selection_invalid", "Select isolated age with IX_AGE_STORE=isolated"),
     /// A shared age store can be read during coexistence.

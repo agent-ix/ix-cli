@@ -218,10 +218,18 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
     /// Returns a validation, environment-override or backend refusal.
     #[implements("FR-082-AC-2")]
     pub fn preflight_set(&self, declaration: &Declaration) -> Result<(), SecretsError> {
-        if self.environment_value(declaration)?.is_some() {
+        if self.environment_overrides(declaration)? {
             return Err(SecretsErrorCode::EnvironmentOverride.into());
         }
         self.preflight_write(declaration)
+    }
+
+    /// Checks whether a declared environment binding currently provides a value.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid encoding in the bound variable.
+    pub fn environment_overrides(&self, declaration: &Declaration) -> Result<bool, SecretsError> {
+        Ok(self.environment_value(declaration)?.is_some())
     }
 
     /// Checks storage write authority without requiring a value or changing storage.

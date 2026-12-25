@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+#![allow(clippy::expect_used)]
+
+use std::ffi::OsString;
+use std::fs::Permissions;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ix_marketplace::{CatalogFetcher, CatalogSourceId, HttpsEndpoint, NativeFetcher, PublisherId};
+use ix_secrets::{AgeStores, BackendMode, SecretValue, Session, SystemKeyring};
+use ix_trace_rs::trace;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+use super::*;
+
+const INDEX: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/alpha.json");
+const TLS_CA: &[u8] = include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-ca.der");
+const TLS_CERT: &[u8] =
+    include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-server.der");
+const TLS_KEY: &[u8] =
+    include_bytes!("../../../ix-marketplace/tests/fixtures/loopback-test-key.der");
+const LIMIT: Duration = Duration::from_secs(5);
+const TOKEN: &str = "Bearer synthetic-catalog-fixture";
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    roots: ConfigRoots,
+    listener: TcpListener,
+}
+
+impl Fixture {
+    fn new() -> io::Result<Self> {
+        let temp = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let roots = ConfigRoots::resolve(&root, Some(root.as_os_str()), true, &no_env)
+            .expect("explicit bounded root");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            _temp: temp,
+            roots,
+            listener,
+        })
+    }
+
+    fn endpoint(&self, route: &str) -> HttpsEndpoint {
+        HttpsEndpoint::try_new(&format!(
+            "https://{}{route}",
+            self.listener.local_addr().expect("fixture address")
+        ))
+        .expect("fixture endpoint")
+    }
+
+    fn assert_no_request(&self) {
+        assert_eq!(
+            self.listener.accept().expect_err("no request").kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    fn exchange<T>(
+        &self,
+        response: &str,
+        body: &[u8],
+        fetch: impl FnOnce() -> T,
+    ) -> io::Result<(T, String)> {
+        thread::scope(|scope| {
+            let server = scope.spawn(|| serve(&self.listener, response, body));
+            Ok((fetch(), server.join().expect("fixture server")?))
+        })
+    }
+}
+
+fn no_env(_: &str) -> Option<OsString> {
+    None
+}
+
+fn private(
+    id: &str,
+    publisher: &str,
+    endpoint: HttpsEndpoint,
+    reference: CatalogCredentialRef,
+) -> CatalogSource {
+    CatalogSource::new(
+        CatalogSourceId::try_new(id).expect("synthetic source ID"),
+        PublisherId::try_new(publisher).expect("synthetic publisher"),
+        SourceLocation::Private {
+            endpoint,
+            credential: Some(reference),
+        },
+    )
+}
+
+#[test]
+#[trace("FR-083-AC-5")]
+fn denied_registrations_leave_the_host_session_uninitialized() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let reference = CatalogCredentialRef::try_new("fixture/token").expect("fixture reference");
+    let other_reference =
+        CatalogCredentialRef::try_new("fixture/other").expect("different reference");
+    let endpoint = fixture.endpoint("/index");
+    let source = private("fixture", "alpha", endpoint.clone(), reference.clone());
+    let lookup = CatalogCredentials::new(&fixture.roots);
+    let refused = |candidate: &CatalogSource, reference: &CatalogCredentialRef| {
+        let error = lookup
+            .authorization(candidate, reference)
+            .err()
+            .expect("registration refusal");
+        assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
+        assert!(!error.to_string().contains(endpoint.as_str()));
+        assert!(
+            lookup.session.get().is_none(),
+            "refusal precedes session initialization"
+        );
+    };
+    refused(&source, &reference);
+    registry(fixture.roots.user())
+        .add(source.clone())
+        .expect("register fixture");
+    refused(&source, &other_reference);
+    for candidate in [
+        private("other", "alpha", endpoint.clone(), reference.clone()),
+        private("fixture", "other", endpoint.clone(), reference.clone()),
+        private(
+            "fixture",
+            "alpha",
+            fixture.endpoint("/other"),
+            reference.clone(),
+        ),
+        private("fixture", "alpha", endpoint.clone(), other_reference),
+    ] {
+        refused(&candidate, &reference);
+    }
+    let other_root = Fixture::new()?;
+    let other_lookup = CatalogCredentials::new(&other_root.roots);
+    assert!(other_lookup.authorization(&source, &reference).is_err());
+    assert!(other_lookup.session.get().is_none());
+    fixture.assert_no_request();
+    Ok(())
+}
+
+#[test]
+fn stored_authorization_stays_on_the_registered_tls_request() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let reference = CatalogCredentialRef::try_new("fixture/token").expect("fixture reference");
+    let endpoint = fixture.endpoint("/index");
+    let source = private("fixture", "alpha", endpoint.clone(), reference.clone());
+    let registrations = registry(fixture.roots.user());
+    registrations.add(source.clone()).expect("register fixture");
+    let (declaration, root) =
+        management_declaration(&fixture.roots, &reference).expect("admit management");
+    let session = Session::new(
+        BackendMode::AgeFile,
+        SystemKeyring,
+        AgeStores::new(root.clone(), Some("isolated".into())),
+        no_env as fn(&str) -> Option<OsString>,
+    );
+    session
+        .set(&declaration, &SecretValue::new(TOKEN.to_owned()), &|| false)
+        .expect("store synthetic authorization");
+    let lookup = CatalogCredentials::new(&fixture.roots);
+    assert!(lookup.session.set(Ok((root, session))).is_ok());
+    let native = NativeFetcher::with_root_certificate(TLS_CA).with_credentials(&lookup);
+    let (result, request) = fixture.exchange("200 OK\r\n", INDEX, || native.fetch(&source))?;
+    assert_eq!(result.expect("approved private read"), INDEX);
+    assert_authentication(&request);
+
+    let location = fixture.endpoint("/other");
+    let redirect = format!("302 Found\r\nLocation: {}\r\n", location.as_str());
+    let (result, request) = fixture.exchange(&redirect, b"", || native.fetch(&source))?;
+    assert_eq!(
+        result.expect_err("no redirect").code(),
+        CatalogErrorCode::FetchFailed
+    );
+    assert_authentication(&request);
+    fixture.assert_no_request();
+
+    registrations
+        .remove(source.id())
+        .expect("unregister fixture");
+    assert_eq!(
+        native
+            .fetch(&source)
+            .expect_err("unregistered credential")
+            .code(),
+        CatalogErrorCode::CredentialUnavailable
+    );
+    fixture.assert_no_request();
+    Ok(())
+}
+
+fn assert_authentication(request: &str) {
+    assert!(request.starts_with("GET /index HTTP/1.1\r\n"));
+    let headers = request.lines().filter_map(|line| line.split_once(':'));
+    let authorization: Vec<_> = headers
+        .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+        .collect();
+    assert_eq!(authorization.len(), 1);
+    assert_eq!(
+        authorization.first().map(|(_, value)| value.trim()),
+        Some(TOKEN)
+    );
+}
+
+fn serve(listener: &TcpListener, response: &str, body: &[u8]) -> io::Result<String> {
+    let deadline = Instant::now() + LIMIT;
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::park_timeout(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    socket.set_read_timeout(Some(LIMIT))?;
+    socket.set_write_timeout(Some(LIMIT))?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(io::Error::other)?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(TLS_CERT)],
+        PrivatePkcs8KeyDer::from(TLS_KEY).into(),
+    )
+    .map_err(io::Error::other)?;
+    let connection = ServerConnection::new(Arc::new(config)).map_err(io::Error::other)?;
+    let mut tls = StreamOwned::new(connection, socket);
+    let mut request = Vec::with_capacity(1024);
+    while !request.ends_with(b"\r\n\r\n") {
+        if request.len() == 24 * 1024 {
+            return Err(io::Error::other("fixture request exceeds bound"));
+        }
+        let mut next = [0];
+        tls.read_exact(&mut next)?;
+        request.extend(next);
+    }
+    write!(
+        tls,
+        "HTTP/1.1 {response}Connection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    tls.write_all(body)?;
+    tls.flush()?;
+    String::from_utf8(request).map_err(io::Error::other)
+}

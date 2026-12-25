@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ix_trace_rs::implements;
 use ureq::http::HeaderValue;
-use ureq::tls::TlsConfig;
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 use crate::index::index_too_large;
 use crate::storage::{open_regular, read_bounded};
@@ -19,6 +19,7 @@ use crate::{
 };
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_AUTHORIZATION_BYTES: usize = 16 * 1024;
 
 /// Reads only the index at a registered location. Offline search never calls this port.
 pub trait CatalogFetcher {
@@ -38,6 +39,9 @@ impl CatalogAuthorization {
     /// # Errors
     /// Returns `catalog_credential_unavailable` if the supplied value is an invalid header.
     pub fn try_new(value: &str) -> Result<Self, CatalogError> {
+        if value.len() > MAX_AUTHORIZATION_BYTES || value.trim().is_empty() {
+            return Err(credential_unavailable());
+        }
         let mut header = HeaderValue::from_str(value).map_err(|_| credential_unavailable())?;
         header.set_sensitive(true);
         Ok(Self(header))
@@ -70,6 +74,14 @@ impl<'a> NativeFetcher<'a> {
         Self::with_tls_config(TlsConfig::default())
     }
 
+    /// Creates a reader with one explicit DER trust anchor for an admitted caller.
+    /// Hostname verification, HTTPS-only requests and redirect refusal still apply.
+    #[must_use]
+    pub fn with_root_certificate(certificate: &[u8]) -> Self {
+        let roots = RootCerts::new_with_certs(&[Certificate::from_der(certificate).to_owned()]);
+        Self::with_tls_config(TlsConfig::builder().root_certs(roots).build())
+    }
+
     fn with_tls_config(tls: TlsConfig) -> Self {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
@@ -87,9 +99,14 @@ impl<'a> NativeFetcher<'a> {
 
     /// Installs the host-provided private catalog credential lookup port.
     #[must_use]
-    pub fn with_credentials(mut self, credentials: &'a dyn CatalogCredentialLookup) -> Self {
-        self.credentials = Some(credentials);
-        self
+    pub fn with_credentials<'credentials>(
+        self,
+        credentials: &'credentials dyn CatalogCredentialLookup,
+    ) -> NativeFetcher<'credentials> {
+        NativeFetcher {
+            https: self.https,
+            credentials: Some(credentials),
+        }
     }
 
     #[implements("FR-072-AC-5")]
@@ -97,13 +114,10 @@ impl<'a> NativeFetcher<'a> {
         &self,
         source: &CatalogSource,
     ) -> Result<Option<CatalogAuthorization>, CatalogError> {
-        let SourceLocation::Private {
-            credential: Some(reference),
-            ..
-        } = source.location()
-        else {
+        let SourceLocation::Private { credential, .. } = source.location() else {
             return Ok(None);
         };
+        let reference = credential.as_ref().ok_or_else(credential_unavailable)?;
         let lookup = self.credentials.ok_or_else(credential_unavailable)?;
         lookup.authorization(source, reference).map(Some)
     }
@@ -198,17 +212,15 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ix_trace_rs::trace;
-    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-    use rustls::{ServerConfig, ServerConnection, StreamOwned};
-    use ureq::tls::{Certificate, RootCerts, TlsConfig};
-
-    use super::{MAX_INDEX_BYTES, NativeFetcher};
+    use super::{MAX_AUTHORIZATION_BYTES, MAX_INDEX_BYTES, NativeFetcher};
     use crate::{
         CatalogAuthorization, CatalogCredentialLookup, CatalogCredentialRef, CatalogError,
         CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource, CatalogSourceId,
         HttpsEndpoint, PublisherId, SourceLocation,
     };
+    use ix_trace_rs::trace;
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
     const INDEX: &[u8] = include_bytes!("../tests/fixtures/alpha.json");
     const TLS_CA: &[u8] = include_bytes!("../tests/fixtures/loopback-ca.der");
@@ -306,8 +318,21 @@ mod tests {
     }
 
     fn native<'a>() -> NativeFetcher<'a> {
-        let roots = RootCerts::new_with_certs(&[Certificate::from_der(TLS_CA)]);
-        NativeFetcher::with_tls_config(TlsConfig::builder().root_certs(roots).build())
+        NativeFetcher::with_root_certificate(TLS_CA)
+    }
+
+    #[test]
+    fn authorization_header_is_bounded_and_rejects_control_characters() {
+        assert!(CatalogAuthorization::try_new(&"a".repeat(MAX_AUTHORIZATION_BYTES)).is_ok());
+        for value in [
+            " ".to_owned(),
+            "a\r\nb".to_owned(),
+            "a".repeat(MAX_AUTHORIZATION_BYTES + 1),
+        ] {
+            let error = CatalogAuthorization::try_new(&value).err().unwrap();
+            assert_eq!(error.code(), CatalogErrorCode::CredentialUnavailable);
+            assert!(!error.to_string().contains(&value) || value.trim().is_empty());
+        }
     }
 
     fn loopback() -> TcpListener {
