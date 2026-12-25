@@ -133,6 +133,20 @@ impl InstalledModules {
         }
     }
 
+    /// Returns whether an active command module of `scope` declares the secret.
+    #[must_use]
+    #[implements("FR-182-AC-4")]
+    pub fn declares_secret(&self, scope: &InstallScope, namespace: &str, name: &str) -> bool {
+        self.modules
+            .iter()
+            .flat_map(|module| &module.routes)
+            .any(|route| {
+                route.binding.scope == *scope
+                    && route.manifest.id.storage_namespace() == namespace
+                    && route.manifest.secrets.iter().any(|item| item.name == name)
+            })
+    }
+
     /// Registers every command root with its bound authority.
     ///
     /// # Errors

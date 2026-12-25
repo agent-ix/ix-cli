@@ -167,7 +167,7 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         explicit: Option<SecretValue>,
     ) -> Result<Option<Resolved>, SecretsError> {
         if let Some(value) = explicit {
-            if matches!(declaration.address(), CredentialAddress::Catalog(_)) {
+            if !matches!(declaration.address(), CredentialAddress::Legacy(_)) {
                 return Err(SecretsErrorCode::IdInvalid.into());
             }
             return Ok(Some(Resolved {

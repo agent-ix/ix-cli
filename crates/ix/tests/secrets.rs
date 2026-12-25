@@ -336,6 +336,30 @@ fn remove_respects_shared_authority_and_reports_retained_environment() {
 }
 
 #[test]
+#[trace("FR-182-AC-4")]
+fn module_ids_need_a_declaration_except_for_removal() {
+    let fixture = Fixture::new();
+    let id = "mod-4-acme-tools.service-token";
+    for action in ["which", "set"] {
+        failure(
+            &mut fixture.json(&["secrets", action, id]),
+            Outcome::Invalid,
+            "secret_undeclared",
+        );
+    }
+    assert_eq!(
+        ok(&mut fixture.isolated(&["secrets", "rm", id])),
+        "Stored credential already absent.\n"
+    );
+    failure(
+        &mut fixture.json(&["secrets", "which", "core.github-token", "--project"]),
+        Outcome::Invalid,
+        "invalid_invocation",
+    );
+    assert!(!fixture.root.join("rust-state/age/module").exists());
+}
+
+#[test]
 #[trace("FR-081-AC-5", "FR-082-AC-4")]
 fn import_requires_operator_selection_and_validates_before_publication() {
     let fixture = Fixture::new();

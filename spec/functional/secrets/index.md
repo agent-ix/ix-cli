@@ -14,3 +14,4 @@ description: "Rust credential resolution, storage, migration, and commands."
 * [FR-081 Mutate an explicitly selected isolated age store](./FR-081-isolated-age-store.md)
 * [FR-082 Manage credentials through the native commands](./FR-082-native-secrets-commands.md)
 * [FR-083 Resolve authorization for an exact private catalog source](./FR-083-source-bound-catalog-credentials.md)
+* [FR-182 Store module secrets for each installation scope](./FR-182-module-secret-stores.md)
