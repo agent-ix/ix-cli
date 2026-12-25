@@ -456,6 +456,37 @@ fn a_busy_store_refuses_then_recovers_when_the_writer_releases() {
 }
 
 #[test]
+#[trace("FR-081-AC-2")]
+fn a_new_namespace_cannot_exceed_the_persisted_inventory_limit() {
+    let tmp = tempfile::tempdir().expect("temporary area");
+    let root = root(&tmp);
+    let session = age(&root, true);
+    let existing = declaration("core.token");
+    let value = SecretValue::new("fixture-kept");
+    session
+        .set(&existing, &value, &|| false)
+        .expect("initial store");
+    let blobs = root.join(ISOLATED).join("secrets.d");
+    let ciphertext = fs::read(blobs.join("core.age")).expect("synthetic blob");
+    for index in 0..1023 {
+        fixture_file(&blobs.join(format!("fixture-{index}.age")), &ciphertext);
+    }
+    let extra = declaration("extra.token");
+    assert_eq!(
+        session
+            .set(&extra, &value, &|| false)
+            .expect_err("namespace limit reached")
+            .code(),
+        Code::AgeLimit
+    );
+    assert!(!blobs.join("extra.age").exists());
+    assert_eq!(
+        session.which(&existing).expect("preserved store").as_str(),
+        "age-file"
+    );
+}
+
+#[test]
 #[trace("FR-081-AC-2", "FR-081-AC-4")]
 fn simultaneous_first_writes_and_edits_preserve_all_entries() {
     let tmp = tempfile::tempdir().expect("temporary area");

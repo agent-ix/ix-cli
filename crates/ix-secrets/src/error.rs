@@ -51,6 +51,8 @@ error_codes! {
     EnvironmentOverride => ("secret_environment_override", "Clear the declared environment override before storing a value"),
     /// A set supplies an empty value.
     EmptyValue => ("secret_empty_value", "Enter a nonempty credential value"),
+    /// A credential operation was cancelled before accessing storage.
+    Interrupted => ("secret_interrupted", "The credential operation was interrupted before storage"),
     /// The isolated age selector is invalid or absent where required.
     AgeSelectionInvalid => ("secret_age_selection_invalid", "Select isolated age with IX_AGE_STORE=isolated"),
     /// A shared age store can be read during coexistence.

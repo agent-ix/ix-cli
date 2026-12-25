@@ -115,7 +115,11 @@ pub(super) fn set(
     if let Some(published) = fs::directory(&parent, target.published, true)? {
         let (_, identity) = identity(&published)?;
         let blobs = require_blobs(&published)?;
-        let mut values = values(&blobs, &name, &identity)?.unwrap_or_default();
+        let existing = values(&blobs, &name, &identity)?;
+        if existing.is_none() && blob_names(&blobs)?.len() == fs::MAX_NAMESPACES {
+            return Err(Code::AgeLimit.into());
+        }
+        let mut values = existing.unwrap_or_default();
         values.0.insert(
             request.name.to_owned(),
             Zeroizing::new(value.expose_secret().to_owned()),

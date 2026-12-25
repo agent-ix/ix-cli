@@ -251,7 +251,7 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         self.preflight_set(declaration)?;
         let address = declaration.address();
         match self.selected_backend()?.backend() {
-            Backend::Keyring if cancelled() => Err(SecretsErrorCode::AgeInterrupted.into()),
+            Backend::Keyring if cancelled() => Err(SecretsErrorCode::Interrupted.into()),
             Backend::Keyring => self.keyring.set(address, value),
             Backend::AgeFile => self.age.set(address, value, cancelled),
         }
@@ -269,7 +269,7 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
     ) -> Result<DeleteStatus, SecretsError> {
         let address = declaration.address();
         match self.selected_backend()?.backend() {
-            Backend::Keyring if cancelled() => Err(SecretsErrorCode::AgeInterrupted.into()),
+            Backend::Keyring if cancelled() => Err(SecretsErrorCode::Interrupted.into()),
             Backend::Keyring => self.keyring.delete(address),
             Backend::AgeFile => self.age.delete(address, cancelled),
         }
