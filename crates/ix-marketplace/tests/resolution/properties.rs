@@ -77,7 +77,7 @@ struct Case {
 
 fn need() -> impl Strategy<Value = Need> {
     (
-        prop_oneof![4 => Just(0), 3 => 1..RANGES.len()],
+        prop_oneof![8 => Just(0), 3 => 1..RANGES.len()],
         prop_oneof![5 => Just(None), 1 => (0..SOURCES.len()).prop_map(Some)],
     )
         .prop_map(|(range, source)| Need { range, source })
@@ -87,8 +87,8 @@ fn listing(module: usize) -> impl Strategy<Value = Listing> {
     let others = (0..MODULES.len()).filter(move |other| *other != module);
     let others = select(others.collect::<Vec<_>>());
     let release = (
-        prop::bool::weighted(0.9),
-        prop::bool::weighted(0.6),
+        prop::bool::weighted(0.95),
+        prop::bool::weighted(0.8),
         btree_map(others.clone(), need(), 0..=2),
         option::weighted(0.2, others),
     )

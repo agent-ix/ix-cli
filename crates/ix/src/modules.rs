@@ -109,6 +109,7 @@ impl ModuleError {
         outcome.into()
     }
 
+    #[implements("FR-133-AC-6")]
     pub(crate) fn with_record<T>(&self, write: impl FnOnce(Record<'_>) -> T) -> T {
         let reason = match &self.failure {
             Failure::Execution(ExecutionError::Protocol { source, .. }) => {
@@ -118,10 +119,19 @@ impl ModuleError {
             Failure::Execution(ExecutionError::Wait(_)) => Some("wait"),
             _ => None,
         };
+        // Repair recovers this state or reports its exact cause.
+        let remedy = matches!(
+            &self.failure,
+            Failure::Execution(ExecutionError::Denied(
+                BrokerFailure::PublicationUncertain | BrokerFailure::StateInvalid
+            ))
+        )
+        .then_some("Run ix modules repair for the affected scope.");
         write(
             Record::error(self.kind(), &self.to_string()).with_fields(DiagnosticFields {
                 subject: Some(&self.route),
                 reason,
+                remedy,
                 ..DiagnosticFields::default()
             }),
         )

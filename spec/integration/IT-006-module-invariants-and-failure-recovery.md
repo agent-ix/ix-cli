@@ -60,3 +60,50 @@ Generated catalogs with up to four modules, three versions for each module, two 
 
 Every accepted state is one committed generation with complete receipt closures. Each loss that the recovery contract covers has one explicit way back to service.
 
+
+## Model Bounds
+
+The model holds one scope with a module and its exact dependency. Two searches cover it:
+
+| Search | Processes | Faults |
+|---|---|---|
+| Publication | One upgrade with two commits, one rollback of either receipt set, repeated operation starts, repeated repairs, one revocation and one restored trust | Two process stops or power losses |
+| Authority | The same without the upgrade, plus authority repair | One process stop or power loss, and two losses of an authority file |
+
+Each lock change, visible rename and directory sync is one step. A power loss independently keeps or reverts the reference and the intent. Each search visits every reachable state, so its result holds for every interleaving within the bounds.
+
+The search is an explicit state search in Rust and not a symbolic proof. The protocol state is lock ownership and directory entries, which a symbolic tool would need as the same model. The model is not derived from the implementation: the process-stop tests of step 5 check its commit order against real storage.
+
+## Assumptions
+
+- A rename within one directory is atomic, and a completed sync of a file and its directory survives a power loss.
+- File locks exclude every process that opens the same file, and the operating system releases them when a process ends. A network filesystem may not provide this.
+- Only `ix` writes the lifecycle directory while an operation is in progress.
+- Two different artifacts never have the same SHA-256 digest.
+
+## Counterexamples
+
+Removing one protocol step at a time gives the shortest trace for each violation:
+
+| Removed step | Violation |
+|---|---|
+| Record an intent before the reference changes | After the writer stops, a start uses a reference that a power loss can revert |
+| Sync the reference before the intent is removed | The same |
+| Hold the publication gate exclusively | An intent becomes visible between final authorization and the start |
+| Compare the planned generation | A rollback replaces an upgrade that it did not plan from |
+| Require active exact dependency receipts | A rollback of the dependant alone activates an incomplete closure |
+| Hold the authority lease until the start | A revocation completes before the start |
+| Wait for scopes before a new authority lock appears | A revocation takes the new lock while a start still holds the missing one |
+| Refuse a lease whose lock was replaced | Trust recorded under a new lock does not stop a lease from before the loss |
+| Start the serial of a new record above every retained authorization | A new trust decision reissues the ID of a withdrawn one and revives its activation |
+
+## Coverage Gaps
+
+- A power loss is simulated by editing the files that a boundary had not synced. No test cuts power to a real disk.
+- If `root.lock`, `writer.lock` or `publication.lock` is deleted while an operation holds it, a new lock file does not exclude that operation. The tests delete these files only between operations.
+- An older copy of the authority record is indistinguishable from the current one, so restoring it revives decisions that were revoked since.
+- The model has one scope. Two scopes in one race are covered by the ordered fixtures of [FR-062-AC-8](../functional/modules/FR-062-publish-module-activations.md).
+- When several refusals apply to a resolution, the tests require the same diagnostic for every input order but do not predict which one is first.
+- Generated catalogs stay below the resolver's module and choice limits. Fixed fixtures cover both limits.
+- A module command that is refused because the authority lock is missing returns `state_invalid` with the remedy but without the reason. The `ix modules` commands report both.
+- Mutation testing of the lifecycle code has not been run.
