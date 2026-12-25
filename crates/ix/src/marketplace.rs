@@ -250,6 +250,7 @@ pub(crate) fn record<'a>(error: &'a CatalogError, message: &'a str) -> Record<'a
     Record::error(error.code().as_str(), message).with_fields(DiagnosticFields {
         subject: error.context().get("source").map(String::as_str),
         reason: error.context().get("reason").map(String::as_str),
+        path: error.context().get("path").map(String::as_str),
         remedy: (error.code() == CatalogErrorCode::CredentialUnavailable).then_some(
             "Check the registered private source and its stored reference with `ix secrets which`.",
         ),
@@ -399,6 +400,17 @@ fn render_sources(
     )
 }
 
+pub(crate) const fn kind_name(kind: ContributionKind) -> &'static str {
+    match kind {
+        ContributionKind::Command => "command",
+        ContributionKind::Server => "server",
+        ContributionKind::Element => "element",
+        ContributionKind::Profile => "profile",
+        ContributionKind::Bundle => "bundle",
+        _ => "unrecognized",
+    }
+}
+
 fn render_rows(
     stdout: &mut impl Write,
     renderer: Renderer,
@@ -417,14 +429,7 @@ fn render_rows(
             let kinds: Vec<_> = row
                 .contributions
                 .iter()
-                .map(|kind| match kind {
-                    ContributionKind::Command => "command",
-                    ContributionKind::Server => "server",
-                    ContributionKind::Element => "element",
-                    ContributionKind::Profile => "profile",
-                    ContributionKind::Bundle => "bundle",
-                    _ => "unrecognized",
-                })
+                .map(|kind| kind_name(*kind))
                 .collect();
             [
                 row.source.to_string(),

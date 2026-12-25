@@ -94,22 +94,38 @@ pub(crate) type InvocationSecrets<K = SystemKeyring> = Session<K, fn(&str) -> Op
 /// Creates a lazy credential session for the selected invocation's user root.
 pub(crate) fn invocation_session(args: &ArgMatches) -> Result<InvocationSecrets, HostError> {
     let roots = invocation_roots(args)?;
-    session_for(&roots, roots.user().to_owned(), SystemKeyring)
+    session_for(&roots, admitted_root(roots.user()), SystemKeyring)
+}
+
+/// Resolves links in the selected user root once for every credential route.
+///
+/// Components without a resolvable target keep their spelling. The age store follows no
+/// links, so it refuses a dangling link and creates only plain directories.
+#[implements("FR-080-AC-12")]
+fn admitted_root(user: &Path) -> PathBuf {
+    for ancestor in user.ancestors() {
+        if let (Ok(mut root), Ok(missing)) = (ancestor.canonicalize(), user.strip_prefix(ancestor))
+        {
+            root.extend(missing);
+            return root;
+        }
+    }
+    user.to_owned()
 }
 
 /// Check the registry credential write boundary before preparing local init.
-#[implements("FR-080-AC-4")]
+#[implements("FR-053-AC-5", "FR-080-AC-12")]
 pub(crate) fn preflight_cluster_init(args: &ArgMatches) -> Result<(), HostError> {
     let roots = invocation_roots(args)?;
-    let root = roots.user();
-    let session = session_for(&roots, root.to_owned(), SystemKeyring)?;
+    let root = admitted_root(roots.user());
+    let session = session_for(&roots, root.clone(), SystemKeyring)?;
     preflight_ghcr(
         &session,
         &GHCR.declaration()?,
         args.get_flag("reconfigure-credentials"),
         legacy_ghcr_override,
     )
-    .map_err(|error| in_store(error, root))
+    .map_err(|error| in_store(error, &root))
 }
 
 fn preflight_ghcr<K: Keyring, E: Fn(&str) -> Option<OsString>>(
@@ -187,7 +203,7 @@ impl Reference {
 
     fn bind(self, roots: &ConfigRoots) -> Result<(Declaration, PathBuf), SecretsError> {
         match self {
-            Self::Legacy(secret) => Ok((secret.declaration()?, roots.user().to_owned())),
+            Self::Legacy(secret) => Ok((secret.declaration()?, admitted_root(roots.user()))),
             Self::Catalog(reference) => catalog::management_declaration(roots, &reference),
         }
     }
@@ -358,7 +374,7 @@ pub(crate) fn import(
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        age_stores(roots.user().to_owned()),
+        age_stores(admitted_root(roots.user())),
         process_env,
     );
     session.import_age(&|| false)?;

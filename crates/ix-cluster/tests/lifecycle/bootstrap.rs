@@ -1,0 +1,483 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Bootstrap ordering, deadlines, interruption and provider stage recovery.
+
+use serde::Deserialize as _;
+
+use super::*;
+
+const PHASES: [Phase; 13] = [
+    Phase::Preflight,
+    Phase::Kind,
+    Phase::CertManager,
+    Phase::Issuers,
+    Phase::Ingress,
+    Phase::Wildcard,
+    Phase::IngressTls,
+    Phase::WaitCertificates,
+    Phase::Access,
+    Phase::Dns,
+    Phase::Releases,
+    Phase::Identity,
+    Phase::Administrator,
+];
+
+struct Run {
+    result: Result<ix_cluster::InitReport, Error>,
+    events: Vec<(Phase, PhaseResult)>,
+}
+
+impl Run {
+    /// Assert that one stage ended with a result, every earlier stage completed and every later
+    /// stage was skipped.
+    fn assert_stopped_at(&self, phase: Phase, result: PhaseResult) {
+        let terminal: Vec<_> = self
+            .events
+            .iter()
+            .copied()
+            .filter(|(_, result)| *result != PhaseResult::Running)
+            .collect();
+        let mut expected = PhaseResult::Completed;
+        let stages: Vec<_> = PHASES
+            .into_iter()
+            .map(|stage| {
+                if stage == phase {
+                    expected = PhaseResult::Skipped;
+                    (stage, result)
+                } else {
+                    (stage, expected)
+                }
+            })
+            .collect();
+        assert_eq!(terminal, stages);
+    }
+}
+
+fn init(
+    fixture: &Fixture,
+    root: &Path,
+    request: &BootstrapRequest,
+    broker: &mut Broker,
+    services: &mut Services,
+) -> Result<Run, Error> {
+    let mut events = Vec::new();
+    let result = fixture.cluster(root)?.init(
+        request,
+        &bootstrap_config(root)?,
+        BootstrapCapabilities {
+            credentials: broker,
+            services,
+        },
+        |event| events.push((event.phase, event.result)),
+    );
+    Ok(Run { result, events })
+}
+
+fn fresh() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.state.borrow_mut().present = false;
+    fixture
+}
+
+#[test]
+#[trace("FR-053-AC-1", "FR-066-AC-1", "FR-067-AC-3")]
+fn fresh_init_orders_infrastructure_before_releases_identity_and_seed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = fresh();
+    let mut services = Services::default();
+    let run = init(
+        &fixture,
+        tmp.path(),
+        &BootstrapRequest::default(),
+        &mut Broker::available(),
+        &mut services,
+    )?;
+    let completed: Vec<_> = PHASES
+        .into_iter()
+        .flat_map(|phase| {
+            [
+                (phase, PhaseResult::Running),
+                (phase, PhaseResult::Completed),
+            ]
+        })
+        .collect();
+    assert_eq!(run.events, completed);
+    assert!(run.result?.scoped_handoff);
+    assert_eq!(
+        fixture.state.borrow().mount.as_deref(),
+        tmp.path().join("mounted").to_str()
+    );
+    let writes = fixture.writes();
+    let order = [
+        "kind create example",
+        "kind export example",
+        "cert-manager.yaml",
+        "apply issuers",
+        "ingress-nginx/controller-",
+        "apply ix-dev-wildcard-cert",
+        "apply ix-tls",
+        "--default-ssl-certificate=ingress-nginx/ix-tls",
+        "apply access",
+    ];
+    assert_eq!(writes.len(), order.len(), "{writes:?}");
+    for (write, expected) in writes.iter().zip(order) {
+        assert!(write.contains(expected), "{expected} missing from {write}");
+    }
+    assert_eq!(services.calls, ["preflight", "deploy", "identity", "seed"]);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-3")]
+fn stopped_cluster_resumes_in_place_and_reports_a_mount_difference()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    for stopped in [&[CONTROL, WORKER][..], &[WORKER]] {
+        let fixture = Fixture::new();
+        {
+            let mut state = fixture.state.borrow_mut();
+            for name in stopped {
+                state.powers.insert(name, false);
+            }
+        }
+        let members = fixture.state.borrow().ids.clone();
+        let request = BootstrapRequest::default();
+        let mismatch = init(
+            &fixture,
+            tmp.path(),
+            &request,
+            &mut Broker::available(),
+            &mut Services::default(),
+        )?;
+        mismatch.assert_stopped_at(Phase::Kind, PhaseResult::Failed);
+        let error = mismatch
+            .result
+            .err()
+            .ok_or_else(|| unavailable("a missing mount must refuse"))?;
+        assert_eq!(error.code(), ErrorCode::Target);
+        let mount = tmp.path().join("mounted").display().to_string();
+        assert!(error.to_string().contains(&mount), "{error}");
+        assert_eq!(fixture.writes(), [] as [String; 0]);
+
+        fixture.state.borrow_mut().mount = Some(mount);
+        init(
+            &fixture,
+            tmp.path(),
+            &request,
+            &mut Broker::available(),
+            &mut Services::default(),
+        )?
+        .result?;
+        let writes = fixture.writes();
+        let starts: Vec<_> = stopped.iter().map(|name| format!("start {name}")).collect();
+        assert_eq!(writes.get(..stopped.len()), Some(starts.as_slice()));
+        assert!(!writes.iter().any(|write| write.starts_with("kind create")));
+        assert_eq!(fixture.state.borrow().ids, members);
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-4")]
+fn each_readiness_deadline_names_its_stage_and_skips_later_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (inject, phase, diagnostic) in [
+        (
+            (|state| state.ready_reply = ReadyReply::NeverReady) as fn(&mut State),
+            Phase::Kind,
+            "Kubernetes API did not become ready",
+        ),
+        (
+            |state| state.webhook_down = true,
+            Phase::IngressTls,
+            "ingress admission webhook did not become ready",
+        ),
+        (
+            |state| state.withhold_issuance = true,
+            Phase::WaitCertificates,
+            "ix-dev-wildcard-cert, ix-tls",
+        ),
+    ] {
+        let tmp = TempDir::new()?;
+        let fixture = fresh();
+        inject(&mut fixture.state.borrow_mut());
+        let mut services = Services::default();
+        let run = init(
+            &fixture,
+            tmp.path(),
+            &BootstrapRequest::default(),
+            &mut Broker::available(),
+            &mut services,
+        )?;
+        run.assert_stopped_at(phase, PhaseResult::Failed);
+        let error = run
+            .result
+            .err()
+            .ok_or_else(|| unavailable("a deadline must fail init"))?;
+        assert_eq!(error.code(), ErrorCode::Timeout);
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert!(!fixture.writes().contains(&"apply access".to_owned()));
+        assert_eq!(services.calls, ["preflight"]);
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-2", "FR-066-AC-4")]
+fn interrupted_write_is_reported_and_its_outcome_is_read_on_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = fresh();
+    fixture.state.borrow_mut().cancel_after_leaf = true;
+    let mut services = Services::default();
+    let request = BootstrapRequest::default();
+    let run = init(
+        &fixture,
+        tmp.path(),
+        &request,
+        &mut Broker::available(),
+        &mut services,
+    )?;
+    run.assert_stopped_at(Phase::Wildcard, PhaseResult::Interrupted);
+    assert_eq!(
+        run.result.err().map(|error| error.code()),
+        Some(ErrorCode::Interrupted)
+    );
+    assert_eq!(services.calls, ["preflight"]);
+    assert!(fixture.state.borrow().leaves.contains_key(WILDCARD));
+    let retained = fixture.state.borrow().ids.clone();
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.cancelled = false;
+        state.cancel_after_leaf = false;
+        state.calls.clear();
+    }
+    init(
+        &fixture,
+        tmp.path(),
+        &request,
+        &mut Broker::available(),
+        &mut services,
+    )?
+    .result?;
+    let state = fixture.state.borrow();
+    let position = |text: &str| state.calls.iter().position(|call| call.contains(text));
+    let observed = position("get certificate ix-dev-wildcard-cert");
+    assert!(observed.is_some());
+    assert!(observed > position("get clusters"));
+    assert_eq!(state.ids, retained);
+    assert_eq!(
+        state
+            .writes
+            .iter()
+            .filter(|write| *write == "kind create example")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-5")]
+fn init_applies_narrow_access_and_only_reports_dns_guidance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = fresh();
+    let report = init(
+        &fixture,
+        tmp.path(),
+        &BootstrapRequest::default(),
+        &mut Broker::available(),
+        &mut Services::default(),
+    )?
+    .result?;
+    assert_eq!(
+        report.node_ip.map(|ip| ip.to_string()).as_deref(),
+        Some("172.20.0.2")
+    );
+    let state = fixture.state.borrow();
+    let resources = yaml_serde::Deserializer::from_slice(&state.access)
+        .map(Value::deserialize)
+        .collect::<Result<Vec<_>, _>>()?;
+    let only = |kind: &str| {
+        let mut found = resources
+            .iter()
+            .filter(|resource| resource.get("kind").and_then(Value::as_str) == Some(kind));
+        found.next().filter(|_| found.next().is_none())
+    };
+    let role = only("Role").ok_or("expected one Role")?;
+    assert_eq!(role.pointer("/metadata/namespace"), Some(&json!("system")));
+    assert_eq!(
+        role.get("rules"),
+        Some(&json!([{
+            "apiGroups": [""], "resources": ["secrets"],
+            "resourceNames": ["admin-bootstrap"], "verbs": ["delete"],
+        }]))
+    );
+    let binding = only("RoleBinding").ok_or("expected one RoleBinding")?;
+    assert_eq!(
+        binding.pointer("/metadata/namespace"),
+        Some(&json!("system"))
+    );
+    assert_eq!(
+        binding.get("subjects"),
+        Some(&json!([{"kind": "ServiceAccount", "name": "identity", "namespace": "auth"}]))
+    );
+    assert_eq!(
+        binding.pointer("/roleRef/name"),
+        role.pointer("/metadata/name")
+    );
+    let policy = only("NetworkPolicy").ok_or("expected one NetworkPolicy")?;
+    assert_eq!(
+        policy.pointer("/metadata/namespace"),
+        Some(&json!("system"))
+    );
+    assert_eq!(
+        policy.get("spec"),
+        Some(&json!({"podSelector": {}, "policyTypes": ["Ingress"], "ingress": []}))
+    );
+    assert!(!resources.iter().any(|resource| {
+        resource
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.starts_with("ClusterRole"))
+    }));
+
+    // The only host entries are the admitted mount and the invocation lock. The fixture refuses
+    // any provider command outside kind, Docker and Kubernetes reads and applies.
+    let mut entries = fs::read_dir(tmp.path())?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort();
+    assert_eq!(entries, ["fixture-daemon.example.lock", "mounted"]);
+    assert_eq!(fs::read_dir(tmp.path().join("mounted"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-053-AC-1", "FR-053-AC-2", "FR-067-AC-3", "FR-067-AC-4")]
+fn failed_provider_stages_stop_init_and_retry_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    let request = BootstrapRequest::default();
+    for (stage, phase, attempted) in [
+        ("deploy", Phase::Releases, &["preflight", "deploy"][..]),
+        (
+            "identity",
+            Phase::Identity,
+            &["preflight", "deploy", "identity"],
+        ),
+        (
+            "seed",
+            Phase::Administrator,
+            &["preflight", "deploy", "identity", "seed"],
+        ),
+    ] {
+        let tmp = TempDir::new()?;
+        let fixture = fresh();
+        let mut services = Services::refusing(stage);
+        let run = init(
+            &fixture,
+            tmp.path(),
+            &request,
+            &mut Broker::available(),
+            &mut services,
+        )?;
+        run.assert_stopped_at(phase, PhaseResult::Failed);
+        let error = run
+            .result
+            .err()
+            .ok_or_else(|| unavailable("a refused stage must fail init"))?;
+        assert_eq!(
+            error.to_string(),
+            format!("fixture {stage} needs explicit recovery")
+        );
+        assert_eq!(services.calls, attempted);
+
+        let mut retry = Services::default();
+        init(
+            &fixture,
+            tmp.path(),
+            &request,
+            &mut Broker::available(),
+            &mut retry,
+        )?
+        .result?;
+        assert_eq!(retry.calls, ["preflight", "deploy", "identity", "seed"]);
+        assert_eq!(
+            fixture
+                .writes()
+                .iter()
+                .filter(|write| *write == "kind create example")
+                .count(),
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-053-AC-2", "FR-067-AC-2")]
+fn forced_credential_is_requested_once_and_bound_to_deployment()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = fresh();
+    let mut broker = Broker::available();
+    let mut services = Services::default();
+    let request = BootstrapRequest {
+        reconfigure_credentials: true,
+        ..BootstrapRequest::default()
+    };
+    for invocation in 1..=2 {
+        init(&fixture, tmp.path(), &request, &mut broker, &mut services)?.result?;
+        assert_eq!(broker.forced, vec![true; invocation]);
+        assert_eq!(
+            services.credentials.last(),
+            Some(&Some(Reference(invocation)))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-067-AC-1", "FR-067-AC-2")]
+fn refused_credentials_or_deployment_preflight_make_no_changes()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (refusal, attempted) in [
+        (Some(ErrorCode::Interrupted), &[][..]),
+        (Some(ErrorCode::Unavailable), &[]),
+        (None, &["preflight"]),
+    ] {
+        let tmp = TempDir::new()?;
+        let fixture = fresh();
+        let mut broker = refusal.map_or_else(Broker::available, Broker::refusing);
+        let mut services = Services::refusing("preflight");
+        let run = init(
+            &fixture,
+            tmp.path(),
+            &BootstrapRequest {
+                reconfigure_credentials: true,
+                ..BootstrapRequest::default()
+            },
+            &mut broker,
+            &mut services,
+        )?;
+        run.assert_stopped_at(
+            Phase::Preflight,
+            if refusal == Some(ErrorCode::Interrupted) {
+                PhaseResult::Interrupted
+            } else {
+                PhaseResult::Failed
+            },
+        );
+        assert_eq!(
+            run.result.err().map(|error| error.code()),
+            Some(refusal.unwrap_or(ErrorCode::Failed))
+        );
+        assert_eq!(services.calls, attempted);
+        assert_eq!(broker.forced, [true]);
+        assert_eq!(fixture.writes(), [] as [String; 0]);
+        assert!(!tmp.path().join("mounted").exists());
+    }
+    Ok(())
+}

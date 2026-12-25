@@ -9,6 +9,8 @@ relationships:
     type: derives_from
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-065"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-070"
+    type: requires
 ---
 
 ## Description
@@ -54,10 +56,10 @@ If validation, a provider action or its readiness bound fails, then init SHALL r
 | FR-066-AC-2 | Following a failure after kind create, retry reuses the same container IDs and existing data, establishes missing infrastructure and leaves the existing CA in place. | Test |
 | FR-066-AC-3 | A stopped or partly stopped existing cluster resumes in place. Changed host bind settings report the existing mount difference and cause zero recreate calls. | Test |
 | FR-066-AC-4 | An API, webhook, or certificate deadline yields a named failure and leaves later stages unattempted. Cancellation during an in-flight write yields an interrupted or unknown effect and retry observes its actual outcome. | Test |
-| FR-066-AC-5 | Both the installed narrow bootstrap role and deny-ingress policy match their declared subjects and scope. DNS guidance is printed when a node IP is available and host DNS files and trust stores receive no writes. | Test |
+| FR-066-AC-5 | The access manifest applied to the target declares the narrow bootstrap role, its single subject and the `system` deny-ingress policy with their exact scope. The init result carries the observed node IP for DNS guidance when one is available. Init writes no host files outside its admitted directories and issues no DNS or trust-store command. | Test |
 | FR-066-AC-6 | Offline init rejects missing required manifest, image or release artifacts before cluster mutation and makes zero remote calls. A candidate whose effective image is absent on one eligible node cannot be applied. A retained live sidecar with a pull-enabled policy, unknown admission behavior, unverifiable dry-run evidence or an omitted candidate policy blocks apply before cluster mutation. | Test |
 | FR-066-AC-7 | Init with a missing required deployment, identity or credential capability reports unavailability before starting a cluster provider or creating host bind directories. | Test |
 
 ## Dependencies
 
-The npm baseline performs the phase ordering in `init-cluster-controller.ts` and renders it through `commands/init-cluster.tsx`. It exports an existing cluster's config before reapplying infrastructure but does not resume stopped nodes or explicitly wait for the selected API. Rust adds those readiness and recovery guards. A failed admission probe of any cause remains a failed readiness observation.
+The npm baseline performs the phase ordering in `init-cluster-controller.ts` and renders it through `commands/init-cluster.tsx`. It exports an existing cluster's config before reapplying infrastructure but does not resume stopped nodes or explicitly wait for the selected API. Rust adds those readiness and recovery guards. [FR-054-AC-5](./FR-054-deployment-planning-and-recovery.md) owns printing the DNS guidance from the composed route, and [IT-003-SC-01](../../integration/IT-003-local-environment-lifecycle.md) observes the installed role and policy on a live cluster. A failed admission probe of any cause remains a failed readiness observation.

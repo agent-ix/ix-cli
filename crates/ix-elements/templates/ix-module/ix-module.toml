@@ -1,0 +1,14 @@
+manifest_version = 1
+id = "{organization}/{slug}"
+version = "0.1.0"
+
+[compatibility]
+host = "^{host}"
+
+[[commands]]
+root = "{slug}"
+
+[[commands.routes]]
+path = []
+help = "Run the {slug} module"
+executable = {{ entrypoint = "bin/ix-{slug}", mode = "passthrough" }}

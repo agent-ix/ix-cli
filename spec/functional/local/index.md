@@ -43,6 +43,8 @@ description: "Index of artifacts in this directory."
 * [FR-069 Authorize deletion of exactly the selected kind cluster](./FR-069-cluster-teardown-authority.md)
 * [FR-070 Reconcile the selected cluster's wildcard TLS certificates](./FR-070-cluster-certificate-refresh.md)
 * [FR-071 Observe the selected cluster's health without mutation](./FR-071-cluster-health-observation.md)
+* [FR-091 Discover and cache GHCR chart metadata](./FR-091-ghcr-deployable-discovery.md)
+* [FR-092 Select discovered servers by provider identity](./FR-092-select-discovered-servers.md)
 * [FR-095 Bind local identity operations to the selected authority](./FR-095-bind-local-identity-authority.md)
 * [FR-096 Seed the local administrator after identity readiness](./FR-096-seed-local-identity-after-readiness.md)
 * [FR-097 Recover the local administrator through explicit pod execution](./FR-097-recover-the-local-administrator.md)

@@ -3,13 +3,13 @@
 
 //! Provider-bound lifecycle scenarios over a disposable synthetic instance.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{
@@ -23,6 +23,11 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "lifecycle/bootstrap.rs"]
+mod bootstrap;
+#[path = "lifecycle/power_and_teardown.rs"]
+mod power_and_teardown;
+
 const TARGET: &str = "example";
 const CONTROL: &str = "example-control-plane";
 const WORKER: &str = "example-worker";
@@ -33,6 +38,8 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Fixture {
     state: RefCell<State>,
+    started: Instant,
+    paused: Cell<Duration>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,8 +53,33 @@ enum InspectionFault {
 enum ReadyReply {
     Healthy,
     Starting,
+    NeverReady,
     Denied,
     Invalid,
+}
+
+#[derive(Clone, Copy)]
+enum KubeconfigFault {
+    Refused,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LeafFault {
+    CertificateRefused,
+    CertificateMalformed,
+    SecretRefused,
+    SecretNotBase64,
+    SecretNotCertificate,
+}
+
+#[derive(Clone, Copy)]
+enum DeleteFault {
+    Refused,
+    TimedOut,
+    Unconfirmed,
+    Interrupted,
+    InterruptedAfterEffect,
 }
 
 #[derive(Clone, Copy)]
@@ -74,8 +106,14 @@ struct State {
     malformed_list: bool,
     forged: bool,
     bad_kubeconfig: Option<bool>,
-    kind_kubeconfig_unavailable: bool,
+    kind_kubeconfig: Option<KubeconfigFault>,
     connection_pending: bool,
+    endpoint_down: bool,
+    slow_connect: bool,
+    delete_fault: Option<DeleteFault>,
+    webhook_down: bool,
+    withhold_issuance: bool,
+    access: Vec<u8>,
     ready_reply: ReadyReply,
     use_scoped: bool,
     cancel_on_start: Option<&'static str>,
@@ -88,6 +126,7 @@ struct State {
     fail_export: bool,
     fail_pods: bool,
     cancel_after_leaf: bool,
+    leaf_fault: Option<(&'static str, LeafFault)>,
     leaves: BTreeMap<String, BTreeSet<String>>,
     issued: BTreeMap<String, bool>,
     calls: Vec<String>,
@@ -109,8 +148,14 @@ impl Fixture {
                 malformed_list: false,
                 forged: false,
                 bad_kubeconfig: None,
-                kind_kubeconfig_unavailable: false,
+                kind_kubeconfig: None,
                 connection_pending: false,
+                endpoint_down: false,
+                slow_connect: false,
+                delete_fault: None,
+                webhook_down: false,
+                withhold_issuance: false,
+                access: Vec::new(),
                 ready_reply: ReadyReply::Healthy,
                 use_scoped: false,
                 cancel_on_start: None,
@@ -123,12 +168,15 @@ impl Fixture {
                 fail_export: false,
                 fail_pods: false,
                 cancel_after_leaf: false,
+                leaf_fault: None,
                 leaves: BTreeMap::new(),
                 issued: BTreeMap::new(),
                 calls: Vec::new(),
                 writes: Vec::new(),
                 users: Vec::new(),
             }),
+            started: Instant::now(),
+            paused: Cell::new(Duration::ZERO),
         }
     }
 
@@ -208,7 +256,19 @@ fn json_result(value: &Value) -> Result<CommandResult, Error> {
         .map_err(|error| unavailable(error.to_string()))
 }
 
+fn interrupted(text: &str) -> Error {
+    Error::new(ErrorCode::Interrupted, text)
+}
+
 impl Executor for Fixture {
+    fn now(&self) -> Instant {
+        self.started + self.paused.get()
+    }
+
+    fn pause(&self, duration: Duration) {
+        self.paused.set(self.paused.get() + duration);
+    }
+
     fn check_cancelled(&self) -> Result<(), Error> {
         if self.state.borrow().cancelled {
             Err(Error::new(
@@ -220,16 +280,16 @@ impl Executor for Fixture {
         }
     }
 
-    fn connect_api(
-        &self,
-        endpoint: SocketAddr,
-        _timeout: Duration,
-    ) -> Result<ApiConnection, Error> {
+    fn connect_api(&self, endpoint: SocketAddr, timeout: Duration) -> Result<ApiConnection, Error> {
         self.check_cancelled()?;
         assert_eq!(endpoint, SocketAddr::from(([127, 0, 0, 1], 54321)));
         let mut state = self.state.borrow_mut();
         state.calls.push("Probe verified endpoint".into());
-        Ok(if std::mem::take(&mut state.connection_pending) {
+        if state.slow_connect {
+            self.pause(timeout);
+        }
+        let pending = std::mem::take(&mut state.connection_pending) || state.endpoint_down;
+        Ok(if pending {
             ApiConnection::Pending
         } else {
             ApiConnection::Connected
@@ -252,6 +312,7 @@ impl Executor for Fixture {
                 state.ready_reply = ReadyReply::Healthy;
                 Ok(ApiReadiness::Pending)
             }
+            ReadyReply::NeverReady => Ok(ApiReadiness::Pending),
             ReadyReply::Denied => Err(Error::new(
                 ErrorCode::ApiDenied,
                 "Fixture readiness denied.",
@@ -372,15 +433,35 @@ impl Executor for Fixture {
                 Ok(ok(state.ids.keys().copied().collect::<Vec<_>>().join("\n")))
             }
             (Program::Kind, ["get", "kubeconfig", "--name", TARGET]) => {
-                if state.powers.get(CONTROL) == Some(&true) && !state.kind_kubeconfig_unavailable {
-                    json_result(&Self::kubeconfig(&state, true))
-                } else {
-                    Ok(failed())
+                match state.kind_kubeconfig {
+                    Some(KubeconfigFault::TimedOut) => {
+                        Err(Error::new(ErrorCode::Timeout, "Fixture kind timeout."))
+                    }
+                    None if state.powers.get(CONTROL) == Some(&true) => {
+                        json_result(&Self::kubeconfig(&state, true))
+                    }
+                    Some(KubeconfigFault::Refused) | None => Ok(failed()),
                 }
             }
             (Program::Kind, ["delete", "cluster", "--name", TARGET]) => {
                 state.writes.push("kind delete example".into());
-                state.present = false;
+                match state.delete_fault.take() {
+                    Some(DeleteFault::Refused) => return Ok(failed()),
+                    Some(DeleteFault::TimedOut) => {
+                        return Err(Error::new(ErrorCode::Timeout, "Fixture delete timeout."));
+                    }
+                    Some(DeleteFault::Unconfirmed) => return Ok(ok("")),
+                    Some(DeleteFault::Interrupted) => {
+                        state.cancelled = true;
+                        return Err(interrupted("Fixture interrupted during delete."));
+                    }
+                    Some(DeleteFault::InterruptedAfterEffect) => {
+                        state.cancelled = true;
+                        state.present = false;
+                        return Err(interrupted("Fixture interrupted after delete."));
+                    }
+                    None => state.present = false,
+                }
                 Ok(ok(""))
             }
             (Program::Kind, ["create", "cluster", ..]) => {
@@ -507,6 +588,7 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             }
             json_result(&pod)
         }
+        ["apply", "--dry-run=server", "-f", "-"] if state.webhook_down => Ok(failed()),
         ["get", "job" | "clusterissuer", ..]
         | ["rollout", ..]
         | ["get", "certificate", "ix-ca", ..]
@@ -529,6 +611,15 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             ]}))
         }
         ["get", "certificate", name @ (WILDCARD | INGRESS), ..] => {
+            match state.leaf_fault {
+                Some((leaf, LeafFault::CertificateRefused)) if leaf == *name => {
+                    return Ok(failed());
+                }
+                Some((leaf, LeafFault::CertificateMalformed)) if leaf == *name => {
+                    return Ok(ok(r#"{"metadata":{"generation":2}}"#));
+                }
+                _ => {}
+            }
             let Some(sans) = state.leaves.get(*name) else {
                 return Ok(ok(""));
             };
@@ -549,6 +640,16 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             } else {
                 INGRESS
             };
+            match state.leaf_fault {
+                Some((leaf, LeafFault::SecretRefused)) if leaf == key => return Ok(failed()),
+                Some((leaf, LeafFault::SecretNotBase64)) if leaf == key => {
+                    return Ok(ok("not base64"));
+                }
+                Some((leaf, LeafFault::SecretNotCertificate)) if leaf == key => {
+                    return Ok(ok(STANDARD.encode("not a certificate")));
+                }
+                _ => {}
+            }
             let Some(current) = state.issued.get(key) else {
                 return Ok(ok(""));
             };
@@ -585,7 +686,9 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
                     .map(str::to_owned)
                     .collect();
                 state.leaves.insert(name.to_owned(), sans);
-                state.issued.insert(name.to_owned(), true);
+                if !state.withhold_issuance {
+                    state.issued.insert(name.to_owned(), true);
+                }
                 state.writes.push(format!("apply {name}"));
                 if state.cancel_after_leaf {
                     state.cancelled = true;
@@ -598,6 +701,7 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
                 let label = if input.starts_with(b"apiVersion: cert-manager") {
                     "apply issuers"
                 } else {
+                    state.access = input.to_vec();
                     "apply access"
                 };
                 state.writes.push(label.into());
@@ -931,15 +1035,24 @@ fn partial_start_preserves_reports_and_rejects_malformed_kubeconfig()
 fn partial_start_requires_target_evidence_and_verified_readiness()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
-    for (kind_unavailable, ready_reply, expected) in [
-        (true, ReadyReply::Healthy, ErrorCode::Target),
-        (false, ReadyReply::Denied, ErrorCode::ApiDenied),
-        (false, ReadyReply::Invalid, ErrorCode::Provider),
+    for (kind_kubeconfig, ready_reply, expected) in [
+        (
+            Some(KubeconfigFault::Refused),
+            ReadyReply::Healthy,
+            ErrorCode::Target,
+        ),
+        (
+            Some(KubeconfigFault::TimedOut),
+            ReadyReply::Healthy,
+            ErrorCode::Target,
+        ),
+        (None, ReadyReply::Denied, ErrorCode::ApiDenied),
+        (None, ReadyReply::Invalid, ErrorCode::Provider),
     ] {
         let fixture = Fixture::new();
         {
             let mut state = fixture.state.borrow_mut();
-            state.kind_kubeconfig_unavailable = kind_unavailable;
+            state.kind_kubeconfig = kind_kubeconfig;
             state.ready_reply = ready_reply;
             state.powers.insert(WORKER, false);
             state.refused_node = Some(WORKER);
@@ -965,7 +1078,7 @@ fn partial_start_requires_target_evidence_and_verified_readiness()
                 .iter()
                 .filter(|call| call.contains("/readyz"))
                 .count(),
-            usize::from(!kind_unavailable)
+            usize::from(kind_kubeconfig.is_none())
         );
     }
     Ok(())
@@ -1039,7 +1152,7 @@ fn teardown_interrupted_during_inventory_never_starts_a_prompt_or_delete()
 }
 
 #[test]
-#[trace("FR-069-AC-1", "FR-069-AC-2", "FR-069-AC-3")]
+#[trace("FR-053-AC-4", "FR-069-AC-1", "FR-069-AC-2", "FR-069-AC-3")]
 fn teardown_refuses_changed_or_unavailable_evidence_before_delete()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
@@ -1049,6 +1162,13 @@ fn teardown_refuses_changed_or_unavailable_evidence_before_delete()
         cluster.down(false, |_| Ok(PromptReply::Cancelled))?,
         DownReport::Cancelled
     );
+    let dismissed_name = cluster.down(false, |question| {
+        Ok(match question {
+            Question::Delete(_) => PromptReply::Confirmed,
+            Question::Name(_) => PromptReply::Cancelled,
+        })
+    })?;
+    assert_eq!(dismissed_name, DownReport::Cancelled);
     let mismatch = cluster.down(false, |question| {
         Ok(match question {
             Question::Delete(name) => {
@@ -1156,26 +1276,118 @@ fn certificate_retry_observes_both_actual_leaf_certs() -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[test]
+#[trace("FR-070-AC-3")]
+fn unreadable_leaf_evidence_fails_refresh_without_writes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    let cluster = fixture.cluster(tmp.path())?;
+    let hosts = ["dev.ix".to_owned(), "luna.ix".to_owned()];
+    {
+        let mut state = fixture.state.borrow_mut();
+        for leaf in [WILDCARD, INGRESS] {
+            let covered = BTreeSet::from(["*.dev.ix".into(), "*.luna.ix".into()]);
+            state.leaves.insert(leaf.to_owned(), covered);
+            state.issued.insert(leaf.to_owned(), true);
+        }
+    }
+    for leaf in [WILDCARD, INGRESS] {
+        for fault in [
+            LeafFault::CertificateRefused,
+            LeafFault::CertificateMalformed,
+            LeafFault::SecretRefused,
+            LeafFault::SecretNotBase64,
+            LeafFault::SecretNotCertificate,
+        ] {
+            fixture.state.borrow_mut().leaf_fault = Some((leaf, fault));
+            for mode in [RefreshMode::IfNeeded, RefreshMode::Apply] {
+                assert_eq!(
+                    cluster
+                        .refresh(mode, &hosts, TIMEOUT)
+                        .err()
+                        .map(|error| error.code()),
+                    Some(ErrorCode::Provider),
+                    "{leaf} {fault:?} {mode:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(fixture.writes(), [] as [String; 0]);
+    fixture.state.borrow_mut().leaf_fault = None;
+    assert!(
+        !cluster
+            .refresh(RefreshMode::IfNeeded, &hosts, TIMEOUT)?
+            .applied
+    );
+    Ok(())
+}
+
+/// Opaque handle returned for the Nth credential request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Reference(usize);
+
 struct Broker {
-    available: bool,
+    refusal: Option<ErrorCode>,
     forced: Vec<bool>,
 }
 
-impl CredentialBroker for Broker {
-    type Credential = ();
+impl Broker {
+    fn available() -> Self {
+        Self {
+            refusal: None,
+            forced: Vec::new(),
+        }
+    }
 
-    fn resolve(&mut self, reconfigure: bool) -> Result<Self::Credential, Error> {
-        self.forced.push(reconfigure);
-        if self.available {
-            Ok(())
-        } else {
-            Err(unavailable("fixture credential write refused"))
+    fn refusing(code: ErrorCode) -> Self {
+        Self {
+            refusal: Some(code),
+            forced: Vec::new(),
         }
     }
 }
 
+impl CredentialBroker for Broker {
+    type Credential = Reference;
+
+    fn resolve(&mut self, reconfigure: bool) -> Result<Self::Credential, Error> {
+        self.forced.push(reconfigure);
+        match self.refusal {
+            None => Ok(Reference(self.forced.len())),
+            Some(code) => Err(Error::new(code, "fixture credential write refused")),
+        }
+    }
+}
+
+/// Recording deployment and identity provider that can refuse one named stage.
 #[derive(Default)]
-struct Services(Vec<&'static str>);
+struct Services {
+    calls: Vec<&'static str>,
+    credentials: Vec<Option<Reference>>,
+    refused: Option<&'static str>,
+}
+
+impl Services {
+    fn refusing(stage: &'static str) -> Self {
+        Self {
+            refused: Some(stage),
+            ..Self::default()
+        }
+    }
+
+    fn call(&mut self, stage: &'static str) -> Result<(), Error> {
+        self.calls.push(stage);
+        if self.refused == Some(stage) {
+            Err(Error::new(
+                ErrorCode::Failed,
+                format!("fixture {stage} needs explicit recovery"),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 impl BootstrapServices<Broker> for Services {
     type Plan = ();
@@ -1184,27 +1396,24 @@ impl BootstrapServices<Broker> for Services {
         &mut self,
         target: &Target,
         request: &BootstrapRequest,
-        credential: Option<()>,
+        credential: Option<Reference>,
     ) -> Result<(), Error> {
         assert_eq!(target.name(), TARGET);
         assert!(request.offline || credential.is_some());
-        self.0.push("preflight");
-        Ok(())
+        self.credentials.push(credential);
+        self.call("preflight")
     }
 
     fn deploy_defaults(&mut self, (): &Self::Plan, _context: &Context) -> Result<(), Error> {
-        self.0.push("deploy");
-        Ok(())
+        self.call("deploy")
     }
 
     fn deploy_identity(&mut self, (): &Self::Plan, _context: &Context) -> Result<(), Error> {
-        self.0.push("identity");
-        Ok(())
+        self.call("identity")
     }
 
     fn seed_admin(&mut self, (): &Self::Plan, _context: &Context) -> Result<(), Error> {
-        self.0.push("seed");
-        Ok(())
+        self.call("seed")
     }
 }
 
@@ -1221,7 +1430,13 @@ fn bootstrap_config(root: &Path) -> Result<BootstrapConfig, Error> {
 }
 
 #[test]
-#[trace("FR-066-AC-1", "FR-066-AC-2", "FR-066-AC-4", "FR-067-AC-3")]
+#[trace(
+    "FR-053-AC-1",
+    "FR-066-AC-1",
+    "FR-066-AC-2",
+    "FR-066-AC-3",
+    "FR-067-AC-3"
+)]
 fn init_resumes_existing_nodes_after_post_create_failure() -> Result<(), Box<dyn std::error::Error>>
 {
     let tmp = TempDir::new()?;
@@ -1235,10 +1450,7 @@ fn init_resumes_existing_nodes_after_post_create_failure() -> Result<(), Box<dyn
         reconfigure_credentials: true,
         ..BootstrapRequest::default()
     };
-    let mut broker = Broker {
-        available: true,
-        forced: Vec::new(),
-    };
+    let mut broker = Broker::available();
     let mut services = Services::default();
     let mut events = Vec::new();
     let id = fixture.state.borrow().ids.clone();
@@ -1288,7 +1500,7 @@ fn init_resumes_existing_nodes_after_post_create_failure() -> Result<(), Box<dyn
         1
     );
     assert!(fixture.writes().contains(&format!("start {WORKER}")));
-    assert_eq!(services.0, ["preflight", "preflight", "deploy"]);
+    assert_eq!(services.calls, ["preflight", "preflight", "deploy"]);
     assert_eq!(broker.forced, [true, true]);
     let before = fixture.writes();
     let mut mismatched = config;
@@ -1318,10 +1530,7 @@ fn init_refusal_leaves_cluster_and_mounts_untouched() -> Result<(), Box<dyn std:
     fixture.state.borrow_mut().present = false;
     let cluster = fixture.cluster(tmp.path())?;
     let config = bootstrap_config(tmp.path())?;
-    let mut broker = Broker {
-        available: false,
-        forced: Vec::new(),
-    };
+    let mut broker = Broker::refusing(ErrorCode::Unavailable);
     let mut services = Services::default();
     for offline in [true, false] {
         let request = BootstrapRequest {
@@ -1434,10 +1643,7 @@ fn assert_offline_refusal(
         state.admission_fault = admission;
     }
     let cluster = fixture.cluster(tmp.path())?;
-    let mut broker = Broker {
-        available: false,
-        forced: Vec::new(),
-    };
+    let mut broker = Broker::refusing(ErrorCode::Unavailable);
     let mut services = Services::default();
     let result = cluster.init(
         &request,
@@ -1471,7 +1677,7 @@ fn assert_offline_refusal(
     assert!(!tmp.path().join("mounted").exists());
     assert_eq!(fixture.writes(), [] as [String; 0]);
     assert_eq!(broker.forced, [] as [bool; 0]);
-    assert_eq!(services.0, [] as [&str; 0]);
+    assert_eq!(services.calls, [] as [&str; 0]);
     Ok(())
 }
 
@@ -1494,7 +1700,7 @@ impl CatalogEntry for Entry {
 }
 
 #[test]
-#[trace("FR-067-AC-1", "FR-067-AC-3")]
+#[trace("FR-053-AC-2", "FR-067-AC-1", "FR-067-AC-3")]
 fn default_selection_distinguishes_normal_auth_from_the_seed_stage() -> Result<(), Error> {
     let entries = [
         Entry {

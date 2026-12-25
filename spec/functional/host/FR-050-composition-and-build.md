@@ -15,7 +15,7 @@ The Rust product shall assemble one command registry through one workspace entry
 
 Native routes, aliases, first-party reservations and admitted contributions enter the same registry snapshot. Parsing a route produces a typed operation. Execute a built-in handler through narrow provider ports or launch an admitted executable through the host. Treat help, version and static completion as inspection of that registry. Optional absence, incompatibility, trust refusal and runtime failure are distinct dispositions. Human and machine modes reuse kit output, provenance and outcome types. Preserve legacy exceptions classified in the compatibility baseline.
 
-When an approved contract revision is publicly available, the public workspace shall lock the Rust module contract to that revision of `agent-ix/ix-module`. The standard host and its conformance target use that same revision and entrypoint. Both targets resolve and build without private source or SDK access.
+The public workspace shall lock the Rust module contract to one public revision of `agent-ix/ix-module`. The standard host and its conformance target use that same revision and entrypoint. Both targets resolve and build without private source or SDK access.
 
 ## Acceptance Criteria
 

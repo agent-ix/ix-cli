@@ -337,7 +337,12 @@ trait Store {
     fn preflight(&self, mutation: bool, uses_credentials: bool) -> Result<(), Failure>;
     fn admit_write(&self, object: Object, existing: bool) -> Result<(), Failure>;
     fn read(&self, object: Object) -> Result<Versioned, Failure>;
-    fn write(&self, object: Object, before: &Versioned, after: &Values) -> Result<(), Failure>;
+    fn write(
+        &self,
+        object: Object,
+        before: &Versioned,
+        after: &Values,
+    ) -> Result<Option<String>, Failure>;
     fn rollout(&self, versions: &str, timeout: Duration) -> Result<(), Failure>;
 }
 
@@ -369,36 +374,24 @@ impl<E: Executor> Store for Client<'_, E> {
     }
 
     fn read(&self, object: Object) -> Result<Versioned, Failure> {
-        let (route, kind, name) = object.properties();
+        let (route, _, _) = object.properties();
         let Some(bytes) = self.get(AUTH, route)? else {
             return Ok(Versioned::default());
         };
-        let item: Resource = serde_json::from_slice(&bytes).map_err(|_| Failure::protocol())?;
-        if item.api_version != "v1"
-            || item.kind != kind
-            || item.metadata.name != name
-            || item.metadata.namespace != AUTH
-            || item
-                .metadata
-                .resource_version
-                .as_deref()
-                .is_none_or(str::is_empty)
-            || (matches!(object, Object::Secret) && item.secret_type.as_deref() != Some("Opaque"))
-        {
-            return Err(Failure::protocol());
-        }
-        Ok(Versioned {
-            version: item.metadata.resource_version,
-            data: item.data,
-        })
+        decode_resource(object, &bytes)
     }
 
-    fn write(&self, object: Object, before: &Versioned, after: &Values) -> Result<(), Failure> {
+    fn write(
+        &self,
+        object: Object,
+        before: &Versioned,
+        after: &Values,
+    ) -> Result<Option<String>, Failure> {
         if before.data == *after {
-            return Ok(());
+            return Ok(before.version.clone());
         }
         let (route, kind, name) = object.properties();
-        let (body, args) = if let Some(version) = &before.version {
+        let (body, mut args) = if let Some(version) = &before.version {
             let changes = before
                 .data
                 .keys()
@@ -427,8 +420,10 @@ impl<E: Executor> Store for Client<'_, E> {
                 vec!["create", "-n", AUTH, "-f", "-"],
             )
         };
+        args.extend(["-o", "json"]);
         let body = Zeroizing::new(body.map_err(|_| Failure::protocol())?);
-        self.call(&args, &body, LIMIT).map(|_| ())
+        let response = self.call(&args, &body, LIMIT)?;
+        decode_resource(object, &response).map(|resource| resource.version)
     }
 
     fn rollout(&self, versions: &str, timeout: Duration) -> Result<(), Failure> {
@@ -483,7 +478,29 @@ impl<E: Executor> Store for Client<'_, E> {
     }
 }
 
-fn deployment(client: &Client<'_, impl Executor>) -> Result<serde_json::Value, Failure> {
+fn decode_resource(object: Object, bytes: &[u8]) -> Result<Versioned, Failure> {
+    let (_, kind, name) = object.properties();
+    let item: Resource = serde_json::from_slice(bytes).map_err(|_| Failure::protocol())?;
+    if item.api_version != "v1"
+        || item.kind != kind
+        || item.metadata.name != name
+        || item.metadata.namespace != AUTH
+        || item
+            .metadata
+            .resource_version
+            .as_deref()
+            .is_none_or(str::is_empty)
+        || (matches!(object, Object::Secret) && item.secret_type.as_deref() != Some("Opaque"))
+    {
+        return Err(Failure::protocol());
+    }
+    Ok(Versioned {
+        version: item.metadata.resource_version,
+        data: item.data,
+    })
+}
+
+pub(super) fn deployment(client: &Client<'_, impl Executor>) -> Result<serde_json::Value, Failure> {
     let bytes = client
         .get(AUTH, DEPLOYMENT)?
         .ok_or_else(|| Failure::new(Code::Missing, "The identity deployment is missing."))?;
@@ -503,41 +520,66 @@ fn deployment(client: &Client<'_, impl Executor>) -> Result<serde_json::Value, F
     Ok(deployment)
 }
 
-fn require_settings_bindings(deployment: &serde_json::Value) -> Result<(), Failure> {
-    let containers = deployment
-        .pointer("/spec/template/spec/containers")
-        .and_then(serde_json::Value::as_array);
-    let matches = containers
-        .into_iter()
-        .flatten()
+pub(super) fn read_value(
+    client: &Client<'_, impl Executor>,
+    key: &str,
+) -> Result<Option<String>, Failure> {
+    client.allow("get", "configmaps/identity-config", AUTH)?;
+    Ok(client.read(Object::Config)?.data.remove(key))
+}
+
+/// Whether `identity-secrets` holds `key`; only key names are inspected.
+#[implements("FR-097-AC-6")]
+pub(super) fn secret_declares(
+    client: &Client<'_, impl Executor>,
+    key: &str,
+) -> Result<bool, Failure> {
+    client.allow("get", "secrets/identity-secrets", AUTH)?;
+    Ok(client.read(Object::Secret)?.data.contains_key(key))
+}
+
+/// The single container declaring both identity settings sources, under its own name.
+#[implements("FR-097-AC-5", "FR-103-AC-7")]
+pub(super) fn identity_container(
+    deployment: &serde_json::Value,
+) -> Option<(&str, &serde_json::Value)> {
+    let mut matches = deployment
+        .pointer("/spec/template/spec/containers")?
+        .as_array()?
+        .iter()
         .filter(|container| {
-            container.get("name").and_then(serde_json::Value::as_str) == Some("identity")
-                && container
-                    .get("envFrom")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|sources| {
-                        [
-                            ("/configMapRef/name", "identity-config"),
-                            ("/secretRef/name", "identity-secrets"),
-                        ]
-                        .into_iter()
-                        .all(|(path, expected)| {
-                            sources.iter().any(|source| {
-                                source.pointer(path).and_then(serde_json::Value::as_str)
-                                    == Some(expected)
-                            })
+            container
+                .get("envFrom")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|sources| {
+                    [
+                        ("/configMapRef/name", "identity-config"),
+                        ("/secretRef/name", "identity-secrets"),
+                    ]
+                    .into_iter()
+                    .all(|(path, expected)| {
+                        sources.iter().any(|source| {
+                            source.pointer(path).and_then(serde_json::Value::as_str)
+                                == Some(expected)
                         })
                     })
-        })
-        .count();
-    if matches == 1 {
-        Ok(())
-    } else {
-        Err(Failure::new(
+                })
+        });
+    let container = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let name = container.get("name")?.as_str()?;
+    (!name.is_empty()).then_some((name, container))
+}
+
+fn require_settings_bindings(deployment: &serde_json::Value) -> Result<(), Failure> {
+    identity_container(deployment).map(|_| ()).ok_or_else(|| {
+        Failure::new(
             Code::Unavailable,
             "The selected identity deployment does not declare the required settings sources.",
-        ))
-    }
+        )
+    })
 }
 
 fn providers(data: &Values) -> Result<Vec<Provider>, Failure> {
@@ -611,7 +653,8 @@ pub(super) fn run(
     "FR-103-AC-2",
     "FR-103-AC-3",
     "FR-103-AC-4",
-    "FR-103-AC-5"
+    "FR-103-AC-5",
+    "FR-103-AC-6"
 )]
 fn run_with(
     request: Request,
@@ -644,6 +687,7 @@ fn run_with(
     }
     let mut settings = before.data.clone();
     let mut secrets = before_secrets.data.clone();
+    let mut reference = None;
     let report = match request.command {
         Command::EmailShow => email_report(&settings),
         Command::ModeShow(setting) => {
@@ -659,7 +703,11 @@ fn run_with(
             report
         }
         Command::SocialShow(id) => social_report(&id, &settings, &secrets)?,
-        Command::EmailEnable(smtp) => enable_email(smtp, &mut settings, &mut secrets, read)?,
+        Command::EmailEnable(smtp) => {
+            let key = enable_email(smtp, &mut settings, &mut secrets, read)?;
+            reference = Some(CredentialReference::Smtp(key));
+            Report::new("Email delivery enabled.")
+        }
         Command::EmailDisable => {
             if RESET.read(&settings) == Some("email") {
                 return Err(Failure::new(
@@ -681,7 +729,14 @@ fn run_with(
             Report::new("Identity policy updated.")
         }
         Command::SocialAdd(provider, input) => {
-            add_social(*provider, input, &mut settings, &mut secrets, read)?
+            reference = Some(add_social(
+                *provider,
+                input,
+                &mut settings,
+                &mut secrets,
+                read,
+            )?);
+            Report::new("Social provider saved.")
         }
         Command::SocialRemove(id) => {
             let mut current = providers(&settings)?;
@@ -693,50 +748,139 @@ fn run_with(
         }
     };
     if mutates {
-        let credential_changed = before_secrets.data != secrets;
-        if credential_changed {
-            store.write(Object::Secret, &before_secrets, &secrets)?;
-        }
-        store
-            .write(Object::Config, &before, &settings)
-            .map_err(|error| {
-                if credential_changed {
-                    partial(
-                        &error,
-                        "Credential data was written. The settings update is unresolved.",
-                    )
-                } else {
-                    error
-                }
-            })?;
-        reconcile(store, &before.data, &settings, credentials, request.timeout)?;
+        apply_settings(
+            store,
+            &before,
+            before_secrets,
+            &settings,
+            &secrets,
+            reference,
+            request.timeout,
+        )?;
     }
     Ok(report)
+}
+
+fn apply_settings(
+    store: &impl Store,
+    before: &Versioned,
+    before_secrets: Versioned,
+    settings: &Values,
+    secrets: &Values,
+    reference: Option<CredentialReference>,
+    timeout: Duration,
+) -> Result<(), Failure> {
+    let credential_changed = &before_secrets.data != secrets;
+    let credential = if let Some(reference) = reference {
+        let version = if credential_changed {
+            store
+                .write(Object::Secret, &before_secrets, secrets)
+                .map_err(|error| partial(&error, "Credential write outcome is unresolved."))?
+        } else {
+            before_secrets.version
+        }
+        .ok_or_else(Failure::protocol)?;
+        let value = secrets.get(reference.key()).ok_or_else(Failure::protocol)?;
+        let binding = CredentialBinding {
+            reference,
+            version,
+            value,
+        };
+        binding.check_secret(store)?;
+        Some(binding)
+    } else {
+        None
+    };
+    store
+        .write(Object::Config, before, settings)
+        .map_err(|error| {
+            if credential_changed {
+                partial(
+                    &error,
+                    "Credential data was written. The settings update is unresolved.",
+                )
+            } else {
+                error
+            }
+        })?;
+    reconcile(store, &before.data, settings, credential.as_ref(), timeout)
+}
+
+enum CredentialReference {
+    Smtp(String),
+    Social { id: String, key: String },
+}
+
+impl CredentialReference {
+    fn key(&self) -> &str {
+        match self {
+            Self::Smtp(key) | Self::Social { key, .. } => key,
+        }
+    }
+}
+
+struct CredentialBinding<'a> {
+    reference: CredentialReference,
+    version: String,
+    value: &'a str,
+}
+
+impl CredentialBinding<'_> {
+    fn check_secret(&self, store: &impl Store) -> Result<(), Failure> {
+        let observed = store
+            .read(Object::Secret)
+            .map_err(|error| partial(&error, "The required credential could not be observed."))?;
+        if observed.version.as_deref() != Some(self.version.as_str())
+            || observed.data.get(self.reference.key()).map(String::as_str) != Some(self.value)
+        {
+            return Err(Failure::new(
+                Code::Conflict,
+                "The required credential or its Secret version changed during reconciliation.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_reference(&self, config: &Values) -> Result<(), Failure> {
+        let matches = match &self.reference {
+            CredentialReference::Smtp(key) => config.get(SMTP_REF) == Some(key),
+            CredentialReference::Social { id, key } => providers(config)?
+                .iter()
+                .any(|provider| &provider.id == id && &provider.client_secret_ref == key),
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                Code::Conflict,
+                "The required credential reference changed during reconciliation.",
+            ))
+        }
+    }
 }
 
 fn reconcile(
     store: &impl Store,
     before: &Values,
     desired: &Values,
-    credentials: bool,
+    credential: Option<&CredentialBinding<'_>>,
     timeout: Duration,
 ) -> Result<(), Failure> {
     let observed = store
         .read(Object::Config)
         .map_err(|error| partial(&error, "Settings were submitted. Readback failed."))?;
     check_changes(before, &observed.data, desired)?;
-    let secret_version = if credentials {
-        store
-            .read(Object::Secret)
-            .map_err(|error| partial(&error, "Settings were written. Credential readback failed."))?
-            .version
+    let secret_version = if let Some(binding) = credential {
+        binding.check_reference(&observed.data)?;
+        binding.check_secret(store)?;
+        &binding.version
     } else {
-        None
+        "unchanged"
     };
     let versions = format!(
         "{}:{}",
         observed.version.as_deref().unwrap_or("absent"),
-        secret_version.as_deref().unwrap_or("unchanged")
+        secret_version
     );
     store.rollout(&versions, timeout).map_err(|error| {
         partial(
@@ -750,7 +894,12 @@ fn reconcile(
             "The rollout was observed. Final settings readback failed.",
         )
     })?;
-    check_changes(before, &final_settings.data, desired)
+    check_changes(before, &final_settings.data, desired)?;
+    if let Some(binding) = credential {
+        binding.check_reference(&final_settings.data)?;
+        binding.check_secret(store)?;
+    }
+    Ok(())
 }
 
 fn partial(error: &Failure, message: &'static str) -> Failure {
@@ -783,7 +932,7 @@ fn enable_email(
     settings: &mut Values,
     secrets: &mut Values,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
-) -> Result<Report, Failure> {
+) -> Result<String, Failure> {
     let reference = if smtp.password_input {
         secrets.insert(SMTP_PASSWORD.into(), credential_input(read)?.to_string());
         SMTP_PASSWORD.to_owned()
@@ -798,8 +947,8 @@ fn enable_email(
     SMTP_USER.set(settings, smtp.user);
     SMTP_FROM.set(settings, smtp.from);
     SMTP_STARTTLS.set(settings, smtp.starttls.to_string());
-    settings.insert(SMTP_REF.into(), reference);
-    Ok(Report::new("Email delivery enabled."))
+    settings.insert(SMTP_REF.into(), reference.clone());
+    Ok(reference)
 }
 
 fn add_social(
@@ -808,7 +957,7 @@ fn add_social(
     settings: &mut Values,
     secrets: &mut Values,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
-) -> Result<Report, Failure> {
+) -> Result<CredentialReference, Failure> {
     let mut current = providers(settings)?;
     let existing = current.iter().find(|entry| entry.id == provider.id);
     if current.iter().any(|entry| {
@@ -837,10 +986,14 @@ fn add_social(
             "Supply a provider credential through --client-secret-stdin.",
         ));
     }
+    let reference = CredentialReference::Social {
+        id: provider.id.clone(),
+        key: provider.client_secret_ref.clone(),
+    };
     current.retain(|entry| entry.id != provider.id);
     current.push(provider);
     set_providers(settings, &current)?;
-    Ok(Report::new("Social provider saved."))
+    Ok(reference)
 }
 
 fn social_report(id: &str, settings: &Values, secrets: &Values) -> Result<Report, Failure> {
@@ -927,14 +1080,78 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    #[trace("FR-103-AC-7")]
+    fn settings_admit_the_released_container_by_its_declared_sources() {
+        let sources = serde_json::json!([
+            {"configMapRef":{"name":"identity-config"}},
+            {"secretRef":{"name":"identity-secrets"}}
+        ]);
+        let declaring = serde_json::json!({"name":"fastapi","envFrom":sources});
+        let sidecar = serde_json::json!({"name":"identity"});
+        let deployment = |containers: serde_json::Value| serde_json::json!({"spec":{"template":{"spec":{"containers":containers}}}});
+        let released = deployment(serde_json::json!([sidecar, declaring]));
+        assert!(require_settings_bindings(&released).is_ok());
+        assert_eq!(
+            identity_container(&released).map(|(name, _)| name),
+            Some("fastapi")
+        );
+        for containers in [
+            serde_json::json!([sidecar]),
+            serde_json::json!([declaring, {"name":"second","envFrom":sources}]),
+        ] {
+            assert_eq!(
+                require_settings_bindings(&deployment(containers))
+                    .err()
+                    .map(|error| error.code),
+                Some(Code::Unavailable)
+            );
+        }
+    }
+
     #[derive(Default)]
     struct Recorded {
         settings: RefCell<Values>,
         secrets: RefCell<Values>,
         config_writes: Cell<u32>,
         secret_writes: Cell<u32>,
+        secret_version: Cell<u32>,
         rollouts: Cell<u32>,
         restore_reference: Cell<bool>,
+        credential_change: Cell<Option<(ChangeStage, SecretChange)>>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChangeStage {
+        AfterSecretWrite,
+        AfterConfigWrite,
+        DuringRollout,
+    }
+
+    #[derive(Clone, Copy)]
+    enum SecretChange {
+        Replace,
+        Remove,
+    }
+
+    impl Recorded {
+        fn interfere(&self, stage: ChangeStage) {
+            if let Some((expected, change)) = self.credential_change.get()
+                && stage == expected
+            {
+                match change {
+                    SecretChange::Replace => {
+                        self.secrets
+                            .borrow_mut()
+                            .insert(SMTP_PASSWORD.into(), STANDARD.encode("externally replaced"));
+                    }
+                    SecretChange::Remove => {
+                        self.secrets.borrow_mut().remove(SMTP_PASSWORD);
+                    }
+                }
+                self.secret_version.set(self.secret_version.get() + 1);
+            }
+        }
     }
 
     impl Store for Recorded {
@@ -949,7 +1166,7 @@ mod tests {
         fn read(&self, object: Object) -> Result<Versioned, Failure> {
             let (version, data) = match object {
                 Object::Config => (self.config_writes.get(), self.settings.borrow()),
-                Object::Secret => (self.secret_writes.get(), self.secrets.borrow()),
+                Object::Secret => (self.secret_version.get(), self.secrets.borrow()),
             };
             Ok(Versioned {
                 version: Some(version.to_string()),
@@ -957,9 +1174,14 @@ mod tests {
             })
         }
 
-        fn write(&self, object: Object, before: &Versioned, after: &Values) -> Result<(), Failure> {
+        fn write(
+            &self,
+            object: Object,
+            before: &Versioned,
+            after: &Values,
+        ) -> Result<Option<String>, Failure> {
             if before.data == *after {
-                return Ok(());
+                return Ok(before.version.clone());
             }
             match object {
                 Object::Config => {
@@ -967,20 +1189,26 @@ mod tests {
                     if !self.restore_reference.replace(false) {
                         self.settings.replace(after.clone());
                     }
+                    self.interfere(ChangeStage::AfterConfigWrite);
+                    Ok(Some(self.config_writes.get().to_string()))
                 }
                 Object::Secret => {
                     for key in before.data.keys() {
                         assert!(after.contains_key(key));
                     }
                     self.secret_writes.set(self.secret_writes.get() + 1);
+                    self.secret_version.set(self.secret_version.get() + 1);
                     self.secrets.replace(after.clone());
+                    let published = self.secret_version.get().to_string();
+                    self.interfere(ChangeStage::AfterSecretWrite);
+                    Ok(Some(published))
                 }
             }
-            Ok(())
         }
 
         fn rollout(&self, _: &str, _: Duration) -> Result<(), Failure> {
             self.rollouts.set(self.rollouts.get() + 1);
+            self.interfere(ChangeStage::DuringRollout);
             Ok(())
         }
     }
@@ -1080,5 +1308,43 @@ mod tests {
         assert_eq!(fixture.config_writes.get(), 2);
         assert_eq!(fixture.secret_writes.get(), 1);
         Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-6")]
+    fn credential_replacement_or_removal_prevents_rollout_success() {
+        for (stage, expected_config_writes, expected_rollouts) in [
+            (ChangeStage::AfterSecretWrite, 0, 0),
+            (ChangeStage::AfterConfigWrite, 1, 0),
+            (ChangeStage::DuringRollout, 1, 1),
+        ] {
+            for change in [SecretChange::Replace, SecretChange::Remove] {
+                let fixture = Recorded::default();
+                fixture
+                    .secrets
+                    .borrow_mut()
+                    .insert("NEIGHBOR".into(), "untouched".into());
+                fixture.credential_change.set(Some((stage, change)));
+                let result = run_with(
+                    request(Command::EmailEnable(Smtp {
+                        host: "fixture.example.test".into(),
+                        port: 587,
+                        user: "fixture".into(),
+                        from: "user@example.test".into(),
+                        starttls: true,
+                        password_input: true,
+                    })),
+                    &fixture,
+                    || Ok(Zeroizing::new("test-smtp-credential".into())),
+                );
+                assert_eq!(result.err().map(|error| error.code), Some(Code::Conflict));
+                assert_eq!(fixture.config_writes.get(), expected_config_writes);
+                assert_eq!(fixture.rollouts.get(), expected_rollouts);
+                assert_eq!(
+                    fixture.secrets.borrow().get("NEIGHBOR").map(String::as_str),
+                    Some("untouched")
+                );
+            }
+        }
     }
 }

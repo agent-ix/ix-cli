@@ -140,9 +140,9 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
             )
         };
         let plan = if let Some(recorded) = self.selection.get() {
-            decide(Some(*recorded))
+            decide(Some(recorded.clone()))
         } else {
-            *self.selection.get_or_init(|| decide(None))
+            self.selection.get_or_init(|| decide(None)).clone()
         }?;
         Ok(match plan {
             BackendPlan::Keyring => BackendSelection {
@@ -151,7 +151,7 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
             },
             BackendPlan::AgeFile { fallback } => BackendSelection {
                 backend: Backend::AgeFile,
-                fallback: fallback.map(SecretsError::code),
+                fallback: fallback.as_ref().map(SecretsError::code),
             },
         })
     }

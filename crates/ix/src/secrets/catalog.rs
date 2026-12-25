@@ -17,7 +17,7 @@ use ix_secrets::{
 };
 use ix_trace_rs::implements;
 
-use super::{InvocationSecrets, session_for};
+use super::{InvocationSecrets, admitted_root, session_for};
 use crate::diagnostics::HostError;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -58,7 +58,7 @@ impl<K: Keyring + Copy> CatalogCredentialLookup for CatalogCredentials<'_, K> {
         source: &CatalogSource,
         reference: &CatalogCredentialRef,
     ) -> Result<CatalogAuthorization, CatalogError> {
-        let root = canonical_root(self.roots).map_err(unavailable)?;
+        let root = admitted_root(self.roots.user());
         let current = registry(&root).list().map_err(|_| denied())?;
         let registered = current
             .iter()
@@ -71,7 +71,7 @@ impl<K: Keyring + Copy> CatalogCredentialLookup for CatalogCredentials<'_, K> {
         ) {
             return Err(denied());
         }
-        let declaration = address(&root, source, reference).map_err(unavailable)?;
+        let declaration = address(&root, source, reference).map_err(|error| unavailable(&error))?;
         let (pinned_root, session) = self
             .session
             .get_or_init(|| {
@@ -87,7 +87,7 @@ impl<K: Keyring + Copy> CatalogCredentialLookup for CatalogCredentials<'_, K> {
         }
         let resolved = session
             .resolve(&declaration, None)
-            .map_err(unavailable)?
+            .map_err(|error| unavailable(&error))?
             .ok_or_else(denied)?;
         CatalogAuthorization::try_new(resolved.value.expose_secret())
     }
@@ -98,7 +98,7 @@ pub(crate) fn management_declaration(
     roots: &ConfigRoots,
     reference: &CatalogCredentialRef,
 ) -> Result<(Declaration, PathBuf), SecretsError> {
-    let root = canonical_root(roots)?;
+    let root = admitted_root(roots.user());
     let sources = registry(&root)
         .list()
         .map_err(|_| SecretsErrorCode::CatalogBindingDenied)?;
@@ -112,13 +112,6 @@ pub(crate) fn management_declaration(
         return Err(SecretsErrorCode::CatalogBindingDenied.into());
     }
     Ok((address(&root, source, reference)?, root))
-}
-
-fn canonical_root(roots: &ConfigRoots) -> Result<PathBuf, SecretsError> {
-    roots
-        .user()
-        .canonicalize()
-        .map_err(|_| SecretsErrorCode::CatalogBindingDenied.into())
 }
 
 fn private_reference(source: &CatalogSource) -> Option<&CatalogCredentialRef> {
@@ -146,13 +139,19 @@ fn address(
 }
 
 fn denied() -> CatalogError {
-    unavailable(SecretsErrorCode::CatalogBindingDenied.into())
+    unavailable(&SecretsErrorCode::CatalogBindingDenied.into())
 }
 
-fn unavailable(error: SecretsError) -> CatalogError {
-    CatalogError::new(
-        CatalogErrorCode::CredentialUnavailable,
-        "private catalog authorization is unavailable",
-    )
-    .with_context("reason", error.code().as_str())
+fn unavailable(error: &SecretsError) -> CatalogError {
+    let message = "private catalog authorization is unavailable";
+    let reason = error.code().as_str();
+    match error.path() {
+        None => CatalogError::new(CatalogErrorCode::CredentialUnavailable, message),
+        Some(path) => CatalogError::new(
+            CatalogErrorCode::CredentialUnavailable,
+            format!("{message}: {error}"),
+        )
+        .with_context("path", path.display().to_string()),
+    }
+    .with_context("reason", reason)
 }
