@@ -16,3 +16,5 @@ Rust host.
 - [FR-171 Log in to a service host](./FR-171-log-in-to-a-service-host.md)
 - [FR-172 Keep login sessions separate for each host](./FR-172-isolate-login-sessions.md)
 - [FR-173 Run ix-flow through an adapter module](./FR-173-run-ix-flow-through-an-adapter.md)
+- [FR-200 Reserve Agent IX tool roots](./FR-200-reserve-tool-roots.md)
+- [FR-201 Give team tool modules their variables](./FR-201-tool-module-environment.md)
