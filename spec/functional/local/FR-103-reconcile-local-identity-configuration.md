@@ -16,7 +16,7 @@ The local identity controller SHALL preserve identity email, social, registratio
 
 ## Behavior
 
-Read and write the owned settings in `auth/identity-config` and `auth/identity-secrets`. Distinguish observed missing data from authorization or decoding failures. Read old dotted keys and current environment keys, preferring a valid current value when both exist. Preserve unrelated entries. Render only redacted read projections. Require operation-specific Kubernetes rights for configuration and a supported identity endpoint for email testing.
+Read and write the owned settings in `auth/identity-config` and `auth/identity-secrets`. Distinguish observed missing data from authorization or decoding failures. Read old dotted keys and current environment keys, preferring a valid current value when both exist. Preserve unrelated entries. Render only redacted read projections. Require operation-specific Kubernetes rights for configuration and a supported identity endpoint for email testing. A mutation SHALL require the deployment's single [identity container](./FR-097-recover-the-local-administrator.md), selected by its declared settings sources under whatever name the chart gives it.
 
 Email enable validates SMTP host, port, username, sender and STARTTLS setting. Accept the password only through `--smtp-password-stdin`. Missing new input retains an existing credential when valid for the effective configuration. Reject a missing required credential before mutation. Email disable preserves the invariant that email-mode reset requires enabled email. `email test <to>` sends a structured recipient through the approved identity endpoint.
 
@@ -38,6 +38,7 @@ When a settings mutation writes or retains a credential reference, the controlle
 | FR-103-AC-4 | Denied or malformed reads prevent writes. A conflict, failure between writes, or timeout reports the last confirmed stage. Retry observes resource versions and deployment generation, preserving unrelated concurrent values and skipping an already requested rollout. | Test |
 | FR-103-AC-5 | After social removal writes its ConfigMap change, an external writer restores the reference without changing the Secret version. The restored reference still resolves, and observing it reports conflict. Removal and a fresh retry issue zero Secret-key deletions, and a completed reference removal reports deferred cleanup. | Test |
 | FR-103-AC-6 | An external writer replaces or removes the selected credential after publication or while rollout runs. Each case returns conflict or unresolved with no success result. Before a rollout request, observed drift prevents that request. Unrelated keys survive. | Test |
+| FR-103-AC-7 | The released chart's `fastapi` container, beside a sidecar, admits a settings mutation. No container or two containers declaring both settings sources refuse it. | Test |
 
 ## Dependencies
 
