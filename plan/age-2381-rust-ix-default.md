@@ -23,12 +23,12 @@ All slices are in `ix-cli`.
 | Wave | Slice | Content |
 | --- | --- | --- |
 | 1 | A | Parity report and fixes from the AGE-2360 suites; the list of accepted differences |
-| 1 | B | FR-204: `ix config takeover` and `--undo`, the check for a TypeScript `ix` before each age write, coerced-boolean report, refusal on macOS, XFS and OverlayFS, cluster carry-over tests |
+| 1 | B | FR-204: `ix config takeover` and `--undo`, the check for a TypeScript `ix` before each age write, the notice and confirmation for doubtful `true` settings, which every switched user reaches without a takeover (amends FR-087), refusal on macOS, XFS and OverlayFS, cluster carry-over tests |
 | 1 | C | FR-205: npm package and platform packages built from the release archives, `os` and `cpu` limits, launcher refusal, npm update owner, package README, amend FR-057, FR-139, FR-140 |
 | 2 | D | One combined build and test of wave 1, one review, one PR |
 | 3 | E | Publish under a pre-release dist-tag (owner approval), run daily on our machines with the TypeScript `ix` still installed |
 | 3 | F | Recovery drill and one service's end-to-end tests on the Rust `ix` |
-| 4 | G | Owner decides; move `latest`; release notes and documents with the switch commands, the takeover command and the last TypeScript version for unsupported platforms |
+| 4 | G | Owner decides; move `latest`; release notes and documents with the switch commands, the takeover command, the settings to confirm and the last TypeScript version for unsupported platforms |
 
 The daily period needs the two installed side by side under different command paths. Takeover (B) is exercised on copies of real homes with the TypeScript `ix` off `PATH`. On the daily machines it is refused while the TypeScript `ix` is on `PATH`, because the two have no shared write lock. Secrets in the age store are written there with the TypeScript `ix`.
 

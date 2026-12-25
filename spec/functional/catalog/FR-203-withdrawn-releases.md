@@ -76,6 +76,8 @@ The host never uninstalls or replaces a module by itself.
 | FR-203-AC-4 | A `lifted` record with a higher revision makes the release installable and an installed copy run without a notice. | Test |
 | FR-203-AC-5 | The notice and the denial name the replacement version. With no replacement, and with a withdrawn one, they say that no fixed version is available. | Test |
 | FR-203-AC-6 | With the same module, version and digest installed from source A, a `blocked` withdrawal in source B leaves the copy running and installable from A. The same withdrawal in source A stops it. | Test |
+| FR-203-AC-7 | An index that carries a recorded revision with different content is refused as invalid, and the record stays in force. | Test |
+| FR-203-AC-8 | After its source is removed, a `blocked` installed copy is still refused. | Test |
 
 ## Dependencies
 

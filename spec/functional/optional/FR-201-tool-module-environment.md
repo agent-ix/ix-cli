@@ -38,7 +38,6 @@ The list belongs to the host's assignment. A manifest cannot extend it. The
 list of a private module comes with its assignment under
 [FR-200](./FR-200-reserve-tool-roots.md#assignments-from-a-private-source).
 
-The table was read from `ix-board` at `4371ae8` and `ix-relay` at `99afaf2`.
 Each module release compares the variables that its program reads with the
 host's list. A missing name is added here before that release is listed.
 

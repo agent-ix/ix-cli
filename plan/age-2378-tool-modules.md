@@ -14,9 +14,9 @@ All use `ix-cli-kit`. Release readiness differs:
 
 ## Prerequisites
 
-- AGE-2370: the official catalog exists and registers in the host.
+- AGE-2370: the official catalog exists and registers in the host, and the index format has `assignments`. AGE-2370 carries that format change, so this plan waits for nothing in AGE-2380.
 - AGE-2374: the Quire module is the pattern (manifest, per-platform archive, catalog entry proposal, install ownership in `ix-cli-kit` self-update).
-- Private source: [FR-200](../spec/functional/optional/FR-200-reserve-tool-roots.md#assignments-from-a-private-source) gives a private module its root and variables through the private index, so no public file names it. The `assignments` field has to be in the index format before the first public `ix` release, because released hosts reject unknown fields. Which endpoint is the private source is owner decision 5.
+- Private source: [FR-200](../spec/functional/optional/FR-200-reserve-tool-roots.md#assignments-from-a-private-source) gives a private module its root and variables through the private index, so no public file names it. Which endpoint is the private source is owner decision 5.
 - Artifact delivery: [FR-116](../spec/functional/catalog/FR-116-locate-locked-artifacts.md) reads a package from the index's own HTTPS origin and refuses redirects. GitHub release downloads redirect. AGE-2370 has to settle this before any module here can be listed.
 
 ## Work slices
@@ -27,7 +27,7 @@ All use `ix-cli-kit`. Release readiness differs:
 | 1 | B | `engineering-assurance` | Manifest, archives, missing platforms, self-update source. Files the program needs at run time go in the archive. |
 | 1 | C | `signet` | Release workflow (tag or manual trigger only), first tag, archives, manifest. Decide which of the broker and platform helpers ship. |
 | 1 | D | private | See the Linear ticket. |
-| 2 | E | `ix-cli` | All of FR-200 and FR-201: the whole public table, `board` and `relay` included, private assignments and the variable lists. One change, one build. AGE-2379 has no `ix-cli` slice of its own. |
+| 2 | E | `ix-cli` | All of FR-200 and FR-201: the whole public table, `board` and `relay` included, private assignments, the variable lists, and the first-party source rule of [FR-202](../spec/functional/catalog/FR-202-listing-provenance.md#first-party) that they rest on. AGE-2380 adds what FR-202 shows. One change, one build. AGE-2379 has no `ix-cli` slice of its own. |
 | 2 | F | `agent-plugins` | Catalog entries, from each repository's release proposal |
 | 3 | G | all | Acceptance on a clean machine for each platform, standalone install beside it |
 
