@@ -731,48 +731,62 @@ fn run_with(
         }
     };
     if mutates {
-        let credential_changed = before_secrets.data != secrets;
-        let credential = if let Some(reference) = reference {
-            let version = if credential_changed {
-                store
-                    .write(Object::Secret, &before_secrets, &secrets)
-                    .map_err(|error| partial(&error, "Credential write outcome is unresolved."))?
-            } else {
-                before_secrets.version
-            }
-            .ok_or_else(Failure::protocol)?;
-            let value = secrets.get(reference.key()).ok_or_else(Failure::protocol)?;
-            let binding = CredentialBinding {
-                reference,
-                version,
-                value,
-            };
-            binding.check_secret(store)?;
-            Some(binding)
-        } else {
-            None
-        };
-        store
-            .write(Object::Config, &before, &settings)
-            .map_err(|error| {
-                if credential_changed {
-                    partial(
-                        &error,
-                        "Credential data was written. The settings update is unresolved.",
-                    )
-                } else {
-                    error
-                }
-            })?;
-        reconcile(
+        apply_settings(
             store,
-            &before.data,
+            &before,
+            before_secrets,
             &settings,
-            credential.as_ref(),
+            &secrets,
+            reference,
             request.timeout,
         )?;
     }
     Ok(report)
+}
+
+fn apply_settings(
+    store: &impl Store,
+    before: &Versioned,
+    before_secrets: Versioned,
+    settings: &Values,
+    secrets: &Values,
+    reference: Option<CredentialReference>,
+    timeout: Duration,
+) -> Result<(), Failure> {
+    let credential_changed = &before_secrets.data != secrets;
+    let credential = if let Some(reference) = reference {
+        let version = if credential_changed {
+            store
+                .write(Object::Secret, &before_secrets, secrets)
+                .map_err(|error| partial(&error, "Credential write outcome is unresolved."))?
+        } else {
+            before_secrets.version
+        }
+        .ok_or_else(Failure::protocol)?;
+        let value = secrets.get(reference.key()).ok_or_else(Failure::protocol)?;
+        let binding = CredentialBinding {
+            reference,
+            version,
+            value,
+        };
+        binding.check_secret(store)?;
+        Some(binding)
+    } else {
+        None
+    };
+    store
+        .write(Object::Config, before, settings)
+        .map_err(|error| {
+            if credential_changed {
+                partial(
+                    &error,
+                    "Credential data was written. The settings update is unresolved.",
+                )
+            } else {
+                error
+            }
+        })?;
+    reconcile(store, &before.data, settings, credential.as_ref(), timeout)
 }
 
 enum CredentialReference {
