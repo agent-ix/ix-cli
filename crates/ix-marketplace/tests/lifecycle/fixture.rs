@@ -140,6 +140,13 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn for_scope(&self, scope: InstallScope) -> Self {
+        Self {
+            scope,
+            ..self.clone()
+        }
+    }
+
     pub(super) fn installer<'a>(
         &'a self,
         trust: &'a Trust,
@@ -318,7 +325,6 @@ impl AuthorityRead for TrustRead<'_> {
             ArtifactOrigin::Link { directory } => {
                 Ok(TrustId(if directory.ends_with("one") { 2 } else { 3 }))
             }
-            _ => unreachable!(),
         }
     }
 }

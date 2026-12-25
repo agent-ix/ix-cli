@@ -20,7 +20,7 @@ use ix_marketplace::lifecycle::{
 use ix_trace_rs::trace;
 use serde_json::json;
 
-use fixture::{Catalog, Fault, Fixture, Manifest, Package, add};
+use fixture::{Fault, Fixture, Manifest, Package, add};
 
 #[test]
 #[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
@@ -452,10 +452,7 @@ fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
     let project_dir = fixture.root.join("project");
     fs::create_dir(&project_dir).unwrap();
     let project = InstallScope::project(&fixture.root, &project_dir).unwrap();
-    let scoped_fixture = Catalog {
-        scope: project,
-        ..fixture.catalog.clone()
-    };
+    let scoped_fixture = fixture.catalog.for_scope(project);
     let installer =
         scoped_fixture.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
     let project_receipt = add(
