@@ -41,7 +41,7 @@ The staging directory then holds:
 
 | File | Content |
 |---|---|
-| `ix-<version>-<os>-<arch>.tar.gz` | `ix` and `LICENSE` |
+| `ix-<version>-<os>-<arch>.tar.gz` | `ix` and `LICENSE`, in a directory with the archive's name |
 | `agent-ix-ix-native-<os>-<cpu>-<version>.tgz` | The same `ix` as a private npm package |
 | `candidate.json` | Version, target, source revision, `Cargo.lock` digest, Git dependencies, toolchain, digests, previous build, persistence formats and publication state |
 | `verification.json` | Written only when every check passes: digests and the base and activated command inventories |
@@ -71,7 +71,8 @@ for the candidate.
    npm install --offline --ignore-scripts --prefix <npm-dir> <staging-dir>/agent-ix-ix-native-<os>-<cpu>-<version>.tgz
    ```
 
-4. Run the installed binary by its full path. `ix update` reports manual
+4. Run the installed binary by its full path, which for the archive is
+   `<native-dir>/ix-<version>-<os>-<arch>/ix`. `ix update` reports manual
    instructions for both installs, because neither has a Cargo receipt.
 5. Publishing, changing the default `ix` and changing other tools' installs each
    need their own decision. None of them is part of this procedure.
