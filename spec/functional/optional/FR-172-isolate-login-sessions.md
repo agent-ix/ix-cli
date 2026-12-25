@@ -46,6 +46,21 @@ refuses its login with `host_conflict`.
 
 ## Operations
 
+### lock
+
+The module shall hold one exclusive lock per host while a login performs
+begin and complete, and while a logout performs clear. A command that finds
+the lock taken waits for it. The operating system releases the lock when its
+process ends. Commands for different hosts do not wait for each other.
+
+A login takes the lock after the approval, so that a pending approval blocks
+no other command. The lock is an empty owner-only file `auth/<slug>.lock` in
+the user configuration root. The module keeps the file after a logout. A
+logout that finds nothing to delete takes no lock.
+
+The npm entrypoint takes no such lock. An overlapping npm login or logout for
+the same host is outside this guarantee.
+
 ### begin
 
 Confirm that the store accepts a write and that the configuration file is
@@ -58,9 +73,11 @@ none. Write the access token. Publish the complete record last.
 
 ### clear
 
-Mark the record incomplete, delete both tokens, then remove the record. If
-another command changed the record in the meantime, then the logout keeps it
-and fails with `config_conflict`.
+After taking the lock, read the record again. If it differs from the record
+that the logout selected, then keep the record and its tokens and fail with
+`config_conflict`. If another logout already removed it, then report the host
+as absent. Otherwise mark the record incomplete, delete both tokens and remove
+the record.
 
 `ix logout --host <host>` clears one host, also when only its tokens remain.
 `ix logout` clears each recorded host in slug order and continues after a
@@ -75,8 +92,9 @@ one host. The command reads no credential store. Without a session it says so,
 names `ix login <host>` and exits 0.
 
 If the configuration file cannot be read or validated, then each command fails
-instead of reporting that no session exists. A command that fails, or that
-leaves a selected session in place, exits 1.
+instead of reporting that no session exists. Invalid arguments exit Invalid
+under [FR-049](../host/FR-049-host-dispatch-lifecycle.md). Any other failure,
+and a logout that leaves a selected session in place, exits 1.
 
 ## States
 
@@ -108,12 +126,13 @@ the host recovers from Incomplete.
 | FR-172-AC-1 | Log in to two fixture hosts and log out of one. The other host's record and tokens are unchanged and `whoami` still lists it. The cleared host is reported as not logged in. | Test |
 | FR-172-AC-2 | `whoami` reports host, audience and expiry, marks expired and incomplete sessions, and exits 0 for no session and for an unknown host. It makes zero credential store calls. | Test |
 | FR-172-AC-3 | A failure injected at each store and configuration write of a login leaves the previous session or an incomplete one, never a complete record with mismatched tokens. A repeated login succeeds. | Test |
-| FR-172-AC-4 | With two sessions and a deletion that fails for one, `logout` clears the other, reports the failure, exits 1 and keeps an incomplete record of the failed host. A repeated logout clears it. A record that changed during the logout stays, with `config_conflict`. | Test |
+| FR-172-AC-4 | With two sessions and a deletion that fails for one, `logout` clears the other, reports the failure, exits 1 and keeps an incomplete record of the failed host. A repeated logout clears it. | Test |
 | FR-172-AC-5 | `logout` without a session reports that nothing was stored and exits 0. Without `--host` it makes zero store calls. With `--host` it also deletes tokens that have no record. | Test |
 | FR-172-AC-6 | A shared read-only age store and an invalid configuration file each refuse a login with zero requests and no state change. An invalid configuration file also fails `whoami` and `logout`. | Test |
 | FR-172-AC-7 | Slugs equal the baseline's output for names, ports, addresses and separator variants. A record that names another host is neither overwritten nor cleared through the colliding slug. | Test |
 | FR-172-AC-8 | A session or backend setting in project configuration has no effect on the three commands. | Test |
-| FR-172-AC-9 | Logging out of a complete session whose tokens are absent from the selected store removes the record and warns. | Test |
+| FR-172-AC-9 | Logging out of a complete session whose tokens are absent from the selected store removes the record, warns with `tokens_missing` and exits 0. | Test |
+| FR-172-AC-10 | A login that finishes after a logout selected the record, but before the logout has the lock, keeps its record and tokens, and the logout fails with `config_conflict`. A login that overlaps a logout or another login that holds the lock waits, and then stores a complete record with its own tokens. | Test |
 
 ## Dependencies
 

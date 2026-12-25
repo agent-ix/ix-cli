@@ -61,7 +61,9 @@ follows no redirect and uses no proxy.
 | `expired_token`, or the end of the code lifetime | `expired_token` |
 | Anything else | `token_failed` |
 
-A failed login exits 1, the baseline status, with one diagnostic on stderr and
+Invalid arguments exit Invalid under
+[FR-049](../host/FR-049-host-dispatch-lifecycle.md). Any other failed login
+exits 1, the baseline status. Each failure writes one diagnostic on stderr and
 nothing on stdout. Diagnostics carry a stable code and at most the HTTP
 status. The module writes no token, device code or service-supplied error text
 to any stream or to configuration.
