@@ -39,3 +39,4 @@ Use trace tags with criterion IDs and deterministic hooks at the transition
 under test. Assert the typed result, committed snapshot and relevant
 call logs. Use isolated roots and positive synchronization events instead
 of ambient installations or timing-based race assertions.
+* [FR-201 Report the lifecycle state of each module receipt](./FR-201-report-module-state.md)

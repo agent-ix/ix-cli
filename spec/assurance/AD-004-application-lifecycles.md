@@ -133,7 +133,7 @@ Absent -> Creating -> Ready <-> Degraded
 | `Ready` | The deployed revision records the intent, and all rendered workloads and credentials match. |
 | `Degraded(reason)` | The release exists. The reason is `helm_failed`, `workload_failed`, `workload_pending` or `intent_differs`. |
 | `Halting` | This process uninstalls the release. |
-| `Halted` | No revision remains and claims of the release remain. |
+| `Halted` | This process removed the release and observed that no revision remains. A later read reports `Absent`, because claims name no release. |
 | `Unknown(reason)` | The reason is `unreadable`, `foreign_owner`, `operation_pending` or `intent_unrecorded`. |
 
 | From | To | Trigger and guard | Failure and recovery |
@@ -142,10 +142,10 @@ Absent -> Creating -> Ready <-> Degraded
 | `Ready`, `Degraded` | `Updating` | Apply with another intent, a changed image or a pending workload. | As above. A verified workload restart is not repeated. |
 | `Creating`, `Updating` | `Ready` | The new revision records the intent and all workloads are ready. | `Degraded`, or `Unknown` after an interruption. Apply again. |
 | `Ready`, `Degraded` | `Halting` | Halt. The recorded chart and owner match the selection. | The row is `Failed` with a code. Other rows continue. |
-| `Halting` | `Halted`, `Absent` | Revisions and owned objects are observed gone. `Absent` when no claim remains. | `Degraded` or `Unknown`. Halt again. |
-| `Unknown(operation_pending)` | `Degraded(helm_failed)` | An explicit operator recovery. No Helm process of ix holds the guard, and the pending revision is unchanged between two reads. | Unchanged. |
+| `Halting` | `Halted` | No revision remains and owned objects are gone. | `Degraded` or `Unknown`. Halt again. |
+| `Unknown(operation_pending)` | `Halting` | An explicit halt of the release that an interrupted Helm command left behind. | Unchanged, with a code. |
 
-`Unknown` permits no effect. `Change::Indeterminate` keeps this rule for the plan.
+`Unknown` permits no apply. `Change::Indeterminate` keeps this rule for the plan. Only the halt of a pending revision leaves `Unknown` through an effect.
 
 A deployment operation also reports one `Outcome` for each release. An outcome describes the attempt, and a state describes the release. `Blocked` and `Unstarted` are outcomes and never states.
 
@@ -181,6 +181,248 @@ Unavailable -> Unseeded -> Seeding -> Published -> Operational
 
 A repeated `init` in `Published` or `Operational` succeeds without a change. In `Unresolved` it refuses and names recovery. ix never seeds twice to find out the state.
 
-**Settings change.** A mutation has the stages `Read`, `SecretWritten`, `ConfigWritten`, `RollingOut` and `Settled`. Each write is bound to the resource version that was read. A lost reply is `Unresolved` and names the stage.
+**Settings change.** A mutation has the stages `Admitted`, `SecretWritten`, `ConfigWritten`, `RollingOut` and `Settled`. Each write is bound to the resource version that was read. A lost reply is `Unresolved` and names the stage.
 
 **Account operations.** They are single exchanges with a scoped grant. Invitation has the observed states `Absent`, `Pending` and `Claimed`. A lost reply of a write is `Unresolved`. ADR-003 owns their authority.
+
+### Tunnel lifecycles
+
+`ix-tunnel` owns two lifecycles. The connector is one cloudflared release on one cluster. An exposure is the intent for one application release.
+
+| Connector state | Evidence |
+|---|---|
+| `Absent` | Neither the release nor its credential Secret exists. |
+| `Applying(stage)` | This process admits the chart, writes the Secret or applies the release. |
+| `Ready` | The deployed revision matches and the workload is ready. |
+| `Degraded(reason)` | The release exists and its workload progresses or failed. |
+| `CleanupPending(reason)` | The release is gone and its Secret remains. The reason is `unfenced`, `in_use` or `changed`. |
+| `Unknown(reason)` | The chart, workload or Secret cannot be observed. |
+
+`up` moves `Absent`, `Degraded` or `CleanupPending` to `Applying`, then to `Ready`. `down` moves every state to `Absent` or `CleanupPending`. `CleanupPending` is persisted, because no cluster object proves who owns the Secret. A failed stage reports its name and leaves an observable state.
+
+| Exposure state | Evidence |
+|---|---|
+| `Unexposed` | No record exists for the release. |
+| `Applying(prior, proposed)` | The record was written before the Helm change. |
+| `Active(intent)` | The release values and the served hosts match the intent. |
+| `Drifted(intent)` | The record is `Active` and the observed values or hosts differ. This state is derived. |
+| `Removing(projection)` | The record was written before the withdrawal. |
+| `Unknown(reason)` | The record is unreadable, or the release cannot be observed. |
+
+| From | To | Trigger and guard | Failure and recovery |
+|---|---|---|---|
+| `Unexposed`, `Active`, `Drifted` | `Applying` | `expose`. Route admitted before and after the plan, release guard held. | The record stays. No automatic rollback. |
+| `Applying` | `Active` | The observed values equal the proposed projection. | A prior match can be applied again. A mixed match stays pending and names `helm rollback`. |
+| any recorded state | `Removing` | `unexpose`. | The record stays. |
+| `Removing` | `Unexposed` | The hosts are observed withdrawn. | `up` or `unexpose` continues the removal. `expose` refuses. |
+
+A connector that is `Ready` with an exposure that is `Drifted`, pending or `Unknown` is not a successful tunnel status.
+
+### Secret store lifecycle
+
+`ix-secrets` owns this lifecycle. Its subjects are the backend selection of a session and one age store.
+
+| Backend state | Evidence |
+|---|---|
+| `Keyring` | The operator selected it, or the automatic probe succeeded. |
+| `AgeSelected` | The operator selected the age file. |
+| `AgeFallback(reason)` | Automatic selection found no usable keyring. The reason is `absent`, `locked` or `failed`. |
+| `Unavailable(reason)` | The selected backend cannot be used. |
+
+A session selects its backend once. A fallback reads the age store and keeps its reason. Writes to shared age storage stay refused under every selection.
+
+| Age store state | Evidence |
+|---|---|
+| `Absent` | No published directory exists. |
+| `Staged` | A complete store waits in the stage directory under the writer lock. |
+| `Published` | The identity and blobs are published and valid. |
+| `Replacing` | A pending blob exists under the writer lock. |
+| `CommitUnconfirmed` | The new content is visible and the directory sync failed. |
+| `Invalid(reason)` | A file is an alias, has unsafe permissions or cannot be decrypted. |
+
+The transitions are `Absent` to `Staged` to `Published`, and `Published` to `Replacing` to `Published`. Cancellation is honored until publication. An abandoned stage or pending file grants nothing, and the next writer removes it. `CommitUnconfirmed` recovers through a read and a repeated sync. ix never replaces an `Invalid` store.
+
+Import has no state of its own. It refuses an occupied destination and compares the source again before it reports success.
+
+### Self-update lifecycle
+
+The `ix` binary owns this lifecycle, because its subject is the running executable. `ix-cli-kit` owns the call to the package manager.
+
+```text
+Idle -> Checked -> BackedUp -> Installing -> Verifying -> Updated
+                                   |             |
+                                   +-------------+--> Restoring -> RolledBack
+                                                          |
+                                                          v
+                                                    RestoreFailed
+```
+
+| From | To | Trigger and guard | Failure and recovery |
+|---|---|---|---|
+| `Idle` | `Checked` | The owner is confirmed and the source head was read. | `Unknown` head, with a reason. An explicit update can proceed and states this. |
+| `Checked` | `BackedUp` | Explicit command, or opt-in with a live head. A private copy and its journal are durable. | `Idle`. The binary is unchanged. |
+| `BackedUp` | `Installing` | Signals deferred, manager started. | `Idle` when the binary is byte-identical. |
+| `Installing` | `Verifying` | The manager succeeded. | `Restoring`. |
+| `Verifying` | `Updated` | Receipt, probe and revision agree. The journal and copy are removed. | `Restoring`. |
+| `Restoring` | `RolledBack` | The copy replaced the executable. | `RestoreFailed`. The copy stays and its path is shown. |
+
+The journal names the phase, executable, copy and former revision. A later start finds it. `BackedUp` or `Installing` without a live owner is an `Interrupted` update. `ix doctor` and `ix update` report it. `ix update` verifies the present binary, and restores the copy when the check fails.
+
+The owner is `Cargo`, `Pinned` or `Unconfirmed(reason)`. Only `Cargo` can leave `Checked`.
+
+### Telemetry consent
+
+Consent is `Disabled`, `Enabled` or `Unknown(reason)`. `Unknown` acts as `Disabled`, and `ix doctor` shows its reason. An observation goes from `Measured` to `Admitted` to `Delivered` or `Dropped`. Consent is read again before `Admitted`. Nothing is replayed.
+
+### Typed events
+
+An operation writes its events to one `EventSink`. The event is a closed enum of the domain crate. Each lifecycle event carries a `Transition` with the subject, the former state and the new state.
+
+| Event | Owner | Variants |
+|---|---|---|
+| `ModuleLifecycleEvent` | `ix-marketplace` | `Module(Transition)`, `Scope(Transition)`, `Download`, `Finished(Publication)` |
+| `ModuleEvent` | `ix-marketplace` | `Progress`, `Diagnostic`, `Stderr` from an untrusted child, `Finished` |
+| `ClusterEvent` | `ix-cluster` | `State(Transition)`, `Phase(InitProgress)`, `Member(MemberReport)`, `Warning(ErrorCode)`, `Finished` |
+| `DeployEvent` | `ix-deploy` | `State(Transition)`, `Phase`, `Workload`, `Node`, `Kept`, `Warning(DeployErrorCode)`, `Finished` |
+| `IdentityEvent` | `ix-identity` | `Bootstrap(Transition)`, `Settings(stage)`, `Exchange(effect, outcome)`, `Finished` |
+| `TunnelEvent` | `ix-tunnel` | `Connector(Transition)`, `Exposure(Transition)`, `Warning(ErrorCode)`, `Finished` |
+| `SecretEvent` | `ix-secrets` | `Backend(state)`, `Store(Transition)`, `Entry(address, change)`, `Finished` |
+| `UpdateEvent` | `ix` | `Phase(Transition)`, `Owner`, `Finished` |
+| `AppEvent` | `ix` | One variant for each event type above |
+
+`AppEvent` is the only input of the console, the JSON encoder and the telemetry projection. Its JSON form has the members `schema`, `operation`, `event` and `at`. `Finished` carries the shared report type, so a final JSON result is one event and never a second projection. `OperationEvent` in `ix-telemetry` stays the allowlisted projection of `Finished` under [FR-088](../functional/host/FR-088-allowlisted-operation-events.md).
+
+Rules for every event:
+
+- It is emitted after the evidence for the new state.
+- It never carries a credential, raw provider output or an unchecked path. A generated password reaches the operator through the explicit secret channel only.
+- Its strings from a child or a provider are marked untrusted and are bounded.
+- Its order is the order of the changes of one subject.
+
+### Shared contract types
+
+| Boundary | Type | Owner | Readers |
+|---|---|---|---|
+| Module manifest and protocol | `ModuleManifest`, `ModuleFrame`, `TerminalReport` | `ix-module` (external) | marketplace, authoring, deploy, elements, telemetry, auth |
+| Module receipt | `Receipt`, `Activation` (private), `ModuleListing`, `Publication` | `ix-marketplace` | host, deploy |
+| Catalog | `CatalogIndex`, `CatalogRelease`, `ResolutionLock` | `ix-marketplace` | host, authoring, discovery |
+| Server chart definition | `DeploymentDefinition` | `ix-marketplace` | deploy |
+| Deployable | `Chart`, `DeployableRole` | `ix-discovery` | deploy, tunnel, host |
+| Cluster identity and context | `ClusterIdentity`, `Context`, `DeploymentGuard` | `ix-cluster` | deploy, tunnel, identity |
+| Cluster status JSON | `ClusterStatus` | `ix-cluster` | host text, `--json`, module operations |
+| Release identity | `ReleaseKey` | `ix-deploy` | tunnel, host |
+| Release status JSON | `ReleaseStatus`, `ApplyReport`, `HaltReport` | `ix-deploy` | host text, `--json`, module operations |
+| Tunnel status JSON | `TunnelStatus` | `ix-tunnel` | host |
+| Operator identity API | `ix-operator/1` request and reply types | `ix-identity` | host, fixtures of the provider repositories |
+| Module operation requests | `OperationName` and the request and result types | `ix-module` for the envelope, the domain crate for the body | module authors |
+| Transition, sink, clock | `Transition`, `EventSink`, `Clock` | `ix-lifecycle` | every domain crate |
+
+Each JSON contract that leaves the process has a `schema` member and rejects unknown members on read. A decoder of a foreign system, such as Docker, Kubernetes, Helm or Cargo, ignores extra members. It refuses a missing or unknown value in a member that it uses.
+
+### Effect traits
+
+| Effect | Trait | Owner |
+|---|---|---|
+| Docker, kind, kubectl and Helm processes, cancellation, wait | `Executor` | `ix-cluster` |
+| Kubernetes API | `KubernetesApi`, `ConditionalApi` | `ix-cluster`, `ix-deploy` |
+| Release application | `ApplySession`, `WorkloadRuntime`, `LocalImageRuntime` | `ix-deploy` |
+| Chart registry | `ChartSource`, `PublicChartSource` | `ix-discovery` |
+| Module catalog and package registry | `CatalogFetcher`, `PackageFetcher`, `ArtifactProvider` | `ix-marketplace` |
+| Module authority and trust | `Authority`, `Admission` | `ix-marketplace` |
+| Fault injection and cancellation of publication | `LifecycleControl` | `ix-marketplace` |
+| Operating system keyring | `Keyring` | `ix-secrets` |
+| Credential lookup | `CredentialSource`, `RegistryCredentialLookup`, `CatalogCredentialLookup`, `CredentialBroker` | the consuming crate |
+| Age store files | `AgeFiles` | `ix-secrets` |
+| Tunnel records and authority | `ExposureRecords`, `Authority` | `ix-tunnel` |
+| Identity provider | `Transport`, `Principals` | `ix-identity` |
+| Package manager, probe, source head | `UpdateManager` | `ix` |
+| Monotonic and wall clock | `Clock` | `ix-lifecycle` |
+| Telemetry delivery | `Exporter` | `ix-telemetry` |
+
+A lifecycle takes its effects as arguments. Only `main` and the host composition create the real implementations.
+
+### Error codes
+
+| Crate | Code enum | Prefix of new codes |
+|---|---|---|
+| `ix-marketplace` | `LifecycleCode` with `LifecycleCause`, `CatalogErrorCode`, `ExecutionErrorCode` | none |
+| `ix-cluster` | `ErrorCode` | `cluster_` |
+| `ix-deploy` | `DeployErrorCode` | `deploy_` |
+| `ix-identity` | `IdentityErrorCode` | `identity_` |
+| `ix-tunnel` | `ErrorCode` | `tunnel_` |
+| `ix-secrets` | `SecretsErrorCode` | none |
+| `ix` update | `UpdateErrorCode` | `update_` |
+| `ix-telemetry` | `ExportError` | `telemetry_` |
+
+Published spellings do not change. Each enum is `Copy`, has `as_str`, and is matched exhaustively by one outcome function in the host. State reasons, such as `workload_failed`, are also closed enums with `as_str`. They are not error codes.
+
+Every code has one of four meanings for the operator: correct the request, satisfy a prerequisite, observe again, or run an explicit recovery. The codes for an uncertain effect are `publication_uncertain`, `retirement_unconfirmed`, `deploy_indeterminate` and `identity_unresolved`. None of them permits an automatic retry of a write.
+
+## Decisions
+
+[ADR-004](../architecture/ADR-004-explicit-lifecycles.md) owns the general rules. These choices apply them:
+
+- The cluster and release states extend the planned set with `Starting`, `Updating`, `Deleting` and `Unknown`. The code already has those operations and evidence.
+- `Halted` means stopped nodes for a cluster. For a release it means that a halt removed the release.
+- A lease holder never writes its operation to disk for other processes. They report `Held`, because a written name can outlive its process.
+- `Superseded` is persisted. The active set alone cannot tell a former selection from a receipt that was never active.
+- `CleanupPending`, exposure intent and the update journal are persisted for the same reason.
+- Rollback accepts an `Installed` receipt as well as a `Superseded` one, as [FR-062](../functional/modules/FR-062-activate-module-receipts.md) allows.
+
+### Requirements
+
+| Requirement | Subject |
+|---|---|
+| [FR-200](../functional/host/FR-200-emit-lifecycle-events.md) | Typed events and their consumers |
+| [FR-201](../functional/modules/FR-201-report-module-state.md) | Module state in listings |
+| [FR-202](../functional/local/FR-202-report-cluster-state.md) | Cluster state and status JSON |
+| [FR-203](../functional/local/FR-203-report-release-state.md) | Release state with its reason |
+| [FR-204](../functional/local/FR-204-resolve-identity-bootstrap-state.md) | Identity bootstrap state |
+| [FR-205](../functional/local/FR-205-report-unproven-exposures.md) | Tunnel exposures without evidence |
+| [FR-206](../functional/host/FR-206-recover-interrupted-update.md) | Interrupted self-update |
+
+## Risks
+
+| Risk | Owner and checkpoint |
+|---|---|
+| Status becomes unhealthy for clusters that passed before. | The cluster owner changes FR-071 output, its golden files and the documentation in one pull request. |
+| The new receipt format is unreadable for an older binary. | The marketplace owner tests both directions. The older binary refuses with `state_invalid` and writes nothing. |
+| The identity provider cannot report a credential generation. | The identity provider owner adds it to `ix-operator/1`. Until then a repeated bootstrap stays `Unresolved`. |
+| Events duplicate final reports in JSON output. | The host owner encodes `Finished` only once and keeps one JSON value for commands without streaming. |
+| Moving identity to a crate conflicts with open identity work. | The code lead moves files in a commit without behavior changes, after the open identity branches merge. |
+| Two cluster operations run on hosts that share one remote daemon. | The lease is local to a user. The cluster owner keeps the supported scope at one local daemon. |
+
+## Gap list
+
+The order is the order of work. Paths are relative to `crates/`. Line numbers refer to `d417639`. A gap with *defect* can give the operator a wrong answer today.
+
+| ID | Gap | Files | Target |
+|---|---|---|---|
+| G-01 | *Defect.* Cluster status hides a `Running` pod that is not ready, such as one that crash-loops. It then prints "All pods healthy." FR-071 kept this filter from npm. | `ix-cluster/src/health.rs:102`, `ix/src/cluster.rs:368`, `ix/src/deployment/operations.rs:281` | FR-202 |
+| G-02 | *Defect.* Tunnel status shows only recorded hosts that are served. An `Active` exposure that is not served has no row, and the summary is successful. | `ix-tunnel/src/status.rs:135`, `ix/src/tunnel.rs:581` | FR-205 |
+| G-03 | *Defect.* A hard kill during self-update leaves a new, unverified binary and an orphan copy. Nothing reports them. | `ix/src/update/install.rs:163`, `ix/src/doctor.rs` | FR-206 |
+| G-04 | *Defect.* An observation drops the reason of an unusable revision. `ReleaseObservation::Unknown` has no reason, so the halt advice is lost. | `ix-deploy/src/live.rs:566`, `ix-deploy/src/plan.rs:274`, `ix-deploy/src/plan.rs:705` | FR-203 |
+| G-05 | *Defect.* An unreadable update cache is shown as no cached check, and a clock before the epoch becomes zero. | `ix/src/update/check.rs:36`, `ix/src/update/check.rs:83`, `ix/src/update.rs:127` | `Unknown` head |
+| G-06 | No shared `Transition`, `EventSink` or `Clock` exists. | new `ix-lifecycle/`, `Cargo.toml` | FR-200 |
+| G-07 | A module receipt is only present and optionally active. `Installed` and `Superseded` look the same. `ModuleListing` has an optional activation in place of a state. | `ix-marketplace/src/lifecycle/model.rs:415`, `ix-marketplace/src/lifecycle/model.rs:500`, `ix-marketplace/src/lifecycle/store.rs:49`, `ix/src/lifecycle.rs:462` | FR-201 |
+| G-08 | Module publication emits no event. `FailurePoint` names the boundaries, and only fault injection reads them. | `ix-marketplace/src/lifecycle/engine.rs:416`, `ix-marketplace/src/lifecycle/model.rs:456` | FR-200 |
+| G-09 | No cluster state type exists. State is a `running` boolean per member, an optional `api_ready` boolean and an error. A halted cluster ends status in an error. | `ix-cluster/src/cluster.rs:250`, `ix-cluster/src/cluster.rs:339`, `ix-cluster/src/health.rs:16` | FR-202 |
+| G-10 | Cluster power and teardown emit no event. Bootstrap uses a closure over `InitProgress`. | `ix-cluster/src/cluster.rs:856`, `ix-cluster/src/cluster.rs:1011`, `ix-cluster/src/bootstrap.rs:391` | FR-200 |
+| G-11 | Cluster and tunnel status have no JSON output. Module operations define their own `Node`, `Pod`, `Release` and `Deployable` copies. | `ix/src/cluster.rs:321`, `ix/src/deployment/operations.rs:275`, `ix/src/tunnel.rs:535`, `ix/src/routes.rs` | `ClusterStatus`, `ReleaseStatus`, `TunnelStatus` |
+| G-12 | No release state type joins the observation, revision and workload enums. The console derives a row state from workloads itself. | `ix-deploy/src/plan.rs:274`, `ix-deploy/src/revision.rs:29`, `ix-deploy/src/live.rs:67`, `ix/src/deployment/progress.rs:69` | FR-203 |
+| G-13 | Reports carry conditions as text: a tunnel warning, a halt cleanup failure, a halt message, a pod phase and an age. | `ix-cluster/src/cluster.rs:345`, `ix-deploy/src/live/halt.rs:54`, `ix-cluster/src/health.rs:24` | typed codes and values |
+| G-14 | Identity logic, its code enum and its provider traits are private to the binary. | `ix/src/identity.rs`, `ix/src/identity/` | new `ix-identity/` |
+| G-15 | Bootstrap evidence has types and no source. The observer always answers that nothing is known, so a repeated bootstrap is always `Unresolved`. | `ix/src/identity/admin.rs:507`, `ix/src/identity/admin.rs:570` | FR-204 |
+| G-16 | The stages of a settings change exist as messages and in a test enum. | `ix/src/identity/settings.rs:865`, `ix/src/identity/settings.rs:1126` | `IdentityEvent::Settings` |
+| G-17 | Two `ReleaseKey` types exist. One includes the cluster identity. | `ix-tunnel/src/release.rs:17`, `ix-deploy/src/plan.rs:60` | the tunnel record holds `ClusterIdentity` and the deploy key |
+| G-18 | The connector stage is private and becomes text. `Workload` repeats `Rollout`. Tunnel operations emit no event. | `ix-tunnel/src/connector.rs:104`, `ix-tunnel/src/connector.rs:284`, `ix-tunnel/src/status.rs:19`, `ix-tunnel/src/controller.rs` | `TunnelEvent` |
+| G-19 | Automatic start turns each tunnel error into two cluster codes and text. | `ix/src/tunnel.rs:671`, `ix-cluster/src/cluster.rs:231` | the hook returns a typed warning |
+| G-20 | The host spells the cluster codes. Module and update failures reach the host as strings. `ExportError` has no `as_str`. | `ix/src/diagnostics.rs:44`, `ix/src/diagnostics.rs:329`, `ix/src/modules.rs:85`, `ix/src/update/install.rs:77`, `ix-telemetry/src/lib.rs:223` | one code enum per crate |
+| G-21 | Helm status is compared as text in two crates. | `ix-deploy/src/helm.rs:284`, `ix-tunnel/src/controller.rs:593`, `ix-tunnel/src/connector.rs:736`, `ix-tunnel/src/provider.rs:149` | one `RevisionState` decoder in `ix-deploy` |
+| G-22 | Undecodable release values and Ingress evidence become absent. | `ix-tunnel/src/provider.rs:225`, `ix-tunnel/src/provider.rs:261` | `Unknown(reason)` |
+| G-23 | The age store phase is implied by files, and its file effects have no trait. The commands pass a cancellation check that never fires. | `ix-secrets/src/age_store/platform.rs:334`, `ix/src/secrets.rs:373`, `ix/src/secrets.rs:387`, `ix/src/secrets.rs:433` | `SecretEvent`, `AgeFiles` |
+| G-24 | Lifecycle code reads the clock directly. `ix-auth` has a private `Clock`. | `ix-cluster/src/health.rs:68`, `ix/src/lifecycle.rs:275`, `ix/src/update/check.rs:34`, `ix/src/identity/admin.rs:85`, `ix/src/marketplace.rs:215`, `ix-auth/src/transport.rs:97` | `Clock` |
+| G-25 | Self-update has no phase type, no event and no trait for its manager, probe and head read. | `ix/src/update.rs`, `ix/src/update/install.rs` | `UpdateEvent`, `UpdateManager` |
+| G-26 | Unreadable telemetry consent becomes `Disabled` without a report. | `ix/src/telemetry.rs:251`, `ix/src/telemetry/local.rs:61` | `Unknown(reason)` in `ix doctor` |
+
+G-01 to G-05 need no shared crate and can land first. G-06 comes before every gap that names an event. G-14 comes before G-15 and G-16. G-15 also needs the provider half of ADR-003.

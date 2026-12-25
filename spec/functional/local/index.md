@@ -84,4 +84,8 @@ description: "Index of artifacts in this directory."
 * [FR-129 Reconcile tunnel intent during restart and deployment](./FR-129-reconcile-tunnel-on-restart-and-deploy.md)
 * [FR-181 Plan installed profiles and bundles](./FR-181-plan-installed-profiles.md)
 * [FR-183 Admit tunnel changes from an approved routing profile](./FR-183-admit-tunnel-from-approved-profile.md)
+* [FR-202 Report the state of the selected cluster](./FR-202-report-cluster-state.md)
+* [FR-203 Report the state of each local release](./FR-203-report-release-state.md)
+* [FR-204 Resolve the identity bootstrap state before a write](./FR-204-resolve-identity-bootstrap-state.md)
+* [FR-205 Report recorded exposures that are not proven](./FR-205-report-unproven-exposures.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

@@ -85,6 +85,8 @@ Every public Rust interface has one type owner and documented invariants. IDs, n
 
 ### Cross-component lifecycle and recovery
 
+[AD-004](./AD-004-application-lifecycles.md) owns the states, transitions and events of each lifecycle. This table owns the authority of each operation.
+
 | Operation | Authority and transitions |
 |---|---|
 | Config and credentials | Resolve the selected root, read/validate a snapshot and bind field provenance. Edits stage under the existing writer lock and replace atomically. A failed strict edit reports a repair path and retains old bytes. System keyring and age failures are typed. Writes to shared age storage are refused by Rust even after automatic fallback. |
