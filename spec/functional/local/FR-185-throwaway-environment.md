@@ -18,7 +18,7 @@ The `ix local ephemeral run` command SHALL create a uniquely named cluster, brin
 
 `ix local ephemeral run --profile PUBLISHER/MODULE:NAME [--timeout SECONDS] [--keep] [--logs-dir DIR] -- COMMAND...`
 
-The cluster name is `ix-e2e-` followed by random hexadecimal digits. Its ports are chosen by `auto` (FR-184). Its kubeconfig is a private file, so the operator's kubeconfig is not changed. The command receives `KUBECONFIG`, `IX_KIND_CLUSTER_NAME`, `IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`. Child processes get no standard input. Settings, installed modules and stored registry credentials are the operator's.
+The cluster name is `ix-e2e-` followed by random hexadecimal digits. Its ports are chosen by `auto` (FR-184). Its kubeconfig is a private file, so the operator's kubeconfig is not changed. The command receives `KUBECONFIG`, `IX_KIND_CLUSTER_NAME`, `IX_KUBE_CONTEXT`, `IX_CLUSTER_HTTP_URL` and `IX_CLUSTER_HTTPS_URL`. The URLs are on the loopback address. Child processes get no standard input. Settings, installed modules and stored registry credentials are the operator's.
 
 Before any provider effect the run writes an ownership record under `~/.cache/ix/ephemeral/<name>` and holds its lock. The environment moves through these states.
 
