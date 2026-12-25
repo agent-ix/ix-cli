@@ -11,10 +11,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::ArgMatches;
+use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticsFormat, Record};
 use ix_cluster::{
-    Cluster, DownReport, Environment, Error, ErrorCode, Executor, Health, Power, PowerFailure,
-    PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
+    Cluster, ClusterState, DownReport, Environment, Error, ErrorCode, Executor, Health,
+    LocalReport, Power, PowerFailure, PowerReport, PromptReply, Question, RefreshMode,
+    SystemExecutor, Target,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
 use ix_trace_rs::implements;
@@ -105,6 +107,33 @@ pub(crate) fn run(
     let executor = SystemExecutor::process()?;
     let bound = Cluster::connect(&executor, target, ambient.environment())?;
     perform(route, args, output, &bound, &executor)
+}
+
+/// Write the report of what runs in the selected cluster.
+#[implements("FR-190-AC-1", "FR-190-AC-3")]
+pub(crate) fn inventory(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+    let name = target.name().to_owned();
+    let ambient = Ambient::capture()?;
+    let executor = SystemExecutor::process()?;
+    let report = match Cluster::connect(&executor, target, ambient.environment()) {
+        Ok(bound) => bound.inventory()?,
+        Err(error) if error.code() == ErrorCode::Interrupted => return Err(error.into()),
+        Err(_) => LocalReport::unobserved(name, ClusterState::Unreachable),
+    };
+    write_report(&report, output.stdout)
+}
+
+/// An incomplete report is still written, and exits as partial.
+fn write_report(report: &LocalReport, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
+    let written = crate::lifecycle::write_json(report, stdout)?;
+    Ok(if report.complete() {
+        written
+    } else {
+        Outcome::Partial.into()
+    })
 }
 
 /// Run one lifecycle route against an already bound cluster.

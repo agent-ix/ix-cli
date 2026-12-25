@@ -90,4 +90,5 @@ description: "Index of artifacts in this directory."
 * [FR-212 Report recorded exposures that are not proven](./FR-212-report-unproven-exposures.md)
 * [FR-184 Choose the host ports of each local cluster](./FR-184-cluster-host-ports.md)
 * [FR-185 Run a command in a throwaway local environment](./FR-185-throwaway-environment.md)
+* [FR-190 Report the running local cluster as JSON](./FR-190-local-inventory-report.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

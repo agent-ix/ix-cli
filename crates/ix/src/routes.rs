@@ -324,9 +324,13 @@ fn local() -> Command {
             choice("role", ["app", "service"]),
             option("category"),
             option("tag"),
+            flag("json")
+                .help("Write what runs in the cluster as JSON")
+                .conflicts_with_all(["refresh", "role", "category", "tag"]),
         ]),
         leaf("refresh", "Refresh the deployable service catalog"),
-        leaf("status", "Show the status of local services"),
+        leaf("status", "Show the status of local services")
+            .arg(flag("json").help("Write what runs in the cluster as JSON")),
         leaf("up", "Deploy selected services")
             .args([
                 services(),
