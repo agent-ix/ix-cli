@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Invocation-scoped ownership of the diagnostic writer.
+
+use std::collections::HashSet;
+use std::io::{self, Write};
+
+use ix_cli_kit::streams::{ColorDecision, Diagnostics, DiagnosticsFormat};
+use ix_trace_rs::implements;
+
+use crate::{Capabilities, ProgressSession, Prompt, PromptAnswer, Record, Renderer, Severity};
+
+/// The single diagnostic output owner for a command invocation.
+///
+/// A progress view borrows the writer and can yield it to a prompt before
+/// returning it to the session for final reporting.
+pub struct TerminalSession<'a, W: Write> {
+    writer: &'a mut W,
+    renderer: Renderer,
+    format: DiagnosticsFormat,
+    input_terminal: bool,
+    final_errors: HashSet<String>,
+}
+
+impl<'a, W: Write> TerminalSession<'a, W> {
+    /// Bind the invocation's diagnostic writer and terminal facts.
+    ///
+    /// JSON diagnostics always use a static diagnostic surface.
+    #[must_use]
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn new(
+        writer: &'a mut W,
+        mut renderer: Renderer,
+        format: DiagnosticsFormat,
+        input_terminal: bool,
+    ) -> Self {
+        if matches!(format, DiagnosticsFormat::Json) {
+            renderer.capabilities = Capabilities::new(renderer.width(), false, false, true);
+        }
+        Self {
+            writer,
+            renderer,
+            format,
+            input_terminal,
+            final_errors: HashSet::new(),
+        }
+    }
+
+    /// Keep stderr static while the invocation writes a machine result.
+    #[must_use]
+    #[implements("FR-048-AC-7", "FR-051-AC-4")]
+    pub fn with_machine_result(mut self) -> Self {
+        self.renderer.capabilities = Capabilities::new(self.renderer.width(), false, false, true);
+        self
+    }
+
+    /// Write one typed diagnostic and flush the diagnostic writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's writer error or a serialization error.
+    #[implements("FR-048-AC-6", "FR-048-AC-12")]
+    pub fn diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
+        write_diagnostic(self.writer, self.renderer, self.format, record)
+    }
+
+    /// Write a final diagnostic, skipping errors already delivered in this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's writer error or a serialization error.
+    #[implements("FR-048-AC-12")]
+    pub fn final_diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
+        let key = final_error_key(record);
+        if key
+            .as_ref()
+            .is_some_and(|key| self.final_errors.contains(key))
+        {
+            return Ok(());
+        }
+        self.diagnostic(record)?;
+        if let Some(key) = key {
+            self.final_errors.insert(key);
+        }
+        Ok(())
+    }
+
+    /// Borrow the diagnostic writer for one progress presentation.
+    #[must_use]
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn progress(&mut self) -> ProgressSession<'_, W> {
+        ProgressSession::new(self.renderer, self.writer).with_session_policy(
+            self.input_terminal,
+            self.format,
+            &mut self.final_errors,
+        )
+    }
+
+    /// Present an interaction when both the diagnostic writer and stdin are terminals.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error from terminal input, output, or mode restoration.
+    #[implements("FR-048-AC-12", "FR-051-AC-4")]
+    pub fn prompt(&mut self, prompt: Prompt<'_>) -> io::Result<PromptAnswer> {
+        self.renderer
+            .terminal_prompt(self.writer, self.input_terminal, prompt)
+    }
+}
+
+pub(crate) fn final_error_key(record: Record<'_>) -> Option<String> {
+    // The kit encoding includes the typed fields even on a human output surface.
+    if record.severity == Severity::Error {
+        return record.render_json().ok();
+    }
+    None
+}
+
+pub(crate) fn write_diagnostic(
+    writer: &mut impl Write,
+    renderer: Renderer,
+    format: DiagnosticsFormat,
+    record: Record<'_>,
+) -> io::Result<()> {
+    match format {
+        DiagnosticsFormat::Human => writer.write_all(renderer.diagnostic(record).as_bytes())?,
+        DiagnosticsFormat::Json => {
+            record.write(Diagnostics::new(format, ColorDecision::default()), writer)?;
+        }
+    }
+    writer.flush()
+}

@@ -7,6 +7,12 @@ relationships:
     type: verifies
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
     type: verifies
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-075"
+    type: verifies
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-076"
+    type: verifies
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-077"
+    type: verifies
 ---
 
 # Host, terminal and settings coexistence
@@ -39,6 +45,8 @@ The [baseline command fixture](../../tests/compatibility/argv.tsv), initial conf
    - IT-001-SC-04: Terminal mode and cursor return to their prior state. The mixed fixture accepts the interactive prompt on stdin/stderr and keeps stdout plain. Piped stderr emits one plain transition per change.
 5. Run with project-only, operator opt-in, invalid environment, revoked and offline consent scenarios.
    - IT-001-SC-05: Only the authorized online run exports, its fields are allowlisted, and sink failure preserves command output and status.
+6. Write separate local concurrency keys through npm and Rust against the same user root. Repeat with two Rust writers under a controlled npm-format lock and attempt a staged whole-file repair.
+   - IT-001-SC-06: Both versions read both values. The lock preserves concurrent updates. The staged repair leaves the committed file intact until validation succeeds.
 
 ## Expected Results
 
