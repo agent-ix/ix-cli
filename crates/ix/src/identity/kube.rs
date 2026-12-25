@@ -39,7 +39,7 @@ impl<'a, E: Executor> Client<'a, E> {
         timeout: Duration,
     ) -> Result<Zeroizing<Vec<u8>>, Failure> {
         self.command(args, input, timeout, |executor, request| {
-            let response = executor.execute(request).map_err(process_error)?;
+            let response = executor.execute(request).map_err(Failure::from)?;
             match response.code {
                 Some(0) => Ok(Zeroizing::new(response.stdout)),
                 _ => Err(Failure::new(
@@ -52,7 +52,7 @@ impl<'a, E: Executor> Client<'a, E> {
 
     pub(super) fn exec(&self, args: &[&str]) -> Result<ProtectedCommandResult, Failure> {
         self.command(args, &[], DEADLINE, |executor, request| {
-            executor.execute_protected(request).map_err(process_error)
+            executor.execute_protected(request).map_err(Failure::from)
         })
     }
 
@@ -63,17 +63,17 @@ impl<'a, E: Executor> Client<'a, E> {
         timeout: Duration,
         send: impl FnOnce(&E, CommandRequest<'_>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let mut argv = vec![
+        let mut bound = vec![
             OsString::from("--context"),
             OsString::from(self.context.name()),
         ];
-        argv.extend(args.iter().map(OsString::from));
-        self.executor.check_cancelled().map_err(process_error)?;
+        bound.extend(args.iter().map(OsString::from));
+        self.executor.check_cancelled().map_err(Failure::from)?;
         send(
             self.executor,
             CommandRequest {
                 program: Program::Kubectl,
-                args: &argv,
+                args: &bound,
                 input,
                 docker_host: None,
                 kubeconfig: Some(self.context.kubeconfig().as_os_str()),
@@ -132,33 +132,35 @@ impl<'a, E: Executor> Client<'a, E> {
     }
 
     fn verify(&self, token: SecretValue) -> Result<VerifiedOperatorToken, Failure> {
-        self.executor.check_cancelled().map_err(process_error)?;
+        self.executor.check_cancelled().map_err(Failure::from)?;
         self.context
             .verify_operator(token.expose_secret(), DEADLINE)
-            .map_err(process_error)?;
-        self.executor.check_cancelled().map_err(process_error)?;
+            .map_err(Failure::from)?;
+        self.executor.check_cancelled().map_err(Failure::from)?;
         Ok(VerifiedOperatorToken(token))
     }
 }
 
-fn process_error(error: ix_cluster::Error) -> Failure {
-    match error.code() {
-        ErrorCode::Interrupted => Failure::new(
-            Code::Interrupted,
-            "The local identity operation was interrupted.",
-        ),
-        ErrorCode::ApiDenied => Failure::new(
-            Code::Denied,
-            "The bound Kubernetes API denied identity verification.",
-        ),
-        ErrorCode::Target | ErrorCode::ApiAuthUnsupported => Failure::new(
-            Code::Denied,
-            "Kubernetes identity could not be verified for the selected target.",
-        ),
-        _ => Failure::new(
-            Code::Failed,
-            "The selected Kubernetes provider did not confirm the requested operation.",
-        ),
+impl From<ix_cluster::Error> for Failure {
+    fn from(error: ix_cluster::Error) -> Self {
+        match error.code() {
+            ErrorCode::Interrupted => Failure::new(
+                Code::Interrupted,
+                "The local identity operation was interrupted.",
+            ),
+            ErrorCode::ApiDenied => Failure::new(
+                Code::Denied,
+                "The bound Kubernetes API denied identity verification.",
+            ),
+            ErrorCode::Target | ErrorCode::ApiAuthUnsupported => Failure::new(
+                Code::Denied,
+                "Kubernetes identity could not be verified for the selected target.",
+            ),
+            _ => Failure::new(
+                Code::Failed,
+                "The selected Kubernetes provider did not confirm the requested operation.",
+            ),
+        }
     }
 }
 
@@ -169,7 +171,7 @@ struct TokenObject {
     kind: String,
     #[serde(rename = "type")]
     secret_type: String,
-    metadata: TokenMetadata,
+    metadata: ObjectMetadata,
     data: TokenData,
     #[serde(default, rename = "immutable")]
     _immutable: Option<bool>,
@@ -177,22 +179,33 @@ struct TokenObject {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct TokenMetadata {
-    name: String,
-    namespace: String,
-    annotations: std::collections::BTreeMap<String, String>,
+pub(super) struct ObjectMetadata {
+    pub(super) name: String,
+    pub(super) namespace: String,
+    #[serde(default)]
+    pub(super) annotations: std::collections::BTreeMap<String, String>,
     #[serde(default, rename = "uid")]
     _uid: Option<String>,
     #[serde(default, rename = "labels")]
     _labels: std::collections::BTreeMap<String, String>,
-    #[serde(default, rename = "resourceVersion")]
-    _resource_version: Option<String>,
+    #[serde(default)]
+    pub(super) resource_version: Option<String>,
     #[serde(default, rename = "creationTimestamp")]
     _creation_timestamp: Option<String>,
     #[serde(default, rename = "managedFields")]
     _managed_fields: Vec<serde_json::Value>,
     #[serde(default, rename = "ownerReferences")]
     _owner_references: Vec<serde_json::Value>,
+    #[serde(default, rename = "generation")]
+    _generation: Option<u64>,
+    #[serde(default, rename = "finalizers")]
+    _finalizers: Vec<String>,
+    #[serde(default, rename = "deletionTimestamp")]
+    _deletion_timestamp: Option<String>,
+    #[serde(default, rename = "deletionGracePeriodSeconds")]
+    _deletion_grace_period_seconds: Option<u64>,
+    #[serde(default, rename = "generateName")]
+    _generate_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -285,11 +298,18 @@ impl Issue {
             .ok_or_else(|| Failure::new(Code::Missing, "The operator token Secret is missing."))?;
         let token = client.verify(operator_token(&bytes)?)?;
         let data = encode_kubeconfig(client.context, &self.context_name, &token)?;
-        client.executor.check_cancelled().map_err(process_error)?;
-        publish(&output, &folder, &data, self.force)?;
+        client.executor.check_cancelled()?;
+        let durable = publish(&output, &folder, &data, self.force)?;
         let mut report =
             Report::new("Operator kubeconfig written. Select this file with KUBECONFIG.");
         report.field("Destination", output.display().to_string());
+        if !durable {
+            report.status = Some(Failure::new(
+                Code::Unresolved,
+                "The operator kubeconfig was published, but directory durability could not be confirmed.",
+            ));
+            report.summary = "Operator kubeconfig published with unconfirmed durability.";
+        }
         Ok(report)
     }
 }
@@ -402,7 +422,7 @@ fn inspect_destination(output: &Path, force: bool) -> Result<(), Failure> {
 }
 
 #[cfg(unix)]
-fn publish(output: &Path, folder: &Path, bytes: &[u8], force: bool) -> Result<(), Failure> {
+fn publish(output: &Path, folder: &Path, bytes: &[u8], force: bool) -> Result<bool, Failure> {
     use std::fs::File;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -432,13 +452,13 @@ fn publish(output: &Path, folder: &Path, bytes: &[u8], force: bool) -> Result<()
             before()
         }
     })?;
-    File::open(folder).and_then(|directory| directory.sync_all()).map_err(|_| {
-        Failure::new(Code::Unresolved, "The operator kubeconfig was published, but directory durability could not be confirmed.")
-    })
+    Ok(File::open(folder)
+        .and_then(|directory| directory.sync_all())
+        .is_ok())
 }
 
 #[cfg(not(unix))]
-fn publish(_output: &Path, _folder: &Path, _bytes: &[u8], _force: bool) -> Result<(), Failure> {
+fn publish(_output: &Path, _folder: &Path, _bytes: &[u8], _force: bool) -> Result<bool, Failure> {
     Err(Failure::new(
         Code::Unavailable,
         "Owner-only operator kubeconfig publication requires Unix.",

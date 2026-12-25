@@ -13,7 +13,7 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::kube::{AUTH, Client};
+use super::kube::{AUTH, Client, ObjectMetadata};
 use super::{Code, Failure, Report, accounts, required, text};
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -300,7 +300,7 @@ fn mode(value: &str, allowed: &[&'static str]) -> Result<&'static str, Failure> 
 struct Resource {
     api_version: String,
     kind: String,
-    metadata: ReadMetadata,
+    metadata: ObjectMetadata,
     #[serde(default)]
     data: Values,
     #[serde(default, rename = "type")]
@@ -309,16 +309,6 @@ struct Resource {
     _immutable: Option<bool>,
     #[serde(default, rename = "binaryData")]
     _binary: Values,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ReadMetadata {
-    namespace: String,
-    name: String,
-    resource_version: String,
-    #[serde(flatten)]
-    _attributes: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -382,13 +372,17 @@ impl<E: Executor> Store for Client<'_, E> {
             || item.kind != kind
             || item.metadata.name != name
             || item.metadata.namespace != AUTH
-            || item.metadata.resource_version.is_empty()
+            || item
+                .metadata
+                .resource_version
+                .as_deref()
+                .is_none_or(str::is_empty)
             || (matches!(object, Object::Secret) && item.secret_type.as_deref() != Some("Opaque"))
         {
             return Err(Failure::protocol());
         }
         Ok(Versioned {
-            version: Some(item.metadata.resource_version),
+            version: item.metadata.resource_version,
             data: item.data,
         })
     }
@@ -403,9 +397,8 @@ impl<E: Executor> Store for Client<'_, E> {
                 .data
                 .keys()
                 .chain(after.keys())
-                .filter_map(|key| {
-                    (before.data.get(key) != after.get(key)).then(|| (key, after.get(key)))
-                })
+                .filter(|key| before.data.get(*key) != after.get(*key))
+                .map(|key| (key, after.get(key)))
                 .collect::<BTreeMap<_, _>>();
             (
                 serde_json::to_vec(
@@ -633,7 +626,7 @@ fn run_with(
     };
     let mut settings = before.data.clone();
     let mut secrets = before_secrets.data.clone();
-    let mut report = match request.command {
+    let report = match request.command {
         Command::EmailShow => email_report(&settings),
         Command::ModeShow(setting) => {
             let mut report = Report::new("Identity policy observed.");
@@ -647,71 +640,8 @@ fn run_with(
             }
             report
         }
-        Command::SocialShow(id) => {
-            let mut result = Report::new("Social provider is absent.");
-            if let Some(provider) = providers(&settings)?
-                .into_iter()
-                .find(|provider| provider.id == id)
-            {
-                result.summary = "Social provider observed.";
-                result.field("Provider", provider.id);
-                result.field("Display name", provider.display_name);
-                result.field(
-                    "Type",
-                    match provider.kind {
-                        ProviderType::Oidc => "oidc",
-                        ProviderType::OAuth2 => "oauth2",
-                    },
-                );
-                result.field("Client ID", provider.client_id);
-                result.field(
-                    "Client secret",
-                    if secrets.contains_key(&provider.client_secret_ref) {
-                        "configured"
-                    } else {
-                        "unset"
-                    },
-                );
-                for (label, value) in [
-                    ("Issuer", provider.issuer),
-                    ("Authorize URL", provider.authorize_url),
-                    ("Token URL", provider.token_url),
-                    ("UserInfo URL", provider.userinfo_url),
-                ] {
-                    if let Some(value) = value {
-                        result.field(label, value);
-                    }
-                }
-                result.field("Scopes", provider.scopes.join(", "));
-                result.field(
-                    "Auto-link",
-                    match provider.auto_link {
-                        Some(AutoLink::EmailMatch) => "email_match",
-                        Some(AutoLink::Never) | None => "never",
-                    },
-                );
-            }
-            result
-        }
-        Command::EmailEnable(smtp) => {
-            let existing = effective_ref(&settings, SMTP_REF, &secrets);
-            let reference = if smtp.password_input {
-                secrets.insert(SMTP_PASSWORD.into(), credential_input(read)?.to_string());
-                SMTP_PASSWORD.to_owned()
-            } else {
-                existing.ok_or_else(|| {
-                    Failure::invalid("Supply an SMTP password through --smtp-password-stdin.")
-                })?
-            };
-            EMAIL.set(&mut settings, "true");
-            SMTP_HOST.set(&mut settings, smtp.host);
-            SMTP_PORT.set(&mut settings, smtp.port.to_string());
-            SMTP_USER.set(&mut settings, smtp.user);
-            SMTP_FROM.set(&mut settings, smtp.from);
-            SMTP_STARTTLS.set(&mut settings, smtp.starttls.to_string());
-            settings.insert(SMTP_REF.into(), reference);
-            Report::new("Email delivery enabled.")
-        }
+        Command::SocialShow(id) => social_report(&id, &settings, &secrets)?,
+        Command::EmailEnable(smtp) => enable_email(smtp, &mut settings, &mut secrets, read)?,
         Command::EmailDisable => {
             if RESET.read(&settings) == Some("email") {
                 return Err(Failure::new(
@@ -732,39 +662,8 @@ fn run_with(
             setting.set(&mut settings, mode);
             Report::new("Identity policy updated.")
         }
-        Command::SocialAdd(mut provider, input) => {
-            let mut current = providers(&settings)?;
-            let existing = current.iter().find(|entry| entry.id == provider.id);
-            if current.iter().any(|entry| {
-                entry.id != provider.id
-                    && (secret_key(&entry.id) == provider.client_secret_ref
-                        || entry.client_secret_ref == provider.client_secret_ref)
-            }) {
-                return Err(Failure::new(
-                    Code::Conflict,
-                    "The social provider credential key is already in use.",
-                ));
-            }
-            if input {
-                secrets.insert(
-                    provider.client_secret_ref.clone(),
-                    credential_input(read)?.to_string(),
-                );
-            } else if let Some(entry) =
-                existing.filter(|entry| credential_present(&secrets, &entry.client_secret_ref))
-            {
-                provider
-                    .client_secret_ref
-                    .clone_from(&entry.client_secret_ref);
-            } else {
-                return Err(Failure::invalid(
-                    "Supply a provider credential through --client-secret-stdin.",
-                ));
-            }
-            current.retain(|entry| entry.id != provider.id);
-            current.push(*provider);
-            set_providers(&mut settings, &current)?;
-            Report::new("Social provider saved.")
+        Command::SocialAdd(provider, input) => {
+            add_social(*provider, input, &mut settings, &mut secrets, read)?
         }
         Command::SocialRemove(id) => {
             let mut current = providers(&settings)?;
@@ -776,79 +675,201 @@ fn run_with(
         }
     };
     if mutates {
-        if before_secrets.data != secrets {
+        let credential_changed = before_secrets.data != secrets;
+        if credential_changed {
             store.write(Object::Secret, &before_secrets, &secrets)?;
         }
         store
             .write(Object::Config, &before, &settings)
             .map_err(|error| {
-                if before_secrets.data == secrets {
-                    error
-                } else {
+                if credential_changed {
                     partial(
-                        error,
+                        &error,
                         "Credential data was written. The settings update is unresolved.",
                     )
+                } else {
+                    error
                 }
             })?;
-        let observed = store
-            .read(Object::Config)
-            .map_err(|error| partial(error, "Settings were submitted. Readback failed."))?;
-        if !owns_changes(&before.data, &observed.data, &settings) {
-            return Err(Failure::new(
-                Code::Conflict,
-                "Identity settings changed during reconciliation. Credential data was retained.",
-            ));
-        }
-        let secret_version = if credentials {
-            store.read(Object::Secret)?.version
-        } else {
-            None
-        };
-        let versions = format!(
-            "{}:{}",
-            observed.version.as_deref().unwrap_or("absent"),
-            secret_version.as_deref().unwrap_or("unchanged")
-        );
-        store.rollout(&versions, request.timeout).map_err(|error| {
-            partial(
-                error,
-                "Settings were written. Identity rollout is unresolved.",
-            )
-        })?;
-        let final_settings = store.read(Object::Config).map_err(|error| {
-            partial(
-                error,
-                "The rollout was observed. Final settings readback failed.",
-            )
-        })?;
-        if !owns_changes(&before.data, &final_settings.data, &settings) {
-            report.status = Some(Failure::new(
-                Code::Conflict,
-                "Identity settings changed during rollout. Credential data was retained.",
-            ));
-            report.summary = "Identity settings reconciliation conflicted.";
-        }
+        reconcile(store, &before.data, &settings, credentials, request.timeout)?;
     }
     Ok(report)
 }
 
-fn partial(error: Failure, message: &'static str) -> Failure {
+fn reconcile(
+    store: &impl Store,
+    before: &Values,
+    desired: &Values,
+    credentials: bool,
+    timeout: Duration,
+) -> Result<(), Failure> {
+    let observed = store
+        .read(Object::Config)
+        .map_err(|error| partial(&error, "Settings were submitted. Readback failed."))?;
+    check_changes(before, &observed.data, desired)?;
+    let secret_version = if credentials {
+        store
+            .read(Object::Secret)
+            .map_err(|error| partial(&error, "Settings were written. Credential readback failed."))?
+            .version
+    } else {
+        None
+    };
+    let versions = format!(
+        "{}:{}",
+        observed.version.as_deref().unwrap_or("absent"),
+        secret_version.as_deref().unwrap_or("unchanged")
+    );
+    store.rollout(&versions, timeout).map_err(|error| {
+        partial(
+            &error,
+            "Settings were written. Identity rollout is unresolved.",
+        )
+    })?;
+    let final_settings = store.read(Object::Config).map_err(|error| {
+        partial(
+            &error,
+            "The rollout was observed. Final settings readback failed.",
+        )
+    })?;
+    check_changes(before, &final_settings.data, desired)
+}
+
+fn partial(error: &Failure, message: &'static str) -> Failure {
     Failure::new(
-        if error.code == Code::Interrupted {
-            Code::Interrupted
-        } else {
-            Code::Unresolved
+        match error.code {
+            Code::Interrupted | Code::Conflict => error.code,
+            _ => Code::Unresolved,
         },
         message,
     )
 }
 
-fn owns_changes(before: &Values, observed: &Values, after: &Values) -> bool {
-    before
+fn check_changes(before: &Values, observed: &Values, after: &Values) -> Result<(), Failure> {
+    if before
         .keys()
         .chain(after.keys())
         .all(|key| before.get(key) == after.get(key) || observed.get(key) == after.get(key))
+    {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            Code::Conflict,
+            "Identity settings changed during reconciliation. Credential data was retained.",
+        ))
+    }
+}
+
+fn enable_email(
+    smtp: Smtp,
+    settings: &mut Values,
+    secrets: &mut Values,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<Report, Failure> {
+    let reference = if smtp.password_input {
+        secrets.insert(SMTP_PASSWORD.into(), credential_input(read)?.to_string());
+        SMTP_PASSWORD.to_owned()
+    } else {
+        effective_ref(settings, SMTP_REF, secrets).ok_or_else(|| {
+            Failure::invalid("Supply an SMTP password through --smtp-password-stdin.")
+        })?
+    };
+    EMAIL.set(settings, "true");
+    SMTP_HOST.set(settings, smtp.host);
+    SMTP_PORT.set(settings, smtp.port.to_string());
+    SMTP_USER.set(settings, smtp.user);
+    SMTP_FROM.set(settings, smtp.from);
+    SMTP_STARTTLS.set(settings, smtp.starttls.to_string());
+    settings.insert(SMTP_REF.into(), reference);
+    Ok(Report::new("Email delivery enabled."))
+}
+
+fn add_social(
+    mut provider: Provider,
+    input: bool,
+    settings: &mut Values,
+    secrets: &mut Values,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<Report, Failure> {
+    let mut current = providers(settings)?;
+    let existing = current.iter().find(|entry| entry.id == provider.id);
+    if current.iter().any(|entry| {
+        entry.id != provider.id
+            && (secret_key(&entry.id) == provider.client_secret_ref
+                || entry.client_secret_ref == provider.client_secret_ref)
+    }) {
+        return Err(Failure::new(
+            Code::Conflict,
+            "The social provider credential key is already in use.",
+        ));
+    }
+    if input {
+        secrets.insert(
+            provider.client_secret_ref.clone(),
+            credential_input(read)?.to_string(),
+        );
+    } else if let Some(entry) =
+        existing.filter(|entry| credential_present(secrets, &entry.client_secret_ref))
+    {
+        provider
+            .client_secret_ref
+            .clone_from(&entry.client_secret_ref);
+    } else {
+        return Err(Failure::invalid(
+            "Supply a provider credential through --client-secret-stdin.",
+        ));
+    }
+    current.retain(|entry| entry.id != provider.id);
+    current.push(provider);
+    set_providers(settings, &current)?;
+    Ok(Report::new("Social provider saved."))
+}
+
+fn social_report(id: &str, settings: &Values, secrets: &Values) -> Result<Report, Failure> {
+    let Some(provider) = providers(settings)?
+        .into_iter()
+        .find(|provider| provider.id == id)
+    else {
+        return Ok(Report::new("Social provider is absent."));
+    };
+    let mut result = Report::new("Social provider observed.");
+    result.field("Provider", provider.id);
+    result.field("Display name", provider.display_name);
+    result.field(
+        "Type",
+        match provider.kind {
+            ProviderType::Oidc => "oidc",
+            ProviderType::OAuth2 => "oauth2",
+        },
+    );
+    result.field("Client ID", provider.client_id);
+    result.field(
+        "Client secret",
+        if credential_present(secrets, &provider.client_secret_ref) {
+            "configured"
+        } else {
+            "unset"
+        },
+    );
+    for (label, value) in [
+        ("Issuer", provider.issuer),
+        ("Authorize URL", provider.authorize_url),
+        ("Token URL", provider.token_url),
+        ("UserInfo URL", provider.userinfo_url),
+    ] {
+        if let Some(value) = value {
+            result.field(label, value);
+        }
+    }
+    result.field("Scopes", provider.scopes.join(", "));
+    result.field(
+        "Auto-link",
+        match provider.auto_link {
+            Some(AutoLink::EmailMatch) => "email_match",
+            Some(AutoLink::Never) | None => "never",
+        },
+    );
+    Ok(result)
 }
 
 fn set_providers(settings: &mut Values, providers: &[Provider]) -> Result<(), Failure> {

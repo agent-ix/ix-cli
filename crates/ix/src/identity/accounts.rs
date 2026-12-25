@@ -110,6 +110,13 @@ impl PasswordSource {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the fixture provider currently meets the scoped wire contract"
+    )
+)]
 struct Invite {
     email: String,
     username: Option<String>,
@@ -138,6 +145,13 @@ impl Role {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the fixture provider currently meets the scoped wire contract"
+    )
+)]
 enum Membership {
     List,
     Add {
@@ -208,7 +222,7 @@ impl Request {
     pub(super) fn parse(path: &[&str], args: &ArgMatches) -> Result<Self, Failure> {
         let target_email = || email(required(args, "email")?);
         let tenant = || TenantId::parse(required(args, "tenant")?);
-        let invite = |email, groups, expires_in_hours| {
+        let invite = |email, groups, expires_in_hours| -> Result<Invite, Failure> {
             Ok(Invite {
                 email,
                 username: text(args, "username").map(label).transpose()?,
@@ -354,6 +368,13 @@ struct ResetAdmission {
     expiry: ResetExpiry,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "production authority remains blocked by the scoped provider dependency"
+    )
+)]
 enum Authority {
     Scoped(TenantGrant),
     Reset(ResetAdmission),
@@ -388,6 +409,13 @@ impl Transport for Unadmitted {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the fixture provider currently meets the scoped wire contract"
+    )
+)]
 enum Exchange<'a> {
     Invite {
         grant: &'a TenantGrant,
@@ -451,8 +479,22 @@ struct MembershipRow {
     label: String,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the fixture provider currently meets the rotation wire contract"
+    )
+)]
 struct RotateToken(SecretValue);
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "only the fixture provider currently meets the scoped wire contract"
+    )
+)]
 enum Reply {
     Invite(InviteResult),
     Claim(ClaimResult),
@@ -496,7 +538,7 @@ fn run_with(
     match (request.0, grant) {
         (Command::Invite(request), Authority::Scoped(grant)) => {
             let result = invite(transport, &grant, &request)?;
-            let mut report = link_report("Invitation issued.", "Invite URL", result.result);
+            let mut report = link_report("Invitation issued.", "Invite URL", &result.result);
             report.field("Email sent", if result.email_sent { "yes" } else { "no" });
             Ok(report)
         }
@@ -527,7 +569,7 @@ fn run_with(
                 authority: &authority,
                 email: &email,
             })? {
-                Reply::Reset(link) => Ok(link_report("Reset issued.", "Reset URL", link)),
+                Reply::Reset(link) => Ok(link_report("Reset issued.", "Reset URL", &link)),
                 _ => Err(Failure::protocol()),
             }
         }
@@ -599,7 +641,7 @@ fn claim_report(result: &ClaimResult) -> Report {
     report
 }
 
-fn link_report(summary: &'static str, label: &'static str, link: Link) -> Report {
+fn link_report(summary: &'static str, label: &'static str, link: &Link) -> Report {
     let mut report = Report::new(summary);
     report.field(label, link.url.expose_secret());
     report.field("Expires", link.expiry.to_string());
@@ -831,7 +873,7 @@ mod tests {
                 }
                 Exchange::Claim { token, password } => {
                     assert_eq!(token.expose_secret(), SENTINEL);
-                    assert!(!password.expose_secret().is_empty());
+                    assert!(password.expose_secret().chars().next().is_some());
                     Observation::Claim
                 }
                 Exchange::Reset { authority, email } => {
@@ -991,7 +1033,7 @@ mod tests {
 
     #[test]
     #[trace("FR-099-AC-2", "FR-101-AC-1", "FR-101-AC-2", "FR-095-AC-2")]
-    fn cross_tenant_request_and_response_are_denied() -> Result<(), Failure> {
+    fn cross_tenant_request_and_response_are_denied() {
         let mut fixture = Recorded::new(scope(), []);
         let result = run_with(
             Request(Command::Membership {
@@ -1006,7 +1048,7 @@ mod tests {
             || Err(Failure::protocol()),
         );
         assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
-        assert!(fixture.actions.is_empty());
+        assert_eq!(fixture.actions.len(), 0);
         let mut fixture = Recorded::new(
             scope(),
             [
@@ -1033,7 +1075,6 @@ mod tests {
                 Observation::Membership(USER.into())
             ]
         );
-        Ok(())
     }
 
     #[test]
@@ -1059,7 +1100,7 @@ mod tests {
         let mut fixture = Recorded::new(reset(ResetExpiry(1)), []);
         let denied = run_with(request(5), &mut fixture, || Err(Failure::protocol()));
         assert_eq!(denied.err().map(|error| error.code), Some(Code::Denied));
-        assert!(fixture.actions.is_empty());
+        assert_eq!(fixture.actions.len(), 0);
         let mut fixture = Recorded::new(reset(ResetExpiry(5)), [Ok(Reply::Reset(link()?))]);
         run_with(request(5), &mut fixture, || Err(Failure::protocol()))?;
         assert_eq!(

@@ -346,12 +346,12 @@ fn seed(client: &Client<'_, impl Executor>, email: &str) -> Result<Credential, F
 #[implements("FR-097-AC-1", "FR-097-AC-2")]
 pub(super) fn recover(
     client: &Client<'_, impl Executor>,
-    selector: Option<Selector>,
+    selector: Option<&Selector>,
     domain: &str,
 ) -> Result<Report, Failure> {
     let address = admin_email(domain)?;
     preflight(client)?;
-    let credential = match execute(client, Menu::Recover, selector.as_ref(), &address)? {
+    let credential = match execute(client, Menu::Recover, selector, &address)? {
         ExecOutcome::Credential(credential) => credential,
         ExecOutcome::AdminAbsent => seed(client, &address)?,
         ExecOutcome::AdminExists => return Err(Failure::protocol()),
@@ -372,15 +372,36 @@ fn admin_email(domain: &str) -> Result<String, Failure> {
 }
 
 /// Confirmed seed output retained until the bootstrap controller reaches success.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the production deployment dependency does not yet consume the bootstrap stage"
+    )
+)]
 pub(crate) struct BootstrapReport(Credential);
 
 impl BootstrapReport {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the production deployment dependency does not yet consume the bootstrap stage"
+        )
+    )]
     pub(super) fn into_report(self) -> Report {
         self.0.report()
     }
 }
 
 /// Identity stage for the selected deployment provider's AGE-2349 bootstrap adapter.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the production deployment dependency does not yet consume the bootstrap stage"
+    )
+)]
 #[implements("FR-096-AC-1", "FR-096-AC-2", "FR-096-AC-4")]
 pub(crate) fn seed_admin(
     executor: &impl Executor,
@@ -555,7 +576,7 @@ mod tests {
                 "identity.cli"
             ]));
             assert!(request.kubeconfig.is_some());
-            assert!(request.input.is_empty());
+            assert_eq!(request.input.len(), 0);
             self.log.borrow_mut().push(args.join(" "));
             self.replies
                 .borrow_mut()
@@ -614,7 +635,12 @@ mod tests {
             .replies
             .borrow_mut()
             .push_back(error_reply(4, "no_admin_found"));
-        let failure = recover(&client, Selector::parse(Some("operator"))?, "example.test").err();
+        let failure = recover(
+            &client,
+            Selector::parse(Some("operator"))?.as_ref(),
+            "example.test",
+        )
+        .err();
         assert_eq!(
             failure.as_ref().map(|error| error.code),
             Some(Code::Missing)
@@ -631,7 +657,7 @@ mod tests {
         fixture.replies.borrow_mut().push_back(credential_reply()?);
         let report = recover(
             &client,
-            Selector::parse(Some("operator@example.test"))?,
+            Selector::parse(Some("operator@example.test"))?.as_ref(),
             "example.test",
         )?;
         assert_eq!(*fixture.writes.borrow(), 1);
@@ -728,7 +754,7 @@ mod tests {
         let stdout = String::from_utf8(stdout)?;
         assert_eq!(stdout.matches(SECRET_SENTINEL).count(), 1);
         assert!(stdout.contains("kubeconfig issue"));
-        assert!(stderr.is_empty());
+        assert_eq!(stderr.len(), 0);
         Ok(())
     }
 }

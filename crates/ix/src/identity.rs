@@ -178,7 +178,7 @@ pub(crate) fn run(
                     let domain = ingress.hosts.first().ok_or_else(|| {
                         Failure::invalid("Recovery requires a configured internal domain.")
                     })?;
-                    admin::recover(&client, selector, domain)?
+                    admin::recover(&client, selector.as_ref(), domain)?
                 }
                 Operation::Issue(request) => request.issue(&client)?,
                 Operation::Settings(request) => {
@@ -256,6 +256,13 @@ fn render(
 }
 
 /// Publish only the confirmed bootstrap result after lifecycle completion.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the production deployment dependency does not yet consume the bootstrap stage"
+    )
+)]
 pub(crate) fn render_bootstrap(
     report: BootstrapReport,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -461,7 +468,7 @@ mod tests {
             &crate::terminal::Terminal::piped(),
         );
         assert_eq!(exit, ExitCode::FAILURE);
-        assert!(stdout.is_empty());
+        assert_eq!(stdout.len(), 0);
         let stderr = String::from_utf8_lossy(&stderr);
         assert!(stderr.contains("admitted local identity provider"));
         assert!(!stderr.contains("synthetic-token-do-not-log"));
