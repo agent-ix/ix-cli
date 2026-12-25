@@ -13,23 +13,17 @@ use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
 use rustix::fd::OwnedFd;
-use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, IFlags, Mode, OFlags, RenameFlags};
+use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
+use crate::filesystem::Filesystem;
 use crate::{SecretsError, SecretsErrorCode as Code};
 
 pub(super) const MAX_NAMESPACES: usize = 1024;
 const DIR_MODE: Mode = Mode::from_bits_truncate(0o700);
 const FILE_MODE: Mode = Mode::from_bits_truncate(0o600);
 const NOFOLLOW: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
-const FS_CASEFOLD_FL: u32 = 0x4000_0000;
-const EXT_SUPER_MAGIC: u32 = 0xef53;
-const F2FS_SUPER_MAGIC: u32 = 0xf2f5_2010;
-const XFS_SUPER_MAGIC: u32 = 0x5846_5342;
-const BTRFS_SUPER_MAGIC: u32 = 0x9123_683e;
-const TMPFS_MAGIC: u32 = 0x0102_1994;
-const OVERLAYFS_SUPER_MAGIC: u32 = 0x794c_7630;
 
 #[implements("FR-080-AC-6")]
 pub(super) fn root(path: &Path, create: bool) -> Result<Option<OwnedFd>, SecretsError> {
@@ -148,42 +142,28 @@ fn check_file(fd: &OwnedFd, error: Code) -> Result<(), SecretsError> {
     Ok(())
 }
 
-fn filesystem_type(fd: &OwnedFd) -> Result<u32, SecretsError> {
-    let stat = fs::fstatfs(fd).map_err(|error| read_error(error, Code::AgeUnavailable))?;
-    let [a, b, c, d, ..] = stat.f_type.to_le_bytes();
-    Ok(u32::from_le_bytes([a, b, c, d]))
-}
-
 #[implements("FR-080-AC-6")]
 fn require_local_permissions(fd: &OwnedFd) -> Result<(), SecretsError> {
-    // Local POSIX ACLs carry their effective mask in the group mode bits.
-    match filesystem_type(fd)? {
-        EXT_SUPER_MAGIC | BTRFS_SUPER_MAGIC | TMPFS_MAGIC | OVERLAYFS_SUPER_MAGIC => Ok(()),
-        _ => Err(Code::AgeUnavailable.into()),
+    let filesystem =
+        Filesystem::inspect(fd).map_err(|error| read_error(error, Code::AgeUnavailable))?;
+    if filesystem.known_posix_access() {
+        Ok(())
+    } else {
+        Err(Code::AgeUnavailable.into())
     }
 }
 
 #[implements("FR-080-AC-6", "FR-080-AC-7")]
 fn require_case_sensitive_directory(fd: &OwnedFd) -> Result<(), SecretsError> {
-    require_case_sensitive_filesystem(filesystem_type(fd)?, || fs::ioctl_getflags(fd))
-}
-
-fn require_case_sensitive_filesystem(
-    filesystem: u32,
-    flags: impl FnOnce() -> rustix::io::Result<IFlags>,
-) -> Result<(), SecretsError> {
-    // Older XFS kernels do not expose the ASCIICI volume feature as an inode flag.
-    if filesystem == XFS_SUPER_MAGIC {
-        return Err(Code::AgeUnavailable.into());
-    }
-    match flags() {
-        Ok(flags) if flags.bits() & FS_CASEFOLD_FL != 0 => Err(Code::AgeAlias.into()),
-        Ok(_) => Ok(()),
-        Err(Errno::NOTTY | Errno::OPNOTSUPP) => match filesystem {
-            EXT_SUPER_MAGIC | F2FS_SUPER_MAGIC => Err(Code::AgeUnavailable.into()),
-            _ => Ok(()),
-        },
-        Err(error) => Err(read_error(error, Code::AgeUnavailable)),
+    let filesystem =
+        Filesystem::inspect(fd).map_err(|error| read_error(error, Code::AgeUnavailable))?;
+    if filesystem
+        .case_sensitive_directory()
+        .map_err(|error| read_error(error, Code::AgeUnavailable))?
+    {
+        Ok(())
+    } else {
+        Err(Code::AgeAlias.into())
     }
 }
 
@@ -305,33 +285,4 @@ fn read_error(source: Errno, fallback: Code) -> SecretsError {
         _ => fallback,
     }
     .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use ix_trace_rs::trace;
-
-    use super::{
-        Code, EXT_SUPER_MAGIC, Errno, IFlags, XFS_SUPER_MAGIC, require_case_sensitive_filesystem,
-    };
-
-    #[test]
-    #[trace("FR-080-AC-7")]
-    fn xfs_admission_refuses_without_relying_on_inode_flags() {
-        for result in [Ok(IFlags::empty()), Err(Errno::OPNOTSUPP)] {
-            let probed = Cell::new(false);
-            let decision = require_case_sensitive_filesystem(XFS_SUPER_MAGIC, || {
-                probed.set(true);
-                result
-            });
-            assert_eq!(
-                decision.err().map(crate::SecretsError::code),
-                Some(Code::AgeUnavailable)
-            );
-            assert!(!probed.get());
-        }
-        assert!(require_case_sensitive_filesystem(EXT_SUPER_MAGIC, || Ok(IFlags::empty())).is_ok());
-    }
 }

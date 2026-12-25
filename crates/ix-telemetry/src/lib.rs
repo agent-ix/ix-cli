@@ -76,21 +76,28 @@ pub struct OperationEvent {
 
 impl OperationEvent {
     /// Returns the registered operation identifier.
+    #[must_use]
     pub const fn operation(&self) -> Operation {
         self.operation
     }
 
     /// Returns the coarse elapsed-time range.
+    #[must_use]
     pub const fn duration_bucket(&self) -> DurationBucket {
         self.duration_bucket
     }
 
     /// Returns the final command outcome.
+    #[must_use]
     pub const fn outcome(&self) -> Outcome {
         self.outcome
     }
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde field serializers receive references"
+)]
 fn serialize_outcome<S: Serializer>(outcome: &Outcome, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(outcome.as_str())
 }
@@ -145,7 +152,10 @@ impl Observation {
     #[must_use]
     #[implements("FR-089-AC-1", "FR-088-AC-4")]
     pub fn admit(self, consent: Consent) -> Option<OperationEvent> {
-        (consent == Consent::Enabled).then(|| OperationEvent {
+        if consent == Consent::Disabled {
+            return None;
+        }
+        Some(OperationEvent {
             operation: self.operation,
             duration_bucket: self.duration_bucket,
             outcome: self.outcome,

@@ -19,7 +19,9 @@ use ix_telemetry::{ExportError, Exporter, Operation, OperationEvent};
 use ix_trace_rs::trace;
 use serde_json::Value;
 
-use super::{DELIVERY_BUDGET, Factory, InjectedExporter, Telemetry, Window, local};
+use super::{
+    DELIVERY_BUDGET, Factory, InjectedExporter, Telemetry, Window, discover_consent, local,
+};
 use crate::dispatch::BaseDistribution;
 use crate::{Terminal, execute_with_telemetry};
 
@@ -197,6 +199,32 @@ fn deadline_is_one_monotonic_budget() {
         .checked_sub(Duration::from_secs(1))
         .expect("monotonic instant");
     assert_eq!(Window(past).check(), Err(ExportError::Expired));
+}
+
+#[test]
+#[trace("FR-087-AC-6")]
+fn explicit_off_bypasses_root_and_late_file_consent_is_discarded() {
+    use ix_telemetry::{Consent, Measurement};
+
+    let disabled = |name: &str| {
+        assert_eq!(name, "IX_TELEMETRY", "explicit off skips every root lookup");
+        Some("false".into())
+    };
+    let telemetry = Telemetry {
+        environment: &disabled,
+        factory: Factory::Local,
+    };
+    assert!(telemetry.start(Operation::Config).is_none());
+
+    let (complete, wait) = std::sync::mpsc::channel();
+    let decision = discover_consent(move || {
+        wait.recv()
+            .expect("release the authority fixture after expiry");
+        true
+    });
+    complete.send(()).expect("release stalled root inspection");
+    assert_eq!(decision, Consent::Disabled);
+    assert!(Measurement::start(Operation::Config, decision).is_none());
 }
 
 const WORKER_DRIVER: &str = "telemetry::tests::worker_driver";

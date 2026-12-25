@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ix_config::{MAX_CONFIG_FILE_BYTES, telemetry_opt_in};
+use ix_secrets::filesystem::Filesystem;
 use ix_telemetry::{ExportError, Exporter, OperationEvent};
 use ix_trace_rs::implements;
 use rustix::fd::OwnedFd;
@@ -28,6 +29,16 @@ const PUBLISHED: &str = "operation.json";
 const PENDING: &str = "operation.pending";
 const LOCK: &str = "operation.lock";
 const MAX_EVENT_BYTES: usize = 256;
+
+pub(super) fn exporter(
+    root: Option<PathBuf>,
+    window: Window,
+) -> Result<Box<dyn Exporter>, ExportError> {
+    Ok(Box::new(LocalExporter::new(
+        root.ok_or(ExportError::Unavailable)?,
+        window,
+    )))
+}
 
 #[implements("FR-087-AC-2", "FR-087-AC-4")]
 pub(super) fn file_opt_in(path: &Path) -> bool {
@@ -148,31 +159,26 @@ fn open_directory(parent: &OwnedFd, name: &OsStr, create: bool) -> rustix::io::R
 }
 
 fn verify_directory(fd: &OwnedFd) -> rustix::io::Result<()> {
-    let filesystem = filesystem_type(fd)?;
+    let filesystem = verified_filesystem(fd)?;
     let stat = fs::fstat(fd)?;
     if (stat.st_uid != 0 && stat.st_uid != geteuid().as_raw())
         || (stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0)
     {
         return Err(Errno::ACCESS);
     }
-    const CASE_FOLDED: u32 = 0x4000_0000;
-    match fs::ioctl_getflags(fd) {
-        Ok(flags) if flags.bits() & CASE_FOLDED == 0 => Ok(()),
-        Err(Errno::NOTTY | Errno::OPNOTSUPP) if filesystem != EXT => Ok(()),
-        Ok(_) => Err(Errno::INVAL),
-        Err(error) => Err(error),
+    if filesystem.case_sensitive_directory()? {
+        Ok(())
+    } else {
+        Err(Errno::INVAL)
     }
 }
 
-const EXT: u32 = 0xef53;
-
-fn filesystem_type(fd: &OwnedFd) -> rustix::io::Result<u32> {
-    let [a, b, c, d, ..] = fs::fstatfs(fd)?.f_type.to_le_bytes();
-    let kind = u32::from_le_bytes([a, b, c, d]);
-    // Local ext, XFS, Btrfs, tmpfs and OverlayFS use POSIX ACL mode masks.
-    match kind {
-        EXT | 0x5846_5342 | 0x9123_683e | 0x0102_1994 | 0x794c_7630 => Ok(kind),
-        _ => Err(Errno::OPNOTSUPP),
+fn verified_filesystem(fd: &OwnedFd) -> rustix::io::Result<Filesystem<'_>> {
+    let filesystem = Filesystem::inspect(fd)?;
+    if filesystem.known_posix_access() {
+        Ok(filesystem)
+    } else {
+        Err(Errno::OPNOTSUPP)
     }
 }
 
@@ -201,7 +207,7 @@ fn existing_file(
         Err(error) => return Err(error),
     }
     let fd = fs::openat(parent, name, SAFE_OPEN | access, Mode::empty())?;
-    filesystem_type(&fd)?;
+    verified_filesystem(&fd)?;
     verify_file(&fs::fstat(&fd)?, exact_mode)?;
     Ok(Some(fd))
 }
@@ -213,7 +219,7 @@ fn create_file(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
         SAFE_OPEN | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
         USER_FILE,
     )?;
-    filesystem_type(&fd)?;
+    verified_filesystem(&fd)?;
     verify_file(&fs::fstat(&fd)?, true)?;
     Ok(fd)
 }

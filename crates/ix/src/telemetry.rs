@@ -7,8 +7,12 @@
 mod local;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+#[cfg(not(target_os = "linux"))]
+mod unsupported;
+#[cfg(not(target_os = "linux"))]
+use unsupported as local;
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::thread;
@@ -46,7 +50,7 @@ impl Authority {
     fn current(&self) -> Consent {
         match self {
             Self::Inherited => Consent::Enabled,
-            Self::File(root) if file_opt_in(root) => Consent::Enabled,
+            Self::File(root) if local::file_opt_in(root) => Consent::Enabled,
             Self::File(_) => Consent::Disabled,
         }
     }
@@ -70,7 +74,7 @@ impl Factory {
         window: Window,
     ) -> Result<Box<dyn Exporter>, ExportError> {
         match self {
-            Self::Local => local_exporter(root, window),
+            Self::Local => local::exporter(root, window),
             #[cfg(test)]
             Self::Injected(create) => create(window),
         }
@@ -111,7 +115,15 @@ impl Telemetry<'_> {
         } else {
             Authority::File(root.clone()?)
         };
-        let measurement = Measurement::start(operation, authority.current())?;
+        let initial = match &authority {
+            Authority::Inherited => Consent::Enabled,
+            Authority::File(root) if cfg!(target_os = "linux") => {
+                let path = root.clone();
+                discover_consent(move || local::file_opt_in(&path))
+            }
+            Authority::File(_) => Consent::Disabled,
+        };
+        let measurement = Measurement::start(operation, initial)?;
         Some(Invocation {
             root,
             authority,
@@ -146,25 +158,44 @@ impl Invocation {
             return;
         };
         let observation = self.measurement.finish(outcome);
-        let (complete, finished) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("ix-telemetry".into())
-            .spawn(move || {
-                let deliver = || {
-                    let Some(event) = observation.admit(self.authority.current()) else {
-                        return Ok(());
-                    };
-                    window.check()?;
-                    let exporter = self.factory.initialize(self.root, window)?;
-                    window.check()?;
-                    exporter.export(&event)
-                };
-                let result = deliver();
-                let _ = complete.send(result);
-            });
-        if worker.is_ok() {
-            let _ = finished.recv_timeout(window.remaining_at(Instant::now()));
-        }
+        let _ = wait_within(window, move || {
+            window.check()?;
+            let Some(event) = observation.admit(self.authority.current()) else {
+                return Ok(());
+            };
+            window.check()?;
+            let exporter = self.factory.initialize(self.root, window)?;
+            window.check()?;
+            exporter.export(&event)
+        });
+    }
+}
+
+#[implements("FR-087-AC-6", "FR-089-AC-5")]
+fn wait_within<T: Send + 'static>(
+    window: Window,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (complete, finished) = mpsc::channel();
+    thread::Builder::new()
+        .name("ix-telemetry".into())
+        .spawn(move || {
+            let _ = complete.send(operation());
+        })
+        .ok()?;
+    let result = finished
+        .recv_timeout(window.remaining_at(Instant::now()))
+        .ok()?;
+    window.check().ok()?;
+    Some(result)
+}
+
+#[implements("FR-087-AC-6")]
+fn discover_consent(read: impl FnOnce() -> bool + Send + 'static) -> Consent {
+    let window = Window(Instant::now());
+    match wait_within(window, read) {
+        Some(true) => Consent::Enabled,
+        _ => Consent::Disabled,
     }
 }
 
@@ -176,26 +207,4 @@ fn default_root(env: &dyn Environment) -> Option<PathBuf> {
     };
     (root.is_absolute() && !root.components().any(|part| part == Component::ParentDir))
         .then(|| root.join("ix"))
-}
-
-#[cfg(target_os = "linux")]
-fn file_opt_in(root: &Path) -> bool {
-    local::file_opt_in(root)
-}
-
-#[cfg(not(target_os = "linux"))]
-#[implements("FR-087-AC-4")]
-fn file_opt_in(_: &Path) -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-fn local_exporter(root: Option<PathBuf>, window: Window) -> Result<Box<dyn Exporter>, ExportError> {
-    let root = root.ok_or(ExportError::Unavailable)?;
-    Ok(Box::new(local::LocalExporter::new(root, window)))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn local_exporter(_: Option<PathBuf>, _: Window) -> Result<Box<dyn Exporter>, ExportError> {
-    Err(ExportError::Unavailable)
 }
