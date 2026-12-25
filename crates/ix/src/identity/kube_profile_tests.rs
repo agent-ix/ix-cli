@@ -18,12 +18,27 @@ fn rule(group: &str, resource: &str, name: Option<&str>, verbs: &[&str]) -> Valu
 
 fn profile_rules(namespace: &str) -> Vec<Value> {
     let proxy = |name: &str, verbs: &[&str]| rule("", "services/proxy", Some(name), verbs);
-    let mut rules = vec![rule(
-        "authorization.k8s.io",
-        "selfsubjectrulesreviews",
-        None,
-        &["create"],
-    )];
+    // `system:basic-user` binds these reviews to every authenticated principal.
+    let mut rules = vec![
+        rule(
+            "authorization.k8s.io",
+            "selfsubjectaccessreviews",
+            None,
+            &["create"],
+        ),
+        rule(
+            "authorization.k8s.io",
+            "selfsubjectrulesreviews",
+            None,
+            &["create"],
+        ),
+        rule(
+            "authentication.k8s.io",
+            "selfsubjectreviews",
+            None,
+            &["create"],
+        ),
+    ];
     match namespace {
         "system" => rules.push(rule(
             "",
@@ -38,6 +53,24 @@ fn profile_rules(namespace: &str) -> Vec<Value> {
         _ => {}
     }
     rules
+}
+
+/// What Kubernetes binds to every `ServiceAccount`: `system:discovery`,
+/// `system:public-info-viewer` and `system:service-account-issuer-discovery`.
+fn default_paths() -> Value {
+    json!([
+        {"verbs":["get"],"nonResourceURLs":[
+            "/api", "/api/*", "/apis", "/apis/*", "/healthz", "/livez",
+            "/openapi", "/openapi/*", "/readyz", "/version", "/version/",
+        ]},
+        {"verbs":["get"],"nonResourceURLs":[
+            "/healthz", "/livez", "/readyz", "/version", "/version/",
+        ]},
+        {"verbs":["get"],"nonResourceURLs":[
+            "/.well-known/openid-configuration", "/.well-known/openid-configuration/",
+            "/openid/v1/jwks", "/openid/v1/jwks/",
+        ]},
+    ])
 }
 
 type Rules = fn(&str) -> (Vec<Value>, bool);
@@ -59,7 +92,7 @@ fn cluster(rules: Rules) -> Fake {
                 "apiVersion":"authorization.k8s.io/v1", "kind":"SelfSubjectRulesReview",
                 "status":{
                     "resourceRules":resources,
-                    "nonResourceRules":[{"verbs":["get"],"nonResourceURLs":["/version","/api/*"]}],
+                    "nonResourceRules":default_paths(),
                     "incomplete":incomplete,
                 }
             })
