@@ -660,7 +660,7 @@ fn a_superseded_binding_reaches_no_consumer_and_no_provider() {
     };
     let lookups = Cell::new(0);
 
-    let installed = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    let initial = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
     let cached = selected();
     let [command, ..] = &cached;
     fixture.trust.grant("session", command, "read");
@@ -702,7 +702,7 @@ fn a_superseded_binding_reaches_no_consumer_and_no_provider() {
     }
 
     // Returning to the first receipt does not revive its earlier activation.
-    receipt_action(&installer, ReceiptAction::Rollback, &installed.receipts).unwrap();
+    receipt_action(&installer, ReceiptAction::Rollback, &initial.receipts).unwrap();
     stale();
     assert_eq!((starts.get(), lookups.get()), (6, 1));
 }
