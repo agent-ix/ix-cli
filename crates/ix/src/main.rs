@@ -10,6 +10,7 @@ mod config;
 mod diagnostics;
 mod dispatch;
 mod help;
+mod identity;
 mod marketplace;
 mod routes;
 mod secrets;

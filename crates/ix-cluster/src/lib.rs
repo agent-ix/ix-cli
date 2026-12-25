@@ -26,7 +26,7 @@ pub use cluster::{
 pub use health::{Health, NodeHealth, PodHealth};
 pub use process::{
     ApiConnection, ApiReadiness, Cancellation, CommandRequest, CommandResult, Executor, Program,
-    SystemExecutor,
+    ProtectedCommandResult, SystemExecutor,
 };
 
 /// Stable cluster lifecycle failure categories.

@@ -13,6 +13,7 @@ use std::sync::{
 use std::time::Duration;
 
 use ix_trace_rs::implements;
+use zeroize::Zeroizing;
 
 use crate::{Context, Error, ErrorCode};
 
@@ -62,6 +63,16 @@ pub struct CommandResult {
     pub stdout: Vec<u8>,
 }
 
+/// Privately captured output for a structured identity-management command.
+pub struct ProtectedCommandResult {
+    /// Child exit code, if available.
+    pub code: Option<i32>,
+    /// Bounded structured output. Do not send this buffer to a diagnostic sink.
+    pub stdout: Zeroizing<Vec<u8>>,
+    /// Bounded error envelope. Do not send this buffer to a diagnostic sink.
+    pub stderr: Zeroizing<Vec<u8>>,
+}
+
 /// Connection state at the verified API endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApiConnection {
@@ -87,6 +98,20 @@ pub trait Executor {
     /// # Errors
     /// Returns a typed transport, timeout or interruption failure.
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error>;
+
+    /// Capture a protected identity command's separate response channels.
+    ///
+    /// # Errors
+    /// Returns a redacted error on unavailable private transport or supervision failure.
+    fn execute_protected(
+        &self,
+        _request: CommandRequest<'_>,
+    ) -> Result<ProtectedCommandResult, Error> {
+        Err(Error::new(
+            ErrorCode::Unavailable,
+            "Protected command transport is unavailable.",
+        ))
+    }
 
     /// Probe transport at the verified local endpoint.
     ///
@@ -180,7 +205,11 @@ impl Executor for SystemExecutor {
         self.check_cancelled()?;
         #[cfg(unix)]
         {
-            unix::execute(&self.cancelled, request)
+            let mut capture = unix::execute(&self.cancelled, request, false)?;
+            Ok(CommandResult {
+                code: capture.code,
+                stdout: std::mem::take(&mut *capture.stdout),
+            })
         }
         #[cfg(not(unix))]
         {
@@ -188,6 +217,25 @@ impl Executor for SystemExecutor {
             Err(Error::new(
                 ErrorCode::Unavailable,
                 "Local cluster process supervision requires a Unix installation.",
+            ))
+        }
+    }
+
+    fn execute_protected(
+        &self,
+        request: CommandRequest<'_>,
+    ) -> Result<ProtectedCommandResult, Error> {
+        self.check_cancelled()?;
+        #[cfg(unix)]
+        {
+            unix::execute(&self.cancelled, request, true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            Err(Error::new(
+                ErrorCode::Unavailable,
+                "Protected command transport requires Unix.",
             ))
         }
     }
@@ -239,7 +287,7 @@ mod unix {
     use rustix::fs::{OFlags, fcntl_setfl};
     use rustix::process::{Pid, Signal, kill_process_group};
 
-    use super::{Cancellation, CommandRequest, CommandResult, Program};
+    use super::{Cancellation, CommandRequest, Program, ProtectedCommandResult, Zeroizing};
     use crate::{Error, ErrorCode};
 
     const MAX_OUTPUT: usize = 8 * 1024 * 1024;
@@ -248,7 +296,8 @@ mod unix {
     pub(super) fn execute(
         cancelled: &Cancellation,
         request: CommandRequest<'_>,
-    ) -> Result<CommandResult, Error> {
+        capture_errors: bool,
+    ) -> Result<ProtectedCommandResult, Error> {
         let mut command = Command::new(request.program.name());
         command
             .args(request.args)
@@ -259,7 +308,11 @@ mod unix {
                 Stdio::piped()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if capture_errors {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         if let Some(host) = request.docker_host {
             command
                 .env_remove("DOCKER_CONTEXT")
@@ -284,7 +337,7 @@ mod unix {
         cancelled: &Cancellation,
         child: &mut Child,
         request: &CommandRequest<'_>,
-    ) -> Result<CommandResult, Error> {
+    ) -> Result<ProtectedCommandResult, Error> {
         let result = supervise(cancelled, child, request);
         if result.is_err() {
             if let Some(group) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
@@ -300,7 +353,7 @@ mod unix {
         cancelled: &Cancellation,
         child: &mut Child,
         request: &CommandRequest<'_>,
-    ) -> Result<CommandResult, Error> {
+    ) -> Result<ProtectedCommandResult, Error> {
         let failed = || {
             Error::new(
                 ErrorCode::Provider,
@@ -309,13 +362,18 @@ mod unix {
         };
         let mut stdout = child.stdout.take().ok_or_else(failed)?;
         fcntl_setfl(&stdout, OFlags::NONBLOCK).map_err(|_| failed())?;
+        let mut stderr = child.stderr.take();
+        if let Some(stream) = &stderr {
+            fcntl_setfl(stream, OFlags::NONBLOCK).map_err(|_| failed())?;
+        }
         let mut stdin = child.stdin.take();
         if let Some(stream) = &stdin {
             fcntl_setfl(stream, OFlags::NONBLOCK).map_err(|_| failed())?;
         }
         let mut input = request.input;
-        let mut bytes = Vec::new();
-        let mut chunk = [0; 8192];
+        let mut bytes = Zeroizing::new(Vec::new());
+        let mut errors = Zeroizing::new(Vec::new());
+        let mut chunk = Zeroizing::new([0; 8192]);
         let deadline = Instant::now().checked_add(request.timeout).ok_or_else(|| {
             Error::new(
                 ErrorCode::Invalid,
@@ -345,30 +403,64 @@ mod unix {
                     stdin.take();
                 }
             }
+            if let Some(stream) = &mut stderr
+                && read_capture(stream, &mut errors, &mut chunk[..])? == Capture::Eof
+            {
+                stderr.take();
+            }
             if !eof {
-                match stdout.read(&mut chunk) {
-                    Ok(0) => eof = true,
-                    Ok(count) => {
-                        if bytes.len() + count > MAX_OUTPUT {
-                            return Err(Error::new(
-                                ErrorCode::Provider,
-                                "Provider output exceeded the capture limit.",
-                            ));
-                        }
-                        bytes.extend_from_slice(chunk.get(..count).ok_or_else(failed)?);
-                        continue;
-                    }
-                    Err(error) if retry_io(&error) => {}
-                    Err(_) => return Err(failed()),
+                match read_capture(&mut stdout, &mut bytes, &mut chunk[..])? {
+                    Capture::Eof => eof = true,
+                    Capture::Read => continue,
+                    Capture::Pending => {}
                 }
             }
-            if eof && let Some(status) = child.try_wait().map_err(|_| failed())? {
-                return Ok(CommandResult {
+            if eof
+                && stderr.is_none()
+                && let Some(status) = child.try_wait().map_err(|_| failed())?
+            {
+                return Ok(ProtectedCommandResult {
                     code: status.code(),
                     stdout: bytes,
+                    stderr: errors,
                 });
             }
             thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum Capture {
+        Eof,
+        Read,
+        Pending,
+    }
+
+    fn read_capture(
+        stream: &mut impl Read,
+        bytes: &mut Vec<u8>,
+        chunk: &mut [u8],
+    ) -> Result<Capture, Error> {
+        match stream.read(chunk) {
+            Ok(0) => Ok(Capture::Eof),
+            Ok(count) => {
+                let received = chunk
+                    .get(..count)
+                    .filter(|_| bytes.len() + count <= MAX_OUTPUT)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Provider,
+                            "Provider output exceeded the capture limit.",
+                        )
+                    })?;
+                bytes.extend_from_slice(received);
+                Ok(Capture::Read)
+            }
+            Err(error) if retry_io(&error) => Ok(Capture::Pending),
+            Err(_) => Err(Error::new(
+                ErrorCode::Provider,
+                "Could not read provider output.",
+            )),
         }
     }
 

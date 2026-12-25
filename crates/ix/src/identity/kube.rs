@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Kubernetes operations bound to the lifecycle context.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clap::ArgMatches;
+use ix_cluster::{CommandRequest, Context, ErrorCode, Executor, Program, ProtectedCommandResult};
+use ix_secrets::SecretValue;
+use ix_trace_rs::implements;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use super::{Code, Failure, Report, required, text};
+
+const DEADLINE: Duration = Duration::from_secs(30);
+pub(super) const AUTH: &str = "auth";
+pub(super) const SYSTEM: &str = "system";
+pub(super) const IDENTITY: &str = "identity";
+
+pub(super) struct Client<'a, E> {
+    executor: &'a E,
+    context: &'a Context,
+}
+
+impl<'a, E: Executor> Client<'a, E> {
+    pub(super) const fn new(executor: &'a E, context: &'a Context) -> Self {
+        Self { executor, context }
+    }
+
+    pub(super) fn call(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<Zeroizing<Vec<u8>>, Failure> {
+        self.command(args, input, timeout, |executor, request| {
+            let response = executor.execute(request).map_err(process_error)?;
+            match response.code {
+                Some(0) => Ok(Zeroizing::new(response.stdout)),
+                _ => Err(Failure::new(
+                    Code::Failed,
+                    "The selected Kubernetes request failed.",
+                )),
+            }
+        })
+    }
+
+    pub(super) fn exec(&self, args: &[&str]) -> Result<ProtectedCommandResult, Failure> {
+        self.command(args, &[], DEADLINE, |executor, request| {
+            executor.execute_protected(request).map_err(process_error)
+        })
+    }
+
+    fn command<T>(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        timeout: Duration,
+        send: impl FnOnce(&E, CommandRequest<'_>) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let mut argv = vec![
+            OsString::from("--context"),
+            OsString::from(self.context.name()),
+        ];
+        argv.extend(args.iter().map(OsString::from));
+        self.executor.check_cancelled().map_err(process_error)?;
+        send(
+            self.executor,
+            CommandRequest {
+                program: Program::Kubectl,
+                args: &argv,
+                input,
+                docker_host: None,
+                kubeconfig: Some(self.context.kubeconfig().as_os_str()),
+                timeout,
+            },
+        )
+    }
+
+    pub(super) fn allow(&self, verb: &str, resource: &str, namespace: &str) -> Result<(), Failure> {
+        self.access(&["auth", "can-i", verb, resource, "-n", namespace])
+    }
+
+    pub(super) fn allow_exec(&self) -> Result<(), Failure> {
+        self.access(&[
+            "auth",
+            "can-i",
+            "create",
+            "pods",
+            "--subresource=exec",
+            "-n",
+            AUTH,
+        ])
+    }
+
+    fn access(&self, argv: &[&str]) -> Result<(), Failure> {
+        let result = self.call(argv, &[], DEADLINE);
+        match result {
+            Ok(bytes) if bytes.trim_ascii() == b"yes" => Ok(()),
+            Err(error) if error.code == Code::Interrupted => Err(error),
+            _ => Err(Failure::new(
+                Code::Denied,
+                "The selected Kubernetes principal lacks the required operation authority.",
+            )),
+        }
+    }
+
+    pub(super) fn get(
+        &self,
+        namespace: &str,
+        resource: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Failure> {
+        let bytes = self.call(
+            &[
+                "get",
+                resource,
+                "-n",
+                namespace,
+                "--ignore-not-found",
+                "-o",
+                "json",
+            ],
+            &[],
+            DEADLINE,
+        )?;
+        Ok((!bytes.trim_ascii().is_empty()).then_some(bytes))
+    }
+
+    fn verify(&self, token: SecretValue) -> Result<VerifiedOperatorToken, Failure> {
+        self.executor.check_cancelled().map_err(process_error)?;
+        self.context
+            .verify_operator(token.expose_secret(), DEADLINE)
+            .map_err(process_error)?;
+        self.executor.check_cancelled().map_err(process_error)?;
+        Ok(VerifiedOperatorToken(token))
+    }
+}
+
+fn process_error(error: ix_cluster::Error) -> Failure {
+    match error.code() {
+        ErrorCode::Interrupted => Failure::new(
+            Code::Interrupted,
+            "The local identity operation was interrupted.",
+        ),
+        ErrorCode::ApiDenied => Failure::new(
+            Code::Denied,
+            "The bound Kubernetes API denied identity verification.",
+        ),
+        ErrorCode::Target | ErrorCode::ApiAuthUnsupported => Failure::new(
+            Code::Denied,
+            "Kubernetes identity could not be verified for the selected target.",
+        ),
+        _ => Failure::new(
+            Code::Failed,
+            "The selected Kubernetes provider did not confirm the requested operation.",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TokenObject {
+    api_version: String,
+    kind: String,
+    #[serde(rename = "type")]
+    secret_type: String,
+    metadata: TokenMetadata,
+    data: TokenData,
+    #[serde(default, rename = "immutable")]
+    _immutable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TokenMetadata {
+    name: String,
+    namespace: String,
+    annotations: std::collections::BTreeMap<String, String>,
+    #[serde(default, rename = "uid")]
+    _uid: Option<String>,
+    #[serde(default, rename = "labels")]
+    _labels: std::collections::BTreeMap<String, String>,
+    #[serde(default, rename = "resourceVersion")]
+    _resource_version: Option<String>,
+    #[serde(default, rename = "creationTimestamp")]
+    _creation_timestamp: Option<String>,
+    #[serde(default, rename = "managedFields")]
+    _managed_fields: Vec<serde_json::Value>,
+    #[serde(default, rename = "ownerReferences")]
+    _owner_references: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TokenData {
+    token: String,
+    #[serde(default, rename = "ca.crt")]
+    _ca: Option<String>,
+    #[serde(default, rename = "namespace")]
+    _namespace: Option<String>,
+}
+
+fn operator_token(bytes: &[u8]) -> Result<SecretValue, Failure> {
+    let object: TokenObject = serde_json::from_slice(bytes).map_err(|_| Failure::protocol())?;
+    if object.api_version != "v1"
+        || object.kind != "Secret"
+        || object.secret_type != "kubernetes.io/service-account-token"
+        || object.metadata.name != "ix-cli-admin-token"
+        || object.metadata.namespace != SYSTEM
+        || object
+            .metadata
+            .annotations
+            .get("kubernetes.io/service-account.name")
+            .map(String::as_str)
+            != Some("ix-cli-admin")
+    {
+        return Err(Failure::protocol());
+    }
+    let encoded = Zeroizing::new(object.data.token);
+    let decoded = STANDARD
+        .decode(&*encoded)
+        .map(Zeroizing::new)
+        .map_err(|_| Failure::protocol())?;
+    let token = std::str::from_utf8(&decoded)
+        .ok()
+        .filter(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+        })
+        .ok_or_else(Failure::protocol)?;
+    Ok(SecretValue::new(token))
+}
+
+struct VerifiedOperatorToken(SecretValue);
+
+pub(super) struct Issue {
+    path: PathBuf,
+    context_name: String,
+    force: bool,
+}
+
+impl Issue {
+    pub(super) fn parse(args: &ArgMatches) -> Result<Self, Failure> {
+        let path = PathBuf::from(required(args, "output")?);
+        if path.file_name().is_none() {
+            return Err(Failure::invalid(
+                "Choose a file as the kubeconfig destination.",
+            ));
+        }
+        let context_name =
+            super::accounts::label(text(args, "context-name").unwrap_or("ix-local"))?;
+        Ok(Self {
+            path,
+            context_name,
+            force: args.get_flag("force"),
+        })
+    }
+
+    #[implements("FR-102-AC-1", "FR-102-AC-2", "FR-102-AC-3", "FR-102-AC-4")]
+    pub(super) fn issue(self, client: &Client<'_, impl Executor>) -> Result<Report, Failure> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let folder = parent
+            .canonicalize()
+            .map_err(|_| Failure::invalid("The kubeconfig output directory is unavailable."))?;
+        let filename = self
+            .path
+            .file_name()
+            .ok_or_else(|| Failure::invalid("Choose a kubeconfig output file."))?;
+        let output = folder.join(filename);
+        inspect_destination(&output, self.force)?;
+        client.allow("get", "secrets/ix-cli-admin-token", SYSTEM)?;
+        let bytes = client
+            .get(SYSTEM, "secret/ix-cli-admin-token")?
+            .ok_or_else(|| Failure::new(Code::Missing, "The operator token Secret is missing."))?;
+        let token = client.verify(operator_token(&bytes)?)?;
+        let data = encode_kubeconfig(client.context, &self.context_name, &token)?;
+        client.executor.check_cancelled().map_err(process_error)?;
+        publish(&output, &folder, &data, self.force)?;
+        let mut report =
+            Report::new("Operator kubeconfig written. Select this file with KUBECONFIG.");
+        report.field("Destination", output.display().to_string());
+        Ok(report)
+    }
+}
+
+#[derive(Serialize)]
+struct Named<T> {
+    name: String,
+    #[serde(flatten)]
+    body: T,
+}
+
+#[derive(Serialize)]
+struct ClusterBlock<'a> {
+    cluster: Server<'a>,
+}
+
+#[derive(Serialize)]
+struct Server<'a> {
+    server: &'a str,
+    #[serde(rename = "certificate-authority-data")]
+    ca: &'a str,
+}
+
+#[derive(Serialize)]
+struct ContextBlock {
+    context: Selected,
+}
+
+#[derive(Serialize)]
+struct Selected {
+    cluster: &'static str,
+    user: &'static str,
+}
+
+#[derive(Serialize)]
+struct UserBlock<'a> {
+    user: Credential<'a>,
+}
+
+#[derive(Serialize)]
+struct Credential<'a> {
+    token: &'a str,
+}
+
+#[derive(Serialize)]
+struct Kubeconfig<'a> {
+    #[serde(rename = "apiVersion")]
+    api_version: &'static str,
+    kind: &'static str,
+    #[serde(rename = "current-context")]
+    current: &'a str,
+    clusters: [Named<ClusterBlock<'a>>; 1],
+    contexts: [Named<ContextBlock>; 1],
+    users: [Named<UserBlock<'a>>; 1],
+}
+
+fn encode_kubeconfig(
+    context: &Context,
+    name: &str,
+    token: &VerifiedOperatorToken,
+) -> Result<Zeroizing<Vec<u8>>, Failure> {
+    serde_json::to_vec_pretty(&Kubeconfig {
+        api_version: "v1",
+        kind: "Config",
+        current: name,
+        clusters: [Named {
+            name: "ix-local".into(),
+            body: ClusterBlock {
+                cluster: Server {
+                    server: context.server(),
+                    ca: context.ca_data(),
+                },
+            },
+        }],
+        contexts: [Named {
+            name: name.into(),
+            body: ContextBlock {
+                context: Selected {
+                    cluster: "ix-local",
+                    user: "ix-cli-admin",
+                },
+            },
+        }],
+        users: [Named {
+            name: "ix-cli-admin".into(),
+            body: UserBlock {
+                user: Credential {
+                    token: token.0.expose_secret(),
+                },
+            },
+        }],
+    })
+    .map(Zeroizing::new)
+    .map_err(|_| Failure::protocol())
+}
+
+fn inspect_destination(output: &Path, force: bool) -> Result<(), Failure> {
+    match output.symlink_metadata() {
+        Ok(metadata) if force && metadata.is_file() => Ok(()),
+        Ok(_) => Err(Failure::new(
+            Code::Conflict,
+            "The kubeconfig destination exists or is an unsafe file type.",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Failure::new(
+            Code::Failed,
+            "Could not inspect the kubeconfig destination.",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn publish(output: &Path, folder: &Path, bytes: &[u8], force: bool) -> Result<(), Failure> {
+    use std::fs::File;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let before = || {
+        Failure::new(
+            Code::Failed,
+            "Could not stage the owner-only operator kubeconfig.",
+        )
+    };
+    let mut stage = tempfile::NamedTempFile::new_in(folder).map_err(|_| before())?;
+    stage
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| before())?;
+    stage.write_all(bytes).map_err(|_| before())?;
+    stage.as_file().sync_all().map_err(|_| before())?;
+    inspect_destination(output, force)?;
+    let result = if force {
+        stage.persist(output)
+    } else {
+        stage.persist_noclobber(output)
+    };
+    result.map_err(|error| {
+        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+            Failure::new(Code::Conflict, "The kubeconfig destination already exists.")
+        } else {
+            before()
+        }
+    })?;
+    File::open(folder).and_then(|directory| directory.sync_all()).map_err(|_| {
+        Failure::new(Code::Unresolved, "The operator kubeconfig was published, but directory durability could not be confirmed.")
+    })
+}
+
+#[cfg(not(unix))]
+fn publish(_output: &Path, _folder: &Path, _bytes: &[u8], _force: bool) -> Result<(), Failure> {
+    Err(Failure::new(
+        Code::Unavailable,
+        "Owner-only operator kubeconfig publication requires Unix.",
+    ))
+}

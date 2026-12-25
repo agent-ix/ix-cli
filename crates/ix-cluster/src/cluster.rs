@@ -81,6 +81,7 @@ pub struct Environment<'a> {
 pub struct Context {
     file: NamedTempFile,
     name: String,
+    server: String,
     pub(crate) endpoint: SocketAddr,
     pub(crate) ca_data: String,
     pub(crate) user: serde_json::Value,
@@ -98,6 +99,34 @@ impl Context {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Verified local Kubernetes API URL.
+    #[must_use]
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// Encoded certificate authority of the verified Kubernetes API.
+    #[must_use]
+    pub fn ca_data(&self) -> &str {
+        &self.ca_data
+    }
+
+    /// Require the selected principal to be an inline token or client certificate.
+    ///
+    /// # Errors
+    /// Refuses contexts that depend on a credential subprocess.
+    pub fn require_inline_auth(&self) -> Result<(), Error> {
+        crate::readiness::verify_auth(&self.user)
+    }
+
+    /// Verify the candidate operator credential against this API and CA.
+    ///
+    /// # Errors
+    /// Refuses an unavailable review or a principal other than the operator account.
+    pub fn verify_operator(&self, token: &str, timeout: Duration) -> Result<(), Error> {
+        crate::readiness::verify_operator(self, token, timeout)
     }
 }
 
@@ -359,8 +388,12 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(id)
     }
 
-    #[implements("FR-065-AC-4")]
-    pub(crate) fn lease(&self) -> Result<File, Error> {
+    /// Hold the selected cluster's mutation lock for the lifetime of the file.
+    ///
+    /// # Errors
+    /// Refuses a conflicting operation or an unusable lock directory.
+    #[implements("FR-065-AC-4", "FR-103-AC-4")]
+    pub fn lease(&self) -> Result<File, Error> {
         self.executor.check_cancelled()?;
         fs::create_dir_all(self.lock_root).map_err(|_| lock_error())?;
         let id = self.daemon_id.replace(':', ".");
@@ -506,7 +539,11 @@ impl<E: Executor> Cluster<'_, E> {
     }
 
     #[implements("FR-065-AC-2", "FR-071-AC-3")]
-    pub(crate) fn context(&self) -> Result<Context, Error> {
+    /// Bind an operation to the selected kind endpoint, trust and kubeconfig principal.
+    ///
+    /// # Errors
+    /// Returns a redacted diagnostic if the authority cannot be verified.
+    pub fn context(&self) -> Result<Context, Error> {
         let kind = self
             .provider(
                 Program::Kind,
@@ -563,6 +600,7 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(Context {
             file,
             name,
+            server: expected.server.clone(),
             endpoint,
             ca_data: expected.certificate_authority_data.clone(),
             user,

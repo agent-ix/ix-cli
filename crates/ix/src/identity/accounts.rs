@@ -1,0 +1,686 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Scoped account workflows. A provider supplies tenant-bound capabilities.
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use clap::ArgMatches;
+use ix_secrets::SecretValue;
+use ix_trace_rs::implements;
+use zeroize::Zeroizing;
+
+use super::{Code, Failure, Report, required, text};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TenantId(String);
+
+impl TenantId {
+    fn parse(value: &str) -> Result<Self, Failure> {
+        uuid(value)
+            .then(|| Self(value.to_ascii_lowercase()))
+            .ok_or_else(|| Failure::invalid("Tenant ID must be a UUID."))
+    }
+}
+
+pub(super) fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if [8, 13, 18, 23].contains(&index) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+pub(super) fn label(value: &str) -> Result<String, Failure> {
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(Failure::invalid(
+            "An identity identifier is empty, too long or contains a control character.",
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+pub(super) fn email(value: &str) -> Result<String, Failure> {
+    if value.split_once('@').is_some_and(|(user, domain)| {
+        !user.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !value.chars().any(char::is_whitespace)
+    }) {
+        label(value)
+    } else {
+        Err(Failure::invalid("An email address is required."))
+    }
+}
+
+fn account_selector(value: &str) -> Result<String, Failure> {
+    if value.contains('@') {
+        email(value)
+    } else {
+        label(value)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PasswordSource {
+    Stdin,
+    Generated { disclose: bool },
+}
+
+impl PasswordSource {
+    fn selected(args: &ArgMatches, stdin: &str) -> Result<Self, Failure> {
+        let disclosure = args.get_flag("show-generated");
+        match (
+            args.get_flag(stdin),
+            args.get_flag("generate") || disclosure,
+        ) {
+            (true, false) => Ok(Self::Stdin),
+            (false, true) => Ok(Self::Generated {
+                disclose: disclosure,
+            }),
+            _ => Err(Failure::invalid(
+                "Select exactly one supplied or generated password mode.",
+            )),
+        }
+    }
+
+    fn material(self, supplied: Option<&str>) -> Result<SecretValue, Failure> {
+        match self {
+            Self::Stdin => supplied
+                .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+                .map(SecretValue::new)
+                .ok_or_else(|| Failure::invalid("Protected stdin did not provide a password.")),
+            Self::Generated { .. } => {
+                let mut bytes = Zeroizing::new([0_u8; 24]);
+                getrandom::fill(&mut bytes[..]).map_err(|_| {
+                    Failure::new(
+                        Code::Unavailable,
+                        "Secure password generation is unavailable.",
+                    )
+                })?;
+                Ok(SecretValue::new(URL_SAFE_NO_PAD.encode(bytes.as_slice())))
+            }
+        }
+    }
+
+    const fn disclose(self) -> bool {
+        matches!(self, Self::Generated { disclose: true })
+    }
+}
+
+struct Invite {
+    email: String,
+    username: Option<String>,
+    display_name: Option<String>,
+    groups: Vec<String>,
+    expires_in_hours: u8,
+}
+
+#[derive(Clone, Copy)]
+enum Role {
+    Member,
+    Admin,
+    Owner,
+}
+
+impl Role {
+    fn parse(value: Option<&str>) -> Result<Self, Failure> {
+        match value {
+            None | Some("member") => Ok(Self::Member),
+            Some("admin") => Ok(Self::Admin),
+            Some("owner") => Ok(Self::Owner),
+            _ => Err(Failure::invalid(
+                "Membership role must be member, admin or owner.",
+            )),
+        }
+    }
+}
+
+enum Membership {
+    List,
+    Add {
+        tenant: TenantId,
+        role: Role,
+        default: bool,
+    },
+    SetDefault(TenantId),
+    Remove(TenantId),
+}
+
+impl Membership {
+    fn tenant(&self) -> Option<&TenantId> {
+        match self {
+            Self::List => None,
+            Self::Add { tenant, .. } | Self::SetDefault(tenant) | Self::Remove(tenant) => {
+                Some(tenant)
+            }
+        }
+    }
+}
+
+struct Create {
+    invite: Invite,
+    tenant: TenantId,
+    source: PasswordSource,
+    vault: Option<String>,
+}
+
+enum Command {
+    Invite(Invite),
+    Uninvite(String),
+    Claim {
+        token: SecretValue,
+        source: PasswordSource,
+    },
+    Create(Create),
+    Reset {
+        email: String,
+        expiry: ResetExpiry,
+    },
+    Rotate {
+        email: String,
+        source: PasswordSource,
+    },
+    Membership {
+        selector: String,
+        action: Membership,
+    },
+    TestEmail(String),
+}
+
+pub(super) struct Request(Command);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResetExpiry(u8);
+
+fn happy_ttl(args: &ArgMatches, default: u8, max: u8) -> Result<u8, Failure> {
+    args.get_one::<i64>("ttl").map_or(Ok(default), |value| {
+        u8::try_from(*value)
+            .ok()
+            .filter(|value| (1..=max).contains(value))
+            .ok_or_else(|| Failure::invalid("TTL is outside the supported hour range."))
+    })
+}
+
+impl Request {
+    pub(super) fn parse(path: &[&str], args: &ArgMatches) -> Result<Self, Failure> {
+        let target_email = || email(required(args, "email")?);
+        let tenant = || TenantId::parse(required(args, "tenant")?);
+        let invite = |email, groups, expires_in_hours| {
+            Ok(Invite {
+                email,
+                username: text(args, "username").map(label).transpose()?,
+                display_name: text(args, "display-name").map(label).transpose()?,
+                groups,
+                expires_in_hours,
+            })
+        };
+        Ok(Self(match path {
+            ["invite"] => {
+                let groups = text(args, "groups")
+                    .map(|groups| {
+                        groups
+                            .split(',')
+                            .map(|group| label(group.trim()))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                if groups.len() > 64 {
+                    return Err(Failure::invalid("Too many invite groups."));
+                }
+                Command::Invite(invite(target_email()?, groups, happy_ttl(args, 72, 168)?)?)
+            }
+            ["uninvite"] => Command::Uninvite(target_email()?),
+            ["accept-invite"] => {
+                let token = required(args, "token")?;
+                if token.is_empty() || token.len() > 4096 || token.chars().any(char::is_whitespace)
+                {
+                    return Err(Failure::invalid(
+                        "The invitation token has an invalid form.",
+                    ));
+                }
+                Command::Claim {
+                    token: SecretValue::new(token),
+                    source: PasswordSource::selected(args, "password-stdin")?,
+                }
+            }
+            ["create-user"] => {
+                let email = target_email()?;
+                let local = email
+                    .split_once('@')
+                    .map_or(email.as_str(), |(local, _)| local);
+                let vault = if args.get_flag("no-save-vault") {
+                    None
+                } else {
+                    Some(label(text(args, "vault-name").unwrap_or(local))?)
+                };
+                let mut invite = invite(email.clone(), Vec::new(), 72)?;
+                if invite.username.is_none() {
+                    invite.username = Some(local.to_owned());
+                }
+                Command::Create(Create {
+                    invite,
+                    tenant: tenant()?,
+                    source: if args.get_flag("password-stdin") {
+                        PasswordSource::Stdin
+                    } else {
+                        PasswordSource::Generated { disclose: false }
+                    },
+                    vault,
+                })
+            }
+            ["reset-user"] => Command::Reset {
+                email: target_email()?,
+                expiry: ResetExpiry(happy_ttl(args, 1, 24)?),
+            },
+            ["rotate-password"] => {
+                if !args.get_flag("current-password-stdin") {
+                    return Err(Failure::invalid(
+                        "Use --current-password-stdin for the current password.",
+                    ));
+                }
+                Command::Rotate {
+                    email: target_email()?,
+                    source: PasswordSource::selected(args, "new-password-stdin")?,
+                }
+            }
+            ["tenant", action] => Command::Membership {
+                selector: account_selector(required(args, "email")?)?,
+                action: match *action {
+                    "list" => Membership::List,
+                    "add" => Membership::Add {
+                        tenant: tenant()?,
+                        role: Role::parse(text(args, "role"))?,
+                        default: args.get_flag("is-default"),
+                    },
+                    "set-default" => Membership::SetDefault(tenant()?),
+                    "remove" => Membership::Remove(tenant()?),
+                    _ => return Err(Failure::invalid("Unknown membership operation.")),
+                },
+            },
+            ["config", "email", "test"] => Command::TestEmail(email(required(args, "to")?)?),
+            _ => return Err(Failure::invalid("Unknown local identity operation.")),
+        }))
+    }
+}
+
+struct TenantGrant {
+    tenant: TenantId,
+}
+
+struct ResetAdmission {
+    grant: TenantGrant,
+    expiry: ResetExpiry,
+}
+
+enum Authority {
+    Scoped(TenantGrant),
+    Reset(ResetAdmission),
+    Claim,
+    Rotate,
+    TestEmail,
+}
+
+/// The installed source must certify this capability and enforce it
+/// again at account lookup and mutation. No current production provider
+/// has that contract.
+trait Transport {
+    fn admit(&mut self, request: &Command) -> Result<Authority, Failure>;
+    fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure>;
+}
+
+pub(super) struct Unadmitted;
+
+impl Transport for Unadmitted {
+    fn admit(&mut self, _request: &Command) -> Result<Authority, Failure> {
+        Err(Failure::missing_provider())
+    }
+
+    fn exchange(&mut self, _request: Exchange<'_>) -> Result<Reply, Failure> {
+        Err(Failure::missing_provider())
+    }
+}
+
+enum Exchange<'a> {
+    Invite {
+        grant: &'a TenantGrant,
+        request: &'a Invite,
+    },
+    Revoke {
+        grant: &'a TenantGrant,
+        email: &'a str,
+    },
+    Claim {
+        token: &'a SecretValue,
+        password: &'a SecretValue,
+    },
+    Reset {
+        authority: &'a ResetAdmission,
+        email: &'a str,
+    },
+    PasswordGrant {
+        email: &'a str,
+        current: &'a SecretValue,
+    },
+    Rotate {
+        bearer: &'a RotateToken,
+        next: &'a SecretValue,
+    },
+    Lookup {
+        grant: &'a TenantGrant,
+        selector: &'a str,
+    },
+    Membership {
+        grant: &'a TenantGrant,
+        user: &'a str,
+        action: &'a Membership,
+    },
+    TestEmail(&'a str),
+    Vault {
+        name: &'a str,
+        email: &'a str,
+        password: &'a SecretValue,
+    },
+}
+
+struct InviteResult {
+    token: SecretValue,
+    result: Link,
+    email_sent: bool,
+}
+
+struct Link {
+    url: SecretValue,
+    expiry: jiff::Timestamp,
+}
+
+struct ClaimResult {
+    user: String,
+    tenant: TenantId,
+}
+
+struct MembershipRow {
+    tenant: TenantId,
+    label: String,
+}
+
+struct RotateToken(SecretValue);
+
+enum Reply {
+    Invite(InviteResult),
+    Claim(ClaimResult),
+    Reset(Link),
+    RotateToken(RotateToken),
+    User(String),
+    Memberships(Vec<MembershipRow>),
+    VaultSaved(bool),
+    Done,
+}
+
+#[implements(
+    "FR-095-AC-2",
+    "FR-098-AC-1",
+    "FR-098-AC-2",
+    "FR-098-AC-3",
+    "FR-099-AC-1",
+    "FR-100-AC-1",
+    "FR-101-AC-2"
+)]
+fn run_with(
+    request: Request,
+    transport: &mut impl Transport,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<Report, Failure> {
+    let grant = transport.admit(&request.0)?;
+    match (request.0, grant) {
+        (Command::Invite(request), Authority::Scoped(grant)) => {
+            let result = invite(transport, &grant, &request)?;
+            let mut report = link_report("Invitation issued.", "Invite URL", result.result);
+            report.field("Email sent", if result.email_sent { "yes" } else { "no" });
+            Ok(report)
+        }
+        (Command::Uninvite(email), Authority::Scoped(grant)) => confirm(
+            transport,
+            Exchange::Revoke {
+                grant: &grant,
+                email: &email,
+            },
+            "Invitation revoked.",
+        ),
+        (Command::Claim { token, source }, Authority::Claim) => {
+            let password = read_password(source, read)?;
+            let result = claim(transport, &token, &password)?;
+            let mut report = claim_report(&result);
+            if source.disclose() {
+                report.disclose = Some(password);
+            }
+            Ok(report)
+        }
+        (Command::Create(request), Authority::Scoped(grant)) if request.tenant == grant.tenant => {
+            create(transport, &grant, request, read)
+        }
+        (Command::Reset { email, expiry }, Authority::Reset(authority))
+            if expiry == authority.expiry =>
+        {
+            match transport.exchange(Exchange::Reset {
+                authority: &authority,
+                email: &email,
+            })? {
+                Reply::Reset(link) => Ok(link_report("Reset issued.", "Reset URL", link)),
+                _ => Err(Failure::protocol()),
+            }
+        }
+        (Command::Rotate { email, source }, Authority::Rotate) => {
+            rotate(transport, &email, source, read)
+        }
+        (Command::Membership { selector, action }, Authority::Scoped(grant))
+            if action.tenant().is_none_or(|tenant| *tenant == grant.tenant) =>
+        {
+            membership(transport, &grant, &selector, &action)
+        }
+        (Command::TestEmail(to), Authority::TestEmail) => {
+            confirm(transport, Exchange::TestEmail(&to), "Test email sent.")
+        }
+        _ => Err(Failure::new(
+            Code::Denied,
+            "The identity provider did not admit this operation under the required authority.",
+        )),
+    }
+}
+
+pub(super) fn run(
+    request: Request,
+    transport: &mut Unadmitted,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<Report, Failure> {
+    run_with(request, transport, read)
+}
+
+fn read_password(
+    source: PasswordSource,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<SecretValue, Failure> {
+    match source {
+        PasswordSource::Stdin => {
+            let input = read()?;
+            source.material(input.lines().next())
+        }
+        PasswordSource::Generated { .. } => source.material(None),
+    }
+}
+
+fn invite(
+    provider: &mut impl Transport,
+    grant: &TenantGrant,
+    request: &Invite,
+) -> Result<InviteResult, Failure> {
+    match provider.exchange(Exchange::Invite { grant, request })? {
+        Reply::Invite(result) => Ok(result),
+        _ => Err(Failure::protocol()),
+    }
+}
+
+fn claim(
+    provider: &mut impl Transport,
+    token: &SecretValue,
+    password: &SecretValue,
+) -> Result<ClaimResult, Failure> {
+    match provider.exchange(Exchange::Claim { token, password })? {
+        Reply::Claim(result) if uuid(&result.user) => Ok(result),
+        _ => Err(Failure::protocol()),
+    }
+}
+
+fn claim_report(result: &ClaimResult) -> Report {
+    let mut report = Report::new("User claimed.");
+    report.field("User ID", &result.user);
+    report.field("Tenant ID", &result.tenant.0);
+    report
+}
+
+fn link_report(summary: &'static str, label: &'static str, link: Link) -> Report {
+    let mut report = Report::new(summary);
+    report.field(label, link.url.expose_secret());
+    report.field("Expires", link.expiry.to_string());
+    report
+}
+
+#[implements("FR-043-AC-5", "FR-099-AC-2", "FR-099-AC-3")]
+fn create(
+    provider: &mut impl Transport,
+    grant: &TenantGrant,
+    request: Create,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<Report, Failure> {
+    let password = read_password(request.source, read)?;
+    let invitation = invite(provider, grant, &request.invite)?;
+    let claimed = match claim(provider, &invitation.token, &password) {
+        Ok(claimed) if claimed.tenant == request.tenant => claimed,
+        result => {
+            let mut report = Report::new("Invitation issued. User creation is unresolved.");
+            report.field("Account", request.invite.email);
+            report.status = Some(if result.is_ok() {
+                Failure::new(
+                    Code::Conflict,
+                    "The claim returned a different tenant. Verify the account before recovery.",
+                )
+            } else {
+                Failure::new(
+                    Code::Unresolved,
+                    "Check whether the account was claimed. Use the authorized invite or revoke route for a pending account.",
+                )
+            });
+            return Ok(report);
+        }
+    };
+    let mut report = claim_report(&claimed);
+    let vault = request
+        .vault
+        .as_deref()
+        .map_or(Ok(Reply::VaultSaved(false)), |name| {
+            provider.exchange(Exchange::Vault {
+                name,
+                email: &request.invite.email,
+                password: &password,
+            })
+        });
+    match vault {
+        Ok(Reply::VaultSaved(true)) => report.field("Vault", "saved"),
+        Ok(Reply::VaultSaved(false)) => report.field("Vault", "not saved"),
+        _ => {
+            report.field("Vault", "not saved");
+            report.status = Some(Failure::new(
+                Code::Failed,
+                "The user was created, but the requested vault save failed.",
+            ));
+        }
+    }
+    Ok(report)
+}
+
+#[implements("FR-100-AC-2", "FR-100-AC-3")]
+fn rotate(
+    provider: &mut impl Transport,
+    email: &str,
+    source: PasswordSource,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<Report, Failure> {
+    let input = read()?;
+    let mut lines = input.lines();
+    let current = PasswordSource::Stdin.material(lines.next())?;
+    let next = source.material(lines.next())?;
+    let Reply::RotateToken(bearer) = provider.exchange(Exchange::PasswordGrant {
+        email,
+        current: &current,
+    })?
+    else {
+        return Err(Failure::new(
+            Code::Policy,
+            "Auth service did not issue the required rotation capability.",
+        ));
+    };
+    let mut report = confirm(
+        provider,
+        Exchange::Rotate {
+            bearer: &bearer,
+            next: &next,
+        },
+        "Password rotated.",
+    )?;
+    if source.disclose() {
+        report.disclose = Some(next);
+    }
+    Ok(report)
+}
+
+#[implements("FR-101-AC-1", "FR-101-AC-2")]
+fn membership(
+    provider: &mut impl Transport,
+    grant: &TenantGrant,
+    selector: &str,
+    action: &Membership,
+) -> Result<Report, Failure> {
+    let Reply::User(user) = provider.exchange(Exchange::Lookup { grant, selector })? else {
+        return Err(Failure::protocol());
+    };
+    if !uuid(&user) {
+        return Err(Failure::protocol());
+    }
+    match provider.exchange(Exchange::Membership {
+        grant,
+        user: &user,
+        action,
+    })? {
+        Reply::Memberships(rows) if matches!(action, Membership::List) => {
+            if rows.iter().any(|row| row.tenant != grant.tenant) {
+                return Err(Failure::new(
+                    Code::Denied,
+                    "The membership result exceeded the authorized tenant.",
+                ));
+            }
+            let mut report = Report::new("Memberships observed.");
+            for row in rows {
+                report.field("Membership", row.label);
+            }
+            Ok(report)
+        }
+        Reply::Done if !matches!(action, Membership::List) => {
+            Ok(Report::new("Membership updated."))
+        }
+        _ => Err(Failure::protocol()),
+    }
+}
+
+fn confirm(
+    provider: &mut impl Transport,
+    exchange: Exchange<'_>,
+    summary: &'static str,
+) -> Result<Report, Failure> {
+    match provider.exchange(exchange)? {
+        Reply::Done => Ok(Report::new(summary)),
+        _ => Err(Failure::protocol()),
+    }
+}

@@ -65,6 +65,22 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         write_diagnostic(self.writer, self.renderer, self.format, record)
     }
 
+    /// Deliver a user-requested generated credential on the result path.
+    ///
+    /// # Errors
+    /// Returns a writer error or rejects control characters in the label or value.
+    #[implements("FR-104-AC-1")]
+    pub fn explicit_secret(&mut self, label: &str, value: &str) -> io::Result<()> {
+        if label.chars().chain(value.chars()).any(char::is_control) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid secret result.",
+            ));
+        }
+        writeln!(self.writer, "{label}: {value}")?;
+        self.writer.flush()
+    }
+
     /// Write a final diagnostic, skipping errors already delivered in this session.
     ///
     /// # Errors
