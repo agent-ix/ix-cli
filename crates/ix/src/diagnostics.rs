@@ -152,8 +152,9 @@ impl HostError {
             },
             _ => DiagnosticFields::default(),
         };
-        terminal
-            .diagnostic(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
+        terminal.final_diagnostic(
+            Record::error(self.code().as_str(), &self.to_string()).with_fields(fields),
+        )
     }
 }
 

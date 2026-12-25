@@ -285,6 +285,78 @@ fn renderer_uses_the_actual_stdout_and_stderr_terminals() -> Result<(), Box<dyn 
     assert!(text(&help.stdout).contains("\nUSAGE\n  $ ix"));
     assert!(!help.stdout.contains(&0x1b));
 
+    for (args, usage, headings) in [
+        (
+            &["--help"][..],
+            "ix",
+            &[
+                "VERSION",
+                "USAGE",
+                "FLAGS",
+                "GLOBAL FLAGS",
+                "TOPICS",
+                "COMMANDS",
+            ][..],
+        ),
+        (
+            &["local", "cluster", "--help"][..],
+            "ix local cluster",
+            &["USAGE", "FLAGS", "GLOBAL FLAGS", "COMMANDS"][..],
+        ),
+        (
+            &["local", "init", "--help"][..],
+            "ix local init",
+            &["USAGE", "FLAGS", "GLOBAL FLAGS"][..],
+        ),
+    ] {
+        for width in [40, 80] {
+            let (output, terminal) = run_in_terminal(args, true, width)?;
+            assert!(output.status.success(), "{args:?}");
+            assert!(output.stderr.is_empty(), "{args:?}");
+            let help = text(&terminal);
+            assert!(
+                help.lines()
+                    .all(|line| line.chars().count() <= usize::from(width)),
+                "{help}"
+            );
+            assert!(help.contains(&format!("  $ {usage}")), "{help}");
+            assert_eq!(
+                help.lines()
+                    .filter(|line| headings.contains(line))
+                    .collect::<Vec<_>>(),
+                headings
+            );
+            let globals = help
+                .lines()
+                .skip_while(|line| *line != "GLOBAL FLAGS")
+                .skip(1)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert!(
+                globals
+                    .iter()
+                    .any(|line| line.starts_with("  --config-root")),
+                "{help}"
+            );
+            let expected_indent = if width == 40 {
+                4
+            } else {
+                globals
+                    .iter()
+                    .find_map(|line| line.find("Override the IX"))
+                    .unwrap_or(0)
+            };
+            assert!(expected_indent >= 4);
+            assert!(
+                globals
+                    .iter()
+                    .filter(|line| !line.starts_with("  --"))
+                    .all(|line| line.len() - line.trim_start().len() == expected_indent),
+                "{help}"
+            );
+        }
+    }
+
     let (wide, _) = run_in_terminal(&["local", "init", "--help"], false, 40)?;
     assert!(wide.status.success());
     let (narrow, terminal) = run_in_terminal(&["local", "init", "--help"], true, 40)?;
@@ -329,6 +401,51 @@ fn renderer_uses_the_actual_stdout_and_stderr_terminals() -> Result<(), Box<dyn 
     let record: Value = serde_json::from_slice(&terminal)?;
     assert_eq!(field(&record, "kind"), Some("command_not_found"));
     assert_eq!(field(&record, "remedy"), Some("ix local init"));
+
+    let (version, terminal) = run_in_terminal(&["version", "--json"], false, 80)?;
+    assert!(version.status.success());
+    assert!(terminal.is_empty());
+    assert_eq!(version.stdout, ix(&["version", "--json"]).stdout);
+
+    for args in [
+        &["version", "--invalid-fixture", "--json"][..],
+        &[
+            "--config-root",
+            "fixture",
+            "version",
+            "--json",
+            "--invalid-fixture",
+        ],
+    ] {
+        let (invalid, terminal) = run_in_terminal(args, false, 80)?;
+        assert_eq!(
+            invalid.status.code(),
+            Some(i32::from(Outcome::Invalid.code()))
+        );
+        assert!(invalid.stdout.is_empty());
+        assert!(!terminal.contains(&0x1b));
+        assert!(text(&terminal).starts_with("error: Unrecognized option"));
+    }
+    let (invalid, terminal) = run_in_terminal(
+        &[
+            "version",
+            "--invalid-fixture",
+            "--json",
+            "--diagnostics-format=json",
+        ],
+        false,
+        80,
+    )?;
+    assert_eq!(
+        invalid.status.code(),
+        Some(i32::from(Outcome::Invalid.code()))
+    );
+    assert!(invalid.stdout.is_empty());
+    assert!(!terminal.contains(&0x1b));
+    assert_eq!(
+        field(&serde_json::from_slice(&terminal)?, "kind"),
+        Some("invalid_invocation")
+    );
     Ok(())
 }
 

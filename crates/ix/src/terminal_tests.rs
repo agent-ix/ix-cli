@@ -4,20 +4,27 @@
 //! Mixed-terminal fixtures using the host's invocation composition.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsFd as _;
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use ix_cli_kit::streams::DiagnosticsFormat;
+use clap::ArgMatches;
+use ix_cli_kit::Outcome;
 use ix_trace_rs::trace;
 use ix_ui::{
-    FrameStatus, PhaseRow, PhaseSnapshot, PhaseState, Prompt, PromptAnswer, PromptKind, Record,
+    Completion, FrameStatus, PhaseRow, PhaseSnapshot, PhaseState, Prompt, PromptAnswer, PromptKind,
+    Record,
 };
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::pty::{Winsize, openpty};
 use nix::sys::termios::tcgetattr;
+
+use crate::diagnostics::HostError;
+use crate::dispatch::{BuiltinRoute, InvocationOutput, OptionalRoute, Providers};
 
 const DRIVER: &str = "IX_UI_TEST_PROMPT_DRIVER";
 const FIXTURE: &str = "terminal::tests::mixed_terminal_restores_progress_and_prompt";
@@ -74,9 +81,15 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
         } else {
             assert!(captured.contains("\x1b[?25h"));
         }
-        if mode != "output-error" {
-            assert_eq!(captured.matches("latest phase").count(), 1);
+        assert_eq!(captured.matches("Fixture complete.").count(), 1);
+        assert!(!captured.contains("The command arguments are invalid."));
+        if !matches!(mode, "output-error" | "interrupt") {
+            assert_eq!(captured.matches("latest phase").count(), 1, "{captured}");
             assert!(captured.find(ending) < captured.find("latest phase"));
+        }
+        if mode == "interrupt" {
+            assert!(captured.contains("latest phase"));
+            assert!(captured.contains("1 service failed"));
         }
         let mut stdout = Vec::new();
         child
@@ -85,7 +98,10 @@ fn mixed_terminal_restores_progress_and_prompt() -> io::Result<()> {
             .take()
             .ok_or_else(|| io::Error::other("missing result pipe"))?
             .read_to_end(&mut stdout)?;
-        assert!(String::from_utf8_lossy(&stdout).contains("{\"fixture\":true}\n"));
+        assert_eq!(
+            String::from_utf8_lossy(&stdout).contains("{\"fixture\":true}\n"),
+            !matches!(mode, "interrupt" | "output-error"),
+        );
         assert!(!stdout.contains(&0x1b));
         assert_eq!(before, tcgetattr(&slave)?);
     }
@@ -111,28 +127,75 @@ fn prompt_driver(mode: &str) -> io::Result<()> {
     let stdout = io::stdout();
     let stderr = io::stderr();
     let terminal = super::Terminal::process(&stdout, &stderr);
-    let prompt = Prompt {
-        message: "Password",
-        hint: None,
-        kind: PromptKind::Text { masked: true },
-    };
+    let mut args = ["ix", "local", "up", "auth"].map(OsString::from).to_vec();
+    if mode == "machine" {
+        args.push("--diagnostics-format=json".into());
+    }
     let mut stderr = stderr.lock();
-    if mode == "output-error" {
+    let exit = if mode == "output-error" {
         let mut writer = FailFrameOnce {
             writer: &mut stderr,
             writes: 0,
         };
-        let mut session = terminal.diagnostic_session(&mut writer, DiagnosticsFormat::Human);
-        if !matches!(session.prompt(prompt), Err(error) if error.kind() == io::ErrorKind::BrokenPipe)
-        {
-            return Err(io::Error::other("expected the injected output failure"));
-        }
+        crate::execute(
+            &args,
+            &ProgressFixture(mode),
+            &mut stdout.lock(),
+            &mut writer,
+            &terminal,
+        )
     } else {
-        let mut session = terminal.diagnostic_session(&mut stderr, DiagnosticsFormat::Human);
-        if mode == "machine" {
-            session = session.with_machine_result();
+        crate::execute(
+            &args,
+            &ProgressFixture(mode),
+            &mut stdout.lock(),
+            &mut stderr,
+            &terminal,
+        )
+    };
+    let expected = match mode {
+        "output-error" => Outcome::Internal.into(),
+        "interrupt" => Outcome::Invalid.into(),
+        _ => ExitCode::SUCCESS,
+    };
+    assert_eq!(exit, expected);
+    Ok(())
+}
+
+struct ProgressFixture<'a>(&'a str);
+
+impl Providers for ProgressFixture<'_> {
+    fn entrypoint(&self, _route: OptionalRoute) -> Option<&Path> {
+        None
+    }
+
+    fn builtin(
+        &self,
+        _route: BuiltinRoute<'_>,
+        _args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl io::Write, impl io::Write>,
+    ) -> Result<ExitCode, HostError> {
+        let mode = self.0;
+        let prompt = Prompt {
+            message: "Password",
+            hint: None,
+            kind: PromptKind::Text { masked: true },
+        };
+        if mode == "output-error" {
+            let Err(error) = output.terminal.prompt(prompt) else {
+                return Err(HostError::InvalidInvocation(
+                    "Expected the injected output failure.",
+                ));
+            };
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            output
+                .terminal
+                .final_diagnostic(Record::error("fixture", "Fixture complete."))
+                .map_err(HostError::OutputWrite)?;
+            return Err(HostError::OutputWrite(error));
         }
-        let mut progress = session.progress();
+
+        let mut progress = output.terminal.progress();
         let initial = PhaseRow {
             service: "auth",
             name: "auth",
@@ -154,29 +217,48 @@ fn prompt_driver(mode: &str) -> io::Result<()> {
             elapsed: Duration::ZERO,
             completion: None,
         };
-        progress.update(snapshot)?;
+        progress.update(snapshot).map_err(HostError::OutputWrite)?;
         let latest = PhaseSnapshot {
             rows: &[latest],
             elapsed: Duration::from_millis(80),
             ..snapshot
         };
-        let answer = progress.prompt(prompt, latest)?;
+        let answer = progress
+            .prompt(prompt, latest)
+            .map_err(HostError::OutputWrite)?;
         match (mode, answer) {
             ("submit", PromptAnswer::Text(value)) if value == "private-fixture" => {}
             ("cancel" | "interrupt" | "pipe" | "machine", PromptAnswer::Cancelled) => {}
-            _ => return Err(io::Error::other("unexpected prompt answer")),
+            _ => return Err(HostError::InvalidInvocation("Unexpected prompt answer.")),
+        }
+        if mode == "interrupt" {
+            progress
+                .finish(PhaseSnapshot {
+                    status: FrameStatus::Failed,
+                    rows: &[],
+                    completion: Some(Completion::Diagnostic(Record::error(
+                        "fixture",
+                        "1 service failed. Fixture complete.",
+                    ))),
+                    ..latest
+                })
+                .map_err(HostError::OutputWrite)?;
+            return Err(HostError::InvalidInvocation(
+                "The command arguments are invalid.",
+            ));
         }
         if matches!(mode, "pipe" | "machine") {
-            progress.update(latest)?;
-            progress.finish(latest)?;
+            progress.update(latest).map_err(HostError::OutputWrite)?;
+            progress.finish(latest).map_err(HostError::OutputWrite)?;
+        } else {
+            drop(progress);
         }
+        output
+            .terminal
+            .diagnostic(Record::warning("fixture", "Fixture complete."))
+            .map_err(HostError::OutputWrite)?;
+        crate::dispatch::write_output(output.stdout, b"{\"fixture\":true}\n")
     }
-    terminal
-        .diagnostic_session(&mut stderr, DiagnosticsFormat::Human)
-        .diagnostic(Record::warning("fixture", "Fixture complete."))?;
-    crate::dispatch::write_output(&mut stdout.lock(), b"{\"fixture\":true}\n")
-        .map_err(io::Error::other)?;
-    Ok(())
 }
 
 struct FailFrameOnce<'a, W> {

@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use ix_cli_kit::streams::{ColorDecision, Diagnostics, DiagnosticsFormat};
 use ix_trace_rs::implements;
 
-use crate::{Capabilities, ProgressSession, Prompt, PromptAnswer, Record, Renderer};
+use crate::{Capabilities, ProgressSession, Prompt, PromptAnswer, Record, Renderer, Severity};
 
 /// The single diagnostic output owner for a command invocation.
 ///
@@ -19,6 +19,7 @@ pub struct TerminalSession<'a, W: Write> {
     renderer: Renderer,
     format: DiagnosticsFormat,
     input_terminal: bool,
+    error_reported: bool,
 }
 
 impl<'a, W: Write> TerminalSession<'a, W> {
@@ -41,6 +42,7 @@ impl<'a, W: Write> TerminalSession<'a, W> {
             renderer,
             format,
             input_terminal,
+            error_reported: false,
         }
     }
 
@@ -62,12 +64,33 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         write_diagnostic(self.writer, self.renderer, self.format, record)
     }
 
+    /// Write the handler's final diagnostic and record delivery of an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's writer error or a serialization error.
+    #[implements("FR-048-AC-12")]
+    pub fn final_diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
+        self.diagnostic(record)?;
+        self.error_reported |= record.severity == Severity::Error;
+        Ok(())
+    }
+
+    /// Whether the handler has already rendered the invocation's final error.
+    #[must_use]
+    pub const fn error_reported(&self) -> bool {
+        self.error_reported
+    }
+
     /// Borrow the diagnostic writer for one progress presentation.
     #[must_use]
     #[implements("FR-048-AC-12", "FR-051-AC-4")]
     pub fn progress(&mut self) -> ProgressSession<'_, W> {
-        ProgressSession::new(self.renderer, self.writer)
-            .with_session_policy(self.input_terminal, self.format)
+        ProgressSession::new(self.renderer, self.writer).with_session_policy(
+            self.input_terminal,
+            self.format,
+            &mut self.error_reported,
+        )
     }
 
     /// Present an interaction when both the diagnostic writer and stdin are terminals.

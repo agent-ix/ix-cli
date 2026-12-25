@@ -13,7 +13,7 @@ use ix_trace_rs::trace;
 use ix_ui::{
     Alignment, Background, Capabilities, Choice, Column, Completion, DiagnosticFields, FrameStatus,
     HelpPage, HelpSection, Key, ListingRow, NamedEntry, PhaseRow, PhaseSnapshot, PhaseState,
-    ProgressLog, ProgressSession, Prompt, PromptAnswer, PromptKind, Record, Renderer, Theme,
+    ProgressLog, ProgressSession, Prompt, PromptAnswer, PromptKind, Record, Renderer, Table, Theme,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -37,7 +37,6 @@ fn tap_list(renderer: Renderer) -> String {
 
 #[test]
 #[trace("FR-048-AC-1")]
-#[trace("FR-048-AC-9")]
 fn listing_uses_the_pinned_frame() {
     assert_eq!(
         tap_list(plain(80)),
@@ -52,6 +51,41 @@ fn listing_uses_the_pinned_frame() {
             Some(Completion::Success("No taps.")),
         ),
         "  ⊙  [ ix elements tap list ]\n\n✧ No taps.\n",
+    );
+}
+
+#[test]
+#[trace("FR-048-AC-9")]
+fn standalone_consumer_renders_each_shared_view() {
+    let renderer = plain(80);
+    assert!(tap_list(renderer).ends_with("✧ 1 tap configured.\n"));
+    assert_eq!(
+        renderer.help(HelpPage {
+            summary: "IX",
+            usage: "ix app",
+            sections: &[]
+        }),
+        "IX\n\nUSAGE\n  $ ix app\n",
+    );
+    assert_eq!(
+        renderer.diagnostic(Record::error("fixture", "Unavailable.").with_fields(
+            DiagnosticFields {
+                remedy: Some("ix --help"),
+                ..DiagnosticFields::default()
+            },
+        )),
+        "⊗ Unavailable.\n  Try: ix --help\n",
+    );
+    assert_eq!(
+        renderer.phases(PhaseSnapshot {
+            title: "ix app",
+            status: FrameStatus::Passed,
+            preflight: &[],
+            rows: &[],
+            elapsed: Duration::ZERO,
+            completion: None,
+        }),
+        "  ⊙  [ ix app ]\n┌─┘\n  • elapsed 0.0s · 0/0 ready\n",
     );
 }
 
@@ -131,7 +165,51 @@ fn table_borders_and_numeric_values_align_in_display_cells() {
         &["agent-ix", "界-monitor", "Failed", "2"],
         &["default", "e\u{301}-monitor", "Pending", "12"],
     ];
+    let node_columns = ["NAME", "ROLE", "STATUS", "AGE"].map(|name| Column {
+        name,
+        alignment: Alignment::Left,
+    });
+    let nodes: &[&[&str]] = &[
+        &["界-control", "control-plane", "Ready", "1d"],
+        &["e\u{301}-worker", "worker", "NotReady", "5m"],
+    ];
     for width in [80, 40] {
+        let report = plain(width).table_report(
+            "ix local cluster status",
+            &[
+                Table {
+                    columns: &node_columns,
+                    rows: nodes,
+                },
+                Table {
+                    columns: &columns,
+                    rows,
+                },
+            ],
+            None,
+        );
+        assert!(
+            report.contains("Ready") && report.contains("NotReady"),
+            "{report}"
+        );
+        let header = report
+            .lines()
+            .find(|line| line.contains("ROLE"))
+            .unwrap_or_default();
+        assert!(
+            ["NAME", "ROLE", "STATUS", "AGE"]
+                .iter()
+                .all(|name| header.contains(name)),
+            "{report}"
+        );
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.starts_with('┌') && line.ends_with('┐'))
+                .count(),
+            2
+        );
+        assert!(report.lines().all(|line| line.width() <= width));
         let table = plain(width).table(&columns, rows);
         assert!(table.lines().all(|line| line.width() <= width));
         assert!(table.contains("界"));
@@ -159,6 +237,31 @@ fn table_borders_and_numeric_values_align_in_display_cells() {
                 .all(|pair| matches!(pair, [left, right] if left == right))
         );
     }
+}
+
+#[test]
+#[trace("FR-048-AC-3")]
+fn stacked_table_wraps_the_label_before_writing_the_value() {
+    let heading = "primary_identifier_with_45_columns_ABCDEFGHIJ";
+    let columns = [
+        Column {
+            name: heading,
+            alignment: Alignment::Left,
+        },
+        Column {
+            name: "COUNT",
+            alignment: Alignment::Right,
+        },
+    ];
+    let output = plain(9).table(&columns, &[&["wide界value", "12"]]);
+    assert!(output.lines().all(|line| line.width() <= 9), "{output}");
+    assert_eq!(
+        output
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>(),
+        format!("{heading}wide界valueCOUNT12"),
+    );
 }
 
 fn row<'a>(service: &'a str, state: PhaseState, detail: Option<&'a str>) -> PhaseRow<'a> {
@@ -409,6 +512,104 @@ fn progress_session_replaces_its_frame_and_restores_the_cursor() -> io::Result<(
     drop(session);
     assert!(failing.bytes.ends_with(b"\x1b[?25h"));
     Ok(())
+}
+
+#[test]
+#[trace("FR-048-AC-4")]
+fn terminal_redraws_replace_the_viewport_through_failed_completion() -> io::Result<()> {
+    let mut wire = Vec::new();
+    let renderer = plain(80);
+    {
+        let mut session = ProgressSession::new(renderer, &mut wire);
+        for (step, state) in [
+            PhaseState::Pending,
+            PhaseState::Queued,
+            PhaseState::Running,
+            PhaseState::Done,
+            PhaseState::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rows = [row(
+                "auth",
+                state,
+                (state == PhaseState::Failed).then_some("Chart unavailable."),
+            )];
+            let snapshot = PhaseSnapshot {
+                title: "ix local up · auth",
+                status: if state == PhaseState::Failed {
+                    FrameStatus::Failed
+                } else {
+                    FrameStatus::Running
+                },
+                preflight: &["Loading Helm charts from ghcr.io"],
+                rows: &rows,
+                elapsed: Duration::from_millis(u64::try_from(step).map_err(io::Error::other)? * 80),
+                completion: None,
+            };
+            if state == PhaseState::Failed {
+                session.finish(PhaseSnapshot {
+                    completion: Some(Completion::Diagnostic(Record::error(
+                        "deploy",
+                        "1 service failed",
+                    ))),
+                    ..snapshot
+                })?;
+                break;
+            }
+            session.update(snapshot)?;
+        }
+    }
+    let wire = String::from_utf8(wire).map_err(io::Error::other)?;
+    let visible = apply_redraws(&wire)?;
+    let [pending, queued, running, done, failed] = visible.as_slice() else {
+        return Err(io::Error::other("expected five terminal frames"));
+    };
+    for screen in &visible {
+        assert_eq!(screen.matches("[ ix local up · auth ]").count(), 1);
+        assert_eq!(
+            screen
+                .lines()
+                .next()
+                .and_then(|line| line.find('['))
+                .map(|byte| screen.get(..byte).unwrap_or_default().width()),
+            Some(5)
+        );
+        assert_eq!(
+            screen.matches("Loading Helm charts from ghcr.io").count(),
+            1
+        );
+    }
+    assert!(pending.contains("  · auth"));
+    assert!(queued.contains("  ⏳auth"));
+    assert!(running.contains("  ⠹ auth"));
+    assert!(done.contains("  • auth"));
+    assert!(failed.contains("  ○ auth") && failed.contains("      Chart unavailable."));
+    assert_eq!(failed.matches("1 service failed").count(), 1);
+    assert!(wire.ends_with("\x1b[?25h"));
+    Ok(())
+}
+
+fn apply_redraws(transcript: &str) -> io::Result<Vec<String>> {
+    let stripped = transcript.replace("\x1b[?25l", "").replace("\x1b[?25h", "");
+    let mut screen = Vec::new();
+    let mut redraws = stripped.split("\x1b[J").peekable();
+    while let Some(frame) = redraws.next() {
+        if redraws.peek().is_some() {
+            let (contents, movement) = frame
+                .rsplit_once("\r\x1b[")
+                .ok_or_else(|| io::Error::other("clear requires an upward cursor move"))?;
+            let rows = movement
+                .strip_suffix('A')
+                .and_then(|count| count.parse().ok());
+            assert_eq!(rows, Some(contents.lines().count()), "{frame:?}");
+            screen.push(contents.to_owned());
+        } else {
+            screen.push(frame.to_owned());
+        }
+    }
+    Ok(screen)
 }
 
 #[derive(Default)]

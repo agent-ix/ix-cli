@@ -239,15 +239,8 @@ impl Renderer {
                     .iter()
                     .zip(row.iter().copied().chain(std::iter::repeat("")))
                 {
-                    let label = format!("{} ", safe(column.name));
-                    hanging(
-                        &mut out,
-                        width,
-                        &label,
-                        cells(&label),
-                        &safe(text),
-                        str::to_owned,
-                    );
+                    hanging(&mut out, width, "", 0, &safe(column.name), str::to_owned);
+                    hanging(&mut out, width, "  ", 2, &safe(text), str::to_owned);
                 }
             }
             return out;

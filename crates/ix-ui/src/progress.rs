@@ -15,7 +15,7 @@ use url::Url;
 use crate::layout::{cells, hanging, line, safe};
 use crate::session::write_diagnostic;
 use crate::theme::Style;
-use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Renderer};
+use crate::{Completion, FrameStatus, LiveFrame, Prompt, PromptAnswer, Renderer, Severity};
 
 /// The current phase state supplied by a controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -328,6 +328,7 @@ pub struct ProgressSession<'a, W: Write> {
     output: ProgressOutput<'a, W>,
     input_terminal: bool,
     format: DiagnosticsFormat,
+    error_reported: Option<&'a mut bool>,
 }
 
 impl<'a, W: Write> ProgressSession<'a, W> {
@@ -348,6 +349,7 @@ impl<'a, W: Write> ProgressSession<'a, W> {
             output,
             input_terminal: false,
             format: DiagnosticsFormat::Human,
+            error_reported: None,
         }
     }
 
@@ -355,9 +357,11 @@ impl<'a, W: Write> ProgressSession<'a, W> {
         mut self,
         input_terminal: bool,
         format: DiagnosticsFormat,
+        error_reported: &'a mut bool,
     ) -> Self {
         self.input_terminal = input_terminal;
         self.format = format;
+        self.error_reported = Some(error_reported);
         self
     }
 
@@ -424,6 +428,12 @@ impl<'a, W: Write> ProgressSession<'a, W> {
                 }
                 writer.flush()
             }
+        }?;
+        if let Some(reported) = self.error_reported
+            && matches!(snapshot.completion, Some(Completion::Diagnostic(record)) if record.severity == Severity::Error)
+        {
+            *reported = true;
         }
+        Ok(())
     }
 }

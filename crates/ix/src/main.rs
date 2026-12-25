@@ -21,6 +21,7 @@ use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_trace_rs::implements;
 
 use diagnostics::HostError;
+use dispatch::{InvocationOutput, Selection};
 use terminal::Terminal;
 
 const LONG_VERSION: &str = concat!(
@@ -31,6 +32,12 @@ const LONG_VERSION: &str = concat!(
     env!("IX_SOURCE_STATE"),
     ")",
 );
+
+enum Plan<'a> {
+    Dispatch(Selection<'a>),
+    Parser(&'a clap::Error),
+    Rejected(HostError),
+}
 
 fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
@@ -64,22 +71,54 @@ fn execute(
 ) -> ExitCode {
     let mut command = routes::command();
     let parsed = command.try_get_matches_from_mut(args);
+    let plan = match &parsed {
+        Ok(matches) => match dispatch::select(&command, matches) {
+            Ok(selected) => Plan::Dispatch(selected),
+            Err(error) => Plan::Rejected(error),
+        },
+        Err(error) => Plan::Parser(error),
+    };
     let format = match &parsed {
         Ok(matches) => matches
             .get_one::<DiagnosticsFormat>(routes::DIAGNOSTICS_FORMAT)
             .copied(),
         Err(_) => Some(diagnostics::format_for_parse_error(args)),
     };
-    let machine_result = parsed.as_ref().is_ok_and(dispatch::machine_result);
-    let result = match parsed {
-        Ok(matches) => dispatch::run(&command, &matches, providers, terminal.stdout, stdout),
-        Err(error) => match error.kind() {
+    let format = format.unwrap_or_else(|| {
+        if matches!(
+            plan,
+            Plan::Rejected(HostError::UnknownCommand | HostError::RemovedClusterUp)
+        ) {
+            // These names have no provider that owns the remaining arguments.
+            diagnostics::format_for_parse_error(args)
+        } else {
+            DiagnosticsFormat::default()
+        }
+    });
+    let machine_result = match &plan {
+        Plan::Dispatch(selected) => selected.machine_result(),
+        Plan::Parser(_) => dispatch::machine_result_on_parse_error(args),
+        Plan::Rejected(_) => false,
+    };
+    let mut diagnostics = terminal.diagnostic_session(stderr, format);
+    if machine_result {
+        diagnostics = diagnostics.with_machine_result();
+    }
+    let mut output = InvocationOutput {
+        stdout,
+        renderer: terminal.stdout,
+        terminal: &mut diagnostics,
+    };
+    let result = match plan {
+        Plan::Dispatch(selected) => dispatch::run(selected, providers, &mut output),
+        Plan::Rejected(error) => Err(error),
+        Plan::Parser(error) => match error.kind() {
             ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
-                help::requested(args, terminal.stdout)
-                    .and_then(|help| dispatch::write_output(stdout, help.as_bytes()))
+                help::requested(args, output.renderer)
+                    .and_then(|help| dispatch::write_output(output.stdout, help.as_bytes()))
             }
             ErrorKind::DisplayVersion => {
-                dispatch::write_output(stdout, error.to_string().as_bytes())
+                dispatch::write_output(output.stdout, error.to_string().as_bytes())
             }
             ErrorKind::InvalidSubcommand => Err(HostError::UnknownCommand),
             kind => Err(HostError::invalid_invocation(kind)),
@@ -88,22 +127,7 @@ fn execute(
     match result {
         Ok(exit) => exit,
         Err(error) => {
-            let format = format.unwrap_or_else(|| {
-                if matches!(
-                    error,
-                    HostError::UnknownCommand | HostError::RemovedClusterUp
-                ) {
-                    // These names have no provider that owns the remaining arguments.
-                    diagnostics::format_for_parse_error(args)
-                } else {
-                    DiagnosticsFormat::default()
-                }
-            });
-            let mut diagnostics = terminal.diagnostic_session(stderr, format);
-            if machine_result {
-                diagnostics = diagnostics.with_machine_result();
-            }
-            if error.write(&mut diagnostics).is_err() {
+            if !output.terminal.error_reported() && error.write(output.terminal).is_err() {
                 return Outcome::Internal.into();
             }
             error.exit_code()
@@ -181,6 +205,52 @@ mod tests {
             assert!(!diagnostics.is_empty(), "{args:?}");
         }
         assert_eq!(resolver.calls.get(), 0);
+    }
+
+    #[trace("FR-048-AC-5")]
+    #[test]
+    fn help_ignores_an_invalid_optional_provider_at_both_widths() {
+        use ix_ui::{Capabilities, Renderer, Theme};
+
+        for width in [40, 80] {
+            let mut terminal = Terminal::piped();
+            terminal.stdout = Renderer::new(
+                Capabilities::new(width, false, false, false),
+                Theme::Dark,
+                None,
+            );
+            for route in [
+                &["--help"][..],
+                &["local", "cluster", "--help"],
+                &["local", "init", "--help"],
+            ] {
+                let args = std::iter::once("ix")
+                    .chain(route.iter().copied())
+                    .map(OsString::from)
+                    .collect::<Vec<_>>();
+                let mut baseline = Vec::new();
+                let mut present = Vec::new();
+                let mut stderr = Vec::new();
+                let absent = Resolver::default();
+                let invalid = Resolver {
+                    path: Some(Path::new("invalid-relative-provider")),
+                    ..Resolver::default()
+                };
+                assert_eq!(
+                    execute(&args, &absent, &mut baseline, &mut stderr, &terminal),
+                    ExitCode::SUCCESS
+                );
+                assert_eq!(
+                    execute(&args, &invalid, &mut present, &mut stderr, &terminal),
+                    ExitCode::SUCCESS
+                );
+                assert!(!baseline.is_empty());
+                assert_eq!(baseline, present);
+                assert!(stderr.is_empty());
+                assert_eq!(absent.calls.get(), 0);
+                assert_eq!(invalid.calls.get(), 0);
+            }
+        }
     }
 
     #[trace("FR-049-AC-3", "FR-049-AC-4")]
