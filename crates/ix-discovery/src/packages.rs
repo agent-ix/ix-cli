@@ -13,8 +13,8 @@ use tempfile::NamedTempFile;
 use crate::cache::{cache_invalid, cache_write, create_private_dir, open_regular};
 use crate::ghcr::digest_of;
 use crate::{
-    Chart, ChartArtifact, ChartPin, ChartRepository, DiscoveryError, DiscoveryErrorCode,
-    GhcrOrganization, PublicChartSource,
+    Chart, ChartArtifact, ChartPin, ChartRepository, DeploymentMetadata, DiscoveryError,
+    DiscoveryErrorCode, GhcrOrganization, PublicChartSource,
 };
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -28,6 +28,15 @@ pub struct StoredChart {
     pub chart: Chart,
     /// Stored OCI manifest.
     pub manifest: PathBuf,
+    /// Stored Helm content layer.
+    pub package: PathBuf,
+}
+
+/// One stored package whose bytes match the digest that it was stored under.
+#[derive(Debug)]
+pub struct StoredPackage {
+    /// Deployment metadata from the verified manifest.
+    pub metadata: DeploymentMetadata,
     /// Stored Helm content layer.
     pub package: PathBuf,
 }
@@ -111,6 +120,46 @@ impl ChartPackages {
             manifest,
             package,
         })
+    }
+
+    /// Every stored package that Helm published as `<name>-<version>`, without a remote read.
+    ///
+    /// Packages with the same name and version but different digests are all returned.
+    ///
+    /// # Errors
+    /// Returns a cache diagnostic for an unreadable store and for bytes that do not match their
+    /// digest.
+    #[implements("FR-182-AC-4")]
+    pub fn named(&self, chart: &str) -> Result<Vec<StoredPackage>, DiscoveryError> {
+        let entries = match std::fs::read_dir(self.0.join("blobs")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(cache_invalid()),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let directory = entry.map_err(|_| cache_invalid())?.path();
+            let Some(manifest) = read(&directory.join(MANIFEST))? else {
+                continue;
+            };
+            if ChartArtifact::label(&manifest).as_deref() != Some(chart) {
+                continue;
+            }
+            let package = directory.join(PACKAGE);
+            let digest = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| ArtifactDigest::try_new(&format!("sha256:{name}")).ok())
+                .ok_or_else(cache_invalid)?;
+            let bytes = read(&package)?.ok_or_else(cache_invalid)?;
+            let artifact = ChartArtifact::verify_digest(&digest, manifest, bytes)
+                .map_err(|_| cache_invalid())?;
+            found.push(StoredPackage {
+                metadata: artifact.metadata()?,
+                package,
+            });
+        }
+        Ok(found)
     }
 
     fn record(

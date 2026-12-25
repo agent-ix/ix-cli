@@ -22,7 +22,6 @@ use ix_discovery::{ChartSource, PublicChartSource};
 use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
-use ix_tunnel::Unadmitted;
 use ix_ui::{Completion, FrameStatus};
 
 use super::catalog::RegistryTokens;
@@ -80,6 +79,7 @@ pub(super) fn run(
         compatible: legacy_ghcr_value,
     };
     let charts = systems.charts(&tokens)?;
+    let authority = crate::tunnel::distribution(&inputs.roots);
     let mut start = |installer: Option<&Installer<'_, CanonicalAdmission>>| {
         systems.on_cluster(|executor, cluster| {
             let providers = Providers {
@@ -98,7 +98,7 @@ pub(super) fn run(
             let routes = TunnelRoutes {
                 executor,
                 roots: &inputs.roots,
-                authority: &Unadmitted,
+                authority: &authority,
             };
             deploy(
                 (&providers, &routes),
