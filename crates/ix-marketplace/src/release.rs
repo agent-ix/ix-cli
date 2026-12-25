@@ -155,6 +155,41 @@ pub struct PlatformArtifact {
     pub platform: TargetPlatform,
     /// Published artifact digest.
     pub digest: ArtifactDigest,
+    /// Package path relative to the configured index location.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub location: Option<PackageLocation>,
+}
+
+/// Validated package locator relative to its configured catalog index.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "String")]
+pub struct PackageLocation(String);
+
+impl PackageLocation {
+    /// Borrows the source-relative package path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PackageLocation {
+    type Error = CatalogError;
+
+    #[implements("FR-116-AC-1")]
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() > 1_024 || !value.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        }) {
+            return Err(index_invalid("invalid source-relative artifact locator"));
+        }
+        Ok(Self(value))
+    }
 }
 
 /// A release's requirement on another qualified module.

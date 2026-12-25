@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Scoped installation, recovery and contribution authority.
+
+mod artifact;
+mod engine;
+mod model;
+mod store;
+
+pub use artifact::{ArtifactLimits, LocalArtifacts};
+pub use engine::{InstallApproval, InstallPlan, Installer, LinkCandidate, ReceiptLease, ScopePlan};
+pub use model::{
+    ActivationId, Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactOrigin,
+    ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
+    FailurePoint, GenerationId, LifecycleCode, LifecycleControl, LifecycleError, ModuleListing,
+    Publication, ReceiptId, TrustId, Uninterrupted,
+};

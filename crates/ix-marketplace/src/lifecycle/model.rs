@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Lifecycle boundaries shared by installation, recovery and operation start.
+
+use std::collections::BTreeSet;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use thiserror::Error;
+
+use crate::{
+    ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
+    ContributionName, InstallScope, ModuleId,
+};
+
+macro_rules! lifecycle_codes {
+    ($($(#[$doc:meta])* $variant:ident => $name:literal),+ $(,)?) => {
+        /// Stable lifecycle diagnostic conditions.
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        #[non_exhaustive]
+        pub enum LifecycleCode { $($(#[$doc])* $variant),+ }
+
+        impl LifecycleCode {
+            /// Returns the machine-readable spelling.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $name),+ }
+            }
+        }
+    }
+}
+
+lifecycle_codes! {
+    /// The artifact source or current authorization denies use.
+    TrustDenied => "trust_denied",
+    /// The exact artifact could not be retrieved.
+    ArtifactUnavailable => "artifact_unavailable",
+    /// No eligible local bytes are available offline.
+    OfflineArtifactMissing => "offline_artifact_missing",
+    /// Bytes or materialization differ from the verified receipt.
+    ArtifactMismatch => "artifact_mismatch",
+    /// A path or file kind refused materialization.
+    UnsafeArtifact => "unsafe_artifact",
+    /// An artifact exceeds its configured bounds.
+    ArtifactLimitExceeded => "artifact_limit_exceeded",
+    /// The selected release requirements are unavailable.
+    ReleaseMetadataUnavailable => "release_metadata_unavailable",
+    /// The supplied dependency selection disagrees with its release.
+    ResolutionConflict => "resolution_conflict",
+    /// The canonical module admission provider is unavailable.
+    AdmissionUnavailable => "admission_unavailable",
+    /// Static admission rejected the candidate.
+    AdmissionRejected => "admission_rejected",
+    /// The selected module is incompatible with the current host.
+    IncompatibleCandidate => "incompatible_candidate",
+    /// No matching approval authorized this plan.
+    ApprovalRequired => "approval_required",
+    /// The plan's predecessor is no longer current.
+    ScopeChanged => "scope_changed",
+    /// The future registry or exact dependency closure is invalid.
+    ActivationRejected => "activation_rejected",
+    /// A retained receipt needs a receipt selected for removal.
+    DependencyInUse => "dependency_in_use",
+    /// A selected receipt is absent.
+    ReceiptMissing => "receipt_missing",
+    /// A known contribution is installed and inactive.
+    ModuleInactive => "module_inactive",
+    /// The requested activation has been replaced or removed.
+    ActivationStale => "activation_stale",
+    /// The operation grant is absent or invalid for the selected binding.
+    CapabilityDenied => "capability_denied",
+    /// A pending intent prevents new use.
+    PublicationUncertain => "publication_uncertain",
+    /// Publication is durable and intent retirement remains unconfirmed.
+    RetirementUnconfirmed => "retirement_unconfirmed",
+    /// Persisted state is malformed or inconsistent.
+    StateInvalid => "state_invalid",
+    /// Storage cannot provide the required guarantees.
+    StorageUnavailable => "storage_unavailable",
+    /// Cancellation arrived before publication.
+    OperationCancelled => "operation_cancelled",
+}
+
+/// Lifecycle diagnostic with safe committed-state context when applicable.
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct LifecycleError {
+    code: LifecycleCode,
+    message: &'static str,
+    committed: Option<Publication>,
+}
+
+impl LifecycleError {
+    /// Constructs a diagnostic using a static, credential-free message.
+    #[must_use]
+    pub const fn new(code: LifecycleCode, message: &'static str) -> Self {
+        Self { code, message, committed: None }
+    }
+
+    /// Returns the stable lifecycle condition.
+    #[must_use]
+    pub const fn code(&self) -> LifecycleCode {
+        self.code
+    }
+
+    /// Returns the known durable phase when a later operation failed.
+    #[must_use]
+    pub const fn committed(&self) -> Option<&Publication> {
+        self.committed.as_ref()
+    }
+
+    pub(super) fn after(mut self, committed: Publication) -> Self {
+        if self.committed.is_none() {
+            self.committed = Some(committed);
+        }
+        self
+    }
+}
+
+pub(super) type Result<T> = std::result::Result<T, LifecycleError>;
+
+pub(super) fn invalid() -> LifecycleError {
+    LifecycleError::new(LifecycleCode::StateInvalid, "Module lifecycle state is invalid.")
+}
+
+pub(super) fn storage() -> LifecycleError {
+    LifecycleError::new(LifecycleCode::StorageUnavailable, "Module lifecycle storage is unavailable.")
+}
+
+/// A scope-local, never-reused generation serial.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct GenerationId(pub(super) u64);
+
+impl std::fmt::Display for GenerationId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+macro_rules! serial_id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name { pub(super) generation: GenerationId, pub(super) index: u32 }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "{}-{}", self.generation, self.index)
+            }
+        }
+    };
+}
+
+serial_id!(/// A receipt identity scoped by its enclosing state store.
+    ReceiptId);
+serial_id!(/// A module activation identity scoped by its enclosing state store.
+    ActivationId);
+
+impl std::str::FromStr for ReceiptId {
+    type Err = LifecycleError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let malformed = || LifecycleError::new(LifecycleCode::ReceiptMissing, "Receipt ID is malformed.");
+        let (generation, index) = value.split_once('-').ok_or_else(malformed)?;
+        let receipt = Self {
+            generation: GenerationId(generation.parse().map_err(|_| malformed())?),
+            index: index.parse().map_err(|_| malformed())?,
+        };
+        if receipt.generation.0 == 0 || receipt.to_string() != value {
+            return Err(malformed());
+        }
+        Ok(receipt)
+    }
+}
+
+/// Operator-issued authorization serial. Providers never reuse a revoked serial.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct TrustId(pub u64);
+
+/// Scope and provenance bound to the exact artifact trust decision.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArtifactOrigin {
+    /// Published package from the locked catalog source.
+    Catalog,
+    /// Captured candidate from an explicitly selected canonical directory.
+    Link {
+        /// Canonical local directory, independent of the captured content address.
+        directory: PathBuf,
+    },
+}
+
+/// Input to trust and package providers.
+#[derive(Clone, Copy, Debug)]
+pub struct ArtifactRequest<'a> {
+    /// Independently selected lifecycle scope.
+    pub scope: &'a InstallScope,
+    /// Exact catalog or local snapshot selection.
+    pub identity: &'a ArtifactIdentity,
+    /// Independent package or link provenance.
+    pub origin: &'a ArtifactOrigin,
+}
+
+/// Remote I/O policy for a package provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArtifactAccess {
+    /// Read only local sources and eligible cached package objects.
+    Offline,
+    /// The configured source transport may be used.
+    Online,
+}
+
+/// A source adapter providing inert exact package bytes and validated release metadata.
+pub trait ArtifactProvider {
+    /// Find the authoritative release declaration for the entire artifact identity.
+    ///
+    /// # Errors
+    /// Returns a typed source or metadata failure.
+    fn release(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<CatalogRelease>;
+
+    /// Open the exact raw tar package as an inert byte stream.
+    ///
+    /// # Errors
+    /// Returns a typed failure if no eligible package is available.
+    fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>>;
+}
+
+/// Authority supplied by host composition for the whole trust domain.
+pub trait Authority {
+    /// Acquires a read guard ordered against provider-side revocation.
+    ///
+    /// # Errors
+    /// Returns the typed condition when trusted state cannot be opened.
+    fn read(&self) -> Result<Box<dyn AuthorityRead + '_>>;
+}
+
+/// Short-lived read lease over the current persisted trust and grant policy.
+pub trait AuthorityRead {
+    /// Selects the current authorization for the exact scope, identity and provenance.
+    ///
+    /// # Errors
+    /// Denies untrusted or unavailable authority.
+    fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId>;
+
+    /// Checks an operation grant against the entire selected binding before broker work.
+    ///
+    /// # Errors
+    /// Denies a missing, stale or mismatched grant.
+    fn broker(&self, _binding: &ContributionBinding, _grant: &str, _operation: &str) -> Result<()> {
+        Err(LifecycleError::new(LifecycleCode::CapabilityDenied, "The operation has no matching grant."))
+    }
+}
+
+/// Static host-owned inputs to canonical admission.
+pub struct AdmissionContext<'a> {
+    /// Candidate installation scope.
+    pub scope: &'a InstallScope,
+    /// Reserved host command roots.
+    pub reserved_roots: &'a BTreeSet<ContributionName>,
+}
+
+/// Result returned by the host's canonical static admission adapter.
+pub struct Admitted<M> {
+    /// Shared canonical manifest representation supplied by the adapter.
+    pub manifest: M,
+    /// Canonical contribution projection for comparison with the resolver lock.
+    pub contributions: Vec<ContributionDeclaration>,
+}
+
+/// Static canonical module validation supplied by the host.
+pub trait Admission {
+    /// Canonical manifest type used on both sides of persistence.
+    type Manifest: Clone + DeserializeOwned + Eq + Serialize;
+
+    /// Admit a sealed materialization against current host policy.
+    ///
+    /// # Errors
+    /// Returns typed admission or compatibility failure.
+    fn admit(
+        &self,
+        context: AdmissionContext<'_>,
+        identity: &ArtifactIdentity,
+        sealed: &Path,
+    ) -> Result<Admitted<Self::Manifest>>;
+}
+
+/// One explicit contribution selection with its exact, scope-local activation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContributionBinding {
+    /// Scope in which the binding was selected.
+    pub scope: InstallScope,
+    /// Qualified installed owner.
+    pub module: ModuleId,
+    /// Exact receipt in the selected scope.
+    pub receipt: ReceiptId,
+    /// Exact active generation-independent ID for this module.
+    pub activation: ActivationId,
+    /// Typed contribution in the admitted manifest.
+    pub contribution: ContributionKey,
+}
+
+/// One row of a scoped lifecycle result.
+#[derive(Clone, Debug, Serialize)]
+pub struct ModuleListing {
+    /// Exact artifact.
+    pub artifact: ArtifactIdentity,
+    /// Exact retained receipt.
+    pub receipt: ReceiptId,
+    /// The selecting activation, when active.
+    pub activation: Option<ActivationId>,
+    /// Current reason a selected activation cannot be used.
+    pub ineligible: Option<LifecycleCode>,
+}
+
+/// Durable phase exposed on normal results and post-commit failures.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitPhase {
+    /// The operation selected the existing state.
+    Unchanged,
+    /// Receipts are installed, with the previous active set.
+    Installed,
+    /// The proposed activation has committed.
+    Active,
+    /// Exact receipt removal has committed.
+    Removed,
+    /// Explicit repair made the observed reference authoritative.
+    Repaired,
+}
+
+/// Result of a lifecycle publication or explicit repair.
+#[derive(Clone, Debug, Serialize)]
+pub struct Publication {
+    /// Last known durable generation.
+    pub generation: GenerationId,
+    /// Whether the operation installed, activated, removed or repaired state.
+    pub phase: CommitPhase,
+    /// Exact receipt IDs affected by the operation.
+    pub receipts: Vec<ReceiptId>,
+}
+
+/// Deterministic lifecycle transition boundaries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailurePoint {
+    /// An inert candidate is protected in private staging.
+    Staged,
+    /// The complete proposed generation is durable and no intent has been written.
+    Prepared,
+    /// A reference is visible and its directory has yet to be synced.
+    ReferenceSync,
+    /// An intent is ready to be removed.
+    RetireRemove,
+    /// An intent was unlinked and its parent has yet to be synced.
+    RetireSync,
+    /// The receipt transition is durable and the activation has not started.
+    Installed,
+    /// The activation is durable and the caller has yet to receive the result.
+    Activated,
+}
+
+/// Injectable cancellation and I/O boundary for lifecycle operations.
+pub trait LifecycleControl {
+    /// Returns whether the caller requested cancellation.
+    fn cancelled(&self) -> bool { false }
+
+    /// Observes a boundary and optionally injects an I/O failure.
+    ///
+    /// # Errors
+    /// Returns a synthetic error in a fault-injection caller.
+    fn checkpoint(&self, _point: FailurePoint) -> io::Result<()> { Ok(()) }
+}
+
+/// Normal operation without cancellation or failure injection.
+pub struct Uninterrupted;
+
+impl LifecycleControl for Uninterrupted {}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Receipt<M> {
+    pub(super) id: ReceiptId,
+    pub(super) artifact: ArtifactIdentity,
+    pub(super) origin: ArtifactOrigin,
+    pub(super) verification: TrustId,
+    pub(super) seal: ArtifactDigest,
+    pub(super) manifest: M,
+    pub(super) lock: Box<serde_json::value::RawValue>,
+    pub(super) dependencies: Vec<(ModuleId, ReceiptId)>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Activation {
+    pub(super) module: ModuleId,
+    pub(super) id: ActivationId,
+    pub(super) receipt: ReceiptId,
+    pub(super) trust: Vec<(ReceiptId, TrustId)>,
+}
