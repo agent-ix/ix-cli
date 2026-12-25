@@ -34,7 +34,7 @@ fn success(output: &Output) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr.as_slice(), b"");
 }
 
 fn result(output: &Output) -> Value {
@@ -49,7 +49,7 @@ fn failure(output: &Output, outcome: Outcome, code: &str) -> Value {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout.as_slice(), b"");
     let diagnostic: Value = serde_json::from_slice(&output.stderr).expect("JSON diagnostic");
     assert_eq!(diagnostic["kind"], code);
     diagnostic
