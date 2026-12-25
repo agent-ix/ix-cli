@@ -430,6 +430,10 @@ fn mount(name: &'static str, host: &Path, created: bool) -> HostMount {
 struct Vault(Mutex<Option<String>>);
 
 impl Keyring for &Vault {
+    fn probe(&self) -> Result<(), SecretsError> {
+        Ok(())
+    }
+
     fn get(&self, _: &CredentialAddress) -> Result<Option<SecretValue>, SecretsError> {
         Ok(locked(&self.0).as_deref().map(SecretValue::new))
     }
