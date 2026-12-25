@@ -158,7 +158,14 @@ impl<'a> Invocation<'a> {
     ) -> Result<ExitCode, HostError> {
         match self.action {
             Action::Index { input, directory } => {
-                let index = CatalogIndex::read_file(input)?;
+                let index = if self.args.get_flag("from-source-list") {
+                    CatalogIndex::read_source_list(
+                        CatalogSource::official()?.publisher().clone(),
+                        input,
+                    )?
+                } else {
+                    CatalogIndex::read_file(input)?
+                };
                 write_index(directory, &index)?;
                 line(output.stdout, &format!("Generated {INDEX_FILENAME}"))
             }

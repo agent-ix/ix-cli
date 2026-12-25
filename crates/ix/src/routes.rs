@@ -258,6 +258,7 @@ fn marketplace() -> Command {
             option("output-dir")
                 .required(true)
                 .value_parser(value_parser!(PathBuf)),
+            flag("from-source-list").help("Read the shared plugin and module source list"),
         ]),
     ])
 }

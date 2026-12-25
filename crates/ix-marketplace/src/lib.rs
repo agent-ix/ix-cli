@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod approval;
 mod error;
 pub mod execution;
 mod fetch;
@@ -19,9 +20,12 @@ mod release;
 mod resolve;
 mod search;
 mod source;
+mod source_list;
 mod storage;
 
 pub use ix_module::manifest::{ContributionRef, ModuleId};
+
+pub use approval::ApprovedRelease;
 
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
