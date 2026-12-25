@@ -1,0 +1,68 @@
+---
+id: FR-130
+title: "Persist operator trust and operation grants"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-060"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-064"
+    type: requires
+---
+
+# Persist operator trust and operation grants
+
+## Description
+
+The marketplace shall keep the operator's artifact trust decisions and
+operation grants in one durable authority record per IX state root, separate
+from receipts, catalogs, manifests and project data.
+
+## Behavior
+
+The record is `authority.json` in the module lifecycle state directory. It is
+a versioned document readable and writable only by its owner. One declared
+type serves its reader and writer. It holds no credential value.
+
+| Entry | Exact binding |
+|---|---|
+| Trust decision | Trust authorization ID, installation scope, complete artifact identity and origin. The origin is the configured catalog source or the canonical linked directory. |
+| Operation grant | Grant ID, installation scope, qualified module, receipt ID, activation ID, command path, operation name and version, service audience and the declared secret name, if any. |
+
+A trust decision or grant applies only to a request that equals its binding
+in every field. Trust for one source, publisher, artifact, scope or origin
+conveys nothing to another. A grant's secret is a name that the granted
+module declares. The host qualifies it with the module's storage namespace.
+
+The marketplace shall issue trust authorization and grant IDs from one
+increasing serial stored in the record. A removed ID is never issued again.
+Recording trust for a binding that is already trusted keeps its ID.
+
+A holder of a [receipt lease](./FR-064-authorize-module-use.md) reads the
+record under a shared cross-process lock. A change takes the exclusive lock,
+validates the complete record, writes the replacement durably and then
+releases the lock. The authority lock precedes every other lifecycle lock.
+If the host stops during a change, then a later process sees the complete
+old record or the complete new record.
+
+If the record is absent, then no trust or grant exists. If the record has an
+unsupported version, an unknown field, a duplicate ID, an ID above the stored
+serial, a malformed value or access permissions for another user, then the
+marketplace shall return `state_invalid` and authorize nothing. If the record
+or its lock cannot be read, then the marketplace shall return
+`storage_unavailable`.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-130-AC-1 | Trust recorded in one process authorizes the exact artifact in a new process. A different scope, source, version, platform, digest or origin returns `trust_denied`. | Test |
+| FR-130-AC-2 | Revoke by source, by publisher and by artifact digest. Each removes every matching decision in every scope and preserves the others. Trust recorded again for a revoked binding has an ID that was never issued before, including after a restart. | Test |
+| FR-130-AC-3 | A grant authorizes its exact activation, command path, operation name and operation version, and returns its audience and qualified secret ID. Changing any one of those request fields returns `capability_denied`. | Test |
+| FR-130-AC-4 | An unknown field, an unsupported version, a duplicate ID, an ID above the serial and permissions for another user each return `state_invalid` for trust and grant requests. An absent record denies both. | Test |
+| FR-130-AC-5 | A change blocks while another process holds a lease and completes after its release. An interrupted write leaves the previous complete record in force. | Test |
+
+## Dependencies
+
+- [Receipt lease and revocation](./FR-064-authorize-module-use.md)
+- [Broker grant binding](../../architecture/ADR-001-rust-ix-host.md)
+- [Module installation and rollback implementation](https://linear.app/agent-ix/issue/AGE-2346)

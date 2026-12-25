@@ -1,0 +1,49 @@
+---
+id: FR-133
+title: "Manage module trust and operation grants"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-115"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/modules/FR-130"
+    type: requires
+---
+
+# Manage module trust and operation grants
+
+## Description
+
+The host shall change module trust and operation grants only through an
+operator's approval of the exact change.
+
+## Behavior
+
+| Command | Effect |
+|---|---|
+| `ix install`, `ix link` | The plan marks each artifact that has no current trust decision. Approval records trust for exactly those artifacts in the planned scope before installation starts. |
+| `ix modules authority` | List trust decisions and grants with their bindings. |
+| `ix modules grant` | Grant one operation to one command path of an active module in the selected scope. The request names the operation, its version, the service audience and an optional declared secret. |
+| `ix modules revoke` | Revoke every trust decision that matches one source, publisher or artifact digest, or one grant ID. |
+
+The host shall present each grant or revocation with its complete binding
+and ask for approval. If approval is declined or no terminal is available,
+then the host shall return `approval_required` and change nothing.
+`ix rollback` records no trust.
+
+If a grant names an inactive module, an undeclared command path or an
+undeclared secret, then the host shall refuse it and change nothing. A
+revocation that matches nothing reports zero removals and changes nothing.
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-133-AC-1 | An approved install records trust for each planned artifact in the planned scope. A declined and a noninteractive install record nothing. A second install of the same lock keeps the recorded IDs. | Test |
+| FR-133-AC-2 | An approved grant appears in the listing with its exact binding and authorizes the command's next operation. Revoking its ID denies the following operation and keeps the module's trust. | Test |
+| FR-133-AC-3 | A grant for an inactive module, an undeclared command path or an undeclared secret changes nothing. | Test |
+| FR-133-AC-4 | Noninteractive grant and revocation requests present the change, return `approval_required` and preserve the record. | Test |
+
+## Dependencies
+
+- [Lifecycle approval](./FR-115-module-lifecycle-commands.md)
+- [Module installation and rollback implementation](https://linear.app/agent-ix/issue/AGE-2346)
