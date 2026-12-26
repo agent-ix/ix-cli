@@ -7,17 +7,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::time::Duration;
 
-use ix_cluster::Executor;
+use ix_cluster::{Executor, ReleaseDegraded, ReleaseState, ReleaseUnknown};
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{DeployEvent, LiveSession, check_chart, is_owned, metadata, recorded};
+use super::{DeployEvent, LiveSession, is_owned, metadata, recorded};
 use crate::error::{conflict, unavailable};
 use crate::gate::{Admission, Operation};
 use crate::kube::object_version;
-use crate::revision::{Revision, RevisionState};
+use crate::plan::{UNREADABLE, refusal};
+use crate::revision::{self, Revision, RevisionState};
 use crate::{
     DeployError, DeployErrorCode, Effect, EffectKind, EffectOwner, ObjectKey, ObjectObservation,
     ReleaseKey, RenderMode, RenderScope, WritePrecondition, admit_effects,
@@ -55,6 +56,8 @@ pub struct HaltRow {
     pub key: ReleaseKey,
     /// Observed outcome.
     pub outcome: HaltOutcome,
+    /// State that was observed last.
+    pub state: ReleaseState,
     /// Stable diagnostic code of a failure.
     pub diagnostic: Option<&'static str>,
     /// Sanitized explanation of a failure.
@@ -93,7 +96,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     ///
     /// # Errors
     /// Refuses the whole halt when the Helm client is unsupported.
-    #[implements("FR-161-AC-1", "FR-161-AC-4")]
+    #[implements("FR-161-AC-1", "FR-161-AC-4", "FR-210-AC-3")]
     pub fn halt(
         &mut self,
         releases: &[HaltTarget],
@@ -110,9 +113,15 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 Ok(outcome) => (outcome, None),
                 Err(error) => (HaltOutcome::Failed, Some(error)),
             };
+            let state = match outcome {
+                HaltOutcome::Removed => ReleaseState::Halted {},
+                HaltOutcome::Absent => ReleaseState::Absent {},
+                HaltOutcome::Failed => self.remaining(target),
+            };
             report.releases.push(HaltRow {
                 key: target.key.clone(),
                 outcome,
+                state,
                 diagnostic: error.as_ref().map(|error| error.code().as_str()),
                 message: error.map(|error| error.to_string()),
                 kept,
@@ -141,6 +150,24 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         Ok(report)
     }
 
+    /// The state of a release whose halt failed. A halt selects no intent.
+    #[implements("FR-210-AC-3")]
+    fn remaining(&self, HaltTarget { key, chart }: &HaltTarget) -> ReleaseState {
+        let Ok(revisions) = self.revisions(key) else {
+            return UNREADABLE;
+        };
+        match revision::current(chart, &revisions) {
+            Err(reason) => ReleaseState::Unknown { reason },
+            Ok(None) => ReleaseState::Absent {},
+            Ok(Some(last)) if last.state == RevisionState::Failed => ReleaseState::Degraded {
+                reason: ReleaseDegraded::HelmFailed,
+            },
+            Ok(Some(last)) => recorded(key, last, RenderMode::Uninstall)
+                .and_then(|scope| self.workloads(key, &scope, last))
+                .unwrap_or(UNREADABLE),
+        }
+    }
+
     #[implements("FR-161-AC-3", "FR-161-AC-8")]
     fn uninstall(
         &mut self,
@@ -151,7 +178,9 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         let Some(last) = revisions.last() else {
             return Ok(HaltOutcome::Absent);
         };
-        check_chart(key, chart, last)?;
+        if revision::current(chart, &revisions).err() == Some(ReleaseUnknown::ForeignOwner) {
+            return Err(refusal(key, ReleaseUnknown::ForeignOwner));
+        }
         self.progress.event(DeployEvent::Halting(key.clone()));
         let scope = recorded(key, last, RenderMode::Uninstall)?;
         let hooks = recorded_hooks(key, last)?;

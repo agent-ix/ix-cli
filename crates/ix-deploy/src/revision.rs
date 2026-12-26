@@ -9,6 +9,7 @@ use std::io::Read as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use flate2::read::GzDecoder;
+use ix_cluster::ReleaseUnknown;
 use ix_trace_rs::implements;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -115,13 +116,6 @@ impl Record {
             );
         }
         text
-    }
-
-    /// Digest of this record, used when no intent was recorded for it.
-    pub(crate) fn unlabeled_intent(&self) -> Intent {
-        let mut record = Value::Object(self.0.clone());
-        record.sort_all_objects();
-        Intent::of_record(record.to_string().as_bytes())
     }
 }
 
@@ -250,6 +244,26 @@ pub(crate) fn observed(release: &ReleaseKey, list: &[Value]) -> Result<Vec<Revis
         .ok_or_else(failure)?;
     revisions.sort_by_key(|revision| revision.number);
     Ok(revisions)
+}
+
+/// The last revision of a release, or why no effect may start from it.
+///
+/// `chart` is the name of the chart that the operation expects.
+#[implements("FR-110-AC-2", "FR-110-AC-6", "FR-210-AC-2")]
+pub(crate) fn current<'r>(
+    chart: &str,
+    revisions: &'r [Revision],
+) -> Result<Option<&'r Revision>, ReleaseUnknown> {
+    let Some(last) = revisions.last() else {
+        return Ok(None);
+    };
+    if last.record.chart() != Some(chart) {
+        return Err(ReleaseUnknown::ForeignOwner);
+    }
+    match last.state {
+        RevisionState::Deployed | RevisionState::Failed => Ok(Some(last)),
+        RevisionState::Pending | RevisionState::Past => Err(ReleaseUnknown::OperationPending),
+    }
 }
 
 fn state(status: &str) -> Option<RevisionState> {
