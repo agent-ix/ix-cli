@@ -104,6 +104,12 @@ impl<'a, E: Executor> Client<'a, E> {
         })
     }
 
+    pub(super) fn exec(&self, args: &[&str]) -> Result<ProtectedCommandResult, Failure> {
+        self.command(args, &[], DEADLINE, |executor, request| {
+            executor.execute_protected(request).map_err(Failure::from)
+        })
+    }
+
     fn command<T>(
         &self,
         args: &[&str],

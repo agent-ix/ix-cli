@@ -4,8 +4,8 @@
 //! Versioned identity settings and credential references.
 
 use std::collections::BTreeMap;
-use std::io::{self, BufRead as _};
-use std::net::SocketAddr;
+use std::io::{self, Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
@@ -21,8 +21,6 @@ use process_wrap::std::CommandWrap;
 use process_wrap::std::JobObject;
 #[cfg(unix)]
 use process_wrap::std::ProcessGroup;
-use reqwest::blocking::Client as HttpClient;
-use reqwest::{redirect, retry};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -674,7 +672,7 @@ fn email_test(client: &Client<'_, impl Executor>, to: &str) -> Result<Report, Fa
     let target = email_test_target(client)?;
     let body =
         serde_json::to_vec(&serde_json::json!({"to": to})).map_err(|_| Failure::protocol())?;
-    let forward = PortForward::start(client, &target.pod)?;
+    let mut forward = PortForward::start(client, &target.pod)?;
     let current = email_test_target(client)?;
     if current != target {
         return Err(Failure::new(
@@ -682,7 +680,8 @@ fn email_test(client: &Client<'_, impl Executor>, to: &str) -> Result<Report, Fa
             "The identity deployment changed before the test email was sent.",
         ));
     }
-    post_test_email(forward.address()?, &body)?;
+    post_test_email(client, forward.address()?, &body)?;
+    forward.stop()?;
     let mut report = Report::new("Test email sent.");
     report.field("Recipient", to);
     Ok(report)
@@ -711,6 +710,27 @@ fn email_test_target(client: &Client<'_, impl Executor>) -> Result<EmailTestTarg
         .and_then(serde_json::Value::as_str)
         .filter(|revision| !revision.is_empty())
         .ok_or_else(Failure::protocol)?;
+    let generation = deployment
+        .pointer("/metadata/generation")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|generation| *generation > 0)
+        .ok_or_else(Failure::protocol)?;
+    let observed_generation = deployment
+        .pointer("/status/observedGeneration")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|observed| *observed > 0)
+        .ok_or_else(|| {
+            Failure::new(
+                Code::Unavailable,
+                "The identity deployment has not observed its current generation.",
+            )
+        })?;
+    if observed_generation != generation {
+        return Err(Failure::new(
+            Code::Unavailable,
+            "The identity deployment has not observed its current generation.",
+        ));
+    }
     let container = identity_container(&deployment)
         .map(|(name, _)| name.to_owned())
         .ok_or_else(|| {
@@ -831,9 +851,11 @@ fn ready_pod_for_replica_set(
             .pointer("/spec/containers")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|containers| {
-                containers.iter().any(|candidate| {
+                let mut matches = containers.iter().filter(|candidate| {
                     candidate.get("name").and_then(serde_json::Value::as_str) == Some(container)
-                })
+                        && has_settings_bindings(candidate)
+                });
+                matches.next().is_some() && matches.next().is_none()
             })
         && pod
             .pointer("/status/containerStatuses")
@@ -844,6 +866,24 @@ fn ready_pod_for_replica_set(
                         && status.get("ready").and_then(serde_json::Value::as_bool) == Some(true)
                 })
             })
+}
+
+fn has_settings_bindings(container: &serde_json::Value) -> bool {
+    container
+        .get("envFrom")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|sources| {
+            [
+                ("/configMapRef/name", "identity-config"),
+                ("/secretRef/name", "identity-secrets"),
+            ]
+            .into_iter()
+            .all(|(path, expected)| {
+                sources.iter().any(|source| {
+                    source.pointer(path).and_then(serde_json::Value::as_str) == Some(expected)
+                })
+            })
+        })
 }
 
 struct PortForward {
@@ -870,14 +910,19 @@ impl PortForward {
             format!("pod/{pod}"),
             ":8000".to_owned(),
         ];
-        let (send_ready, ready) = mpsc::sync_channel(1);
-        let mut command = CommandWrap::with_new("kubectl", |command| {
+        let command = CommandWrap::with_new("kubectl", |command| {
             command
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
         });
+        Self::spawn(client, command)
+    }
+
+    fn spawn(client: &Client<'_, impl Executor>, command: CommandWrap) -> Result<Self, Failure> {
+        let mut command = command;
+        let (send_ready, ready) = mpsc::sync_channel(1);
         #[cfg(unix)]
         command.wrap(ProcessGroup::leader());
         #[cfg(windows)]
@@ -895,11 +940,24 @@ impl PortForward {
             )
         })?;
         let reader = std::thread::spawn(move || {
-            let mut line = String::new();
-            let address = stdout
-                .read_line(&mut line)
-                .ok()
-                .and_then(|_| parse_forward_address(&line));
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            let address = loop {
+                line.clear();
+                match stdout.read(&mut byte) {
+                    Ok(0) => break None,
+                    Ok(_) if byte[0] == b'\n' => {
+                        if let Ok(line) = std::str::from_utf8(&line)
+                            && let Some(address) = parse_forward_address(line)
+                        {
+                            break Some(address);
+                        }
+                    }
+                    Ok(_) if line.len() < 4096 => line.push(byte[0]),
+                    Ok(_) => line.clear(),
+                    Err(_) => break None,
+                }
+            };
             let _ = send_ready.send(address);
             let _ = io::copy(&mut stdout, &mut io::sink());
         });
@@ -964,46 +1022,145 @@ impl PortForward {
 
 impl Drop for PortForward {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.stop();
+    }
+}
+
+impl PortForward {
+    fn stop(&mut self) -> Result<(), Failure> {
+        let killed = self.child.kill();
+        let waited = self.child.wait();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+        if killed.is_err() || waited.is_err() {
+            return Err(Failure::new(
+                Code::Failed,
+                "Could not stop the local identity port-forward.",
+            ));
+        }
+        Ok(())
     }
 }
 
 fn parse_forward_address(line: &str) -> Option<SocketAddr> {
-    let (address, port) = line
-        .trim_end()
+    let line = line.trim_end();
+    let start = line.find("Forwarding from ")?;
+    let (address, port) = line[start..]
         .strip_prefix("Forwarding from ")?
         .split_once(" -> ")?;
     if port != "8000" {
         return None;
     }
-    let address = address.parse().ok()?;
+    let address: SocketAddr = address.parse().ok()?;
     (address.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).then_some(address)
 }
 
-fn post_test_email(address: SocketAddr, body: &[u8]) -> Result<(), Failure> {
-    let client = HttpClient::builder()
-        .no_proxy()
-        .redirect(redirect::Policy::none())
-        .retry(retry::never())
-        .timeout(LIMIT)
-        .build()
-        .map_err(|_| {
-            Failure::new(
+fn post_test_email(
+    client: &Client<'_, impl Executor>,
+    address: SocketAddr,
+    body: &[u8],
+) -> Result<(), Failure> {
+    let deadline = Instant::now() + LIMIT;
+    let mut stream = loop {
+        client.executor().check_cancelled().map_err(Failure::from)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Failure::new(
                 Code::Failed,
-                "Could not prepare the identity email request.",
-            )
-        })?;
-    let response = client
-        .post(format!("http://{address}/internal/email/test"))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
-        .send()
+                "Identity could not send the test email.",
+            ));
+        }
+        match TcpStream::connect_timeout(&address, remaining.min(Duration::from_millis(100))) {
+            Ok(stream) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => {
+                return Err(Failure::new(
+                    Code::Failed,
+                    "Identity could not send the test email.",
+                ));
+            }
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_millis(100))))
         .map_err(|_| Failure::new(Code::Failed, "Identity could not send the test email."))?;
-    if !response.status().is_success() {
+    let request = format!(
+        "POST /internal/email/test HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    for chunk in [request.as_bytes(), body] {
+        let mut written = 0;
+        while written < chunk.len() {
+            client.executor().check_cancelled().map_err(Failure::from)?;
+            if Instant::now() >= deadline {
+                return Err(Failure::new(
+                    Code::Failed,
+                    "Identity could not send the test email.",
+                ));
+            }
+            match stream.write(&chunk[written..]) {
+                Ok(0) => {
+                    return Err(Failure::new(
+                        Code::Failed,
+                        "Identity could not send the test email.",
+                    ));
+                }
+                Ok(count) => written += count,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => {
+                    return Err(Failure::new(
+                        Code::Failed,
+                        "Identity could not send the test email.",
+                    ));
+                }
+            }
+        }
+    }
+    let mut status_line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        client.executor().check_cancelled().map_err(Failure::from)?;
+        if Instant::now() >= deadline {
+            return Err(Failure::new(
+                Code::Failed,
+                "Identity could not send the test email.",
+            ));
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                status_line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if status_line.len() > 1024 {
+                    return Err(Failure::new(
+                        Code::Failed,
+                        "Identity could not send the test email.",
+                    ));
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => {
+                return Err(Failure::new(
+                    Code::Failed,
+                    "Identity could not send the test email.",
+                ));
+            }
+        }
+    }
+    let successful = std::str::from_utf8(&status_line)
+        .ok()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .is_some_and(|status| (200..300).contains(&status));
+    if !successful {
         return Err(Failure::new(
             Code::Failed,
             "Identity could not send the test email.",
@@ -1620,14 +1777,18 @@ mod tests {
         let context = host.context(directory.path()).map_err(Failure::from)?;
         let principal = Fake::operator();
         let client = Client::with_principals(&host, &context, &principal);
-        let result = client.require_elevated();
+        let result = run(
+            request(Command::EmailTest("person@example.test".into())),
+            &client,
+            || Err(Failure::protocol()),
+        );
         assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
+        let log = host
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(
-            !host
-                .log
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
+            !log.iter()
                 .any(|line| line.contains("get deployment/identity"))
         );
         Ok(())
@@ -1679,8 +1840,53 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .any(|line| line.contains("list replicasets"))
+                .any(|line| line.contains("get replicasets"))
         );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_requires_observed_generation_and_pod_settings_bindings() -> Result<(), Failure> {
+        use crate::identity::fixture::{Fake, Host};
+
+        let host = Host::new();
+        *host
+            .observed_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(6);
+        let directory = tempfile::tempdir().map_err(|_| Failure::protocol())?;
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let principal = Fake::elevated();
+        let client = Client::with_principals(&host, &context, &principal);
+        let error = email_test_target(&client)
+            .err()
+            .ok_or_else(Failure::protocol)?;
+        assert_eq!(error.code, Code::Unavailable);
+        assert!(
+            !host
+                .log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|line| line.contains("get replicasets"))
+        );
+
+        let host = Host::new();
+        *host
+            .pods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vec![serde_json::json!({
+            "metadata":{"name":"identity-3-current","uid":"identity-current-pod-uid","ownerReferences":[{"kind":"ReplicaSet","uid":"identity-rs-uid"}]},
+            "spec":{"containers":[{"name":"fastapi"}]},
+            "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"fastapi","ready":true}]}
+        })]);
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let client = Client::with_principals(&host, &context, &principal);
+        let error = email_test_target(&client)
+            .err()
+            .ok_or_else(Failure::protocol)?;
+        assert_eq!(error.code, Code::Unavailable);
         Ok(())
     }
 
@@ -1757,6 +1963,8 @@ mod tests {
     #[trace("FR-103-AC-1")]
     fn email_test_http_request_is_one_local_json_post_and_does_not_follow_redirects()
     -> Result<(), Box<dyn std::error::Error>> {
+        use crate::identity::fixture::{Fake, Host};
+
         let redirected = TcpListener::bind(("127.0.0.1", 0))?;
         redirected.set_nonblocking(true)?;
         let (address, server) = request_server(
@@ -1765,7 +1973,12 @@ mod tests {
             "provider diagnostic canary",
         )?;
         let body = br#"{"to":"person@example.test"}"#;
-        let error = post_test_email(address, body)
+        let host = Host::new();
+        let directory = tempfile::tempdir()?;
+        let context = host.context(directory.path())?;
+        let principal = Fake::elevated();
+        let client = Client::with_principals(&host, &context, &principal);
+        let error = post_test_email(&client, address, body)
             .err()
             .ok_or("redirect was accepted")?;
         assert_eq!(error.code, Code::Failed);
@@ -1782,11 +1995,68 @@ mod tests {
     #[test]
     #[trace("FR-103-AC-1")]
     fn email_test_http_request_accepts_success_status() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::identity::fixture::{Fake, Host};
+
         let (address, server) = request_server("204 No Content", None, "")?;
-        post_test_email(address, br#"{"to":"person@example.test"}"#)?;
+        let host = Host::new();
+        let directory = tempfile::tempdir()?;
+        let context = host.context(directory.path())?;
+        let principal = Fake::elevated();
+        let client = Client::with_principals(&host, &context, &principal);
+        post_test_email(&client, address, br#"{"to":"person@example.test"}"#)?;
         let (request_line, body) = server.join().map_err(|_| "server panicked")??;
         assert!(request_line.starts_with("POST /internal/email/test HTTP/1.1"));
         assert_eq!(body, br#"{"to":"person@example.test"}"#);
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_http_cancellation_closes_the_pending_response()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::identity::fixture::{Fake, Host};
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+        use std::sync::atomic::Ordering;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let host = Host::new();
+        let cancelled = host.cancelled.clone();
+        let server = std::thread::spawn(move || -> io::Result<bool> {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+            let mut length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line)?;
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or_default();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            cancelled.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")?;
+            let mut byte = [0];
+            Ok(matches!(stream.read(&mut byte), Ok(0)))
+        });
+        let directory = tempfile::tempdir()?;
+        let context = host.context(directory.path())?;
+        let principal = Fake::elevated();
+        let client = Client::with_principals(&host, &context, &principal);
+        let error = post_test_email(&client, address, br#"{"to":"person@example.test"}"#)
+            .err()
+            .ok_or("cancellation was ignored")?;
+        assert_eq!(error.code, Code::Interrupted);
+        assert!(server.join().map_err(|_| "server panicked")??);
         Ok(())
     }
 

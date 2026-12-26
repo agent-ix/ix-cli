@@ -7,7 +7,10 @@ use std::ffi::OsStr;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use ix_cluster::{
@@ -146,12 +149,14 @@ const KUBECONFIG: &[u8] = br#"{
 pub(super) struct Host {
     pub(super) log: Mutex<Vec<String>>,
     pub(super) deployment_containers: Mutex<Option<Vec<serde_json::Value>>>,
+    pub(super) observed_generation: Mutex<Option<i64>>,
     pub(super) pods: Mutex<Option<Vec<serde_json::Value>>>,
     pub(super) denied_permission: Mutex<Option<String>>,
     /// The `get namespaces` reply, or `None` when the list is denied.
     pub(super) namespaces: Option<Vec<&'static str>>,
     start: Instant,
     pub(super) elapsed: Arc<Mutex<Duration>>,
+    pub(super) cancelled: Arc<AtomicBool>,
 }
 
 impl Host {
@@ -159,11 +164,13 @@ impl Host {
         Self {
             log: Mutex::default(),
             deployment_containers: Mutex::default(),
+            observed_generation: Mutex::default(),
             pods: Mutex::default(),
             denied_permission: Mutex::default(),
             namespaces: Some(vec!["auth", "platform", "system", "unrelated"]),
             start: Instant::now(),
             elapsed: Arc::default(),
+            cancelled: Arc::default(),
         }
     }
 
@@ -237,10 +244,16 @@ impl Executor for Host {
                             ]}),
                         ]
                     });
+                let observed = self
+                    .observed_generation
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap_or(7);
                 reply(
                     serde_json::json!({
-                        "metadata":{"name":"identity","namespace":"auth","uid":"identity-deployment-uid","annotations":{"deployment.kubernetes.io/revision":"3"}},
-                        "spec":{"template":{"spec":{"containers":containers}}}
+                        "metadata":{"name":"identity","namespace":"auth","uid":"identity-deployment-uid","generation":7,"annotations":{"deployment.kubernetes.io/revision":"3"}},
+                        "spec":{"template":{"spec":{"containers":containers}}},
+                        "status":{"observedGeneration":observed}
                     })
                     .to_string()
                     .into_bytes(),
@@ -275,7 +288,7 @@ impl Executor for Host {
                     .unwrap_or_else(|| {
                         vec![serde_json::json!({
                             "metadata":{"name":"identity-3-current","uid":"identity-current-pod-uid","ownerReferences":[{"kind":"ReplicaSet","uid":"identity-rs-uid"}]},
-                            "spec":{"containers":[{"name":"fastapi"}]},
+                            "spec":{"containers":[{"name":"fastapi","envFrom":[{"configMapRef":{"name":"identity-config"}},{"secretRef":{"name":"identity-secrets"}}]}]},
                             "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"fastapi","ready":true}]}
                         })]
                     });
@@ -320,7 +333,11 @@ impl Executor for Host {
     }
 
     fn check_cancelled(&self) -> Result<(), Error> {
-        Ok(())
+        if self.cancelled.load(Ordering::SeqCst) {
+            Err(Error::new(ErrorCode::Interrupted, "Fixture cancelled."))
+        } else {
+            Ok(())
+        }
     }
 
     fn now(&self) -> Instant {

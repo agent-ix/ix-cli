@@ -32,7 +32,6 @@ ix-tunnel = { path = "../ix-tunnel" }
 ix-ui = { path = "../ix-ui" }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 process-wrap = { version = "10.0.1", default-features = false, features = ["std", "process-group", "job-object", "kill-on-drop"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
 semver = "1.0.28"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.151"
