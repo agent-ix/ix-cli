@@ -905,6 +905,42 @@ fn a_list_groups_filters_and_warns_when_nothing_matches() -> Test {
 }
 
 #[test]
+#[trace("FR-162-AC-10")]
+fn the_json_catalog_reports_selected_deployables_without_reading_the_cluster() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(
+        &mut fixture,
+        &["service/zebra@2.0.0#apps", "app/suite@3.0.0#apps"],
+    )?;
+    let read = |options: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let args = fixture.parse(&[&["local", "catalog", "--json"], options].concat())?;
+        let (exit, stdout, stderr) =
+            Streams::capture(|output| catalog::list(&fixture, &args, output));
+        assert_eq!(exit?, ExitCode::SUCCESS);
+        assert!(stderr.is_empty(), "{stderr}");
+        Ok(serde_json::from_str(&stdout)?)
+    };
+
+    assert_eq!(
+        read(&["--role", "app"])?,
+        json!({"deployables": [
+            {"name": "suite", "version": "3.0.0", "role": "app", "tags": ["core"]}
+        ]}),
+    );
+    assert_eq!(read(&["--tag", "absent"])?, json!({"deployables": []}));
+    assert_eq!(fixture.registry.reads(), 1);
+    assert_eq!(
+        read(&["--role", "service", "--refresh"])?,
+        json!({"deployables": [
+            {"name": "zebra", "version": "2.0.0", "role": "service", "tags": ["core"]}
+        ]}),
+    );
+    assert_eq!(fixture.registry.reads(), 2);
+    assert_eq!(fixture.reached.load(Ordering::Relaxed), 3);
+    Ok(())
+}
+
+#[test]
 #[trace("FR-162-AC-5", "FR-054-AC-4")]
 fn a_refresh_shows_changed_versions_and_keeps_the_former_catalog_on_failure() -> Test {
     let mut fixture = Fixture::new()?;
@@ -933,6 +969,44 @@ fn a_refresh_shows_changed_versions_and_keeps_the_former_catalog_on_failure() ->
     assert!(refreshed(&fixture).is_err());
     let kept = catalog.load(&fixture.registry, DiscoveryMode::Offline)?;
     assert_eq!(kept.charts.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-162-AC-11")]
+fn json_refresh_counts_all_deployables_and_reports_version_changes() -> Test {
+    let mut fixture = Fixture::new()?;
+    let args = fixture.parse(&["local", "refresh", "--json"])?;
+    let refresh = |fixture: &Fixture| -> Result<Value, Box<dyn Error>> {
+        let (exit, stdout, stderr) = Streams::capture(|output| {
+            output.renderer = ix_ui::Renderer::new(
+                ix_ui::Capabilities::new(50, true, false, false),
+                ix_ui::Theme::Dark,
+                None,
+            );
+            catalog::refresh(fixture, &args, output)
+        });
+        assert_eq!(exit?, ExitCode::SUCCESS);
+        assert!(stderr.is_empty(), "{stderr}");
+        Ok(serde_json::from_str(&stdout)?)
+    };
+    cataloged(
+        &mut fixture,
+        &["service/alpha@1.0.0#apps", "app/suite@3.0.0#apps"],
+    )?;
+    assert_eq!(refresh(&fixture)?["count"], 2);
+    cataloged(
+        &mut fixture,
+        &["service/alpha@1.1.0#apps", "app/suite@3.0.0#apps"],
+    )?;
+    let changed = refresh(&fixture)?;
+    assert_eq!(changed["count"], 2);
+    let message = changed["message"]
+        .as_str()
+        .ok_or("refresh report lacks a message")?;
+    assert!(!message.contains('\x1b'));
+    place(message, "service:alpha  — 1.0.0 -> 1.1.0")?;
+    place(message, "Refreshed: 1 chart(s) updated.")?;
     Ok(())
 }
 

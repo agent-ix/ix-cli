@@ -151,7 +151,7 @@ impl Providers for BaseDistribution<'_> {
             ["local", "list"] if args.get_flag("json") => {
                 cluster::run(ClusterRoute::Status, args, output)
             }
-            ["local", "list"] => crate::deployment::list(&Process, args, output),
+            ["local", "catalog" | "list"] => crate::deployment::list(&Process, args, output),
             ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
             ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
             ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
@@ -248,7 +248,10 @@ impl Selection<'_> {
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
             ["install" | "link" | "uninstall" | "rollback" | "modules"]
             | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
-            ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
+            [
+                "local",
+                "init" | "up" | "halt" | "list" | "catalog" | "refresh",
+            ] => Observed::LocalDeployment,
             ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
             ["local", "ephemeral", _] => Observed::LocalEphemeral,
             ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
@@ -266,7 +269,7 @@ impl Selection<'_> {
                         || matches!(
                             *invocation.route.0,
                             ["module", "validate" | "package"]
-                                | ["local", "up" | "status" | "list"]
+                                | ["local", "up" | "status" | "list" | "catalog" | "refresh"]
                                 | ["local", "cluster", "status"]
                         ))
                         && invocation.args.get_flag("json")
@@ -286,7 +289,10 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
         ) => true,
         Some("local") => match route_token(&mut args) {
             Some("cluster") => matches!(route_token(&mut args), Some("status")),
-            route => matches!(route, Some("up" | "status" | "list")),
+            route => matches!(
+                route,
+                Some("up" | "status" | "list" | "catalog" | "refresh")
+            ),
         },
         Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
@@ -660,13 +666,14 @@ mod tests {
         }
     }
 
-    #[trace("FR-048-AC-7", "FR-209-AC-5")]
+    #[trace("FR-048-AC-7", "FR-209-AC-5", "FR-162-AC-10")]
     #[test]
     fn every_status_route_keeps_its_machine_form_after_a_parse_error() {
         for (line, machine) in [
             ("ix local status --json --unknown", true),
             ("ix local cluster status --json --unknown", true),
             ("ix local list --json --unknown", true),
+            ("ix local catalog --json --unknown", true),
             ("ix local cluster stop --json", false),
             ("ix local cluster status --unknown", false),
         ] {
