@@ -97,6 +97,17 @@ impl CanonicalAdmission {
         identity: &ArtifactIdentity,
         artifact: &Path,
     ) -> Result<AdmittedModule> {
+        self.module_from(reserved_roots, identity, artifact, identity.origin())
+    }
+
+    #[implements("FR-200-AC-8", "FR-202-AC-4", "FR-202-AC-5")]
+    pub(super) fn module_from(
+        &self,
+        reserved_roots: &BTreeSet<String>,
+        identity: &ArtifactIdentity,
+        artifact: &Path,
+        origin: ModuleOrigin,
+    ) -> Result<AdmittedModule> {
         let admitted = manifest::admit_artifact(&manifest::AdmissionContext {
             host_version: &self.host_version,
             platform: self.platform.as_str(),
@@ -117,7 +128,7 @@ impl CanonicalAdmission {
             return Err(rejected(LifecycleCause::VersionMismatch));
         }
         for command in &admitted.manifest().commands {
-            if identity.origin() == ModuleOrigin::Community
+            if origin == ModuleOrigin::Community
                 && self
                     .reserved_routes
                     .keys()
@@ -206,7 +217,7 @@ impl Admission for CanonicalAdmission {
         identity: &ArtifactIdentity,
         sealed: &Path,
     ) -> Result<Admitted<ModuleManifest>> {
-        let admitted = self.module(context.reserved_roots, identity, sealed)?;
+        let admitted = self.module_from(context.reserved_roots, identity, sealed, context.party)?;
         let manifest = admitted.manifest().clone();
         let contributions = contributions(&manifest)?;
         DeploymentDefinition::read(sealed, &manifest)?;

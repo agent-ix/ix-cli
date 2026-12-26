@@ -367,7 +367,7 @@ fn native_local_index_is_bounded_and_available_offline_only_from_cache() {
     assert_eq!(offline.rows[0].source, id("local"));
     assert_eq!(offline.rows[0].publisher, publisher("alpha"));
     assert_eq!(offline.rows[0].contributions, [ContributionKind::Server]);
-    assert_eq!(offline.rows[0].origin, MetadataOrigin::Cached);
+    assert_eq!(offline.rows.first().unwrap().origin, MetadataOrigin::Cached);
     assert_eq!(offline.rows[0].age_seconds, 30);
 }
 
@@ -878,7 +878,7 @@ fn optional_index_members_round_trip_and_bind_to_the_kind_of_source() {
     assert_eq!(code(outside.permitted_by(&official("alpha"))), Ok(()));
     assert_eq!(code(outside.permitted_by(&registered("alpha"))), invalid);
     assert_eq!(code(outside.permitted_by(&secret("alpha"))), invalid);
-    assert_eq!(code(private.permitted_by(&secret("agent-ix"))), Ok(()));
+    assert_eq!(code(private.permitted_by(&secret("agent-ix"))), invalid);
     assert_eq!(code(private.permitted_by(&official("agent-ix"))), invalid);
     assert_eq!(code(private.permitted_by(&registered("agent-ix"))), invalid);
     assert_eq!(
@@ -1127,4 +1127,88 @@ fn only_the_distribution_supplies_a_first_party_module() {
         }
     }
     assert_eq!(sources.list().unwrap(), []);
+}
+
+#[test]
+#[trace("FR-200-AC-4", "FR-200-AC-5", "FR-200-AC-7", "FR-201-AC-3")]
+fn only_registered_distribution_sources_can_assign_an_unreserved_root() {
+    let state = tempdir().unwrap();
+    let approved = endpoint("https://tools.example.test/catalog.json");
+    let at = |url| {
+        CatalogSource::new(
+            id("example"),
+            publisher("agent-ix"),
+            SourceLocation::Private {
+                endpoint: url,
+                credential: None,
+            },
+        )
+    };
+    let source = at(approved.clone());
+    let cache = CatalogCache::new(state.path()).with_assignment_policy(
+        vec![approved.clone()],
+        ["install", "login", "board"].map(str::to_owned).into(),
+    );
+    let index = |root: &str| {
+        json!({
+            "schema_version": 1, "publisher": "agent-ix",
+            "entries": [{"name": "meter", "version": "1.0.0", "contributions": ["command"]}],
+            "assignments": [{"root": root, "module": "agent-ix/meter", "environment": ["METER_*", "READER_ID"]}],
+        })
+    };
+    let browse = |binding: &CatalogSource, root: &str, mode| {
+        let market = Marketplace::try_new(
+            [binding.clone()],
+            cache.clone(),
+            FixedFetcher(index(root).to_string().into_bytes()),
+        )
+        .unwrap();
+        search(&market, None, None, mode, 10)
+    };
+    let untrusted = at(endpoint("https://other.example.test/catalog.json"));
+    for (registration, name) in [
+        (&CatalogSource::official().unwrap(), "meter"),
+        (&untrusted, "meter"),
+        (&source, "install"),
+        (&source, "login"),
+        (&source, "board"),
+    ] {
+        let refused = browse(registration, name, SearchMode::Refresh);
+        assert_eq!(
+            refused.failures.first().unwrap().error.code(),
+            CatalogErrorCode::IndexInvalid
+        );
+    }
+    let registered = std::slice::from_ref(&source);
+    assert!(cache.assignments(registered).unwrap().is_empty());
+    assert!(
+        browse(&source, "meter", SearchMode::Refresh)
+            .failures
+            .is_empty()
+    );
+    let offline = browse(&source, "different", SearchMode::Offline);
+    assert_eq!(offline.rows.len(), 1);
+    assert_eq!(offline.rows.first().unwrap().origin, MetadataOrigin::Cached);
+    assert_eq!(
+        offline.rows.first().unwrap().party,
+        ModuleOrigin::FirstParty
+    );
+    let declarations = cache.assignments(registered).unwrap();
+    assert_eq!(declarations.len(), 1);
+    let (owner, assignment) = declarations.first().unwrap();
+    assert_eq!(owner, source.id());
+    assert_eq!(assignment.root.as_str(), "meter");
+    assert_eq!(assignment.environment.first().unwrap().as_str(), "METER_*");
+    assert!(cache.assignments(&[untrusted]).unwrap().is_empty());
+    assert!(cache.assignments(&[]).unwrap().is_empty());
+    for bad in ["*", "A*B", "AB*"] {
+        let mut malformed = index("meter");
+        malformed["assignments"][0]["environment"] = json!([bad]);
+        assert_eq!(
+            CatalogIndex::decode(malformed.to_string().as_bytes())
+                .unwrap_err()
+                .code(),
+            CatalogErrorCode::IndexInvalid
+        );
+    }
 }

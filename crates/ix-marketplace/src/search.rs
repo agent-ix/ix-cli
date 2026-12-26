@@ -290,7 +290,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 }
                 rows.push(CatalogRow {
                     source: source.id().clone(),
-                    party: source.module_origin(publisher.as_str(), &[]),
+                    party: self.cache.origin(source, publisher.as_str()),
                     review: entry.review().cloned(),
                     publisher: publisher.clone(),
                     name: entry.name().clone(),
@@ -568,7 +568,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
     fn fetch_snapshot(&self, source: &CatalogSource, now: u64) -> Result<Snapshot, CatalogError> {
         let bytes = self.fetcher.fetch(source)?;
         let index = CatalogIndex::decode(&bytes)?;
-        index.permitted_by(source)?;
+        self.cache.validate_source(source, &index)?;
         Ok(Snapshot::new(source, now, index))
     }
 }

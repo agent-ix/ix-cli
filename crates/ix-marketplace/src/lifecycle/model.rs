@@ -344,6 +344,19 @@ pub enum ArtifactAccess {
 
 /// A source adapter providing inert exact package bytes and validated release metadata.
 pub trait ArtifactProvider {
+    /// Classifies the exact source presented for approval.
+    fn module_origin(&self, request: ArtifactRequest<'_>) -> crate::ModuleOrigin {
+        request.identity.origin()
+    }
+
+    /// Command assignments from validated registrations at approval time.
+    ///
+    /// # Errors
+    /// Refuses inconsistent index snapshots.
+    fn assignments(&self) -> Result<Vec<(crate::CatalogSourceId, crate::RootAssignment)>> {
+        Ok(Vec::new())
+    }
+
     /// Review bound to the exact selected catalog artifact, if any.
     #[must_use]
     fn review(&self, _request: ArtifactRequest<'_>) -> Option<crate::ReviewRecord> {
@@ -402,6 +415,8 @@ pub trait AuthorityRead {
 
 /// Static host-owned inputs to canonical admission.
 pub struct AdmissionContext<'a> {
+    /// Classification fixed during the original installation.
+    pub party: crate::ModuleOrigin,
     /// Candidate installation scope.
     pub scope: &'a InstallScope,
     /// Reserved host command roots.
@@ -461,6 +476,9 @@ pub struct ModuleListing {
     pub artifact: ArtifactIdentity,
     /// Exact retained receipt.
     pub receipt: ReceiptId,
+    /// Environment grants pinned to each root in this receipt.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<crate::RootAssignment>,
     /// The selecting activation, when active.
     pub activation: Option<ActivationId>,
     /// Current reason a selected activation cannot be used.
@@ -548,7 +566,10 @@ impl LifecycleControl for Uninterrupted {}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
+    pub(super) party: crate::ModuleOrigin,
     pub(super) review: Option<crate::ReviewRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) assignments: Vec<crate::RootAssignment>,
     pub(super) registration: Option<[u8; 32]>,
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,

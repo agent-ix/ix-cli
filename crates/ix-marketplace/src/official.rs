@@ -4,7 +4,7 @@
 //! The distribution-supplied official catalog registration (FR-186).
 
 use ix_trace_rs::implements;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ArtifactIdentity, CatalogError, CatalogSource, CatalogSourceId, HttpsEndpoint, PublisherId,
@@ -22,7 +22,7 @@ pub const OFFICIAL_INDEX_URL: &str =
     "https://raw.githubusercontent.com/agent-ix/agent-plugins/HEAD/ix-index.json";
 
 /// Who vouches for a module (FR-202).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModuleOrigin {
     /// An Agent IX module from a source that the distribution supplies.

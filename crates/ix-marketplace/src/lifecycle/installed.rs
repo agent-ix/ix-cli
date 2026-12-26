@@ -54,6 +54,7 @@ impl ModuleHost {
 /// Command roots of every active receipt in the selected scopes.
 #[derive(Default)]
 pub struct InstalledModules {
+    assignments: Vec<crate::RootAssignment>,
     modules: Vec<InstalledModule>,
     ineligible: Vec<(String, BrokerFailure)>,
     unavailable: Option<BrokerFailure>,
@@ -90,6 +91,16 @@ impl InstalledModules {
         installed
     }
 
+    /// Include offline hints for validated assignments without changing active bindings.
+    #[must_use]
+    pub fn with_assignments(
+        mut self,
+        assignments: Vec<(crate::CatalogSourceId, crate::RootAssignment)>,
+    ) -> Self {
+        self.assignments = assignments.into_iter().map(|(_, item)| item).collect();
+        self
+    }
+
     /// Records that no module can be selected.
     #[must_use]
     pub fn unavailable(reason: BrokerFailure) -> Self {
@@ -106,7 +117,12 @@ impl InstalledModules {
             .filter(|key| key.kind == ContributionKind::Command);
         let admitted = module.content.and_then(|content| {
             host.admission
-                .module(&host.reserved_roots, &module.artifact, &content)
+                .module_from(
+                    &host.reserved_roots,
+                    &module.artifact,
+                    &content,
+                    module.party,
+                )
                 .map_err(|error| error.code())
         });
         match admitted {
@@ -114,9 +130,18 @@ impl InstalledModules {
                 let manifest = Rc::new(admitted.manifest().clone());
                 let routes = roots
                     .map(|key| InstalledRoute {
+                        environment: module
+                            .assignments
+                            .iter()
+                            .find(|a| {
+                                a.module == module.artifact.module
+                                    && a.root.as_str() == key.name.as_str()
+                            })
+                            .map(|a| a.environment.clone())
+                            .unwrap_or_default(),
                         host: Rc::clone(host),
                         manifest: Rc::clone(&manifest),
-                        origin: module.artifact.origin(),
+                        origin: module.party,
                         binding: ContributionBinding {
                             scope: scope.clone(),
                             module: module.artifact.module.clone(),
@@ -157,6 +182,9 @@ impl InstalledModules {
         &'a self,
         registry: &mut ModuleRegistry<'a>,
     ) -> std::result::Result<(), ExecutionError> {
+        for assignment in &self.assignments {
+            registry.assign(assignment);
+        }
         for module in &self.modules {
             for route in &module.routes {
                 registry.register(
@@ -180,6 +208,7 @@ impl InstalledModules {
 }
 
 struct InstalledRoute {
+    environment: Vec<crate::VariablePattern>,
     host: Rc<ModuleHost>,
     manifest: Rc<ModuleManifest>,
     origin: ModuleOrigin,
@@ -194,6 +223,11 @@ impl RouteAuthority for InstalledRoute {
             .ok()?
             .withdrawal(&self.binding)
             .ok()?
+    }
+
+    #[implements("FR-201-AC-3", "FR-200-AC-7")]
+    fn assigned_environment(&self) -> &[crate::VariablePattern] {
+        &self.environment
     }
 
     fn origin(&self) -> ModuleOrigin {

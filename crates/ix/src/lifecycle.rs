@@ -186,7 +186,7 @@ fn change(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
-    let sources = if matches!(path, ["install"]) {
+    let sources = if matches!(path, ["install" | "link"]) {
         configured_sources(roots.user())?
     } else {
         Vec::new()
@@ -304,7 +304,11 @@ fn install_provenance(plan: &InstallPlan) -> Vec<serde_json::Value> {
 }
 
 const fn artifact_access(offline: bool) -> ArtifactAccess {
-    if offline { ArtifactAccess::Offline } else { ArtifactAccess::Online }
+    if offline {
+        ArtifactAccess::Offline
+    } else {
+        ArtifactAccess::Online
+    }
 }
 
 fn receipt_ids(args: &ArgMatches) -> Result<Vec<ReceiptId>, HostError> {
@@ -405,7 +409,7 @@ pub(crate) fn confirm_install(
                 ArtifactOrigin::Catalog => format!("catalog {}", request.identity.source),
                 ArtifactOrigin::Link { directory } => directory.display().to_string(),
             };
-            let party = request.identity.origin();
+            let party = plan.party(request.identity);
             let attribution = party.attribution(plan.review(&request.identity.module));
             if party == ix_marketplace::ModuleOrigin::Community
                 && request.identity.module.publisher() == ix_marketplace::OFFICIAL_PUBLISHER
@@ -424,6 +428,7 @@ pub(crate) fn confirm_install(
                 request.identity.platform.as_str(),
                 request.identity.digest.as_str(),
             );
+            describe_grants(&mut report, plan, &request.identity.module);
         }
     }
     let search_path = std::env::var_os("PATH").unwrap_or_default();
@@ -434,7 +439,9 @@ pub(crate) fn confirm_install(
             found.display()
         );
     }
-    let approved = if preapproved.is_some_and(|release| release.covers(plan.lock())) {
+    let approved = if plan.assignments().is_empty()
+        && preapproved.is_some_and(|release| release.covers(plan.lock()))
+    {
         output
             .terminal
             .diagnostic(Record::warning("module_install_preapproved", &report))
@@ -453,6 +460,28 @@ pub(crate) fn confirm_install(
         store.trust(&untrusted)?;
     }
     Ok(approval)
+}
+
+#[implements("FR-200-AC-7", "FR-201-AC-3")]
+fn describe_grants(report: &mut String, plan: &InstallPlan, module: &ix_marketplace::ModuleId) {
+    for assignment in plan
+        .assignments()
+        .iter()
+        .filter(|item| &item.module == module)
+    {
+        let names: Vec<_> = assignment
+            .environment
+            .iter()
+            .map(ix_marketplace::VariablePattern::as_str)
+            .collect();
+        let _ = write!(
+            *report,
+            " {} at {} receives additional variables: {}.",
+            assignment.module,
+            assignment.root,
+            names.join(", ")
+        );
+    }
 }
 
 /// The release approved in advance for unattended machines.

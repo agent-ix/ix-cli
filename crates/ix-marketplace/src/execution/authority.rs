@@ -25,6 +25,11 @@ pub trait RouteAuthority {
         None
     }
 
+    /// Variables explicitly approved for this command root.
+    fn assigned_environment(&self) -> &[crate::VariablePattern] {
+        &[]
+    }
+
     /// Who vouches for the registered module.
     fn origin(&self) -> ModuleOrigin;
 
