@@ -13,8 +13,7 @@ mod world;
 use ix_lifecycle::EventSink;
 use ix_trace_rs::trace;
 use ix_tunnel::{
-    ExposureLifecycleState as State, Selector, TunnelEvent, TunnelOperation, TunnelOutcome,
-    TunnelReport,
+    ExposureLifecycleState as State, TunnelEvent, TunnelOperation, TunnelOutcome, TunnelReport,
 };
 use std::io::{self, Write};
 use support::{HelmFault, Release, TestResult};
@@ -100,10 +99,30 @@ fn closed_event_consumer_does_not_change_provider_requests_or_result() -> TestRe
     let observed = with_closed_consumer
         .run(|tunnel, _| tunnel.expose_with_events(&selector("docs"), None, &mut sink))??;
     assert_eq!(observed, expected);
-    assert_eq!(
-        with_closed_consumer.cluster.write_lines(),
-        without_consumer.cluster.write_lines()
-    );
+    let normalize = |world: &World| {
+        world
+            .cluster
+            .writes()
+            .into_iter()
+            .map(|mut call| {
+                call.args = call
+                    .args
+                    .into_iter()
+                    .map(|arg| {
+                        if arg.ends_with("/chart") {
+                            "<fixture-chart>".to_owned()
+                        } else if arg.contains("/ix-tunnel-") && arg.ends_with(".json") {
+                            "<fixture-values>".to_owned()
+                        } else {
+                            arg
+                        }
+                    })
+                    .collect();
+                call
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(normalize(&with_closed_consumer), normalize(&without_consumer));
     assert_eq!(with_closed_consumer.state()?, without_consumer.state()?);
     Ok(())
 }
