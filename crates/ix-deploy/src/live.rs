@@ -858,6 +858,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
                 limit: options.rollout,
                 events,
                 reported: Mutex::default(),
+                restart_eligible: Mutex::default(),
             };
             reconcile_workloads(&watcher, scope, image.is_some(), options.watchers)
         });

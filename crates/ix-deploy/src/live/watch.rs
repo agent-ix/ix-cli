@@ -39,6 +39,8 @@ pub(super) struct Watcher<'a, E> {
     pub(super) events: &'a Sender<DeployEvent>,
     /// Last reported state of each workload.
     pub(super) reported: Mutex<BTreeMap<ObjectKey, ReleaseState>>,
+    /// UID of each exact owned workload observation that needs a restart.
+    pub(super) restart_eligible: Mutex<BTreeMap<ObjectKey, String>>,
 }
 
 impl<E: Executor> Watcher<'_, E> {
@@ -106,18 +108,30 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
                     "A rendered workload is no longer owned by its release.",
                 ));
             }
-            let uid = object_version(&live)
-                .ok_or_else(|| unavailable("A workload has no version."))?
-                .uid()
-                .to_owned();
             let restart = self.evidence(&live);
             if restart != RestartEvidence::Complete {
+                let mut eligible = self
+                    .restart_eligible
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if restart == RestartEvidence::Missing {
+                    let uid = object_version(&live)
+                        .ok_or_else(|| unavailable("A workload has no version."))?
+                        .uid()
+                        .to_owned();
+                    eligible.insert(workload.clone(), uid);
+                } else {
+                    eligible.remove(workload);
+                }
                 return Ok(WorkloadObservation {
                     restart,
                     readiness: Readiness::Pending,
-                    object_uid: Some(uid),
                 });
             }
+            self.restart_eligible
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(workload);
             let rollout = rollout::observe(self.kube, workload, &live)?;
             if reported != Some(rollout) {
                 self.report(workload, rollout);
@@ -129,23 +143,23 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
                 _ => Readiness::Pending,
             };
             if rollout.detail.is_final() || self.executor.now() >= deadline {
-                return Ok(WorkloadObservation {
-                    restart,
-                    readiness,
-                    object_uid: Some(uid),
-                });
+                return Ok(WorkloadObservation { restart, readiness });
             }
             self.executor.pause(INTERVAL);
         }
     }
 
     #[implements("FR-110-AC-3", "FR-110-AC-5")]
-    fn restart(&self, workload: &ObjectKey, observed_uid: Option<&str>) -> Result<(), DeployError> {
+    fn restart(&self, workload: &ObjectKey) -> Result<(), DeployError> {
         let image = self
             .image
             .ok_or_else(|| conflict("No loaded image requires a restart."))?;
-        let observed_uid = observed_uid
-            .filter(|uid| !uid.is_empty())
+        let observed_uid = self
+            .restart_eligible
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(workload)
+            .cloned()
             .ok_or_else(|| conflict("A workload identity was not observed before its restart."))?;
         let patch = json!({"spec": {"template": {"metadata": {"annotations": {
             RESTART: rollout::restart_value(self.revision, image),
