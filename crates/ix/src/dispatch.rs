@@ -159,16 +159,18 @@ impl Providers for BaseDistribution<'_> {
             ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),
             ["local", "halt"] => crate::deployment::halt(&Process, args, output),
+            ["local", "release", "remove"] => crate::deployment::remove(&Process, args, output),
             ["local", "list"] if args.get_flag("json") => {
                 cluster::run(ClusterRoute::Status, args, output)
             }
-            ["local", "list"] => crate::deployment::list(&Process, args, output),
+            ["local", "catalog" | "list"] => crate::deployment::list(&Process, args, output),
             ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
             ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
             ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
             ["local", "status"] | ["local", "cluster", "status"] => {
                 cluster::run(ClusterRoute::Status, args, output)
             }
+            ["local", "cluster", "create"] => cluster::run(ClusterRoute::Create, args, output),
             ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
             ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
             ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
@@ -279,7 +281,11 @@ impl<'a> Selection<'a> {
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
             ["install" | "link" | "uninstall" | "rollback" | "modules"]
             | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
-            ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
+            ["local", "release", "remove"]
+            | [
+                "local",
+                "init" | "up" | "halt" | "list" | "catalog" | "refresh",
+            ] => Observed::LocalDeployment,
             ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
             ["local", "ephemeral", _] => Observed::LocalEphemeral,
             ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
@@ -297,8 +303,9 @@ impl<'a> Selection<'a> {
                         || matches!(
                             *invocation.route.0,
                             ["module", "validate" | "package"]
-                                | ["local", "up" | "status" | "list"]
-                                | ["local", "cluster", "status"]
+                                | ["local", "up" | "status" | "list" | "catalog" | "refresh"]
+                                | ["local", "cluster", "status" | "create"]
+                                | ["local", "release", "remove"]
                         ))
                         && invocation.args.get_flag("json")
             }
@@ -316,8 +323,12 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
             | "uninstall",
         ) => true,
         Some("local") => match route_token(&mut args) {
-            Some("cluster") => matches!(route_token(&mut args), Some("status")),
-            route => matches!(route, Some("up" | "status" | "list")),
+            Some("cluster") => matches!(route_token(&mut args), Some("status" | "create")),
+            Some("release") => matches!(route_token(&mut args), Some("remove")),
+            route => matches!(
+                route,
+                Some("up" | "status" | "list" | "catalog" | "refresh")
+            ),
         },
         Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
@@ -691,13 +702,14 @@ mod tests {
         }
     }
 
-    #[trace("FR-048-AC-7", "FR-209-AC-5")]
+    #[trace("FR-048-AC-7", "FR-209-AC-5", "FR-162-AC-10")]
     #[test]
     fn every_status_route_keeps_its_machine_form_after_a_parse_error() {
         for (line, machine) in [
             ("ix local status --json --unknown", true),
             ("ix local cluster status --json --unknown", true),
             ("ix local list --json --unknown", true),
+            ("ix local catalog --json --unknown", true),
             ("ix local cluster stop --json", false),
             ("ix local cluster status --unknown", false),
         ] {

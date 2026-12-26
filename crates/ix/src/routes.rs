@@ -314,7 +314,12 @@ fn local() -> Command {
     group("local", "Manage the local cluster and services").subcommands([
         leaf("admin-reset", "Reset the local administrator password").arg(option("user")),
         auth(),
+        leaf("catalog", "List deployable services in the catalog")
+            .args(catalog_options())
+            .arg(flag("json").help("Write the deployable service catalog as JSON")),
         group("cluster", "Manage an existing local cluster").subcommands([
+            leaf("create", "Create a kind cluster and wait for its API")
+                .args([option("name"), flag("json")]),
             leaf("down", "Delete the local cluster").arg(flag("yes").short('y')),
             leaf("refresh-cert", "Refresh local cluster certificates").arg(flag("if-needed")),
             leaf("start", "Start the local cluster"),
@@ -340,16 +345,24 @@ fn local() -> Command {
             option("http-port").help("Host port of HTTP on a new cluster, or auto"),
             option("https-port").help("Host port of HTTPS on a new cluster, or auto"),
         ]),
-        leaf("list", "List deployable services").args([
-            flag("refresh"),
-            choice("role", ["app", "service"]),
-            option("category"),
-            option("tag"),
-            flag("json")
-                .help("Write what runs in the cluster as JSON")
-                .conflicts_with_all(["refresh", "role", "category", "tag"]),
-        ]),
-        leaf("refresh", "Refresh the deployable service catalog"),
+        leaf("list", "List deployable services")
+            .args(catalog_options())
+            .arg(
+                flag("json")
+                    .help("Write what runs in the cluster as JSON")
+                    .conflicts_with_all(["refresh", "role", "category", "tag"]),
+            ),
+        leaf("refresh", "Refresh the deployable service catalog")
+            .arg(flag("json").help("Write the catalog count and refresh result as JSON")),
+        group("release", "Manage one exact local Helm release").subcommands([leaf(
+            "remove",
+            "Remove an exact release from a namespace",
+        )
+        .args([
+            required("release", "RELEASE"),
+            option("namespace").short('n').default_value("default"),
+            flag("json"),
+        ])]),
         leaf("status", "Show the status of local services")
             .arg(flag("json").help("Write what runs in the cluster as JSON")),
         leaf("up", "Deploy selected services")
@@ -399,6 +412,15 @@ fn local() -> Command {
             ])
             .group(ArgGroup::new("module").args(["profile", "bundle", "server"])),
     ])
+}
+
+fn catalog_options() -> [Arg; 4] {
+    [
+        flag("refresh"),
+        choice("role", ["app", "service"]),
+        option("category"),
+        option("tag"),
+    ]
 }
 
 fn ephemeral() -> Command {
@@ -672,8 +694,11 @@ pub(crate) mod tests {
                 "marketplace search",
                 "marketplace refresh",
                 "marketplace index",
+                "local catalog",
+                "local cluster create",
                 "local ephemeral cleanup",
                 "local ephemeral run",
+                "local release remove",
                 "install",
                 "link",
                 "module new",

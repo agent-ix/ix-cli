@@ -4,7 +4,7 @@
 //! Transport and presentation for the first-party local cluster commands.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -14,9 +14,9 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticsFormat, Record};
 use ix_cluster::{
-    CertificateReport, Cluster, ClusterReason, ClusterState, ClusterStatus, DownReport,
-    Environment, Error, ErrorCode, Executor, Holder, LocalReport, NodeStatus, Observed, Power,
-    PowerFailure, PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
+    CertificateReport, Cluster, ClusterReason, ClusterState, ClusterStatus, CreateOutcome,
+    DownReport, Environment, Error, ErrorCode, Executor, Holder, LocalReport, NodeStatus, Observed,
+    Power, PowerFailure, PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
     UnhealthyPod,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
@@ -36,6 +36,7 @@ use crate::tunnel::AutoStart;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
+    Create,
     Start,
     Stop,
     Status,
@@ -46,6 +47,7 @@ pub(crate) enum Route {
 impl Route {
     const fn title(self) -> &'static str {
         match self {
+            Self::Create => "ix local cluster create",
             Self::Start => "ix local cluster start",
             Self::Stop => "ix local cluster stop",
             Self::Status => "ix local cluster status",
@@ -101,6 +103,21 @@ pub(crate) fn selected_target() -> Result<Target, Error> {
     Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())
 }
 
+fn route_target(
+    route: Route,
+    args: &ArgMatches,
+    configured_name: Option<&OsStr>,
+) -> Result<Target, Error> {
+    let name = if matches!(route, Route::Create) {
+        args.get_one::<String>("name")
+            .map(OsStr::new)
+            .or(configured_name)
+    } else {
+        configured_name
+    };
+    Target::try_new(name)
+}
+
 /// The row by which a result names the cluster that it changed.
 pub(crate) const fn cluster_row(name: &str) -> ListingRow<'_> {
     ListingRow::Info("Cluster", name)
@@ -119,7 +136,7 @@ pub(crate) fn run(
         )
         .into());
     }
-    let target = selected_target()?;
+    let target = route_target(route, args, env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
     let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
     run_on(
@@ -185,6 +202,9 @@ fn perform<E: Executor>(
     executor: &E,
 ) -> Result<ExitCode, HostError> {
     match route {
+        Route::Create => {
+            render_creation(output, args, bound.target().name(), bound.create_ready()?)
+        }
         Route::Status if args.get_flag("json") => write_status(args, output, &bound.inventory()?),
         // The text shows no app, so it needs no read of them.
         Route::Status => render_status(output, &bound.status()?),
@@ -242,6 +262,36 @@ fn perform<E: Executor>(
             )
         }
     }
+}
+
+#[implements("FR-162-AC-12")]
+fn render_creation(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    args: &ArgMatches,
+    name: &str,
+    outcome: CreateOutcome,
+) -> Result<ExitCode, HostError> {
+    if args.get_flag("json") {
+        let exit = crate::lifecycle::write_json(
+            &serde_json::json!({"cluster": name, "status": outcome}),
+            output.stdout,
+        )?;
+        if outcome != CreateOutcome::PresentUnready {
+            return Ok(exit);
+        }
+    }
+    let summary = match outcome {
+        CreateOutcome::Created => format!("Cluster '{name}' created successfully."),
+        CreateOutcome::AlreadyExists => format!("Cluster '{name}' already exists."),
+        CreateOutcome::PresentUnready => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "The selected cluster is present, but its API readiness could not be confirmed.",
+            )
+            .into());
+        }
+    };
+    render_listing(output, Route::Create, &[], Completion::Success(&summary))
 }
 
 fn render_refresh(

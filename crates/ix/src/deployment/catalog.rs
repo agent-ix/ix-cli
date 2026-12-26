@@ -21,12 +21,14 @@ use ix_discovery::{
 };
 use ix_secrets::{Keyring, SecretValue, SecretsError, Session};
 use ix_trace_rs::implements;
-use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Table};
+use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Renderer, Table};
+use serde::Serialize;
 
 use super::{Systems, invalid, unavailable};
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use crate::secrets::{GHCR, invocation_session, legacy_ghcr_value};
+use crate::terminal::Terminal;
 
 const UNCATEGORIZED: &str = "uncategorized";
 
@@ -190,7 +192,7 @@ pub(super) const fn role(role: DeployableRole) -> &'static str {
     }
 }
 
-#[implements("FR-162-AC-4", "FR-162-AC-6")]
+#[implements("FR-162-AC-4", "FR-162-AC-6", "FR-162-AC-10")]
 pub(crate) fn list(
     systems: &impl Systems,
     args: &ArgMatches,
@@ -211,16 +213,60 @@ pub(crate) fn list(
         DiscoveryMode::CacheFirst
     };
     let found = discover(systems, args, mode)?;
+    if args.get_flag("json") {
+        let deployables = found
+            .charts
+            .iter()
+            .filter(|chart| filters.admits(chart))
+            .map(|chart| Deployable {
+                name: chart.pin.repository.name(),
+                version: chart.pin.version.as_str(),
+                role: role(chart.metadata.role),
+                tags: &chart.metadata.tags,
+            })
+            .collect();
+        return crate::lifecycle::write_json(&CatalogReport { deployables }, output.stdout);
+    }
     show(&found, &filters, output)
 }
 
-#[implements("FR-162-AC-5")]
+#[derive(Serialize)]
+struct CatalogReport<'a> {
+    deployables: Vec<Deployable<'a>>,
+}
+
+#[derive(Serialize)]
+struct Deployable<'a> {
+    name: &'a str,
+    version: &'a str,
+    role: &'static str,
+    tags: &'a [String],
+}
+
+#[implements("FR-162-AC-5", "FR-162-AC-11")]
 pub(crate) fn refresh(
     systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    show_changes(&discover(systems, args, DiscoveryMode::Refresh)?, output)
+    let found = discover(systems, args, DiscoveryMode::Refresh)?;
+    if args.get_flag("json") {
+        let message = render_changes(&found, Terminal::piped().stdout);
+        return crate::lifecycle::write_json(
+            &RefreshReport {
+                count: found.charts.len(),
+                message: message.trim_end_matches(['\r', '\n']),
+            },
+            output.stdout,
+        );
+    }
+    show_changes(&found, output)
+}
+
+#[derive(Serialize)]
+struct RefreshReport<'a> {
+    count: usize,
+    message: &'a str,
 }
 
 /// Read the catalog with the registry token of this invocation.
@@ -306,6 +352,11 @@ pub(super) fn show_changes(
     found: &ChartDiscovery,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    let text = render_changes(found, output.renderer);
+    write_output(output.stdout, text.as_bytes())
+}
+
+fn render_changes(found: &ChartDiscovery, renderer: Renderer) -> String {
     let changes = found
         .changes
         .iter()
@@ -330,14 +381,13 @@ pub(super) fn show_changes(
     } else {
         format!("Refreshed: {} chart(s) updated.", changes.len())
     };
-    let text = output.renderer.listing(
+    renderer.listing(
         "ix local refresh",
         FrameStatus::Passed,
         &[],
         &rows,
         Some(Completion::Success(&summary)),
-    );
-    write_output(output.stdout, text.as_bytes())
+    )
 }
 
 fn describe(change: &ChartChange) -> String {

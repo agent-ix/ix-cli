@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use ix_cluster::{ReleaseDegraded, ReleaseState};
 use ix_deploy::{
     CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployPhase, DeployProgress,
-    HaltTarget, ObjectKey, Outcome, Plan, ReleaseKey, ReleaseName, RenderScope, Rollout,
-    RolloutDetail,
+    ObjectKey, Outcome, Plan, ReleaseKey, ReleaseName, RenderScope, Rollout, RolloutDetail,
 };
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
@@ -182,14 +181,14 @@ impl<'t, W: Write> Console<'t, W> {
     }
 
     /// Queue every release that a halt selected.
-    pub(super) fn halt(
+    pub(super) fn halt<'k>(
         session: ProgressSession<'t, W>,
         title: String,
-        releases: &[HaltTarget],
+        releases: impl IntoIterator<Item = &'k ReleaseKey>,
     ) -> Self {
         let rows = releases
-            .iter()
-            .map(|release| Row::new(release.key.clone(), None, "uninstall"))
+            .into_iter()
+            .map(|release| Row::new(release.clone(), None, "uninstall"))
             .collect();
         Self::new(session, title, Vec::new(), rows)
     }

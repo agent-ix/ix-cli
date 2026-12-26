@@ -6,6 +6,9 @@
 use super::*;
 use std::ffi::OsStr;
 
+#[path = "live.rs"]
+mod live;
+
 #[derive(Debug, Eq, PartialEq)]
 enum Evidence {
     Directory,
@@ -120,8 +123,8 @@ impl Site<'_> {
         Ok(result)
     }
 
-    fn no_launch(&self, host: &Path, root: &str, reason: &str) -> Test {
-        let marker = self.home.join("unauthorized-launch");
+    fn launch_probe(&self, host: &Path, root: &str) -> Test<(Output, PathBuf)> {
+        let marker = self.home.join("launch-probe");
         let output = self.run(
             host,
             &[
@@ -133,13 +136,32 @@ impl Site<'_> {
                 marker.to_str().ok_or("marker")?,
             ],
         )?;
+        Ok((output, marker))
+    }
+
+    fn no_launch(&self, host: &Path, root: &str, reason: &str) -> Test {
+        let (output, marker) = self.launch_probe(host, root)?;
         refused(&output, reason);
         assert!(!marker.try_exists()?);
+        let records = String::from_utf8(output.stderr)?;
+        let last: Value = serde_json::from_str(
+            records
+                .lines()
+                .last()
+                .ok_or("missing dispatch diagnostic")?,
+        )?;
+        assert_eq!(last.get("kind"), Some(&json!(reason)), "{records}");
         Ok(())
     }
 
-    fn refused_receipt(&self, host: &Path) -> Test {
-        let output = self.run(host, &["--diagnostics-format", "json", "modules", "--json"])?;
+    #[implements("FR-214-AC-5", "FR-214-AC-10")]
+    fn refused_inventory(&self, host: &Path) -> Test {
+        self.invalid_state(host, &["modules", "--json"])
+    }
+
+    #[implements("FR-214-AC-5", "FR-214-AC-10")]
+    fn invalid_state(&self, host: &Path, args: &[&str]) -> Test {
+        let output = self.run(host, &[&["--diagnostics-format", "json"], args].concat())?;
         assert_eq!(
             output.status.code(),
             Some(i32::from(ix_cli_kit::Outcome::Internal.code())),
@@ -475,7 +497,7 @@ fn reviewed_catalog(lab: &Lab) -> Test {
         launch = Some(output);
         assert_eq!(before, snapshot(&site.state())?);
     }
-    site.refused_receipt(&lab.reader)?;
+    site.refused_inventory(&lab.reader)?;
     site.refuse(|| site.install("reader"))?;
     Ok(())
 }
@@ -487,7 +509,7 @@ fn historical(lab: &Lab) -> Test {
     old.link(&old.active());
     old.listen(&lab.reader)?;
     let before = snapshot(&old.state())?;
-    old.refused_receipt(&lab.broken)?;
+    old.refused_inventory(&lab.broken)?;
     assert_eq!(snapshot(&old.state())?, before);
     assert_eq!(old.selected(&lab.reader)?, old.selected(&lab.writer)?);
     old.listen(&lab.writer)?;
@@ -516,7 +538,7 @@ fn historical(lab: &Lab) -> Test {
         grants,
         rich.record(&lab.writer, &["modules", "authority", "--json"])?
     );
-    rich.refused_receipt(&lab.reader)?;
+    rich.refused_inventory(&lab.reader)?;
     let original = rich.selected(&lab.broken)?;
     let reopened = rich.selected(&lab.writer)?;
     assert_eq!(original, reopened);
@@ -595,40 +617,30 @@ fn damaged(lab: &Lab) -> Test {
     metadata.refuse(|| metadata.rollback(READER))?;
     malformed_receipt(lab)?;
     damaged_project(lab)?;
+    retained_generation(lab)?;
+    damaged_authority(lab)?;
     withdrawn(lab)
 }
 
+#[implements("FR-214-AC-5")]
 fn malformed_receipt(lab: &Lab) -> Test {
     let invalid = lab.site("malformed-receipt")?;
     success(&invalid.install("reader")?);
     invalid.link(&invalid.active());
     success(&invalid.install("writer")?);
-    let records = snapshot(&invalid.state())?;
-    let receipt = records
-        .iter()
-        .find_map(|(file, record)| match record {
-            Evidence::Bytes(raw)
-                if file.parent().and_then(Path::file_name) == Some(OsStr::new("generations"))
-                    && String::from_utf8_lossy(raw).contains(DEMO) =>
-            {
-                Some(file)
-            }
-            _ => None,
-        })
-        .ok_or("missing active receipt")?;
-    let path = invalid.state().join(receipt);
-    let mut damaged: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    *damaged
-        .pointer_mut("/receipts/0/verification")
-        .ok_or("missing verification")? = Value::Null;
-    fs::write(path, serde_json::to_vec(&damaged)?)?;
-    invalid.refused_receipt(&lab.reader)?;
-    invalid.refused_receipt(&lab.writer)?;
+    let (path, mut current) = live::generation(&invalid.state(), None)?;
+    live::damage_verification(&mut current)?;
+    fs::write(path, serde_json::to_vec(&current)?)?;
+    let before = snapshot(&invalid.state())?;
+    invalid.refused_inventory(&lab.reader)?;
+    invalid.refused_inventory(&lab.writer)?;
+    assert_eq!(snapshot(&invalid.state())?, before);
     invalid.refuse(|| invalid.rollback(READER))?;
 
     Ok(())
 }
 
+#[implements("FR-214-AC-5")]
 fn damaged_project(lab: &Lab) -> Test {
     let missing = lab.site("missing-active")?;
     success(&missing.install("reader")?);
@@ -648,37 +660,120 @@ fn damaged_project(lab: &Lab) -> Test {
         .arg("--project");
     success(&approval::answer(link, "y"));
     success(&malformed.install("writer")?);
-    let records = snapshot(&malformed.state())?;
-    let generation = records
-        .keys()
-        .find(|file| {
-            file.parent().and_then(Path::file_name) == Some(OsStr::new("generations"))
-                && fs::read(malformed.state().join(file))
-                    .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(DEMO))
-        })
-        .ok_or("missing project receipt")?;
-    fs::write(malformed.state().join(generation), b"{")?;
+    let (generation, current) = live::generation(&malformed.state(), Some(&elsewhere))?;
+    live::demo_receipt(&current)?;
+    fs::write(generation, b"{")?;
     malformed.refuse(|| malformed.rollback(READER))?;
 
     Ok(())
 }
 
+/// Both inventories can read the new activation. A damaged prior publication
+/// still prevents deactivation of the host that enforces the rollback window.
+#[implements("FR-214-AC-5", "FR-214-AC-11")]
+fn retained_generation(lab: &Lab) -> Test {
+    let site = lab.site("inactive-generation")?;
+    success(&site.install("reader")?);
+    site.link(&site.active());
+    let (retained, prior) = live::generation(&site.state(), None)?;
+    live::demo_receipt(&prior)?;
+    success(&site.install("writer")?);
+    let upgraded = manifest(DEMO, "demo").replace("1.0.0", "1.0.1");
+    fs::write(site.home.join("demo/ix-module.toml"), upgraded)?;
+    site.link(&site.active());
+    let (current, generation) = live::generation(&site.state(), None)?;
+    live::demo_receipt(&generation)?;
+    assert_ne!(current, retained);
+    let selected = site.selected(&lab.writer)?;
+    fs::write(&retained, b"{")?;
+    for host in [&lab.reader, &lab.writer] {
+        assert_eq!(site.selected(host)?, selected);
+        site.listen(host)?;
+    }
+    site.refuse(|| site.rollback(READER))
+}
+
+#[implements("FR-214-AC-5", "FR-214-AC-11")]
+fn damaged_authority(lab: &Lab) -> Test {
+    let site = lab.site("malformed-authority")?;
+    success(&site.install("reader")?);
+    site.link(&site.active());
+    success(&site.install("writer")?);
+    let path = site.state().join("module-lifecycle/v1/authority.json");
+    let original = fs::read(&path)?;
+    site.listen(&site.active())?;
+    fs::write(&path, b"{}")?;
+    for host in [&lab.reader, &lab.writer] {
+        site.invalid_state(host, &["modules", "authority", "--json"])?;
+    }
+    site.refuse(|| site.rollback(READER))?;
+    fs::write(path, original)?;
+    site.listen(&site.active())
+}
+
+/// Distinguish the catalog decision from an unrelated loss of artifact trust.
+#[implements("FR-214-AC-10")]
+fn other_activation(inventory: &Value, expected: &Value) -> Test<(Value, Value, Value)> {
+    let [row] = inventory
+        .as_array()
+        .ok_or("expected an inventory")?
+        .as_slice()
+    else {
+        return Err("expected only the catalog module".into());
+    };
+    if row.pointer("/artifact/module").and_then(Value::as_str) != Some("agent-ix/other")
+        || row.get("ineligible") != Some(expected)
+    {
+        return Err(
+            format!("expected agent-ix/other with ineligible={expected}, got {row}").into(),
+        );
+    }
+    let field = |name: &str| {
+        row.get(name)
+            .filter(|value| !value.is_null())
+            .cloned()
+            .ok_or("missing selected identity")
+    };
+    Ok((field("artifact")?, field("receipt")?, field("activation")?))
+}
+
+#[implements("FR-214-AC-5", "FR-214-AC-10")]
 fn withdrawn(lab: &Lab) -> Test {
     let catalog = lab.site("enriched-catalog")?;
     success(&catalog.install("reader")?);
     success(&catalog.install("writer")?);
     catalog.add_catalog()?;
     catalog.approve(&lab.broken, &["install", "agent-ix/other"]);
+    let inventory = || catalog.record(&lab.writer, &["modules", "--json"]);
+    let installed = other_activation(&inventory()?, &Value::Null)?;
+    let (allowed, marker) = catalog.launch_probe(&lab.writer, "other")?;
+    success(&allowed);
+    // The empty argument list ends at the newline. Environment names follow it.
+    assert!(fs::read(&marker)?.starts_with(b"\n"));
+    fs::remove_file(&marker)?;
     let index = lab.directory.join("ix-index.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&index)?)?;
     let digest = document
         .pointer("/entries/0/release/artifacts/0/digest")
         .ok_or("no digest")?
         .clone();
-    document.as_object_mut().ok_or("invalid fixture document")?.insert("withdrawals".to_owned(),json!([{"module":"agent-ix/other","version":"1.0.0","digests":[digest],"status":"blocked","revision":1,"reason":"qualification block"}]));
+    let decision = json!({
+        "module": "agent-ix/other", "version": "1.0.0", "digests": [digest],
+        "status": "blocked", "revision": 1, "reason": "qualification block"
+    });
+    document
+        .as_object_mut()
+        .ok_or("invalid fixture document")?
+        .insert("withdrawals".to_owned(), json!([decision]));
     fs::write(&index, serde_json::to_vec(&document)?)?;
     success(&catalog.run(&lab.broken, &["search", "other", "--refresh", "--json"])?);
-    catalog.no_launch(&lab.writer, "other", "release_withdrawn")?;
+    // Inventory reports the withdrawal. An already ineligible command root
+    // is refused by the registry before dispatch can inspect a live route.
+    assert_eq!(
+        other_activation(&inventory()?, &json!("release_withdrawn"))?,
+        installed
+    );
+    catalog.no_launch(&lab.writer, "other", "trust_denied")?;
     let directory = catalog.state().join("marketplace");
     let ledger = directory
         .read_dir()?
@@ -715,6 +810,32 @@ fn withdrawn(lab: &Lab) -> Test {
     isolated.refuse(|| isolated.rollback(READER))?;
     catalog.refuse(|| catalog.rollback(READER))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-214-AC-10")]
+    fn a_generic_trust_refusal_is_not_evidence_of_a_withdrawal() -> Test {
+        let mut rows = json!([{
+            "artifact": {"module":"agent-ix/other","version":"1.0.0"},
+            "receipt": 1, "activation": 2, "ineligible": null
+        }]);
+        let selected = other_activation(&rows, &Value::Null)?;
+        let blocked = json!("release_withdrawn");
+        *rows.pointer_mut("/0/ineligible").ok_or("missing status")? = json!("trust_denied");
+        assert!(other_activation(&rows, &blocked).is_err());
+        *rows.pointer_mut("/0/ineligible").ok_or("missing status")? = blocked.clone();
+        assert_eq!(other_activation(&rows, &blocked)?, selected);
+        *rows
+            .pointer_mut("/0/activation")
+            .ok_or("missing activation")? = json!(3);
+        assert_ne!(other_activation(&rows, &blocked)?, selected);
+        Ok(())
+    }
 }
 
 #[implements(

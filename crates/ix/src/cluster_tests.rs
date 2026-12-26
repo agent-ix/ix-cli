@@ -16,7 +16,7 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{
     ApiConnection, ApiReadiness, CertificateReport, ClusterState, CommandRequest, CommandResult,
-    Context, Environment, Error, ErrorCode, Executor, LocalReport, Program, Target,
+    Context, Environment, Error, ErrorCode, Executor, LocalReport, Program,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -45,6 +45,8 @@ pub(crate) struct SyntheticKind {
     pods: Observation,
     started: Instant,
     paused: Cell<Duration>,
+    creations: Cell<usize>,
+    exports: Cell<usize>,
     deletions: Cell<usize>,
     changes: RefCell<Vec<String>>,
     unexpected: RefCell<Vec<String>>,
@@ -94,6 +96,8 @@ impl Default for SyntheticKind {
             pods: Observation::Reply(json!({"items": []}).to_string()),
             started: Instant::now(),
             paused: Cell::new(Duration::ZERO),
+            creations: Cell::new(0),
+            exports: Cell::new(0),
             deletions: Cell::new(0),
             changes: RefCell::default(),
             unexpected: RefCell::default(),
@@ -110,11 +114,12 @@ impl SyntheticKind {
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
         lock_root: &Path,
     ) -> Result<ExitCode, HostError> {
+        let target = super::route_target(route, args, self.host_target.map(OsStr::new))?;
         run_on(
             route,
             args,
             output,
-            Target::try_new(self.host_target.map(OsStr::new))?,
+            target,
             Environment {
                 docker_context: None,
                 docker_host: Some(OsStr::new("unix:///unreachable-fixture.sock")),
@@ -218,6 +223,29 @@ impl Executor for SyntheticKind {
                 };
                 reply(0, nodes)
             }
+            (Program::Kind, ["create", "cluster", "--config", "-", "--name", name])
+                if *name == cluster =>
+            {
+                let config: serde_json::Value =
+                    serde_json::from_slice(request.input).map_err(|_| {
+                        Error::new(ErrorCode::Invalid, "Invalid synthetic kind config.")
+                    })?;
+                assert_eq!(
+                    config,
+                    json!({
+                        "kind": "Cluster",
+                        "apiVersion": "kind.x-k8s.io/v1alpha4",
+                        "networking": {"apiServerAddress": "127.0.0.1"}
+                    }),
+                );
+                assert!(!self.present.replace(true));
+                self.creations.set(self.creations.get() + 1);
+                reply(0, "")
+            }
+            (Program::Kind, ["export", "kubeconfig", "--name", name]) if *name == cluster => {
+                self.exports.set(self.exports.get() + 1);
+                reply(0, "")
+            }
             (Program::Kind, ["get", "kubeconfig", "--name", name]) if *name == cluster => {
                 match self.kubeconfig {
                     Kubeconfig::Available => reply(0, self.client_config().to_string()),
@@ -301,6 +329,7 @@ impl Providers for SyntheticRoute<'_> {
     ) -> Result<ExitCode, HostError> {
         let route = match route.0.as_slice() {
             ["local", "status" | "list"] | ["local", "cluster", "status"] => Route::Status,
+            ["local", "cluster", "create"] => Route::Create,
             ["local", "cluster", "start"] => Route::Start,
             ["local", "cluster", "stop"] => Route::Stop,
             ["local", "cluster", "down"] => Route::Down,
@@ -308,6 +337,73 @@ impl Providers for SyntheticRoute<'_> {
         };
         self.kind.run(route, args, output, self.lock_root)
     }
+}
+
+#[trace("FR-162-AC-12")]
+#[test]
+fn mcp_lifecycle_creates_one_kind_and_checks_readiness_without_bootstrapping()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let kind = SyntheticKind {
+        present: Cell::new(false),
+        ..SyntheticKind::default()
+    };
+    let args = [
+        "--diagnostics-format=json",
+        "local",
+        "cluster",
+        "create",
+        "--name",
+        NAME,
+        "--json",
+    ];
+    for status in ["created", "already_exists"] {
+        let result = run_route(&kind, root.path(), &args)?;
+        assert_eq!(result.exit, ExitCode::SUCCESS, "{}", result.stderr);
+        assert!(result.stderr.is_empty());
+        let value: serde_json::Value = serde_json::from_str(&result.stdout)?;
+        assert_eq!(value, json!({"cluster": NAME, "status": status}));
+    }
+    assert_eq!(kind.creations.get(), 1);
+    assert_eq!(kind.exports.get(), 1);
+
+    let unready = SyntheticKind {
+        readiness: ApiReadiness::Pending,
+        ..SyntheticKind::default()
+    };
+    let result = run_route(&unready, root.path(), &args)?;
+    assert_ne!(result.exit, ExitCode::SUCCESS);
+    let value: serde_json::Value = serde_json::from_str(&result.stdout)?;
+    assert_eq!(value, json!({"cluster": NAME, "status": "present_unready"}));
+    assert!(
+        result
+            .stderr
+            .contains("its API readiness could not be confirmed")
+    );
+    assert_eq!(unready.creations.get(), 0);
+    assert_eq!(unready.exports.get(), 0);
+
+    let failed_creation = SyntheticKind {
+        present: Cell::new(false),
+        readiness: ApiReadiness::Pending,
+        ..SyntheticKind::default()
+    };
+    let result = run_route(&failed_creation, root.path(), &args)?;
+    assert_ne!(result.exit, ExitCode::SUCCESS);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.contains("did not become ready"));
+    assert_eq!(failed_creation.creations.get(), 1);
+
+    let unverified_context = SyntheticKind {
+        kubeconfig: Kubeconfig::Failed,
+        ..SyntheticKind::default()
+    };
+    let result = run_route(&unverified_context, root.path(), &args)?;
+    assert_ne!(result.exit, ExitCode::SUCCESS);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.contains("cluster_target_unverified"));
+    assert_eq!(unverified_context.creations.get(), 0);
+    Ok(())
 }
 
 struct Outcome {
