@@ -53,8 +53,9 @@ replaces the previous one.
 
 `ix` records every command that does work, including commands that installed
 modules add. It does not record help, version or completion. A command with
-`--offline` leaves the record unchanged, and so does a command that ends with a
-status `ix` does not define, such as the exit code of a program it runs for you.
+`--offline` leaves the record unchanged. So does a command that ends with a
+status `ix` does not define, and an `ix local ephemeral run` whose own command
+fails.
 
 ## Turn it off and remove the record
 
