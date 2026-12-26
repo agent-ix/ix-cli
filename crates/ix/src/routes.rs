@@ -338,7 +338,8 @@ fn local() -> Command {
                     .help("Write what runs in the cluster as JSON")
                     .conflicts_with_all(["refresh", "role", "category", "tag"]),
             ),
-        leaf("refresh", "Refresh the deployable service catalog"),
+        leaf("refresh", "Refresh the deployable service catalog")
+            .arg(flag("json").help("Write the catalog count and refresh result as JSON")),
         leaf("status", "Show the status of local services")
             .arg(flag("json").help("Write what runs in the cluster as JSON")),
         leaf("up", "Deploy selected services")

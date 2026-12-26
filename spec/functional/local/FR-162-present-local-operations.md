@@ -75,7 +75,8 @@ response contains neither registry credentials nor cluster inventory.
 `ix local refresh` reads the registry again and shows the catalog changes. A new
 deployable shows its version. A changed deployable shows its former and its
 present version. Without a change, show the number of known deployables. A failed
-read keeps the former catalog.
+read keeps the former catalog. With `--json`, write the total catalog size as
+`count` and the refresh report as `message`.
 
 `ix up`, `ix down` and `ix list` use the same handlers and arguments as
 `ix local up`, `ix local halt` and `ix local list`.
@@ -99,6 +100,7 @@ registry read or a pull Secret.
 | FR-162-AC-9 | On a cluster that publishes other host ports than 80 and 443, each printed address names the port of its scheme. The text result names the cluster. | Test |
 | FR-162-AC-8 | `--expose` with source mode or without an admitted connector chart is refused before cluster access. With an admission, each deployed release is exposed once, and a failed deployment exposes none. A failed exposure keeps the deployment and fails the command. | Test |
 | FR-162-AC-10 | `ix local catalog --json` returns selected catalog names, versions, roles and tags. Cache and refresh requests observe the same discovery rules as the text catalog and never query the cluster. An empty selection returns an empty array. | Test |
+| FR-162-AC-11 | `ix local refresh --json` returns the total number of deployables even when only one chart has changed. Its message includes the chart version change shown by the text report. | Test |
 
 ## Dependencies
 

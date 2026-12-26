@@ -972,6 +972,37 @@ fn a_refresh_shows_changed_versions_and_keeps_the_former_catalog_on_failure() ->
     Ok(())
 }
 
+#[test]
+#[trace("FR-162-AC-11")]
+fn json_refresh_counts_all_deployables_and_reports_version_changes() -> Test {
+    let mut fixture = Fixture::new()?;
+    let args = fixture.parse(&["local", "refresh", "--json"])?;
+    let refresh = |fixture: &Fixture| -> Result<Value, Box<dyn Error>> {
+        let (exit, stdout, stderr) =
+            Streams::capture(|output| catalog::refresh(fixture, &args, output));
+        assert_eq!(exit?, ExitCode::SUCCESS);
+        assert!(stderr.is_empty(), "{stderr}");
+        Ok(serde_json::from_str(&stdout)?)
+    };
+    cataloged(
+        &mut fixture,
+        &["service/alpha@1.0.0#apps", "app/suite@3.0.0#apps"],
+    )?;
+    assert_eq!(refresh(&fixture)?["count"], 2);
+    cataloged(
+        &mut fixture,
+        &["service/alpha@1.1.0#apps", "app/suite@3.0.0#apps"],
+    )?;
+    let changed = refresh(&fixture)?;
+    assert_eq!(changed["count"], 2);
+    let message = changed["message"]
+        .as_str()
+        .ok_or("refresh report lacks a message")?;
+    place(message, "service:alpha  — 1.0.0 -> 1.1.0")?;
+    place(message, "Refreshed: 1 chart(s) updated.")?;
+    Ok(())
+}
+
 /// Keyring with one stored registry token that counts its reads.
 #[derive(Default)]
 struct Vault(Cell<usize>);

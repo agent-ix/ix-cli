@@ -242,13 +242,30 @@ struct Deployable<'a> {
     tags: &'a [String],
 }
 
-#[implements("FR-162-AC-5")]
+#[implements("FR-162-AC-5", "FR-162-AC-11")]
 pub(crate) fn refresh(
     systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    show_changes(&discover(systems, args, DiscoveryMode::Refresh)?, output)
+    let found = discover(systems, args, DiscoveryMode::Refresh)?;
+    if args.get_flag("json") {
+        let message = render_changes(&found, output);
+        return crate::lifecycle::write_json(
+            &RefreshReport {
+                count: found.charts.len(),
+                message: message.trim_end_matches(['\r', '\n']),
+            },
+            output.stdout,
+        );
+    }
+    show_changes(&found, output)
+}
+
+#[derive(Serialize)]
+struct RefreshReport<'a> {
+    count: usize,
+    message: &'a str,
 }
 
 /// Read the catalog with the registry token of this invocation.
@@ -334,6 +351,14 @@ pub(super) fn show_changes(
     found: &ChartDiscovery,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    let text = render_changes(found, output);
+    write_output(output.stdout, text.as_bytes())
+}
+
+fn render_changes(
+    found: &ChartDiscovery,
+    output: &InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> String {
     let changes = found
         .changes
         .iter()
@@ -358,14 +383,13 @@ pub(super) fn show_changes(
     } else {
         format!("Refreshed: {} chart(s) updated.", changes.len())
     };
-    let text = output.renderer.listing(
+    output.renderer.listing(
         "ix local refresh",
         FrameStatus::Passed,
         &[],
         &rows,
         Some(Completion::Success(&summary)),
-    );
-    write_output(output.stdout, text.as_bytes())
+    )
 }
 
 fn describe(change: &ChartChange) -> String {

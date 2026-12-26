@@ -269,7 +269,7 @@ impl Selection<'_> {
                         || matches!(
                             *invocation.route.0,
                             ["module", "validate" | "package"]
-                                | ["local", "up" | "status" | "list" | "catalog"]
+                                | ["local", "up" | "status" | "list" | "catalog" | "refresh"]
                                 | ["local", "cluster", "status"]
                         ))
                         && invocation.args.get_flag("json")
@@ -289,7 +289,10 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
         ) => true,
         Some("local") => match route_token(&mut args) {
             Some("cluster") => matches!(route_token(&mut args), Some("status")),
-            route => matches!(route, Some("up" | "status" | "list" | "catalog")),
+            route => matches!(
+                route,
+                Some("up" | "status" | "list" | "catalog" | "refresh")
+            ),
         },
         Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
