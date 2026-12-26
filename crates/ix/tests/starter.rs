@@ -2,10 +2,14 @@
 // Copyright (C) 2026 Agent-IX
 
 //! FR-187 through a staged Linux distribution, using the packaged adapter and native runner.
-//! Build the packaged-ix-flow-adapter example first. Set `IX_TEST_FLOW` to the executable
-//! built from agent-ix/ix-flow's rust directory at `FLOW_REVISION`, then run
-//! cargo test -p ix --test starter -- --ignored --nocapture.
-//! Tool modules are synthetic so both generations can run before any archive is published.
+//! Run the default starter test against the current pinned host.
+//!
+//! The two ignored catalog exercises need reviewed local inputs. Set
+//! `IX_TEST_STARTER` to a directory with the clean db77890 ix binary and
+//! locked runner (`ix`, `ix-flow`) and, for native sets, `a/ix-catalog`
+//! and `b/ix-catalog` from the AGE-2377 operator run. No downloads.
+//! Build the packaged adapter example for the two synthetic generations.
+//! Live acceptance and source pins: AGE-2377 comment 43508eee.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -19,6 +23,10 @@ mod approval;
 #[path = "support/package.rs"]
 mod package;
 
+#[path = "starter/catalog.rs"]
+mod catalog;
+#[path = "starter/dispatch.rs"]
+mod dispatch;
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -43,12 +51,16 @@ fn success(output: Output) -> Output {
 
 /// The runner is a separate distribution input. Its digest is independent of the
 /// module receipt, which covers the adapter only.
-fn stage_runner(destination: &Path) -> Test {
-    let source = PathBuf::from(std::env::var_os("IX_TEST_FLOW").ok_or("set IX_TEST_FLOW")?);
-    let expected = fs::read(&source)?;
-    let mode = fs::metadata(&source)?.permissions().mode();
+fn stage_runner(source: &Path, destination: &Path) -> Test {
+    let expected = fs::read(source)?;
+    assert_eq!(
+        hex::encode(Sha256::digest(&expected)),
+        catalog::RUNNER_SHA,
+        "expected locked ix-flow at {FLOW_REVISION}"
+    );
+    let mode = fs::metadata(source)?.permissions().mode();
     assert_ne!(mode & 0o111, 0);
-    let size = fs::copy(&source, destination)?;
+    let size = fs::copy(source, destination)?;
     assert_eq!(fs::read(destination)?, expected);
     assert_eq!(fs::metadata(destination)?.permissions().mode(), mode);
     eprintln!(
@@ -83,41 +95,34 @@ fn reporter(root: &Path, version: &str) -> Result<Vec<u8>, Box<dyn Error>> {
 struct Distribution {
     root: TempDir,
     bin: PathBuf,
-    adapter: Vec<u8>,
 }
 
 impl Distribution {
-    fn new() -> Result<Self, Box<dyn Error>> {
-        let target = Path::new(IX).parent().ok_or("host directory missing")?;
+    fn new(resources: Option<&Path>) -> Result<Self, Box<dyn Error>> {
+        let target = Path::new(IX).parent().ok_or("missing host directory")?;
         let root = tempfile::tempdir_in(target)?;
         let bin = root.path().join("bin");
         fs::create_dir_all(bin.join("ix-catalog"))?;
         fs::create_dir(root.path().join("home"))?;
-        fs::hard_link(IX, bin.join("ix"))?;
-        stage_runner(&bin.join("ix-flow"))?;
-        let stripped = root.path().join("adapter");
-        success(
-            Command::new("strip")
-                .arg("-o")
-                .arg(&stripped)
-                .arg(target.join("examples/packaged-ix-flow-adapter"))
-                .output()?,
-        );
-        Ok(Self {
-            root,
-            bin,
-            adapter: fs::read(stripped)?,
-        })
+        let host = bin.join("ix");
+        if let Some(inputs) = resources {
+            fs::copy(inputs.join("ix"), &host)?;
+            catalog::qualify_host(&host)?;
+            stage_runner(&inputs.join("ix-flow"), &bin.join("ix-flow"))?;
+        } else {
+            fs::hard_link(IX, &host)?;
+        }
+        Ok(Self { root, bin })
     }
 
-    fn publish(&self, version: &str) -> Test {
+    fn publish(&self, version: &str, adapter: &[u8]) -> Test {
         let catalog = self.bin.join("ix-catalog");
         let flow = include_str!("../../ix-flow-adapter/module/ix-module.toml")
             .replace("version = \"0.1.0\"", &format!("version = \"{version}\""));
         package::publish_files(
             &catalog,
             &flow,
-            &[("bin/ix-flow-adapter", &self.adapter, 0o500)],
+            &[("bin/ix-flow-adapter", adapter, 0o500)],
             &[],
         )?;
         let program = reporter(self.root.path(), version)?;
@@ -163,6 +168,7 @@ impl Distribution {
             .env("IX_UPDATE_CHECK", "false")
             .env("IX_OFFICIAL_CATALOG", "on")
             .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .arg("--no-project-config")
             .arg("--config-root")
             .arg(self.root.path().join("state"))
             .args(args);
@@ -199,29 +205,40 @@ impl Distribution {
     }
 }
 
-#[trace(
-    "FR-187-AC-1",
-    "FR-187-AC-2",
-    "FR-187-AC-3",
-    "FR-187-AC-4",
-    "FR-173-AC-1"
-)]
+#[trace("FR-187-AC-1", "FR-187-AC-3", "FR-187-AC-4", "FR-173-AC-1")]
 #[test]
-#[ignore = "requires IX_TEST_FLOW pointing to the separately built Linux x86_64 ix-flow runner"]
+#[ignore = "requires IX_TEST_STARTER with reviewed pre-window host and pinned runner"]
 fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
-    let site = Distribution::new()?;
+    let site = Distribution::new(Some(&catalog::inputs()?))?;
+    let stripped = site.root.path().join("adapter");
+    success(
+        Command::new("strip")
+            .arg("-o")
+            .arg(&stripped)
+            .arg(Path::new(IX).with_file_name("examples/packaged-ix-flow-adapter"))
+            .output()?,
+    );
+    let adapter = fs::read(stripped)?;
     let standalone = reporter(site.root.path(), "standalone")?;
     for name in ["quire", "quoin"] {
         let path = site.bin.join(name);
         fs::write(&path, &standalone)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     }
-    site.publish("1.0.0")?;
+    site.publish("1.0.0", &adapter)?;
     let install = ["install", "agent-ix/starter", "--offline"];
-    let refused = site.command(&install).stdin(Stdio::null()).output()?;
+    let refused = site
+        .command(&install)
+        .env("IX_APPROVED_RELEASE", "agent-ix/starter@1.1.0")
+        .stdin(Stdio::null())
+        .output()?;
     assert!(!refused.status.success());
     site.active(&[], "1.0.0")?;
-    let installed = success(approval::answer(site.command(&install), "y"));
+    let installed = success(
+        site.command(&install)
+            .env("IX_APPROVED_RELEASE", "agent-ix/starter@1.0.0")
+            .output()?,
+    );
     // Terminal wrapping can split a long path even in the middle of a component.
     let plan = String::from_utf8(installed.stderr)?
         .split_whitespace()
@@ -237,7 +254,7 @@ fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
     assert_eq!(site.run(&["flow", "--version"])?.trim(), "0.3.5");
     let set = ["flow", "quire", "quoin", "starter"];
     let first = site.active(&set, "1.0.0")?;
-    site.publish("1.1.0")?;
+    site.publish("1.1.0", &adapter)?;
     let update = success(approval::answer(
         site.command(&["update", "--modules"]),
         "y",
