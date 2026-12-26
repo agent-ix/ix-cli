@@ -37,9 +37,9 @@ const CANCEL_FLUSH: Duration = Duration::from_millis(100);
 /// Untrusted display input from a structured child.
 #[derive(Clone, Debug)]
 pub enum ModuleEvent {
-    /// A progress update, delivered as it arrives.
+    /// A progress update, delivered live except during a timed fixture.
     Progress(Progress),
-    /// A diagnostic, delivered as it arrives.
+    /// A diagnostic, delivered live except during a timed fixture.
     Diagnostic(Diagnostic),
     /// Nothing arrived during one supervision interval. Refresh a live view.
     Idle,
@@ -137,14 +137,58 @@ impl ModuleRoute<'_> {
             pipes,
             ending: Ending::default(),
         };
-        let result = exchange
-            .send(&invoke)
-            .and_then(|()| exchange.drive(supervision, display));
+        let mut deferred = FixtureDisplay::default();
+        let result = exchange.send(&invoke).and_then(|()| {
+            if supervision.interrupts.has_deadline() {
+                exchange.drive(supervision, &mut |event| deferred.retain(event))
+            } else {
+                exchange.drive(supervision, display)
+            }
+        });
         let stopped = exchange.stop();
+        deferred.render(display);
         exchange.pipes.report_stderr(display);
         let outcome = result?;
         stopped?;
         Ok(outcome)
+    }
+}
+
+/// A fixture owns a deadline even between protocol timers. No diagnostic
+/// writer may block its supervisor until the child group has been reaped.
+#[derive(Default)]
+struct FixtureDisplay {
+    events: Vec<ModuleEvent>,
+    retained: usize,
+    truncated: bool,
+}
+
+#[implements("FR-137-AC-3")]
+impl FixtureDisplay {
+    fn retain(&mut self, event: ModuleEvent) {
+        let bytes = match &event {
+            ModuleEvent::Diagnostic(item) => item.message.capacity(),
+            ModuleEvent::Progress(item) => item.message.capacity(),
+            // Idle ticks drive live views only. Raw stderr is already retained separately.
+            ModuleEvent::Idle | ModuleEvent::Stderr { .. } => return,
+        };
+        let charge = size_of::<ModuleEvent>() + bytes;
+        if self.truncated || charge > MAX_STDERR_BYTES - self.retained {
+            self.truncated = true;
+            return;
+        }
+        self.retained += charge;
+        self.events.push(event);
+    }
+
+    fn render(self, display: &mut dyn FnMut(ModuleEvent)) {
+        self.events.into_iter().for_each(&mut *display);
+        if self.truncated {
+            display(ModuleEvent::Diagnostic(Diagnostic {
+                severity: ix_module::protocol::DiagnosticSeverity::Warning,
+                message: "Further fixture diagnostics were discarded.".to_owned(),
+            }));
+        }
     }
 }
 
