@@ -10,3 +10,20 @@ jobs:
       npm_registry: https://registry.npmjs.org
       trusted_publish: true
       node_version: "22"   # OIDC Trusted Publishing requires Node >= 22.14
+
+  local-report-schema:
+    name: Local report schema
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: db77890bc777b808e392ce7de83f141b8191bee7
+          persist-credentials: false
+      - name: Check the published local report schema
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          RUSTUP_TOOLCHAIN=1.98.1 CARGO_BUILD_JOBS=4 make check-local-report
+          git diff --exit-code -- Cargo.lock
