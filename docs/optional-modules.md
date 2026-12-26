@@ -1,22 +1,22 @@
 # Optional modules
 
-`ix login`, `ix logout`, `ix whoami` and `ix flow` come from two optional
-modules. The base installation contains neither. Until you install a module,
-its commands exit with `provider_unavailable` and name the install command.
+`ix login`, `ix logout`, `ix whoami` and `ix flow` come from optional modules.
+The first Rust release has no configured live identity backend, so the
+`agent-ix/auth` commands are unavailable. `ix flow` remains available from its
+module.
 
 | Module | Commands | Source |
 |---|---|---|
-| `agent-ix/auth` | `ix login`, `ix logout`, `ix whoami` | [`crates/ix-auth`](../crates/ix-auth) |
+| `agent-ix/auth` | `ix login`, `ix logout`, `ix whoami` (unavailable in the first Rust release) | [`crates/ix-auth`](../crates/ix-auth) |
 | `agent-ix/flow` | `ix flow` | [`crates/ix-flow-adapter`](../crates/ix-flow-adapter) |
 
 Both modules support Linux and macOS. No other module can claim these commands.
 
 ## Usage
 
-Install a module from a configured marketplace that carries it:
+Install the available module from a configured marketplace that carries it:
 
 ```sh
-ix install agent-ix/auth
 ix install agent-ix/flow
 ```
 

@@ -76,6 +76,10 @@ If anything in this file disagrees with the auth or identity specs, the auth/ide
 > kubeconfig under [FR-150](./FR-150-verify-operator-kubernetes-profile.md). For the Rust host, FR-150 decides which
 > principal may run each route, ahead of the upstream lifecycle text.
 
+> **First Rust release.** No live identity backend is configured for the first
+> Rust release. Its `ix local auth` command group is unavailable. This contract
+> remains the integration target for a later backend.
+
 ## Hard rule (security invariant)
 
 `ix local init` and `ix local auth reset-admin` SHALL NOT be reachable via any HTTP, HTTPS, API server proxy, port, ingress, or other networked endpoint. The only acceptable trigger is `kubectl exec` against the identity pod. This invariant is non-negotiable; it derives from auth/ ADR-004 (no race window for admin claim) and [FR-008-CON-1](./FR-008-ix-core-tag-convention.md) (no admin-mutating endpoint on the network).
