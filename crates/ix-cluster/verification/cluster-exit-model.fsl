@@ -1,0 +1,17 @@
+language "ix:native" edition "1-draft";
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+// FR-209: data of the exit rule model. A settled cluster may be observed in any
+// settled state, and `status` reports it.
+domain "ix-cli/cluster-exit";
+enum State { Absent, Ready, Degraded, Halted, UnknownMembers, UnknownApi }
+object Cluster {
+  state: State;
+  reported: State;
+  appFailed: Boolean;
+  exit: Int[0, 1];
+  operation observe() modifies self.state;
+  operation status() modifies self.reported, self.appFailed, self.exit;
+}
+population clusters: Cluster;
