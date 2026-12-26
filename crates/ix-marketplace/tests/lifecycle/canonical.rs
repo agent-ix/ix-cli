@@ -138,6 +138,10 @@ fn command_variables_follow_the_approved_receipt_between_refreshes() {
     assert_eq!(running.receipt, *updated.receipts.first().unwrap());
     assert_eq!(running.assignments, changed.assignments());
     assert_eq!(visible_variables(&site), vec!["METER_HOME", "EXTRA"]);
+    refuse_wrong_module(&site, &adapter);
+}
+
+fn refuse_wrong_module(site: &Fixture, adapter: &CanonicalAdmission) {
     let other = (
         site.catalog.source.id().clone(),
         serde_json::from_value(serde_json::json!({
@@ -145,17 +149,15 @@ fn command_variables_follow_the_approved_receipt_between_refreshes() {
         }))
         .unwrap(),
     );
-    site.catalog.assignments.push(other);
     let clean = Fixture::new();
     let package = publish(&clean, MANIFEST, TOOL);
     let clean_lock = clean.lock(&[&package]);
-    let refused = site.catalog.assignments.clone();
     let mut another = clean;
-    another.catalog.assignments = refused;
-    let denied = installer(&another, &adapter)
+    another.catalog.assignments = vec![other];
+    let denied = installer(&another, adapter)
         .plan(clean_lock, true, None)
         .unwrap_err();
-    assert!(installer(&another, &adapter).list().unwrap().is_empty());
+    assert!(installer(&another, adapter).list().unwrap().is_empty());
     assert_eq!(
         denied.cause(),
         Some(LifecycleCause::Manifest(ManifestErrorCode::ReservedRoute))
@@ -247,6 +249,27 @@ fn assigning_an_occupied_root_names_and_preserves_the_active_module() {
         .map(|row| row.receipt)
         .collect();
     assert_eq!(live, previous.receipts);
+}
+
+pub(super) fn native_link(site: &Fixture) {
+    let adapter = admission(&[]);
+    let installer = installer(site, &adapter);
+    let directory = site.link_dir("one");
+    std::fs::write(directory.join(MANIFEST), TOOL).unwrap();
+    let candidate = installer.capture_link(&directory, &Uninterrupted).unwrap();
+    let lock = adapter
+        .link_lock(&site.catalog.scope, &candidate, None)
+        .unwrap();
+    let plan = installer.plan(lock, true, Some(&candidate)).unwrap();
+    installer
+        .install(
+            &plan,
+            &plan.authorize(|_| true).unwrap(),
+            Some(candidate),
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )
+        .unwrap();
 }
 
 fn installer<'a>(

@@ -70,6 +70,11 @@ pub(crate) fn run(
     }
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
+    if path == ["install"]
+        || (path == ["link"] && args.get_one::<PathBuf>("dependency-lock").is_some())
+    {
+        InstallPlan::check_catalog_install(roots.user())?;
+    }
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
@@ -383,6 +388,8 @@ pub(crate) fn confirm_install(
     heading: &str,
     preapproved: Option<&ApprovedRelease>,
 ) -> Result<InstallApproval, HostError> {
+    plan.check_rollback()?;
+    store.check_approval()?;
     let mut untrusted = Vec::new();
     let mut report = format!(
         "{heading}Install in {} at generation {}{}.",

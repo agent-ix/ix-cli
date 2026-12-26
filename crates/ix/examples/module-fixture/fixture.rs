@@ -31,6 +31,20 @@ const ABANDONED: Duration = Duration::from_secs(20);
 pub(crate) fn run() -> ExitCode {
     let args = env::args_os().skip(1).collect::<Vec<_>>();
     let program = env::args_os().next().unwrap_or_default();
+    if matches!(
+        Path::new(&program)
+            .file_name()
+            .and_then(|part| part.to_str()),
+        Some("kubectl" | "helm" | "docker")
+    ) {
+        if let Some(home) = env::var_os("HOME") {
+            let _ = fs::write(
+                Path::new(&home).join("broker-effect"),
+                program.as_encoded_bytes(),
+            );
+        }
+        return ExitCode::FAILURE;
+    }
     let result = if Path::new(&program).ends_with("xdg-open") {
         browse(&args)
     } else if args.is_empty() {
@@ -348,6 +362,20 @@ fn structured() -> Result<ExitCode> {
             }
             let reply = module.reply()?;
             module.ok(&reply.to_string())?;
+        }
+        "window-operation" => {
+            module.ready()?;
+            // Empty parameters cannot describe a deployment. Observe the actual
+            // broker decision before converting its refusal to a terminal report.
+            module.request("ix.local.up", 1, &json!({}))?;
+            let reply = module.reply()?;
+            if reply == "capability_denied" {
+                module.finish(TerminalReport::Refused {
+                    message: reply.to_string(),
+                })?;
+            } else {
+                module.ok(&reply.to_string())?;
+            }
         }
         "broker-request" => {
             module.ready()?;

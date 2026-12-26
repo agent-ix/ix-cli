@@ -124,74 +124,61 @@ fn refused_unchanged(
     "FR-203-AC-8"
 )]
 fn withdrawal_follows_the_receipt_after_refresh_and_source_removal() {
-    use ix_marketplace::{CatalogCache, Marketplace, NativeFetcher, SearchMode, SearchRequest};
+    use ix_marketplace::lifecycle::{ArtifactOrigin, ArtifactProvider, ArtifactRequest};
     let fixture = Fixture::new();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let (path, mut history) = super::linked_receipt(&fixture);
     let installer = fixture.installer();
-    let lock = fixture.lock(&[&tool]);
-    let publication = add(&installer, lock.clone(), true, &Uninterrupted).unwrap();
-    let binding = bound(&installer, "tool", "tool");
-    let source = fixture.catalog.source.clone();
-    let cache = fixture.root.join("cache");
-    let registry = fixture.root.join("marketplace");
-    let search = |source: &ix_marketplace::CatalogSource| {
-        let cache = CatalogCache::new(&cache).with_registry(&registry);
-        Marketplace::try_new([source.clone()], cache, NativeFetcher::new())
-            .unwrap()
-            .search(SearchRequest {
-                source: None,
-                query: None,
-                mode: SearchMode::Refresh,
-                now: 1,
-            })
-            .unwrap()
+    let catalog = json!("fixture");
+    *history.pointer_mut("/receipts/0/origin").unwrap() = json!({"kind":"catalog"});
+    *history.pointer_mut("/receipts/0/verification").unwrap() = json!(1);
+    *history.pointer_mut("/receipts/0/artifact/source").unwrap() = catalog.clone();
+    *history
+        .pointer_mut("/receipts/0/lock/artifacts/0/artifact/source")
+        .unwrap() = catalog;
+    *history.pointer_mut("/active/0/trust/0/1").unwrap() = json!(1);
+    let identity: ix_marketplace::ArtifactIdentity =
+        serde_json::from_value(history.pointer("/receipts/0/artifact").unwrap().clone()).unwrap();
+    let registration = fixture
+        .catalog
+        .registration(ArtifactRequest {
+            scope: &fixture.catalog.scope,
+            identity: &identity,
+            origin: &ArtifactOrigin::Catalog,
+        })
+        .unwrap();
+    let fields = super::receipt_fields(&mut history);
+    fields.insert("registration".to_owned(), json!(registration));
+    fields.insert("review".to_owned(), json!(null));
+    fs::write(&path, history.to_string()).unwrap();
+    let binding = bound(&installer, "linked", "linked");
+    let directory = fixture.root.join("marketplace");
+    fs::create_dir_all(&directory).unwrap();
+    let ledger = directory.join(format!("withdrawals-{}.json", hex::encode(registration)));
+    let retain = |status: &str, revision: u64| {
+        let decisions = json!([{
+            "module":identity.module,"version":identity.version,"digests":[identity.digest],
+            "status":status, "reason":"Incorrect output", "revision":revision, "replacement":"1.1.0"
+        }]);
+        fs::write(&ledger, decisions.to_string()).unwrap();
     };
-    let publish = |status: &str, revision: u64| {
-        fixture.edit_index(|index| {
-            index["withdrawals"] = json!([{
-                "module":"fixture/tool","version":"1.0.0","digests":[tool.digest()],
-                "status":status,"reason":"Incorrect output","revision":revision,
-                "replacement":"1.0.1"
-            }]);
-        });
-        search(&source)
-    };
-    assert_eq!(
-        publish("advisory", 2).rows,
-        Vec::<ix_marketplace::CatalogRow>::new()
-    );
+    retain("advisory", 2);
     assert!(installer.authorize(&binding).is_ok());
-    let refused = installer.plan(lock, true, None).err().unwrap();
-    assert_eq!(refused.code(), LifecycleCode::ReleaseWithdrawn);
-    assert!(refused.to_string().contains("1.0.1"));
-    assert_eq!(
-        receipt_action(&installer, ReceiptAction::Rollback, &publication.receipts)
-            .unwrap_err()
-            .code(),
-        LifecycleCode::ReleaseWithdrawn
-    );
-    assert!(!publish("blocked", 2).failures.is_empty());
-    assert!(installer.authorize(&binding).is_ok());
-    assert_eq!(
-        publish("blocked", 3).rows,
-        Vec::<ix_marketplace::CatalogRow>::new()
-    );
-    assert_eq!(
-        publish("lifted", 1).rows,
-        Vec::<ix_marketplace::CatalogRow>::new()
-    );
-    fixture.edit_index(|index| index["withdrawals"] = json!([]));
-    assert_eq!(
-        search(&source).rows,
-        Vec::<ix_marketplace::CatalogRow>::new()
-    );
-    fs::remove_dir_all(&cache).unwrap();
+    retain("blocked", 3);
+    fixture.publish("linked", "1.0.0", Manifest::command("linked"));
     fs::remove_file(&fixture.catalog.index).unwrap();
+    let before = files(&fixture.root);
+    let blocked = installer.authorize(&binding).err().unwrap();
+    assert_eq!(blocked.code(), LifecycleCode::ReleaseWithdrawn);
+    assert!(blocked.to_string().contains("1.1.0"));
+    assert_eq!(installer.bindings().unwrap(), Vec::new());
+    assert_eq!(files(&fixture.root), before);
+    retain("lifted", 4);
+    assert!(installer.authorize(&binding).is_ok());
+    fixture.trust.authorize_module("linked", None);
     assert_eq!(
         installer.authorize(&binding).err().unwrap().code(),
-        LifecycleCode::ReleaseWithdrawn
+        LifecycleCode::TrustDenied
     );
-    assert_eq!(installer.bindings().unwrap().len(), 1);
 }
 
 /// A scope with one active module and an unpublished tool release.
