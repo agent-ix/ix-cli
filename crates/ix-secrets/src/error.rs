@@ -62,8 +62,10 @@ error_codes! {
     Interrupted => ("secret_interrupted", "Credential input was cancelled or unavailable. Use terminal stdin and stderr for protected input"),
     /// The isolated age selector is invalid or absent where required.
     AgeSelectionInvalid => ("secret_age_selection_invalid", "Select isolated age with IX_AGE_STORE=isolated"),
-    /// A shared age store can be read during coexistence.
-    SharedAgeReadOnly => ("secret_shared_age_read_only", "Edit shared age with the npm entrypoint or select isolated age"),
+    /// The npm entrypoint writes the shared age store, so Rust only reads it.
+    SharedAgeReadOnly => ("secret_shared_age_read_only", "Edit shared age with the npm entrypoint, take it over with ix config takeover, or select isolated age with IX_AGE_STORE=isolated"),
+    /// An `ix` on `PATH` is the TypeScript version, which writes shared age without a lock.
+    TypeScriptIxPresent => ("secret_typescript_ix_present", "The TypeScript ix on PATH also writes the shared age store. Remove or upgrade it and retry, or edit shared age with it"),
     /// Credential Manager, Keychain or Secret Service denied access.
     KeyringLocked => ("secret_keyring_locked", "Unlock the operating-system keyring, allow access if it asks, and retry. Over SSH, macOS cannot ask"),
     /// No compatible OS credential store is reachable.

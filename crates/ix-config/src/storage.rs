@@ -3,19 +3,22 @@
 
 //! Legacy-compatible namespace locking, reads and atomic publication (FR-076).
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ix_trace_rs::implements;
 use serde_json::Value;
 use tempfile::{Builder, NamedTempFile};
 
+use crate::confirmation::{confirmed, encode_record, stored_true};
 use crate::schema::Document;
 use crate::snapshot::{set_path, unregistered};
 use crate::{
-    ConfigError, ConfigRoots, ConfigSnapshot, Environment, FlagOverride, Namespace, Origin,
+    CoercedSetting, ConfigError, ConfigRoots, ConfigSnapshot, Environment, FlagOverride, Namespace,
+    Origin, STATE_DIRECTORY, confirmation_record,
 };
 
 /// Maximum number of bytes read from one namespace file.
@@ -37,7 +40,7 @@ impl<'a> ConfigStore<'a> {
     /// # Errors
     /// Returns an error if the namespace IDs are not unique.
     pub fn new(roots: ConfigRoots, namespaces: &'a [Namespace]) -> Result<Self, ConfigError> {
-        let mut ids = std::collections::BTreeSet::new();
+        let mut ids = BTreeSet::new();
         if !namespaces.iter().all(|entry| ids.insert(entry.id())) {
             return Err(ConfigError::InvalidDeclaration("duplicate namespace ID"));
         }
@@ -125,14 +128,14 @@ impl<'a> ConfigStore<'a> {
         let value = namespace.parse_edit(&parts, raw)?;
         ensure_parent(&file)?;
         let _lock = WriterLock::acquire(&file)?;
-        let mut document = match read_document(&file)? {
-            ConfigFile::Absent | ConfigFile::Empty => Document::new(),
-            ConfigFile::Map(document) => document,
-        };
+        let (mut document, modified) = read_stored(&file)?;
         namespace.validate(document.clone())?;
+        let mut doubtful = self.doubtful(namespace, &document, modified);
+        doubtful.retain(|setting| !setting.stated_by(key, raw));
         set_path(&mut document, &parts, value);
         let validated = namespace.validate(document)?;
-        publish(&file, &encode(&file, &validated)?)?;
+        let contents = encode(&file, &validated)?;
+        self.commit(namespace, &contents, &validated, &doubtful)?;
         Ok(file)
     }
 
@@ -157,10 +160,7 @@ impl<'a> ConfigStore<'a> {
         let file = self.roots.user_file(namespace.id());
         ensure_parent(&file)?;
         let _lock = WriterLock::acquire(&file)?;
-        let mut document = match read_document(&file)? {
-            ConfigFile::Absent | ConfigFile::Empty => Document::new(),
-            ConfigFile::Map(document) => document,
-        };
+        let (mut document, modified) = read_stored(&file)?;
         // Compare the value after schema defaults, the form in which callers observed it.
         let validated = namespace.validate(document.clone())?;
         if entries(&validated, map).and_then(|entries| entries.get(name)) != expected {
@@ -169,6 +169,7 @@ impl<'a> ConfigStore<'a> {
         if expected.is_none() || !remove {
             return Ok(());
         }
+        let doubtful = self.doubtful(namespace, &document, modified);
         let mut current = Some(&mut document);
         for part in map.split('.') {
             current = current
@@ -179,7 +180,8 @@ impl<'a> ConfigStore<'a> {
             entries.remove(name);
         }
         namespace.validate(document.clone())?;
-        publish(&file, &encode(&file, &document)?)
+        let contents = encode(&file, &document)?;
+        self.commit(namespace, &contents, &document, &doubtful)
     }
 
     /// Run an explicit whole-file editing transaction.
@@ -232,14 +234,104 @@ impl<'a> ConfigStore<'a> {
         editor(&staged)?;
         let edited = read_bytes(&staged)?.ok_or(ConfigError::EditorFailed)?;
         let _lock = WriterLock::acquire(&file)?;
-        if read_bytes(&file)? != original {
+        let (current, modified) = match observe(&file)? {
+            Some((bytes, modified)) => (Some(bytes), modified),
+            None => (None, None),
+        };
+        if current != original {
             return Err(ConfigError::EditConflict(file));
         }
         let document =
             decode(&file, &edited)?.ok_or_else(|| ConfigError::InvalidYaml(file.clone()))?;
-        namespace.validate(document)?;
-        publish(&file, &edited)?;
+        namespace.validate(document.clone())?;
+        let doubtful = match current.map(|bytes| decode(&file, &bytes)).transpose() {
+            Ok(stored) => self.doubtful(namespace, &stored.flatten().unwrap_or_default(), modified),
+            // The earlier values of a file without a readable mapping are unknown.
+            Err(_) => stored_true(namespace.id(), &document),
+        };
+        self.commit(namespace, &edited, &document, &doubtful)?;
         Ok(file)
+    }
+
+    /// Settings of the user layer in which a stored `true` may come from the npm `ix`.
+    ///
+    /// The npm `ix` stores `true` in them for any entered text. An unreadable file supplies
+    /// no setting, because its own diagnosis reports it.
+    #[must_use]
+    #[implements("FR-204-AC-4", "FR-204-AC-9")]
+    pub fn doubtful_settings(&self) -> Vec<CoercedSetting> {
+        self.namespaces
+            .iter()
+            .filter(|namespace| {
+                CoercedSetting::ALL
+                    .iter()
+                    .any(|setting| setting.namespace() == namespace.id().as_str())
+            })
+            .filter_map(|namespace| {
+                let file = self.roots.user_file(namespace.id());
+                let (document, modified) = read_stored(&file).ok()?;
+                Some(self.doubtful(*namespace, &document, modified))
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Record of the confirmed settings in one namespace file.
+    fn confirmations(&self, namespace: Namespace) -> PathBuf {
+        self.roots
+            .user()
+            .join(STATE_DIRECTORY)
+            .join(confirmation_record(namespace.id()))
+    }
+
+    /// Unconfirmed `true` settings in the stored document of a namespace.
+    fn doubtful(
+        &self,
+        namespace: Namespace,
+        document: &Document,
+        modified: Option<SystemTime>,
+    ) -> BTreeSet<CoercedSetting> {
+        let mut settings = stored_true(namespace.id(), document);
+        // A record that cannot be read confirms nothing.
+        if !settings.is_empty()
+            && let Some(modified) = modified
+            && let Ok(Some(record)) = read_bytes(&self.confirmations(namespace))
+        {
+            for confirmed in confirmed(&record, modified) {
+                settings.remove(&confirmed);
+            }
+        }
+        settings
+    }
+
+    /// Publish a namespace file under its held lock, and confirm its other `true` settings.
+    ///
+    /// The record is published first and names the staged file's modification time, which the
+    /// replacement keeps. If the replacement does not follow, the record fits no file and the
+    /// earlier settings need a new confirmation.
+    #[implements("FR-204-AC-8", "FR-204-AC-9")]
+    fn commit(
+        &self,
+        namespace: Namespace,
+        contents: &[u8],
+        document: &Document,
+        doubtful: &BTreeSet<CoercedSetting>,
+    ) -> Result<(), ConfigError> {
+        let file = self.roots.user_file(namespace.id());
+        let staged = stage(&file, contents)?;
+        let mut confirmed = stored_true(namespace.id(), document);
+        confirmed.retain(|setting| !doubtful.contains(setting));
+        let record = self.confirmations(namespace);
+        if !confirmed.is_empty() || record.symlink_metadata().is_ok() {
+            let modified = staged
+                .as_file()
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .map_err(|error| ConfigError::io("inspect", &file, error))?;
+            ensure_parent(&record)?;
+            publish(&record, &encode_record(modified, confirmed)?)?;
+        }
+        replace(staged, &file).map_err(|error| ConfigError::io("replace", &file, error))
     }
 }
 
@@ -317,6 +409,14 @@ pub(crate) fn read_document(path: &Path) -> Result<ConfigFile, ConfigError> {
     })
 }
 
+/// Read a document for an update, with the modification time of the same open file.
+fn read_stored(path: &Path) -> Result<(Document, Option<SystemTime>), ConfigError> {
+    let Some((bytes, modified)) = observe(path)? else {
+        return Ok((Document::new(), None));
+    };
+    Ok((decode(path, &bytes)?.unwrap_or_default(), modified))
+}
+
 fn entries<'a>(document: &'a Document, map: &str) -> Option<&'a Document> {
     map.split('.').try_fold(document, |document, part| {
         document.get(part).and_then(Value::as_object)
@@ -343,6 +443,11 @@ fn encode(path: &Path, document: &Document) -> Result<Vec<u8>, ConfigError> {
 }
 
 fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
+    Ok(observe(path)?.map(|(bytes, _)| bytes))
+}
+
+/// Read a file and the modification time of the same open file, where the platform has one.
+fn observe(path: &Path) -> Result<Option<(Vec<u8>, Option<SystemTime>)>, ConfigError> {
     let Some(file) = open_regular(path)? else {
         return Ok(None);
     };
@@ -366,7 +471,7 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_CONFIG_FILE_BYTES) {
         return Err(ConfigError::FileTooLarge(path.into()));
     }
-    Ok(Some(bytes))
+    Ok(Some((bytes, metadata.modified().ok())))
 }
 
 #[cfg(unix)]
@@ -426,12 +531,14 @@ fn temp_file(path: &Path) -> Result<NamedTempFile, ConfigError> {
 }
 
 fn publish(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
-    publish_with(path, contents, |staged, destination| {
-        staged
-            .persist(destination)
-            .map(drop)
-            .map_err(|error| error.error)
-    })
+    publish_with(path, contents, replace)
+}
+
+fn replace(staged: NamedTempFile, destination: &Path) -> io::Result<()> {
+    staged
+        .persist(destination)
+        .map(drop)
+        .map_err(|error| error.error)
 }
 
 #[implements("FR-076-AC-2")]
@@ -440,12 +547,17 @@ fn publish_with(
     contents: &[u8],
     replace: impl FnOnce(NamedTempFile, &Path) -> io::Result<()>,
 ) -> Result<(), ConfigError> {
+    let staged = stage(path, contents)?;
+    replace(staged, path).map_err(|error| ConfigError::io("replace", path, error))
+}
+
+fn stage(path: &Path, contents: &[u8]) -> Result<NamedTempFile, ConfigError> {
     let mut staged = temp_file(path)?;
     staged
         .write_all(contents)
         .and_then(|()| staged.as_file().sync_all())
         .map_err(|error| ConfigError::io("write", path, error))?;
-    replace(staged, path).map_err(|error| ConfigError::io("replace", path, error))
+    Ok(staged)
 }
 
 struct WriterLock(PathBuf);

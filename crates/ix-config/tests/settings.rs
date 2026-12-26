@@ -11,10 +11,11 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::Duration;
 
 use ix_config::{
-    CLUSTERS, CORE, ClusterPorts, ConfigError, ConfigRoots, ConfigStore, ErrorCode, Field,
-    FieldKind, FileState, FlagOverride, LOCAL, LocalIngress, Namespace, NamespaceId, Origin,
+    CLUSTERS, CORE, ClusterPorts, CoercedSetting, ConfigError, ConfigRoots, ConfigStore, ErrorCode,
+    Field, FieldKind, FileState, FlagOverride, LOCAL, LocalIngress, Namespace, NamespaceId, Origin,
     OwnerFile,
 };
 use ix_trace_rs::trace;
@@ -350,7 +351,13 @@ fn protects_prior_bytes_and_allows_explicit_repair() -> Result<(), Box<dyn Error
         store.snapshot("core", &empty_env, &[])?.get("theme"),
         Some(&json!("light"))
     );
-    assert_eq!(fixture.path("user").read_dir()?.count(), 1);
+    let mut left = fixture
+        .path("user")
+        .read_dir()?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    left.sort();
+    assert_eq!(left, ["config.yaml", "rust-state"]);
     Ok(())
 }
 
@@ -688,5 +695,137 @@ fn an_owner_file_is_replaced_as_a_whole_or_kept() -> Result<(), Box<dyn Error>> 
     assert_eq!(file.read()?.as_deref(), Some(b"first".as_slice()));
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
     assert!(file.read().is_err());
+    Ok(())
+}
+
+/// Writes a file as another program does, at a later modification time.
+fn other_program_writes(path: &Path, yaml: &str) -> std::io::Result<()> {
+    let earlier = path
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    write_private(path, yaml)?;
+    let file = File::options().write(true).open(path)?;
+    match earlier {
+        Some(earlier) => file.set_modified(earlier + Duration::from_millis(5)),
+        None => Ok(()),
+    }
+}
+
+#[trace("FR-204-AC-4", "FR-204-AC-8", "FR-204-AC-9")]
+#[test]
+fn a_stored_true_is_doubtful_until_a_rust_edit_states_it() -> Result<(), Box<dyn Error>> {
+    use CoercedSetting::{ExternalDomain, Telemetry, UpdateCheck};
+
+    const NPM_CORE: &str = "telemetry:\n  enabled: true\nupdateCheck:\n  enabled: true\n";
+    let fixture = Fixture::new()?;
+    let store = fixture.store(true)?;
+    let core = fixture.yaml("user/config.yaml", NPM_CORE)?;
+    fixture.yaml(
+        "user/config.d/local.yaml",
+        "domain:\n  enableExternal: true\n",
+    )?;
+    assert_eq!(
+        store.doubtful_settings(),
+        [Telemetry, UpdateCheck, ExternalDomain]
+    );
+    assert!(!fixture.path("user/rust-state").exists());
+
+    // An edit of another setting keeps the values and confirms nothing.
+    store.set("core", "theme", "dark")?;
+    store.set("core", "updateCheck", r#"{"intervalHours":12}"#)?;
+    store.edit("core", |stage| {
+        let edited = fs::read_to_string(stage).expect("staged settings") + "# comment\n";
+        fs::write(stage, edited).expect("write the staged settings");
+        Ok(())
+    })?;
+    store.set("local", "domain.external", "public.invalid")?;
+    assert_eq!(
+        store.doubtful_settings(),
+        [Telemetry, UpdateCheck, ExternalDomain]
+    );
+    let snapshot = store.snapshot("local", &empty_env, &[])?;
+    assert_eq!(snapshot.get("domain.enableExternal"), Some(&json!(true)));
+
+    // Either value settles a setting, and later edits of other settings keep that.
+    store.set("core", "telemetry.enabled", "true")?;
+    store.set("core", "updateCheck.enabled", "false")?;
+    store.set("local", "domain", r#"{"enableExternal":true}"#)?;
+    store.set("core", "theme", "light")?;
+    store.edit("core", |stage| {
+        let edited = fs::read_to_string(stage).expect("staged settings") + "# comment\n";
+        fs::write(stage, edited).expect("write the staged settings");
+        Ok(())
+    })?;
+    assert_eq!(store.doubtful_settings(), []);
+
+    // Another program that keeps the stored values makes them doubtful again.
+    let confirmed = fs::read_to_string(&core)?;
+    other_program_writes(&core, &confirmed)?;
+    assert_eq!(store.doubtful_settings(), [Telemetry]);
+    store.set("core", "theme", "dark")?;
+    assert_eq!(store.doubtful_settings(), [Telemetry]);
+    Ok(())
+}
+
+#[trace("FR-204-AC-9")]
+#[test]
+fn a_true_that_rust_adds_is_confirmed() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let store = fixture.store(true)?;
+    // The schema default is stored with the first setting.
+    let core = store.set("core", "theme", "dark")?;
+    assert!(fs::read_to_string(&core)?.contains("enabled: true"));
+    assert_eq!(store.doubtful_settings(), []);
+
+    store.edit("core", |stage| {
+        fs::write(stage, "telemetry:\n  enabled: true\n").expect("write the staged settings");
+        Ok(())
+    })?;
+    assert_eq!(store.doubtful_settings(), []);
+
+    // The earlier values of an undecodable file are unknown.
+    other_program_writes(&core, "telemetry: [\n")?;
+    assert_eq!(store.doubtful_settings(), []);
+    store.edit("core", |stage| {
+        fs::write(stage, "telemetry:\n  enabled: true\n").expect("write the staged settings");
+        Ok(())
+    })?;
+    assert_eq!(store.doubtful_settings(), [CoercedSetting::Telemetry]);
+    Ok(())
+}
+
+#[trace("FR-204-AC-9", "FR-128-AC-1")]
+#[test]
+fn removing_a_map_entry_keeps_and_adds_no_confirmation() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let store = fixture.store(true)?;
+    let yaml = "domain:\n  enableExternal: true\ntunnel:\n  exposed:\n    docs: {}\n    blog: {}\n";
+    let path = fixture.yaml("user/config.d/local.yaml", yaml)?;
+    let entry = json!({"hostname": null});
+    let remove = |name| store.check_entry("local", "tunnel.exposed", name, Some(&entry), true);
+    remove("docs")?;
+    assert_eq!(store.doubtful_settings(), [CoercedSetting::ExternalDomain]);
+    store.set("local", "domain.enableExternal", "true")?;
+    remove("blog")?;
+    assert_eq!(store.doubtful_settings(), []);
+    let stored = fs::read_to_string(&path)?;
+    other_program_writes(&path, &stored)?;
+    assert_eq!(store.doubtful_settings(), [CoercedSetting::ExternalDomain]);
+    Ok(())
+}
+
+#[trace("FR-204-AC-9", "FR-076-AC-2")]
+#[test]
+fn an_unwritable_confirmation_record_keeps_the_earlier_file() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let store = fixture.store(true)?;
+    let original = "telemetry:\n  enabled: false\n";
+    let core = fixture.yaml("user/config.yaml", original)?;
+    fixture.yaml("user/rust-state", "not a directory\n")?;
+    store
+        .set("core", "telemetry.enabled", "true")
+        .expect_err("the confirmation cannot be recorded");
+    assert_eq!(fs::read_to_string(&core)?, original);
     Ok(())
 }

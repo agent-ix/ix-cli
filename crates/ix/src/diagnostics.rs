@@ -114,6 +114,7 @@ pub(crate) enum HostError {
     Secrets {
         error: SecretsError,
         store: Option<std::path::PathBuf>,
+        remedy: Option<&'static str>,
     },
     #[error(transparent)]
     Lifecycle(#[from] LifecycleError),
@@ -127,7 +128,11 @@ pub(crate) enum HostError {
 
 impl From<SecretsError> for HostError {
     fn from(error: SecretsError) -> Self {
-        Self::Secrets { error, store: None }
+        Self::Secrets {
+            error,
+            store: None,
+            remedy: None,
+        }
     }
 }
 
@@ -245,7 +250,11 @@ impl HostError {
             Self::Marketplace(error) => {
                 return write(marketplace::record(error, &error.to_string()));
             }
-            Self::Secrets { error, store } => {
+            Self::Secrets {
+                error,
+                store,
+                remedy,
+            } => {
                 let subject = store.as_ref().map(|path| path.display().to_string());
                 let path = error.path().map(|path| path.display().to_string());
                 return write(
@@ -254,6 +263,7 @@ impl HostError {
                             subject: subject.as_deref(),
                             path: path.as_deref(),
                             reason: error.filesystem(),
+                            remedy: *remedy,
                             ..DiagnosticFields::default()
                         },
                     ),
@@ -346,6 +356,7 @@ const fn secrets_outcome(reason: SecretsErrorCode) -> Outcome {
         | SecretsErrorCode::Interrupted
         | SecretsErrorCode::CatalogBindingDenied
         | SecretsErrorCode::SharedAgeReadOnly
+        | SecretsErrorCode::TypeScriptIxPresent
         | SecretsErrorCode::KeyringLocked
         | SecretsErrorCode::KeyringUnavailable
         | SecretsErrorCode::IdentityMissing

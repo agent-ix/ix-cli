@@ -13,8 +13,8 @@ use std::cell::Cell;
 mod policy;
 
 use policy::{
-    AgeMutation, AgeSelection, AgeWriteRefusal, BackendMode, BackendPlan, authorize_age_write,
-    authorizes_catalog, select_backend,
+    AgeMutation, AgeSelection, AgeWriteRefusal, BackendMode, BackendPlan, SharedWriter,
+    authorize_age_write, authorizes_catalog, select_backend,
 };
 
 fn arbitrary_mode() -> BackendMode {
@@ -90,23 +90,29 @@ fn recorded_success_or_failure_is_returned_without_observations() {
 }
 
 #[kani::proof]
-fn shared_age_mutations_are_refused_with_the_operation_specific_reason() {
+fn shared_age_mutations_follow_the_writer_and_the_operation() {
     let mutation = if kani::any() {
         AgeMutation::Entry
     } else {
         AgeMutation::Import
     };
-    let refusal = match mutation {
-        AgeMutation::Entry => AgeWriteRefusal::SharedReadOnly,
-        AgeMutation::Import => AgeWriteRefusal::IsolatedSelectionRequired,
+    let writer = if kani::any() {
+        SharedWriter::Npm
+    } else {
+        SharedWriter::Rust
+    };
+    let decision = match (mutation, writer) {
+        (AgeMutation::Entry, SharedWriter::Npm) => Err(AgeWriteRefusal::SharedReadOnly),
+        (AgeMutation::Entry, SharedWriter::Rust) => Ok(()),
+        (AgeMutation::Import, _) => Err(AgeWriteRefusal::IsolatedSelectionRequired),
     };
 
     assert_eq!(
-        authorize_age_write(AgeSelection::Shared, mutation),
-        Err(refusal)
+        authorize_age_write(AgeSelection::Shared, writer, mutation),
+        decision
     );
     assert_eq!(
-        authorize_age_write(AgeSelection::Isolated, mutation),
+        authorize_age_write(AgeSelection::Isolated, writer, mutation),
         Ok(())
     );
 }

@@ -61,7 +61,7 @@ fn session(
     Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        AgeStores::new(root.to_owned(), selector.map(OsString::from)),
+        AgeStores::new(root.to_owned(), selector.map(OsString::from), None),
         (|_| None) as fn(&str) -> Option<OsString>,
     )
 }

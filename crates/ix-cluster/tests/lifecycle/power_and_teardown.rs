@@ -224,3 +224,59 @@ fn delete_interrupted_after_its_effect_is_observed_as_absent_on_retry()
     assert_eq!(fixture.writes(), ["kind delete example"]);
     Ok(())
 }
+
+/// The npm `ix` creates one control-plane node from a kind configuration that binds host paths.
+/// It stores nothing about the cluster, so the kind and Docker state is all that carries over.
+#[test]
+#[trace("FR-204-AC-3")]
+fn a_cluster_from_the_npm_ix_reports_stops_starts_and_is_deleted()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(Target::try_new(None)?.name(), "platform");
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.borrow_mut();
+        state.ids.remove(WORKER);
+        state.powers.remove(WORKER);
+        state.mount = Some("/unused-npm-host-path".into());
+        state.lists = BTreeMap::from([
+            (
+                "nodes",
+                json!({"items": [{
+                    "metadata": {"name": CONTROL, "creationTimestamp": "2026-01-01T00:00:00Z"},
+                    "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                }]}),
+            ),
+            ("pods", json!({"items": []})),
+        ]);
+    }
+    let members = fixture.state.borrow().ids.clone();
+    let cluster = fixture.cluster(tmp.path())?;
+    assert_eq!(cluster.status()?.state, ClusterState::Ready);
+    let stopped = cluster.power(Power::Stop, None)?;
+    assert_eq!(outcomes(&stopped), [MemberOutcome::Stopped]);
+    assert_eq!(cluster.status()?.state, ClusterState::Halted);
+    let started = cluster.power(Power::Start, None)?;
+    assert_eq!(outcomes(&started), [MemberOutcome::Running]);
+    assert_eq!(started.api_ready, Some(true));
+    assert_eq!(cluster.status()?.state, ClusterState::Ready);
+    assert_eq!(fixture.state.borrow().ids, members);
+
+    let report = cluster.down(false, |question| {
+        Ok(match question {
+            Question::Delete(_) => PromptReply::Confirmed,
+            Question::Name(name) => PromptReply::Text(name.to_owned()),
+        })
+    })?;
+    assert_eq!(report, DownReport::Deleted);
+    assert_eq!(cluster.status()?.state, ClusterState::Absent);
+    assert_eq!(
+        fixture.writes(),
+        [
+            format!("stop {CONTROL}"),
+            format!("start {CONTROL}"),
+            "kind delete example".into(),
+        ]
+    );
+    Ok(())
+}

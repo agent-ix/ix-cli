@@ -12,11 +12,11 @@ use std::process::{Command, ExitCode};
 use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_config::{
-    CLUSTERS, CORE, ConfigError, ConfigRoots, ConfigSnapshot, ConfigStore, FileState, LOCAL,
-    Namespace, Origin, UPDATE,
+    CLUSTERS, CORE, CoercedSetting, ConfigError, ConfigRoots, ConfigSnapshot, ConfigStore,
+    FileState, LOCAL, Namespace, Origin, UPDATE,
 };
 use ix_trace_rs::implements;
-use ix_ui::{Completion, FrameStatus, ListingRow};
+use ix_ui::{Completion, DiagnosticFields, FrameStatus, ListingRow, Record};
 
 use crate::diagnostics::{HostError, configuration_record};
 use crate::dispatch::{InvocationOutput, write_output};
@@ -272,6 +272,53 @@ fn doctor(
     rows.push(("Configuration incidents".into(), failures.to_string()));
     print_listing(output, "ix config doctor", FrameStatus::Failed, &rows, None)?;
     Ok(Outcome::Partial.into())
+}
+
+/// Name each stored `true` that the npm `ix` may have written for another value.
+///
+/// Settings that cannot be read are reported by the command that needs them.
+#[implements("FR-204-AC-4", "FR-204-AC-8")]
+pub(crate) fn report_unconfirmed(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) {
+    let Ok(roots) = invocation_roots(args) else {
+        return;
+    };
+    let Ok(store) = ConfigStore::new(roots, &NAMESPACES) else {
+        return;
+    };
+    for setting in store.doubtful_settings() {
+        let effect = match setting {
+            CoercedSetting::Telemetry => "It does not turn telemetry on until you confirm it.",
+            CoercedSetting::UpdateCheck | CoercedSetting::ExternalDomain => {
+                "The stored value stays in effect."
+            }
+        };
+        let (namespace, key) = (setting.namespace(), setting.key());
+        let subject = format!("{namespace}.{key}");
+        let message = format!(
+            "{subject} is stored as true, which the npm ix also stores when false is entered. {effect}"
+        );
+        let remedy = format!(
+            "Run `{}` or `{}`.",
+            setting.command(true),
+            setting.command(false)
+        );
+        let path = store
+            .namespace(namespace)
+            .ok()
+            .map(|schema| store.roots().user_file(schema.id()).display().to_string());
+        // The command has its result, so a closed stderr changes nothing.
+        let _ = output.terminal.diagnostic(
+            Record::warning("setting_unconfirmed", &message).with_fields(DiagnosticFields {
+                subject: Some(&subject),
+                path: path.as_deref(),
+                remedy: Some(&remedy),
+                ..DiagnosticFields::default()
+            }),
+        );
+    }
 }
 
 fn print_incident(

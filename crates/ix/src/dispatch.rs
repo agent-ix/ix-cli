@@ -59,6 +59,16 @@ pub(crate) trait Providers {
     ) {
     }
 
+    /// Name the stored settings that need the operator's confirmation.
+    ///
+    /// This follows the output of the command and cannot change its result.
+    fn unconfirmed_settings(
+        &self,
+        _args: &ArgMatches,
+        _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+    }
+
     /// Read one snapshot of the active installation set.
     fn modules(&self) -> ModuleRegistry<'_> {
         ModuleRegistry::new(routes::reserved_roots())
@@ -137,6 +147,7 @@ impl Providers for BaseDistribution<'_> {
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
+            ["config", "takeover"] => crate::takeover::run(args, output),
             ["config", action] => crate::config::run(action, args, output),
             ["update"] if args.get_flag("modules") || args.contains_id("module") => {
                 crate::module_updates::update(args, self.catalog_fetcher, output)
@@ -189,6 +200,14 @@ impl Providers for BaseDistribution<'_> {
     ) {
         crate::update::automatic(args, self.catalog_fetcher, output);
     }
+
+    fn unconfirmed_settings(
+        &self,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+        crate::config::report_unconfirmed(args, output);
+    }
 }
 
 enum Operation<'a> {
@@ -220,7 +239,19 @@ impl VersionFormat {
 
 pub(crate) struct Selection<'a>(Operation<'a>);
 
-impl Selection<'_> {
+impl<'a> Selection<'a> {
+    /// The arguments of a built-in command after which doubtful settings are reported.
+    ///
+    /// A doctor always reports them. Another command does so where a person reads stderr.
+    #[implements("FR-204-AC-4")]
+    pub(crate) fn settings_report(&self, terminal: bool) -> Option<&'a ArgMatches> {
+        let Operation::Builtin(invocation) = &self.0 else {
+            return None;
+        };
+        let doctor = matches!(*invocation.route.0, ["doctor"] | ["config", "doctor"]);
+        (doctor || terminal).then_some(invocation.args)
+    }
+
     #[implements("FR-088-AC-1", "FR-088-AC-5", "FR-089-AC-1")]
     pub(crate) fn telemetry_operation(&self) -> Option<ix_telemetry::Operation> {
         use ix_telemetry::Operation as Observed;

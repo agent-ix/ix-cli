@@ -16,7 +16,7 @@ use ix_secrets::{
 use ix_trace_rs::trace;
 
 #[test]
-#[trace("FR-080-AC-9")]
+#[trace("FR-080-AC-9", "FR-204-AC-7")]
 fn age_operations_refuse_unverified_platforms_before_creating_state()
 -> Result<(), Box<dyn std::error::Error>> {
     let tmp = tempfile::tempdir()?;
@@ -28,7 +28,7 @@ fn age_operations_refuse_unverified_platforms_before_creating_state()
         let session = Session::new(
             BackendMode::AgeFile,
             SystemKeyring,
-            AgeStores::new(root.clone(), selector),
+            AgeStores::new(root.clone(), selector, None),
             |_: &str| None,
         );
         assert_eq!(
@@ -62,6 +62,16 @@ fn age_operations_refuse_unverified_platforms_before_creating_state()
                 code
             );
         }
+    }
+    let stores = AgeStores::new(root, None, None);
+    for refused in [
+        stores.check_takeover(&|| false),
+        stores.take_over(&|| false).map(drop),
+    ] {
+        assert_eq!(
+            refused.expect_err("unverified platform takeover").code(),
+            code
+        );
     }
     assert!(fs::read_dir(tmp.path())?.next().is_none());
     Ok(())

@@ -145,6 +145,7 @@ impl UserConfig {
             AgeStores::new(
                 admitted_root(self.0.roots().user()),
                 environment.var("IX_AGE_STORE"),
+                environment.var("PATH"),
             ),
         ))
     }

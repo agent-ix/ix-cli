@@ -141,7 +141,7 @@ fn shared_age_refuses_recording_bootstrap_before_any_provider_effect()
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        AgeStores::new(user_root.clone(), None),
+        AgeStores::new(user_root.clone(), None, None),
         (|_| None) as fn(&str) -> Option<OsString>,
     );
     let config = BootstrapConfig {

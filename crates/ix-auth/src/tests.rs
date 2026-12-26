@@ -284,7 +284,7 @@ fn command_sessions(
     let credentials = credentials(
         BackendMode::Keyring,
         keyring.clone(),
-        AgeStores::new(directory.to_owned(), None),
+        AgeStores::new(directory.to_owned(), None, None),
     );
     Ok(Sessions::new(config, credentials))
 }

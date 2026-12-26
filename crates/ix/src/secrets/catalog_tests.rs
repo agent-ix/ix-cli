@@ -222,7 +222,7 @@ fn locked_credentials<'a>(
     let session = Session::new(
         BackendMode::Keyring,
         keyring,
-        AgeStores::new(root.clone(), None),
+        AgeStores::new(root.clone(), None, None),
         no_env as fn(&str) -> Option<OsString>,
     );
     assert!(lookup.session.set(Ok((root, session))).is_ok());
@@ -646,7 +646,7 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        AgeStores::new(root.clone(), Some("isolated".into())),
+        AgeStores::new(root.clone(), Some("isolated".into()), None),
         no_env as fn(&str) -> Option<OsString>,
     );
     session
@@ -790,7 +790,7 @@ fn stored_authorization_stays_on_the_registered_tls_request() -> io::Result<()> 
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        AgeStores::new(root.clone(), Some("isolated".into())),
+        AgeStores::new(root.clone(), Some("isolated".into()), None),
         no_env as fn(&str) -> Option<OsString>,
     );
     session

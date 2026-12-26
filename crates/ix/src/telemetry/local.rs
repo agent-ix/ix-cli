@@ -12,7 +12,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use ix_config::{MAX_CONFIG_FILE_BYTES, telemetry_opt_in};
+use ix_config::{
+    CORE, MAX_CONFIG_FILE_BYTES, STATE_DIRECTORY, confirmation_record, telemetry_opt_in,
+};
 use ix_telemetry::{ExportError, Exporter, OperationEvent};
 use ix_trace_rs::implements;
 use rustix::fd::OwnedFd;
@@ -43,22 +45,38 @@ pub(super) fn exporter(
     )))
 }
 
-#[implements("FR-087-AC-2", "FR-087-AC-4")]
+#[implements("FR-087-AC-2", "FR-087-AC-4", "FR-204-AC-8")]
 pub(super) fn file_opt_in(path: &Path) -> bool {
     let read = || {
         let root = root(path, false)?;
-        let fd = existing_file(&root, "config.yaml", OFlags::RDONLY, false)?.ok_or(Errno::NOENT)?;
-        let mut bytes = Vec::new();
-        File::from(fd)
-            .take(MAX_CONFIG_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
+        let settings = existing_file(&root, "config.yaml", OFlags::RDONLY, false)?;
+        let settings = File::from(settings.ok_or(Errno::NOENT)?);
+        let modified = settings
+            .metadata()
+            .and_then(|metadata| metadata.modified())
             .map_err(|_| Errno::IO)?;
-        Ok::<_, Errno>(
-            u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_CONFIG_FILE_BYTES)
-                && telemetry_opt_in(&bytes),
-        )
+        let state = open_directory(&root, STATE_DIRECTORY.as_ref(), false)?;
+        let record = confirmation_record(CORE.id());
+        let record = existing_file(&state, &record, OFlags::RDONLY, true)?.ok_or(Errno::NOENT)?;
+        Ok::<_, Errno>(telemetry_opt_in(
+            &contents(settings)?,
+            modified,
+            &contents(File::from(record))?,
+        ))
     };
     read().unwrap_or(false)
+}
+
+fn contents(file: File) -> rustix::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Errno::IO)?;
+    if u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_CONFIG_FILE_BYTES) {
+        Ok(bytes)
+    } else {
+        Err(Errno::FBIG)
+    }
 }
 
 pub(super) struct LocalExporter {

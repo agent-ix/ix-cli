@@ -129,7 +129,7 @@ impl Machine {
         let session = Session::new(
             BackendMode::Keyring,
             &vault,
-            AgeStores::new(self.fixture.root.path().to_owned(), None),
+            AgeStores::new(self.fixture.root.path().to_owned(), None, None),
             environment,
         );
         let tokens = RegistryTokens::new(&session, || Ok(None));
@@ -818,7 +818,7 @@ fn bind(
     let session = Session::new(
         BackendMode::Keyring,
         &vault,
-        AgeStores::new(machine.fixture.root.path().to_owned(), None),
+        AgeStores::new(machine.fixture.root.path().to_owned(), None, None),
         environment,
     );
     let tokens = RegistryTokens::new(&session, || Ok(None));

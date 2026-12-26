@@ -247,7 +247,7 @@ impl Site {
     /// Opens the store that the commands use.
     fn credentials(&self) -> Session<SystemKeyring, fn(&str) -> Option<OsString>> {
         let state = self.path("state").canonicalize().unwrap();
-        let stores = AgeStores::new(state, Some("isolated".into()));
+        let stores = AgeStores::new(state, Some("isolated".into()), None);
         Session::new(BackendMode::AgeFile, SystemKeyring, stores, |_| None)
     }
 
