@@ -108,16 +108,18 @@ Every status command has one exit rule. It exits 1 only when a read failed. `Abs
 | From | To | Trigger and guard | Failure and recovery |
 |---|---|---|---|
 | `Absent`, `Halted`, `Degraded`, `Ready`, `Unknown(api_unreadable)` | `Creating` | `init`. It resumes stopped members in place and never recreates an existing cluster. Preflight of tools, manifests, credentials and deadlines, then the lease. | The first failed stage ends the run. Later stages are `Skipped`. A new `init` observes and resumes. |
-| `Creating` | `Ready` | All selected bootstrap phases completed. | `Degraded` when the cluster exists, otherwise `Absent`. Completed effects stay. |
+| `Creating` | `Ready` | All selected bootstrap phases completed. | `Degraded` when the cluster exists, `Absent` when kind answers that it does not, and `Unknown` when the evidence cannot be read. Completed effects stay. |
 | `Ready`, `Degraded`, `Halted`, `Unknown(api_unreadable)` | `Halting` | `stop`. The member set is unchanged. A stopped member gets no effect, so a repeated `stop` of a `Halted` cluster changes nothing. | Each node reports its own outcome. A mixed result is `Degraded`. |
 | `Halting` | `Halted` | Every member was observed stopped. | `Degraded` or `Unknown`. Run `stop` again. |
 | `Halted`, `Degraded`, `Ready`, `Unknown(api_unreadable)` | `Starting` | `start`. The member set is unchanged. A running member gets no effect, so a repeated `start` of a `Ready` cluster only waits for the API. | Each node reports its own outcome. |
-| `Starting` | `Ready` | Members run and the API answers before its deadline. | `Degraded` with `api_not_ready`. A tunnel failure adds a warning and does not change the state. |
+| `Starting` | `Ready` | Members run and the API answers before its deadline. | `Degraded` with `api_not_ready`, or `Unknown` when the evidence cannot be read. A tunnel failure adds a warning and does not change the state. |
 | `Ready`, `Degraded`, `Halted`, `Unknown(api_unreadable)` | `Deleting` | `down`. Two confirmations or `--yes`, the same members as displayed. | `Unknown` until observed again. |
-| `Deleting` | `Absent` | kind no longer lists the target. | `Degraded` with `cluster_failed`. |
+| `Deleting` | `Absent` | kind no longer lists the target. | `Degraded` with `cluster_failed`, or `Unknown` when the evidence cannot be read. |
 | `Unknown(reason)` | the proven state | The next invocation observes the cluster again. No effect is needed. | `Unknown`. |
 
 `Unknown(membership_unreadable)` refuses `init`, `start`, `stop` and `down`. `Unknown(api_unreadable)` refuses every operation that needs the Kubernetes API. `init`, `start`, `stop` and `down` rest on proven members, so they stay available and can repair the cluster.
+
+The FSL model in `crates/ix-cluster/verification/` states these rows. It proves that every state can be reached, that a path to `Ready` and to `Absent` remains from each of them, and which state can start each command. A change of a row changes the model too.
 
 The bootstrap phases are the thirteen values of `Phase` in `ix-cluster`. Each has the result `Running`, `Completed`, `Failed`, `Skipped` or `Interrupted`.
 

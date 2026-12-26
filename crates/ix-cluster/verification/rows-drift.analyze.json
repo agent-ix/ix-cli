@@ -77,13 +77,7 @@
         "claim": "InitFromHalted"
       },
       {
-        "claim": "InitFromUnknownMembers"
-      },
-      {
         "claim": "InitFromUnknownApi"
-      },
-      {
-        "claim": "StopFromAbsent"
       },
       {
         "claim": "StopFromReady"
@@ -95,13 +89,7 @@
         "claim": "StopFromHalted"
       },
       {
-        "claim": "StopFromUnknownMembers"
-      },
-      {
         "claim": "StopFromUnknownApi"
-      },
-      {
-        "claim": "StartFromAbsent"
       },
       {
         "claim": "StartFromReady"
@@ -113,13 +101,7 @@
         "claim": "StartFromHalted"
       },
       {
-        "claim": "StartFromUnknownMembers"
-      },
-      {
         "claim": "StartFromUnknownApi"
-      },
-      {
-        "claim": "DownFromAbsent"
       },
       {
         "claim": "DownFromReady"
@@ -131,16 +113,13 @@
         "claim": "DownFromHalted"
       },
       {
-        "claim": "DownFromUnknownMembers"
-      },
-      {
         "claim": "DownFromUnknownApi"
       },
       {
-        "claim": "NoInitStopStartFromUnknownMembers"
+        "claim": "NoMutationFromUnknownMembers"
       },
       {
-        "claim": "NoDownFromUnknownMembers"
+        "claim": "NoStopStartDownFromAbsent"
       }
     ]
   }

@@ -3,9 +3,7 @@ language "ix:native" edition "1-draft";
 // Copyright (C) 2026 Agent-IX
 
 // FR-209: data of the AD-004 cluster lifecycle model. The rules are in
-// cluster-lifecycle.fsl. `prose` adds the AD-004 prose rules for the two
-// Unknown states to the transition rows. `drift` lets any observation follow
-// any settled state.
+// cluster-lifecycle.fsl. `drift` lets any observation follow any settled state.
 domain "ix-cli/cluster";
 enum State { Absent, Creating, Ready, Degraded, Halting, Halted, Starting, Deleting, UnknownMembers, UnknownApi }
 enum Op { None, Init, Stop, Start, Down }
@@ -13,7 +11,6 @@ object Cluster {
   state: State;
   last: Op;
   source: State;
-  prose: Boolean;
   drift: Boolean;
   operation init() modifies self.state, self.last, self.source;
   operation stop() modifies self.state, self.last, self.source;

@@ -4,10 +4,10 @@
 // FR-209: the AD-004 cluster lifecycle transitions and the claims checked over
 // every reachable state. Checked with FSL 0.4.0:
 //   fsl analyze --format json --limit replay.input_bytes=33554432 rows.analyze.json
-// rows: the transition rows alone. prose: the rows plus the AD-004 prose for the
-// two Unknown states. -drift: any settled observation may follow any other.
-// A `<Operation>From<State>` claim is refuted when that state never starts the
-// operation, so a refutation is a result to compare with AD-004.
+// rows: the transition rows. rows-drift: any settled observation may also follow
+// any other. Every claim is proved in both runs. A `<Operation>From<State>` claim
+// says that the operation can start from that state. The invariants name the
+// states that never start one.
 language "ix:native" edition "1-draft";
 profile v = "filament.model.complete/v1";
 model C = "ix-cli/cluster";
@@ -15,30 +15,28 @@ model C = "ix-cli/cluster";
 // AD-004 transition rows: the From column of each mutation.
 pre InitFrom using v on C::Cluster::init {
   self.state = C::State::Absent or self.state = C::State::Halted or self.state = C::State::Degraded
-    or self.state = C::State::Ready or (self.prose and self.state = C::State::UnknownApi)
+    or self.state = C::State::Ready or self.state = C::State::UnknownApi
 }
 post InitTo using v on C::Cluster::init {
   self.state = C::State::Creating and self.last = C::Op::Init and self.source = pre(self.state)
 }
 pre StopFrom using v on C::Cluster::stop {
-  self.state = C::State::Ready or self.state = C::State::Degraded
-    or (self.prose and self.state = C::State::UnknownApi)
+  self.state = C::State::Ready or self.state = C::State::Degraded or self.state = C::State::Halted
+    or self.state = C::State::UnknownApi
 }
 post StopTo using v on C::Cluster::stop {
   self.state = C::State::Halting and self.last = C::Op::Stop and self.source = pre(self.state)
 }
 pre StartFrom using v on C::Cluster::start {
-  self.state = C::State::Halted or self.state = C::State::Degraded
-    or (self.prose and self.state = C::State::UnknownApi)
+  self.state = C::State::Halted or self.state = C::State::Degraded or self.state = C::State::Ready
+    or self.state = C::State::UnknownApi
 }
 post StartTo using v on C::Cluster::start {
   self.state = C::State::Starting and self.last = C::Op::Start and self.source = pre(self.state)
 }
-// "any observed state except Absent"; the prose refuses Unknown(membership_unreadable).
 pre DownFrom using v on C::Cluster::down {
-  self.state != C::State::Absent and self.state != C::State::Creating and self.state != C::State::Halting
-    and self.state != C::State::Starting and self.state != C::State::Deleting
-    and (not self.prose or self.state != C::State::UnknownMembers)
+  self.state = C::State::Ready or self.state = C::State::Degraded or self.state = C::State::Halted
+    or self.state = C::State::UnknownApi
 }
 post DownTo using v on C::Cluster::down {
   self.state = C::State::Deleting and self.last = C::Op::Down and self.source = pre(self.state)
@@ -48,6 +46,7 @@ post DownTo using v on C::Cluster::down {
 pre FinishInitFrom using v on C::Cluster::finishInit { self.state = C::State::Creating }
 post FinishInitTo using v on C::Cluster::finishInit {
   self.state = C::State::Ready or self.state = C::State::Degraded or self.state = C::State::Absent
+    or self.state = C::State::UnknownMembers or self.state = C::State::UnknownApi
 }
 pre FinishStopFrom using v on C::Cluster::finishStop { self.state = C::State::Halting }
 post FinishStopTo using v on C::Cluster::finishStop {
@@ -57,6 +56,7 @@ post FinishStopTo using v on C::Cluster::finishStop {
 pre FinishStartFrom using v on C::Cluster::finishStart { self.state = C::State::Starting }
 post FinishStartTo using v on C::Cluster::finishStart {
   self.state = C::State::Ready or self.state = C::State::Degraded
+    or self.state = C::State::UnknownMembers or self.state = C::State::UnknownApi
 }
 pre FinishDownFrom using v on C::Cluster::finishDown { self.state = C::State::Deleting }
 post FinishDownTo using v on C::Cluster::finishDown {
@@ -97,32 +97,25 @@ possible InitFromAbsent using v over (c: C::Cluster) { c.last = C::Op::Init and 
 possible InitFromReady using v over (c: C::Cluster) { c.last = C::Op::Init and c.source = C::State::Ready }
 possible InitFromDegraded using v over (c: C::Cluster) { c.last = C::Op::Init and c.source = C::State::Degraded }
 possible InitFromHalted using v over (c: C::Cluster) { c.last = C::Op::Init and c.source = C::State::Halted }
-possible InitFromUnknownMembers using v over (c: C::Cluster) { c.last = C::Op::Init and c.source = C::State::UnknownMembers }
 possible InitFromUnknownApi using v over (c: C::Cluster) { c.last = C::Op::Init and c.source = C::State::UnknownApi }
-possible StopFromAbsent using v over (c: C::Cluster) { c.last = C::Op::Stop and c.source = C::State::Absent }
 possible StopFromReady using v over (c: C::Cluster) { c.last = C::Op::Stop and c.source = C::State::Ready }
 possible StopFromDegraded using v over (c: C::Cluster) { c.last = C::Op::Stop and c.source = C::State::Degraded }
 possible StopFromHalted using v over (c: C::Cluster) { c.last = C::Op::Stop and c.source = C::State::Halted }
-possible StopFromUnknownMembers using v over (c: C::Cluster) { c.last = C::Op::Stop and c.source = C::State::UnknownMembers }
 possible StopFromUnknownApi using v over (c: C::Cluster) { c.last = C::Op::Stop and c.source = C::State::UnknownApi }
-possible StartFromAbsent using v over (c: C::Cluster) { c.last = C::Op::Start and c.source = C::State::Absent }
 possible StartFromReady using v over (c: C::Cluster) { c.last = C::Op::Start and c.source = C::State::Ready }
 possible StartFromDegraded using v over (c: C::Cluster) { c.last = C::Op::Start and c.source = C::State::Degraded }
 possible StartFromHalted using v over (c: C::Cluster) { c.last = C::Op::Start and c.source = C::State::Halted }
-possible StartFromUnknownMembers using v over (c: C::Cluster) { c.last = C::Op::Start and c.source = C::State::UnknownMembers }
 possible StartFromUnknownApi using v over (c: C::Cluster) { c.last = C::Op::Start and c.source = C::State::UnknownApi }
-possible DownFromAbsent using v over (c: C::Cluster) { c.last = C::Op::Down and c.source = C::State::Absent }
 possible DownFromReady using v over (c: C::Cluster) { c.last = C::Op::Down and c.source = C::State::Ready }
 possible DownFromDegraded using v over (c: C::Cluster) { c.last = C::Op::Down and c.source = C::State::Degraded }
 possible DownFromHalted using v over (c: C::Cluster) { c.last = C::Op::Down and c.source = C::State::Halted }
-possible DownFromUnknownMembers using v over (c: C::Cluster) { c.last = C::Op::Down and c.source = C::State::UnknownMembers }
 possible DownFromUnknownApi using v over (c: C::Cluster) { c.last = C::Op::Down and c.source = C::State::UnknownApi }
 
-// Safety of the mutations.
-invariant NoInitStopStartFromUnknownMembers using v on C::Cluster at current {
-  (self.last = C::Op::Init or self.last = C::Op::Stop or self.last = C::Op::Start)
-    implies self.source != C::State::UnknownMembers
+// Which mutation never starts from which settled state.
+invariant NoMutationFromUnknownMembers using v on C::Cluster at current {
+  self.last != C::Op::None implies self.source != C::State::UnknownMembers
 }
-invariant NoDownFromUnknownMembers using v on C::Cluster at current {
-  self.last = C::Op::Down implies self.source != C::State::UnknownMembers
+invariant NoStopStartDownFromAbsent using v on C::Cluster at current {
+  (self.last = C::Op::Stop or self.last = C::Op::Start or self.last = C::Op::Down)
+    implies self.source != C::State::Absent
 }

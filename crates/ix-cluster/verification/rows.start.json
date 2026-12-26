@@ -39,9 +39,6 @@
                 "case": "Absent"
               }
             },
-            "prose": {
-              "boolean": false
-            },
             "drift": {
               "boolean": false
             }

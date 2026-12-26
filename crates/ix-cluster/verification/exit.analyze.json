@@ -38,7 +38,10 @@
         "claim": "ExitOneNeedsFailedRead"
       },
       {
-        "claim": "ReadyExitsZero"
+        "claim": "CompleteReadyExitsZero"
+      },
+      {
+        "claim": "ReadyWithFailedAppReadExitsOne"
       }
     ]
   }
