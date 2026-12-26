@@ -36,6 +36,12 @@ an installed module, and `--plan` previews them. See [docs/local-profiles.md](do
 A second or a throwaway cluster can run beside it. See
 [docs/local-clusters.md](docs/local-clusters.md).
 
+## Switching from the npm `ix`
+
+The Rust `ix` uses the settings, credentials and clusters of the npm `ix`. See
+[docs/switch-from-npm.md](docs/switch-from-npm.md) for the takeover of an age store
+and for the way back.
+
 ## Updates
 
 `ix update` updates the Rust `ix` through Cargo, and `ix doctor` checks its
