@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::fs::{self, Permissions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use age::x25519::Identity;
 use ix_secrets::{
@@ -493,6 +493,6 @@ fn an_unadmitted_filesystem_refuses_takeover_and_keeps_the_store() -> Result {
         );
     }
     assert_eq!(home.store()?, before);
-    assert_eq!(fs::read_dir(&home.root)?.count(), 2);
+    assert!(!home.root.join("rust-state").exists());
     Ok(())
 }

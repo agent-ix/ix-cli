@@ -446,8 +446,11 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     Ok(observe(path)?.map(|(bytes, _)| bytes))
 }
 
-/// Read a file and the modification time of the same open file, where the platform has one.
-fn observe(path: &Path) -> Result<Option<(Vec<u8>, Option<SystemTime>)>, ConfigError> {
+/// Contents of a file and its modification time, where the platform has one.
+type Observed = (Vec<u8>, Option<SystemTime>);
+
+/// Read a file and the modification time of the same open file.
+fn observe(path: &Path) -> Result<Option<Observed>, ConfigError> {
     let Some(file) = open_regular(path)? else {
         return Ok(None);
     };

@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
@@ -254,21 +255,7 @@ impl HostError {
                 error,
                 store,
                 remedy,
-            } => {
-                let subject = store.as_ref().map(|path| path.display().to_string());
-                let path = error.path().map(|path| path.display().to_string());
-                return write(
-                    Record::error(error.code().as_str(), &error.to_string()).with_fields(
-                        DiagnosticFields {
-                            subject: subject.as_deref(),
-                            path: path.as_deref(),
-                            reason: error.filesystem(),
-                            remedy: *remedy,
-                            ..DiagnosticFields::default()
-                        },
-                    ),
-                );
-            }
+            } => return with_secrets_record(error, store.as_deref(), *remedy, write),
             Self::Lifecycle(error) => {
                 let message = error.committed().map_or_else(
                     || error.to_string(),
@@ -342,6 +329,25 @@ impl HostError {
         };
         write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
     }
+}
+
+fn with_secrets_record<T>(
+    error: &SecretsError,
+    store: Option<&Path>,
+    remedy: Option<&str>,
+    write: impl FnOnce(Record<'_>) -> T,
+) -> T {
+    let subject = store.map(|path| path.display().to_string());
+    let path = error.path().map(|path| path.display().to_string());
+    write(
+        Record::error(error.code().as_str(), &error.to_string()).with_fields(DiagnosticFields {
+            subject: subject.as_deref(),
+            path: path.as_deref(),
+            reason: error.filesystem(),
+            remedy,
+            ..DiagnosticFields::default()
+        }),
+    )
 }
 
 const fn secrets_outcome(reason: SecretsErrorCode) -> Outcome {

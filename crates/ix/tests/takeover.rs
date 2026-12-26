@@ -333,7 +333,11 @@ fn settings_that_npm_may_have_changed_are_named_until_they_are_confirmed() -> Re
     }
     // The stored values stay in effect.
     for (_, setting) in SETTINGS.iter().skip(1) {
-        let read = success(&home.ix(&[&["config", "get"][..], *setting].concat())?);
+        let read = home
+            .command(&[&["config", "get"][..], *setting].concat())
+            .env_remove("IX_UPDATE_CHECK")
+            .output()?;
+        let read = success(&read);
         assert!(read.contains("true"), "{read}");
     }
 
