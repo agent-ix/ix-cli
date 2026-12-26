@@ -24,13 +24,15 @@ fn path(directory: &Path, registration: &[u8; 32]) -> PathBuf {
 }
 
 #[implements("FR-060-AC-6", "FR-214-AC-5")]
-pub(crate) fn has_decisions(directory: &Path) -> Result<bool, CatalogError> {
+pub(crate) fn decisions(
+    directory: &Path,
+) -> Result<BTreeMap<PathBuf, Vec<Withdrawal>>, CatalogError> {
     let entries = match std::fs::read_dir(directory) {
         Ok(items) => items,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => return Err(crate::storage::write_failed(&error)),
     };
-    let mut present = false;
+    let mut ledgers = BTreeMap::new();
     for item in entries {
         let entry = item.map_err(|error| crate::storage::write_failed(&error))?;
         let name = entry.file_name();
@@ -50,9 +52,9 @@ pub(crate) fn has_decisions(directory: &Path) -> Result<bool, CatalogError> {
         if merge(Vec::new(), records.clone())? != records {
             return Err(invalid_ledger());
         }
-        present |= !records.is_empty();
+        ledgers.insert(entry.path(), records);
     }
-    Ok(present)
+    Ok(ledgers)
 }
 
 fn invalid_ledger() -> CatalogError {

@@ -137,8 +137,8 @@ impl InstallPlan {
     /// # Errors
     /// Catalog registrations have no representation in the pinned receipt.
     #[implements("FR-060-AC-7")]
-    pub fn check_catalog_install(scope: &InstallScope) -> Result<()> {
-        super::window::check(scope.state_root())?;
+    pub fn check_catalog_install(root: &Path) -> Result<()> {
+        super::window::check(root)?;
         Err(super::window::refusal())
     }
 
@@ -149,6 +149,10 @@ impl InstallPlan {
     #[implements("FR-060-AC-7")]
     pub fn check_rollback(&self) -> Result<()> {
         super::window::check(self.scope.scope.state_root())?;
+        self.check_writer()
+    }
+
+    fn check_writer(&self) -> Result<()> {
         if !self.assignments.is_empty()
             || !self.reviews.is_empty()
             || !self.registrations.is_empty()
@@ -354,6 +358,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed state or pending publication condition.
     #[implements("FR-115-AC-5")]
     pub fn receipt_plan(&self, action: ReceiptAction, ids: &[ReceiptId]) -> Result<ReceiptPlan> {
+        super::window::check_admission::<A>(self.store.scope().state_root())?;
         let gate = self.store.read_guard()?;
         let snapshot = self.snapshot(gate.is_some())?;
         let mut ids = ids.to_owned();
@@ -434,7 +439,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         directory: &Path,
         control: &dyn LifecycleControl,
     ) -> Result<LinkCandidate> {
-        let _window = super::window::before_write(self.store.scope().state_root())?;
+        let _window = super::window::for_admission::<A>(self.store.scope().state_root())?;
         self.require_admission()?;
         cancellation(control)?;
         let directory = directory.canonicalize().map_err(|_| unsafe_artifact())?;
@@ -566,7 +571,6 @@ impl<'a, A: Admission> Installer<'a, A> {
 
     #[implements("FR-202-AC-1", "FR-203-AC-6", "FR-203-AC-8")]
     fn validate_approval(&self, plan: &InstallPlan) -> Result<()> {
-        plan.check_rollback()?;
         if self.selected_assignments(&plan.lock)? != plan.assignments {
             return Err(approval_required());
         }
@@ -585,7 +589,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 }
             }
         }
-        Ok(())
+        plan.check_writer()
     }
 
     /// Verifies and installs a host-approved exact plan.
@@ -611,7 +615,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         access: ArtifactAccess,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        let _window = super::window::before_write(self.store.scope().state_root())?;
+        let _window = super::window::for_admission::<A>(self.store.scope().state_root())?;
         if &approval.0 != plan || plan.scope.scope != *self.store.scope() {
             return Err(approval_required());
         }
@@ -706,10 +710,8 @@ impl<'a, A: Admission> Installer<'a, A> {
     fn snapshot(&self, gate: bool) -> Result<Snapshot> {
         let snapshot = self.store.snapshot(gate)?;
         validate_snapshot(&snapshot, self.store.scope())?;
-        if self.admission.is_some() {
-            for receipt in &snapshot.receipts {
-                Self::stored_manifest(receipt)?;
-            }
+        for receipt in &snapshot.receipts {
+            Self::stored_manifest(receipt)?;
         }
         Ok(snapshot)
     }
@@ -1111,7 +1113,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        let _window = super::window::before_write(self.store.scope().state_root())?;
+        let _window = super::window::for_admission::<A>(self.store.scope().state_root())?;
         let ids = self.selected(plan, approval, ReceiptAction::Rollback)?;
         let adapter = self.require_admission()?;
         let trust = self.authority.read()?;
@@ -1201,7 +1203,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        let _window = super::window::before_write(self.store.scope().state_root())?;
+        let _window = super::window::for_admission::<A>(self.store.scope().state_root())?;
         let ids = self.selected(plan, approval, ReceiptAction::Uninstall)?;
         let visible = {
             let gate = self.store.read_guard()?;
@@ -1284,6 +1286,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed reference, retirement or storage failure.
     #[implements("FR-063-AC-8")]
     pub fn repair(&self, control: &dyn LifecycleControl) -> Result<Publication> {
+        let _window = super::window::for_admission::<A>(self.store.scope().state_root())?;
         self.store.repair(control, |snapshot: &Snapshot| {
             validate_snapshot(snapshot, self.store.scope())
         })
@@ -1294,7 +1297,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// # Errors
     /// Refuses to reclaim shared content if any enrolled scope cannot be read safely.
     pub fn reclaim(&self) -> Result<()> {
-        let _window = super::window::before_write(self.store.scope().state_root())?;
+        let _window = super::window::for_admission::<A>(self.store.scope().state_root())?;
         self.store.reclaim(validate_snapshot)
     }
 
@@ -1314,7 +1317,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 .active
                 .iter()
                 .find(|item| item.receipt == receipt.id);
-            let evidence = receipt.require_evidence();
+            let evidence = self.require_evidence(receipt);
             let ineligible = evidence
                 .as_ref()
                 .map_err(LifecycleError::code)
@@ -1343,7 +1346,11 @@ impl<'a, A: Admission> Installer<'a, A> {
                 } else {
                     crate::ModuleOrigin::Community
                 },
-                review: receipt.review.clone(),
+                review: if evidence.is_ok() {
+                    receipt.review.clone()
+                } else {
+                    None
+                },
                 artifact: receipt.artifact.clone(),
                 receipt: receipt.id,
                 activation: activation.map(|item| item.id),
@@ -1610,6 +1617,52 @@ impl<'a, A: Admission> Installer<'a, A> {
         })
     }
 
+    fn require_evidence(&self, receipt: &Receipt) -> Result<()> {
+        receipt.require_evidence()?;
+        if receipt.party != crate::ModuleOrigin::FirstParty {
+            return Ok(());
+        }
+        if receipt.artifact.source.as_str() == crate::OFFICIAL_SOURCE_ID {
+            // The built-in registration was already checked by require_evidence.
+            return Ok(());
+        }
+        let request = self.request(&receipt.artifact, &receipt.origin);
+        // Private grants need the exact approved endpoint and a matching
+        // assignment. A mutable source ID or a retained party label proves neither.
+        let denied = || {
+            LifecycleError::new(
+                LifecycleCode::TrustDenied,
+                "The private source and command approval cannot be established.",
+            )
+        };
+        if self.artifacts.registration(request) != receipt.registration
+            || self.artifacts.module_origin(request) != crate::ModuleOrigin::FirstParty
+        {
+            return Err(denied());
+        }
+        let lock = ResolutionLock::decode(receipt.lock.get().as_bytes(), self.store.scope())
+            .map_err(|_| invalid())?;
+        let node = lock
+            .artifacts()
+            .iter()
+            .find(|item| item.identity() == &receipt.artifact)
+            .ok_or_else(invalid)?;
+        let release = self
+            .artifacts
+            .release(request, ArtifactAccess::Offline)
+            .map_err(|_| denied())?;
+        validate_release(&lock, node, &release).map_err(|_| denied())?;
+        let approvals = self.artifacts.assignments().map_err(|_| denied())?;
+        if !receipt.assignments.iter().all(|item| {
+            approvals.iter().any(|(source, assignment)| {
+                source == &receipt.artifact.source && assignment == item
+            })
+        }) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     /// Reads the current authorization of every receipt in a dependency closure.
     fn closure_trust(
         &self,
@@ -1621,7 +1674,6 @@ impl<'a, A: Admission> Installer<'a, A> {
             .iter()
             .map(|id| {
                 let receipt = snapshot.receipt(*id).ok_or_else(invalid)?;
-                receipt.require_evidence()?;
                 if let Some(record) = crate::withdrawal::decision(
                     self.store.scope().state_root(),
                     receipt.registration.as_ref(),
@@ -1632,6 +1684,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 {
                     return Err(LifecycleError::withdrawn(&record));
                 }
+                self.require_evidence(receipt)?;
                 Ok((
                     *id,
                     authority.authorization(self.request(&receipt.artifact, &receipt.origin))?,
@@ -1721,7 +1774,7 @@ pub(super) struct ActiveModule {
     pub(super) content: std::result::Result<PathBuf, LifecycleCode>,
 }
 
-fn locked_node(receipt: &Receipt, scope: &InstallScope) -> Result<LockedArtifact> {
+pub(super) fn locked_node(receipt: &Receipt, scope: &InstallScope) -> Result<LockedArtifact> {
     ResolutionLock::decode(receipt.lock.get().as_bytes(), scope)
         .map_err(|_| invalid())?
         .artifacts()
@@ -2112,7 +2165,8 @@ pub(super) fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Re
     for receipt in &snapshot.receipts {
         let linked = matches!(receipt.origin, ArtifactOrigin::Link { .. });
         if linked != (receipt.artifact.source.as_str() == crate::official::LINK_SOURCE_ID)
-            || matches!(&receipt.origin, ArtifactOrigin::Link { directory } if !directory.is_absolute())
+            || matches!(&receipt.origin, ArtifactOrigin::Link { directory } if !directory.is_absolute()
+                || directory.components().any(|part| matches!(part, std::path::Component::CurDir | std::path::Component::ParentDir)))
         {
             return Err(invalid());
         }
@@ -2143,7 +2197,13 @@ pub(super) fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Re
             }
             for (module, dependency) in &descendant.dependencies {
                 let target = snapshot.receipt(*dependency).ok_or_else(invalid)?;
-                if dependency >= &id || target.artifact.module != *module {
+                if dependency >= &id
+                    || target.artifact.module != *module
+                    || !lock
+                        .artifacts()
+                        .iter()
+                        .any(|item| item.identity() == &target.artifact)
+                {
                     return Err(invalid());
                 }
             }

@@ -88,6 +88,15 @@ struct Pointer {
     id: GenerationId,
 }
 
+/// Direct evidence for one retained generation, read from the validated bytes.
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct RetainedGeneration {
+    path: PathBuf,
+    current: GenerationId,
+    serial: GenerationId,
+    contents: Vec<u8>,
+}
+
 pub(super) struct Store {
     root: PathBuf,
     directory: PathBuf,
@@ -451,7 +460,6 @@ impl Store {
         control: &dyn LifecycleControl,
         validate: impl FnOnce(&Snapshot) -> Result<()>,
     ) -> Result<Publication> {
-        let _window = super::window::before_write(self.scope.state_root())?;
         let empty = Publication {
             generation: GenerationId(0),
             phase: CommitPhase::Unchanged,
@@ -575,7 +583,12 @@ impl Store {
 
     /// Inspect every retained generation without repairing, pinning or publishing it.
     #[implements("FR-060-AC-4", "FR-060-AC-7", "FR-060-AC-8", "FR-214-AC-11")]
-    pub(super) fn window(&self, switching: bool) -> Result<Vec<(PathBuf, u64, u64)>> {
+    pub(super) fn window(
+        &self,
+        switching: bool,
+        authority: Option<&super::authority::AuthorityRecord>,
+        validate_manifest: fn(&Receipt, &InstallScope) -> Result<()>,
+    ) -> Result<Vec<RetainedGeneration>> {
         self.checked_root()?;
         let mut evidence = Vec::new();
         let mut incompatible = false;
@@ -605,7 +618,7 @@ impl Store {
                 if path.extension().is_none_or(|ext| ext != "json") {
                     continue;
                 }
-                let snapshot: Snapshot = read(&path)?.ok_or_else(invalid)?;
+                let (snapshot, contents) = read_record::<Snapshot>(&path)?.ok_or_else(invalid)?;
                 if snapshot.scope != ScopeRecord::from(&store.scope)
                     || snapshot.version != FORMAT
                     || path != store.generation_path(snapshot.id)
@@ -616,12 +629,25 @@ impl Store {
                     return Err(invalid());
                 }
                 super::engine::validate_snapshot(&snapshot, &store.scope)?;
+                for receipt in &snapshot.receipts {
+                    validate_manifest(receipt, &store.scope)?;
+                }
+                if let Some(authority) = authority {
+                    authority.validate_generation(&snapshot, &store.scope, switching)?;
+                }
                 found |= snapshot.id == current;
                 incompatible |= snapshot
                     .receipts
                     .iter()
                     .any(|receipt| receipt.enriched || receipt.require_evidence().is_err());
-                evidence.push((path, current.0, serial.id.0));
+                if switching {
+                    evidence.push(RetainedGeneration {
+                        path,
+                        current,
+                        serial: serial.id,
+                        contents,
+                    });
+                }
             }
             if !found {
                 return Err(invalid());
@@ -653,7 +679,6 @@ impl Store {
         &self,
         validate: impl Fn(&Snapshot, &InstallScope) -> Result<()>,
     ) -> Result<()> {
-        let _window = super::window::before_write(self.scope.state_root())?;
         self.checked_root()?;
         if !self.root.try_exists().map_err(|_| storage())? {
             return Ok(());
@@ -912,6 +937,10 @@ pub(super) fn exclusive(path: &Path) -> Result<File> {
 }
 
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    Ok(read_record(path)?.map(|(record, _)| record))
+}
+
+fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<(T, Vec<u8>)>> {
     let file = match open_read(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -925,9 +954,8 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     if u64::try_from(bytes.len()).map_err(|_| invalid())? > RECORD_LIMIT {
         return Err(invalid());
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| invalid())
+    let record = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    Ok(Some((record, bytes)))
 }
 
 fn replace(path: &Path, value: &impl Serialize) -> Result<()> {

@@ -70,6 +70,11 @@ pub(crate) fn run(
     }
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
+    if path == ["install"]
+        || (path == ["link"] && args.get_one::<PathBuf>("dependency-lock").is_some())
+    {
+        InstallPlan::check_catalog_install(roots.user())?;
+    }
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
@@ -224,7 +229,6 @@ fn change(
             installer.rollback(&plan, &approval, &Uninterrupted)?
         }
         ["install"] => {
-            InstallPlan::check_catalog_install(scope)?;
             let lock = if let Some(path) = args.get_one::<PathBuf>("lock") {
                 ResolutionLock::read_file(path, scope)?
             } else {
@@ -258,12 +262,6 @@ fn change(
                 .get_one::<PathBuf>("dependency-lock")
                 .map(|path| ResolutionLock::read_file(path, scope))
                 .transpose()?;
-            if dependencies
-                .as_ref()
-                .is_some_and(|lock| !lock.artifacts().is_empty())
-            {
-                InstallPlan::check_catalog_install(scope)?;
-            }
             let link = installer.capture_link(directory, &Uninterrupted)?;
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
@@ -391,6 +389,7 @@ pub(crate) fn confirm_install(
     preapproved: Option<&ApprovedRelease>,
 ) -> Result<InstallApproval, HostError> {
     plan.check_rollback()?;
+    store.check_approval()?;
     let mut untrusted = Vec::new();
     let mut report = format!(
         "{heading}Install in {} at generation {}{}.",

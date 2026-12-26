@@ -6,7 +6,7 @@
 use ix_trace_rs::implements;
 use serde::{Deserialize, Deserializer};
 
-use super::model::{ArtifactOrigin, Receipt, ReceiptId, TrustId};
+use super::model::{ArtifactOrigin, Receipt, ReceiptId, TrustId, invalid};
 use crate::{
     ArtifactDigest, ArtifactIdentity, ModuleId, ModuleOrigin, ReviewRecord, RootAssignment,
 };
@@ -103,6 +103,40 @@ impl TryFrom<StoredReceipt> for Receipt {
 }
 
 impl Receipt {
+    /// Rollback targets consume only the host's concrete manifest contract.
+    #[implements("FR-060-AC-4", "FR-060-AC-8")]
+    pub(super) fn native_manifest(
+        &self,
+    ) -> super::model::Result<ix_module::manifest::ModuleManifest> {
+        let document: ix_module::manifest::ModuleManifest =
+            serde_json::from_str(self.manifest.get()).map_err(|_| invalid())?;
+        if document.manifest_version != 1
+            || document.id != self.artifact.module
+            || document.version != self.artifact.version
+        {
+            return Err(invalid());
+        }
+        Ok(document)
+    }
+
+    pub(super) fn validate_native(&self, scope: &crate::InstallScope) -> super::model::Result<()> {
+        let manifest = self.native_manifest()?;
+        let mut declared = crate::manifest_contributions(&manifest).map_err(|_| invalid())?;
+        let lock = crate::ResolutionLock::decode(self.lock.get().as_bytes(), scope)
+            .map_err(|_| invalid())?;
+        let node = lock
+            .artifacts()
+            .iter()
+            .find(|item| item.identity() == &self.artifact)
+            .ok_or_else(invalid)?;
+        if !crate::release::canonicalize_contributions(&mut declared)
+            || declared != node.contributions()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     #[implements("FR-060-AC-5", "FR-060-AC-6")]
     pub(super) fn require_evidence(&self) -> super::model::Result<()> {
         if matches!(self.origin, ArtifactOrigin::Catalog) {
@@ -112,13 +146,13 @@ impl Receipt {
                     "The original catalog registration needs renewed approval.",
                 ));
             };
-            let official = crate::CatalogSource::official().map_err(|_| super::model::invalid())?;
-            // A private assignment is pinned by the retained approval, even after
-            // removal of its source. The public index cannot issue one.
-            if self.artifact.source == *official.id()
-                && (crate::storage::registration(&official).map_err(|_| super::model::invalid())?
-                    != binding
-                    || !self.assignments.is_empty())
+            // Public registrations cannot carry private command approvals.
+            if self.artifact.source.as_str() != crate::OFFICIAL_SOURCE_ID {
+                return Ok(());
+            }
+            let official = crate::CatalogSource::official().map_err(|_| invalid())?;
+            if crate::storage::registration(&official).map_err(|_| invalid())? != binding
+                || !self.assignments.is_empty()
             {
                 return Err(super::model::LifecycleError::new(
                     super::model::LifecycleCode::TrustDenied,
@@ -140,7 +174,7 @@ pub(super) fn check_assignments(
         .artifacts()
         .iter()
         .find(|entry| entry.identity() == &receipt.artifact)
-        .ok_or_else(super::model::invalid)?;
+        .ok_or_else(invalid)?;
     for item in &receipt.assignments {
         if receipt.party != ModuleOrigin::FirstParty
             || item.module != receipt.artifact.module
@@ -156,7 +190,7 @@ pub(super) fn check_assignments(
                 .len()
                 != item.environment.len()
         {
-            return Err(super::model::invalid());
+            return Err(invalid());
         }
     }
     Ok(())

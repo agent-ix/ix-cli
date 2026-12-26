@@ -3,6 +3,7 @@
 
 //! Read-only evidence and the publication boundary for native switches.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -11,32 +12,49 @@ use ix_trace_rs::implements;
 
 use super::authority::{AuthorityRecord, AuthorityStore};
 use super::model::{LifecycleCode, LifecycleError, Result, storage};
-use super::store::Store;
+use super::store::{RetainedGeneration, Store};
 use crate::InstallScope;
 
 /// Held from the first compatibility read until the active link is replaced.
 #[must_use = "hold publication exclusion through the switch"]
 #[derive(Debug)]
 pub struct RollbackGuard {
-    _gate: File,
+    _gate: Vec<File>,
     root: PathBuf,
     observed: Evidence,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 struct Evidence {
-    generations: Vec<(PathBuf, u64, u64)>,
+    root_present: bool,
+    #[cfg(unix)]
+    root_identity: Option<(u64, u64)>,
+    generations: Vec<RetainedGeneration>,
+    decisions: BTreeMap<PathBuf, Vec<crate::Withdrawal>>,
     authority: Option<AuthorityRecord>,
 }
 
 impl RollbackGuard {
+    /// True only when there is no lifecycle, approval or release evidence.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.observed.generations.is_empty()
+            && self.observed.authority.is_none()
+            && self.observed.decisions.is_empty()
+    }
+
     /// Reject a stale preflight immediately before the active link change.
     ///
     /// # Errors
     /// Returns a lifecycle error for unreadable or changed authority or module state.
     #[implements("FR-214-AC-11")]
     pub fn confirm(&self) -> std::result::Result<(), LifecycleError> {
-        if inspect(&self.root, true)? != self.observed {
+        if inspect(
+            &self.root,
+            Mode::Switch,
+            super::model::Receipt::validate_native,
+        )? != self.observed
+        {
             return Err(refusal());
         }
         Ok(())
@@ -60,13 +78,14 @@ pub fn rollback_guard(root: &Path) -> std::result::Result<RollbackGuard, Lifecyc
     Ok(RollbackGuard {
         _gate: gate,
         root: root.to_owned(),
-        observed: inspect(root, true)?,
+        observed: inspect(root, Mode::Switch, super::model::Receipt::validate_native)?,
     })
 }
 
-fn directory_guard(root: &Path, switch: bool) -> Result<File> {
+fn directory_guard(root: &Path, switch: bool) -> Result<Vec<File>> {
     // Lock the directory inode, independent of an authority file or scope gate
     // that may be absent. Read-only probes do not take a publication lease.
+    let mut guards = Vec::new();
     for path in root.ancestors() {
         let file = match File::open(path) {
             Ok(file) => file,
@@ -81,45 +100,101 @@ fn directory_guard(root: &Path, switch: bool) -> Result<File> {
         } else {
             file.lock_shared().map_err(|_| storage())?;
         }
-        return Ok(file);
+        guards.push(file);
+        // A writer must also share the gate a switch would acquire if the
+        // state root did not exist yet, even after the first mkdir.
+        if switch {
+            break;
+        }
     }
-    Err(storage())
+    if guards.is_empty() {
+        return Err(storage());
+    }
+    Ok(guards)
 }
 
 #[implements("FR-060-AC-7", "FR-214-AC-11")]
-pub(super) fn before_write(root: &Path) -> Result<File> {
+pub(super) fn before_write(root: &Path) -> Result<Vec<File>> {
     let guard = directory_guard(root, false)?;
     check(root)?;
     Ok(guard)
 }
 
 pub(super) fn check(root: &Path) -> Result<()> {
-    inspect(root, false).map(drop)
+    inspect(root, Mode::Write, super::model::Receipt::validate_native).map(drop)
 }
 
 #[implements("FR-060-AC-7", "FR-214-AC-11")]
-pub(crate) fn catalog_publication(directory: &Path) -> Result<File> {
+pub(crate) fn catalog_publication(directory: &Path) -> Result<Vec<File>> {
     let root = directory.parent().ok_or_else(storage)?;
     before_write(root)
 }
 
-fn inspect(root: &Path, switching: bool) -> Result<Evidence> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    Write,
+    Switch,
+    RestoreLock,
+}
+
+pub(super) fn before_lock_repair(root: &Path) -> Result<Vec<File>> {
+    let guard = directory_guard(root, false)?;
+    inspect(
+        root,
+        Mode::RestoreLock,
+        super::model::Receipt::validate_native,
+    )?;
+    Ok(guard)
+}
+
+type ManifestCheck = fn(&super::model::Receipt, &InstallScope) -> Result<()>;
+
+pub(super) fn check_admission<A: super::model::Admission>(root: &Path) -> Result<()> {
+    inspect(root, Mode::Write, |receipt, _scope| {
+        serde_json::from_str::<A::Manifest>(receipt.manifest.get())
+            .map(drop)
+            .map_err(|_| super::model::invalid())
+    })
+    .map(drop)
+}
+
+pub(super) fn for_admission<A: super::model::Admission>(root: &Path) -> Result<Vec<File>> {
+    let guard = directory_guard(root, false)?;
+    check_admission::<A>(root)?;
+    Ok(guard)
+}
+
+fn inspect(root: &Path, mode: Mode, validate_manifest: ManifestCheck) -> Result<Evidence> {
+    let switching = mode == Mode::Switch;
     if !root.try_exists().map_err(|_| storage())? {
         return Ok(Evidence {
+            root_present: false,
+            #[cfg(unix)]
+            root_identity: None,
             generations: Vec::new(),
+            decisions: BTreeMap::new(),
             authority: None,
         });
     }
     let scope = InstallScope::user(root).map_err(|_| storage())?;
-    let generations = Store::new(scope.clone())?.window(switching)?;
-    let authority = AuthorityStore::new(&scope).window()?;
-    if crate::withdrawal::has_decisions(&root.join("marketplace"))
-        .map_err(|_| super::model::invalid())?
-    {
+    let authority = AuthorityStore::new(&scope).window(mode != Mode::RestoreLock)?;
+    let generations =
+        Store::new(scope.clone())?.window(switching, authority.as_ref(), validate_manifest)?;
+    let decisions = crate::withdrawal::decisions(&root.join("marketplace"))
+        .map_err(|_| super::model::invalid())?;
+    if decisions.values().any(|items| !items.is_empty()) {
         return Err(refusal());
     }
     Ok(Evidence {
+        root_present: true,
+        #[cfg(unix)]
+        root_identity: {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = root.metadata().map_err(|_| storage())?;
+            Some((metadata.dev(), metadata.ino()))
+        },
         generations,
+        decisions,
         authority,
     })
 }
