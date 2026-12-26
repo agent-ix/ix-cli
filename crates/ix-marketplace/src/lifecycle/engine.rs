@@ -132,6 +132,16 @@ pub struct InstallPlan {
 }
 
 impl InstallPlan {
+    /// Check the catalog requirement before resolution can publish a snapshot.
+    ///
+    /// # Errors
+    /// Catalog registrations have no representation in the pinned receipt.
+    #[implements("FR-060-AC-7")]
+    pub fn check_catalog_install(scope: &InstallScope) -> Result<()> {
+        super::window::check(scope.state_root())?;
+        Err(super::window::refusal())
+    }
+
     /// Refuse unrepresentable approvals before durable trust or staging changes.
     ///
     /// # Errors
@@ -1304,10 +1314,11 @@ impl<'a, A: Admission> Installer<'a, A> {
                 .active
                 .iter()
                 .find(|item| item.receipt == receipt.id);
-            let ineligible = receipt
-                .require_evidence()
+            let evidence = receipt.require_evidence();
+            let ineligible = evidence
+                .as_ref()
+                .map_err(LifecycleError::code)
                 .err()
-                .map(|error| error.code())
                 .or_else(|| {
                     activation.and_then(|activation| {
                         authority
@@ -1321,9 +1332,17 @@ impl<'a, A: Admission> Installer<'a, A> {
                     })
                 });
             rows.push(ModuleListing {
-                assignments: receipt.assignments.clone(),
+                assignments: if evidence.is_ok() {
+                    receipt.assignments.clone()
+                } else {
+                    Vec::new()
+                },
                 publisher: receipt.artifact.module.publisher().to_owned(),
-                party: receipt.party,
+                party: if evidence.is_ok() {
+                    receipt.party
+                } else {
+                    crate::ModuleOrigin::Community
+                },
                 review: receipt.review.clone(),
                 artifact: receipt.artifact.clone(),
                 receipt: receipt.id,
@@ -1630,7 +1649,25 @@ impl<'a, A: Admission> Installer<'a, A> {
         self.check_selected_trust(snapshot, &[activation.receipt], authority)?;
         for (id, _) in &activation.trust {
             let receipt = snapshot.receipt(*id).ok_or_else(invalid)?;
-            self.store.verify(&receipt.seal, self.limits)?;
+            let content = self.store.verify(&receipt.seal, self.limits)?;
+            if let Some(adapter) = self.admission {
+                let mut admitted = adapter.admit(
+                    AdmissionContext {
+                        party: receipt.party,
+                        scope: self.store.scope(),
+                        reserved_roots: self.reservations,
+                    },
+                    &receipt.artifact,
+                    &content,
+                )?;
+                if admitted.manifest != Self::stored_manifest(receipt)?
+                    || !canonicalize_contributions(&mut admitted.contributions)
+                    || admitted.contributions
+                        != locked_node(receipt, self.store.scope())?.contributions()
+                {
+                    return Err(invalid());
+                }
+            }
         }
         Ok(())
     }

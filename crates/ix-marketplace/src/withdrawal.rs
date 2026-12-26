@@ -78,9 +78,10 @@ fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, Ca
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
-/// Call under the source registration lock. Nothing is written until the entire batch agrees.
+/// Resolve an already persisted decision set. The pinned reader cannot enforce
+/// a new ledger entry, so a changing batch fails before catalog publication.
 #[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
-pub(crate) fn record(
+pub(crate) fn retained(
     directory: &Path,
     registration: &[u8; 32],
     index: &CatalogIndex,
@@ -193,7 +194,7 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{decision, path, record};
+    use super::{decision, path, retained};
     use crate::{ArtifactIdentity, CatalogIndex};
 
     #[test]
@@ -224,7 +225,7 @@ mod tests {
             let index = CatalogIndex::decode(json!({
                 "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":withdrawals
             }).to_string().as_bytes()).unwrap();
-            record(&directory, &[1; 32], &index)
+            retained(&directory, &[1; 32], &index)
         };
         let active = || decision(root.path(), Some(&[1; 32]), &identity).unwrap();
         let mut original = item("1.0.0", "blocked", 1);

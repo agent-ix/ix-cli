@@ -110,7 +110,7 @@ fn receipt_window_reads_link_shapes_without_rewriting_them() {
     "FR-203-AC-6",
     "FR-203-AC-8"
 )]
-fn an_unbound_catalog_receipt_cannot_bypass_its_release_decision() {
+fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
     let fixture = Fixture::new();
     let (path, mut snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();

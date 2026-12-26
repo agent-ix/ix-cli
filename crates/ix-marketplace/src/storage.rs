@@ -133,7 +133,12 @@ impl CatalogCache {
         source: &CatalogSource,
         index: &mut CatalogIndex,
     ) -> Result<(), CatalogError> {
-        self.merge_decisions(&SnapshotSource::bind(source), index, || Ok(()))
+        // Opening a previously accepted snapshot must stay read-only during a
+        // switch. Only a decision already present in the bound ledger can apply.
+        let binding = registration(source)?;
+        let decisions = crate::withdrawal::retained(&self.registry, &binding, index)?;
+        index.apply_withdrawals(decisions);
+        Ok(())
     }
 
     #[implements("FR-203-AC-3", "FR-203-AC-7", "FR-203-AC-8")]
@@ -147,12 +152,10 @@ impl CatalogCache {
             return Err(crate::withdrawal::rollback_refusal());
         }
         let _publication = crate::lifecycle::window::catalog_publication(&self.registry)
-            .map_err(catalog_publication_failure)?;
+            .map_err(|error| catalog_publication_failure(&error))?;
         let binding = source.registration()?;
         let registry = crate::CatalogSources::new(&self.registry);
-        if !self.registry.try_exists().map_err(|e| write_failed(&e))?
-            && index.withdrawals().is_empty()
-        {
+        if !self.registry.try_exists().map_err(|e| write_failed(&e))? {
             return publish();
         }
         create_private_dir(&self.registry)?;
@@ -170,7 +173,7 @@ impl CatalogCache {
         {
             return Err(cache_invalid());
         }
-        let decisions = crate::withdrawal::record(&self.registry, &binding, index)?;
+        let decisions = crate::withdrawal::retained(&self.registry, &binding, index)?;
         publish()?;
         index.apply_withdrawals(decisions);
         Ok(())
@@ -486,7 +489,9 @@ fn cache_invalid() -> CatalogError {
     )
 }
 
-pub(crate) fn catalog_publication_failure(error: crate::lifecycle::LifecycleError) -> CatalogError {
+pub(crate) fn catalog_publication_failure(
+    error: &crate::lifecycle::LifecycleError,
+) -> CatalogError {
     if error.code() == crate::lifecycle::LifecycleCode::RollbackIncompatible {
         return crate::withdrawal::rollback_refusal();
     }

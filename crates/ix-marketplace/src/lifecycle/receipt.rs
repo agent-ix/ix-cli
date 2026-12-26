@@ -12,15 +12,11 @@ use crate::{
 };
 
 /// Distinguishes an omitted member from an explicitly recorded null.
+#[derive(Default)]
 enum Member<T> {
+    #[default]
     Missing,
     Present(T),
-}
-
-impl<T> Default for Member<T> {
-    fn default() -> Self {
-        Self::Missing
-    }
 }
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Member<T> {
@@ -114,11 +110,11 @@ impl Receipt {
                 ));
             };
             let official = crate::CatalogSource::official().map_err(|_| super::model::invalid())?;
-            if self.party == ModuleOrigin::FirstParty
-                && (self.artifact.source != *official.id()
-                    || crate::storage::registration(&official)
-                        .map_err(|_| super::model::invalid())?
-                        != binding
+            // A private assignment is pinned by the retained approval, even after
+            // removal of its source. The public index cannot issue one.
+            if self.artifact.source == *official.id()
+                && (crate::storage::registration(&official).map_err(|_| super::model::invalid())?
+                    != binding
                     || !self.assignments.is_empty())
             {
                 return Err(super::model::LifecycleError::new(
