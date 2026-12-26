@@ -141,10 +141,12 @@ impl Site<'_> {
         Ok(())
     }
 
+    #[implements("FR-214-AC-5", "FR-214-AC-10")]
     fn refused_inventory(&self, host: &Path) -> Test {
         self.invalid_state(host, &["modules", "--json"])
     }
 
+    #[implements("FR-214-AC-5", "FR-214-AC-10")]
     fn invalid_state(&self, host: &Path, args: &[&str]) -> Test {
         let output = self.run(host, &[&["--diagnostics-format", "json"], args].concat())?;
         assert_eq!(
@@ -607,6 +609,7 @@ fn damaged(lab: &Lab) -> Test {
     withdrawn(lab)
 }
 
+#[implements("FR-214-AC-5")]
 fn malformed_receipt(lab: &Lab) -> Test {
     let invalid = lab.site("malformed-receipt")?;
     success(&invalid.install("reader")?);
@@ -624,6 +627,7 @@ fn malformed_receipt(lab: &Lab) -> Test {
     Ok(())
 }
 
+#[implements("FR-214-AC-5")]
 fn damaged_project(lab: &Lab) -> Test {
     let missing = lab.site("missing-active")?;
     success(&missing.install("reader")?);
