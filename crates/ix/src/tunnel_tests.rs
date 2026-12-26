@@ -438,12 +438,17 @@ impl World {
 }
 
 #[test]
-#[trace("FR-125-AC-2", "FR-129-AC-2", "FR-129-AC-3")]
+#[trace("FR-125-AC-2", "FR-129-AC-2", "FR-129-AC-3", "FR-065-AC-5")]
 fn routes_report_the_confirmed_result() -> TestResult {
     let world = World::new()?;
     world.cluster.install("apps", "docs", Release::service());
     let exposed = world.run(&["expose", "docs"])?;
     assert_eq!(exposed.exit, ExitCode::SUCCESS, "{}", exposed.stderr);
+    assert!(
+        exposed.stdout.contains("Cluster  — dev"),
+        "{}",
+        exposed.stdout
+    );
     assert!(
         exposed.stdout.contains("docs.example.dev"),
         "{}",
@@ -452,6 +457,7 @@ fn routes_report_the_confirmed_result() -> TestResult {
 
     let up = world.run(&["up"])?;
     assert_eq!(up.exit, ExitCode::SUCCESS, "{}", up.stderr);
+    assert!(up.stdout.contains("Cluster  — dev"), "{}", up.stdout);
     assert!(
         up.stdout.contains("connection was not checked"),
         "{}",
@@ -485,6 +491,7 @@ fn routes_report_the_confirmed_result() -> TestResult {
 
     let down = world.run(&["down"])?;
     assert_eq!(down.exit, ExitCode::SUCCESS, "{}", down.stderr);
+    assert!(down.stdout.contains("Cluster  — dev"), "{}", down.stdout);
     assert!(
         down.stdout.contains("Exposures stay recorded"),
         "{}",
@@ -492,6 +499,11 @@ fn routes_report_the_confirmed_result() -> TestResult {
     );
     let removed = world.run(&["unexpose", "docs"])?;
     assert_eq!(removed.exit, ExitCode::SUCCESS, "{}", removed.stderr);
+    assert!(
+        removed.stdout.contains("Cluster  — dev"),
+        "{}",
+        removed.stdout
+    );
     let absent = world.run(&["unexpose", "docs"])?;
     assert_eq!(absent.exit, ExitCode::FAILURE);
     assert!(

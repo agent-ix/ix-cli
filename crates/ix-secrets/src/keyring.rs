@@ -117,23 +117,65 @@ fn map_error(error: SecretError) -> SecretsError {
     .into()
 }
 
+#[derive(Clone, Copy)]
+enum ProbeTarget {
+    #[cfg(target_os = "linux")]
+    Linux,
+    #[cfg(target_os = "macos")]
+    Macos,
+    #[cfg(target_os = "windows")]
+    Windows,
+    #[cfg(any(
+        test,
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+    ))]
+    Unsupported,
+}
+
 fn platform_probe() -> Result<(), SecretsError> {
+    platform_probe_for(system_target())
+}
+
+fn system_target() -> ProbeTarget {
     #[cfg(target_os = "linux")]
     {
-        probe_linux()
+        ProbeTarget::Linux
     }
     #[cfg(target_os = "macos")]
     {
-        probe_macos()
+        ProbeTarget::Macos
     }
     #[cfg(target_os = "windows")]
     {
-        probe_windows()
+        ProbeTarget::Windows
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        probe_unsupported()
+        ProbeTarget::Unsupported
     }
+}
+
+fn platform_probe_for(target: ProbeTarget) -> Result<(), SecretsError> {
+    #[cfg(target_os = "linux")]
+    if matches!(target, ProbeTarget::Linux) {
+        return probe_linux();
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(target, ProbeTarget::Macos) {
+        return probe_macos();
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(target, ProbeTarget::Windows) {
+        return probe_windows();
+    }
+    #[cfg(any(
+        test,
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+    ))]
+    if matches!(target, ProbeTarget::Unsupported) {
+        return probe_unsupported();
+    }
+    Err(SecretsErrorCode::KeyringUnavailable.into())
 }
 
 /// A target without a native store. Tests build it on every host.
@@ -297,13 +339,13 @@ mod tests {
 mod unsupported_target {
     use ix_trace_rs::trace;
 
-    use super::{SecretsErrorCode, probe_unsupported};
+    use super::{ProbeTarget, SecretsErrorCode, platform_probe_for};
 
     #[test]
     #[trace("FR-079-AC-3")]
-    fn a_target_without_a_store_is_unavailable() {
+    fn the_platform_dispatch_refuses_a_target_without_a_store() {
         assert_eq!(
-            probe_unsupported().map_err(|error| error.code()),
+            platform_probe_for(ProbeTarget::Unsupported).map_err(|error| error.code()),
             Err(SecretsErrorCode::KeyringUnavailable)
         );
     }

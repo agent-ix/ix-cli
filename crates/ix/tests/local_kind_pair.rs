@@ -17,7 +17,9 @@ mod stack;
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -193,7 +195,7 @@ impl Pair {
         };
         let mut settings = String::new();
         for name in &pair.names {
-            settings.push_str(&format!("{name}:\n  httpPort: auto\n  httpsPort: auto\n"));
+            let _ = write!(settings, "{name}:\n  httpPort: auto\n  httpsPort: auto\n");
             pair.chart(name, "web")?;
         }
         pair.chart(&pair.names[0], "extra")?;
@@ -270,17 +272,17 @@ impl Pair {
         Ok(files)
     }
 
-    /// The names of the apps that the local list reports in the namespace `apps`.
-    fn apps(&self, cluster: &str) -> Test<BTreeSet<String>> {
+    /// The full set of app identities reported for the selected cluster.
+    fn apps(&self, cluster: &str) -> Test<BTreeSet<(String, String)>> {
         let report: LocalReport =
             serde_json::from_str(&self.ix(cluster, &["local", "list", "--json"])?)?;
+        assert_eq!(report.cluster.name, cluster);
         let Observed::Read { value } = &report.apps else {
             return Err(format!("the apps were not read: {report:?}").into());
         };
         Ok(value
             .iter()
-            .filter(|app| app.namespace == "apps")
-            .map(|app| app.name.clone())
+            .map(|app| (app.namespace.clone(), app.name.clone()))
             .collect())
     }
 }
@@ -370,39 +372,160 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     assert_eq!(pair.settings()?, settings);
 
     // Delete the first cluster and restore only one of its two apps.
-    let all = BTreeSet::from(["extra".to_owned(), "web".to_owned()]);
+    let all = BTreeSet::from([
+        ("apps".to_owned(), "extra".to_owned()),
+        ("apps".to_owned(), "web".to_owned()),
+    ]);
     assert_eq!(pair.apps(first)?, all);
     pair.ix(first, &["local", "cluster", "down", "--yes"])?;
     pair.ix(first, init)?;
     assert_eq!(pair.apps(first)?, BTreeSet::new());
     pair.ix(first, &["local", "up", "web", "--from-source"])?;
-    assert_eq!(pair.apps(first)?, BTreeSet::from(["web".to_owned()]));
+    assert_eq!(
+        pair.apps(first)?,
+        BTreeSet::from([("apps".to_owned(), "web".to_owned())])
+    );
     Ok(())
 }
 
-/// A script that reports its cluster and waits for the other run. The run with the first
-/// name then ends. The other one waits for that cluster to go and uses its own.
-const RENDEZVOUS: &str = r#"
-    echo "$IX_CLUSTER_HTTP_URL" > "$MEETING/$IX_KIND_CLUSTER_NAME"
-    wait_for() {
-        tries=0
-        until "$@"; do
-            tries=$((tries + 1))
-            test "$tries" -lt 900
-            sleep 1
-        done
+const APP_RESPONSE: &str = "paired-app-response";
+const PROBE_MANIFEST: &str = r"apiVersion: v1
+kind: ConfigMap
+metadata: {name: pair-probe}
+data: {index.html: paired-app-response}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: pair-probe}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: pair-probe}}
+  template:
+    metadata: {labels: {app: pair-probe}}
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          volumeMounts: [{name: page, mountPath: /usr/share/nginx/html}]
+      volumes: [{name: page, configMap: {name: pair-probe}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: pair-probe}
+spec:
+  selector: {app: pair-probe}
+  ports: [{port: 80, targetPort: 80}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: pair-probe}
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: probe.pair.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: pair-probe, port: {number: 80}}}
+";
+
+fn install_probe(context: &str) -> Test {
+    let mut apply = Command::new("kubectl")
+        .args(["--context", context, "apply", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    apply
+        .stdin
+        .take()
+        .ok_or("kubectl stdin was unavailable")?
+        .write_all(PROBE_MANIFEST.as_bytes())?;
+    let output = apply.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!("kubectl apply failed: {}", text(&output)).into());
     }
-    both() { test "$(ls "$MEETING" | wc -l)" -eq 2; }
-    wait_for both
-    first="$(ls "$MEETING" | head -n 1)"
-    test "$IX_KIND_CLUSTER_NAME" != "$first" || exit 0
-    gone() { ! kind get clusters | grep -qx "$first"; }
-    wait_for gone
-    test "$(cat "$MEETING/$first")" != "$IX_CLUSTER_HTTP_URL"
-    curl -s -o /dev/null "$IX_CLUSTER_HTTP_URL"
-    helm list -A -q --kube-context "$IX_KUBE_CONTEXT" | grep -qx api
-    echo survived > "$MEETING.done"
-"#;
+    Ok(())
+}
+
+fn probe(base: &str) -> Test<String> {
+    run(Command::new("curl")
+        .args(["--silent", "--show-error", "--fail", "--max-time", "10"])
+        .args(["--header", "Host: probe.pair.test"])
+        .arg(base))
+}
+
+fn wait_for_probe(base: &str) -> Test {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if probe(base).is_ok_and(|body| body.trim() == APP_RESPONSE) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("fixture app did not answer at {base}").into());
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+fn wait_for_peer(meeting: &std::path::Path) -> Test<Vec<String>> {
+    let both_deadline = Instant::now() + Duration::from_secs(180);
+    while fs::read_dir(meeting)?.count() < 2 {
+        if Instant::now() >= both_deadline {
+            return Err("the other fixture child did not become ready".into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    let mut names = fs::read_dir(meeting)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
+fn wait_for_cluster_removal(first: &str) -> Test {
+    let gone_deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let clusters = run(Command::new("kind").args(["get", "clusters"]))?;
+        if !clusters.lines().any(|line| line == first) {
+            break;
+        }
+        if Instant::now() >= gone_deadline {
+            return Err(format!("first cluster {first} was not deleted").into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+fn fixture_child() -> Test {
+    let name = std::env::var("IX_KIND_CLUSTER_NAME")?;
+    let context = std::env::var("IX_KUBE_CONTEXT")?;
+    let base = std::env::var("IX_CLUSTER_HTTP_URL")?;
+    let meeting = PathBuf::from(std::env::var_os("MEETING").ok_or("missing MEETING")?);
+    install_probe(&context)?;
+    wait_for_probe(&base)?;
+    fs::write(meeting.join(&name), &base)?;
+    let names = wait_for_peer(&meeting)?;
+    if names.first() == Some(&name) {
+        return Ok(());
+    }
+    let first = names.first().ok_or("no first cluster name")?;
+    wait_for_cluster_removal(first)?;
+    if probe(&base)?.trim() != APP_RESPONSE {
+        return Err("survivor app response changed after peer cleanup".into());
+    }
+    fs::write(meeting.with_extension("done"), name)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "invoked as the Rust child fixture by the paired kind acceptance test"]
+fn ephemeral_probe_child() -> Test {
+    fixture_child()
+}
 
 #[test]
 #[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
@@ -431,7 +554,14 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
                 logs,
             ])
             .args(["--profile", &format!("{}:development", stack::STACK)])
-            .args(["--", "/bin/sh", "-euc", RENDEZVOUS])
+            .arg("--")
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "ephemeral_probe_child",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("MEETING", &meeting)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -440,7 +570,7 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
     let runs = [spawn("logs-one")?, spawn("logs-two")?];
     let outputs = thread::scope(|scope| {
         let waits = runs.map(|child| scope.spawn(|| child.wait_with_output()));
-        waits.map(|wait| wait.join())
+        waits.map(std::thread::ScopedJoinHandle::join)
     });
     let mut succeeded = 0;
     for output in outputs {

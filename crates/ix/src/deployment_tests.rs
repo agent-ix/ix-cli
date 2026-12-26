@@ -803,7 +803,7 @@ fn a_failed_halt_prints_the_state_that_remains() -> Test {
 }
 
 #[test]
-#[trace("FR-161-AC-1", "FR-161-AC-2", "FR-161-AC-6")]
+#[trace("FR-161-AC-1", "FR-161-AC-2", "FR-161-AC-6", "FR-065-AC-5")]
 fn an_unconfirmed_or_ambiguous_halt_has_no_effect() -> Test {
     let fixture = Fixture::new()?;
     for (route, expected) in [
@@ -840,10 +840,13 @@ fn an_unconfirmed_or_ambiguous_halt_has_no_effect() -> Test {
             chart: "first".to_owned(),
         }],
     };
-    let (confirmed, stdout, stderr) = Streams::capture(|output| halt::confirm(&selection, output));
+    let (confirmed, stdout, stderr) =
+        Streams::capture(|output| halt::confirm(&selection, "fixture", output));
     assert!(!confirmed?);
+    place(&stdout, "Cluster  fixture")?;
     place(&stdout, "apps/first")?;
     place(&stdout, "1 release(s) will be uninstalled.")?;
+    assert!(halt::confirmation_question(1, "fixture").contains("cluster 'fixture'?"));
     place(&stderr, "No releases uninstalled.")?;
     Ok(())
 }

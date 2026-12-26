@@ -4,6 +4,7 @@
 //! Archive a built binary with a record of its source.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::path::Path;
 use std::process::Command;
 
@@ -12,8 +13,8 @@ use serde::Deserialize;
 
 use crate::record::{BINARY, CATALOG, INDEX, Platform};
 use crate::{
-    Artifact, Code, Error, Inputs, Inventory, OptionalModule, Record, Result, digest, pack,
-    publish, read,
+    Artifact, Code, Error, Inputs, Inventory, MAX_ARCHIVE_MEMBER, OptionalModule, Record, Result,
+    digest, pack, publish, read, read_bounded,
 };
 
 /// The `version --json` report. A later binary may add members.
@@ -97,7 +98,24 @@ fn catalog_files(directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
                 let message = format!("{} is not a regular file", path.display());
                 return Err(Error::new(Code::Inputs, message));
             };
-            found.insert(name.to_owned(), read(&path)?);
+            if entry.metadata().map_err(Error::storage(&path))?.len() > MAX_ARCHIVE_MEMBER {
+                return Err(Error::new(
+                    Code::Inputs,
+                    format!("{} exceeds the catalog file size limit", path.display()),
+                ));
+            }
+            let file = File::open(&path).map_err(Error::storage(&path))?;
+            let bytes = read_bounded(file, MAX_ARCHIVE_MEMBER).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::InvalidData {
+                    Error::new(
+                        Code::Inputs,
+                        format!("{} exceeds the catalog file size limit", path.display()),
+                    )
+                } else {
+                    Error::storage(&path)(error)
+                }
+            })?;
+            found.insert(name.to_owned(), bytes);
         }
     }
     if !found.contains_key(INDEX) {

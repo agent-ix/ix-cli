@@ -14,9 +14,10 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticsFormat, Record};
 use ix_cluster::{
-    Cluster, ClusterReason, ClusterState, ClusterStatus, DownReport, Environment, Error, ErrorCode,
-    Executor, Holder, LocalReport, NodeStatus, Observed, Power, PowerFailure, PowerReport,
-    PromptReply, Question, RefreshMode, SystemExecutor, Target, UnhealthyPod,
+    CertificateReport, Cluster, ClusterReason, ClusterState, ClusterStatus, DownReport,
+    Environment, Error, ErrorCode, Executor, Holder, LocalReport, NodeStatus, Observed, Power,
+    PowerFailure, PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
+    UnhealthyPod,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
 use ix_trace_rs::implements;
@@ -213,23 +214,39 @@ fn perform<E: Executor>(
                 RefreshMode::Apply
             };
             let report = bound.refresh(mode, &ingress.hosts, timeout)?;
-            let rows = std::iter::once(cluster_row(bound.target().name()))
-                .chain(
-                    report
-                        .ingress_sans
-                        .iter()
-                        .map(|name| ListingRow::Item(name, Some("DNS SAN"))),
-                )
-                .collect::<Vec<_>>();
-            let hosts = ingress.hosts.join(", ");
-            let summary = if report.applied {
-                format!("Reconciled ix-tls and ix-dev-wildcard-cert for hosts: {hosts}.")
-            } else {
-                format!("Both certificates already cover the configured hosts ({hosts}).")
-            };
-            render_listing(output, route, &rows, Completion::Success(&summary))
+            render_refresh(
+                output,
+                route,
+                bound.target().name(),
+                &report,
+                &ingress.hosts,
+            )
         }
     }
+}
+
+fn render_refresh(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    route: Route,
+    cluster: &str,
+    report: &CertificateReport,
+    hosts: &[String],
+) -> Result<ExitCode, HostError> {
+    let rows = std::iter::once(cluster_row(cluster))
+        .chain(
+            report
+                .ingress_sans
+                .iter()
+                .map(|name| ListingRow::Item(name, Some("DNS SAN"))),
+        )
+        .collect::<Vec<_>>();
+    let hosts = hosts.join(", ");
+    let summary = if report.applied {
+        format!("Reconciled ix-tls and ix-dev-wildcard-cert for hosts: {hosts}.")
+    } else {
+        format!("Both certificates already cover the configured hosts ({hosts}).")
+    };
+    render_listing(output, route, &rows, Completion::Success(&summary))
 }
 
 fn process_env(name: &str) -> Option<OsString> {

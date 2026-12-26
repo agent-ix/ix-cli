@@ -343,7 +343,7 @@ fn preflight(plan: &Plan) -> Result<Vec<String>, DeployError> {
     Ok(lines)
 }
 
-#[implements("FR-162-AC-3", "FR-065-AC-5")]
+#[implements("FR-162-AC-3", "FR-162-AC-9", "FR-065-AC-5")]
 pub(super) fn report(
     plan: &Plan,
     reports: &[ApplyReport],

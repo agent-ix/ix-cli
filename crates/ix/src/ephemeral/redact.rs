@@ -23,21 +23,31 @@ const KEYWORDS: [&str; 7] = [
 /// A shorter value is masked only where it is a word of its own.
 const WHOLE_WORD_BELOW: usize = 4;
 
+struct Value {
+    bytes: Vec<u8>,
+    short: bool,
+}
+
 /// The values to remove from every saved text, grouped by their first byte.
-pub(super) struct Redactor(Vec<Vec<Vec<u8>>>);
+pub(super) struct Redactor(Vec<Vec<Value>>);
 
 impl Redactor {
     /// Take every value of `kubectl get secrets -A -o json`, encoded and decoded.
     pub(super) fn from_secrets(listing: &[u8]) -> Option<Self> {
         let listing: serde_json::Value = serde_json::from_slice(listing).ok()?;
-        let mut values = vec![Vec::new(); 256];
+        let mut values = std::iter::repeat_with(Vec::new)
+            .take(256)
+            .collect::<Vec<_>>();
         let mut add = |value: &str| {
             let bytes = value.as_bytes();
             if let Some(group) = bytes
                 .first()
                 .and_then(|first| values.get_mut(usize::from(*first)))
             {
-                group.push(bytes.to_vec());
+                group.push(Value {
+                    bytes: bytes.to_vec(),
+                    short: value.chars().count() < WHOLE_WORD_BELOW,
+                });
             }
         };
         for item in listing.get("items")?.as_array()? {
@@ -87,20 +97,15 @@ impl Redactor {
 
     /// Add the source range of every value that the decoded text holds.
     fn find(&self, text: &Decoded, found: &mut Vec<Range<usize>>) {
-        let word = |at: usize| {
-            text.bytes
-                .get(at)
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        };
         for (start, first) in text.bytes.iter().enumerate() {
             let Some(group) = self.0.get(usize::from(*first)) else {
                 continue;
             };
             for value in group {
-                let end = start + value.len();
-                if text.bytes.get(start..end) != Some(value.as_slice())
-                    || (value.len() < WHOLE_WORD_BELOW
-                        && (start.checked_sub(1).is_some_and(word) || word(end)))
+                let end = start + value.bytes.len();
+                if text.bytes.get(start..end) != Some(value.bytes.as_slice())
+                    || (value.short
+                        && (text.letter_or_digit_before(start) || text.letter_or_digit_after(end)))
                 {
                     continue;
                 }
@@ -119,6 +124,29 @@ struct Decoded {
 }
 
 impl Decoded {
+    fn letter_or_digit_before(&self, at: usize) -> bool {
+        let begin = at.saturating_sub(4);
+        (begin..at)
+            .rev()
+            .find_map(|start| {
+                std::str::from_utf8(self.bytes.get(start..at)?)
+                    .ok()
+                    .and_then(|text| text.chars().next_back())
+            })
+            .is_some_and(char::is_alphanumeric)
+    }
+
+    fn letter_or_digit_after(&self, at: usize) -> bool {
+        let end = self.bytes.len().min(at.saturating_add(4));
+        (at.saturating_add(1)..=end)
+            .find_map(|end| {
+                std::str::from_utf8(self.bytes.get(at..end)?)
+                    .ok()
+                    .and_then(|text| text.chars().next())
+            })
+            .is_some_and(char::is_alphanumeric)
+    }
+
     /// Resolve `text` with `next`, which reads one unit from a tail and returns its bytes
     /// with the number of bytes that it read.
     fn with(text: &str, next: impl Fn(&[u8]) -> Option<(Vec<u8>, usize)>) -> Self {

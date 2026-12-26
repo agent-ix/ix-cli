@@ -85,7 +85,8 @@ pub(super) fn perform(
         complete,
         releases,
     };
-    if complete && !args.get_flag("yes") && !confirm(&selection, output)? {
+    if complete && !args.get_flag("yes") && !confirm(&selection, selected_target()?.name(), output)?
+    {
         return Ok((ExitCode::SUCCESS, HaltReport::default()));
     }
     systems.on_cluster(|executor, cluster| {
@@ -267,16 +268,16 @@ fn line(release: &ReleaseKey) -> String {
 #[implements("FR-161-AC-2")]
 pub(super) fn confirm(
     selection: &Selection,
+    cluster: &str,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<bool, HostError> {
     let count = selection.releases.len();
-    let target = selected_target()?;
     let names = selection
         .releases
         .iter()
         .map(|release| line(&release.key))
         .collect::<Vec<_>>();
-    let rows = std::iter::once(cluster_row(target.name()))
+    let rows = std::iter::once(cluster_row(cluster))
         .chain(names.iter().map(|name| ListingRow::Item(name, None)))
         .collect::<Vec<_>>();
     let summary = format!("{count} release(s) will be uninstalled.");
@@ -288,10 +289,7 @@ pub(super) fn confirm(
         Some(Completion::Success(&summary)),
     );
     write_output(output.stdout, listing.as_bytes())?;
-    let question = format!(
-        "Halt all {count} listed release(s) of cluster '{}'? This will uninstall every deployable and delete all PVCs in their namespaces, whoever created them.",
-        target.name()
-    );
+    let question = confirmation_question(count, cluster);
     let answer = output
         .terminal
         .prompt(Prompt {
@@ -309,6 +307,12 @@ pub(super) fn confirm(
         .diagnostic(Record::warning("halt_cancelled", message))
         .map_err(HostError::OutputWrite)?;
     Ok(false)
+}
+
+pub(super) fn confirmation_question(count: usize, cluster: &str) -> String {
+    format!(
+        "Halt all {count} listed release(s) of cluster '{cluster}'? This will uninstall every deployable and delete all PVCs in their namespaces, whoever created them."
+    )
 }
 
 /// Remove the selected releases under one guard and report each of them.

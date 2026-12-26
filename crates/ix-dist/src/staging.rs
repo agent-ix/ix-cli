@@ -51,11 +51,20 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
     fs::create_dir_all(&revisions).map_err(Error::storage(&revisions))?;
     let directory = revisions.join(&record.revision);
     if directory.exists() {
+        let record_path = directory.join(RECORD);
+        let installed_record: Record =
+            serde_json::from_slice(&read(&record_path)?).map_err(|error| {
+                Error::new(
+                    Code::Mismatch,
+                    format!("{}: {error}", record_path.display()),
+                )
+            })?;
         let installed = directory.join(BINARY);
         let present = |(name, bytes): &(String, Vec<u8>)| {
             read(&directory.join(name)).is_ok_and(|found| found == *bytes)
         };
-        if digest(&read(&installed)?) != record.binary_sha256
+        if installed_record != *record
+            || digest(&read(&installed)?) != record.binary_sha256
             || !contents.catalog.iter().all(present)
         {
             let message = format!("{} is another build of this revision", installed.display());

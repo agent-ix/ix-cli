@@ -529,10 +529,72 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
         assert!(listed.contains(&format!("package/bin/ix-catalog/{name}")));
     }
 
-    let (small, record) = fixture.archived("small", FORMATS, 1)?;
-    assert!(record.catalog.is_empty());
-    install(&small, &fixture.path("small-root"))?;
-    let installed = fixture.path("small-root/bin/ix").canonicalize()?;
+    let (small, small_record) = fixture.archived("small", FORMATS, 1)?;
+    assert_eq!(small_record.catalog.len(), 0);
+    let standard_root = fixture.path("root");
+    let standard_link = fs::read_link(standard_root.join("bin/ix"))?;
+    let Err(mismatch) = install(&small, &standard_root) else {
+        return Err("small variant conflicts".into());
+    };
+    assert_eq!(mismatch.code(), Code::Mismatch);
+    assert_eq!(fs::read_link(standard_root.join("bin/ix"))?, standard_link);
+    assert_eq!(
+        serde_json::from_slice::<Record>(&fs::read(
+            standard_root
+                .join("revisions")
+                .join(&record.revision)
+                .join("record.json")
+        )?)?,
+        record
+    );
+    assert!(
+        fixture
+            .path("root/revisions")
+            .join(&record.revision)
+            .join("ix-catalog/ix-index.json")
+            .is_file()
+    );
+
+    let small_root = fixture.path("small-root");
+    install(&small, &small_root)?;
+    let installed = small_root.join("bin/ix").canonicalize()?;
     assert!(!installed.with_file_name("ix-catalog").exists());
+    let small_link = fs::read_link(small_root.join("bin/ix"))?;
+    let Err(mismatch) = install(&output, &small_root) else {
+        return Err("standard variant conflicts".into());
+    };
+    assert_eq!(mismatch.code(), Code::Mismatch);
+    assert_eq!(fs::read_link(small_root.join("bin/ix"))?, small_link);
+    assert_eq!(
+        serde_json::from_slice::<Record>(&fs::read(
+            small_root
+                .join("revisions")
+                .join(&small_record.revision)
+                .join("record.json")
+        )?)?,
+        small_record
+    );
+    assert!(!installed.with_file_name("ix-catalog").exists());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-8")]
+fn an_oversized_catalog_artifact_is_refused_before_output() -> TestResult {
+    let fixture = Fixture::new()?;
+    let binary = fixture.binary("clean", FORMATS, 1)?;
+    let catalog = fixture.path("oversized-catalog");
+    fs::create_dir_all(&catalog)?;
+    fs::write(catalog.join("ix-index.json"), "{}")?;
+    let oversized = catalog.join("large-package.tar");
+    fs::File::create(&oversized)?.set_len(512 * 1024 * 1024 + 1)?;
+    let output = fixture.path("oversized-output");
+    fs::create_dir(&output)?;
+
+    let Err(refused) = archive(&fixture.path("repo"), &binary, Some(&catalog), &output) else {
+        return Err("catalog artifact exceeds the unpacked member limit".into());
+    };
+    assert_eq!(refused.code(), Code::Inputs);
+    assert_eq!(files(&output)?, 0);
     Ok(())
 }

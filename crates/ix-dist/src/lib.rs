@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::path::Path;
 
 use flate2::Compression;
@@ -72,8 +72,8 @@ impl Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Largest unpacked binary that is read into memory.
-const MAX_BINARY: u64 = 512 * 1024 * 1024;
+/// Largest unpacked archive member that is read into memory.
+pub(crate) const MAX_ARCHIVE_MEMBER: u64 = 512 * 1024 * 1024;
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -81,6 +81,18 @@ fn digest(bytes: &[u8]) -> String {
 
 fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(Error::storage(path))
+}
+
+fn read_bounded(reader: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).is_ok_and(|len| len > limit) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "archive member exceeds the unpacked size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Writes a complete new file. An existing one is never replaced.
@@ -111,9 +123,7 @@ fn unpack(archive: &[u8], name: &str) -> std::io::Result<Option<Vec<u8>>> {
     for entry in tar::Archive::new(GzDecoder::new(archive)).entries()? {
         let entry = entry?;
         if entry.path()? == Path::new(name) {
-            let mut bytes = Vec::new();
-            entry.take(MAX_BINARY).read_to_end(&mut bytes)?;
-            return Ok(Some(bytes));
+            return read_bounded(entry, MAX_ARCHIVE_MEMBER).map(Some);
         }
     }
     Ok(None)

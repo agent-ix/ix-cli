@@ -4,6 +4,7 @@
 //! Lifecycle routes over a disposable synthetic kind provider.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -14,13 +15,13 @@ use std::time::{Duration, Instant};
 use clap::ArgMatches;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{
-    ApiConnection, ApiReadiness, Cluster, CommandRequest, CommandResult, Context, Environment,
-    Error, ErrorCode, Executor, LocalReport, Program, Target,
+    ApiConnection, ApiReadiness, CertificateReport, Cluster, CommandRequest, CommandResult,
+    Context, Environment, Error, ErrorCode, Executor, LocalReport, Program, Target,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
 
-use super::{InvocationOutput, ListingRow, Route, perform, render_power_failure};
+use super::{InvocationOutput, ListingRow, Route, perform, render_power_failure, render_refresh};
 use crate::diagnostics::HostError;
 use crate::dispatch::{BaseDistribution, BuiltinRoute, Providers};
 use crate::terminal::Terminal;
@@ -32,6 +33,7 @@ const WORKER: &str = "fixture-worker";
 /// One synthetic kind cluster with a running control plane and a stopped worker.
 pub(crate) struct SyntheticKind {
     present: Cell<bool>,
+    control_running: Cell<bool>,
     worker_running: Cell<bool>,
     refuse_worker: bool,
     kubeconfig: Kubeconfig,
@@ -76,6 +78,7 @@ impl Default for SyntheticKind {
     fn default() -> Self {
         Self {
             present: Cell::new(true),
+            control_running: Cell::new(true),
             worker_running: Cell::new(false),
             refuse_worker: false,
             kubeconfig: Kubeconfig::Available,
@@ -160,7 +163,7 @@ impl Executor for SyntheticKind {
             (Program::Docker, ["inspect", ..]) => reply(
                 0,
                 json!([
-                    Self::container(CONTROL, "a", true),
+                    Self::container(CONTROL, "a", self.control_running.get()),
                     Self::container(WORKER, "b", self.worker_running.get()),
                 ])
                 .to_string(),
@@ -168,6 +171,14 @@ impl Executor for SyntheticKind {
             (Program::Docker, ["start", "--", id]) if *id == worker => {
                 self.worker_running.set(!self.refuse_worker);
                 reply(i32::from(self.refuse_worker), "")
+            }
+            (Program::Docker, ["stop", "--", id]) if *id == "a".repeat(64) => {
+                self.control_running.set(false);
+                reply(0, "")
+            }
+            (Program::Docker, ["stop", "--", id]) if *id == worker => {
+                self.worker_running.set(false);
+                reply(0, "")
             }
             (Program::Kind, ["get", "clusters"]) => reply(
                 0,
@@ -264,6 +275,7 @@ impl Providers for SyntheticRoute<'_> {
         let route = match route.0.as_slice() {
             ["local", "status" | "list"] | ["local", "cluster", "status"] => Route::Status,
             ["local", "cluster", "start"] => Route::Start,
+            ["local", "cluster", "stop"] => Route::Stop,
             path => return Err(HostError::BuiltinUnavailable(path.join(" "))),
         };
         self.kind.run(route, args, output, self.lock_root)
@@ -511,7 +523,7 @@ fn a_failed_status_read_keeps_the_proved_part_and_exits_nonzero()
 }
 
 #[test]
-#[trace("FR-209-AC-5", "FR-209-AC-1", "FR-209-AC-3")]
+#[trace("FR-209-AC-5", "FR-209-AC-1", "FR-209-AC-3", "FR-065-AC-5")]
 fn the_three_machine_routes_write_one_local_report() -> Result<(), Box<dyn std::error::Error>> {
     for (pods, exit) in [
         (Observation::Reply(pod_list(true)), ExitCode::SUCCESS),
@@ -575,6 +587,54 @@ fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result
             outcome.stderr
         );
     }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-065-AC-5")]
+fn stop_names_the_bound_cluster() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let kind = SyntheticKind::default();
+    let outcome = run_route(&kind, root.path(), &["local", "cluster", "stop"])?;
+    assert_eq!(outcome.exit, ExitCode::SUCCESS, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.contains("Cluster  fixture"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(!kind.control_running.get());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-065-AC-5")]
+fn certificate_refresh_names_the_bound_cluster() -> Result<(), Box<dyn std::error::Error>> {
+    let terminal = Terminal::piped();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut session = terminal.diagnostic_session(&mut stderr, DiagnosticsFormat::default());
+    let mut output = InvocationOutput {
+        stdout: &mut stdout,
+        renderer: terminal.stdout,
+        terminal: &mut session,
+        command_failed: false,
+    };
+    let report = CertificateReport {
+        applied: true,
+        ingress_sans: BTreeSet::from(["*.dev.ix".to_owned()]),
+    };
+    let exit = render_refresh(
+        &mut output,
+        Route::Refresh,
+        NAME,
+        &report,
+        &["dev.ix".to_owned()],
+    )?;
+    assert_eq!(exit, ExitCode::SUCCESS);
+    let stdout = String::from_utf8(stdout)?;
+    assert!(stdout.contains("Cluster  fixture"), "{stdout}");
+    assert!(stdout.contains("Reconciled ix-tls"), "{stdout}");
+    assert!(stdout.contains("*.dev.ix"), "{stdout}");
     Ok(())
 }
 

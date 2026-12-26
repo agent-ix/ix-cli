@@ -341,6 +341,7 @@ fn saved_text_holds_no_short_or_escaped_secret() -> Result<(), Box<dyn std::erro
     let value = "p@ss word/\"quoted\"+<é😀>";
     let listing = serde_json::json!({"items": [{"data": {
         "short": STANDARD.encode("q7"),
+        "short_unicode": STANDARD.encode("éø"),
         "long": STANDARD.encode(value),
         "block": STANDARD.encode("{\nfirst-line-of-key\n}"),
     }}]});
@@ -364,5 +365,12 @@ fn saved_text_holds_no_short_or_escaped_secret() -> Result<(), Box<dyn std::erro
         redactor.clean("pin q7, id=q7; seq77 xq7 {} first-line-of-key"),
         "pin [redacted], id=[redacted]; seq77 xq7 {} [redacted]\n"
     );
+    assert_eq!(
+        redactor.clean("word éø_ end éø! start ñéø tail éø界 token q7_secret"),
+        "word [redacted]_ end [redacted]! start ñéø tail éø界 token [redacted]_secret\n"
+    );
+    for written in [r"written \u00e9\u00f8_", "written %C3%A9%C3%B8_"] {
+        assert_eq!(redactor.clean(written), "written [redacted]_\n");
+    }
     Ok(())
 }

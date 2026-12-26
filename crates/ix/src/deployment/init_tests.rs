@@ -477,6 +477,7 @@ fn complete(machine: &Machine) -> Test {
     assert!(machine.has(DEFAULT_CONFIG) && machine.has(IDENTITY_CONFIG));
     let guidance = [
         "apps/suite: converged",
+        "Cluster: example",
         "auth/auth: converged",
         "https://identity.dev.ix/login",
         "address=/.dev.ix/172.20.0.2",
@@ -518,7 +519,8 @@ fn complete(machine: &Machine) -> Test {
     "FR-055-AC-6",
     "FR-066-AC-7",
     "FR-067-AC-4",
-    "FR-096-AC-1"
+    "FR-096-AC-1",
+    "FR-065-AC-5"
 )]
 fn init_creates_the_cluster_deploys_both_steps_and_seeds_the_administrator() -> Test {
     complete(&Machine::new(CONFIG, "https://identity.dev.ix")?)
