@@ -186,7 +186,15 @@ pub(super) fn deploy<E: Executor + Sync>(
         plan,
         reports,
         mut complete,
-    } = converge((providers, routes), &guard, plan, title, request, output)?;
+    } = converge(
+        (providers, routes),
+        &guard,
+        plan,
+        Some(&inputs.hosts),
+        title,
+        request,
+        output,
+    )?;
     let mut text = if request.presentation == Presentation::Json {
         let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
             .map_err(HostError::OutputEncoding)?;
@@ -250,14 +258,23 @@ pub(super) fn converge<E: Executor + Sync>(
     (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
     guard: &DeploymentGuard<'_>,
     mut plan: Plan,
+    certificate_hosts: Option<&[String]>,
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<Converged, HostError> {
     let mut exposures = Exposures::new(routes, guard.deployment());
-    let applied = exposures
-        .prepare(&mut plan)
-        .and_then(|()| apply(providers, guard, plan, title, request, output));
+    let applied = exposures.prepare(&mut plan).and_then(|()| {
+        apply(
+            providers,
+            guard,
+            plan,
+            certificate_hosts,
+            title,
+            request,
+            output,
+        )
+    });
     let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
     for (key, error) in &unconfirmed {
         let message = format!(
@@ -293,6 +310,7 @@ fn apply<E: Executor + Sync>(
     providers: &Providers<'_, '_, E>,
     guard: &DeploymentGuard<'_>,
     plan: Plan,
+    certificate_hosts: Option<&[String]>,
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -324,7 +342,7 @@ fn apply<E: Executor + Sync>(
                 receipts: providers
                     .installer
                     .map(|installer| installer as &dyn ModuleReceipts),
-                certificate_hosts: Some(&inputs.hosts),
+                certificate_hosts,
                 certificate_timeout: request.certificates,
             },
             request.options,
@@ -335,7 +353,9 @@ fn apply<E: Executor + Sync>(
     let (applied, certificate_warning) = applied;
     let mut console = console.into_inner();
     if let Some(error) = certificate_warning {
-        console.certificate_warning(&error)?;
+        console
+            .certificate_warning(&error)
+            .map_err(HostError::OutputWrite)?;
     }
     let reports = match applied {
         Ok(reports) => reports,

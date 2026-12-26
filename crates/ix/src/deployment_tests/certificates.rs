@@ -21,8 +21,8 @@ fn a_guard_refusal_starts_no_automatic_certificate_refresh() -> Test {
     fixture.connect(|_, cluster| {
         let bound = cluster.deployment_context()?;
         let _guard = cluster.guard_deployment(&bound)?;
-        let result = fixture.up(&["first"])?;
-        assert!(result.0.is_err());
+        let result = fixture.up(&["first"]);
+        assert!(matches!(result, Ok((Err(_), _, _))));
         Ok(())
     })?;
     assert!(certificate_reads(&fixture).is_empty());
