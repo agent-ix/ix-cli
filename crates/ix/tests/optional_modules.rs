@@ -623,11 +623,14 @@ fn only_login_routes_receive_the_login_settings() {
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
-    /// Settings of both tools, one name for each kind and prefix.
-    const SHARED: [&str; 14] = [
+    /// Settings of both tools: every program, and one name for each other kind and prefix.
+    const SHARED: [&str; 19] = [
         "CARGO_TARGET_DIR",
         "CI",
+        "CVC5_BIN",
         "EDITOR",
+        "FILAMENT_ANALYZE_BIN",
+        "FSL_DRIVER_BIN",
         "GITHUB_JOB",
         "GIT_SSH_COMMAND",
         "HTTPS_PROXY",
@@ -635,9 +638,11 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         "IX_HOME",
         "IX_SCHEMA_PATH",
         "QUOIN_MODULE_PATHS",
+        "QUIRE_DRIVER_BIN",
         "QUOIN_ORG",
         "QUOIN_SEMANTIC_ROOT",
         "SSH_AUTH_SOCK",
+        "Z3_BIN",
         "no_proxy",
     ];
     const WITHHELD: [&str; 5] = [

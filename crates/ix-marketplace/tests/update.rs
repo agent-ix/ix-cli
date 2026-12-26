@@ -149,11 +149,18 @@ impl Fixture {
 
     /// The named modules installed at 1.0.0 and active.
     fn statuses_of(&self, names: &[&str], pinned: &[&str]) -> Vec<ModuleStatus> {
-        let rows: Vec<_> = names
+        let needs = |name| if name == "bundle" { "member" } else { "" };
+        let rows: Vec<_> = names.iter().map(|name| (*name, needs(*name))).collect();
+        self.statuses_needing(&rows, pinned)
+    }
+
+    /// Modules installed at 1.0.0 and active, each with the modules that its receipt needs.
+    fn statuses_needing(&self, modules: &[(&str, &str)], pinned: &[&str]) -> Vec<ModuleStatus> {
+        let rows: Vec<_> = modules
             .iter()
             .copied()
             .zip(0_u32..)
-            .map(|(name, index)| {
+            .map(|((name, needs), index)| {
                 let serial = json!({"scope": vec![0_u8; 32], "generation": 1, "index": index});
                 ModuleListing {
                     artifact: ArtifactIdentity {
@@ -166,6 +173,7 @@ impl Fixture {
                     receipt: serde_json::from_value(serial.clone()).unwrap(),
                     activation: Some(serde_json::from_value(serial).unwrap()),
                     ineligible: None,
+                    dependencies: needs.split_whitespace().map(id).collect(),
                 }
             })
             .collect();
@@ -282,6 +290,94 @@ fn a_pinned_module_that_no_source_lists_does_not_stop_the_others() {
         ])
     );
     assert_eq!(update.pinned, std::slice::from_ref(&linked.installed));
+}
+
+/// `app` needs `user`, which needs `lib` and `base`. The installed `lib` 1.0.0 is not listed.
+const NEEDS: [(&str, &str); 6] = [
+    ("app", "user"),
+    ("base", ""),
+    ("lib", ""),
+    ("other", "base"),
+    ("solo", ""),
+    ("user", "base lib"),
+];
+
+fn with_dependants(lib: &str) -> Fixture {
+    let mut entries = vec![entry("lib", lib, &[])];
+    for version in ["1.0.0", "1.1.0"] {
+        entries.extend([
+            entry("app", version, &[("user", "*")]),
+            entry("base", version, &[]),
+            entry("other", version, &[("base", "*")]),
+            entry("solo", version, &[]),
+            entry("user", version, &[("base", "*"), ("lib", "*")]),
+        ]);
+    }
+    Fixture::listing(entries)
+}
+
+#[trace("FR-188-AC-4")]
+#[test]
+fn modules_around_an_unlisted_module_stay_and_the_others_move() {
+    // A pinned withdrawn version, and a linked version that is newer than each listed one.
+    for (lib, pinned) in [("1.1.0", &["lib"][..]), ("0.9.0", &[])] {
+        let fixture = with_dependants(lib);
+        let statuses = fixture.statuses_needing(&NEEDS, pinned);
+        let behind: Vec<_> = statuses
+            .iter()
+            .filter(|status| matches!(status.standing, ModuleStanding::Behind { .. }))
+            .map(|status| status.installed.module.name())
+            .collect();
+        assert_eq!(behind, ["other", "solo"], "{lib}");
+
+        let all = fixture.plan(&statuses, &UpdateSelection::All);
+        assert_eq!(
+            moves(&all),
+            expected(&[("other", "1.1.0"), ("solo", "1.1.0")])
+        );
+        let locked: Vec<_> = all
+            .lock
+            .artifacts()
+            .iter()
+            .map(|node| node.identity().module.name())
+            .collect();
+        assert_eq!(locked, ["base", "other", "solo"], "{lib}");
+
+        let solo = fixture.plan(&statuses, &UpdateSelection::One(id("solo")));
+        assert_eq!(moves(&solo), expected(&[("solo", "1.1.0")]));
+        assert_eq!(
+            fixture.plan_holding(
+                &statuses,
+                &BTreeSet::new(),
+                &UpdateSelection::One(id("user"))
+            ),
+            UpdatePlanning::NothingToMove
+        );
+    }
+}
+
+#[trace("FR-188-AC-4", "FR-188-AC-5")]
+#[test]
+fn a_withdrawn_version_that_stays_in_place_does_not_stop_the_others() {
+    let fixture = with_dependants("1.1.0");
+    let statuses = fixture.statuses_needing(&NEEDS, &[]);
+    // A named update keeps the other modules at their versions.
+    let solo = fixture.plan(&statuses, &UpdateSelection::One(id("solo")));
+    assert_eq!(moves(&solo), expected(&[("solo", "1.1.0")]));
+    // The newer version needs a newer host.
+    let held = BTreeSet::from([id("lib")]);
+    let UpdatePlanning::Ready(update) =
+        fixture.plan_holding(&statuses, &held, &UpdateSelection::All)
+    else {
+        panic!("expected a move");
+    };
+    assert_eq!(
+        moves(&update),
+        expected(&[("other", "1.1.0"), ("solo", "1.1.0")])
+    );
+    // Without a hold, all modules move together.
+    let all = fixture.plan(&statuses, &UpdateSelection::All);
+    assert_eq!(moves(&all).len(), NEEDS.len());
 }
 
 #[trace("FR-188-AC-2", "FR-188-AC-4")]

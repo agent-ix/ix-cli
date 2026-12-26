@@ -53,6 +53,23 @@ impl Site {
         Ok(())
     }
 
+    /// Take one version of `agent-ix/<name>` out of the catalog.
+    fn withdraw(&self, name: &str, version: &str) -> Test {
+        let path = self.0.path().join("ix-index.json");
+        let mut index: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let entries = index
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .ok_or("no entries")?;
+        let count = entries.len();
+        entries.retain(|entry| {
+            entry.get("name") != Some(&json!(name)) || entry.get("version") != Some(&json!(version))
+        });
+        assert_eq!(entries.len() + 1, count);
+        fs::write(path, serde_json::to_vec(&index)?)?;
+        Ok(())
+    }
+
     /// List a bundle of `alpha` and `beta`, all at one version.
     fn publish_set(&self, version: &str) -> Test {
         for name in ["alpha", "beta"] {
@@ -261,6 +278,55 @@ fn outdated_modules_are_listed_and_change_only_with_approval() -> Test {
         site.active()?,
         versions(&[("alpha", "1.1.0"), ("beta", "1.0.0")])
     );
+    Ok(())
+}
+
+#[trace("FR-188-AC-4")]
+#[test]
+fn modules_that_need_a_pinned_withdrawn_version_stay_and_the_others_update() -> Test {
+    let site = Site::new()?;
+    for version in ["1.0.0", "1.1.0"] {
+        site.publish("base", version, "*", &[])?;
+        site.publish("lib", version, "*", &[])?;
+        site.publish("solo", version, "*", &[])?;
+        site.publish("user", version, "*", &["agent-ix/lib", "agent-ix/base"])?;
+        if version == "1.0.0" {
+            site.approve(&["install", "agent-ix/user"]);
+            site.approve(&["install", "agent-ix/solo"]);
+        }
+    }
+    let pinned = site.run(&["modules", "pin", "agent-ix/lib"])?;
+    assert!(pinned.status.success(), "{pinned:?}");
+    site.withdraw("lib", "1.0.0")?;
+    let kept = ["base", "lib", "user"];
+    let receipts = || {
+        kept.iter()
+            .map(|name| site.receipt(name))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let before = receipts()?;
+
+    let listed = site.run(&["modules", "--outdated"])?;
+    assert_eq!(
+        String::from_utf8(listed.stdout)?,
+        "agent-ix/lib 1.0.0 pinned
+agent-ix/solo 1.0.0 -> 1.1.0
+"
+    );
+    let with_solo = |version| {
+        versions(&[
+            ("base", "1.0.0"),
+            ("lib", "1.0.0"),
+            ("solo", version),
+            ("user", "1.0.0"),
+        ])
+    };
+    site.approve(&["update", "agent-ix/solo"]);
+    assert_eq!(site.active()?, with_solo("1.1.0"));
+    site.publish("solo", "1.2.0", "*", &[])?;
+    site.approve(&["update", "--modules"]);
+    assert_eq!(site.active()?, with_solo("1.2.0"));
+    assert_eq!(receipts()?, before);
     Ok(())
 }
 

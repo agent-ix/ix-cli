@@ -21,6 +21,8 @@ use crate::{
     INDEX_FILENAME, MAX_INDEX_BYTES, PackageLocation, SourceLocation,
 };
 
+/// Maximum raw bytes of one module package.
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const PACKAGE_TIMEOUT: Duration = Duration::from_mins(5);
 const MAX_AUTHORIZATION_BYTES: usize = 16 * 1024;

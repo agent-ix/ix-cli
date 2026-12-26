@@ -1128,6 +1128,11 @@ impl<'a, A: Admission> Installer<'a, A> {
                 receipt: receipt.id,
                 activation: activation.map(|item| item.id),
                 ineligible,
+                dependencies: receipt
+                    .dependencies
+                    .iter()
+                    .map(|(module, _)| module.clone())
+                    .collect(),
             });
         }
         rows.sort_unstable_by(|left, right| {

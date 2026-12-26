@@ -43,6 +43,9 @@ pub struct ModuleStatus {
     pub installed: ArtifactIdentity,
     /// Active receipt, which a rollback selects again.
     pub receipt: ReceiptId,
+    /// Modules that the active receipt needs.
+    #[serde(skip)]
+    pub dependencies: Vec<ModuleId>,
     /// Standing against the catalog.
     #[serde(flatten)]
     pub standing: ModuleStanding,
@@ -124,6 +127,7 @@ pub fn standings(
             Ok(ModuleStatus {
                 installed,
                 receipt: row.receipt,
+                dependencies: row.dependencies.clone(),
                 standing,
             })
         })
@@ -132,19 +136,33 @@ pub fn standings(
     if !statuses.iter().any(behind) {
         return Ok(statuses);
     }
-    // An active module can limit another one, as a bundle limits its members.
-    let mut roots = Vec::new();
-    for status in &statuses {
-        let operator = match status.standing {
-            ModuleStanding::Unlisted => continue,
-            ModuleStanding::Pinned if !listed(&status.installed, resolve)? => continue,
-            ModuleStanding::Pinned => "=",
-            ModuleStanding::Current | ModuleStanding::Behind { .. } => ">=",
-        };
-        roots.push(request(&status.installed, operator)?);
+    let fixed = Fixed::new(
+        &statuses,
+        |status| status.standing == ModuleStanding::Pinned,
+        &BTreeSet::new(),
+        resolve,
+    )?;
+    for status in &mut statuses {
+        if behind(status) && fixed.contains(&status.installed.module) {
+            status.standing = ModuleStanding::Current;
+        }
     }
-    let pinned = pinned_artifacts(&statuses);
-    let lock = match resolve(&roots, &pinned) {
+    // An active module can limit another one, as a bundle limits its members.
+    let roots = statuses
+        .iter()
+        .filter_map(|status| {
+            let module = &status.installed.module;
+            let operator = if fixed.outside.contains(module) {
+                return None;
+            } else if fixed.kept.contains(module) {
+                "="
+            } else {
+                ">="
+            };
+            Some(request(&status.installed, operator))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let lock = match resolve(&roots, &fixed.artifacts(&statuses)) {
         Ok(lock) => lock,
         // Each module keeps its own standing. The update then reports the disagreement.
         Err(error) if unsatisfied(&error) => return Ok(statuses),
@@ -154,6 +172,102 @@ pub fn standings(
         status.standing = selected_standing(&status.installed, &lock);
     }
     Ok(statuses)
+}
+
+/// The installed modules that an update leaves at their installed artifacts.
+struct Fixed {
+    /// Modules that take part in the resolution at their installed version.
+    kept: BTreeSet<ModuleId>,
+    /// Modules that no lock can contain, and the modules that need them.
+    outside: BTreeSet<ModuleId>,
+}
+
+impl Fixed {
+    /// Extend the modules that `stays` selects to all modules that must stay with them.
+    ///
+    /// An active receipt names the exact receipts that it needs. A module outside the resolution
+    /// gets no new receipt, so its dependants and its dependencies cannot move. A module in
+    /// `moving` gets a new version, so the dependencies of its receipt do not hold it.
+    #[implements("FR-188-AC-4")]
+    fn new(
+        statuses: &[ModuleStatus],
+        stays: impl Fn(&ModuleStatus) -> bool,
+        moving: &BTreeSet<ModuleId>,
+        resolve: &Resolve<'_>,
+    ) -> Result<Self, CatalogError> {
+        let mut fixed = Self {
+            kept: BTreeSet::new(),
+            outside: BTreeSet::new(),
+        };
+        for status in statuses {
+            if status.standing == ModuleStanding::Unlisted {
+                fixed.outside.insert(status.installed.module.clone());
+            } else if stays(status) {
+                fixed.keep(&status.installed, resolve)?;
+            }
+        }
+        // The modules whose receipt must not change.
+        let mut bound = fixed.outside.clone();
+        loop {
+            let size = (bound.len(), fixed.outside.len());
+            for status in statuses {
+                let module = &status.installed.module;
+                let needs = |set: &BTreeSet<ModuleId>| {
+                    status
+                        .dependencies
+                        .iter()
+                        .any(|needed| set.contains(needed))
+                };
+                if !moving.contains(module) && needs(&fixed.outside) {
+                    fixed.kept.remove(module);
+                    fixed.outside.insert(module.clone());
+                }
+                if fixed.outside.contains(module) {
+                    bound.insert(module.clone());
+                }
+                if !bound.contains(module) {
+                    continue;
+                }
+                for needed in statuses.iter().map(|status| &status.installed) {
+                    if status.dependencies.contains(&needed.module)
+                        && bound.insert(needed.module.clone())
+                        && !fixed.contains(&needed.module)
+                    {
+                        fixed.keep(needed, resolve)?;
+                    }
+                }
+            }
+            if size == (bound.len(), fixed.outside.len()) {
+                return Ok(fixed);
+            }
+        }
+    }
+
+    fn keep(
+        &mut self,
+        installed: &ArtifactIdentity,
+        resolve: &Resolve<'_>,
+    ) -> Result<(), CatalogError> {
+        let modules = if listed(installed, resolve)? {
+            &mut self.kept
+        } else {
+            &mut self.outside
+        };
+        modules.insert(installed.module.clone());
+        Ok(())
+    }
+
+    fn contains(&self, module: &ModuleId) -> bool {
+        self.kept.contains(module) || self.outside.contains(module)
+    }
+
+    fn artifacts(&self, statuses: &[ModuleStatus]) -> Vec<ArtifactIdentity> {
+        statuses
+            .iter()
+            .filter(|status| self.contains(&status.installed.module))
+            .map(|status| status.installed.clone())
+            .collect()
+    }
 }
 
 /// Whether no selection of the listed releases satisfies a request.
@@ -169,12 +283,11 @@ fn not_listed(error: &CatalogError) -> bool {
     )
 }
 
-/// Whether the installed source still supplies the exact installed artifact.
-#[implements("FR-188-AC-4")]
+/// Whether a lock can contain the exact installed artifact.
 fn listed(installed: &ArtifactIdentity, resolve: &Resolve<'_>) -> Result<bool, CatalogError> {
     match resolve(&[request(installed, "=")?], std::slice::from_ref(installed)) {
         Ok(_) => Ok(true),
-        Err(error) if not_listed(&error) => Ok(false),
+        Err(error) if unsatisfied(&error) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -284,77 +397,67 @@ pub fn plan_update(
     selection: &UpdateSelection,
     resolve: &Resolve<'_>,
 ) -> Result<UpdatePlanning, CatalogError> {
-    let kept = |status: &ModuleStatus| {
+    let stays = |status: &ModuleStatus| {
         status.standing == ModuleStanding::Pinned || held.contains(&status.installed.module)
     };
-    let selected = |status: &ModuleStatus| {
-        matches!(status.standing, ModuleStanding::Behind { .. })
-            && !kept(status)
-            && match selection {
-                UpdateSelection::All => true,
-                UpdateSelection::One(module) => status.installed.module == *module,
-            }
-    };
-    if !statuses.iter().any(selected) {
+    let fixed = Fixed::new(statuses, stays, &BTreeSet::new(), resolve)?;
+    let selected: BTreeSet<_> = statuses
+        .iter()
+        .filter(|status| {
+            matches!(status.standing, ModuleStanding::Behind { .. })
+                && !fixed.contains(&status.installed.module)
+        })
+        .map(|status| &status.installed.module)
+        .filter(|module| match selection {
+            UpdateSelection::All => true,
+            UpdateSelection::One(named) => *module == named,
+        })
+        .collect();
+    if selected.is_empty() {
         return Ok(UpdatePlanning::NothingToMove);
     }
-    let pinned = pinned_artifacts(statuses);
-    let mut unlisted = BTreeSet::new();
-    for artifact in &pinned {
-        if !listed(artifact, resolve)? {
-            unlisted.insert(&artifact.module);
-        }
-    }
-    let kept_artifacts: Vec<_> = statuses
-        .iter()
-        .filter(|status| kept(status))
-        .map(|status| status.installed.clone())
-        .collect();
     // A named update moves its own closure; every other module keeps its version.
-    let closure: BTreeSet<ModuleId> = match selection {
-        UpdateSelection::All => BTreeSet::new(),
+    let (fixed, moving) = match selection {
+        UpdateSelection::All => (fixed, None),
         UpdateSelection::One(_) => {
             let roots = statuses
                 .iter()
-                .filter(|status| selected(status))
+                .filter(|status| selected.contains(&status.installed.module))
                 .map(|status| request(&status.installed, ">"))
                 .collect::<Result<Vec<_>, _>>()?;
-            resolve(&roots, &kept_artifacts)?
+            let closure: BTreeSet<ModuleId> = resolve(&roots, &fixed.artifacts(statuses))?
                 .artifacts()
                 .iter()
                 .map(|node| node.identity().module.clone())
-                .collect()
+                .collect();
+            let stays = |status: &ModuleStatus| {
+                stays(status) || !closure.contains(&status.installed.module)
+            };
+            let fixed = Fixed::new(statuses, stays, &closure, resolve)?;
+            (fixed, Some(closure))
         }
     };
-    // Every listed module is a root, so that dependants get edges to the new receipts.
+    // Every module that a lock can contain is a root, so that dependants get edges to the new
+    // receipts.
     let roots = statuses
         .iter()
         .filter_map(|status| {
-            let operator = match (&status.standing, selection) {
-                (ModuleStanding::Unlisted, _) => return None,
-                _ if unlisted.contains(&status.installed.module) => return None,
-                _ if kept(status) => "=",
-                (ModuleStanding::Pinned, _) => "=",
-                (ModuleStanding::Current | ModuleStanding::Behind { .. }, UpdateSelection::All) => {
-                    ">="
-                }
-                (
-                    ModuleStanding::Current | ModuleStanding::Behind { .. },
-                    UpdateSelection::One(_),
-                ) => {
-                    if selected(status) {
-                        ">"
-                    } else if closure.contains(&status.installed.module) {
-                        return None;
-                    } else {
-                        "="
-                    }
-                }
+            let module = &status.installed.module;
+            let operator = if moving.is_some() && selected.contains(module) {
+                ">"
+            } else if fixed.outside.contains(module) {
+                return None;
+            } else if fixed.kept.contains(module) {
+                "="
+            } else if moving.is_some() {
+                return None;
+            } else {
+                ">="
             };
             Some(request(&status.installed, operator))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let lock = resolve(&roots, &kept_artifacts)?;
+    let lock = resolve(&roots, &fixed.artifacts(statuses))?;
     let moves: Vec<_> = lock
         .artifacts()
         .iter()
@@ -382,7 +485,7 @@ pub fn plan_update(
         UpdatePlanning::Ready(Box::new(ModuleUpdate {
             lock,
             moves,
-            pinned,
+            pinned: pinned_artifacts(statuses),
         }))
     })
 }

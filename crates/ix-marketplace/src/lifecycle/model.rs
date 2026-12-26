@@ -437,6 +437,9 @@ pub struct ModuleListing {
     pub activation: Option<ActivationId>,
     /// Current reason a selected activation cannot be used.
     pub ineligible: Option<LifecycleCode>,
+    /// Modules that this receipt needs.
+    #[serde(skip)]
+    pub dependencies: Vec<ModuleId>,
 }
 
 /// Durable phase exposed on normal results and post-commit failures.

@@ -37,7 +37,7 @@ impl Default for ArtifactLimits {
     #[implements("FR-061-AC-4")]
     fn default() -> Self {
         Self {
-            package_bytes: 128 * 1024 * 1024,
+            package_bytes: crate::fetch::MAX_PACKAGE_BYTES,
             expanded_bytes: 256 * 1024 * 1024,
             entries: 16_384,
         }
