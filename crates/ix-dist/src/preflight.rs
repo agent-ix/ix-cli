@@ -143,7 +143,15 @@ fn publication_rejects_a_replaced_binary_or_record()
     }))?;
     std::fs::write(&record, serde_json::to_vec(&earlier)?)?;
     std::fs::write(&binary, b"original")?;
-    confirm_record(&binary, &earlier)?;
+    let operator = root.path().join("operator");
+    let proof = Switch {
+        guard: rollback_guard(&operator)?,
+        current: None,
+        target: (binary.clone(), earlier.clone()),
+    };
+    proof.confirm()?;
+    std::fs::create_dir(&operator)?;
+    assert!(proof.confirm().is_err());
     std::fs::write(&binary, b"replacement")?;
     assert!(confirm_record(&binary, &earlier).is_err());
     std::fs::write(&binary, b"original")?;

@@ -385,7 +385,7 @@ fn unbound_dependency(site: &Site<'_>) -> Test {
         std::env::consts::ARCH
     ))?;
     let lock = Marketplace::try_new(
-        source,
+        source.list()?,
         CatalogCache::new(site.home.join("resolution")),
         NativeFetcher::new(),
     )?
