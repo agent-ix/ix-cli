@@ -9,7 +9,9 @@
 )]
 
 mod apply;
+#[cfg(unix)]
 mod binary;
+#[cfg(unix)]
 mod gate;
 mod images;
 mod live;

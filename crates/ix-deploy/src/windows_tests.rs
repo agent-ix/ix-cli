@@ -13,7 +13,7 @@ use crate::synthetic::Api;
 use crate::*;
 
 #[test]
-#[trace("FR-160-AC-1", "FR-160-AC-7")]
+#[trace("FR-160-AC-10")]
 fn guarded_helm_refuses_before_writing_private_configuration()
 -> Result<(), Box<dyn std::error::Error>> {
     let release = ReleaseKey::new(

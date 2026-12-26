@@ -95,7 +95,7 @@ pub(crate) fn run<T>(
 /// Refuse to expose credential-bearing Helm configuration when the platform's
 /// temporary-file API cannot establish the owner-only permissions used by the gate.
 #[cfg(not(unix))]
-#[implements("FR-160-AC-1", "FR-160-AC-7")]
+#[implements("FR-160-AC-10")]
 pub(crate) fn run<T>(
     _api: &dyn KubernetesApi,
     _admission: Admission<'_>,
@@ -144,6 +144,7 @@ fn serve(
     connection.flush()
 }
 
+#[cfg(unix)]
 fn token() -> Option<Zeroizing<String>> {
     let mut bytes = Zeroizing::new([0_u8; 32]);
     aws_lc_rs::rand::fill(bytes.as_mut_slice()).ok()?;

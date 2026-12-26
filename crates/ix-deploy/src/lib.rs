@@ -65,7 +65,7 @@ pub use workload::{
 #[cfg(any(test, feature = "synthetic"))]
 #[doc(hidden)]
 pub mod synthetic;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 #[cfg(all(test, windows))]
 #[path = "windows_tests.rs"]
