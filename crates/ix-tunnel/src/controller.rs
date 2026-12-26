@@ -8,9 +8,13 @@ use std::collections::BTreeSet;
 use ix_cluster::{ClusterIdentity, Context, Executor};
 use ix_deploy::ReleaseName;
 use ix_discovery::Namespace;
+use ix_lifecycle::EventSink;
 use ix_trace_rs::implements;
 use serde_json::Value;
 
+use crate::events::{
+    ExposureLifecycleState, OperationEvents, TunnelEvent, TunnelOperation, TunnelOutcome,
+};
 use crate::projection::{Entry, ReleaseView};
 use crate::provider::Provider;
 use crate::state::{Document, Exposure, Intent, Record};
@@ -162,6 +166,40 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         selector: &Selector,
         hostname: Option<Hostname>,
     ) -> Result<Exposed, Error> {
+        self.expose_with_events(selector, hostname, &mut |_| {})
+    }
+
+    /// Expose one release and emit typed lifecycle events into `sink`.
+    ///
+    /// The sink owns consumer failures. They do not change provider effects or the result.
+    pub fn expose_with_events(
+        &self,
+        selector: &Selector,
+        hostname: Option<Hostname>,
+        sink: &mut dyn EventSink<TunnelEvent>,
+    ) -> Result<Exposed, Error> {
+        let mut events = OperationEvents::new(TunnelOperation::Expose, sink);
+        let result = self.expose_inner(selector, hostname, &mut events);
+        if let Ok(exposed) = &result {
+            let report = events.report_mut();
+            report.release = Some(exposed.key.clone());
+            report.exposure = Some(ExposureLifecycleState::Active);
+            report.host = Some(exposed.host.as_str().to_owned());
+            report.outcome = Some(match exposed.outcome {
+                ExposeOutcome::Applied => TunnelOutcome::Applied,
+                ExposeOutcome::Unchanged => TunnelOutcome::Unchanged,
+            });
+        }
+        events.finish(result.as_ref().err().map(Error::code));
+        result
+    }
+
+    fn expose_inner(
+        &self,
+        selector: &Selector,
+        hostname: Option<Hostname>,
+        events: &mut OperationEvents<'_>,
+    ) -> Result<Exposed, Error> {
         let releases = self.provider.releases()?;
         let state = self.store.load()?;
         let key = self.select(selector, &releases, &[])?;
@@ -169,6 +207,12 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             .installed(&releases, &key)?
             .ok_or_else(|| absent(&key))?;
         let record = state.record(&key);
+        events.observed(
+            &key,
+            record.map_or(ExposureLifecycleState::Unexposed, |record| {
+                lifecycle_state(&record.exposure)
+            }),
+        );
         let legacy = self.bind_legacy(selector, &key, &state)?;
         let adopted = record.is_none().then_some(legacy.as_ref()).flatten();
         let host = match (
@@ -213,6 +257,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 legacy,
             },
             record,
+            Some(events),
         )?;
         Ok(Exposed { key, host, outcome })
     }
@@ -224,9 +269,50 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     /// write. Once removal is recorded, a failure keeps the removal pending.
     #[implements("FR-128-AC-1", "FR-128-AC-3", "FR-128-AC-4")]
     pub fn unexpose(&self, selector: &Selector) -> Result<UnexposeOutcome, Error> {
+        self.unexpose_with_events(selector, &mut |_| {})
+    }
+
+    /// Withdraw one release route and emit typed lifecycle events into `sink`.
+    ///
+    /// The sink owns consumer failures. They do not change provider effects or the result.
+    pub fn unexpose_with_events(
+        &self,
+        selector: &Selector,
+        sink: &mut dyn EventSink<TunnelEvent>,
+    ) -> Result<UnexposeOutcome, Error> {
+        let mut events = OperationEvents::new(TunnelOperation::Unexpose, sink);
+        let result = self.unexpose_inner(selector, &mut events);
+        if let Ok(removed) = &result {
+            let report = events.report_mut();
+            report.release = Some(removed.key.clone());
+            report.exposure = Some(ExposureLifecycleState::Unexposed);
+            report.outcome = Some(TunnelOutcome::Removed);
+            report.withdrawn_hosts = removed
+                .hosts
+                .iter()
+                .map(|host| host.as_str().to_owned())
+                .collect();
+        }
+        events.finish(result.as_ref().err().map(Error::code));
+        result
+    }
+
+    fn unexpose_inner(
+        &self,
+        selector: &Selector,
+        events: &mut OperationEvents<'_>,
+    ) -> Result<UnexposeOutcome, Error> {
         let releases = self.provider.releases()?;
         let state = self.store.load()?;
         let key = self.select(selector, &releases, &state.exposures)?;
+        events.observed(
+            &key,
+            state
+                .record(&key)
+                .map_or(ExposureLifecycleState::Unexposed, |record| {
+                    lifecycle_state(&record.exposure)
+                }),
+        );
         let release = self.installed(&releases, &key)?;
         let release = release.as_ref();
         let legacy = self.bind_legacy(selector, &key, &state)?;
@@ -277,6 +363,11 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             }
         }
         self.verify_binding(&key, legacy.as_ref(), &state)?;
+        let from = state
+            .record(&key)
+            .map_or(ExposureLifecycleState::Unexposed, |record| {
+                lifecycle_state(&record.exposure)
+            });
         let record = Record {
             key: key.clone(),
             legacy,
@@ -285,7 +376,13 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             },
         };
         self.store.put(record.clone())?;
+        events.exposure(&key, from, ExposureLifecycleState::Removing);
         self.settle_removal(&record, release, &state)?;
+        events.exposure(
+            &key,
+            ExposureLifecycleState::Removing,
+            ExposureLifecycleState::Unexposed,
+        );
         Ok(UnexposeOutcome {
             key,
             hosts: projection
@@ -629,6 +726,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         &self,
         plan: Plan<'_>,
         record: Option<&Record>,
+        mut events: Option<&mut OperationEvents<'_>>,
     ) -> Result<(Hostname, ExposeOutcome), Error> {
         let Plan {
             key,
@@ -655,13 +753,19 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         if release.is_deployed()
             && view.classify(owned, &proposed.projection) == Classification::Proposed
         {
+            let previous = record.map_or(ExposureLifecycleState::Unexposed, |record| {
+                lifecycle_state(&record.exposure)
+            });
             let active = Record {
-                key,
+                key: key.clone(),
                 legacy,
                 exposure: Exposure::Active(proposed),
             };
             if record != Some(&active) {
                 self.store.put(active)?;
+                if let Some(events) = events.as_deref_mut() {
+                    events.exposure(&key, previous, ExposureLifecycleState::Active);
+                }
             }
             return Ok((host, ExposeOutcome::Unchanged));
         }
@@ -679,8 +783,11 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             ));
         }
         self.verify_binding(&key, legacy.as_ref(), &self.store.load()?)?;
+        let previous = record.map_or(ExposureLifecycleState::Unexposed, |record| {
+            lifecycle_state(&record.exposure)
+        });
         let applying = Record {
-            key,
+            key: key.clone(),
             legacy,
             exposure: Exposure::Applying {
                 prior: prior.clone(),
@@ -688,9 +795,19 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             },
         };
         self.store.put(applying.clone())?;
+        if let Some(events) = events.as_deref_mut() {
+            events.exposure(&key, previous, ExposureLifecycleState::Applying);
+        }
         self.provider.upgrade(release, &chart.path, &overlay)?;
         let current = self.installed(&self.provider.releases()?, &applying.key)?;
         self.confirm(&applying, current.as_ref(), prior.as_ref(), &proposed)?;
+        if let Some(events) = events.as_deref_mut() {
+            events.exposure(
+                &key,
+                ExposureLifecycleState::Applying,
+                ExposureLifecycleState::Active,
+            );
+        }
         Ok((host, ExposeOutcome::Applied))
     }
 
@@ -864,7 +981,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             prior: Some(intent.clone()),
             legacy: record.legacy.clone(),
         };
-        match self.converge(plan, Some(record)) {
+        match self.converge(plan, Some(record), None) {
             Ok((host, ExposeOutcome::Unchanged)) => Ok(RowOutcome::Healthy(host)),
             Ok((host, ExposeOutcome::Applied)) => Ok(RowOutcome::Applied(host)),
             Err(error) if error.code() == ErrorCode::Unadmitted => Err(Error::new(
@@ -898,6 +1015,14 @@ fn confirmed<'r>(
             "The observed routing matches neither recorded state of the pending exposure. IX \
              changed nothing. Roll the release back with `helm rollback`, then repeat the command.",
         )),
+    }
+}
+
+fn lifecycle_state(exposure: &Exposure) -> ExposureLifecycleState {
+    match exposure {
+        Exposure::Active(_) => ExposureLifecycleState::Active,
+        Exposure::Applying { .. } => ExposureLifecycleState::Applying,
+        Exposure::Removing { .. } => ExposureLifecycleState::Removing,
     }
 }
 
