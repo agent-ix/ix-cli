@@ -43,7 +43,8 @@ impl Terminal {
             return None;
         }
         let roots = crate::config::invocation_roots(args).ok()?;
-        let store = ConfigStore::new(roots, &[CORE]).ok()?;
+        let namespaces = [CORE];
+        let store = ConfigStore::new(roots, &namespaces).ok()?;
         let core = store
             .snapshot(CORE.id().as_str(), &crate::config::process_env, &[])
             .ok()?;
