@@ -2091,6 +2091,7 @@ fn validate_active(snapshot: &Snapshot, key: [u8; 32]) -> Result<()> {
         let closure = receipt_closure(snapshot, activation.receipt).map_err(|_| invalid())?;
         if activation.id.scope != key
             || activation.id.generation.0 == 0
+            || activation.trust.iter().any(|(_, trust)| trust.0 == 0)
             || activation.id.generation > snapshot.id
             || receipt.artifact.module != activation.module
             || !modules.insert(&activation.module)
@@ -2115,7 +2116,8 @@ pub(super) fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Re
         {
             return Err(invalid());
         }
-        if receipt.id.scope != key
+        if receipt.verification.0 == 0
+            || receipt.id.scope != key
             || receipt.id.generation.0 == 0
             || receipt.id.generation > snapshot.id
             || !ids.insert(receipt.id)

@@ -73,7 +73,10 @@ impl TryFrom<StoredReceipt> for Receipt {
                 }
                 _ => return Err("incomplete receipt evidence"),
             };
-        if local != (party == ModuleOrigin::Linked)
+        if review
+            .as_ref()
+            .is_some_and(|entry| entry.validate().is_err())
+            || local != (party == ModuleOrigin::Linked)
             || (local && (review.is_some() || registration.is_some() || !assignments.is_empty()))
             || (!local && enriched && registration.is_none())
             || (party == ModuleOrigin::FirstParty

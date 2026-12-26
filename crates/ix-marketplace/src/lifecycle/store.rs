@@ -558,6 +558,12 @@ impl Store {
             let intent = directory.join("intent.json");
             let pointer: Option<Pointer> = read(&directory.join("current.json"))?;
             if intent.try_exists().map_err(|_| storage())?
+                || children(&directory.join("generations"))?
+                    .iter()
+                    .any(|path| {
+                        path.extension().is_some_and(|ext| ext == "json")
+                            && path.file_name().is_none_or(|name| name != "0.json")
+                    })
                 || pointer.is_some_and(|pointer| pointer.version != FORMAT || pointer.id.0 != 0)
             {
                 return Err(invalid());
@@ -574,10 +580,19 @@ impl Store {
         let mut evidence = Vec::new();
         let mut incompatible = false;
         for store in self.enrolled()? {
-            if switching && store.marker().try_exists().map_err(|_| storage())? {
-                return Err(uncertain());
-            }
             let current = store.authoritative()?.ok_or_else(invalid)?;
+            if let Some(marker) = read::<Intent>(&store.marker())? {
+                if marker.version != FORMAT
+                    || marker.scope != ScopeRecord::from(&store.scope)
+                    || marker.predecessor >= marker.successor
+                    || (current != marker.predecessor && current != marker.successor)
+                {
+                    return Err(invalid());
+                }
+                if switching {
+                    return Err(uncertain());
+                }
+            }
             let serial = read::<Pointer>(&store.serial())?.unwrap_or(Pointer {
                 version: FORMAT,
                 id: GenerationId(0),

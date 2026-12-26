@@ -38,6 +38,16 @@ use serde_json::json;
 
 use fixture::{Fault, Fixture, Manifest, Package, add, in_child, receipt_action, run_child};
 
+fn receipt_fields(
+    snapshot: &mut serde_json::Value,
+) -> &mut serde_json::Map<String, serde_json::Value> {
+    snapshot
+        .pointer_mut("/receipts/0")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+}
+
 fn linked_receipt(fixture: &Fixture) -> (std::path::PathBuf, serde_json::Value) {
     let installer = fixture.installer();
     let link = installer
@@ -71,7 +81,7 @@ fn receipt_window_reads_link_shapes_without_rewriting_them() {
     let (path, mut snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();
     let before = installer.bindings().unwrap();
-    let receipt = &mut snapshot["receipts"][0];
+    let receipt = receipt_fields(&mut snapshot);
     for extra in ["party", "review", "registration", "assignments"] {
         assert!(receipt.get(extra).is_none());
     }
@@ -79,11 +89,11 @@ fn receipt_window_reads_link_shapes_without_rewriting_them() {
         .unwrap()
         .confirm()
         .unwrap();
-    snapshot["receipts"][0]["registration"] = json!(null);
-    snapshot["receipts"][0]["review"] = json!(null);
+    receipt_fields(&mut snapshot).insert("registration".to_owned(), json!(null));
+    receipt_fields(&mut snapshot).insert("review".to_owned(), json!(null));
     for enriched in [false, true] {
         if enriched {
-            snapshot["receipts"][0]["party"] = json!("linked");
+            receipt_fields(&mut snapshot).insert("party".to_owned(), json!("linked"));
         }
         fs::write(&path, snapshot.to_string()).unwrap();
         let original = fixture::files(&fixture.root);
@@ -114,24 +124,26 @@ fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
     let fixture = Fixture::new();
     let (path, mut snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();
-    let receipt = &mut snapshot["receipts"][0];
-    receipt["origin"] = json!({"kind":"catalog"});
-    receipt["verification"] = json!(1);
-    receipt["artifact"]["source"] = json!("fixture");
-    receipt["lock"]["artifacts"][0]["artifact"]["source"] = json!("fixture");
-    snapshot["active"][0]["trust"][0][1] = json!(1);
+    let receipt = snapshot.pointer_mut("/receipts/0").unwrap();
+    *receipt.get_mut("origin").unwrap() = json!({"kind":"catalog"});
+    *receipt.get_mut("verification").unwrap() = json!(1);
+    *receipt.pointer_mut("/artifact/source").unwrap() = json!("fixture");
+    *receipt
+        .pointer_mut("/lock/artifacts/0/artifact/source")
+        .unwrap() = json!("fixture");
+    *snapshot.pointer_mut("/active/0/trust/0/1").unwrap() = json!(1);
     fs::write(&path, snapshot.to_string()).unwrap();
     let before = fixture::files(&fixture.root);
     let row = installer.list().unwrap().pop().unwrap();
     assert_eq!(row.ineligible, Some(LifecycleCode::TrustDenied));
-    assert!(row.assignments.is_empty());
-    assert!(installer.bindings().unwrap().is_empty());
+    assert_eq!(row.assignments, Vec::new());
+    assert_eq!(installer.bindings().unwrap(), Vec::new());
     assert_eq!(fixture::files(&fixture.root), before);
-    snapshot["receipts"][0]["registration"] = json!(vec![1; 32]);
-    snapshot["receipts"][0]["review"] = json!(null);
+    receipt_fields(&mut snapshot).insert("registration".to_owned(), json!(vec![1; 32]));
+    receipt_fields(&mut snapshot).insert("review".to_owned(), json!(null));
     fs::write(&path, snapshot.to_string()).unwrap();
     assert_eq!(installer.bindings().unwrap().len(), 1);
-    snapshot["receipts"][0]["registration"] = json!(null);
+    receipt_fields(&mut snapshot).insert("registration".to_owned(), json!(null));
     fs::write(&path, snapshot.to_string()).unwrap();
     assert_eq!(
         installer.list().unwrap_err().code(),
@@ -165,10 +177,7 @@ fn receipt_window_rejects_partial_and_mismatched_extensions() {
         json!({"extra":null}),
     ] {
         let mut broken = snapshot.clone();
-        broken["receipts"][0]
-            .as_object_mut()
-            .unwrap()
-            .extend(shape.as_object().unwrap().clone());
+        receipt_fields(&mut broken).extend(shape.as_object().unwrap().clone());
         fs::write(&path, broken.to_string()).unwrap();
         let before = fixture::files(&fixture.root);
         assert_eq!(
