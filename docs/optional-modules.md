@@ -10,7 +10,7 @@ module.
 | `agent-ix/auth` | `ix login`, `ix logout`, `ix whoami` (unavailable in the first Rust release) | [`crates/ix-auth`](../crates/ix-auth) |
 | `agent-ix/flow` | `ix flow` | [`crates/ix-flow-adapter`](../crates/ix-flow-adapter) |
 
-Both modules support Linux and macOS. No other module can claim these commands.
+Both source modules target Linux and macOS. No other module can claim these commands.
 
 ## Usage
 
@@ -20,7 +20,10 @@ Install the available module from a configured marketplace that carries it:
 ix install agent-ix/flow
 ```
 
-### Service login
+### Planned service login
+
+This section documents the `agent-ix/auth` contract for a later release. These
+commands are unavailable in the first Rust release.
 
 ```sh
 ix login service.example          # HTTPS
@@ -52,6 +55,9 @@ The exit status is that of `ix-flow`. The exception is status 5, which `ix`
 reserves for an unknown command and reports as 4.
 
 ## Package the modules
+
+These maintainer commands include the unavailable auth module's source package.
+Packaging it does not make its commands available in the first Rust release.
 
 Put the manifest and the built executables in one directory:
 

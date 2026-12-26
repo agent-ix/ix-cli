@@ -73,10 +73,11 @@ contract remain documented for integration work.
 See [`docs/auth.md`](docs/auth.md) for the planned commands and recovery
 contract.
 
-### Operator privilege lifecycle
+### Planned operator privilege lifecycle
 
-After `ix local init` finishes seeding the admin user, **downgrade from
-cluster-admin to the operator-scoped kubeconfig**:
+For a later release with a configured identity backend, after `ix local init`
+seeds the admin user, **downgrade from cluster-admin to the operator-scoped
+kubeconfig**:
 
 ```bash
 ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml
