@@ -18,7 +18,8 @@ use super::model::{
     Activation, ActivationId, Admission, AdmissionContext, ArtifactAccess, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
     FailurePoint, GenerationId, LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError,
-    ModuleListing, Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
+    HistoryReason, ModuleListing, Publication, Receipt, ReceiptId, ReceiptState, Result, TrustId,
+    invalid, storage,
 };
 use super::store::{Snapshot, Store, scope_key};
 use crate::execution::OperationGrant;
@@ -1312,6 +1313,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed state or publication error when the scope cannot be read.
     #[implements("FR-119-AC-1", "FR-119-AC-2", "FR-119-AC-3")]
     #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
+    #[implements("FR-208-AC-3", "FR-208-AC-4", "FR-208-AC-5")]
     pub fn list(&self) -> Result<Vec<ModuleListing>> {
         let authority = self.authority.read();
         let gate = self.store.read_guard()?;
@@ -1339,7 +1341,16 @@ impl<'a, A: Admission> Installer<'a, A> {
                             .err()
                     })
                 });
+            // The pinned v1 writer stores selection, but no past activations.
+            // Even the receipt generation cannot prove whether an inactive row ran.
+            let (state, reason) = if activation.is_some() {
+                (ReceiptState::Active, None)
+            } else {
+                (ReceiptState::Unknown, Some(HistoryReason::HistoryUnrecorded))
+            };
             rows.push(ModuleListing {
+                state,
+                reason,
                 assignments: if evidence.is_ok() {
                     receipt.assignments.clone()
                 } else {

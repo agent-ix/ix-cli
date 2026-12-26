@@ -47,7 +47,7 @@ pub use model::{
     ActivationId, Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
     FailurePoint, GenerationId, LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError,
-    ModuleListing, Publication, ReceiptId, TrustId, Uninterrupted,
+    HistoryReason, ModuleListing, Publication, ReceiptId, ReceiptState, TrustId, Uninterrupted,
 };
 pub use update::{
     ModuleMove, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, Replaced, Resolve,
