@@ -229,7 +229,6 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         if revision::current(chart, &revisions).err() == Some(ReleaseUnknown::ForeignOwner) {
             return Err(refusal(key, ReleaseUnknown::ForeignOwner));
         }
-        self.progress.event(DeployEvent::Halting(key.clone()));
         let scope = recorded(key, last, RenderMode::Uninstall)?;
         let hooks = recorded_hooks(key, last)?;
         let observed = self.observe_objects(key, scope.objects(), &hooks)?;
@@ -304,9 +303,9 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 operation: Operation::Uninstall,
             },
             args.to_vec(),
+            None,
+            DeployState::Halting,
         )?;
-        self.transition(key, None, DeployState::Halting);
-        self.event_states.insert(key.clone(), DeployState::Halting);
         if self.revisions(key)?.is_empty() {
             Ok(HaltOutcome::Removed)
         } else {

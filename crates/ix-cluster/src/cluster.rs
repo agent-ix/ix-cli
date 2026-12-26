@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    ApiConnection, ApiReadiness, ClusterCompletion, ClusterEvent, CommandRequest, CommandResult,
-    Error, ErrorCode, Executor, Holder, HostPorts, PowerCompletion, PowerState, Program,
+    ApiConnection, ApiReadiness, ClusterCompletion, ClusterEvent, ClusterState, CommandRequest,
+    CommandResult, Error, ErrorCode, Executor, Holder, HostPorts, PowerCompletion, PowerState,
+    Program,
 };
 
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
@@ -961,7 +962,7 @@ impl<E: Executor> Cluster<'_, E> {
         let mut report = PowerReport::default();
         let mut active = None;
         let mut tunnel_warning_code = None;
-        let mut verified_ready = false;
+        let mut start_state = None;
         let result = (|| {
             let _lease = self.lease()?;
             let instance = self.existing()?;
@@ -986,12 +987,15 @@ impl<E: Executor> Cluster<'_, E> {
             active = Some((identity, phase));
             self.set_power(&instance, desired, &mut report.nodes)?;
             if desired == Power::Start {
-                verified_ready = self.observe_start(
+                let api_ready = self.observe_start(
                     &instance,
                     &mut report,
                     optional_hook,
                     &mut tunnel_warning_code,
                 )?;
+                if api_ready {
+                    start_state = self.verified_start_state(&instance)?;
+                }
             }
             self.executor.check_cancelled()
         })();
@@ -1013,7 +1017,7 @@ impl<E: Executor> Cluster<'_, E> {
         if let Some((identity, phase)) = active {
             let final_state = match (result.is_ok(), code, desired) {
                 (true, None, Power::Stop) => Some(PowerState::Halted),
-                (true, None, Power::Start) if verified_ready => Some(PowerState::Ready),
+                (true, None, Power::Start) => start_state,
                 (true, Some(ErrorCode::Timeout), _) => Some(PowerState::Degraded),
                 _ => None,
             };
@@ -1034,6 +1038,21 @@ impl<E: Executor> Cluster<'_, E> {
             Ok(()) => Ok(report),
             Err(error) => Err(PowerFailure { error, report }),
         }
+    }
+
+    fn verified_start_state(&self, initial: &Instance) -> Result<Option<PowerState>, Error> {
+        let observed = self.probe()?.status.state;
+        match self.existing() {
+            Ok(current) if !current.same_members(initial) => return Err(changed()),
+            Err(error) if observation_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        Ok(match observed {
+            ClusterState::Ready => Some(PowerState::Ready),
+            ClusterState::Degraded => Some(PowerState::Degraded),
+            ClusterState::Absent | ClusterState::Halted | ClusterState::Unknown => None,
+        })
     }
 
     fn observe_start(

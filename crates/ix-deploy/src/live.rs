@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -266,15 +267,36 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
         &mut self,
         admission: Admission<'_>,
         mut args: Vec<OsString>,
+        previous: Option<DeployState>,
+        active: DeployState,
     ) -> Result<Verdict, DeployError> {
         args.extend(["--timeout", HOOK_LIMIT].map(OsString::from));
         let (executor, kube) = (self.executor, self.kube);
         let context = self.guard.context().name();
-        let (result, verdict) = supervised(self.progress, |_| {
+        let key = admission.release.clone();
+        let transition = Transition::new(
+            ReleaseSubject {
+                cluster: self.guard.deployment().identity().clone(),
+                release: key.clone(),
+            },
+            previous,
+            Some(active),
+        );
+        let dispatched = AtomicBool::new(false);
+        let gated = supervised(self.progress, |events| {
             gate::run(kube.api(), admission, context, |config| {
+                dispatched.store(true, Ordering::Relaxed);
+                let _ = events.send(DeployEvent::State(transition));
+                if active == DeployState::Halting {
+                    let _ = events.send(DeployEvent::Halting(key.clone()));
+                }
                 run_helm(executor, &args, config, HELM_LIMIT)
             })
-        })?;
+        });
+        if dispatched.into_inner() {
+            self.event_states.insert(key, active);
+        }
+        let (result, verdict) = gated?;
         match result {
             Err(error) if error.code().uncertain() => Err(error),
             _ if verdict.refused => Err(conflict(
@@ -800,22 +822,15 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
                 operation: Operation::Apply { intent },
             },
             args,
-        );
-        // The operation has started, so another change of the scope may proceed.
-        self.leases.clear();
-        if started.is_ok() {
-            let stage = if change == Change::Install {
+            Some(DeployState::Observed(expected.state(intent))),
+            if change == Change::Install {
                 DeployState::Creating
             } else {
                 DeployState::Updating
-            };
-            self.transition(
-                key,
-                Some(DeployState::Observed(expected.state(intent))),
-                stage,
-            );
-            self.event_states.insert(key.clone(), stage);
-        }
+            },
+        );
+        // The operation has started, so another change of the scope may proceed.
+        self.leases.clear();
         started.map(drop)
     }
 

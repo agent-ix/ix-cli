@@ -21,11 +21,11 @@ pub struct ReleaseSubject {
 pub enum DeployState {
     /// The latest observed Helm and workload state.
     Observed(ReleaseState),
-    /// A guarded Helm install ran.
+    /// A guarded Helm install was dispatched.
     Creating,
-    /// A guarded Helm upgrade ran.
+    /// A guarded Helm upgrade was dispatched.
     Updating,
-    /// A guarded Helm uninstall ran.
+    /// A guarded Helm uninstall was dispatched.
     Halting,
 }
 

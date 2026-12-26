@@ -18,7 +18,7 @@ pub enum PowerState {
     Starting,
     /// All members were verified stopped.
     Halted,
-    /// All members were verified running and the API answered ready.
+    /// The API, all members, Kubernetes nodes and workloads were verified healthy.
     Ready,
     /// A selected member or the API failed to reach readiness.
     Degraded,

@@ -16,7 +16,7 @@ fn list(items: &Value) -> Value {
     json!({ "items": items })
 }
 
-fn node(name: &str, ready: bool) -> Value {
+pub(super) fn node(name: &str, ready: bool) -> Value {
     json!({
         "metadata": {"name": name, "creationTimestamp": "2026-01-01T00:00:00Z"},
         "status": {"conditions": [
@@ -26,7 +26,7 @@ fn node(name: &str, ready: bool) -> Value {
 }
 
 /// A cluster with two ready nodes and one app, whose pod is ready.
-fn ready() -> Fixture {
+pub(super) fn ready() -> Fixture {
     let fixture = Fixture::new();
     let labels = json!({"app": "turbine"});
     let spec = json!({

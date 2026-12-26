@@ -77,3 +77,40 @@ fn a_refused_deployment_finishes_without_claiming_a_helm_transition() -> Test {
     assert!(fixture.api.take_writes().is_empty());
     Ok(())
 }
+
+#[test]
+#[trace("FR-207-AC-2")]
+fn a_dispatched_helm_failure_keeps_the_transition_and_reports_the_observed_state() -> Test {
+    const PATH: &str = "/api/v1/namespaces/apps/configmaps/settings";
+    let mut fixture = Fixture::new(None)?;
+    fixture.chart("demo", &[("config", CONFIG)])?;
+    fixture.api.state().interference = Some(Box::new(|line, state| {
+        if line.starts_with("POST ") && line.ends_with("/configmaps") && state.get(PATH).is_none() {
+            state.insert(
+                PATH,
+                json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "settings"}, "data": {"mode": "foreign"}}),
+            );
+        }
+    }));
+    let reports = fixture.apply(&["demo"])?;
+    assert_eq!(outcomes(&reports), [Outcome::Failed]);
+    let states: Vec<_> = fixture
+        .events
+        .0
+        .iter()
+        .filter_map(|event| match event {
+            DeployEvent::State(change) => change.to,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            DeployState::Creating,
+            DeployState::Observed(reports[0].state)
+        ]
+    );
+    assert!(!matches!(reports[0].state, ReleaseState::Ready {}));
+    Ok(())
+}
