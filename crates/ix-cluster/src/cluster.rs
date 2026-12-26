@@ -424,6 +424,16 @@ pub enum DownReport {
     Cancelled,
 }
 
+/// Observed result of creating a kind cluster and checking its API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateOutcome {
+    /// The invocation created the selected cluster and verified its API.
+    Created,
+    /// The selected cluster was already present and its API is ready.
+    AlreadyExists,
+}
+
 impl<E: Executor> Cluster<'_, E> {
     /// Bind a logical cluster target to one local Docker daemon.
     ///
@@ -1069,6 +1079,58 @@ impl<E: Executor> Cluster<'_, E> {
             return Err(crate::readiness::denied());
         }
         Ok(false)
+    }
+
+    /// Create the selected kind cluster and verify its API under the cluster lease.
+    ///
+    /// # Errors
+    /// Refuses unverified authority and reports provider or readiness failure.
+    #[implements("FR-162-AC-12")]
+    pub fn create_ready(&self) -> Result<CreateOutcome, Error> {
+        let _lease = self.lease()?;
+        let (before, outcome) = match self.observe()? {
+            Some(instance) => (instance, CreateOutcome::AlreadyExists),
+            None => {
+                let config = br#"{"kind":"Cluster","apiVersion":"kind.x-k8s.io/v1alpha4","networking":{"apiServerAddress":"127.0.0.1"}}"#;
+                let instance = self.create_kind(config)?;
+                self.provider(
+                    Program::Kind,
+                    &argv(["export", "kubeconfig", "--name", self.target.name()]),
+                    &[],
+                    PROVIDER_LIMIT,
+                )?;
+                (instance, CreateOutcome::Created)
+            }
+        };
+        let context = self.context()?;
+        if !self.wait_api(&context)? {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "The selected Kubernetes API did not become ready.",
+            ));
+        }
+        if !self.existing()?.same_members(&before) {
+            return Err(changed());
+        }
+        Ok(outcome)
+    }
+
+    /// Create the selected target with the caller's admitted kind configuration.
+    pub(crate) fn create_kind(&self, config: &[u8]) -> Result<Instance, Error> {
+        self.provider(
+            Program::Kind,
+            &argv([
+                "create",
+                "cluster",
+                "--config",
+                "-",
+                "--name",
+                self.target.name(),
+            ]),
+            config,
+            Duration::from_secs(300),
+        )?;
+        self.existing()
     }
 
     /// Tear down only the selected cluster after confirmation.

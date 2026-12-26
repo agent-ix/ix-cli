@@ -26,9 +26,9 @@ pub use bootstrap::{
 };
 pub use certificates::{CertificateReport, RefreshMode};
 pub use cluster::{
-    Cluster, ClusterIdentity, Context, DeploymentContext, DeploymentGuard, DownReport, Environment,
-    MemberOutcome, MemberReport, Power, PowerFailure, PowerReport, PromptReply, Question, Target,
-    TunnelHook,
+    Cluster, ClusterIdentity, Context, CreateOutcome, DeploymentContext, DeploymentGuard,
+    DownReport, Environment, MemberOutcome, MemberReport, Power, PowerFailure, PowerReport,
+    PromptReply, Question, Target, TunnelHook,
 };
 pub use inventory::{Address, App, Image, LocalReport, REPORT_SCHEMA_VERSION, Volume};
 pub use ports::HostPorts;

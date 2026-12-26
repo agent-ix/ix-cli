@@ -148,6 +148,7 @@ impl Providers for BaseDistribution<'_> {
             ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),
             ["local", "halt"] => crate::deployment::halt(&Process, args, output),
+            ["local", "release", "remove"] => crate::deployment::remove(&Process, args, output),
             ["local", "list"] if args.get_flag("json") => {
                 cluster::run(ClusterRoute::Status, args, output)
             }
@@ -158,6 +159,7 @@ impl Providers for BaseDistribution<'_> {
             ["local", "status"] | ["local", "cluster", "status"] => {
                 cluster::run(ClusterRoute::Status, args, output)
             }
+            ["local", "cluster", "create"] => cluster::run(ClusterRoute::Create, args, output),
             ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
             ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
             ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
@@ -248,7 +250,8 @@ impl Selection<'_> {
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
             ["install" | "link" | "uninstall" | "rollback" | "modules"]
             | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
-            [
+            ["local", "release", "remove"]
+            | [
                 "local",
                 "init" | "up" | "halt" | "list" | "catalog" | "refresh",
             ] => Observed::LocalDeployment,
@@ -270,7 +273,8 @@ impl Selection<'_> {
                             *invocation.route.0,
                             ["module", "validate" | "package"]
                                 | ["local", "up" | "status" | "list" | "catalog" | "refresh"]
-                                | ["local", "cluster", "status"]
+                                | ["local", "cluster", "status" | "create"]
+                                | ["local", "release", "remove"]
                         ))
                         && invocation.args.get_flag("json")
             }
@@ -288,7 +292,8 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
             | "uninstall",
         ) => true,
         Some("local") => match route_token(&mut args) {
-            Some("cluster") => matches!(route_token(&mut args), Some("status")),
+            Some("cluster") => matches!(route_token(&mut args), Some("status" | "create")),
+            Some("release") => matches!(route_token(&mut args), Some("remove")),
             route => matches!(
                 route,
                 Some("up" | "status" | "list" | "catalog" | "refresh")

@@ -42,6 +42,8 @@ pub(crate) struct SyntheticKind {
     pods: Observation,
     started: Instant,
     paused: Cell<Duration>,
+    creations: Cell<usize>,
+    exports: Cell<usize>,
     deletions: Cell<usize>,
     unexpected: RefCell<Vec<String>>,
 }
@@ -87,6 +89,8 @@ impl Default for SyntheticKind {
             pods: Observation::Reply(json!({"items": []}).to_string()),
             started: Instant::now(),
             paused: Cell::new(Duration::ZERO),
+            creations: Cell::new(0),
+            exports: Cell::new(0),
             deletions: Cell::new(0),
             unexpected: RefCell::default(),
         }
@@ -104,7 +108,7 @@ impl SyntheticKind {
     ) -> Result<ExitCode, HostError> {
         let bound = Cluster::connect(
             self,
-            Target::try_new(Some(OsStr::new(NAME)))?,
+            super::route_target(route, args, Some(OsStr::new(NAME)))?,
             Environment {
                 docker_context: None,
                 docker_host: Some(OsStr::new("unix:///unreachable-fixture.sock")),
@@ -191,6 +195,27 @@ impl Executor for SyntheticKind {
             (Program::Kind, ["get", "nodes", "--name", NAME]) => {
                 reply(0, format!("{CONTROL}\n{WORKER}\n"))
             }
+            (Program::Kind, ["create", "cluster", "--config", "-", "--name", NAME]) => {
+                let config: serde_json::Value =
+                    serde_json::from_slice(request.input).map_err(|_| {
+                        Error::new(ErrorCode::Invalid, "Invalid synthetic kind config.")
+                    })?;
+                assert_eq!(
+                    config,
+                    json!({
+                        "kind": "Cluster",
+                        "apiVersion": "kind.x-k8s.io/v1alpha4",
+                        "networking": {"apiServerAddress": "127.0.0.1"}
+                    }),
+                );
+                assert!(!self.present.replace(true));
+                self.creations.set(self.creations.get() + 1);
+                reply(0, "")
+            }
+            (Program::Kind, ["export", "kubeconfig", "--name", NAME]) => {
+                self.exports.set(self.exports.get() + 1);
+                reply(0, "")
+            }
             (Program::Kind, ["get", "kubeconfig", "--name", NAME]) => match self.kubeconfig {
                 Kubeconfig::Available => reply(0, Self::client_config().to_string()),
                 Kubeconfig::Failed => reply(1, ""),
@@ -274,12 +299,46 @@ impl Providers for SyntheticRoute<'_> {
     ) -> Result<ExitCode, HostError> {
         let route = match route.0.as_slice() {
             ["local", "status" | "list"] | ["local", "cluster", "status"] => Route::Status,
+            ["local", "cluster", "create"] => Route::Create,
             ["local", "cluster", "start"] => Route::Start,
             ["local", "cluster", "stop"] => Route::Stop,
             path => return Err(HostError::BuiltinUnavailable(path.join(" "))),
         };
         self.kind.run(route, args, output, self.lock_root)
     }
+}
+
+#[trace("FR-162-AC-12")]
+#[test]
+fn mcp_lifecycle_creates_one_kind_and_checks_readiness_without_bootstrapping()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let kind = SyntheticKind {
+        present: Cell::new(false),
+        ..SyntheticKind::default()
+    };
+    let args = ["local", "cluster", "create", "--name", NAME, "--json"];
+    for status in ["created", "already_exists"] {
+        let result = run_route(&kind, root.path(), &args)?;
+        assert_eq!(result.exit, ExitCode::SUCCESS, "{}", result.stderr);
+        assert!(result.stderr.is_empty());
+        let value: serde_json::Value = serde_json::from_str(&result.stdout)?;
+        assert_eq!(value, json!({"cluster": NAME, "status": status}));
+    }
+    assert_eq!(kind.creations.get(), 1);
+    assert_eq!(kind.exports.get(), 1);
+
+    let unready = SyntheticKind {
+        readiness: ApiReadiness::Pending,
+        ..SyntheticKind::default()
+    };
+    let result = run_route(&unready, root.path(), &args)?;
+    assert_ne!(result.exit, ExitCode::SUCCESS);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.contains("did not become ready"));
+    assert_eq!(unready.creations.get(), 0);
+    assert_eq!(unready.exports.get(), 0);
+    Ok(())
 }
 
 struct Outcome {

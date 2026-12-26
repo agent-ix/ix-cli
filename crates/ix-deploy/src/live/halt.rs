@@ -92,6 +92,17 @@ impl HaltReport {
 }
 
 impl<E: Executor + Sync> LiveSession<'_, '_, E> {
+    /// Uninstall one exact release using the chart recorded in the guarded revision.
+    ///
+    /// # Errors
+    /// Refuses uncertain release history or an unconfirmed uninstall.
+    #[implements("FR-162-AC-13")]
+    pub fn remove_release(&mut self, key: &ReleaseKey) -> Result<HaltOutcome, DeployError> {
+        self.check_helm()?;
+        self.check_interrupted()?;
+        self.uninstall(key, None, &mut Vec::new())
+    }
+
     /// Remove the selected releases in order and, when requested, their volume claims.
     ///
     /// # Errors
@@ -108,7 +119,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
             let mut kept = Vec::new();
             let result = self
                 .check_interrupted()
-                .and_then(|()| self.uninstall(target, &mut kept));
+                .and_then(|()| self.uninstall(&target.key, Some(&target.chart), &mut kept));
             let (outcome, error) = match result {
                 Ok(outcome) => (outcome, None),
                 Err(error) => (HaltOutcome::Failed, Some(error)),
@@ -171,15 +182,29 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     #[implements("FR-161-AC-3", "FR-161-AC-8")]
     fn uninstall(
         &mut self,
-        HaltTarget { key, chart }: &HaltTarget,
+        key: &ReleaseKey,
+        expected_chart: Option<&str>,
         kept: &mut Vec<ObjectKey>,
     ) -> Result<HaltOutcome, DeployError> {
         let revisions = self.revisions(key)?;
         let Some(last) = revisions.last() else {
             return Ok(HaltOutcome::Absent);
         };
-        if revision::current(chart, &revisions).err() == Some(ReleaseUnknown::ForeignOwner) {
-            return Err(refusal(key, ReleaseUnknown::ForeignOwner));
+        match expected_chart {
+            Some(chart) => {
+                if revision::current(chart, &revisions).err() == Some(ReleaseUnknown::ForeignOwner)
+                {
+                    return Err(refusal(key, ReleaseUnknown::ForeignOwner));
+                }
+            }
+            None => {
+                let chart = last
+                    .record
+                    .chart()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| refusal(key, ReleaseUnknown::ForeignOwner))?;
+                revision::current(chart, &revisions).map_err(|reason| refusal(key, reason))?;
+            }
         }
         self.progress.event(DeployEvent::Halting(key.clone()));
         let scope = recorded(key, last, RenderMode::Uninstall)?;

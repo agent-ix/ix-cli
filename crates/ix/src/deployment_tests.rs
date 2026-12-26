@@ -761,6 +761,49 @@ fn a_halt_removes_the_selected_releases_and_reports_absent_ones() -> Test {
 }
 
 #[test]
+#[trace("FR-162-AC-13")]
+fn mcp_lifecycle_removal_leaves_child_and_neighbor_releases_and_reports_absence() -> Test {
+    let mut fixture = Fixture::new()?;
+    for service in ["suite", "first", "other"] {
+        fixture.checkout(service, &[CONFIG])?;
+    }
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    assert_eq!(
+        fixture.up(&["suite", "first", "other"])?.0?,
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        fixture.up(&["suite", "--namespace", "neighbor"])?.0?,
+        ExitCode::SUCCESS
+    );
+    let args = fixture.parse(&[
+        "local", "release", "remove", "suite", "-n", "apps", "--json",
+    ])?;
+    for status in ["removed", "absent"] {
+        let (exit, stdout, stderr) =
+            Streams::capture(|output| halt::remove(&fixture, &args, output));
+        assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+        let value: Value = serde_json::from_str(&stdout)?;
+        assert_eq!(value["status"], status);
+    }
+    let state = fixture.api.state();
+    assert!(
+        state
+            .get("/api/v1/namespaces/apps/configmaps/suite")
+            .is_none()
+    );
+    for path in [
+        "/api/v1/namespaces/apps/configmaps/first",
+        "/api/v1/namespaces/apps/configmaps/other",
+        "/api/v1/namespaces/neighbor/configmaps/suite",
+    ] {
+        assert!(state.get(path).is_some(), "{path}");
+    }
+    assert_eq!(fixture.registry.reads(), 0);
+    Ok(())
+}
+
+#[test]
 #[trace("FR-065-AC-5")]
 fn a_halt_names_its_cluster() -> Test {
     let fixture = Fixture::new()?;

@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
 
 use clap::ArgMatches;
@@ -45,6 +46,79 @@ pub(crate) fn run(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     perform(systems, args, output).map(|(exit, _)| exit)
+}
+
+/// Remove exactly the release keyed by name and namespace, without catalog selection.
+#[implements("FR-162-AC-13")]
+pub(crate) fn remove(
+    systems: &impl Systems,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let release = args
+        .get_one::<String>("release")
+        .ok_or_else(|| invalid("A release name is required."))?;
+    let namespace = args
+        .get_one::<String>("namespace")
+        .ok_or_else(|| invalid("A release namespace is required."))?;
+    let key = ReleaseKey::new(
+        ReleaseName::try_new(release)?,
+        Namespace::try_new(namespace)?,
+    );
+    let options = options(NonZeroUsize::MIN)?;
+    let outcome = systems.on_cluster(|executor, cluster| {
+        let bound = cluster.deployment_context()?;
+        let guard = cluster.guard_deployment(&bound)?;
+        let api = systems.api(guard.context())?;
+        let console = RefCell::new(Console::halt(
+            output.terminal.progress(),
+            "ix local release remove".to_owned(),
+            [&key],
+        ));
+        let mut credentials = Credentials {
+            console: &console,
+            interactive: false,
+            environment: &|_| None,
+            token: &|| Ok(None),
+        };
+        let mut progress = Events(&console);
+        let removed = LiveSession::new(
+            LiveParts {
+                executor,
+                cluster,
+                guard: &guard,
+                api: &*api,
+                credentials: &mut credentials,
+                progress: &mut progress,
+                receipts: None,
+            },
+            options,
+        )
+        .remove_release(&key);
+        let mut console = console.into_inner();
+        console.halted(&key, removed.is_ok());
+        console.finish(
+            if removed.is_ok() {
+                FrameStatus::Passed
+            } else {
+                FrameStatus::Failed
+            },
+            None,
+        );
+        Ok(removed?)
+    })?;
+    let message = match outcome {
+        HaltOutcome::Removed => format!("Release '{}' removed successfully.", line(&key)),
+        HaltOutcome::Absent => format!("Release '{}' was not found.", line(&key)),
+        HaltOutcome::Failed => return Err(unavailable("The release could not be removed.").into()),
+    };
+    if args.get_flag("json") {
+        return crate::lifecycle::write_json(
+            &serde_json::json!({"status": outcome, "message": message}),
+            output.stdout,
+        );
+    }
+    write_output(output.stdout, format!("{message}\n").as_bytes())
 }
 
 /// Halt the selection and return the exit status with one row for each release.
@@ -330,7 +404,7 @@ pub(super) fn halt<E: Executor + Sync>(
     let console = RefCell::new(Console::halt(
         output.terminal.progress(),
         title(selection),
-        &selection.releases,
+        selection.releases.iter().map(|release| &release.key),
     ));
     let result = {
         let mut credentials = Credentials {
