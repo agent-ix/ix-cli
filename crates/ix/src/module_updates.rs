@@ -596,7 +596,7 @@ pub(crate) fn cached_behind(roots: &ConfigRoots, fetcher: Fetcher) -> Option<usi
     let rows = installed(&scope).ok()?;
     let marketplace = Marketplace::try_new(
         configured_sources(roots.user()).ok()?,
-        catalog_cache(&roots),
+        catalog_cache(roots),
         fetcher(),
     )
     .ok()?;

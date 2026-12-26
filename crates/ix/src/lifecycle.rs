@@ -191,7 +191,7 @@ fn change(
     } else {
         Vec::new()
     };
-    let cache = catalog_cache(&roots);
+    let cache = catalog_cache(roots);
     let credentials = CatalogCredentials::new(roots);
     let packages = fetcher().with_credentials(&credentials);
     let artifacts = CatalogArtifacts::new(&sources, &cache, &packages, ArtifactLimits::default());
