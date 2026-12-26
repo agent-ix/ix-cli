@@ -14,9 +14,10 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticsFormat, Record};
 use ix_cluster::{
-    Cluster, ClusterReason, ClusterState, ClusterStatus, DownReport, Environment, Error, ErrorCode,
-    Executor, Holder, LocalReport, NodeStatus, Observed, Power, PowerFailure, PowerReport,
-    PromptReply, Question, RefreshMode, SystemExecutor, Target, UnhealthyPod,
+    CertificateReport, Cluster, ClusterReason, ClusterState, ClusterStatus, DownReport,
+    Environment, Error, ErrorCode, Executor, Holder, LocalReport, NodeStatus, Observed, Power,
+    PowerFailure, PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
+    UnhealthyPod,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
 use ix_trace_rs::implements;
@@ -95,6 +96,16 @@ impl Ambient {
     }
 }
 
+/// The cluster that this invocation selects.
+pub(crate) fn selected_target() -> Result<Target, Error> {
+    Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())
+}
+
+/// The row by which a result names the cluster that it changed.
+pub(crate) const fn cluster_row(name: &str) -> ListingRow<'_> {
+    ListingRow::Info("Cluster", name)
+}
+
 #[implements("FR-047-AC-14", "FR-071-AC-1", "FR-069-AC-1")]
 pub(crate) fn run(
     route: Route,
@@ -108,14 +119,14 @@ pub(crate) fn run(
         )
         .into());
     }
-    let name = env::var_os("IX_KIND_CLUSTER_NAME");
+    let target = selected_target()?;
     let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
     run_on(
         route,
         args,
         output,
-        name.as_deref(),
+        target,
         ambient.environment(),
         &executor,
     )
@@ -126,11 +137,10 @@ fn run_on<E: Executor>(
     route: Route,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-    name: Option<&std::ffi::OsStr>,
+    target: Target,
     environment: Environment<'_>,
     executor: &E,
 ) -> Result<ExitCode, HostError> {
-    let target = Target::try_new(name)?;
     let name = target.name().to_owned();
     match Cluster::connect(executor, target, environment) {
         Ok(bound) => perform(route, args, output, &bound, executor),
@@ -166,7 +176,7 @@ fn status_exit(complete: bool, written: ExitCode) -> ExitCode {
 }
 
 /// Run one lifecycle route against an already bound cluster.
-#[implements("FR-068-AC-5")]
+#[implements("FR-068-AC-5", "FR-065-AC-5")]
 fn perform<E: Executor>(
     route: Route,
     args: &ArgMatches,
@@ -187,9 +197,13 @@ fn perform<E: Executor>(
             let roots = crate::config::invocation_roots(args)?;
             let mut tunnel = AutoStart::new(roots, executor, &credentials);
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
-            render_power(output, route, bound.power(Power::Start, hook))
+            let outcome = bound.power(Power::Start, hook);
+            render_power(output, route, bound.target().name(), outcome)
         }
-        Route::Stop => render_power(output, route, bound.power(Power::Stop, None)),
+        Route::Stop => {
+            let outcome = bound.power(Power::Stop, None);
+            render_power(output, route, bound.target().name(), outcome)
+        }
         Route::Down => {
             let result = bound.down(args.get_flag("yes"), |question| {
                 prompt(output, question, executor)
@@ -219,20 +233,39 @@ fn perform<E: Executor>(
                 RefreshMode::Apply
             };
             let report = bound.refresh(mode, &ingress.hosts, timeout)?;
-            let rows = report
-                .ingress_sans
-                .iter()
-                .map(|name| ListingRow::Item(name, Some("DNS SAN")))
-                .collect::<Vec<_>>();
-            let hosts = ingress.hosts.join(", ");
-            let summary = if report.applied {
-                format!("Reconciled ix-tls and ix-dev-wildcard-cert for hosts: {hosts}.")
-            } else {
-                format!("Both certificates already cover the configured hosts ({hosts}).")
-            };
-            render_listing(output, route, &rows, Completion::Success(&summary))
+            render_refresh(
+                output,
+                route,
+                bound.target().name(),
+                &report,
+                &ingress.hosts,
+            )
         }
     }
+}
+
+fn render_refresh(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    route: Route,
+    cluster: &str,
+    report: &CertificateReport,
+    hosts: &[String],
+) -> Result<ExitCode, HostError> {
+    let rows = std::iter::once(cluster_row(cluster))
+        .chain(
+            report
+                .ingress_sans
+                .iter()
+                .map(|name| ListingRow::Item(name, Some("DNS SAN"))),
+        )
+        .collect::<Vec<_>>();
+    let hosts = hosts.join(", ");
+    let summary = if report.applied {
+        format!("Reconciled ix-tls and ix-dev-wildcard-cert for hosts: {hosts}.")
+    } else {
+        format!("Both certificates already cover the configured hosts ({hosts}).")
+    };
+    render_listing(output, route, &rows, Completion::Success(&summary))
 }
 
 fn process_env(name: &str) -> Option<OsString> {
@@ -320,6 +353,7 @@ pub(crate) fn prompt(
 fn render_power(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     route: Route,
+    name: &str,
     outcome: Result<PowerReport, PowerFailure>,
 ) -> Result<ExitCode, HostError> {
     let (report, error) = match outcome {
@@ -329,10 +363,13 @@ fn render_power(
             (report, Some(error))
         }
     };
-    let rows = report
-        .nodes
-        .iter()
-        .map(|node| ListingRow::Item(&node.node, Some(node.outcome.state())))
+    let rows = std::iter::once(cluster_row(name))
+        .chain(
+            report
+                .nodes
+                .iter()
+                .map(|node| ListingRow::Item(&node.node, Some(node.outcome.state()))),
+        )
         .collect::<Vec<_>>();
     if let Some(error) = error {
         return render_power_failure(output, route, &rows, error);
@@ -369,7 +406,8 @@ fn render_power_failure(
     rows: &[ListingRow<'_>],
     error: Error,
 ) -> Result<ExitCode, HostError> {
-    if !rows.is_empty() {
+    // The first row names the cluster, so a list of one row has no observation.
+    if rows.len() > 1 {
         let text = output
             .renderer
             .listing(route.title(), FrameStatus::Failed, &[], rows, None);

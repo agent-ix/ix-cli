@@ -369,10 +369,15 @@ impl PackageFetcher for Published {
 /// Publish a command that prints one setting and one credential variable.
 #[cfg(unix)]
 fn publish_command(directory: &Path, name: &str) {
+    publish_as(directory, "agent-ix", name);
+}
+
+#[cfg(unix)]
+fn publish_as(directory: &Path, publisher: &str, name: &str) {
     let manifest = format!(
         r#"
         manifest_version = 1
-        id = "agent-ix/{name}"
+        id = "{publisher}/{name}"
         version = "1.0.0"
         [compatibility]
         host = "*"
@@ -388,6 +393,26 @@ fn publish_command(directory: &Path, name: &str) {
         .expect("publish");
 }
 
+#[cfg(unix)]
+fn assert_planned_review(plan: &ix_marketplace::lifecycle::InstallPlan) {
+    for request in plan.requests() {
+        if request.identity.module.publisher() == "copper"
+            && request.identity.module.name() == "meter"
+        {
+            assert_eq!(
+                request.identity.origin(),
+                ix_marketplace::ModuleOrigin::Community
+            );
+            assert_eq!(
+                plan.review(&request.identity.module)
+                    .expect("selected review")
+                    .reviewer,
+                "Alice"
+            );
+        }
+    }
+}
+
 /// Resolve `names` from the official source with a new index read and install them online.
 #[cfg(unix)]
 fn install_online<F: PackageFetcher>(
@@ -395,17 +420,30 @@ fn install_online<F: PackageFetcher>(
     cache: &CatalogCache,
     fetcher: &F,
     names: &[&str],
-) {
+) -> Result<(), ix_marketplace::lifecycle::LifecycleError> {
     let sources = [CatalogSource::official().expect("official")];
     let platform = TargetPlatform::try_new(&format!("{OS}/{ARCH}")).expect("platform");
     let scope = InstallScope::user(root).expect("scope");
     let roots = names
         .iter()
-        .map(|name| ModuleRequest {
-            name: ModuleName::try_new(name).expect("name"),
-            publisher: None,
-            version: "*".parse().expect("requirement"),
-            source: None,
+        .map(|selector| {
+            let (publisher, name) =
+                selector
+                    .split_once('/')
+                    .map_or((None, *selector), |(publisher, name)| {
+                        (
+                            Some(
+                                ix_marketplace::PublisherId::try_new(publisher).expect("publisher"),
+                            ),
+                            name,
+                        )
+                    });
+            ModuleRequest {
+                name: ModuleName::try_new(name).expect("name"),
+                publisher,
+                version: "*".parse().expect("requirement"),
+                source: None,
+            }
         })
         .collect::<Vec<_>>();
     let resolution = Marketplace::try_new(sources.to_vec(), cache.clone(), Shared(fetcher))
@@ -421,13 +459,27 @@ fn install_online<F: PackageFetcher>(
             1,
         )
         .expect("resolve");
-    let artifacts = CatalogArtifacts::new(&sources, cache, fetcher, ArtifactLimits::default());
+    let artifacts = CatalogArtifacts::new(
+        &sources,
+        cache,
+        fetcher,
+        ArtifactLimits::default(),
+        ArtifactAccess::Online,
+    );
     let authority = AuthorityStore::new(&scope);
     let admission = CanonicalAdmission::new(
         env!("CARGO_PKG_VERSION").parse().expect("host version"),
         platform.clone(),
         BTreeSet::new(),
-    );
+    )
+    .with_reserved_routes(
+        [(
+            vec!["board".to_owned()],
+            ix_marketplace::ModuleId::try_new("agent-ix", "board").expect("owner"),
+        )]
+        .into(),
+    )
+    .with_tool_roots(["board".to_owned()].into());
     let reserved = BTreeSet::new();
     let installer = Installer::new(
         scope.clone(),
@@ -441,6 +493,10 @@ fn install_online<F: PackageFetcher>(
     let plan = installer
         .plan(resolution.into_lock(), true, None)
         .expect("plan");
+    assert_planned_review(&plan);
+    let encoded = plan.lock().encode().expect("encode");
+    let replay = ix_marketplace::ResolutionLock::decode(&encoded, &scope).expect("decode");
+    let plan = installer.plan(replay, true, None).expect("replay");
     authority
         .trust(&plan.requests().collect::<Vec<_>>())
         .expect("trust");
@@ -453,7 +509,90 @@ fn install_online<F: PackageFetcher>(
             ArtifactAccess::Online,
             &Uninterrupted,
         )
-        .expect("install");
+        .map(|_| ())
+}
+
+#[cfg(unix)]
+#[trace("FR-202-AC-4")]
+#[test]
+fn an_outside_module_in_the_official_catalog_cannot_take_a_first_party_root() {
+    let directory = tempdir().expect("published directory");
+    publish_as(directory.path(), "copper", "board");
+    let path = directory.path().join(INDEX_FILENAME);
+    let mut index: Value = serde_json::from_slice(&fs::read(&path).expect("index")).expect("JSON");
+    index["publishers"] = json!([{"name":"copper","repository":"https://example.org/copper"}]);
+    index["entries"][0]["publisher"] = json!("copper");
+    fs::write(&path, index.to_string()).expect("publish");
+    let root = tempdir().expect("fresh install");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    let refusal = install_online(
+        root.path(),
+        &cache,
+        &Published(directory.path().to_owned()),
+        &["copper/board"],
+    )
+    .expect_err("reserved root");
+    assert_eq!(
+        refusal.code(),
+        ix_marketplace::lifecycle::LifecycleCode::AdmissionRejected
+    );
+    let listing = result(&ix_with(root.path(), "off", ["modules", "--json"]));
+    assert_eq!(listing, json!([]));
+}
+
+/// The same module name occurs under two publishers with different artifacts.
+#[cfg(unix)]
+#[trace("FR-202-AC-1", "FR-202-AC-4", "FR-072-AC-7")]
+#[test]
+fn community_provenance_survives_selection_and_offline_listing() {
+    let published = tempdir().expect("published directory");
+    publish_as(published.path(), "copper", "meter");
+    let file = published.path().join(INDEX_FILENAME);
+    let mut index: Value = serde_json::from_slice(&fs::read(&file).expect("index")).expect("JSON");
+    index["publishers"] = json!([{"name":"copper","repository":"https://example.org/copper"}]);
+    index["entries"][0]["review"] = json!({"reviewer":"Bob","date":"2026-11-10"});
+    let mut other = index["entries"][0].clone();
+    other["publisher"] = json!("copper");
+    other["review"] = json!({"reviewer":"Alice","date":"2026-11-11"});
+    index["entries"][0]["release"]["artifacts"][0]["digest"] =
+        json!(format!("sha256:{}", "0".repeat(64)));
+    index["entries"]
+        .as_array_mut()
+        .expect("entries")
+        .push(other);
+    fs::write(&file, index.to_string()).expect("publish index");
+    let root = tempdir().expect("root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    install_online(
+        root.path(),
+        &cache,
+        &Published(published.path().to_owned()),
+        &["copper/meter"],
+    )
+    .expect("install");
+    let rows = result(&ix_with(
+        root.path(),
+        "on",
+        ["search", "copper/meter", "--offline", "--json"],
+    ));
+    assert_eq!(rows[0]["publisher"], "copper");
+    assert_eq!(rows[0]["party"], "community");
+    assert_eq!(rows[0]["review"]["reviewer"], "Alice");
+    let text = ix_with(root.path(), "on", ["search", "copper/meter", "--offline"]);
+    success(&text);
+    let report = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        report.contains("community") && report.contains("Alice"),
+        "{report}"
+    );
+    fs::remove_file(file).expect("remove remote index");
+    let listed = result(&ix_with(root.path(), "off", ["modules", "--json"]));
+    assert_eq!(listed[0]["artifact"]["module"], "copper/meter");
+    assert_eq!(listed[0]["artifact"]["source"], "official");
+    assert_eq!(listed[0]["party"], "community");
+    assert_eq!(listed[0]["review"]["reviewer"], "Alice");
+    let text = ix_with(root.path(), "off", ["modules"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("community, reviewed by Alice"));
 }
 
 /// Lends one fetcher to the marketplace while the artifact reader uses it too.
@@ -492,7 +631,7 @@ fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
             published: index,
             packages: Mutex::default(),
         };
-        install_online(root.path(), &cache, &fetcher, names);
+        install_online(root.path(), &cache, &fetcher, names).expect("install");
         assert_eq!(
             *fetcher.packages.lock().expect("package requests"),
             requested
@@ -535,7 +674,8 @@ fn a_fresh_root_searches_and_installs_from_the_official_source() {
         &cache,
         &Published(published.path().to_owned()),
         &["quire"],
-    );
+    )
+    .expect("install");
 
     let found = result(&ix_with(
         root.path(),
@@ -543,6 +683,8 @@ fn a_fresh_root_searches_and_installs_from_the_official_source() {
         ["search", "quire", "--offline", "--json"],
     ));
     assert_eq!(found[0]["source"], "official");
+    assert_eq!(found[0]["party"], "first_party");
+    assert_eq!(found[0]["review"], Value::Null);
     let modules = result(&ix_with(root.path(), "on", ["modules", "--json"]));
     assert_eq!(modules[0]["artifact"]["source"], "official");
     assert_eq!(modules[0]["ineligible"], Value::Null);

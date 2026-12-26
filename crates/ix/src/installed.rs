@@ -35,7 +35,8 @@ pub(crate) fn admission() -> Result<CanonicalAdmission, LifecycleError> {
     let version = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|_| unavailable())?;
     let platform = TargetPlatform::try_new(&format!("{OS}/{ARCH}")).map_err(|_| unavailable())?;
     Ok(CanonicalAdmission::new(version, platform, BTreeSet::new())
-        .with_reserved_routes(optional::reserved_routes()))
+        .with_reserved_routes(optional::reserved_routes())
+        .with_tool_roots(optional::tool_roots()))
 }
 
 /// Read the user scope and the invocation's project scope.
@@ -61,6 +62,9 @@ pub(crate) fn compose_roots(roots: &ConfigRoots) -> InstalledModules {
     let Some(authority) = scopes.first().map(AuthorityStore::new) else {
         return InstalledModules::default();
     };
+    let assignments = crate::secrets::catalog::configured_sources(roots.user())
+        .and_then(|sources| crate::secrets::catalog::catalog_cache(roots).assignments(&sources))
+        .unwrap_or_default();
     InstalledModules::compose(
         ModuleHost {
             authority,
@@ -75,6 +79,7 @@ pub(crate) fn compose_roots(roots: &ConfigRoots) -> InstalledModules {
         },
         &scopes,
     )
+    .with_assignments(assignments)
 }
 
 fn scopes(roots: &ConfigRoots) -> Result<Vec<InstallScope>, ix_marketplace::CatalogError> {

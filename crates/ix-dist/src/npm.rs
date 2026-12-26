@@ -30,6 +30,7 @@ const CANDIDATE: &str = "candidate.json";
     "FR-214-AC-3",
     "FR-214-AC-6",
     "FR-214-AC-7",
+    "FR-214-AC-8",
     "FR-205-AC-2",
     "FR-057-AC-4"
 )]
@@ -61,7 +62,7 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
     let (mut systems, mut processors) = (BTreeSet::new(), BTreeSet::new());
     for record in &platforms {
         let platform = Platform::of(record)?;
-        let binary = record.binary(directory)?;
+        let contents = record.contents(directory)?;
         let name = format!("{PACKAGE}-{}-{}", platform.npm_os, platform.npm_cpu);
         let mut manifest = manifest(record, &name);
         manifest.insert("os".into(), json!([platform.npm_os]));
@@ -70,13 +71,18 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
             manifest.insert("libc".into(), json!(["glibc"]));
             manifest.insert("ix".into(), json!({"glibc": glibc}));
         }
-        packages.push(package(
-            record,
-            &name,
-            manifest,
-            &[("package/bin/ix", &binary, 0o755)],
-            &license,
-        )?);
+        let beside: Vec<_> = contents
+            .catalog
+            .iter()
+            .map(|(name, bytes)| (format!("package/bin/{name}"), bytes))
+            .collect();
+        let mut files: Vec<(&str, &[u8], u32)> = vec![("package/bin/ix", &contents.binary, 0o755)];
+        files.extend(
+            beside
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice(), 0o644)),
+        );
+        packages.push(package(record, &name, manifest, &files, &license)?);
         dependencies.insert(name, json!(record.version));
         systems.insert(platform.npm_os);
         processors.insert(platform.npm_cpu);
@@ -150,6 +156,7 @@ fn same_source(one: &Record, other: &Record) -> bool {
             record.inputs.clone(),
             record.state_formats.clone(),
             record.inventory.clone(),
+            record.catalog.clone(),
         )
     };
     source(one) == source(other)

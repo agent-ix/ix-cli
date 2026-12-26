@@ -49,7 +49,8 @@ output names it.
   additional variables of [FR-201](./FR-201-tool-module-environment.md). Each is
   an exact name, or a prefix that ends in `_` followed by `*`. A bare `*`, or
   `*` anywhere else, makes the index invalid.
-- The install plan lists the additional variables. The approved list is fixed
+- The install plan lists the additional variables for each assigned root. Approval
+  of an artifact digest alone does not grant these variables. The approved list is fixed
   with the installation. A later index does not change it: a new list needs a
   new install or update, whose plan shows the names that were added.
 - The host reads assignments from the last validated index of a registered

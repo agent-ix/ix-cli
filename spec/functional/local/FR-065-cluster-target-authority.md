@@ -49,6 +49,8 @@ When resolving a target, the controller SHALL use one invocation settings snapsh
 
 While a lifecycle mutation is in progress, the controller SHALL exclude conflicting IX lifecycle mutations for the same provider/name across config roots. A busy invocation returns a typed result before any target mutation. Nested phases share the invocation's authority. When membership or instance evidence changes during an operation, the controller SHALL stop issuing effects against stale identities. The provider defines the guarantee for direct external operations that bypass IX, including name-based deletion.
 
+Every command that changes or deletes the state of a cluster SHALL name that cluster in its text result: init, stop, start, teardown, certificate refresh, deployment, halt, local identity and tunnel routes. A confirmation question about such a change names it too. A JSON result keeps its published members.
+
 When cancellation reaches the controller, the controller SHALL stop scheduling effects, bound and reap started child work through the host, and distinguish observed outcomes from effects whose result is unknown. The controller SHALL retain completed external work and reread affected state on the next invocation. User refusal at a confirmation prompt follows the route's own cancellation contract.
 
 ## Acceptance Criteria
@@ -59,6 +61,7 @@ When cancellation reaches the controller, the controller SHALL stop scheduling e
 | FR-065-AC-2 | With two contexts and an unrelated current context, lifecycle actions use the verified target. A forged canonical context for the other cluster is refused. A verified scoped alias uses only its supplied principal and receives the corresponding RBAC result. | Test |
 | FR-065-AC-3 | Discovery distinguishes authoritative absence from provider failure. An unverified or replaced node ID receives zero Docker mutations. | Test |
 | FR-065-AC-4 | Two concurrent mutations for one provider/name with different config roots cannot both enter execution. Cancelling the first stops new effects, reaps its child group and releases authority for an observation-led retry. | Test |
+| FR-065-AC-5 | For init, stop, start, teardown, certificate refresh, deployment, halt, local identity and each tunnel route that changes cluster state, the text result names the selected cluster. Every confirmation question about such a change names it too. JSON results keep their published members. | Test |
 
 ## Dependencies
 

@@ -369,7 +369,13 @@ pub(crate) fn update(
     let cache = catalog_cache(&roots);
     let credentials = CatalogCredentials::new(&roots);
     let packages = fetcher().with_credentials(&credentials);
-    let artifacts = CatalogArtifacts::new(&sources, &cache, &packages, ArtifactLimits::default());
+    let artifacts = CatalogArtifacts::new(
+        &sources,
+        &cache,
+        &packages,
+        ArtifactLimits::default(),
+        access,
+    );
     let reservations = crate::routes::reserved_roots();
     let admission = crate::installed::admission()?;
     let installer = Installer::new(
@@ -510,7 +516,11 @@ impl Change<'_> {
 /// Whether the approved plans, with what is already active, cover every artifact of `plan`.
 #[implements("FR-188-AC-5")]
 fn covered(plan: &InstallPlan, approved: &[InstallPlan], active: &[ModuleListing]) -> bool {
-    approved
+    plan.assignments().iter().all(|item| {
+        approved
+            .iter()
+            .any(|earlier| earlier.assignments().contains(item))
+    }) && approved
         .iter()
         .all(|earlier| earlier.scope() == plan.scope())
         && plan.lock().artifacts().iter().all(|node| {

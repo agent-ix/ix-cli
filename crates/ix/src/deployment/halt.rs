@@ -26,7 +26,7 @@ use super::catalog::{Catalog, OfflineCharts, RegistryTokens};
 use super::live::{Providers, options};
 use super::progress::{Console, Credentials, Events};
 use super::{Inputs, Selected, Systems, explicit_repository, invalid, unavailable};
-use crate::cluster::has_prompt;
+use crate::cluster::{cluster_row, has_prompt, selected_target};
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use crate::secrets::{invocation_session, legacy_ghcr_value};
@@ -85,7 +85,8 @@ pub(super) fn perform(
         complete,
         releases,
     };
-    if complete && !args.get_flag("yes") && !confirm(&selection, output)? {
+    if complete && !args.get_flag("yes") && !confirm(&selection, selected_target()?.name(), output)?
+    {
         return Ok((ExitCode::SUCCESS, HaltReport::default()));
     }
     systems.on_cluster(|executor, cluster| {
@@ -267,6 +268,7 @@ fn line(release: &ReleaseKey) -> String {
 #[implements("FR-161-AC-2")]
 pub(super) fn confirm(
     selection: &Selection,
+    cluster: &str,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<bool, HostError> {
     let count = selection.releases.len();
@@ -275,9 +277,8 @@ pub(super) fn confirm(
         .iter()
         .map(|release| line(&release.key))
         .collect::<Vec<_>>();
-    let rows = names
-        .iter()
-        .map(|name| ListingRow::Item(name, None))
+    let rows = std::iter::once(cluster_row(cluster))
+        .chain(names.iter().map(|name| ListingRow::Item(name, None)))
         .collect::<Vec<_>>();
     let summary = format!("{count} release(s) will be uninstalled.");
     let listing = output.renderer.listing(
@@ -288,9 +289,7 @@ pub(super) fn confirm(
         Some(Completion::Success(&summary)),
     );
     write_output(output.stdout, listing.as_bytes())?;
-    let question = format!(
-        "Halt all {count} listed release(s)? This will uninstall every deployable and delete all PVCs in their namespaces, whoever created them."
-    );
+    let question = confirmation_question(count, cluster);
     let answer = output
         .terminal
         .prompt(Prompt {
@@ -308,6 +307,12 @@ pub(super) fn confirm(
         .diagnostic(Record::warning("halt_cancelled", message))
         .map_err(HostError::OutputWrite)?;
     Ok(false)
+}
+
+pub(super) fn confirmation_question(count: usize, cluster: &str) -> String {
+    format!(
+        "Halt all {count} listed release(s) of cluster '{cluster}'? This will uninstall every deployable and delete all PVCs in their namespaces, whoever created them."
+    )
 }
 
 /// Remove the selected releases under one guard and report each of them.
@@ -366,7 +371,7 @@ pub(super) fn halt<E: Executor + Sync>(
         FrameStatus::Failed
     };
     console.finish(status, None);
-    show(selection, &report, output)?;
+    show(selection, cluster.target().name(), &report, output)?;
     let exit = if report.succeeded() {
         ExitCode::SUCCESS
     } else if executor.check_cancelled().is_err() {
@@ -378,9 +383,10 @@ pub(super) fn halt<E: Executor + Sync>(
 }
 
 #[implements("FR-161-AC-1", "FR-161-AC-4")]
-#[implements("FR-210-AC-3")]
+#[implements("FR-210-AC-3", "FR-065-AC-5")]
 fn show(
     selection: &Selection,
+    cluster: &str,
     report: &HaltReport,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
@@ -419,9 +425,12 @@ fn show(
             report.volumes.len()
         ));
     }
-    let rows = lines
-        .iter()
-        .map(|(name, result)| ListingRow::Item(name, Some(result)))
+    let rows = std::iter::once(cluster_row(cluster))
+        .chain(
+            lines
+                .iter()
+                .map(|(name, result)| ListingRow::Item(name, Some(result))),
+        )
         .chain(notes.iter().map(|note| ListingRow::Note(note)))
         .collect::<Vec<_>>();
     let failed = report

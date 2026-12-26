@@ -176,6 +176,10 @@ impl Fixture {
 #[derive(Clone)]
 pub(super) struct Catalog {
     pub(super) index: PathBuf,
+    pub(super) assignments: Vec<(
+        ix_marketplace::CatalogSourceId,
+        ix_marketplace::RootAssignment,
+    )>,
     pub(super) source: CatalogSource,
     pub(super) scope: InstallScope,
 }
@@ -191,6 +195,7 @@ impl Catalog {
         Self {
             index,
             source,
+            assignments: Vec::new(),
             scope: InstallScope::user(root).unwrap(),
         }
     }
@@ -274,6 +279,26 @@ impl Catalog {
 }
 
 impl ArtifactProvider for Catalog {
+    fn assignments(
+        &self,
+    ) -> Result<
+        Vec<(
+            ix_marketplace::CatalogSourceId,
+            ix_marketplace::RootAssignment,
+        )>,
+        LifecycleError,
+    > {
+        Ok(self.assignments.clone())
+    }
+
+    fn review(&self, request: ArtifactRequest<'_>) -> Option<ix_marketplace::ReviewRecord> {
+        LocalArtifacts::new(std::slice::from_ref(&self.source)).review(request)
+    }
+
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
+        LocalArtifacts::new(std::slice::from_ref(&self.source)).registration(request)
+    }
+
     fn release(
         &self,
         request: ArtifactRequest<'_>,

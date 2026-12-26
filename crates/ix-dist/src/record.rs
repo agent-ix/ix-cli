@@ -4,7 +4,7 @@
 //! What a candidate was built from and what it contains.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,10 @@ use crate::{Code, Error, Result, digest, read, unpack};
 
 /// Name of the binary in an archive.
 pub(crate) const BINARY: &str = "ix";
+/// Directory beside the binary where `ix` reads the catalog that it carries (FR-187).
+pub(crate) const CATALOG: &str = "ix-catalog";
+/// Index of a catalog, without which `ix` ignores the directory.
+pub(crate) const INDEX: &str = "ix-index.json";
 
 /// One platform in Rust's and npm's terms.
 #[derive(Clone, Copy, Debug)]
@@ -133,6 +137,9 @@ pub struct Record {
     pub binary_sha256: String,
     /// Native archive.
     pub archive: Artifact,
+    /// Files of the bundled catalog, named within it. Empty for the small download.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog: Vec<Artifact>,
     /// Newest glibc version that the binary needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glibc: Option<String>,
@@ -166,8 +173,8 @@ impl Record {
         Ok(records)
     }
 
-    /// The archived binary, checked against both recorded digests.
-    pub(crate) fn binary(&self, directory: &Path) -> Result<Vec<u8>> {
+    /// The archived binary and catalog files, each checked against its recorded digest.
+    pub(crate) fn contents(&self, directory: &Path) -> Result<Contents> {
         let path = directory.join(&self.archive.file);
         let archive = read(&path)?;
         let changed = || {
@@ -177,14 +184,45 @@ impl Record {
         if digest(&archive) != self.archive.sha256 {
             return Err(changed());
         }
-        let binary = unpack(&archive, BINARY)
-            .map_err(Error::storage(&path))?
-            .ok_or_else(changed)?;
-        if digest(&binary) != self.binary_sha256 {
-            return Err(changed());
-        }
-        Ok(binary)
+        let member = |name: &str, sha256: &str| {
+            let bytes = unpack(&archive, name)
+                .map_err(Error::storage(&path))?
+                .ok_or_else(changed)?;
+            if digest(&bytes) == sha256 {
+                Ok(bytes)
+            } else {
+                Err(changed())
+            }
+        };
+        let binary = member(BINARY, &self.binary_sha256)?;
+        let catalog = self
+            .catalog
+            .iter()
+            .map(|file| {
+                // A record is read from disk, so its names must stay within the catalog.
+                if !within(&file.file) {
+                    return Err(changed());
+                }
+                let name = format!("{CATALOG}/{}", file.file);
+                let bytes = member(&name, &file.sha256)?;
+                Ok((name, bytes))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Contents { binary, catalog })
     }
+}
+
+/// What a checked archive holds besides the license.
+pub(crate) struct Contents {
+    pub(crate) binary: Vec<u8>,
+    /// Each catalog file with its path beside the binary.
+    pub(crate) catalog: Vec<(String, Vec<u8>)>,
+}
+
+/// Whether a relative name has only plain components.
+fn within(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    !name.is_empty() && parts.all(|part| matches!(part, Component::Normal(_)))
 }
 
 fn matching(directory: &Path, suffix: &str) -> Result<Vec<PathBuf>> {

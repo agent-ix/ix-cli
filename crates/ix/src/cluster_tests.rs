@@ -4,6 +4,7 @@
 //! Lifecycle routes over a disposable synthetic kind provider.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -14,13 +15,13 @@ use std::time::{Duration, Instant};
 use clap::ArgMatches;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{
-    ApiConnection, ApiReadiness, ClusterState, CommandRequest, CommandResult, Context, Environment,
-    Error, ErrorCode, Executor, LocalReport, Program,
+    ApiConnection, ApiReadiness, CertificateReport, ClusterState, CommandRequest, CommandResult,
+    Context, Environment, Error, ErrorCode, Executor, LocalReport, Program, Target,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
 
-use super::{InvocationOutput, ListingRow, Route, render_power_failure, run_on};
+use super::{InvocationOutput, ListingRow, Route, render_power_failure, render_refresh, run_on};
 use crate::diagnostics::HostError;
 use crate::dispatch::{BaseDistribution, BuiltinRoute, Providers};
 use crate::terminal::Terminal;
@@ -113,7 +114,7 @@ impl SyntheticKind {
             route,
             args,
             output,
-            self.host_target.map(OsStr::new),
+            Target::try_new(self.host_target.map(OsStr::new))?,
             Environment {
                 docker_context: None,
                 docker_host: Some(OsStr::new("unix:///unreachable-fixture.sock")),
@@ -196,6 +197,10 @@ impl Executor for SyntheticKind {
             (Program::Docker, ["start", "--", id]) if self.has_worker && *id == worker_id => {
                 self.worker_running.set(!self.refuse_worker);
                 reply(i32::from(self.refuse_worker), "")
+            }
+            (Program::Docker, ["stop", "--", id]) if self.has_worker && *id == worker_id => {
+                self.worker_running.set(false);
+                reply(0, "")
             }
             (Program::Kind, ["get", "clusters"]) => reply(
                 0,
@@ -592,7 +597,7 @@ fn a_failed_status_read_keeps_the_proved_part_and_exits_nonzero()
 }
 
 #[test]
-#[trace("FR-209-AC-5", "FR-209-AC-1", "FR-209-AC-3")]
+#[trace("FR-209-AC-5", "FR-209-AC-1", "FR-209-AC-3", "FR-065-AC-5")]
 fn the_three_machine_routes_write_one_local_report() -> Result<(), Box<dyn std::error::Error>> {
     for (pods, exit) in [
         (Observation::Reply(pod_list(true)), ExitCode::SUCCESS),
@@ -626,7 +631,7 @@ fn the_three_machine_routes_write_one_local_report() -> Result<(), Box<dyn std::
 }
 
 #[test]
-#[trace("FR-053-AC-3", "FR-068-AC-5")]
+#[trace("FR-053-AC-3", "FR-068-AC-5", "FR-065-AC-5")]
 fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result()
 -> Result<(), Box<dyn std::error::Error>> {
     for auto_start in [true, false] {
@@ -636,6 +641,12 @@ fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result
         assert!(kind.worker_running.get());
         assert!(
             outcome.stdout.contains("Started all nodes. API reachable."),
+            "{}",
+            outcome.stdout
+        );
+        let row = outcome.stdout.lines().find(|line| line.contains("Cluster"));
+        assert!(
+            row.is_some_and(|row| row.contains(NAME)),
             "{}",
             outcome.stdout
         );
@@ -650,6 +661,54 @@ fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result
             outcome.stderr
         );
     }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-065-AC-5")]
+fn stop_names_the_bound_cluster() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let kind = SyntheticKind::default();
+    let outcome = run_route(&kind, root.path(), &["local", "cluster", "stop"])?;
+    assert_eq!(outcome.exit, ExitCode::SUCCESS, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.contains("Cluster  fixture"),
+        "{}",
+        outcome.stdout
+    );
+    assert!(!kind.control_running.get());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-065-AC-5")]
+fn certificate_refresh_names_the_bound_cluster() -> Result<(), Box<dyn std::error::Error>> {
+    let terminal = Terminal::piped();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut session = terminal.diagnostic_session(&mut stderr, DiagnosticsFormat::default());
+    let mut output = InvocationOutput {
+        stdout: &mut stdout,
+        renderer: terminal.stdout,
+        terminal: &mut session,
+        command_failed: false,
+    };
+    let report = CertificateReport {
+        applied: true,
+        ingress_sans: BTreeSet::from(["*.dev.ix".to_owned()]),
+    };
+    let exit = render_refresh(
+        &mut output,
+        Route::Refresh,
+        NAME,
+        &report,
+        &["dev.ix".to_owned()],
+    )?;
+    assert_eq!(exit, ExitCode::SUCCESS);
+    let stdout = String::from_utf8(stdout)?;
+    assert!(stdout.contains("Cluster  fixture"), "{stdout}");
+    assert!(stdout.contains("Reconciled ix-tls"), "{stdout}");
+    assert!(stdout.contains("*.dev.ix"), "{stdout}");
     Ok(())
 }
 

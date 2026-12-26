@@ -38,6 +38,8 @@ macro_rules! lifecycle_codes {
 }
 
 lifecycle_codes! {
+    /// The source withdrew the selected release.
+    ReleaseWithdrawn => "release_withdrawn",
     /// The artifact source or current authorization denies use.
     TrustDenied => "trust_denied",
     /// The exact artifact could not be retrieved.
@@ -135,7 +137,7 @@ impl LifecycleCause {
 #[error("{message}")]
 pub struct LifecycleError {
     code: LifecycleCode,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
     cause: Option<LifecycleCause>,
     module: Option<Box<ModuleId>>,
     committed: Option<Publication>,
@@ -147,11 +149,21 @@ impl LifecycleError {
     pub const fn new(code: LifecycleCode, message: &'static str) -> Self {
         Self {
             code,
-            message,
+            message: std::borrow::Cow::Borrowed(message),
             cause: None,
             module: None,
             committed: None,
         }
+    }
+
+    #[implements("FR-203-AC-1", "FR-203-AC-5")]
+    pub(super) fn withdrawn(record: &crate::Withdrawal) -> Self {
+        let mut error = Self::new(
+            LifecycleCode::ReleaseWithdrawn,
+            "The catalog withdrew this release.",
+        );
+        error.message = std::borrow::Cow::Owned(record.to_string());
+        error.with_module(&record.module)
     }
 
     /// Attaches the condition that produced this refusal.
@@ -332,6 +344,29 @@ pub enum ArtifactAccess {
 
 /// A source adapter providing inert exact package bytes and validated release metadata.
 pub trait ArtifactProvider {
+    /// Classifies the exact source presented for approval.
+    fn module_origin(&self, request: ArtifactRequest<'_>) -> crate::ModuleOrigin {
+        request.identity.origin()
+    }
+
+    /// Command assignments from validated registrations at approval time.
+    ///
+    /// # Errors
+    /// Refuses inconsistent index snapshots.
+    fn assignments(&self) -> Result<Vec<(crate::CatalogSourceId, crate::RootAssignment)>> {
+        Ok(Vec::new())
+    }
+
+    /// Review bound to the exact selected catalog artifact, if any.
+    #[must_use]
+    fn review(&self, _request: ArtifactRequest<'_>) -> Option<crate::ReviewRecord> {
+        None
+    }
+
+    /// Registration to bind to this catalog receipt, independent of later registry edits.
+    #[must_use]
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]>;
+
     /// Find the authoritative release declaration for the entire artifact identity.
     ///
     /// # Errors
@@ -380,6 +415,8 @@ pub trait AuthorityRead {
 
 /// Static host-owned inputs to canonical admission.
 pub struct AdmissionContext<'a> {
+    /// Classification fixed during the original installation.
+    pub party: crate::ModuleOrigin,
     /// Candidate installation scope.
     pub scope: &'a InstallScope,
     /// Reserved host command roots.
@@ -429,10 +466,19 @@ pub struct ContributionBinding {
 /// One row of a scoped lifecycle result.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModuleListing {
+    /// Publisher from the admitted module identity.
+    pub publisher: String,
+    /// Source classification at installation.
+    pub party: crate::ModuleOrigin,
+    /// Review retained from the approved catalog selection.
+    pub review: Option<crate::ReviewRecord>,
     /// Exact artifact.
     pub artifact: ArtifactIdentity,
     /// Exact retained receipt.
     pub receipt: ReceiptId,
+    /// Environment grants pinned to each root in this receipt.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<crate::RootAssignment>,
     /// The selecting activation, when active.
     pub activation: Option<ActivationId>,
     /// Current reason a selected activation cannot be used.
@@ -520,6 +566,11 @@ impl LifecycleControl for Uninterrupted {}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
+    pub(super) party: crate::ModuleOrigin,
+    pub(super) review: Option<crate::ReviewRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) assignments: Vec<crate::RootAssignment>,
+    pub(super) registration: Option<[u8; 32]>,
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,
     pub(super) origin: ArtifactOrigin,

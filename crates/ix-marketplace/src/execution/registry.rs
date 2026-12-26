@@ -25,6 +25,7 @@ use crate::ModuleOrigin;
 #[derive(Default)]
 pub struct ModuleRegistry<'a> {
     reserved: BTreeSet<String>,
+    assignments: BTreeMap<String, ModuleId>,
     commands: BTreeMap<String, ModuleCommand<'a>>,
     ineligible: BTreeMap<String, BrokerFailure>,
     unavailable: Option<BrokerFailure>,
@@ -45,6 +46,19 @@ impl<'a> ModuleRegistry<'a> {
     #[must_use]
     pub fn reserved_roots(&self) -> &BTreeSet<String> {
         &self.reserved
+    }
+
+    /// Keep provider hints separate from the visible, active command list.
+    #[implements("FR-200-AC-4")]
+    pub fn assign(&mut self, assignment: &crate::RootAssignment) {
+        self.assignments
+            .insert(assignment.root.to_string(), assignment.module.clone());
+    }
+
+    /// Return the assigned provider for a missing command, if known offline.
+    #[must_use]
+    pub fn assigned_provider(&self, root: &str) -> Option<&ModuleId> {
+        self.assignments.get(root)
     }
 
     /// Register one command root of an admitted module with its bound authority.
@@ -153,6 +167,13 @@ pub struct ModuleCommand<'a> {
 }
 
 impl<'a> ModuleCommand<'a> {
+    /// Environment patterns approved for this particular command.
+    #[must_use]
+    #[implements("FR-201-AC-3")]
+    pub fn assigned_environment(&self) -> &'a [crate::VariablePattern] {
+        self.authority.assigned_environment()
+    }
+
     /// Return the identity of the module that owns the root.
     #[must_use]
     pub fn module_id(&self) -> &'a ModuleId {
@@ -204,6 +225,13 @@ pub struct ModuleRoute<'a> {
 }
 
 impl<'a> ModuleRoute<'a> {
+    /// Operator notice or denial for this exact installed release.
+    #[must_use]
+    #[implements("FR-203-AC-2", "FR-203-AC-5")]
+    pub fn withdrawal(&self) -> Option<crate::Withdrawal> {
+        self.authority().withdrawal()
+    }
+
     /// Return the command that declares the route.
     #[must_use]
     pub fn command(&self) -> ModuleCommand<'a> {

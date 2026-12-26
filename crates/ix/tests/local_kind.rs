@@ -5,7 +5,8 @@
 //!
 //! The run creates two clusters with unique names and deletes them when it ends.
 //! It never reads the operator's kubeconfig or configuration. Another run lets the
-//! throwaway command create and delete its own clusters.
+//! throwaway command create and delete its own clusters. The two runs take turns, so
+//! that a host never carries the clusters of both.
 
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
@@ -17,9 +18,10 @@ mod package;
 mod stack;
 
 use std::error::Error;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -115,6 +117,33 @@ fn text(output: &Output) -> String {
     )
 }
 
+/// The turn of one test on the host, until the file is closed.
+///
+/// A file lock also excludes a test that runs in another process. Take it before
+/// the clusters, so that it is dropped after them.
+fn host_turn() -> Test<File> {
+    let file = File::create(Path::new(env!("CARGO_TARGET_TMPDIR")).join("local-kind.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Whether a deletion succeeded within a few attempts.
+///
+/// Docker on a busy host can fail to stop a node that it stops a moment later.
+fn deleted(mut delete: impl FnMut() -> io::Result<ExitStatus>) -> bool {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 1..=ATTEMPTS {
+        match delete() {
+            Ok(status) if status.success() => return true,
+            outcome => eprintln!("deletion attempt {attempt} of {ATTEMPTS}: {outcome:?}"),
+        }
+        if attempt < ATTEMPTS {
+            thread::sleep(Duration::from_secs(15));
+        }
+    }
+    false
+}
+
 /// Two disposable clusters and the isolated state of one operator.
 struct Lab {
     root: TempDir,
@@ -200,6 +229,24 @@ impl Lab {
             Ok(report)
         } else {
             Err(format!("incomplete report: {report:?}").into())
+        }
+    }
+
+    /// The first report of a ready cluster.
+    ///
+    /// On a busy host a control plane pod can restart, and until it is ready again
+    /// `degraded` is the correct state.
+    fn ready_report(&self) -> Test<LocalReport> {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let report = self.report()?;
+            if report.cluster.state == ClusterState::Ready {
+                return Ok(report);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("the cluster did not become ready: {report:?}").into());
+            }
+            thread::sleep(Duration::from_secs(2));
         }
     }
 
@@ -325,11 +372,12 @@ impl Lab {
 impl Drop for Lab {
     fn drop(&mut self) {
         for name in [&self.target, &self.sentinel] {
-            let deleted = Command::new("kind")
-                .args(["delete", "cluster", "--name", name, "--kubeconfig"])
-                .arg(self.kubeconfig())
-                .status();
-            if !deleted.is_ok_and(|status| status.success()) {
+            if !deleted(|| {
+                Command::new("kind")
+                    .args(["delete", "cluster", "--name", name, "--kubeconfig"])
+                    .arg(self.kubeconfig())
+                    .status()
+            }) {
                 eprintln!("delete the test cluster by hand: {name}");
             }
         }
@@ -356,6 +404,7 @@ impl Drop for Lab {
     "FR-210-AC-6"
 )]
 fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
+    let _turn = host_turn()?;
     let lab = Lab::create()?;
     let sentinel_before = lab.kubectl(&lab.sentinel, &["get", "namespaces", "-o", "name"])?;
     let up = ["local", "up", "--from-source", "store", "api"];
@@ -386,8 +435,7 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         "{status}"
     );
 
-    let report = lab.report()?;
-    assert_eq!(report.cluster.state, ClusterState::Ready, "{report:?}");
+    let report = lab.ready_report()?;
     let Observed::Read { value: apps } = &report.apps else {
         return Err(format!("the apps were not read: {report:?}").into());
     };
@@ -539,6 +587,10 @@ impl Operator {
             // An everyday cluster keeps its data here.
             .env("IX_VAULT_KEYS_DIR", self.path("everyday"))
             .env("NO_COLOR", "1")
+            // A busy host pulls and starts the infrastructure images slowly.
+            .env("IX_CERT_MANAGER_TIMEOUT_SECONDS", "600")
+            .env("IX_INGRESS_NGINX_TIMEOUT_SECONDS", "600")
+            .env("IX_CERT_WAIT_TIMEOUT_SECONDS", "600")
             .env_remove("KUBECONFIG")
             .env_remove("IX_KIND_CLUSTER_NAME")
             .env_remove("IX_CONFIG_ROOT");
@@ -580,8 +632,7 @@ impl Operator {
 impl Drop for Operator {
     fn drop(&mut self) {
         // Only a failed test leaves a record behind.
-        let cleaned = self.ix(&["local", "ephemeral", "cleanup"]).status();
-        if !cleaned.is_ok_and(|status| status.success()) {
+        if !deleted(|| self.ix(&["local", "ephemeral", "cleanup"]).status()) {
             eprintln!("delete the throwaway test clusters by hand");
         }
     }
@@ -597,6 +648,7 @@ impl Drop for Operator {
     "FR-184-AC-4"
 )]
 fn a_throwaway_environment_deploys_runs_and_leaves_nothing() -> Test {
+    let _turn = host_turn()?;
     let operator = Operator::create()?;
     // The node writes files that this user cannot delete.
     let output = operator
@@ -629,16 +681,20 @@ fn a_throwaway_environment_deploys_runs_and_leaves_nothing() -> Test {
     let mut child = operator
         .ephemeral(r#"echo "$IX_KIND_CLUSTER_NAME" > name.part; mv name.part name; sleep 3000"#)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(600);
-    while !operator.path("work/name").exists() {
+    // Each stage has its own limit. This one bounds the start as a whole.
+    let deadline = Instant::now() + Duration::from_secs(3600);
+    while !operator.path("work/name").exists() && Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
             return Err(format!("the run ended early: {status}").into());
         }
-        assert!(Instant::now() < deadline, "the command did not start");
         thread::sleep(Duration::from_millis(200));
     }
+    // A late run is interrupted too, because cleanup leaves the cluster of a live run.
+    let started = operator.path("work/name").exists();
     run(Command::new("/bin/kill").args(["-INT", &child.id().to_string()]))?;
-    assert_eq!(child.wait()?.code(), Some(130));
+    let ended = child.wait()?;
+    assert!(started, "the command did not start: {ended}");
+    assert_eq!(ended.code(), Some(130));
     let name = fs::read_to_string(operator.path("work/name"))?;
     operator.assert_gone(name.trim())?;
     assert!(fs::read_to_string(operator.path("work/logs/pods.txt"))?.contains("kube-system"));

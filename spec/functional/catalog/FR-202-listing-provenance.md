@@ -18,8 +18,6 @@ its source, whether it is first party, and the review recorded for the release.
 
 ## Behavior
 
-Planned in AGE-2380.
-
 ### First party
 
 The source decides, because an operator can register a source under any
@@ -52,8 +50,10 @@ A new publisher therefore needs a catalog change and no new `ix` release. Every
 other source keeps the single publisher of FR-072, and its index cannot carry
 either addition.
 
-An entry carries the reviewer and date of the accepted change. The host shows
-an entry without them as not reviewed.
+The entry's publisher, name and version identify the release through search,
+resolution, artifact selection and lock replay. The host records the selected
+reviewer and date in the receipt, so a later index change cannot rewrite an
+installed copy's review. An entry without a review appears as not reviewed.
 
 ## Acceptance Criteria
 

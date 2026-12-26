@@ -4,6 +4,7 @@
 //! The distribution-supplied official catalog registration (FR-186).
 
 use ix_trace_rs::implements;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     ArtifactIdentity, CatalogError, CatalogSource, CatalogSourceId, HttpsEndpoint, PublisherId,
@@ -21,7 +22,8 @@ pub const OFFICIAL_INDEX_URL: &str =
     "https://raw.githubusercontent.com/agent-ix/agent-plugins/HEAD/ix-index.json";
 
 /// Who vouches for a module (FR-202).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ModuleOrigin {
     /// An Agent IX module from a source that the distribution supplies.
     FirstParty,
@@ -31,22 +33,71 @@ pub enum ModuleOrigin {
     Community,
 }
 
+impl ModuleOrigin {
+    /// Operator-facing attribution, shared by search, approval and receipts.
+    #[must_use]
+    #[implements("FR-202-AC-1")]
+    pub fn attribution(self, review: Option<&crate::ReviewRecord>) -> String {
+        let party = match self {
+            Self::FirstParty => "first-party",
+            Self::Community => "community",
+            Self::Linked => "linked",
+        };
+        match review {
+            Some(record) => format!(
+                "{party}, reviewed by {} on {}",
+                record.reviewer, record.date
+            ),
+            None => format!("{party}, not reviewed"),
+        }
+    }
+
+    #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4", "FR-202-AC-5")]
+    pub(crate) fn classify(source: &CatalogSourceId, publisher: &str) -> Self {
+        match source.as_str() {
+            LINK_SOURCE_ID => Self::Linked,
+            OFFICIAL_SOURCE_ID if publisher == OFFICIAL_PUBLISHER => Self::FirstParty,
+            _ => Self::Community,
+        }
+    }
+}
+
 impl ArtifactIdentity {
     /// Returns who vouches for this artifact. The source decides, not the publisher alone.
     #[must_use]
     #[implements("FR-201-AC-2")]
     pub fn origin(&self) -> ModuleOrigin {
-        match self.source.as_str() {
-            LINK_SOURCE_ID => ModuleOrigin::Linked,
-            OFFICIAL_SOURCE_ID if self.module.publisher() == OFFICIAL_PUBLISHER => {
+        ModuleOrigin::classify(&self.source, self.module.publisher())
+    }
+}
+
+impl CatalogSource {
+    /// Classify a listed publisher using the distribution's exact private endpoint set.
+    /// The public distribution supplies an empty set.
+    #[must_use]
+    #[implements("FR-202-AC-3", "FR-202-AC-4", "FR-202-AC-5")]
+    pub fn module_origin(
+        &self,
+        publisher: &str,
+        private_endpoints: &[HttpsEndpoint],
+    ) -> ModuleOrigin {
+        if publisher != OFFICIAL_PUBLISHER || self.publisher().as_str() != OFFICIAL_PUBLISHER {
+            return ModuleOrigin::Community;
+        }
+        match self.location() {
+            SourceLocation::Official { endpoint }
+                if self.id().as_str() == OFFICIAL_SOURCE_ID
+                    && endpoint.as_str() == OFFICIAL_INDEX_URL =>
+            {
+                ModuleOrigin::FirstParty
+            }
+            SourceLocation::Private { endpoint, .. } if private_endpoints.contains(endpoint) => {
                 ModuleOrigin::FirstParty
             }
             _ => ModuleOrigin::Community,
         }
     }
-}
 
-impl CatalogSource {
     /// Returns the registration the IX distribution supplies to discovery.
     ///
     /// # Errors

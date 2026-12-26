@@ -85,10 +85,7 @@ pub(crate) enum HostError {
     #[error("`ix update --registry` requires an npm distribution of Rust IX.")]
     UnsupportedRegistry,
     #[error("`ix {route}` is unavailable.")]
-    OptionalUnavailable {
-        route: &'static str,
-        activation: &'static str,
-    },
+    OptionalUnavailable { route: String, activation: String },
     #[error("`ix {0}` requires a built-in command provider in this Rust installation.")]
     BuiltinUnavailable(String),
     #[error("Could not encode the IX result.")]

@@ -17,7 +17,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     ApiConnection, ApiReadiness, CommandRequest, CommandResult, Error, ErrorCode, Executor, Holder,
-    Program,
+    HostPorts, Program,
 };
 
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
@@ -199,6 +199,18 @@ impl DeploymentContext {
     pub const fn identity(&self) -> &ClusterIdentity {
         &self.identity
     }
+
+    /// Host ports on which the instance publishes HTTP and HTTPS.
+    #[must_use]
+    #[implements("FR-162-AC-9")]
+    pub fn published_ports(&self) -> HostPorts {
+        let published = |port| {
+            self.instance
+                .members()
+                .find_map(|member| member.published.get(&port).copied())
+        };
+        HostPorts::published(published(80), published(443))
+    }
 }
 
 /// Cluster exclusion that one deployment guard keeps.
@@ -256,6 +268,8 @@ pub(crate) struct Member {
     pub(crate) id: String,
     pub(crate) running: bool,
     pub(crate) mounts: BTreeMap<String, String>,
+    /// Host port of each published container port.
+    pub(crate) published: BTreeMap<u16, u16>,
 }
 
 #[derive(Debug)]
@@ -762,6 +776,7 @@ impl<E: Executor> Cluster<'_, E> {
                 id: container.id,
                 running: container.state.running,
                 mounts,
+                published: container.host_config.published(),
             };
             if members.insert(name.to_owned(), member).is_some() {
                 return Err(changed());
@@ -1264,6 +1279,36 @@ struct Container {
     state: ContainerState,
     #[serde(default)]
     mounts: Vec<ContainerMount>,
+    #[serde(default)]
+    host_config: HostConfig,
+}
+
+/// The port settings of a container, which a stop keeps.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct HostConfig {
+    #[serde(default)]
+    port_bindings: Option<BTreeMap<String, Option<Vec<PortBinding>>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PortBinding {
+    host_port: String,
+}
+
+impl HostConfig {
+    fn published(&self) -> BTreeMap<u16, u16> {
+        self.port_bindings
+            .iter()
+            .flatten()
+            .filter_map(|(port, bindings)| {
+                let port = port.strip_suffix("/tcp")?.parse().ok()?;
+                let host = bindings.as_ref()?.first()?.host_port.parse().ok()?;
+                Some((port, host))
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]

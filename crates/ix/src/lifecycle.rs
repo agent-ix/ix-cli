@@ -186,7 +186,7 @@ fn change(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
-    let sources = if matches!(path, ["install"]) {
+    let sources = if matches!(path, ["install" | "link"]) {
         configured_sources(roots.user())?
     } else {
         Vec::new()
@@ -194,7 +194,14 @@ fn change(
     let cache = catalog_cache(roots);
     let credentials = CatalogCredentials::new(roots);
     let packages = fetcher().with_credentials(&credentials);
-    let artifacts = CatalogArtifacts::new(&sources, &cache, &packages, ArtifactLimits::default());
+    let access = artifact_access(path == ["install"] && args.get_flag("offline"));
+    let artifacts = CatalogArtifacts::new(
+        &sources,
+        &cache,
+        &packages,
+        ArtifactLimits::default(),
+        access,
+    );
     let reservations = crate::routes::reserved_roots();
     let admission = crate::installed::admission()?;
     let installer = Installer::new(
@@ -206,6 +213,7 @@ fn change(
         ArtifactLimits::default(),
     )?;
     let activate = || !args.get_flag("inactive");
+    let mut install_report = None;
     let result = match path {
         ["modules", "grant"] => {
             return crate::authority::grant(&installer, &authority, args, output);
@@ -216,11 +224,6 @@ fn change(
             installer.rollback(&plan, &approval, &Uninterrupted)?
         }
         ["install"] => {
-            let access = if args.get_flag("offline") {
-                ArtifactAccess::Offline
-            } else {
-                ArtifactAccess::Online
-            };
             let lock = if let Some(path) = args.get_one::<PathBuf>("lock") {
                 ResolutionLock::read_file(path, scope)?
             } else {
@@ -239,6 +242,9 @@ fn change(
                 )?
             };
             let plan = installer.plan(lock, activate(), None)?;
+            if args.get_flag("json") {
+                install_report = Some(install_provenance(&plan));
+            }
             let approval =
                 confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
             installer.install(&plan, &approval, None, access, &Uninterrupted)?
@@ -266,7 +272,43 @@ fn change(
         }
         _ => return Err(HostError::UnknownCommand),
     };
+    if let Some(report) = install_report {
+        return write_json(
+            &serde_json::json!({
+                "plan": report,
+                "generation": result.generation,
+                "phase": result.phase,
+                "receipts": result.receipts
+            }),
+            output.stdout,
+        );
+    }
     publication(&result, args.get_flag("json"), output.stdout)
+}
+
+#[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
+fn install_provenance(plan: &InstallPlan) -> Vec<serde_json::Value> {
+    plan.requests()
+        .map(|request| {
+            let identity = request.identity;
+            serde_json::json!({
+                "module": identity.module,
+                "version": identity.version,
+                "publisher": identity.module.publisher(),
+                "source": identity.source,
+                "party": identity.origin(),
+                "review": plan.review(&identity.module),
+            })
+        })
+        .collect()
+}
+
+const fn artifact_access(offline: bool) -> ArtifactAccess {
+    if offline {
+        ArtifactAccess::Offline
+    } else {
+        ArtifactAccess::Online
+    }
 }
 
 fn receipt_ids(args: &ArgMatches) -> Result<Vec<ReceiptId>, HostError> {
@@ -333,6 +375,7 @@ fn module_request(value: &str) -> Option<ModuleRequest> {
 
 /// Present an install and record trust for the artifacts it newly covers.
 #[implements("FR-115-AC-2", "FR-133-AC-1")]
+#[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
 pub(crate) fn confirm_install(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &InstallPlan,
@@ -366,14 +409,26 @@ pub(crate) fn confirm_install(
                 ArtifactOrigin::Catalog => format!("catalog {}", request.identity.source),
                 ArtifactOrigin::Link { directory } => directory.display().to_string(),
             };
+            let party = plan.party(request.identity);
+            let attribution = party.attribution(plan.review(&request.identity.module));
+            if party == ix_marketplace::ModuleOrigin::Community
+                && request.identity.module.publisher() == ix_marketplace::OFFICIAL_PUBLISHER
+            {
+                let _ = write!(
+                    report,
+                    " {} is not an Agent IX source.",
+                    request.identity.source
+                );
+            }
             let _ = write!(
                 report,
-                " {} {} from {origin} ({}, {}) is {trust}.",
+                " {} {} from {origin} ({}, {}, {attribution}) is {trust}.",
                 request.identity.module,
                 request.identity.version,
                 request.identity.platform.as_str(),
                 request.identity.digest.as_str(),
             );
+            describe_grants(&mut report, plan, &request.identity.module);
         }
     }
     let search_path = std::env::var_os("PATH").unwrap_or_default();
@@ -384,7 +439,9 @@ pub(crate) fn confirm_install(
             found.display()
         );
     }
-    let approved = if preapproved.is_some_and(|release| release.covers(plan.lock())) {
+    let approved = if plan.assignments().is_empty()
+        && preapproved.is_some_and(|release| release.covers(plan.lock()))
+    {
         output
             .terminal
             .diagnostic(Record::warning("module_install_preapproved", &report))
@@ -403,6 +460,28 @@ pub(crate) fn confirm_install(
         store.trust(&untrusted)?;
     }
     Ok(approval)
+}
+
+#[implements("FR-200-AC-7", "FR-201-AC-3")]
+fn describe_grants(report: &mut String, plan: &InstallPlan, module: &ix_marketplace::ModuleId) {
+    for assignment in plan
+        .assignments()
+        .iter()
+        .filter(|item| &item.module == module)
+    {
+        let names: Vec<_> = assignment
+            .environment
+            .iter()
+            .map(ix_marketplace::VariablePattern::as_str)
+            .collect();
+        let _ = write!(
+            *report,
+            " {} at {} receives additional variables: {}.",
+            assignment.module,
+            assignment.root,
+            names.join(", ")
+        );
+    }
 }
 
 /// The release approved in advance for unattended machines.
@@ -534,6 +613,7 @@ fn publication(
     )
 }
 
+#[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
 fn listings(
     rows: &[ModuleListing],
     json: bool,
@@ -558,13 +638,14 @@ fn listings(
         );
         let _ = writeln!(
             report,
-            "{} {} {} {} {} {} {status}",
+            "{} {} {} {} {} {} {status} {}",
             row.artifact.module,
             row.artifact.version,
             row.artifact.source,
             row.artifact.platform.as_str(),
             row.artifact.digest.as_str(),
-            row.receipt
+            row.receipt,
+            row.party.attribution(row.review.as_ref())
         );
     }
     write_output(stdout, report.as_bytes())

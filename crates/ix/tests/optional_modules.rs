@@ -297,6 +297,156 @@ fn token(kind: &str, slug: &str) -> Declaration {
     Declaration::legacy(id, None).unwrap()
 }
 
+/// A second registration cannot withdraw an installed copy, even with identical bytes.
+fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
+    let directory = site.build.path().join("other-source");
+    fs::create_dir(&directory).unwrap();
+    *decision.get_mut("status").unwrap() = json!("blocked");
+    catalog
+        .as_object_mut()
+        .unwrap()
+        .insert("withdrawals".into(), json!([decision]));
+    let index = directory.join("ix-index.json");
+    fs::write(&index, catalog.to_string()).unwrap();
+    success(&site.run(&[
+        "marketplace",
+        "add",
+        "alternate",
+        "--kind",
+        "local",
+        "--location",
+        index.to_str().unwrap(),
+        "--publisher",
+        "agent-ix",
+    ]));
+    success(&site.run(&["marketplace", "refresh", "--source", "alternate"]));
+    let unchanged = site.run(&["probe", "exit", "7"]);
+    assert_eq!(unchanged.status.code(), Some(7), "{unchanged:?}");
+    assert!(unchanged.stderr.is_empty(), "{unchanged:?}");
+    success(&site.run(&["marketplace", "remove", "alternate"]));
+}
+
+#[test]
+#[trace(
+    "FR-203-AC-1",
+    "FR-203-AC-2",
+    "FR-203-AC-3",
+    "FR-203-AC-4",
+    "FR-203-AC-5",
+    "FR-203-AC-6",
+    "FR-203-AC-8"
+)]
+fn withdrawal_changes_command_admission_without_replacing_the_installed_binary() {
+    let site = Site::new();
+    let manifest = recorder("agent-ix/probe", &["probe"]);
+    let package =
+        package::publish(&site.catalog(), &example("module-fixture"), &manifest, &[]).unwrap();
+    site.register_catalog();
+    success(&answer(site.command(&["install", "agent-ix/probe"]), "y"));
+    let index = site.catalog().join("ix-index.json");
+    let catalog: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let refresh = |decisions| refresh_probe(&site, &catalog, decisions);
+    let decision = |status: &str, revision: u64| {
+        json!({
+            "module":"agent-ix/probe", "version":"1.0.0", "digests":[package.digest],
+            "status":status, "revision":revision, "reason":"Incorrect totals", "replacement":"1.1.0"
+        })
+    };
+    foreign_withdrawal(&site, catalog.clone(), decision("blocked", 1));
+    assert_eq!(
+        refresh(json!([decision("advisory", 1)])),
+        Vec::<Value>::new()
+    );
+    let advisory = site.run(&["probe", "exit", "7"]);
+    assert_eq!(advisory.status.code(), Some(7), "{advisory:?}");
+    assert_eq!(advisory.stdout, Vec::<u8>::new());
+    let notice = text(&advisory.stderr);
+    assert!(
+        notice.contains("Incorrect totals") && notice.contains("1.1.0"),
+        "{notice}"
+    );
+
+    let marker = site.path("work/started");
+    let run = || site.run(&["probe", "record", marker.to_str().unwrap()]);
+    let unsafe_fix = json!({
+        "module":"agent-ix/probe", "version":"1.1.0", "digests":[format!("sha256:{}", "a".repeat(64))],
+        "status":"blocked", "revision":1, "reason":"Incorrect totals"
+    });
+    assert_eq!(
+        refresh(json!([decision("blocked", 2), unsafe_fix])),
+        Vec::<Value>::new()
+    );
+    assert_eq!(refresh(json!([])), Vec::<Value>::new());
+    let cached = site.run(&["search", "probe", "--offline", "--json"]);
+    success(&cached);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cached.stdout).unwrap(),
+        json!([])
+    );
+    let blocked = run();
+    assert_eq!(
+        blocked.status.code(),
+        Some(i32::from(ix_cli_kit::Outcome::Refused.code())),
+        "{blocked:?}"
+    );
+    assert!(!marker.exists(), "the blocked program ran");
+    assert_eq!(blocked.stdout, Vec::<u8>::new());
+    let denial = text(&blocked.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        denial.contains("Incorrect totals") && denial.contains("No fixed version is available"),
+        "{denial}"
+    );
+    assert!(!denial.contains("1.1.0"), "{denial}");
+
+    assert_eq!(refresh(json!([decision("lifted", 3)])).len(), 1);
+    let restored = run();
+    success(&restored);
+    assert!(marker.is_file());
+    assert!(!text(&restored.stderr).contains("Incorrect totals"));
+
+    let receipts = site.receipts();
+    let (_, receipt) = receipts.first().unwrap();
+    success(&answer(
+        site.command(&["uninstall", &receipt.to_string()]),
+        "y",
+    ));
+    assert_eq!(site.receipts(), []);
+    success(&answer(site.command(&["install", "agent-ix/probe"]), "y"));
+    assert_eq!(
+        refresh(json!([decision("blocked", 4)])),
+        Vec::<Value>::new()
+    );
+    success(&site.run(&["marketplace", "remove", "fixture"]));
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(index).unwrap();
+    let offline = run();
+    assert_eq!(
+        offline.status.code(),
+        Some(i32::from(ix_cli_kit::Outcome::Refused.code())),
+        "{offline:?}"
+    );
+    assert!(
+        text(&offline.stderr).contains("Incorrect totals"),
+        "{offline:?}"
+    );
+    assert!(!marker.exists(), "a removed source cleared the block");
+}
+
+fn refresh_probe(site: &Site, catalog: &Value, decisions: Value) -> Vec<Value> {
+    let mut document = catalog.clone();
+    document
+        .as_object_mut()
+        .unwrap()
+        .insert("withdrawals".into(), decisions);
+    fs::write(site.catalog().join("ix-index.json"), document.to_string()).unwrap();
+    let output = site.run(&["search", "probe", "--refresh", "--json"]);
+    success(&output);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 fn example(name: &str) -> PathBuf {
     let example = Path::new(IX).with_file_name("examples").join(name);
     assert!(
@@ -359,11 +509,71 @@ fn the_base_distribution_offers_no_optional_command() {
 }
 
 #[test]
-#[trace("FR-170-AC-2")]
+#[trace("FR-202-AC-1", "FR-202-AC-3")]
+fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
+    let site = Site::new();
+    site.register_catalog_with(&[("agent-ix/probe", "probe"), (AUTH, "login")]);
+    let path = site.catalog().join("ix-index.json");
+    let mut index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for entry in index
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .unwrap()
+    {
+        entry.as_object_mut().unwrap().insert(
+            "review".into(),
+            json!({"reviewer":"Morgan","date":"2026-11-11"}),
+        );
+    }
+    fs::write(&path, index.to_string()).unwrap();
+    let output = site
+        .command(&["install", "agent-ix/probe", "--json"])
+        .env("IX_APPROVED_RELEASE", "agent-ix/probe@1.0.0")
+        .output()
+        .unwrap();
+    success(&output);
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result.pointer("/plan/0/publisher"),
+        Some(&json!("agent-ix"))
+    );
+    assert_eq!(result.pointer("/plan/0/source"), Some(&json!("fixture")));
+    assert_eq!(result.pointer("/plan/0/party"), Some(&json!("community")));
+    assert_eq!(
+        result.pointer("/plan/0/review/reviewer"),
+        Some(&json!("Morgan"))
+    );
+    let prompt = text(&output.stderr).split_whitespace().collect::<String>();
+    for word in [
+        "agent-ix/probe",
+        "fixture",
+        "community",
+        "Morgan",
+        "notanAgentIXsource",
+    ] {
+        assert!(prompt.contains(word), "{prompt}");
+    }
+    let denied = answer(site.command(&["install", AUTH]), "y");
+    assert!(!denied.status.success(), "{denied:?}");
+    let receipts = site.receipts();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts.first().unwrap().0, "agent-ix/probe");
+    let listed = site.run(&["modules", "--json"]);
+    success(&listed);
+    let rows: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rows.pointer("/0/publisher"), Some(&json!("agent-ix")));
+    assert_eq!(rows.pointer("/0/party"), Some(&json!("community")));
+    assert_eq!(rows.pointer("/0/review/reviewer"), Some(&json!("Morgan")));
+}
+
+#[test]
+#[trace("FR-170-AC-2", "FR-200-AC-1")]
 fn only_the_assigned_module_may_declare_an_optional_root() {
     let site = Site::new();
     for (name, id, root, path) in [
         ("other", "agent-ix/other", "login", "[]"),
+        ("wrong-board", "agent-ix/wrong-board", "board", "[]"),
+        ("wrong-relay", "agent-ix/wrong-relay", "relay", "[]"),
         ("foreign", "agent-ix/flow", "whoami", "[]"),
         ("nested", "agent-ix/auth", "login", "[\"device\"]"),
     ] {
@@ -400,7 +610,13 @@ fn only_the_assigned_module_may_declare_an_optional_root() {
         published.unwrap();
     }
     site.register_catalog();
-    for id in ["agent-ix/other", FLOW, AUTH] {
+    for id in [
+        "agent-ix/other",
+        FLOW,
+        AUTH,
+        "agent-ix/wrong-board",
+        "agent-ix/wrong-relay",
+    ] {
         let output = answer(site.command(&["install", id]), "y");
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(
@@ -620,6 +836,116 @@ fn only_login_routes_receive_the_login_settings() {
     }
 }
 
+fn link_recorder(site: &Site, id: &str, root: &str) {
+    let directory = site.build.path().join(id.replace('/', "-"));
+    fs::create_dir_all(directory.join("bin")).unwrap();
+    fs::copy(example("module-fixture"), directory.join("bin/demo")).unwrap();
+    fs::write(directory.join("ix-module.toml"), recorder(id, &[root])).unwrap();
+    success(&answer(
+        site.command(&["link", directory.to_str().unwrap()]),
+        "y",
+    ));
+}
+
+const TEAM_TOOLS: [(&str, &str); 2] = [("agent-ix/board", "board"), ("agent-ix/relay", "relay")];
+
+#[test]
+#[trace("FR-200-AC-2", "FR-200-AC-3", "FR-200-AC-8", "FR-201-AC-2")]
+fn team_tools_require_an_assigned_source_and_forward_native_arguments() {
+    let site = Site::new();
+    site.register_catalog_with(&TEAM_TOOLS);
+    for (id, root) in TEAM_TOOLS {
+        unavailable(&site, root, id);
+        let help = site.run(&["--help"]);
+        success(&help);
+        assert!(
+            !text(&help.stdout)
+                .split_whitespace()
+                .any(|word| word == root)
+        );
+        let refused = answer(site.command(&["install", id]), "y");
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(
+            text(&refused.stderr).contains("manifest does not admit this artifact"),
+            "{refused:?}"
+        );
+        assert_eq!(site.receipts(), []);
+
+        let linked = Site::new();
+        link_recorder(&linked, id, root);
+        let record = linked.path("args");
+        let mut command = linked.command(&[root, "record", record.to_str().unwrap()]);
+        let bytes = b"\xffnative";
+        command.args([
+            OsString::from("--"),
+            OsString::new(),
+            OsString::from_vec(bytes.to_vec()),
+        ]);
+        success(&command.output().unwrap());
+        assert!(
+            fs::read(record)
+                .unwrap()
+                .starts_with(b"--\0\0\xffnative\0\n")
+        );
+        assert_eq!(linked.run(&[root, "exit", "7"]).status.code(), Some(7));
+    }
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn board_and_relay_forward_only_their_own_settings() {
+    let relay = [
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_SERVER",
+        "HERDR_SOCKET_PATH",
+        "IX_RELAY_URL",
+        "AGENT_MSG_ROLE",
+        "CODEX_HOME",
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "LINEAR_API_KEY",
+        "IX_BOARD_CACHE_PATH",
+        "SSH_AUTH_SOCK",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+    let board = [
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "HOSTNAME",
+        "IX_PROMETHEUS_URL",
+        "IX_BUILD_METRICS_URL",
+        "TEAM_RETRO_HOME",
+    ];
+    let withheld = ["IX_GHCR_TOKEN", "LINEAR_UNLISTED", "CARGO_REGISTRY_TOKEN"];
+    let set = [&relay[..], &board, &withheld].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/board", "other");
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    for (id, root) in TEAM_TOOLS {
+        link_recorder(&site, id, root);
+        let received = site.received(root, &set);
+        let mut expected = relay.to_vec();
+        if root == "board" {
+            expected.extend(board);
+        }
+        expected.sort_unstable();
+        let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();
+        assert_eq!(additional, expected, "{root}");
+    }
+}
+
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
@@ -656,18 +982,8 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
     let site = Site::new();
     let set = [&SHARED[..], &WITHHELD, &[QUIRE_ONLY]].concat();
     // The programs are the same in the operator's catalog and in the linked directory.
-    let link = |site: &Site, id: &str, root: &str| {
-        let directory = site.build.path().join(id.replace('/', "-"));
-        fs::create_dir_all(directory.join("bin")).unwrap();
-        fs::copy(example("module-fixture"), directory.join("bin/demo")).unwrap();
-        fs::write(directory.join("ix-module.toml"), recorder(id, &[root])).unwrap();
-        success(&answer(
-            site.command(&["link", directory.to_str().unwrap()]),
-            "y",
-        ));
-    };
     site.register_catalog_with(&[("agent-ix/quire", "quire"), ("agent-ix/quoin", "quoin")]);
-    link(&site, "agent-ix/other", "other");
+    link_recorder(&site, "agent-ix/other", "other");
     let common = site.received("other", &set);
     for name in &set {
         assert!(!common.contains(*name), "{name}");
@@ -678,7 +994,7 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         let id = format!("agent-ix/{root}");
         success(&answer(site.command(&["install", &id]), "y"));
         assert_eq!(site.received(root, &set), common, "{root}");
-        link(&site, &id, root);
+        link_recorder(&site, &id, root);
         let received = site.received(root, &set);
         let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();
         let mut expected = SHARED.to_vec();
@@ -691,7 +1007,7 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
 
     // Another publisher cannot reach the settings through the root or the name.
     let other = Site::new();
-    link(&other, "acme/quire", "quire");
+    link_recorder(&other, "acme/quire", "quire");
     let received = other.received("quire", &set);
     for name in &set {
         assert!(!received.contains(*name), "{name}");

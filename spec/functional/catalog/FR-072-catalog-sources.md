@@ -76,9 +76,9 @@ index can list and at least one digest. Only the official index can carry
 If an index breaks one of these rules, then the marketplace shall refuse it with
 `catalog_index_invalid`.
 
-Until the host shows who published and who reviewed a module, search and
-resolution shall leave out each entry of another publisher. The host reads
-withdrawals and assignments and does not act on them yet.
+Search and resolution use the publisher of each entry under
+[FR-202](./FR-202-listing-provenance.md). The host applies withdrawals under
+[FR-203](./FR-203-withdrawn-releases.md) and reads root assignments under FR-200.
 
 The declared publisher must equal the operator's registered publisher
 for that source, including when a cache entry is reopened. Discovery metadata
@@ -113,7 +113,7 @@ ineligible for search under the remaining configuration.
 | FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate, malformed, and operator-supplied official inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
 | FR-072-AC-5 | A private registration persists its credential reference. Lookup receives the exact private source binding, and a missing lookup refuses before sending a request. Listing, cached offline search and non-private sources make no credential lookup. | Test |
 | FR-072-AC-6 | Under umask `0002`, `ix marketplace add` on an absent root creates the root and registry directory with mode `0700`, and an age credential operation then succeeds in that root. The same command on an existing `0775` root succeeds and leaves its mode unchanged. | Test |
-| FR-072-AC-7 | An index with every optional member decodes, and encodes again to the same members. Each broken rule for these members is refused with `catalog_index_invalid`. `publishers` outside the official source and `assignments` outside a private source are refused. An entry of another publisher appears in no search and no resolution. | Test |
+| FR-072-AC-7 | An index with every optional member decodes, and encodes again to the same members. Each broken rule for these members is refused with `catalog_index_invalid`. `publishers` outside the official source and `assignments` outside a private source are refused. Search and resolution distinguish the same name and version from different publishers. | Test |
 
 ## Dependencies
 

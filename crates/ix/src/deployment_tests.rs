@@ -554,6 +554,29 @@ fn a_live_deployment_shows_its_phases_and_prints_only_rendered_addresses() -> Te
 }
 
 #[test]
+#[trace("FR-162-AC-9", "FR-065-AC-5")]
+fn a_cluster_on_other_ports_is_named_and_its_addresses_carry_them() -> Test {
+    let fixture = Fixture::new()?;
+    fixture.checkout("first", &[INGRESS])?;
+    let inspected = json!([{
+        "Id": "a".repeat(64), "Name": "/example-control-plane",
+        "Config": {"Labels": {"io.x-k8s.kind.cluster": "example"}},
+        "State": {"Running": true}, "Mounts": [],
+        "HostConfig": {"PortBindings": {
+            "80/tcp": [{"HostIp": "", "HostPort": "8080"}],
+            "443/tcp": [{"HostIp": "", "HostPort": "8443"}],
+        }},
+    }]);
+    locked(&fixture.host.replies).push(("-- example-control-plane", inspected.to_string()));
+    let (exit, stdout, stderr) = fixture.up(&["first"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    place(&stdout, "https://first.example.test:8443")?;
+    place(&stdout, "http://first.plain.test:8080")?;
+    place(&stdout, "Cluster: example")?;
+    Ok(())
+}
+
+#[test]
 #[trace("FR-162-AC-3", "FR-111-AC-1", "FR-111-AC-2", "FR-054-AC-3")]
 fn a_partial_deployment_fails_names_every_release_and_continues_on_retry() -> Test {
     let fixture = Fixture::new()?;
@@ -738,6 +761,18 @@ fn a_halt_removes_the_selected_releases_and_reports_absent_ones() -> Test {
 }
 
 #[test]
+#[trace("FR-065-AC-5")]
+fn a_halt_names_its_cluster() -> Test {
+    let fixture = Fixture::new()?;
+    fixture.checkout("first", &[CONFIG])?;
+    let (exit, stdout, stderr) = fixture.halt(&["first", "--namespace", "apps"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    let row = stdout.lines().find(|line| line.contains("Cluster"));
+    assert!(row.is_some_and(|row| row.contains("example")), "{stdout}");
+    Ok(())
+}
+
+#[test]
 #[trace("FR-210-AC-3")]
 fn a_failed_halt_prints_the_state_that_remains() -> Test {
     let mut fixture = Fixture::new()?;
@@ -768,7 +803,7 @@ fn a_failed_halt_prints_the_state_that_remains() -> Test {
 }
 
 #[test]
-#[trace("FR-161-AC-1", "FR-161-AC-2", "FR-161-AC-6")]
+#[trace("FR-161-AC-1", "FR-161-AC-2", "FR-161-AC-6", "FR-065-AC-5")]
 fn an_unconfirmed_or_ambiguous_halt_has_no_effect() -> Test {
     let fixture = Fixture::new()?;
     for (route, expected) in [
@@ -805,10 +840,13 @@ fn an_unconfirmed_or_ambiguous_halt_has_no_effect() -> Test {
             chart: "first".to_owned(),
         }],
     };
-    let (confirmed, stdout, stderr) = Streams::capture(|output| halt::confirm(&selection, output));
+    let (confirmed, stdout, stderr) =
+        Streams::capture(|output| halt::confirm(&selection, "fixture", output));
     assert!(!confirmed?);
+    place(&stdout, "Cluster  fixture")?;
     place(&stdout, "apps/first")?;
     place(&stdout, "1 release(s) will be uninstalled.")?;
+    assert!(halt::confirmation_question(1, "fixture").contains("cluster 'fixture'?"));
     place(&stderr, "No releases uninstalled.")?;
     Ok(())
 }

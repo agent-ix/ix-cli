@@ -26,6 +26,9 @@ const MAX_SNAPSHOT_BYTES: usize = MAX_INDEX_BYTES + 16 * 1024;
 /// Directory reserved for marketplace snapshots by the host.
 #[derive(Clone, Debug)]
 pub struct CatalogCache {
+    endpoints: Vec<crate::HttpsEndpoint>,
+    reserved: std::collections::BTreeSet<String>,
+    registry: PathBuf,
     path: PathBuf,
     /// Directory of the catalog that the distribution carries, if it carries one.
     bundle: Option<PathBuf>,
@@ -35,10 +38,137 @@ impl CatalogCache {
     /// Selects a cache directory without creating or reading it.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
         Self {
-            path: path.into(),
+            endpoints: Vec::new(),
+            reserved: std::collections::BTreeSet::new(),
+            registry: path.join("decisions"),
+            path,
             bundle: None,
         }
+    }
+
+    /// Binds the distribution's private indexes and the roots they cannot assign.
+    #[must_use]
+    pub fn with_assignment_policy(
+        mut self,
+        endpoints: Vec<crate::HttpsEndpoint>,
+        reserved: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.endpoints = endpoints;
+        self.reserved = reserved;
+        self
+    }
+
+    #[implements("FR-200-AC-5")]
+    pub(crate) fn validate_source(
+        &self,
+        source: &CatalogSource,
+        index: &CatalogIndex,
+    ) -> Result<(), CatalogError> {
+        let trusted = self.trusted(source);
+        index.check_source(source, trusted)?;
+        if index
+            .assignments()
+            .iter()
+            .any(|item| self.reserved.contains(item.root.as_str()))
+        {
+            return Err(crate::index::index_invalid(
+                "the source cannot assign this command root",
+            ));
+        }
+        Ok(())
+    }
+
+    #[implements("FR-202-AC-5", "FR-202-AC-1")]
+    pub(crate) fn origin(&self, source: &CatalogSource, publisher: &str) -> crate::ModuleOrigin {
+        source.module_origin(publisher, &self.endpoints)
+    }
+
+    pub(crate) fn trusted(&self, source: &CatalogSource) -> bool {
+        !self.reserved.is_empty()
+            && matches!(source.location(), SourceLocation::Private { .. })
+            && self.origin(source, crate::OFFICIAL_PUBLISHER) == crate::ModuleOrigin::FirstParty
+    }
+
+    /// Reads approved-source assignments without fetching or accepting stale registrations.
+    ///
+    /// # Errors
+    /// Rejects an unreadable private snapshot or conflicting assignments.
+    #[implements("FR-200-AC-4", "FR-200-AC-5")]
+    pub fn assignments(
+        &self,
+        sources: &[CatalogSource],
+    ) -> Result<Vec<(CatalogSourceId, crate::RootAssignment)>, CatalogError> {
+        let mut roots = std::collections::BTreeSet::new();
+        let mut result = Vec::new();
+        for source in sources {
+            if !self.trusted(source) {
+                continue;
+            }
+            if let Some(snapshot) = self.read(source)? {
+                for assignment in snapshot.index.assignments() {
+                    if !roots.insert(assignment.root.clone()) {
+                        return Err(crate::index::index_invalid(
+                            "multiple indexes assign the same root",
+                        ));
+                    }
+                    result.push((source.id().clone(), assignment.clone()));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Keeps withdrawal decisions with the source registry, outside the snapshot cache.
+    #[must_use]
+    pub fn with_registry(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.registry = directory.into();
+        self
+    }
+
+    #[implements("FR-203-AC-3", "FR-203-AC-7")]
+    pub(crate) fn observe(
+        &self,
+        source: &CatalogSource,
+        index: &mut CatalogIndex,
+    ) -> Result<(), CatalogError> {
+        self.merge_decisions(&SnapshotSource::bind(source), index, || Ok(()))
+    }
+
+    #[implements("FR-203-AC-3", "FR-203-AC-7", "FR-203-AC-8")]
+    fn merge_decisions(
+        &self,
+        source: &SnapshotSource,
+        index: &mut CatalogIndex,
+        publish: impl FnOnce() -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
+        let binding = source.registration()?;
+        let registry = crate::CatalogSources::new(&self.registry);
+        if !self.registry.try_exists().map_err(|e| write_failed(&e))?
+            && index.withdrawals().is_empty()
+        {
+            return publish();
+        }
+        create_private_dir(&self.registry)?;
+        let _guard = registry.lock()?;
+        if !matches!(source, SnapshotSource::Registered(item) if matches!(item.location(), SourceLocation::Official { .. }))
+            && self
+                .registry
+                .join("sources.json")
+                .try_exists()
+                .map_err(|e| write_failed(&e))?
+            && !registry
+                .list()?
+                .iter()
+                .any(|item| &SnapshotSource::bind(item) == source)
+        {
+            return Err(cache_invalid());
+        }
+        let decisions = crate::withdrawal::record(&self.registry, &binding, index)?;
+        publish()?;
+        index.apply_withdrawals(decisions);
+        Ok(())
     }
 
     /// Adds the directory that can hold a part of the official catalog with its packages.
@@ -72,8 +202,9 @@ impl CatalogCache {
             Err(_) => return Err(invalid()),
         };
         let bytes = read_bounded(file, MAX_INDEX_BYTES).map_err(|_| invalid())?;
-        let index = CatalogIndex::decode(&bytes)?;
-        index.permitted_by(source)?;
+        let mut index = CatalogIndex::decode(&bytes)?;
+        self.validate_source(source, &index)?;
+        self.observe(source, &mut index)?;
         Ok(Some((bundle.clone(), index)))
     }
 
@@ -86,7 +217,7 @@ impl CatalogCache {
             Err(error) => return Err(cache_invalid().with_context("io", error.kind().to_string())),
         };
         let bytes = read_bounded(file, MAX_SNAPSHOT_BYTES).map_err(|_| cache_invalid())?;
-        let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| cache_invalid())?;
+        let mut snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| cache_invalid())?;
         if snapshot.version != snapshot.source.version()
             || snapshot.index.publisher() != snapshot.source.publisher()
         {
@@ -95,18 +226,19 @@ impl CatalogCache {
         if snapshot.source != SnapshotSource::bind(source) {
             return Ok(None);
         }
-        snapshot
-            .index
-            .permitted_by(source)
+        self.validate_source(source, &snapshot.index)
             .map_err(|_| cache_invalid())?;
+        self.observe(source, &mut snapshot.index)?;
         Ok(Some(snapshot))
     }
 
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
-    pub(crate) fn publish(&self, snapshot: &Snapshot) -> Result<(), CatalogError> {
+    pub(crate) fn publish(&self, snapshot: &mut Snapshot) -> Result<(), CatalogError> {
         let bytes = encode(snapshot, MAX_SNAPSHOT_BYTES)?;
         create_private_dir(&self.path)?;
-        publish_bytes(&self.path, &self.path(snapshot.source.id()), &bytes)
+        self.merge_decisions(&snapshot.source, &mut snapshot.index, || {
+            publish_bytes(&self.path, &self.path(snapshot.source.id()), &bytes)
+        })
     }
 
     fn path(&self, source: &CatalogSourceId) -> PathBuf {
@@ -147,6 +279,9 @@ struct PrivateSnapshotSource {
 }
 
 impl SnapshotSource {
+    fn registration(&self) -> Result<[u8; 32], CatalogError> {
+        Ok(Sha256::digest(encode(self, MAX_SNAPSHOT_BYTES)?).into())
+    }
     #[implements("FR-083-AC-3")]
     fn bind(source: &CatalogSource) -> Self {
         let SourceLocation::Private {
@@ -187,6 +322,10 @@ impl SnapshotSource {
             Self::Private(source) => &source.publisher,
         }
     }
+}
+
+pub(crate) fn registration(source: &CatalogSource) -> Result<[u8; 32], CatalogError> {
+    SnapshotSource::bind(source).registration()
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -160,7 +160,7 @@ pub(crate) fn run(
     let context = cluster.identity_context()?;
     context.require_inline_auth()?;
     let client = kube::Client::new(&executor, &context);
-    let report = match request {
+    let mut report = match request {
         Operation::Account(request) => {
             accounts::run(request, &client, || protected_input(&executor))?
         }
@@ -183,6 +183,7 @@ pub(crate) fn run(
             settings::run(request, &client, || protected_input(&executor))?
         }
     };
+    report.field("Cluster", cluster.target().name());
     render(
         &format!("ix local auth {}", route.join(" ")),
         report,
@@ -251,6 +252,7 @@ fn render(
 /// has no seed.
 #[implements("FR-054-AC-5", "FR-055-AC-6", "FR-096-AC-1")]
 pub(crate) fn render_bootstrap(
+    cluster: &str,
     seed: Option<BootstrapReport>,
     dns: &[String],
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -260,6 +262,7 @@ pub(crate) fn render_bootstrap(
         || Report::new("The cluster and its default releases are ready."),
         BootstrapReport::into_report,
     );
+    report.field("Cluster", cluster);
     for rule in dns {
         report.field("dnsmasq", rule);
     }

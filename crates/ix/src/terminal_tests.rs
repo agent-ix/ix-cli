@@ -196,7 +196,7 @@ fn teardown_prompt_restores_terminal_on_external_signal() -> io::Result<()> {
 }
 
 #[test]
-#[trace("FR-053-AC-4", "FR-069-AC-1", "FR-069-AC-2")]
+#[trace("FR-053-AC-4", "FR-069-AC-1", "FR-069-AC-2", "FR-065-AC-5")]
 fn teardown_route_deletes_only_after_the_exact_name_or_bypass() -> io::Result<()> {
     const DELETE: &str = "Delete kind cluster 'fixture'";
     const NAME: &str = "Type the cluster name 'fixture'";
@@ -272,6 +272,9 @@ fn teardown_route_deletes_only_after_the_exact_name_or_bypass() -> io::Result<()
         let captured = String::from_utf8_lossy(&transcript);
         assert_eq!(captured.contains(DELETE), !replies.is_empty(), "{mode}");
         assert_eq!(captured.contains(NAME), replies.len() == 2, "{mode}");
+        if deletions == 1 {
+            assert!(captured.contains("Cluster fixture deleted."), "{mode}");
+        }
     }
     Ok(())
 }
