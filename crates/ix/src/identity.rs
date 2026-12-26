@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(exit, ExitCode::from(2));
         assert_eq!(stdout.len(), 0);
         let stderr = String::from_utf8_lossy(&stderr);
-        assert!(stderr.contains("identity_invalid"));
+        assert!(stderr.contains("An email address is required."), "{stderr}");
         assert!(!stderr.contains("invalid-synthetic-do-not-log"));
     }
 }
