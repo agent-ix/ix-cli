@@ -748,7 +748,8 @@ fn withdrawn(lab: &Lab) -> Test {
     let installed = other_activation(&inventory()?, &Value::Null)?;
     let (allowed, marker) = catalog.launch_probe(&lab.writer, "other")?;
     success(&allowed);
-    assert_eq!(fs::read(&marker)?, b"\n");
+    // The empty argument list ends at the newline. Environment names follow it.
+    assert!(fs::read(&marker)?.starts_with(b"\n"));
     fs::remove_file(&marker)?;
     let index = lab.directory.join("ix-index.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&index)?)?;
