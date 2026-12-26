@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use ix_cli_kit::streams::DiagnosticsFormat;
@@ -332,7 +333,7 @@ pub struct ProgressSession<'a, W: Write> {
     output: ProgressOutput<'a, W>,
     input_terminal: bool,
     format: DiagnosticsFormat,
-    final_errors: Option<&'a mut HashSet<String>>,
+    final_errors: Option<&'a Mutex<HashSet<String>>>,
 }
 
 impl<'a, W: Write> ProgressSession<'a, W> {
@@ -361,7 +362,7 @@ impl<'a, W: Write> ProgressSession<'a, W> {
         mut self,
         input_terminal: bool,
         format: DiagnosticsFormat,
-        final_errors: &'a mut HashSet<String>,
+        final_errors: &'a Mutex<HashSet<String>>,
     ) -> Self {
         self.input_terminal = input_terminal;
         self.format = format;
@@ -450,7 +451,10 @@ impl<'a, W: Write> ProgressSession<'a, W> {
             _ => None,
         };
         if let (Some(reported), Some(key)) = (&self.final_errors, &key)
-            && reported.contains(key)
+            && reported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(key)
         {
             snapshot.completion = None;
         }
@@ -465,7 +469,10 @@ impl<'a, W: Write> ProgressSession<'a, W> {
             }
         }?;
         if let (Some(reported), Some(key)) = (self.final_errors, key) {
-            reported.insert(key);
+            reported
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key);
         }
         Ok(())
     }

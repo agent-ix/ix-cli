@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
+//! Verify shared terminal delivery against a disposable diagnostic writer.
+
 use std::io::{self, Write};
 
 use ix_cli_kit::streams::DiagnosticsFormat;
@@ -33,7 +35,11 @@ fn a_shared_diagnostic_can_be_retried_and_is_delivered_once() -> io::Result<()> 
         fail_next: true,
         ..Output::default()
     };
-    let renderer = Renderer::new(Capabilities::new(80, false, false, false), Theme::Auto, None);
+    let renderer = Renderer::new(
+        Capabilities::new(80, false, false, false),
+        Theme::Auto,
+        None,
+    );
     let mut session = TerminalSession::new(&mut output, renderer, DiagnosticsFormat::Json, false);
     let failure = Record::error("fixture", "The nested operation failed.");
     session.share(|outer, nested| {

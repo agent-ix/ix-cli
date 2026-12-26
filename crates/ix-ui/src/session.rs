@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ix_cli_kit::streams::{ColorDecision, Diagnostics, DiagnosticsFormat};
 use ix_trace_rs::implements;
@@ -21,7 +22,7 @@ pub struct TerminalSession<'a, W: Write> {
     renderer: Renderer,
     format: DiagnosticsFormat,
     input_terminal: bool,
-    final_errors: HashSet<String>,
+    final_errors: Arc<Mutex<HashSet<String>>>,
 }
 
 /// The diagnostic writer of one invocation, lent to two presentations.
@@ -70,7 +71,7 @@ impl<'a, W: Write> TerminalSession<'a, W> {
             renderer,
             format,
             input_terminal,
-            final_errors: HashSet::new(),
+            final_errors: Arc::default(),
         }
     }
 
@@ -122,15 +123,20 @@ impl<'a, W: Write> TerminalSession<'a, W> {
     #[implements("FR-048-AC-12")]
     pub fn final_diagnostic(&mut self, record: Record<'_>) -> io::Result<()> {
         let key = final_error_key(record);
-        if key
-            .as_ref()
-            .is_some_and(|key| self.final_errors.contains(key))
-        {
+        if key.as_ref().is_some_and(|key| {
+            self.final_errors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(key)
+        }) {
             return Ok(());
         }
         self.diagnostic(record)?;
         if let Some(key) = key {
-            self.final_errors.insert(key);
+            self.final_errors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key);
         }
         Ok(())
     }
@@ -154,19 +160,16 @@ impl<'a, W: Write> TerminalSession<'a, W> {
             renderer: self.renderer,
             format: self.format,
             input_terminal: self.input_terminal,
-            final_errors: self.final_errors.clone(),
+            final_errors: Arc::clone(&self.final_errors),
         };
         let mut nested = TerminalSession {
             writer: &mut nested,
             renderer: self.renderer,
             format: self.format,
             input_terminal: self.input_terminal,
-            final_errors: self.final_errors.clone(),
+            final_errors: Arc::clone(&self.final_errors),
         };
-        let value = work(&mut outer, &mut nested);
-        self.final_errors.extend(outer.final_errors);
-        self.final_errors.extend(nested.final_errors);
-        value
+        work(&mut outer, &mut nested)
     }
 
     /// Borrow the diagnostic writer for one progress presentation.
@@ -176,7 +179,7 @@ impl<'a, W: Write> TerminalSession<'a, W> {
         ProgressSession::new(self.renderer, self.writer).with_session_policy(
             self.input_terminal,
             self.format,
-            &mut self.final_errors,
+            &self.final_errors,
         )
     }
 
