@@ -274,6 +274,14 @@ impl Catalog {
 }
 
 impl ArtifactProvider for Catalog {
+    fn review(&self, request: ArtifactRequest<'_>) -> Option<ix_marketplace::ReviewRecord> {
+        LocalArtifacts::new(std::slice::from_ref(&self.source)).review(request)
+    }
+
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
+        LocalArtifacts::new(std::slice::from_ref(&self.source)).registration(request)
+    }
+
     fn release(
         &self,
         request: ArtifactRequest<'_>,

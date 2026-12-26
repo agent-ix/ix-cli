@@ -60,7 +60,8 @@ pub(crate) fn configured_sources(root: &Path) -> Result<Vec<CatalogSource>, Cata
 /// A distribution carries its catalog in the directory `ix-catalog` beside the `ix` executable.
 #[implements("FR-186-AC-6", "FR-187-AC-1")]
 pub(crate) fn catalog_cache(roots: &ConfigRoots) -> CatalogCache {
-    let cache = CatalogCache::new(roots.cache().join("marketplace"));
+    let cache = CatalogCache::new(roots.cache().join("marketplace"))
+        .with_registry(roots.user().join("marketplace"));
     let executable = std::env::current_exe().and_then(|path| path.canonicalize());
     match executable.ok().as_deref().and_then(Path::parent) {
         Some(directory) => cache.with_bundle(directory.join("ix-catalog")),

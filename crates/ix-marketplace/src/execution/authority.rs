@@ -19,6 +19,12 @@ use crate::ModuleOrigin;
 /// An implementation is bound to the exact receipt, activation and contribution
 /// that were registered. It revalidates that binding on every call.
 pub trait RouteAuthority {
+    /// Decision for this installed artifact before a command starts.
+    #[must_use]
+    fn withdrawal(&self) -> Option<crate::Withdrawal> {
+        None
+    }
+
     /// Who vouches for the registered module.
     fn origin(&self) -> ModuleOrigin;
 

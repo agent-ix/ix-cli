@@ -456,6 +456,7 @@ pub(crate) const fn kind_name(kind: ContributionKind) -> &'static str {
     }
 }
 
+#[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
 fn render_rows(
     stdout: &mut impl Write,
     renderer: Renderer,
@@ -477,6 +478,7 @@ fn render_rows(
                 format!("{}/{}", row.publisher, row.name),
                 row.version.to_string(),
                 kinds.join(", "),
+                row.party.attribution(row.review.as_ref()),
                 format!("{}, {}s", row.origin.as_str(), row.age_seconds),
             ]
         })
@@ -484,7 +486,14 @@ fn render_rows(
     table(
         stdout,
         renderer,
-        ["Source", "Module", "Version", "Contributions", "Metadata"],
+        [
+            "Source",
+            "Module",
+            "Version",
+            "Contributions",
+            "Review",
+            "Metadata",
+        ],
         &rows,
     )
 }

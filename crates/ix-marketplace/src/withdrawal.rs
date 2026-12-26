@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Durable catalog decisions. A source key binds the registration, not the mutable source ID.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ix_trace_rs::implements;
+use semver::Version;
+
+use crate::index::{encode, index_invalid};
+use crate::storage::{open_regular, publish_bytes, read_bounded};
+use crate::{
+    ArtifactIdentity, CatalogError, CatalogErrorCode, CatalogIndex, ModuleId, Withdrawal,
+    WithdrawalStatus,
+};
+
+const MAX_DECISIONS: usize = 32 * 1024 * 1024;
+
+fn path(directory: &Path, registration: &[u8; 32]) -> PathBuf {
+    directory.join(format!("withdrawals-{}.json", hex::encode(registration)))
+}
+
+fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, CatalogError> {
+    let invalid = || {
+        CatalogError::new(
+            CatalogErrorCode::CacheInvalid,
+            "cannot read withdrawal decisions",
+        )
+    };
+    let file = match open_regular(&path(directory, registration)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(invalid()),
+    };
+    let bytes = read_bounded(file, MAX_DECISIONS).map_err(|_| invalid())?;
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+/// Call under the source registration lock. Nothing is written until the entire batch agrees.
+#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
+pub(crate) fn record(
+    directory: &Path,
+    registration: &[u8; 32],
+    index: &CatalogIndex,
+) -> Result<Vec<Withdrawal>, CatalogError> {
+    let prior = read(directory, registration)?;
+    let next = merge(prior.clone(), index.declarations().withdrawals)?;
+    if next != prior {
+        let bytes = encode(&next, MAX_DECISIONS)?;
+        publish_bytes(directory, &path(directory, registration), &bytes)?;
+    }
+    Ok(next)
+}
+
+#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
+fn merge(
+    previous: Vec<Withdrawal>,
+    incoming: Vec<Withdrawal>,
+) -> Result<Vec<Withdrawal>, CatalogError> {
+    let mut decisions: BTreeMap<_, Withdrawal> = BTreeMap::new();
+    for record in previous.into_iter().chain(incoming) {
+        let key = (record.module.clone(), record.version.clone());
+        if let Some(old) = decisions.get(&key) {
+            if record.revision == old.revision && &record != old {
+                return Err(index_invalid("conflicting withdrawal at the same revision"));
+            }
+            if record.revision <= old.revision {
+                continue;
+            }
+        }
+        decisions.insert(key, record);
+    }
+    Ok(decisions.into_values().collect())
+}
+
+#[implements("FR-203-AC-1", "FR-203-AC-4")]
+pub(crate) fn withdrawn(index: &CatalogIndex, module: &ModuleId, version: &Version) -> bool {
+    index.withdrawals().iter().any(|entry| {
+        &entry.module == module
+            && &entry.version == version
+            && entry.status != WithdrawalStatus::Lifted
+    })
+}
+
+#[implements("FR-203-AC-2", "FR-203-AC-5", "FR-203-AC-6", "FR-203-AC-8")]
+pub(crate) fn decision(
+    root: &Path,
+    registration: Option<&[u8; 32]>,
+    artifact: &ArtifactIdentity,
+) -> Result<Option<Withdrawal>, CatalogError> {
+    let Some(registration) = registration else {
+        return Ok(None);
+    };
+    let records = read(&root.join("marketplace"), registration)?;
+    let Some(mut record) = records
+        .iter()
+        .find(|item| {
+            item.module == artifact.module
+                && item.version == artifact.version
+                && item.status != WithdrawalStatus::Lifted
+                && item.digests.contains(&artifact.digest)
+        })
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    if let Some(replacement) = &record.replacement
+        && records.iter().any(|other| {
+            other.module == record.module
+                && &other.version == replacement
+                && other.status != WithdrawalStatus::Lifted
+        })
+    {
+        record.replacement = None;
+    }
+    Ok(Some(record))
+}
+
+impl std::fmt::Display for Withdrawal {
+    #[implements("FR-203-AC-2", "FR-203-AC-5")]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} withdrawn: {}. ",
+            self.module, self.version, self.reason
+        )?;
+        match &self.replacement {
+            Some(version) => write!(f, "Replacement: {version}."),
+            None => f.write_str("No fixed version is available."),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use ix_trace_rs::trace;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::{decision, record};
+    use crate::{ArtifactIdentity, CatalogIndex};
+
+    #[test]
+    #[trace(
+        "FR-203-AC-2",
+        "FR-203-AC-4",
+        "FR-203-AC-5",
+        "FR-203-AC-6",
+        "FR-203-AC-7"
+    )]
+    fn withdrawal_scopes_decisions_and_refuses_partial_revision_updates() {
+        let root = tempdir().unwrap();
+        let directory = root.path().join("marketplace");
+        std::fs::create_dir(&directory).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let identity: ArtifactIdentity = serde_json::from_value(json!({
+            "source":"fixture", "module":"fixture/tool", "version":"1.0.0",
+            "platform":"linux/x86_64", "digest":digest
+        }))
+        .unwrap();
+        let item = |version: &str, status: &str, revision: u64| {
+            json!({
+                "module":"fixture/tool", "version":version, "digests":[digest],
+                "status":status, "revision":revision, "reason":"broken output"
+            })
+        };
+        let update = |withdrawals: serde_json::Value| {
+            let index = CatalogIndex::decode(json!({
+                "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":withdrawals
+            }).to_string().as_bytes()).unwrap();
+            record(&directory, &[1; 32], &index)
+        };
+        let active = || decision(root.path(), Some(&[1; 32]), &identity).unwrap();
+        let mut original = item("1.0.0", "blocked", 1);
+        original["replacement"] = json!("1.1.0");
+        update(json!([original])).unwrap();
+        assert!(active().unwrap().to_string().contains("1.1.0"));
+        assert!(
+            decision(root.path(), Some(&[2; 32]), &identity)
+                .unwrap()
+                .is_none()
+        );
+        assert!(decision(root.path(), None, &identity).unwrap().is_none());
+        let later = item("1.1.0", "advisory", 1);
+        update(json!([later])).unwrap();
+        let reason = active().unwrap().to_string();
+        assert!(reason.contains("broken output"));
+        assert!(reason.contains("No fixed version is available"));
+        let lift = item("1.0.0", "lifted", 2);
+        assert!(update(json!([lift, item("1.1.0", "blocked", 1)])).is_err());
+        assert!(active().is_some());
+        update(json!([lift])).unwrap();
+        assert!(active().is_none());
+    }
+}

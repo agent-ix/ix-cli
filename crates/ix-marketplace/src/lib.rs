@@ -23,6 +23,7 @@ mod search;
 mod source;
 mod source_list;
 mod storage;
+mod withdrawal;
 
 pub use ix_module::manifest::{ContributionRef, ModuleId};
 

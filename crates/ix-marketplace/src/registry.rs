@@ -91,7 +91,7 @@ impl CatalogSources {
         self.publish(&registry)
     }
 
-    fn lock(&self) -> Result<File, CatalogError> {
+    pub(crate) fn lock(&self) -> Result<File, CatalogError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)

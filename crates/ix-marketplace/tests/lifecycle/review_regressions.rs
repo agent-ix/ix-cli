@@ -483,6 +483,10 @@ pub(super) struct Recording<'a> {
 }
 
 impl ArtifactProvider for Recording<'_> {
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
+        self.inner.registration(request)
+    }
+
     fn release(
         &self,
         request: ArtifactRequest<'_>,
