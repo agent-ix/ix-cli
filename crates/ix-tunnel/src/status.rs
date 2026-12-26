@@ -87,9 +87,15 @@ pub enum ExposureState {
         values_match: bool,
     },
     /// A change was written but has no conclusive outcome.
-    Pending { kind: PendingKind },
+    Pending {
+        /// Pending change kind.
+        kind: PendingKind,
+    },
     /// The cluster did not provide enough evidence to classify the exposure.
-    Unknown { reason: ExposureUnknownReason },
+    Unknown {
+        /// Stable evidence category that prevented classification.
+        reason: ExposureUnknownReason,
+    },
 }
 
 /// One recorded exposure and its current proof state.
@@ -109,9 +115,15 @@ pub enum StatusSummary {
     /// The connector is ready and every selected-instance exposure is proven.
     Success,
     /// The command completed, but readiness or exposure proof is incomplete.
-    Warning { code: String },
+    Warning {
+        /// Stable warning code.
+        code: String,
+    },
     /// An exposure could not be read or decoded.
-    Error { code: String },
+    Error {
+        /// Stable failure code.
+        code: String,
+    },
 }
 
 /// Independent observations of the connector and its routes.
