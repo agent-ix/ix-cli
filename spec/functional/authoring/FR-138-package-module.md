@@ -41,7 +41,8 @@ cannot represent returns `unsafe_artifact`.
 The package file is `<name>-<version>-<os>-<arch>.tar`, with `_` in place of
 `+` in the version. IX publishes it by atomic replacement and then updates
 [`ix-index.json`](../catalog/FR-074-generate-ix-index.md) in the same
-directory with the module's contributions and the package's platform, digest
+directory with the module's contributions, its `compatibility.host` requirement
+and the package's platform, digest
 and [location](../catalog/FR-116-locate-locked-artifacts.md). A failure before
 the index update leaves the index unchanged. Concurrent runs for one output
 directory are serialized.
@@ -54,7 +55,7 @@ directory are serialized.
 | The version without this platform | Add the platform to the release and keep its dependency requirements. |
 | The version, platform and digest | Keep the index. |
 | The version and platform with another digest | Return `release_conflict`. |
-| The version with other contributions | Return `release_conflict`. |
+| The version with other contributions or another host requirement | Return `release_conflict`. |
 | An index that the new entry would extend past 1 MiB | Return `catalog_index_too_large`. |
 
 A refusal changes neither the index nor any package file. Every other entry

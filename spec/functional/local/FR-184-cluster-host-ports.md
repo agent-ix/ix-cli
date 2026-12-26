@@ -14,7 +14,17 @@ When init creates a cluster, the controller SHALL publish the node's HTTP and HT
 
 ## Behavior
 
-`ix local init` takes `--http-port` and `--https-port`. Without a flag it reads `IX_CLUSTER_HTTP_PORT` and `IX_CLUSTER_HTTPS_PORT`. Without either it uses 80 and 443. A value is a port number from 1 to 65535 or `auto`. `auto` picks a free host port. The two ports differ.
+`ix local init` takes `--http-port` and `--https-port`. Without a flag it reads `IX_CLUSTER_HTTP_PORT` and `IX_CLUSTER_HTTPS_PORT`. An empty variable is unset. Without a variable it reads the entry of the selected cluster in the configuration namespace `clusters`. Without any of them it uses 80 and 443. Each port is selected on its own. A value is a port number from 1 to 65535 or `auto`. `auto` picks a free host port. The two ports differ.
+
+The namespace `clusters` is the file `config.d/clusters.yaml` under the rules of [FR-075](../host/FR-075-config-snapshot.md). Its keys are cluster names, and each entry has the optional members `httpPort` and `httpsPort`:
+
+```yaml
+trial:
+  httpPort: 8080
+  httpsPort: auto
+```
+
+An entry applies only to the cluster that it names, so the settings of one cluster never reach another. If the file cannot be read or has an invalid value, then init shall refuse before any provider effect. The npm `ix` refuses unknown keys in `local.yaml`, so these settings have a namespace of their own.
 
 Ports apply when the cluster is created. An existing cluster keeps the ports it was created with. When init creates a cluster on a port that is not the default, it prints the addresses. Init of an existing cluster prints none.
 
@@ -24,10 +34,10 @@ A named cluster has its own kubeconfig context `kind-<name>` and its own in-clus
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-184-AC-1 | With no flag and no variable the node publishes 80 and 443. A flag takes precedence over the variable. | Test |
-| FR-184-AC-2 | `auto` yields two different non-zero ports. Zero, a non-number, a number above 65535 and two equal ports are refused before any provider effect. | Test |
+| FR-184-AC-1 | With no flag, variable and entry the node publishes 80 and 443. A flag takes precedence over the variable, and the variable over the entry of the selected cluster. An entry of another cluster has no effect. | Test |
+| FR-184-AC-2 | `auto` yields two different non-zero ports. Zero, a non-number, a number above 65535 and two equal ports are refused before any provider effect, from each of the three places. | Test |
 | FR-184-AC-3 | The kind node configuration maps node ports 80 and 443 to the selected host ports. | Test |
-| FR-184-AC-4 | A named cluster that init creates on chosen ports keeps its host data under `~/.ix/clusters/<name>`. The `platform` cluster keeps the shared directories. So does a cluster that already exists on them, also when a later command has a port flag or variable. | Test |
+| FR-184-AC-4 | A named cluster that init creates on chosen ports keeps its host data under `~/.ix/clusters/<name>`. The `platform` cluster keeps the shared directories. So does a cluster that already exists on them, also when a later command has a port flag, variable or entry. | Test |
 
 ## Dependencies
 
