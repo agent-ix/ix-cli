@@ -217,6 +217,31 @@ fn receipt_window_private_claim_cannot_grant_extra_process_variables() {
     assert_eq!(fixture::files(&fixture.root), before);
 }
 
+fn first_party_catalog_candidate(
+    fixture: &Fixture,
+) -> (
+    std::path::PathBuf,
+    serde_json::Value,
+    String,
+    ix_marketplace::ArtifactIdentity,
+) {
+    let (path, mut snapshot) = linked_receipt(fixture);
+    let module = format!("{}/linked", ix_marketplace::OFFICIAL_PUBLISHER);
+    let receipt = snapshot.pointer_mut("/receipts/0").unwrap();
+    *receipt.get_mut("origin").unwrap() = json!({"kind":"catalog"});
+    *receipt.pointer_mut("/artifact/source").unwrap() = json!("fixture");
+    *receipt
+        .pointer_mut("/lock/artifacts/0/artifact/source")
+        .unwrap() = json!("fixture");
+    *receipt.get_mut("verification").unwrap() = json!(1);
+    *snapshot.pointer_mut("/active/0/trust/0/1").unwrap() = json!(1);
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&snapshot.to_string().replace("fixture/linked", &module)).unwrap();
+    let identity: ix_marketplace::ArtifactIdentity =
+        serde_json::from_value(snapshot.pointer("/receipts/0/artifact").unwrap().clone()).unwrap();
+    (path, snapshot, module, identity)
+}
+
 #[test]
 #[trace("FR-060-AC-5", "FR-201-AC-3", "FR-200-AC-7")]
 fn receipt_window_private_approval_binds_the_exact_environment() {
@@ -236,20 +261,7 @@ fn receipt_window_private_approval_binds_the_exact_environment() {
         }
     }
     let fixture = Fixture::new();
-    let (path, mut snapshot) = linked_receipt(&fixture);
-    let module = format!("{}/linked", ix_marketplace::OFFICIAL_PUBLISHER);
-    let receipt = snapshot.pointer_mut("/receipts/0").unwrap();
-    *receipt.get_mut("origin").unwrap() = json!({"kind":"catalog"});
-    *receipt.pointer_mut("/artifact/source").unwrap() = json!("fixture");
-    *receipt
-        .pointer_mut("/lock/artifacts/0/artifact/source")
-        .unwrap() = json!("fixture");
-    *receipt.get_mut("verification").unwrap() = json!(1);
-    *snapshot.pointer_mut("/active/0/trust/0/1").unwrap() = json!(1);
-    let mut snapshot: serde_json::Value =
-        serde_json::from_str(&snapshot.to_string().replace("fixture/linked", &module)).unwrap();
-    let identity: ix_marketplace::ArtifactIdentity =
-        serde_json::from_value(snapshot.pointer("/receipts/0/artifact").unwrap().clone()).unwrap();
+    let (path, mut snapshot, module, identity) = first_party_catalog_candidate(&fixture);
     let environment = json!({"root":"linked","module":module,"environment":["METER_HOME"]});
     let address = HttpsEndpoint::try_new("https://example.test/catalog.json").unwrap();
     let registration = CatalogSource::new(
