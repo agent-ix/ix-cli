@@ -15,7 +15,6 @@ mod package;
 #[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
 mod stack;
 
-use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
@@ -272,18 +271,20 @@ impl Pair {
         Ok(files)
     }
 
-    /// The full set of app identities reported for the selected cluster.
-    fn apps(&self, cluster: &str) -> Test<BTreeSet<(String, String)>> {
+    /// The full app identities, retaining duplicates, reported for the selected cluster.
+    fn apps(&self, cluster: &str) -> Test<Vec<(String, String)>> {
         let report: LocalReport =
             serde_json::from_str(&self.ix(cluster, &["local", "list", "--json"])?)?;
         assert_eq!(report.cluster.name, cluster);
         let Observed::Read { value } = &report.apps else {
             return Err(format!("the apps were not read: {report:?}").into());
         };
-        Ok(value
+        let mut identities = value
             .iter()
             .map(|app| (app.namespace.clone(), app.name.clone()))
-            .collect())
+            .collect::<Vec<_>>();
+        identities.sort();
+        Ok(identities)
     }
 }
 
@@ -372,27 +373,28 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     assert_eq!(pair.settings()?, settings);
 
     // Delete the first cluster and restore only one of its two apps.
-    let all = BTreeSet::from([
+    let all = vec![
         ("apps".to_owned(), "extra".to_owned()),
         ("apps".to_owned(), "web".to_owned()),
-    ]);
-    assert_eq!(pair.apps(first)?, all);
+    ];
+    let restored = pair.apps(first)?;
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored, all);
     pair.ix(first, &["local", "cluster", "down", "--yes"])?;
     pair.ix(first, init)?;
-    assert_eq!(pair.apps(first)?, BTreeSet::new());
+    assert_eq!(pair.apps(first)?, Vec::new());
     pair.ix(first, &["local", "up", "web", "--from-source"])?;
-    assert_eq!(
-        pair.apps(first)?,
-        BTreeSet::from([("apps".to_owned(), "web".to_owned())])
-    );
+    let restored = pair.apps(first)?;
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored, vec![("apps".to_owned(), "web".to_owned())]);
     Ok(())
 }
 
 const APP_RESPONSE: &str = "paired-app-response";
-const PROBE_MANIFEST: &str = r"apiVersion: v1
+const PROBE_MANIFEST: &str = r#"apiVersion: v1
 kind: ConfigMap
 metadata: {name: pair-probe}
-data: {index.html: paired-app-response}
+data: {index.html: "paired-app-response"}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -428,9 +430,9 @@ spec:
           - path: /
             pathType: Prefix
             backend: {service: {name: pair-probe, port: {number: 80}}}
-";
+"#;
 
-fn install_probe(context: &str) -> Test {
+fn install_probe(context: &str, response: &str) -> Test {
     let mut apply = Command::new("kubectl")
         .args(["--context", context, "apply", "-f", "-"])
         .stdin(Stdio::piped())
@@ -441,7 +443,7 @@ fn install_probe(context: &str) -> Test {
         .stdin
         .take()
         .ok_or("kubectl stdin was unavailable")?
-        .write_all(PROBE_MANIFEST.as_bytes())?;
+        .write_all(PROBE_MANIFEST.replace(APP_RESPONSE, response).as_bytes())?;
     let output = apply.wait_with_output()?;
     if !output.status.success() {
         return Err(format!("kubectl apply failed: {}", text(&output)).into());
@@ -456,10 +458,10 @@ fn probe(base: &str) -> Test<String> {
         .arg(base))
 }
 
-fn wait_for_probe(base: &str) -> Test {
+fn wait_for_probe(base: &str, expected: &str) -> Test {
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
-        if probe(base).is_ok_and(|body| body.trim() == APP_RESPONSE) {
+        if probe(base).is_ok_and(|body| body.trim() == expected) {
             break;
         }
         if Instant::now() >= deadline {
@@ -505,16 +507,25 @@ fn fixture_child() -> Test {
     let context = std::env::var("IX_KUBE_CONTEXT")?;
     let base = std::env::var("IX_CLUSTER_HTTP_URL")?;
     let meeting = PathBuf::from(std::env::var_os("MEETING").ok_or("missing MEETING")?);
-    install_probe(&context)?;
-    wait_for_probe(&base)?;
+    let expected = format!("{APP_RESPONSE}:{name}");
+    install_probe(&context, &expected)?;
+    wait_for_probe(&base, &expected)?;
     fs::write(meeting.join(&name), &base)?;
     let names = wait_for_peer(&meeting)?;
+    let peer = names
+        .iter()
+        .find(|peer| *peer != &name)
+        .ok_or("no peer cluster name")?;
+    let peer_base = fs::read_to_string(meeting.join(peer))?;
+    if peer_base.trim() == base {
+        return Err("both fixture children selected the same cluster URL".into());
+    }
     if names.first() == Some(&name) {
         return Ok(());
     }
     let first = names.first().ok_or("no first cluster name")?;
     wait_for_cluster_removal(first)?;
-    if probe(&base)?.trim() != APP_RESPONSE {
+    if probe(&base)?.trim() != expected {
         return Err("survivor app response changed after peer cleanup".into());
     }
     fs::write(meeting.with_extension("done"), name)?;

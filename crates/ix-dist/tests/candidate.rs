@@ -488,7 +488,7 @@ fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one()
 }
 
 #[test]
-#[trace("FR-214-AC-8")]
+#[trace("FR-214-AC-4", "FR-214-AC-8")]
 fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> TestResult {
     let fixture = Fixture::new()?;
     let catalog = fixture.path("catalog");
