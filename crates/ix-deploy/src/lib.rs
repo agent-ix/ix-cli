@@ -42,7 +42,7 @@ pub use image::{
 };
 pub use live::{
     DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, HaltTarget,
-    LiveOptions, LiveParts, LiveSession,
+    LiveOptions, LiveParts, LiveSession, TunnelRevision,
 };
 pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
