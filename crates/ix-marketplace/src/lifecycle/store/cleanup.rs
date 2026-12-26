@@ -92,6 +92,10 @@ pub(super) fn retired(path: &Path, pin_path: &Path, referenced: bool) -> Result<
 }
 
 #[cfg(unix)]
+#[expect(
+    clippy::verbose_bit_mask,
+    reason = "the octal mask denotes group and other permissions"
+)]
 fn private_lock(lock: &File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = lock.metadata() else {
