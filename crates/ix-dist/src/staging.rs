@@ -8,7 +8,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
-use crate::preflight::{admit_switch, incompatible};
+use crate::preflight::{admit_switch, incompatible, installed as installed_record};
 use ix_trace_rs::implements;
 
 use crate::archive::identity;
@@ -45,6 +45,7 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
     let revisions = root.join("revisions");
     fs::create_dir_all(&revisions).map_err(Error::storage(&revisions))?;
     let directory = revisions.join(&record.revision);
+    let mut temporary = None;
     if directory.exists() {
         let record_path = directory.join(RECORD);
         let installed_record: Record =
@@ -67,10 +68,12 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
         }
     } else {
         let stage = tempfile::tempdir_in(&revisions).map_err(Error::storage(&revisions))?;
-        let binary = stage.path().join(BINARY);
+        let pending = stage.path().join(&record.revision);
+        fs::create_dir(&pending).map_err(Error::storage(&pending))?;
+        let binary = pending.join(BINARY);
         fs::write(&binary, &contents.binary).map_err(Error::storage(&binary))?;
         for (name, bytes) in &contents.catalog {
-            let path = stage.path().join(name);
+            let path = pending.join(name);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(Error::storage(parent))?;
             }
@@ -89,10 +92,10 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
         }
         let json = serde_json::to_vec_pretty(record)
             .map_err(|error| Error::new(Code::Storage, error.to_string()))?;
-        fs::write(stage.path().join(RECORD), json).map_err(Error::storage(stage.path()))?;
-        fs::rename(stage.path(), &directory).map_err(Error::storage(&directory))?;
+        fs::write(pending.join(RECORD), json).map_err(Error::storage(&pending))?;
+        temporary = Some(stage);
     }
-    activate(root, &record.revision)?;
+    activate(root, &record.revision, temporary.as_ref())?;
     Ok(record.clone())
 }
 
@@ -106,10 +109,10 @@ pub fn rollback(root: &Path, revision: &str) -> Result<()> {
         let message = format!("{revision} is not installed in {}", root.display());
         return Err(Error::new(Code::Storage, message));
     }
-    activate(root, revision)
+    activate(root, revision, None)
 }
 
-fn activate(root: &Path, revision: &str) -> Result<()> {
+fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) -> Result<()> {
     // Serialize staging operations independently of operator publications.
     let directory = root.join("bin");
     fs::create_dir_all(&directory).map_err(Error::storage(&directory))?;
@@ -117,32 +120,58 @@ fn activate(root: &Path, revision: &str) -> Result<()> {
     selector.try_lock().map_err(incompatible)?;
     let link = root.join("bin").join(BINARY);
     let relative = |revision: &str| Path::new("../revisions").join(revision).join(BINARY);
-    let guard = match fs::read_link(&link) {
+    let installed = root.join("revisions").join(revision);
+    let incoming = pending.map(|stage| stage.path().join(revision));
+    let binary = incoming.as_deref().unwrap_or(&installed).join(BINARY);
+    let current = match fs::read_link(&link) {
         Ok(current) => {
             let active = revision_of_link(&current)?;
             if active == revision {
+                if pending.is_some() {
+                    return Err(incompatible("the selected revision is missing"));
+                }
+                installed_record(&binary)?;
                 return Ok(());
             }
-            Some(admit_switch(
-                &root.join("revisions").join(active).join(BINARY),
-                &root.join("revisions").join(revision).join(BINARY),
-            )?)
+            Some(current)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if fs::symlink_metadata(&link).is_ok() {
-                return Err(incompatible("the active selector changed during preflight"));
+            if pending.is_none() || existing_installation(root)? {
+                return Err(incompatible("an installed revision has no active selector"));
             }
             None
         }
         Err(error) => return Err(Error::storage(&link)(error)),
     };
+    let previous = current.as_ref().map(|link| directory.join(link));
+    let proof = admit_switch(previous.as_deref(), &binary)?;
     let stage = tempfile::tempdir_in(root).map_err(Error::storage(root))?;
     let staged = stage.path().join(BINARY);
     symlink(relative(revision), &staged).map_err(Error::storage(&staged))?;
-    if let Some(proof) = &guard {
-        proof.confirm().map_err(incompatible)?;
+    proof.confirm()?;
+    confirm_selector(&link, current.as_deref())?;
+    if let Some(incoming) = incoming {
+        fs::rename(&incoming, &installed).map_err(Error::storage(&installed))?;
     }
     fs::rename(&staged, &link).map_err(Error::storage(&link))
+}
+
+fn confirm_selector(link: &Path, current: Option<&Path>) -> Result<()> {
+    match (current, fs::read_link(link)) {
+        (Some(expected), Ok(now)) if now == expected => Ok(()),
+        (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(incompatible("the active selector changed during preflight")),
+    }
+}
+
+fn existing_installation(root: &Path) -> Result<bool> {
+    for entry in root.join("revisions").read_dir().map_err(incompatible)? {
+        let name = entry.map_err(incompatible)?.file_name();
+        if name.to_str().is_some_and(valid_revision) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Reads the relative link shape that `activate` itself emits.
@@ -161,4 +190,29 @@ fn revision_of_link(current: &Path) -> Result<&str> {
 
 pub(super) fn valid_revision(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-214-AC-11")]
+    fn an_appearing_replaced_or_removed_selector_invalidates_the_proof() -> Result<()> {
+        let root = tempfile::tempdir().map_err(Error::storage(Path::new(".")))?;
+        let link = root.path().join(BINARY);
+        let selected = Path::new("../revisions")
+            .join(crate::preflight::READER)
+            .join(BINARY);
+        confirm_selector(&link, None)?;
+        symlink(&selected, &link).map_err(Error::storage(&link))?;
+        assert!(confirm_selector(&link, None).is_err());
+        confirm_selector(&link, Some(&selected))?;
+        fs::remove_file(&link).map_err(Error::storage(&link))?;
+        assert!(confirm_selector(&link, Some(&selected)).is_err());
+        symlink("../revisions/other/ix", &link).map_err(Error::storage(&link))?;
+        assert!(confirm_selector(&link, Some(&selected)).is_err());
+        Ok(())
+    }
 }

@@ -281,10 +281,6 @@ fn unpinned_revisions_do_not_authorize_a_switch() -> TestResult {
     for state in ["1", "9"] {
         fs::write(fixture.path("state"), state)?;
         assert_eq!(code(install(&candidate, &root)), Some(Code::Incompatible));
-        assert_eq!(
-            code(rollback(&root, &new.revision)),
-            Some(Code::Incompatible)
-        );
         assert_eq!(fs::read_link(&active)?, selected);
         assert_eq!(
             fs::read(
@@ -302,10 +298,26 @@ fn unpinned_revisions_do_not_authorize_a_switch() -> TestResult {
     assert_eq!(code(install(&older, &root)), Some(Code::Incompatible));
 
     assert_eq!(sha256(&active)?, old.binary_sha256);
-    for kept in [&old, &new, &record] {
-        let binary = root.join("revisions").join(&kept.revision).join("ix");
-        assert_eq!(sha256(&binary)?, kept.binary_sha256);
+    for rejected in [&new, &record] {
+        assert!(!root.join("revisions").join(&rejected.revision).exists());
     }
+    let reserve = fixture.path("another-installer");
+    install(&candidate, &reserve)?;
+    fs::rename(
+        reserve.join("revisions").join(&new.revision),
+        root.join("revisions").join(&new.revision),
+    )?;
+    assert_eq!(
+        code(rollback(&root, &new.revision)),
+        Some(Code::Incompatible)
+    );
+    assert_eq!(fs::read_link(&active)?, selected);
+    fs::remove_file(&active)?;
+    assert_eq!(
+        code(rollback(&root, &old.revision)),
+        Some(Code::Incompatible)
+    );
+    assert!(!active.try_exists()?);
     assert_eq!(fs::read_to_string(fixture.path("state"))?, "1");
     assert_eq!(fs::read(elsewhere.join("ix"))?, b"npm reference");
     assert_eq!(code(rollback(&root, "absent")), Some(Code::Storage));
