@@ -332,9 +332,24 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     pub fn prepare_deployment(&self, key: &ReleaseKey) -> Result<Option<Value>, Error> {
         self.require_target(key)?;
         let state = self.store.load()?;
-        let Some(record) = state.record(key) else {
+        let Some(mut record) = state.record(key).cloned() else {
             return Ok(None);
         };
+        if let Exposure::Applying { prior, proposed } = &record.exposure {
+            let releases = self.provider.releases()?;
+            let release = self.installed(&releases, key)?;
+            let Some(release) = release.filter(InstalledRelease::is_deployed) else {
+                return Err(pending(key));
+            };
+            let view = self
+                .provider
+                .view(&release, proposed.projection.entry.as_deref())?;
+            let Some(intent) = confirmed(&view, prior.as_ref(), proposed)? else {
+                return Err(pending(key));
+            };
+            record.exposure = Exposure::Active(intent);
+            self.store.put(record.clone())?;
+        }
         let intent = match &record.exposure {
             Exposure::Removing { .. } => return Ok(None),
             Exposure::Applying { .. } => return Err(pending(key)),

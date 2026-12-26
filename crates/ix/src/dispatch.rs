@@ -331,6 +331,7 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
             ),
         },
         Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
+        Some("tunnel") => matches!(route_token(&mut args), Some("status")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
         }
