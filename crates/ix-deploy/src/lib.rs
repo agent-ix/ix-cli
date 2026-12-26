@@ -13,6 +13,7 @@ mod gate;
 mod helm;
 mod image;
 mod kube;
+mod lifecycle;
 mod live;
 mod local_image;
 mod makefile;
@@ -40,6 +41,7 @@ pub use image::{
     AdmittedChart, ImageOptions, ImagePackage, ServerPackage, bundled_releases, chart_label,
     plan_image, plan_server,
 };
+pub use lifecycle::{DeployCompletion, DeployState, ReleaseSubject};
 pub use live::{
     DeployEvent, DeployPhase, DeployProgress, HaltOutcome, HaltReport, HaltRow, HaltTarget,
     LiveOptions, LiveParts, LiveSession,

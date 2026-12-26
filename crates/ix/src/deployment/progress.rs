@@ -239,7 +239,7 @@ impl<'t, W: Write> Console<'t, W> {
                     row.settle(state);
                 }
             }
-            DeployEvent::Finished(release, outcome) => {
+            DeployEvent::ReleaseFinished(release, outcome) => {
                 for row in self.of(&release) {
                     match outcome {
                         Outcome::Blocked | Outcome::Unstarted => row.end(PhaseState::Cancelled),
@@ -259,6 +259,7 @@ impl<'t, W: Write> Console<'t, W> {
                     row.enter("uninstall");
                 }
             }
+            DeployEvent::State(_) | DeployEvent::Finished(_) => {}
         }
     }
 
