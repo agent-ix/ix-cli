@@ -4,8 +4,6 @@
 //! The part of HTTP/1.1 that a Kubernetes client needs for one request.
 
 use std::io::{self, BufRead as _, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use ix_cluster::ApiMethod;
@@ -16,7 +14,6 @@ use super::policy::Answer;
 const MAX_HEAD: u64 = 64 * 1024;
 /// Upper bound of a request, above the size limit of any stored object.
 const MAX_BODY: usize = 8 * 1024 * 1024;
-const CLIENT_LIMIT: Duration = Duration::from_secs(60);
 
 /// One complete request.
 pub(super) struct Request {
@@ -30,9 +27,7 @@ pub(super) struct Request {
 
 impl Request {
     /// Read one request, or nothing when it is outside the supported protocol.
-    pub(super) fn read(connection: &mut TcpStream) -> io::Result<Option<Self>> {
-        connection.set_read_timeout(Some(CLIENT_LIMIT))?;
-        connection.set_write_timeout(Some(CLIENT_LIMIT))?;
+    pub(super) fn read(connection: &mut impl Read) -> io::Result<Option<Self>> {
         let mut reader = BufReader::new(connection);
         let mut head = Zeroizing::new(String::new());
         {

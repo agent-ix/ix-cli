@@ -12,9 +12,9 @@ use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
-use super::http::Request;
 use super::narrow;
 use super::protobuf::{self, PROTOBUF};
+use super::{RequestApi, http::Request};
 use crate::error::conflict;
 use crate::kube::{
     Kube, STATUS_ATTEMPTS, delete_options, job_state, object_version, received, with_version,
@@ -139,7 +139,7 @@ struct Tracked {
 
 /// Mutable admission state of one command.
 pub(super) struct Policy<'a> {
-    api: &'a dyn KubernetesApi,
+    api: RequestApi<'a>,
     release: &'a ReleaseKey,
     scope: &'a RenderScope,
     previous: Option<&'a RenderScope>,
@@ -226,9 +226,9 @@ fn is_discovery(path: &str) -> bool {
 
 /// Answer one authenticated request.
 #[implements("FR-160-AC-1")]
-pub(super) fn answer(
-    policy: &Mutex<Policy<'_>>,
-    api: &dyn KubernetesApi,
+pub(super) fn answer<'a>(
+    policy: &Mutex<Policy<'a>>,
+    api: RequestApi<'a>,
     request: &Request,
 ) -> Answer {
     let lock = || policy.lock().unwrap_or_else(PoisonError::into_inner);
@@ -236,11 +236,12 @@ pub(super) fn answer(
         // A read holds the policy only for its admission, so a watch blocks no write.
         let path = lock().admit_read(request);
         return match path {
-            Some(admitted) => read(api, admitted, request),
+            Some(admitted) => read(&api, admitted, request),
             None => Answer::refused(403, "The read is outside the admitted release."),
         };
     }
     let mut policy = lock();
+    policy.api = api;
     match policy.write(request) {
         Ok(answer) => answer,
         Err(message) => {
@@ -288,7 +289,7 @@ const OUTSIDE: &str = "The write is outside the admitted effects of this release
 const REVISION: &str = "The revision Secret does not match the admitted release.";
 
 impl<'a> Policy<'a> {
-    pub(super) fn new(api: &'a dyn KubernetesApi, admission: Admission<'a>) -> Self {
+    pub(super) fn new(api: RequestApi<'a>, admission: Admission<'a>) -> Self {
         let next = admission
             .revisions
             .last()
@@ -327,7 +328,7 @@ impl<'a> Policy<'a> {
 
     /// Present version of an object of which only the status changed since its observation.
     fn unchanged(&self, key: &ObjectKey) -> Option<ObjectVersion> {
-        Kube::new(self.api).unchanged(&key.path(), self.contents.get(key)?)
+        Kube::new(&self.api).unchanged(&key.path(), self.contents.get(key)?)
     }
 
     fn is_revision(&self, key: &ObjectKey) -> bool {

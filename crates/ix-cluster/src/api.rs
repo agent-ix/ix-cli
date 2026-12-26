@@ -4,7 +4,7 @@
 //! Kubernetes API requests under the verified invocation context (FR-109, FR-160).
 
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
 use reqwest::blocking::Client;
@@ -79,6 +79,17 @@ pub trait KubernetesApi: Sync {
     /// Returns a typed transport failure. A refusal by the server is a reply.
     fn send(&self, request: ApiRequest<'_>) -> Result<ApiReply, Error>;
 
+    /// Send one request and bound transport time by the caller's deadline.
+    ///
+    /// The default is for fixtures whose replies do not block on transport I/O.
+    ///
+    /// # Errors
+    /// Returns a typed timeout if the deadline has elapsed, or the failure of `send`.
+    fn send_until(&self, request: ApiRequest<'_>, deadline: Instant) -> Result<ApiReply, Error> {
+        remaining(deadline)?;
+        self.send(request)
+    }
+
     /// Send one request that also carries an operator token for the service behind the
     /// Service proxy. The API server consumes `Authorization`, so the token travels in
     /// `X-Ix-Operator-Authorization`.
@@ -152,7 +163,11 @@ impl ApiClient {
 impl KubernetesApi for ApiClient {
     #[implements("FR-160-AC-1")]
     fn send(&self, request: ApiRequest<'_>) -> Result<ApiReply, Error> {
-        self.dispatch(request, None)
+        self.dispatch(request, None, None)
+    }
+
+    fn send_until(&self, request: ApiRequest<'_>, deadline: Instant) -> Result<ApiReply, Error> {
+        self.dispatch(request, None, Some(deadline))
     }
 
     #[implements("FR-152-AC-1")]
@@ -165,7 +180,7 @@ impl KubernetesApi for ApiClient {
             )
         })?;
         header.set_sensitive(true);
-        self.dispatch(request, Some(header))
+        self.dispatch(request, Some(header), None)
     }
 }
 
@@ -174,6 +189,7 @@ impl ApiClient {
         &self,
         request: ApiRequest<'_>,
         operator: Option<HeaderValue>,
+        deadline: Option<Instant>,
     ) -> Result<ApiReply, Error> {
         let failed = || {
             Error::new(
@@ -213,7 +229,16 @@ impl ApiClient {
                 )
                 .body(request.body.to_vec());
         }
-        let reply = call.send().map_err(|_| failed())?;
+        if let Some(deadline) = deadline {
+            call = call.timeout(remaining(deadline)?);
+        }
+        let reply = call.send().map_err(|error| {
+            if deadline.is_some() && error.is_timeout() {
+                deadline_elapsed()
+            } else {
+                failed()
+            }
+        })?;
         Ok(ApiReply {
             status: reply.status().as_u16(),
             content_type: reply
@@ -224,4 +249,18 @@ impl ApiClient {
             body: Box::new(reply),
         })
     }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, Error> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(deadline_elapsed)
+}
+
+fn deadline_elapsed() -> Error {
+    Error::new(
+        ErrorCode::Timeout,
+        "The Kubernetes request deadline elapsed.",
+    )
 }
