@@ -661,6 +661,24 @@ impl Plan {
         provider: &mut impl ApplySession,
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
+        #[cfg(not(unix))]
+        if let Err(error) = crate::gate::require_supported_platform() {
+            return Ok(self
+                .releases
+                .iter()
+                .map(|release| {
+                    let mut report = ApplyReport::diagnostic(
+                        release,
+                        UNREADABLE,
+                        Stage::Preflight,
+                        &error,
+                        Outcome::Failed,
+                    );
+                    report.message = Some(error.to_string());
+                    report
+                })
+                .collect());
+        }
         if self.releases.iter().any(|release| release.scope.is_none()) {
             return Err(unavailable(
                 "Every release requires a classified render before apply.",

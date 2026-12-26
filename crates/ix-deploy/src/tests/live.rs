@@ -840,27 +840,31 @@ fn guarded_apply_and_halt_refuse_before_cluster_writes() -> Test {
     apply.chart("demo", &[("config", CONFIG)])?;
     let refused = apply.apply(&["demo"])?;
     assert_eq!(outcomes(&refused), [Outcome::Failed]);
+    assert_eq!(refused[0].diagnostic, Some("deploy_unavailable"));
+    assert!(!refused[0].helm_started);
     assert!(
         refused[0]
             .to_string()
             .contains("private temporary configuration")
     );
-    assert!(apply.api.take_writes().is_empty());
-    assert!(
-        apply
-            .calls("Helm")
-            .iter()
-            .all(|call| !call.contains("upgrade"))
-    );
+    assert!(apply.api.take_requests().is_empty());
+    assert!(apply.calls("Helm").is_empty());
 
     let mut halt = Fixture::new(None)?;
-    let refused = halt.halt(&[("demo", "apps")], true);
-    assert!(refused.is_err());
-    assert!(halt.api.take_writes().is_empty());
-    assert!(
-        halt.calls("Helm")
-            .iter()
-            .all(|call| !call.contains("uninstall"))
+    halt.api.state().insert(
+        "/api/v1/namespaces/apps/secrets/sh.helm.release.v1.demo.v1",
+        json!({"apiVersion":"v1","kind":"Secret","metadata":{"labels":{"owner":"helm"}}}),
     );
+    halt.api.state().insert(
+        "/api/v1/namespaces/apps/configmaps/owned",
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"labels":{"app.kubernetes.io/managed-by":"ix"}}}),
+    );
+    let refused = halt.halt(&[("demo", "apps")], true).unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<DeployError>().map(DeployError::code),
+        Some(DeployErrorCode::Unavailable)
+    );
+    assert!(halt.api.take_requests().is_empty());
+    assert!(halt.calls("Helm").is_empty());
     Ok(())
 }
