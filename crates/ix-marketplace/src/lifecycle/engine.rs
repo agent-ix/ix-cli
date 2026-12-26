@@ -478,6 +478,30 @@ impl<'a, A: Admission> Installer<'a, A> {
         activate: bool,
         link: Option<&LinkCandidate>,
     ) -> Result<InstallPlan> {
+        self.plan_against(lock, activate, link, None)
+    }
+
+    /// Plans catalog activation against the generation used for update selection.
+    ///
+    /// Use the same [`ScopePlan`] from [`Self::list_snapshot`] for every
+    /// resolution attempt, including retries that hold incompatible modules.
+    /// Selection and operator interaction run outside the publication lock.
+    ///
+    /// # Errors
+    /// Returns `scope_changed` if the selection belongs to another scope or
+    /// generation, or propagates the normal install planning error.
+    #[implements("FR-062-AC-3", "FR-188-AC-2", "FR-188-AC-5")]
+    pub fn plan_update(&self, baseline: &ScopePlan, lock: ResolutionLock) -> Result<InstallPlan> {
+        self.plan_against(lock, true, None, Some(baseline))
+    }
+
+    fn plan_against(
+        &self,
+        lock: ResolutionLock,
+        activate: bool,
+        link: Option<&LinkCandidate>,
+        baseline: Option<&ScopePlan>,
+    ) -> Result<InstallPlan> {
         if lock.scope() != *self.store.scope() {
             return Err(approval_required());
         }
@@ -494,12 +518,16 @@ impl<'a, A: Admission> Installer<'a, A> {
             }
             None => ArtifactOrigin::Catalog,
         };
+        let scope = self.scope_plan()?;
+        if baseline.is_some_and(|expected| expected != &scope) {
+            return Err(scope_changed());
+        }
         let mut plan = InstallPlan {
             origins: BTreeMap::new(),
             assignments: self.selected_assignments(&lock)?,
             registrations: BTreeMap::new(),
             reviews: BTreeMap::new(),
-            scope: self.scope_plan()?,
+            scope,
             lock,
             activate,
             origin,
@@ -1393,6 +1421,18 @@ impl<'a, A: Admission> Installer<'a, A> {
     #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
     #[implements("FR-208-AC-3", "FR-208-AC-4", "FR-208-AC-5")]
     pub fn list(&self) -> Result<Vec<ModuleListing>> {
+        self.list_snapshot().map(|(_, rows)| rows)
+    }
+
+    /// Reads the update predecessor and all retained rows under one publication guard.
+    ///
+    /// The generation belongs to the entire snapshot. A retained receipt can
+    /// predate it, including when rollback selected an earlier artifact again.
+    ///
+    /// # Errors
+    /// Returns the same state and publication errors as [`Self::list`].
+    #[implements("FR-062-AC-3", "FR-188-AC-2")]
+    pub fn list_snapshot(&self) -> Result<(ScopePlan, Vec<ModuleListing>)> {
         let authority = self.authority.read();
         let gate = self.store.read_guard()?;
         let snapshot = self.snapshot(gate.is_some())?;
@@ -1462,7 +1502,11 @@ impl<'a, A: Admission> Installer<'a, A> {
         rows.sort_unstable_by(|left, right| {
             (&left.artifact.module, left.receipt).cmp(&(&right.artifact.module, right.receipt))
         });
-        Ok(rows)
+        let baseline = ScopePlan {
+            scope: self.store.scope().clone(),
+            generation: snapshot.id,
+        };
+        Ok((baseline, rows))
     }
 
     /// Composes currently eligible static bindings from the selected scope.
@@ -2186,11 +2230,15 @@ fn stale(current: GenerationId, plan: &ScopePlan) -> Result<()> {
     if current == plan.generation {
         Ok(())
     } else {
-        Err(LifecycleError::new(
-            LifecycleCode::ScopeChanged,
-            "The module generation changed after planning.",
-        ))
+        Err(scope_changed())
     }
+}
+
+fn scope_changed() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::ScopeChanged,
+        "The module scope or generation changed after selection.",
+    )
 }
 
 fn cancellation(control: &dyn LifecycleControl) -> Result<()> {
