@@ -63,6 +63,16 @@ fn age_operations_refuse_unverified_platforms_before_creating_state()
             );
         }
     }
+    let stores = AgeStores::new(root, None);
+    for refused in [
+        stores.check_takeover(&|| false),
+        stores.take_over(&|| false).map(drop),
+    ] {
+        assert_eq!(
+            refused.expect_err("unverified platform takeover").code(),
+            code
+        );
+    }
     assert!(fs::read_dir(tmp.path())?.next().is_none());
     Ok(())
 }

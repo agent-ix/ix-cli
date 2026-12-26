@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::error::ErrorKind;
@@ -111,6 +112,7 @@ pub(crate) enum HostError {
     Secrets {
         error: SecretsError,
         store: Option<std::path::PathBuf>,
+        remedy: Option<&'static str>,
     },
     #[error(transparent)]
     Lifecycle(#[from] LifecycleError),
@@ -124,7 +126,11 @@ pub(crate) enum HostError {
 
 impl From<SecretsError> for HostError {
     fn from(error: SecretsError) -> Self {
-        Self::Secrets { error, store: None }
+        Self::Secrets {
+            error,
+            store: None,
+            remedy: None,
+        }
     }
 }
 
@@ -242,20 +248,11 @@ impl HostError {
             Self::Marketplace(error) => {
                 return write(marketplace::record(error, &error.to_string()));
             }
-            Self::Secrets { error, store } => {
-                let subject = store.as_ref().map(|path| path.display().to_string());
-                let path = error.path().map(|path| path.display().to_string());
-                return write(
-                    Record::error(error.code().as_str(), &error.to_string()).with_fields(
-                        DiagnosticFields {
-                            subject: subject.as_deref(),
-                            path: path.as_deref(),
-                            reason: error.filesystem(),
-                            ..DiagnosticFields::default()
-                        },
-                    ),
-                );
-            }
+            Self::Secrets {
+                error,
+                store,
+                remedy,
+            } => return with_secrets_record(error, store.as_deref(), *remedy, write),
             Self::Lifecycle(error) => {
                 let message = error.committed().map_or_else(
                     || error.to_string(),
@@ -331,6 +328,25 @@ impl HostError {
     }
 }
 
+fn with_secrets_record<T>(
+    error: &SecretsError,
+    store: Option<&Path>,
+    remedy: Option<&str>,
+    write: impl FnOnce(Record<'_>) -> T,
+) -> T {
+    let subject = store.map(|path| path.display().to_string());
+    let path = error.path().map(|path| path.display().to_string());
+    write(
+        Record::error(error.code().as_str(), &error.to_string()).with_fields(DiagnosticFields {
+            subject: subject.as_deref(),
+            path: path.as_deref(),
+            reason: error.filesystem(),
+            remedy,
+            ..DiagnosticFields::default()
+        }),
+    )
+}
+
 const fn secrets_outcome(reason: SecretsErrorCode) -> Outcome {
     match reason {
         SecretsErrorCode::IdInvalid
@@ -343,6 +359,7 @@ const fn secrets_outcome(reason: SecretsErrorCode) -> Outcome {
         | SecretsErrorCode::Interrupted
         | SecretsErrorCode::CatalogBindingDenied
         | SecretsErrorCode::SharedAgeReadOnly
+        | SecretsErrorCode::TypeScriptIxPresent
         | SecretsErrorCode::KeyringLocked
         | SecretsErrorCode::KeyringUnavailable
         | SecretsErrorCode::IdentityMissing

@@ -122,9 +122,28 @@ pub(crate) fn run(
     let target = selected_target()?;
     let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
+    run_on(
+        route,
+        args,
+        output,
+        target,
+        ambient.environment(),
+        &executor,
+    )
+}
+
+#[implements("FR-204-AC-3")]
+fn run_on<E: Executor>(
+    route: Route,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    target: Target,
+    environment: Environment<'_>,
+    executor: &E,
+) -> Result<ExitCode, HostError> {
     let name = target.name().to_owned();
-    match Cluster::connect(&executor, target, ambient.environment()) {
-        Ok(bound) => perform(route, args, output, &bound, &executor),
+    match Cluster::connect(executor, target, environment) {
+        Ok(bound) => perform(route, args, output, &bound, executor),
         Err(error) if matches!(route, Route::Status) && error.code() != ErrorCode::Interrupted => {
             write_status(args, output, &LocalReport::unverified(name, error.code()))
         }

@@ -12,7 +12,9 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use ix_config::{MAX_CONFIG_FILE_BYTES, telemetry_opt_in};
+use ix_config::{
+    CORE, MAX_CONFIG_FILE_BYTES, STATE_DIRECTORY, confirmation_record, telemetry_opt_in,
+};
 use ix_telemetry::{ExportError, Exporter, OperationEvent};
 use ix_trace_rs::implements;
 use rustix::fd::OwnedFd;
@@ -43,22 +45,70 @@ pub(super) fn exporter(
     )))
 }
 
-#[implements("FR-087-AC-2", "FR-087-AC-4")]
-pub(super) fn file_opt_in(path: &Path) -> bool {
+#[implements("FR-087-AC-2", "FR-087-AC-4", "FR-204-AC-4", "FR-204-AC-8")]
+pub(crate) fn file_opt_in(path: &Path) -> bool {
     let read = || {
         let root = root(path, false)?;
-        let fd = existing_file(&root, "config.yaml", OFlags::RDONLY, false)?.ok_or(Errno::NOENT)?;
-        let mut bytes = Vec::new();
-        File::from(fd)
-            .take(MAX_CONFIG_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
+        let settings_name = "config.yaml".as_ref();
+        let (settings, settings_before) =
+            verified_file(&root, settings_name, OFlags::RDONLY, false)?.ok_or(Errno::NOENT)?;
+        let settings = File::from(settings);
+        let modified = settings
+            .metadata()
+            .and_then(|metadata| metadata.modified())
             .map_err(|_| Errno::IO)?;
+        let state = open_directory(&root, STATE_DIRECTORY.as_ref(), false)?;
+        let record_name = confirmation_record(CORE.id());
+        let record_name = record_name.as_ref();
+        let (record, record_before) =
+            verified_file(&state, record_name, OFlags::RDONLY, true)?.ok_or(Errno::NOENT)?;
+        let record = File::from(record);
+        let settings_bytes = contents(&settings)?;
+        let record_bytes = contents(&record)?;
         Ok::<_, Errno>(
-            u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_CONFIG_FILE_BYTES)
-                && telemetry_opt_in(&bytes),
+            unchanged(&state, record_name, &record, &record_before)?
+                && unchanged(&root, settings_name, &settings, &settings_before)?
+                && telemetry_opt_in(&settings_bytes, modified, &record_bytes),
         )
     };
     read().unwrap_or(false)
+}
+
+fn unchanged(
+    parent: &OwnedFd,
+    name: &OsStr,
+    file: &File,
+    before: &Stat,
+) -> rustix::io::Result<bool> {
+    let named = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let opened = fs::fstat(file)?;
+    Ok(same_revision(before, &named) && same_revision(before, &opened))
+}
+
+fn same_revision(before: &Stat, after: &Stat) -> bool {
+    before.st_dev == after.st_dev
+        && before.st_ino == after.st_ino
+        && before.st_nlink == after.st_nlink
+        && before.st_uid == after.st_uid
+        && before.st_gid == after.st_gid
+        && before.st_mode == after.st_mode
+        && before.st_size == after.st_size
+        && before.st_mtime == after.st_mtime
+        && before.st_mtime_nsec == after.st_mtime_nsec
+        && before.st_ctime == after.st_ctime
+        && before.st_ctime_nsec == after.st_ctime_nsec
+}
+
+fn contents(file: &File) -> rustix::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Errno::IO)?;
+    if u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_CONFIG_FILE_BYTES) {
+        Ok(bytes)
+    } else {
+        Err(Errno::FBIG)
+    }
 }
 
 pub(super) struct LocalExporter {
@@ -190,15 +240,29 @@ fn existing_file(
     access: OFlags,
     exact_mode: bool,
 ) -> rustix::io::Result<Option<OwnedFd>> {
+    let Some((file, _)) = verified_file(parent, name.as_ref(), access, exact_mode)? else {
+        return Ok(None);
+    };
+    verify_file(&fs::fstat(&file)?, exact_mode)?;
+    Ok(Some(file))
+}
+
+fn verified_file(
+    parent: &OwnedFd,
+    name: &OsStr,
+    access: OFlags,
+    exact_mode: bool,
+) -> rustix::io::Result<Option<(OwnedFd, Stat)>> {
     match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => verify_file(&stat, exact_mode)?,
         Err(Errno::NOENT) => return Ok(None),
         Err(error) => return Err(error),
     }
     let fd = fs::openat(parent, name, SAFE_OPEN | access, Mode::empty())?;
+    let stat = fs::fstat(&fd)?;
+    verify_file(&stat, exact_mode)?;
     platform::verify_file(&fd)?;
-    verify_file(&fs::fstat(&fd)?, exact_mode)?;
-    Ok(Some(fd))
+    Ok(Some((fd, stat)))
 }
 
 fn create_file(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
@@ -277,6 +341,31 @@ mod tests {
         assert_eq!(verify_file(&metadata, false), Ok(()));
         metadata.st_uid = u32::from(geteuid().as_raw() == 0);
         assert_eq!(verify_file(&metadata, false), Err(Errno::ACCESS));
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-087-AC-2", "FR-204-AC-8")]
+    fn a_change_while_reading_protected_settings_invalidates_the_observation() -> std::io::Result<()>
+    {
+        let temporary = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let root_path = temporary.path().canonicalize()?;
+        let directory = root(&root_path, false)?;
+        let name = "config.yaml";
+        let mut writer = File::from(create_file(&directory, name)?);
+        writer.write_all(b"telemetry: { enabled: true }\n")?;
+        let modified = writer.metadata()?.modified()?;
+        let (opened, before) = verified_file(&directory, name.as_ref(), OFlags::RDONLY, false)?
+            .expect("protected settings fixture");
+        let opened = File::from(opened);
+        assert!(unchanged(&directory, name.as_ref(), &opened, &before)?);
+
+        writer.write_all(b"# edit after the reader opened the file\n")?;
+        writer.set_modified(modified)?;
+        assert_eq!(opened.metadata()?.modified()?, modified);
+        assert!(!unchanged(&directory, name.as_ref(), &opened, &before)?);
         Ok(())
     }
 

@@ -13,11 +13,18 @@ use std::path::{Path, PathBuf};
 /// Empty and relative entries are skipped, so the working directory supplies no program.
 #[must_use]
 pub fn find_program(name: &str, path: &OsStr) -> Option<PathBuf> {
+    find_programs(name, path).next()
+}
+
+/// Finds every executable file named `name` in the absolute directories of `path`, in order.
+///
+/// Empty and relative entries are skipped, so the working directory supplies no program.
+pub fn find_programs<'a>(name: &str, path: &'a OsStr) -> impl Iterator<Item = PathBuf> + use<'a> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(path)
         .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(&file))
-        .find(|path| is_executable(path))
+        .map(move |directory| directory.join(&file))
+        .filter(|path| is_executable(path))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -42,7 +49,7 @@ mod tests {
 
     use ix_trace_rs::trace;
 
-    use super::find_program;
+    use super::{find_program, find_programs};
 
     #[trace("FR-173-AC-4")]
     #[test]
@@ -68,6 +75,13 @@ mod tests {
         assert_eq!(
             find_program("tool", &path),
             Some(directory("good").join("tool"))
+        );
+        assert_eq!(
+            find_programs("tool", &path).collect::<Vec<_>>(),
+            [
+                directory("good").join("tool"),
+                directory("later").join("tool")
+            ]
         );
         assert_eq!(find_program("other", &path), None);
         Ok(())

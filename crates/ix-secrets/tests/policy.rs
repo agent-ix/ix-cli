@@ -6,8 +6,8 @@
 use std::cell::Cell;
 
 use ix_secrets::policy::{
-    AgeMutation, AgeSelection, AgeWriteRefusal, BackendMode, BackendPlan, authorize_age_write,
-    authorizes_catalog, select_backend,
+    AgeMutation, AgeSelection, AgeWriteRefusal, BackendMode, BackendPlan, SharedWriter,
+    authorize_age_write, authorizes_catalog, select_backend,
 };
 use ix_trace_rs::trace;
 
@@ -104,23 +104,28 @@ fn recorded_selection_is_invariant_under_new_observations() {
     }
 }
 
-#[trace("FR-080-AC-5")]
+#[trace("FR-080-AC-5", "FR-204-AC-5")]
 #[test]
-fn each_age_mutation_requires_isolated_authority() {
-    for (mutation, refusal) in [
-        (AgeMutation::Entry, AgeWriteRefusal::SharedReadOnly),
-        (
-            AgeMutation::Import,
-            AgeWriteRefusal::IsolatedSelectionRequired,
-        ),
+fn shared_age_is_written_only_after_a_takeover_and_never_imported() {
+    use AgeMutation::{Entry, Import};
+    use AgeSelection::{Isolated, Shared};
+    use AgeWriteRefusal::{IsolatedSelectionRequired, SharedReadOnly};
+    use SharedWriter::{Npm, Rust};
+
+    for (selection, writer, mutation, decision) in [
+        (Shared, Npm, Entry, Err(SharedReadOnly)),
+        (Shared, Rust, Entry, Ok(())),
+        (Shared, Npm, Import, Err(IsolatedSelectionRequired)),
+        (Shared, Rust, Import, Err(IsolatedSelectionRequired)),
+        (Isolated, Npm, Entry, Ok(())),
+        (Isolated, Rust, Entry, Ok(())),
+        (Isolated, Npm, Import, Ok(())),
+        (Isolated, Rust, Import, Ok(())),
     ] {
         assert_eq!(
-            authorize_age_write(AgeSelection::Shared, mutation),
-            Err(refusal)
-        );
-        assert_eq!(
-            authorize_age_write(AgeSelection::Isolated, mutation),
-            Ok(())
+            authorize_age_write(selection, writer, mutation),
+            decision,
+            "{selection:?} {writer:?} {mutation:?}"
         );
     }
 }

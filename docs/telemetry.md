@@ -14,8 +14,9 @@ To turn it on for one command, set `IX_TELEMETRY=true` in its environment. This
 variable takes precedence over the setting. Any value other than `true` turns
 telemetry off for that command.
 
-The setting accepts only `true` or `false`. In the file, write the value without
-quotes.
+The setting accepts only `true` or `false`. Turn telemetry on with `ix config set`
+or `ix config edit`, because a value that another editor writes needs
+confirmation.
 
 `ix` reads the setting only from your user configuration, which is
 `$XDG_CONFIG_HOME/ix/config.yaml` or `~/.config/ix/config.yaml`. A project file,
@@ -24,18 +25,15 @@ quotes.
 If you set `IX_CONFIG_ROOT`, `ix config set` changes that other location. Prefix
 the command with `env -u IX_CONFIG_ROOT` to turn telemetry on or off.
 
-## Check the setting if you used the npm `ix`
+## Confirm the setting if you used the npm `ix`
 
-The npm `ix` reads every text you type as true. There, `ix config set
-telemetry.enabled false` stored `true`, and the Rust `ix` cannot tell that value
-from one you chose. Set it again with the Rust `ix`, which stores `false`:
+The npm `ix config set telemetry.enabled false` stored `true`. A stored `true`
+therefore records nothing until you set the value with the Rust `ix`. The same
+applies after another program or an editor changes the file. Commands in a
+terminal name the setting while it is unconfirmed.
 
-```sh
-ix config set telemetry.enabled false
-```
-
-[Settings the npm `ix` stored as true](./compatibility.md#settings-the-npm-ix-stored-as-true)
-lists the other two settings that have the same fault.
+[Confirm three settings](./switch-from-npm.md#confirm-three-settings) covers the
+other two settings.
 
 ## Read the record
 
@@ -78,12 +76,15 @@ A command gives no message when `ix` cannot record it. Check these conditions:
 - The path contains no symbolic links.
 - You or root own each directory on the path, and no group or other user can
   write to it. A shared directory with the sticky bit, such as `/tmp`, is accepted.
-- You own `config.yaml`, and its mode is `600`.
+- You own `config.yaml` and `rust-state/confirmed-core.json`, and both have
+  mode `600`.
+- You confirmed the value with `ix config set` after the last change by another
+  program. `ix config doctor` names an unconfirmed value.
 
 These commands show the filesystem on Linux and correct the modes:
 
 ```sh
 findmnt -T ~/.config/ix -o FSTYPE
 chmod go-w ~/.config ~/.config/ix
-chmod 600 ~/.config/ix/config.yaml
+chmod 600 ~/.config/ix/config.yaml ~/.config/ix/rust-state/confirmed-core.json
 ```

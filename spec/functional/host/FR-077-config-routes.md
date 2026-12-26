@@ -19,6 +19,7 @@ The Rust host shall dispatch the four shipped configuration commands with the pi
 - `config set [plugin] <key> <value>` shall default to `core`, coerce scalars through the schema and accept JSON for arrays and objects. It shall report a successful update on stdout with the declared field and submitted value.
 - `config edit [plugin]` shall default to `core` and run the first selected editor from `VISUAL`, `EDITOR`, or `vi` with the staging path. The editor inherits the terminal streams. A completed valid edit reports success on stdout.
 - `config doctor` shall report registered user and project layers as valid, absent, or invalid and list unregistered YAML paths without reading their contents. Its origin metadata shall come from the same resolution as `config get`. It returns status `1` with its completed report when a registered input is invalid or unreadable or an enabled namespace directory cannot be listed. A directory failure produces a typed discovery incident and the report includes the available results from both layers. Unregistered files alone leave the status successful. Diagnostics use stderr, with stable error codes and sanitized field, layer and remedy information. Piped results contain no terminal control sequences.
+- `config takeover` is a Rust addition to the npm commands. [FR-204](./FR-204-take-over-shared-state.md) owns it.
 
 ## Acceptance Criteria
 

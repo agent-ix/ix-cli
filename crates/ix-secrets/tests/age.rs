@@ -524,7 +524,7 @@ fn links_and_special_files_in_the_store_are_aliases() {
 }
 
 #[test]
-#[trace("FR-080-AC-1", "FR-080-AC-3")]
+#[trace("FR-080-AC-1", "FR-080-AC-3", "FR-047-AC-4")]
 fn npm_format_is_readable_but_shared_age_rejects_mutations() {
     let tmp = private_tempdir();
     let root = root(&tmp);
@@ -649,7 +649,7 @@ fn invalid_identity_ciphertext_yaml_and_aliases_remain_typed() {
 }
 
 #[test]
-#[trace("FR-081-AC-1", "FR-081-AC-3", "FR-081-AC-4")]
+#[trace("FR-081-AC-1", "FR-081-AC-3", "FR-081-AC-4", "FR-047-AC-4")]
 fn import_keeps_all_namespaces_but_creates_separate_owner_only_state() {
     let tmp = private_tempdir();
     let root = root(&tmp);

@@ -206,6 +206,18 @@ fn config() -> Command {
                 .num_args(0..)
                 .action(ArgAction::Append),
         ]),
+        leaf(
+            "takeover",
+            "Let the Rust ix write the age store of the npm ix",
+        )
+        .args([
+            flag("undo")
+                .conflicts_with("yes")
+                .help("Return the age store to the npm ix"),
+            flag("yes")
+                .short('y')
+                .help("Confirm that no npm ix is in use, also outside PATH"),
+        ]),
     ])
 }
 
@@ -650,6 +662,7 @@ pub(crate) mod tests {
             .filter_map(|line| line.split_once('\t').map(|(path, _)| path))
             .filter(|path| !matches!(*path, "login" | "logout" | "whoami"))
             .chain([
+                "config takeover",
                 "completion",
                 "doctor",
                 "version",

@@ -100,9 +100,9 @@ impl AuthError {
             Self::ExpiredToken => Some("Run the login again."),
             Self::SessionChanged => Some("Run `ix whoami`, then log out again if needed."),
             Self::Configuration { .. } => Some("Run `ix config doctor`."),
-            Self::Secrets(error) if error.code() == SecretsErrorCode::SharedAgeReadOnly => {
-                Some("Set IX_AGE_STORE=isolated or use the operating-system keyring.")
-            }
+            Self::Secrets(error) if error.code() == SecretsErrorCode::SharedAgeReadOnly => Some(
+                "Run `ix config takeover`, set IX_AGE_STORE=isolated or use the operating-system keyring.",
+            ),
             _ => None,
         }
     }

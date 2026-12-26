@@ -56,10 +56,19 @@ pub fn select_backend<E>(
 /// The authority selected for age operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgeSelection {
-    /// The shared npm store, with read-only access.
+    /// The shared npm store. Its [`SharedWriter`] has write access.
     Shared,
     /// The operator-selected Rust store, with write access.
     Isolated,
+}
+
+/// The program that may write the shared store of a user root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SharedWriter {
+    /// The npm entrypoint. Rust only reads the store.
+    Npm,
+    /// This host, after the operator's takeover.
+    Rust,
 }
 
 /// The kind of requested age mutation.
@@ -82,16 +91,22 @@ pub enum AgeWriteRefusal {
 
 /// Authorizes the requested mutation before any credential storage operation.
 ///
+/// The `writer` of the shared store does not affect an isolated selection or an import.
+///
 /// # Errors
 /// Returns the refusal appropriate to the requested operation on shared age.
 pub const fn authorize_age_write(
     selection: AgeSelection,
+    writer: SharedWriter,
     mutation: AgeMutation,
 ) -> Result<(), AgeWriteRefusal> {
-    match (selection, mutation) {
-        (AgeSelection::Isolated, _) => Ok(()),
-        (AgeSelection::Shared, AgeMutation::Entry) => Err(AgeWriteRefusal::SharedReadOnly),
-        (AgeSelection::Shared, AgeMutation::Import) => {
+    match (selection, mutation, writer) {
+        (AgeSelection::Isolated, _, _)
+        | (AgeSelection::Shared, AgeMutation::Entry, SharedWriter::Rust) => Ok(()),
+        (AgeSelection::Shared, AgeMutation::Entry, SharedWriter::Npm) => {
+            Err(AgeWriteRefusal::SharedReadOnly)
+        }
+        (AgeSelection::Shared, AgeMutation::Import, _) => {
             Err(AgeWriteRefusal::IsolatedSelectionRequired)
         }
     }

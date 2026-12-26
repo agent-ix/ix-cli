@@ -90,7 +90,7 @@ The pure decisions in `crates/ix-secrets/src/policy.rs` have finite proofs in `c
 | Decision | Proved domain | Evidence outside the proof |
 |---|---|---|
 | Initial and recorded backend selection | All three modes, probe and validation success or failure with any 64-bit error identity, and every recorded result shape | Session tests count real probe and operation calls through a fake keyring. |
-| Age write authority | All four pairs of selection and mutation. `shared-age.fsl` states the same truth table independently. | Session and age tests compare store bytes and check for an absent root. |
+| Age write authority | All eight combinations of selection, recorded writer and mutation. `shared-age.fsl` states the same truth table independently. | Session and age tests exercise the record and runtime `PATH` guard, compare store bytes and check for an absent root. |
 | Catalog authorization | Present or absent registration and private reference, with any 32-bit values standing for the user root, source ID, publisher, endpoint and reference | Host tests read the actual registry, extract the private reference and count credential operations for absent, stale and unequal registrations. |
 
 The proofs do not cover filesystem, keyring, D-Bus, network or operating-system behavior.
