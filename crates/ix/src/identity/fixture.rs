@@ -69,7 +69,7 @@ impl Fake {
             .clone()
     }
 
-    fn api(&self, bearer: Option<&str>) -> Box<dyn KubernetesApi> {
+    pub(super) fn api(&self, bearer: Option<&str>) -> Box<dyn KubernetesApi> {
         Box::new(Api {
             fake: self.clone(),
             bearer: bearer.map(str::to_owned),

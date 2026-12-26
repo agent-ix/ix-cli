@@ -1861,6 +1861,7 @@ mod tests {
             request(Command::EmailTest("person@example.test".into())),
             &client,
             || Err(Failure::protocol()),
+            &mut Events::new(&mut |_| {}),
         );
         assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
         let log = host
