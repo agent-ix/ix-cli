@@ -90,11 +90,12 @@ pub(super) fn apps(responses: &Responses) -> Observed<Vec<App>> {
             App {
                 name: name.to_owned(),
                 namespace: namespace.to_owned(),
-                state: combined(
+                state: ReleaseState::of_workloads(
                     objects
                         .iter()
                         .map(|workload| state(workload, &replica_sets, &pods)),
-                ),
+                )
+                .unwrap_or(UNREADABLE),
                 version: version(name, &members),
                 images: images(&members, &own),
                 volumes: volumes(namespace, &members, &own, &claims),
@@ -158,24 +159,6 @@ fn state(
     } else {
         ReleaseDegraded::WorkloadPending
     })
-}
-
-/// The state of an app is its worst workload. Only an app without a wanted replica is at zero.
-fn combined(states: impl Iterator<Item = ReleaseState>) -> ReleaseState {
-    let rank = |state: &ReleaseState| match state {
-        ReleaseState::Degraded {
-            reason: ReleaseDegraded::WorkloadFailed,
-        } => 4,
-        ReleaseState::Unknown { .. } => 3,
-        ReleaseState::Degraded {
-            reason: ReleaseDegraded::WorkloadPending,
-        } => 2,
-        ReleaseState::Ready {} => 1,
-        ReleaseState::Degraded {
-            reason: ReleaseDegraded::ScaledToZero,
-        } => 0,
-    };
-    states.max_by_key(rank).unwrap_or(UNREADABLE)
 }
 
 /// The one value that the objects state.

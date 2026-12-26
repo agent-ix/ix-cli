@@ -80,6 +80,8 @@ pub enum FieldKind {
     Number,
     /// A coerced integer with inclusive lower and optional upper limits.
     Integer(u64, Option<u64>),
+    /// A TCP port number from 1 to 65535, or `auto`.
+    Port,
     /// A field whose explicit null is valid.
     Nullable(&'static FieldKind),
     /// A list of values with the given minimum length.
@@ -321,6 +323,11 @@ impl FieldKind {
                 integer(&value, min, max)
                     .ok_or_else(|| ConfigError::field(path, "expected an integer in range"))?,
             ),
+            (Self::Port, Value::String(text)) if text == "auto" => Value::String(text),
+            (Self::Port, value @ (Value::Number(_) | Value::String(_))) => Value::Number(
+                integer(&value, 1, Some(u64::from(u16::MAX)))
+                    .ok_or_else(|| ConfigError::field(path, self.expectation()))?,
+            ),
             (Self::Array(item, min), Value::Array(items)) if items.len() >= min => {
                 let mut validated = Vec::with_capacity(items.len());
                 for item_value in items {
@@ -355,6 +362,7 @@ impl FieldKind {
             Self::Choice(_) => "expected a declared value",
             Self::ExactBoolean | Self::StrictBoolean => "expected true or false",
             Self::Number | Self::Integer(..) => "expected a number",
+            Self::Port => "expected auto or a port from 1 to 65535",
             Self::Nullable(kind) => kind.expectation(),
             Self::Array(..) => "expected a list of the required length",
             Self::Record(_) | Self::Object(..) => "expected a mapping",

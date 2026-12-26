@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+// FR-209: the exit rule of a local status command against the reported state.
+//   fsl analyze --format json exit.analyze.json
+language "ix:native" edition "1-draft";
+profile v = "filament.model.complete/v1";
+model C = "ix-cli/cluster-exit";
+
+post ObserveTo using v on C::Cluster::observe { true }
+
+// FR-209 exit rule. A status read. Absent and halted send
+// no Kubernetes request, so no app read can fail there.
+post StatusTo using v on C::Cluster::status {
+  self.reported = self.state
+    and ((self.state = C::State::Absent or self.state = C::State::Halted) implies not self.appFailed)
+    and ((self.state = C::State::UnknownMembers or self.state = C::State::UnknownApi or self.appFailed)
+      implies self.exit = 1)
+    and (not (self.state = C::State::UnknownMembers or self.state = C::State::UnknownApi or self.appFailed)
+      implies self.exit = 0)
+}
+
+// Exit status against the state that was reported.
+invariant UnknownExitsOne using v on C::Cluster at current {
+  (self.reported = C::State::UnknownMembers or self.reported = C::State::UnknownApi) implies self.exit = 1
+}
+invariant AbsentAndHaltedExitZero using v on C::Cluster at current {
+  (self.reported = C::State::Absent or self.reported = C::State::Halted) implies self.exit = 0
+}
+invariant ExitOneNeedsFailedRead using v on C::Cluster at current {
+  self.exit = 1 implies (self.reported = C::State::UnknownMembers or self.reported = C::State::UnknownApi
+    or self.appFailed)
+}
+// The exit status covers the whole report, so a ready cluster with an unreadable app part exits 1.
+invariant CompleteReadyExitsZero using v on C::Cluster at current {
+  (self.reported = C::State::Ready and not self.appFailed) implies self.exit = 0
+}
+possible ReadyWithFailedAppReadExitsOne using v over (c: C::Cluster) {
+  c.reported = C::State::Ready and c.appFailed and c.exit = 1
+}

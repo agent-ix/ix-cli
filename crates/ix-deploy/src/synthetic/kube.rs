@@ -38,6 +38,8 @@ pub struct State {
     pub jobs: BTreeMap<String, &'static str>,
     /// Workloads whose controller never finishes a rollout.
     pub stalled: BTreeSet<String>,
+    /// Paths whose reads fail with a server error.
+    pub unreadable: BTreeSet<String>,
     /// Runs before each request with its verb and path.
     pub interference: Option<Interference>,
 }
@@ -227,6 +229,7 @@ impl Api {
         state.requests.push(line.clone());
         let body = serde_json::from_slice(request.body).unwrap_or(Value::Null);
         let reply = match request.method {
+            ApiMethod::Get if state.unreadable.contains(path) => refusal(500),
             ApiMethod::Get => {
                 if let Some(document) = discovery(path) {
                     json_reply(200, &document)

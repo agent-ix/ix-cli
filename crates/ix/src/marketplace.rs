@@ -12,10 +12,10 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_marketplace::{
-    CatalogCache, CatalogCredentialRef, CatalogError, CatalogErrorCode, CatalogIndex, CatalogRow,
-    CatalogSource, CatalogSourceId, ContributionKind, GitRevision, HttpsEndpoint, INDEX_FILENAME,
-    LocalCatalogPath, Marketplace, MetadataOrigin, NativeFetcher, PublisherId, SearchMode,
-    SearchRequest, SourceLocation, write_index,
+    CatalogCredentialRef, CatalogError, CatalogErrorCode, CatalogIndex, CatalogRow, CatalogSource,
+    CatalogSourceId, ContributionKind, GitRevision, HttpsEndpoint, INDEX_FILENAME,
+    LocalCatalogPath, Marketplace, NativeFetcher, PublisherId, SearchMode, SearchRequest,
+    SourceLocation, write_index,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Alignment, Column, Renderer};
@@ -24,7 +24,7 @@ use serde::Serialize;
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::secrets::catalog::{CatalogCredentials, configured_sources, registry};
+use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources, registry};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -212,7 +212,7 @@ impl RegistryAction<'_> {
                 mode,
                 json,
             } => {
-                let cache = CatalogCache::new(roots.cache().join("marketplace"));
+                let cache = catalog_cache(&roots);
                 let credentials = CatalogCredentials::new(&roots);
                 let marketplace = Marketplace::try_new(
                     configured_sources(roots.user())?,
@@ -467,10 +467,6 @@ fn render_rows(
     let rows: Vec<_> = rows
         .iter()
         .map(|row| {
-            let origin = match row.origin {
-                MetadataOrigin::Fetched => "fetched",
-                MetadataOrigin::Cached => "cached",
-            };
             let kinds: Vec<_> = row
                 .contributions
                 .iter()
@@ -481,7 +477,7 @@ fn render_rows(
                 format!("{}/{}", row.publisher, row.name),
                 row.version.to_string(),
                 kinds.join(", "),
-                format!("{origin}, {}s", row.age_seconds),
+                format!("{}, {}s", row.origin.as_str(), row.age_seconds),
             ]
         })
         .collect();

@@ -9,6 +9,7 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use ix_cluster::{ReleaseDegraded, ReleaseState, ReleaseUnknown};
 use ix_marketplace::ArtifactDigest;
 use ix_secrets::SecretValue;
 use ix_trace_rs::trace;
@@ -102,8 +103,10 @@ struct LostReply {
     release: &'static str,
     code: DeployErrorCode,
     commits: bool,
-    ready: bool,
+    degraded: Option<ReleaseDegraded>,
 }
+
+const PENDING: Option<ReleaseDegraded> = Some(ReleaseDegraded::WorkloadPending);
 
 struct Session {
     guarded: bool,
@@ -114,6 +117,8 @@ struct Session {
     change: ImageChange,
     workloads: Workloads,
     watches: usize,
+    /// Whether the release cannot be read after a Helm command.
+    unreadable: bool,
     /// Secret names that no declared source can supply.
     unresolved: BTreeSet<String>,
     log: Log,
@@ -141,6 +146,7 @@ impl Session {
                 log: log.clone(),
             },
             watches: 0,
+            unreadable: false,
             unresolved: BTreeSet::new(),
             log,
         })
@@ -152,7 +158,7 @@ impl Session {
             ReleaseObservation::Deployed {
                 revision,
                 intent: Some(release.intent()?),
-                ready,
+                degraded: if ready { None } else { PENDING },
             },
         );
         Ok(())
@@ -168,12 +174,14 @@ impl ApplySession for Session {
         "guarded-context"
     }
 
-    fn preflight(&mut self, _: &Plan) -> Result<(), DeployError> {
-        if self.guarded {
-            Ok(())
-        } else {
-            Err(failure(DeployErrorCode::Unavailable))
+    fn preflight(
+        &mut self,
+        plan: &Plan,
+    ) -> Result<BTreeMap<ReleaseKey, ReleaseState>, DeployError> {
+        if !self.guarded {
+            return Err(failure(DeployErrorCode::Unavailable));
         }
+        states(self, plan)
     }
 
     fn credential_available(
@@ -186,6 +194,16 @@ impl ApplySession for Session {
     }
 
     fn observe(&mut self, release: &DesiredRelease) -> Result<ReleaseObservation, DeployError> {
+        let dispatched = format!("helm {}", release.key().name().as_str());
+        if self.unreadable
+            && self
+                .log
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&dispatched)
+        {
+            return Err(failure(DeployErrorCode::Unavailable));
+        }
         Ok(self
             .releases
             .get(release.key())
@@ -230,7 +248,7 @@ impl ApplySession for Session {
                 ReleaseObservation::Deployed {
                     revision: 1,
                     intent: Some(release.intent()?),
-                    ready: lost.is_some_and(|reply| reply.ready),
+                    degraded: lost.map_or(PENDING, |reply| reply.degraded),
                 },
             );
         }
@@ -258,13 +276,28 @@ impl ApplySession for Session {
             ReleaseObservation::Deployed {
                 revision,
                 intent: Some(release.intent()?),
-                ready: reports
+                degraded: reports
                     .iter()
-                    .all(|report| report.state == WorkloadState::Ready),
+                    .any(|report| report.state != WorkloadState::Ready)
+                    .then_some(ReleaseDegraded::WorkloadFailed),
             },
         );
         Ok(reports)
     }
+}
+
+/// The state of every planned release, from the same observation that an attempt uses.
+fn states(
+    session: &mut impl ApplySession,
+    plan: &Plan,
+) -> Result<BTreeMap<ReleaseKey, ReleaseState>, DeployError> {
+    plan.releases()
+        .iter()
+        .map(|release| {
+            let state = session.observe(release)?.state(release.intent()?);
+            Ok((release.key().clone(), state))
+        })
+        .collect()
 }
 
 fn outcomes(reports: &[ApplyReport]) -> Vec<Outcome> {
@@ -282,6 +315,10 @@ fn assert_reports_agree(reports: &[ApplyReport]) -> Test {
                 assert!(terminal.contains(value), "{pointer}: {terminal}");
             }
         }
+        assert!(
+            terminal.contains(&format!("release {}", report.state)),
+            "{terminal}"
+        );
         for (rows, name) in [("nodes", "/node"), ("workloads", "/workload/name")] {
             for row in record
                 .get(rows)
@@ -335,7 +372,7 @@ fn apply_recovers_a_lost_helm_reply_without_a_duplicate_upgrade() -> Test {
         release: "one",
         code: DeployErrorCode::Indeterminate,
         commits: true,
-        ready: false,
+        degraded: PENDING,
     });
     let reports = plan.apply(&mut session, true)?;
     assert_eq!(outcomes(&reports), [Outcome::Converged; 2]);
@@ -386,7 +423,7 @@ fn a_failed_release_blocks_its_dependent_and_keeps_committed_siblings() -> Test 
             release: "producer",
             code: DeployErrorCode::Provider,
             commits: false,
-            ready: false,
+            degraded: PENDING,
         });
         let reports = plan.apply(&mut session, keep_going)?;
         assert_eq!(
@@ -433,7 +470,7 @@ fn an_uncommitted_revision_does_not_resolve_a_lost_or_canceled_dispatch() -> Tes
             release: "uncertain",
             code: lost,
             commits: false,
-            ready: false,
+            degraded: PENDING,
         });
         let reports = plan.apply(&mut session, true)?;
         assert_eq!(
@@ -482,11 +519,52 @@ fn an_interrupted_commit_converges_only_when_no_restart_is_owed() -> Test {
             release: "demo",
             code: DeployErrorCode::Interrupted,
             commits: true,
-            ready: true,
+            degraded: None,
         });
         let reports = plan.apply(&mut session, true)?;
         assert_eq!(outcomes(&reports), [expected]);
         assert_eq!(session.watches, 0, "an interruption starts no more work");
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-210-AC-4")]
+fn the_state_after_a_lost_reply_is_the_next_observation() -> Test {
+    let root = TempDir::new()?;
+    project(root.path(), "demo")?;
+    let degraded = |reason| ReleaseState::Degraded { reason };
+    let unreadable = ReleaseState::Unknown {
+        reason: ReleaseUnknown::Unreadable,
+    };
+    for (commits, committed, readable, expected) in [
+        (false, None, true, ReleaseState::Absent {}),
+        (true, None, true, ReleaseState::Ready {}),
+        (
+            true,
+            PENDING,
+            true,
+            degraded(ReleaseDegraded::WorkloadPending),
+        ),
+        (true, None, false, unreadable),
+    ] {
+        let plan = rendered(source(root.path(), &["demo"], None)?, RenderMode::Install)?;
+        let mut session = Session::new()?;
+        session.unreadable = !readable;
+        session.reply = Some(LostReply {
+            release: "demo",
+            code: DeployErrorCode::Interrupted,
+            commits,
+            degraded: committed,
+        });
+        let reports = plan.apply(&mut session, true)?;
+        assert_eq!(session.take_log(), ["helm demo"]);
+        assert_eq!(
+            reports.first().map(|report| report.state),
+            Some(expected),
+            "{reports:?}"
+        );
+        assert_reports_agree(&reports)?;
     }
     Ok(())
 }
@@ -503,7 +581,7 @@ fn a_release_that_appeared_after_its_install_render_is_refused() -> Test {
         ReleaseObservation::Deployed {
             revision: 1,
             intent: Some(plan_with_tag(root.path(), "other")?),
-            ready: true,
+            degraded: None,
         },
     );
     let reports = plan.apply(&mut session, false)?;
@@ -738,7 +816,7 @@ fn umbrella_children_report_under_one_committed_release() -> Test {
         release: "demo",
         code: DeployErrorCode::Provider,
         commits: false,
-        ready: false,
+        degraded: PENDING,
     });
     let reports = plan.apply(&mut session, true)?;
     assert_eq!(outcomes(&reports), [Outcome::Failed]);
@@ -1032,7 +1110,10 @@ impl ApplySession for Guarded {
         "guarded-context"
     }
 
-    fn preflight(&mut self, plan: &Plan) -> Result<(), DeployError> {
+    fn preflight(
+        &mut self,
+        plan: &Plan,
+    ) -> Result<BTreeMap<ReleaseKey, ReleaseState>, DeployError> {
         for release in plan.releases() {
             let scope = release
                 .scope()
@@ -1053,7 +1134,7 @@ impl ApplySession for Guarded {
         {
             live.version += 1;
         }
-        Ok(())
+        states(self, plan)
     }
 
     fn observe(&mut self, _: &DesiredRelease) -> Result<ReleaseObservation, DeployError> {
@@ -1086,7 +1167,7 @@ impl ApplySession for Guarded {
         self.revision = Some(ReleaseObservation::Deployed {
             revision: 2,
             intent: Some(release.intent()?),
-            ready: true,
+            degraded: None,
         });
         Ok(())
     }

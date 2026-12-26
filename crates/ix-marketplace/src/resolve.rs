@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ix_trace_rs::implements;
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 
 use crate::index::newest_first;
 use crate::lock::{MAX_LOCK_ARTIFACTS, check_cycles};
@@ -62,6 +62,8 @@ impl ResolutionRequest<'_> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Resolution {
     lock: ResolutionLock,
+    /// Host requirements that the selected releases state.
+    hosts: Vec<VersionReq>,
     pub(crate) skipped: Vec<CatalogSourceId>,
 }
 
@@ -70,6 +72,13 @@ impl Resolution {
     #[must_use]
     pub fn into_lock(self) -> ResolutionLock {
         self.lock
+    }
+
+    /// Returns a stated requirement of a selected release that this `ix` version does not meet.
+    #[must_use]
+    #[implements("FR-188-AC-1")]
+    pub fn unmet_host(&self, ix: &Version) -> Option<&VersionReq> {
+        self.hosts.iter().find(|host| !host.matches(ix))
     }
 
     /// Returns the sources without a published index, which took no part in the selection.
@@ -368,6 +377,10 @@ impl<'a> Resolver<'a> {
     }
 
     fn lock(&self, selected: &Selections<'a>) -> Result<Resolution, CatalogError> {
+        let hosts = selected
+            .values()
+            .filter_map(|choice| choice.release.host.clone())
+            .collect();
         let artifacts = selected
             .iter()
             .map(|(module, choice)| {
@@ -394,6 +407,7 @@ impl<'a> Resolver<'a> {
         )
         .map(|lock| Resolution {
             lock,
+            hosts,
             skipped: Vec::new(),
         })
     }

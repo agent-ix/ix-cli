@@ -1,0 +1,126 @@
+{
+  "format": "native-analyze/1",
+  "request": {
+    "models": [
+      {
+        "format": "native-model-unit/1",
+        "source": {
+          "file": "cluster-model.fsl",
+          "authority": "agent-ix",
+          "identity": "ix-cli:cluster-model",
+          "document": "ClusterModel",
+          "formal_revision": 1
+        }
+      }
+    ],
+    "program": {
+      "source": {
+        "file": "cluster-lifecycle.fsl",
+        "authority": "agent-ix",
+        "identity": "ix-cli:cluster-lifecycle",
+        "document": "ClusterRules",
+        "formal_revision": 1
+      }
+    },
+    "documents": [
+      {
+        "file": "rows.start.json"
+      }
+    ],
+    "items": [
+      {
+        "claim": "ReachAbsent"
+      },
+      {
+        "claim": "ReachCreating"
+      },
+      {
+        "claim": "ReachReady"
+      },
+      {
+        "claim": "ReachDegraded"
+      },
+      {
+        "claim": "ReachHalting"
+      },
+      {
+        "claim": "ReachHalted"
+      },
+      {
+        "claim": "ReachStarting"
+      },
+      {
+        "claim": "ReachDeleting"
+      },
+      {
+        "claim": "ReachUnknownMembers"
+      },
+      {
+        "claim": "ReachUnknownApi"
+      },
+      {
+        "claim": "CanReachReady"
+      },
+      {
+        "claim": "CanReachAbsent"
+      },
+      {
+        "claim": "InitFromAbsent"
+      },
+      {
+        "claim": "InitFromReady"
+      },
+      {
+        "claim": "InitFromDegraded"
+      },
+      {
+        "claim": "InitFromHalted"
+      },
+      {
+        "claim": "InitFromUnknownApi"
+      },
+      {
+        "claim": "StopFromReady"
+      },
+      {
+        "claim": "StopFromDegraded"
+      },
+      {
+        "claim": "StopFromHalted"
+      },
+      {
+        "claim": "StopFromUnknownApi"
+      },
+      {
+        "claim": "StartFromReady"
+      },
+      {
+        "claim": "StartFromDegraded"
+      },
+      {
+        "claim": "StartFromHalted"
+      },
+      {
+        "claim": "StartFromUnknownApi"
+      },
+      {
+        "claim": "DownFromReady"
+      },
+      {
+        "claim": "DownFromDegraded"
+      },
+      {
+        "claim": "DownFromHalted"
+      },
+      {
+        "claim": "DownFromUnknownApi"
+      },
+      {
+        "claim": "NoMutationFromUnknownMembers"
+      },
+      {
+        "claim": "NoStopStartDownFromAbsent"
+      }
+    ]
+  }
+}

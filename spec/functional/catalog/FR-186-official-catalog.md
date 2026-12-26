@@ -36,6 +36,19 @@ as the source, then the host shall report the same answer as a failure. Every
 other fetch, validation or cache failure is reported as
 [FR-073](./FR-073-catalog-search-and-cache.md) requires.
 
+A distribution can carry a bundled catalog: the directory `ix-catalog` beside the
+`ix` executable, with an `ix-index.json` of the publisher `agent-ix` and the
+packages at the locations that the index names. It is a copy of a part of the
+official catalog. No setting names another directory. The host shall use it for
+the `official` source only when no snapshot is cached and the host is offline,
+the index is not published, or the fetch fails or times out. Search rows then
+have the origin `bundled`. A module that is installed from it has the source
+`official`. The host shall never copy a bundled index to the snapshot cache, so
+the next successful fetch replaces it. If the bundled index is present and
+invalid, then the host shall report `catalog_index_invalid`. A distribution
+without this directory has no bundled catalog, and the rules above apply
+unchanged.
+
 `IX_OFFICIAL_CATALOG=off` removes the source from the host for one environment,
 such as a site without network access. `on` and an unset value keep it. If the
 setting has another value, then the host shall refuse it.
@@ -63,6 +76,7 @@ A change that adds or changes a published entry runs `ix module validate` and
 | FR-186-AC-3 | With no published index and no snapshot, online and offline, a search over all sources returns the rows of the other sources, one note and exit 0. A search that names `official` fails. A 404 with a cached snapshot, a timeout and an invalid index are reported as failures. | Test |
 | FR-186-AC-4 | With `IX_OFFICIAL_CATALOG=off` the source list has only operator registrations and no request reaches the official host. An unknown value is refused. | Test |
 | FR-186-AC-5 | A source list with a second publisher, a review and a withdrawal yields an index that carries them. A list with `assignments` is refused. | Test |
+| FR-186-AC-6 | With a bundled catalog and no snapshot, an offline search and a search with an unpublished or unreachable index return the bundled rows with the origin `bundled`, no note and exit 0, and write no snapshot. With a cached snapshot the bundled index is not used. An invalid bundled index is reported. | Test |
 
 ## Dependencies
 

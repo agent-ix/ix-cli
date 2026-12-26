@@ -144,8 +144,9 @@ impl<'a, E: Executor> Helm<'a, E> {
         let mut scopes = BTreeMap::new();
         for release in plan.releases() {
             let storage = revision::secret_key(release.key(), 1)?.collection();
-            let recorded = kube.list(&storage, Some(&revision::selector(release.key())))?;
-            let mode = if recorded.is_empty() {
+            let recorded = kube.list(&storage, Some(&revision::selector(release.key())));
+            // The apply reads the list again and reports a release that it cannot read.
+            let mode = if recorded.is_ok_and(|recorded| recorded.is_empty()) {
                 RenderMode::Install
             } else {
                 RenderMode::Upgrade
@@ -179,12 +180,10 @@ impl<'a, E: Executor> Helm<'a, E> {
                 continue;
             }
             let state =
-                optional_evidence(self.observe(context, release))?.unwrap_or(ReleaseState::Unknown);
+                optional_evidence(self.observe(context, release))?.unwrap_or(Listed::Unknown);
             let (scope, change) = match state {
-                ReleaseState::Absent => {
-                    (self.render(release, RenderMode::Install)?, Change::Install)
-                }
-                ReleaseState::Deployed(revision) => {
+                Listed::Absent => (self.render(release, RenderMode::Install)?, Change::Install),
+                Listed::Deployed(revision) => {
                     let scope = self.render(release, RenderMode::Upgrade)?;
                     let change = if mode == PreviewMode::Diff {
                         match optional_evidence(self.stored(context, release, revision))? {
@@ -199,11 +198,11 @@ impl<'a, E: Executor> Helm<'a, E> {
                     };
                     (scope, change)
                 }
-                ReleaseState::Unknown if mode == PreviewMode::Diff => {
+                Listed::Unknown if mode == PreviewMode::Diff => {
                     changes.insert(release.key().clone(), Change::Indeterminate);
                     continue;
                 }
-                ReleaseState::Unknown => {
+                Listed::Unknown => {
                     return Err(DeployError::new(
                         DeployErrorCode::Indeterminate,
                         "Cannot validate an install or upgrade without observing the selected Helm release.",
@@ -264,11 +263,7 @@ impl<'a, E: Executor> Helm<'a, E> {
     }
 
     #[implements("FR-109-AC-2", "FR-114-AC-1", "FR-114-AC-4")]
-    fn observe(
-        &self,
-        context: &Context,
-        release: &DesiredRelease,
-    ) -> Result<ReleaseState, DeployError> {
+    fn observe(&self, context: &Context, release: &DesiredRelease) -> Result<Listed, DeployError> {
         let pattern = format!("^{}$", release.key.name().as_str());
         let mut command = args([
             "list", "--max", "2", "--output", "json", "--filter", &pattern,
@@ -283,7 +278,7 @@ impl<'a, E: Executor> Helm<'a, E> {
             )
         })?;
         match rows.as_slice() {
-            [] => Ok(ReleaseState::Absent),
+            [] => Ok(Listed::Absent),
             [row]
                 if row.name == release.key.name().as_str()
                     && row.namespace == release.key.namespace().as_str()
@@ -294,9 +289,9 @@ impl<'a, E: Executor> Helm<'a, E> {
                     .parse::<u64>()
                     .ok()
                     .filter(|revision| *revision > 0)
-                    .map_or(ReleaseState::Unknown, ReleaseState::Deployed))
+                    .map_or(Listed::Unknown, Listed::Deployed))
             }
-            _ => Ok(ReleaseState::Unknown),
+            _ => Ok(Listed::Unknown),
         }
     }
 
@@ -447,7 +442,8 @@ fn stage_values(
     Ok(files)
 }
 
-enum ReleaseState {
+/// What `helm list` states about one release.
+enum Listed {
     Absent,
     Deployed(u64),
     Unknown,

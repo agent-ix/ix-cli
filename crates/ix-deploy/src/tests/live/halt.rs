@@ -125,6 +125,12 @@ fn a_release_of_another_chart_survives_with_the_claims_of_its_namespace() -> Tes
     let report = fixture.session(|session, _, _| session.halt(&foreign, true))?;
     let row = report.releases.first().ok_or("no row")?;
     assert_eq!(row.outcome, HaltOutcome::Failed);
+    assert_eq!(
+        row.state,
+        ReleaseState::Unknown {
+            reason: ReleaseUnknown::ForeignOwner
+        }
+    );
     assert!(
         row.message
             .as_deref()

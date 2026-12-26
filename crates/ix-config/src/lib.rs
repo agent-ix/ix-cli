@@ -13,7 +13,7 @@ mod snapshot;
 mod storage;
 
 pub use error::{ConfigError, ErrorCode};
-pub use legacy::{CORE, LOCAL, LocalIngress, UPDATE};
+pub use legacy::{CLUSTERS, CORE, ClusterPorts, LOCAL, LocalIngress, UPDATE};
 pub use roots::{ConfigRoots, Environment};
 pub use schema::{Field, FieldKind, Namespace, NamespaceId};
 pub use snapshot::{ConfigSnapshot, FileState, FlagOverride, Incident, LayerFile, Origin};

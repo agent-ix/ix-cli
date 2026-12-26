@@ -13,8 +13,21 @@ IX_KIND_CLUSTER_NAME=trial ix local init --http-port auto --https-port auto
 takes a port number. `IX_CLUSTER_HTTP_PORT` and `IX_CLUSTER_HTTPS_PORT` set the
 same values. A cluster keeps the ports it was created with.
 
-Its kubeconfig context is `kind-trial`. Because it was created on chosen ports,
-its host data is in `~/.ix/clusters/trial`. A port setting never moves the data of
+To keep the ports of a cluster in your configuration, add an entry with its name to
+`config.d/clusters.yaml`:
+
+```yaml
+trial:
+  httpPort: 8080
+  httpsPort: auto
+```
+
+`ix config set clusters trial.httpPort 8080` writes the same entry. A flag has
+precedence over a variable, and a variable over the entry. Other clusters are not
+affected. The npm `ix` does not read this file.
+
+The kubeconfig context of `trial` is `kind-trial`. Because it was created on chosen
+ports, its host data is in `~/.ix/clusters/trial`. A port setting never moves the data of
 a cluster that already exists.
 
 ## State of a cluster
@@ -24,6 +37,11 @@ With `--json`, they and `ix local list` write the same
 [report](schemas/local-report.schema.json), which also lists the apps. Exit
 status `1` means that a read failed. An absent, stopped or degraded cluster exits
 `0`, so read `cluster.state`.
+
+The rows of `ix local up` and `ix local halt` give the state of each release
+beside its outcome. While the state of one release is unknown, a deployment changes
+nothing. For `operation_pending` the row has the halt command that recovers the
+release.
 
 ## Throwaway cluster
 
@@ -43,6 +61,16 @@ without the identity service.
 
 The run uses your configuration, installed modules and registry token, but not the
 host data of your everyday cluster.
+
+A test suite whose Kubernetes client reads `KUBECONFIG` uses the new cluster
+without a change:
+
+```sh
+ix local ephemeral run --profile agent-ix/stack:development -- pytest tests/e2e
+```
+
+Its requests to a service must go to `IX_CLUSTER_HTTP_URL` or
+`IX_CLUSTER_HTTPS_URL`, because the cluster is not on ports 80 and 443.
 
 `ix local ephemeral cleanup` deletes clusters that a stopped run left behind, and
 no other cluster. It uses the Docker daemon of that run. `deleted` means that the

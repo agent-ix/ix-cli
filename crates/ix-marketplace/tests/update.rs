@@ -42,6 +42,7 @@ fn digest() -> ArtifactDigest {
 
 fn entry(name: &str, version: &str, dependencies: &[(&str, &str)]) -> CatalogEntry {
     let release = CatalogRelease {
+        host: None,
         artifacts: vec![PlatformArtifact {
             platform: platform(),
             digest: digest(),
@@ -222,6 +223,7 @@ fn each_active_module_has_one_standing() {
     let actual: Vec<_> = statuses.iter().map(|status| &status.standing).collect();
     let behind = |version: &str| ModuleStanding::Behind {
         available: version.parse().unwrap(),
+        needs_host: None,
     };
     assert_eq!(
         actual,
@@ -247,6 +249,7 @@ fn a_version_that_another_active_module_excludes_is_not_behind() {
     ]);
     let behind = ModuleStanding::Behind {
         available: "1.1.0".parse().unwrap(),
+        needs_host: None,
     };
     let of = |names: &[&str], pinned: &[&str]| -> Vec<_> {
         fixture
@@ -268,6 +271,7 @@ fn a_version_that_another_active_module_excludes_is_not_behind() {
     // Without the bundle the newer member is selectable.
     let newer = ModuleStanding::Behind {
         available: "2.0.0".parse().unwrap(),
+        needs_host: None,
     };
     assert_eq!(of(&["alpha", "member"], &[]), [behind, newer]);
 }

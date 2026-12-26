@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 
 use ix_config::ConfigRoots;
 use ix_marketplace::{
-    CatalogAuthorization, CatalogCredentialLookup, CatalogCredentialRef, CatalogError,
-    CatalogErrorCode, CatalogSource, CatalogSources, SourceLocation,
+    CatalogAuthorization, CatalogCache, CatalogCredentialLookup, CatalogCredentialRef,
+    CatalogError, CatalogErrorCode, CatalogSource, CatalogSources, SourceLocation,
 };
 use ix_secrets::policy::authorizes_catalog;
 use ix_secrets::{
@@ -53,6 +53,19 @@ pub(crate) fn configured_sources(root: &Path) -> Result<Vec<CatalogSource>, Cata
     }
     sources.extend(registry(root).list()?);
     Ok(sources)
+}
+
+/// The snapshots of this configuration, with the catalog that this distribution carries.
+///
+/// A distribution carries its catalog in the directory `ix-catalog` beside the `ix` executable.
+#[implements("FR-186-AC-6", "FR-187-AC-1")]
+pub(crate) fn catalog_cache(roots: &ConfigRoots) -> CatalogCache {
+    let cache = CatalogCache::new(roots.cache().join("marketplace"));
+    let executable = std::env::current_exe().and_then(|path| path.canonicalize());
+    match executable.ok().as_deref().and_then(Path::parent) {
+        Some(directory) => cache.with_bundle(directory.join("ix-catalog")),
+        None => cache,
+    }
 }
 
 /// Lazy credential port. Public and cached reads leave the session uninitialized.

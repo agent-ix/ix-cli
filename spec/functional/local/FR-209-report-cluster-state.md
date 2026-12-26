@@ -29,7 +29,7 @@ A pod is unhealthy when its phase is neither `Running` nor `Succeeded`, or when 
 
 If a cluster observation fails, is denied or is malformed, then the controller shall report `unknown` with its reason and stable code and keep the parts that it proved. If a later read of an app part fails, then the controller shall mark only this part `unreadable`.
 
-A report is incomplete only when a read failed. The controller shall write an incomplete report and exit 1. It shall exit 0 for every complete report, whether the state is `absent`, `halted`, `degraded` or `ready`. The text output follows the same rule and prints a healthy summary only for `ready`.
+A report is incomplete only when a read failed. The controller shall write an incomplete report and exit 1. It shall exit 0 for every complete report, whether the state is `absent`, `halted`, `degraded` or `ready`. The exit status covers the whole document and not only the member `state`. A `ready` cluster with an unreadable app part therefore exits 1. The text output follows the same rule and prints a healthy summary only for `ready`.
 
 If another process holds the cluster lease, then the controller shall report the holder `held` beside the observed state. The lease check returns at once and releases a lease that it obtained. So that this check cannot fail a concurrent mutation, a mutation shall retry a refused lease for up to one second before it reports `cluster_busy`.
 

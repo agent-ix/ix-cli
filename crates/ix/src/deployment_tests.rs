@@ -704,7 +704,7 @@ fn a_halt_removes_the_selected_releases_and_reports_absent_ones() -> Test {
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
     for line in [
         "apps/suite  — absent",
-        "apps/first  — removed",
+        "apps/first  — removed, release halted",
         "apps/second  — absent",
         "Halted 3 release(s).",
     ] {
@@ -731,8 +731,38 @@ fn a_halt_removes_the_selected_releases_and_reports_absent_ones() -> Test {
 
     let (exit, stdout, _) = fixture.halt(&[])?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
-    place(&stdout, "apps/other  — removed")?;
+    place(&stdout, "apps/other  — removed, release halted")?;
     place(&stdout, "Deleted 1 persistent volume claim(s).")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-210-AC-3")]
+fn a_failed_halt_prints_the_state_that_remains() -> Test {
+    let mut fixture = Fixture::new()?;
+    fixture.checkout("first", &[CONFIG])?;
+    cataloged(&mut fixture, &["service/first@1.0.0#apps"])?;
+    assert_eq!(fixture.up(&["first"])?.0?, ExitCode::SUCCESS);
+    // Another writer replaces the owned object just before its deletion.
+    let target = "/api/v1/namespaces/apps/configmaps/first";
+    fixture.api.state().interference = Some(Box::new(move |line, state| {
+        if line == format!("DELETE {target}")
+            && let Some(object) = state.remove(target)
+        {
+            state.insert(target, object);
+        }
+    }));
+    let (exit, stdout, _) = fixture.halt(&["first"])?;
+    assert_eq!(exit?, ExitCode::from(1), "{stdout}");
+    place(
+        &stdout,
+        "apps/first\n    failed, release unknown (operation_pending): ",
+    )?;
+
+    fixture.api.state().interference = None;
+    let (exit, stdout, _) = fixture.halt(&["first"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
+    place(&stdout, "apps/first  — removed, release halted")?;
     Ok(())
 }
 
@@ -1141,7 +1171,7 @@ fn an_image_umbrella_shows_its_children_and_pulls_with_the_stored_token() -> Tes
 
     let (exit, stdout, _) = fixture.halt(&["suite"])?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
-    place(&stdout, "apps/suite  — removed")?;
+    place(&stdout, "apps/suite  — removed, release halted")?;
     Ok(())
 }
 
@@ -1170,7 +1200,7 @@ fn a_halt_finds_a_release_only_in_its_selected_namespace() -> Test {
     assert!(exists("first"));
     let (exit, stdout, _) = fixture.halt(&[&["first"], &custom[..]].concat())?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
-    place(&stdout, "custom/first  — removed")?;
+    place(&stdout, "custom/first  — removed, release halted")?;
     assert!(!exists("first"));
 
     // The catalog does not name these releases, so only the option tells their namespace.
@@ -1181,7 +1211,10 @@ fn a_halt_finds_a_release_only_in_its_selected_namespace() -> Test {
         assert!(exists(release));
         let (exit, stdout, _) = fixture.halt(&[&[name], &custom[..]].concat())?;
         assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
-        place(&stdout, &format!("custom/{release}  — removed"))?;
+        place(
+            &stdout,
+            &format!("custom/{release}  — removed, release halted"),
+        )?;
         assert!(!exists(release));
     }
 

@@ -3,11 +3,12 @@
 
 //! Observe and restart one workload under a committed revision (FR-110 and FR-162).
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use ix_cluster::Executor;
-use ix_cluster::workload::current_pods;
+use ix_cluster::{Executor, ReleaseDegraded, ReleaseState};
 use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
@@ -36,6 +37,8 @@ pub(super) struct Watcher<'a, E> {
     pub(super) installed: Option<&'a str>,
     pub(super) limit: Duration,
     pub(super) events: &'a Sender<DeployEvent>,
+    /// Last reported state of each workload.
+    pub(super) reported: Mutex<BTreeMap<ObjectKey, ReleaseState>>,
 }
 
 impl<E: Executor> Watcher<'_, E> {
@@ -51,36 +54,36 @@ impl<E: Executor> Watcher<'_, E> {
         })
     }
 
-    fn snapshot(&self, workload: &ObjectKey, live: &Value) -> Result<Rollout, DeployError> {
-        if rollout::is_finished(live) {
-            return Ok(rollout::rollout(live, &[]));
-        }
-        let namespace = workload.namespace();
-        let selector = rollout::selector(live)
-            .ok_or_else(|| unavailable("A workload has no plain pod selector."))?;
-        let sets = if workload.kind() == "Deployment" {
-            let path = format!("/apis/apps/v1/namespaces/{namespace}/replicasets");
-            self.kube.list(&path, Some(&selector))?
-        } else {
-            Vec::new()
-        };
-        let path = format!("/api/v1/namespaces/{namespace}/pods");
-        let pods = self.kube.list(&path, Some(&selector))?;
-        Ok(rollout::rollout(live, &current_pods(live, &sets, &pods)))
-    }
-
+    /// Report one workload with the state of all workloads of its release or child.
+    ///
+    /// A workload without an observation is pending.
+    #[implements("FR-210-AC-1")]
     fn report(&self, workload: &ObjectKey, rollout: Rollout) {
+        const PENDING: ReleaseState = ReleaseState::Degraded {
+            reason: ReleaseDegraded::WorkloadPending,
+        };
         let child = self
             .scope
             .workloads()
             .find(|(key, _)| *key == workload)
-            .and_then(|(_, child)| child.cloned());
+            .and_then(|(_, child)| child);
+        // The lock is held for the send, so the last event has the last state.
+        let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+        reported.insert(workload.clone(), rollout.state());
+        let state = ReleaseState::of_workloads(
+            self.scope
+                .workloads()
+                .filter(|(_, owner)| *owner == child)
+                .map(|(key, _)| reported.get(key).copied().unwrap_or(PENDING)),
+        )
+        .unwrap_or(PENDING);
         // The receiver outlives every watcher.
         let _ = self.events.send(DeployEvent::Workload {
             release: self.release.clone(),
-            child,
+            child: child.cloned(),
             workload: workload.clone(),
             rollout,
+            state,
         });
     }
 }
@@ -105,7 +108,7 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
                     readiness: Readiness::Pending,
                 });
             }
-            let rollout = self.snapshot(workload, &live)?;
+            let rollout = rollout::observe(self.kube, workload, &live)?;
             if reported != Some(rollout) {
                 self.report(workload, rollout);
                 reported = Some(rollout);

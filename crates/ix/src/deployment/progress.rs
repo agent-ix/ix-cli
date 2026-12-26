@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
+use ix_cluster::{ReleaseDegraded, ReleaseState};
 use ix_deploy::{
     CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployPhase, DeployProgress,
     HaltTarget, ObjectKey, Outcome, Plan, ReleaseKey, ReleaseName, RenderScope, Rollout,
@@ -64,17 +65,23 @@ impl Row {
         self.elapsed = self.began.map(|began| began.elapsed());
     }
 
-    /// Derive the row from its workloads only.
-    fn settle(&mut self) {
-        let states = || self.workloads.values().flatten();
-        if states().any(|rollout| matches!(rollout.detail, RolloutDetail::Failed(_))) {
-            self.end(PhaseState::Failed);
-        } else if self
-            .workloads
-            .values()
-            .all(|rollout| rollout.is_some_and(|rollout| rollout.detail == RolloutDetail::Ready))
-        {
-            self.end(PhaseState::Done);
+    /// End the row in the state that the deployment reported for all its workloads.
+    #[implements("FR-210-AC-1")]
+    fn settle(&mut self, state: ReleaseState) {
+        match state {
+            ReleaseState::Ready {}
+            | ReleaseState::Degraded {
+                reason: ReleaseDegraded::ScaledToZero,
+            } => self.end(PhaseState::Done),
+            ReleaseState::Degraded {
+                reason: ReleaseDegraded::WorkloadFailed | ReleaseDegraded::HelmFailed,
+            } => self.end(PhaseState::Failed),
+            ReleaseState::Degraded {
+                reason: ReleaseDegraded::WorkloadPending | ReleaseDegraded::IntentDiffers,
+            }
+            | ReleaseState::Absent {}
+            | ReleaseState::Halted {}
+            | ReleaseState::Unknown { .. } => {}
         }
     }
 
@@ -226,10 +233,11 @@ impl<'t, W: Write> Console<'t, W> {
                 child,
                 workload,
                 rollout,
+                state,
             } => {
                 for row in self.of(&release).filter(|row| row.child == child) {
                     row.workloads.insert(workload.clone(), Some(rollout));
-                    row.settle();
+                    row.settle(state);
                 }
             }
             DeployEvent::Finished(release, outcome) => {

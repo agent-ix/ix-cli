@@ -21,9 +21,9 @@ use ix_marketplace::lifecycle::{
     ReceiptId, ReceiptPlan, ScopePlan, Uninterrupted,
 };
 use ix_marketplace::{
-    ApprovedRelease, CatalogCache, ContributionKind, InstallScope, LockedArtifact, Marketplace,
-    ModuleName, ModuleRequest, NativeFetcher, PublisherId, ResolutionLock, ResolutionRequest,
-    SearchMode, TargetPlatform,
+    ApprovedRelease, ContributionKind, InstallScope, LockedArtifact, Marketplace, ModuleName,
+    ModuleRequest, NativeFetcher, PublisherId, ResolutionLock, ResolutionRequest, SearchMode,
+    TargetPlatform,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Prompt, PromptAnswer, PromptKind};
@@ -32,7 +32,7 @@ use semver::VersionReq;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use crate::marketplace::note_skipped;
-use crate::secrets::catalog::{CatalogCredentials, configured_sources};
+use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources};
 
 const APPROVED_RELEASE_VARIABLE: &str = "IX_APPROVED_RELEASE";
 
@@ -191,7 +191,7 @@ fn change(
     } else {
         Vec::new()
     };
-    let cache = CatalogCache::new(roots.cache().join("marketplace"));
+    let cache = catalog_cache(roots);
     let credentials = CatalogCredentials::new(roots);
     let packages = fetcher().with_credentials(&credentials);
     let artifacts = CatalogArtifacts::new(&sources, &cache, &packages, ArtifactLimits::default());

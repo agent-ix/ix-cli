@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::{Cluster, DeploymentGuard, Executor};
+use ix_cluster::{Cluster, DeploymentGuard, Executor, ReleaseState};
 use ix_deploy::{
     ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
     Plan, RenderScope,
@@ -312,8 +312,17 @@ fn apply<E: Executor + Sync>(
         let summary = format!("Deployed {} release(s).", reports.len());
         console.finish(FrameStatus::Passed, Some(Completion::Success(&summary)));
     } else {
+        // A repeated command cannot recover a release whose state is not known.
+        let next = if reports
+            .iter()
+            .any(|report| matches!(report.state, ReleaseState::Unknown { .. }))
+        {
+            "Read the report of each release before you run the command again."
+        } else {
+            "Run the same command again to continue."
+        };
         let summary = format!(
-            "{failed} of {} release(s) did not converge. Run the same command again to continue.",
+            "{failed} of {} release(s) did not converge. {next}",
             reports.len()
         );
         let record = Record::error("deploy_incomplete", &summary);

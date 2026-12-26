@@ -169,6 +169,7 @@ fn artifact(target: &str, digit: char) -> PlatformArtifact {
 
 fn release(dependencies: Vec<DependencyRequirement>) -> CatalogRelease {
     CatalogRelease {
+        host: None,
         artifacts: vec![artifact("linux/x86_64", 'a')],
         dependencies,
         contributions: vec![declaration(ContributionKind::Command, "run")],
@@ -224,6 +225,7 @@ fn legacy_entry() -> CatalogEntry {
 fn optional_release_metadata_extends_discovery_without_changing_legacy_entries() {
     let f = Fixture::new();
     let mut named = named_release();
+    named.host = Some("^1.2".parse().unwrap());
     let legacy = legacy_entry();
     let original = entry("new", "1.0.0", named.clone());
     let source = f.catalog("local", "tools", vec![original.clone(), legacy.clone()]);
@@ -261,6 +263,14 @@ fn optional_release_metadata_extends_discovery_without_changing_legacy_entries()
     assert_eq!(bytes, serde_json::to_vec(&permuted).unwrap());
     assert_eq!(CatalogIndex::decode(&bytes).unwrap(), canonical);
     assert!(canonical.entries()[0].release().is_none());
+    let release = canonical.entries()[1].release().unwrap();
+    assert_eq!(release.host, Some("^1.2".parse().unwrap()));
+    let encoded = serde_json::to_value(CatalogRelease {
+        host: None,
+        ..release.clone()
+    })
+    .unwrap();
+    assert!(encoded.get("host").is_none());
 }
 
 #[trace("FR-084-AC-2")]
@@ -672,6 +682,7 @@ fn bundle_fixture(f: &Fixture) -> CatalogSource {
                 "app",
                 "1.0.0",
                 CatalogRelease {
+                    host: None,
                     contributions: vec![bundle, local],
                     ..release(Vec::new())
                 },
@@ -680,6 +691,7 @@ fn bundle_fixture(f: &Fixture) -> CatalogSource {
                 "service",
                 "2.0.0",
                 CatalogRelease {
+                    host: None,
                     contributions: vec![server.clone()],
                     ..release(Vec::new())
                 },
@@ -688,6 +700,7 @@ fn bundle_fixture(f: &Fixture) -> CatalogSource {
                 "service",
                 "1.0.0",
                 CatalogRelease {
+                    host: None,
                     contributions: vec![server, profile],
                     ..release(Vec::new())
                 },
@@ -966,6 +979,7 @@ fn qualified_storage_namespace_is_checked_at_each_install_boundary() {
         .members
         .push(member(id(publisher, &boundary), MemberKind::Command, "run"));
     let release_with = |dependencies, contributions| CatalogRelease {
+        host: None,
         contributions,
         ..release(dependencies)
     };
@@ -1126,6 +1140,7 @@ fn joint_contribution_conflicts_are_distinct_from_absent_members() {
             })
             .collect();
         CatalogRelease {
+            host: None,
             contributions: vec![bundle],
             ..release(Vec::new())
         }
@@ -1140,6 +1155,7 @@ fn joint_contribution_conflicts_are_distinct_from_absent_members() {
                 "service",
                 "1.0.0",
                 CatalogRelease {
+                    host: None,
                     contributions: vec![first],
                     ..release(Vec::new())
                 },
@@ -1148,6 +1164,7 @@ fn joint_contribution_conflicts_are_distinct_from_absent_members() {
                 "service",
                 "2.0.0",
                 CatalogRelease {
+                    host: None,
                     contributions: vec![second],
                     ..release(Vec::new())
                 },
