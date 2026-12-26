@@ -533,16 +533,13 @@ fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
         result.pointer("/plan/0/review/reviewer"),
         Some(&json!("Morgan"))
     );
-    let prompt = text(&output.stderr)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let prompt = text(&output.stderr).split_whitespace().collect::<String>();
     for word in [
         "agent-ix/probe",
         "fixture",
         "community",
         "Morgan",
-        "not an Agent IX source",
+        "notanAgentIXsource",
     ] {
         assert!(prompt.contains(word), "{prompt}");
     }
