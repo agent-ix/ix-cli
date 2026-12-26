@@ -150,18 +150,6 @@ pub(super) fn artifact_missing(access: ArtifactAccess) -> LifecycleError {
     }
 }
 
-/// Finds the release that declares every field of the locked identity.
-#[implements("FR-202-AC-1", "FR-202-AC-4")]
-pub(super) fn release_for(
-    index: &CatalogIndex,
-    identity: &ArtifactIdentity,
-) -> Result<CatalogRelease> {
-    entry_for(index, identity)?
-        .release()
-        .cloned()
-        .ok_or_else(metadata_missing)
-}
-
 #[implements("FR-202-AC-1", "FR-202-AC-4")]
 pub(super) fn entry_for<'a>(
     index: &'a CatalogIndex,

@@ -505,13 +505,38 @@ fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
     site.register_catalog_with(&[("agent-ix/probe", "probe"), (AUTH, "login")]);
     let path = site.catalog().join("ix-index.json");
     let mut index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for entry in index["entries"].as_array_mut().unwrap() {
-        entry["review"] = json!({"reviewer":"Morgan","date":"2026-11-11"});
+    for entry in index
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .unwrap()
+    {
+        entry.as_object_mut().unwrap().insert(
+            "review".into(),
+            json!({"reviewer":"Morgan","date":"2026-11-11"}),
+        );
     }
     fs::write(&path, index.to_string()).unwrap();
-    let output = answer(site.command(&["install", "agent-ix/probe"]), "y");
+    let output = site
+        .command(&["install", "agent-ix/probe", "--json"])
+        .env("IX_APPROVED_RELEASE", "agent-ix/probe@1.0.0")
+        .output()
+        .unwrap();
     success(&output);
-    let prompt = format!("{} {}", text(&output.stderr), text(&output.stdout));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result.pointer("/plan/0/publisher"),
+        Some(&json!("agent-ix"))
+    );
+    assert_eq!(result.pointer("/plan/0/source"), Some(&json!("fixture")));
+    assert_eq!(result.pointer("/plan/0/party"), Some(&json!("community")));
+    assert_eq!(
+        result.pointer("/plan/0/review/reviewer"),
+        Some(&json!("Morgan"))
+    );
+    let prompt = text(&output.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for word in [
         "agent-ix/probe",
         "fixture",
@@ -525,13 +550,13 @@ fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
     assert!(!denied.status.success(), "{denied:?}");
     let receipts = site.receipts();
     assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].0, "agent-ix/probe");
+    assert_eq!(receipts.first().unwrap().0, "agent-ix/probe");
     let listed = site.run(&["modules", "--json"]);
     success(&listed);
     let rows: Value = serde_json::from_slice(&listed.stdout).unwrap();
-    assert_eq!(rows[0]["publisher"], "agent-ix");
-    assert_eq!(rows[0]["party"], "community");
-    assert_eq!(rows[0]["review"]["reviewer"], "Morgan");
+    assert_eq!(rows.pointer("/0/publisher"), Some(&json!("agent-ix")));
+    assert_eq!(rows.pointer("/0/party"), Some(&json!("community")));
+    assert_eq!(rows.pointer("/0/review/reviewer"), Some(&json!("Morgan")));
 }
 
 #[test]

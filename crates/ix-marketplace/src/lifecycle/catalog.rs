@@ -11,13 +11,13 @@ use std::path::PathBuf;
 use ix_trace_rs::implements;
 
 use super::artifact::{
-    ArtifactLimits, LocalArtifacts, artifact_missing, contained_file, metadata_missing,
-    package_locator, release_for, too_large,
+    ArtifactLimits, LocalArtifacts, artifact_missing, contained_file, entry_for, metadata_missing,
+    package_locator, too_large,
 };
 use super::model::{ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, Result};
 use crate::{
-    CatalogCache, CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource, CatalogSourceId,
-    PackageFetcher, SourceLocation,
+    CatalogCache, CatalogEntry, CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource,
+    CatalogSourceId, PackageFetcher, SourceLocation,
 };
 
 /// Artifact reads through the transport bound to each configured source.
@@ -28,6 +28,7 @@ pub struct CatalogArtifacts<'a, F> {
     cache: &'a CatalogCache,
     fetcher: &'a F,
     limits: ArtifactLimits,
+    planning_access: ArtifactAccess,
     fetched: RefCell<BTreeMap<CatalogSourceId, CatalogIndex>>,
 }
 
@@ -39,12 +40,14 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
         cache: &'a CatalogCache,
         fetcher: &'a F,
         limits: ArtifactLimits,
+        planning_access: ArtifactAccess,
     ) -> Self {
         Self {
             sources,
             cache,
             fetcher,
             limits,
+            planning_access,
             fetched: RefCell::new(BTreeMap::new()),
         }
     }
@@ -65,18 +68,18 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
         &self,
         source: &CatalogSource,
         request: ArtifactRequest<'_>,
-    ) -> Option<(PathBuf, CatalogRelease)> {
+    ) -> Option<(PathBuf, CatalogEntry)> {
         let (directory, index) = self.cache.bundled(source).ok()??;
-        let release = release_for(&index, request.identity).ok()?;
-        Some((directory, release))
+        let entry = entry_for(&index, request.identity).ok()?;
+        Some((directory, entry.clone()))
     }
 
-    fn remote_release(
+    fn remote_entry(
         &self,
         source: &CatalogSource,
         request: ArtifactRequest<'_>,
         access: ArtifactAccess,
-    ) -> Result<CatalogRelease> {
+    ) -> Result<CatalogEntry> {
         let index = match access {
             ArtifactAccess::Offline => {
                 self.cache
@@ -87,7 +90,7 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
             }
             ArtifactAccess::Online => {
                 if let Some(index) = self.fetched.borrow().get(source.id()) {
-                    return release_for(index, request.identity);
+                    return entry_for(index, request.identity).cloned();
                 }
                 let bytes = self.fetcher.fetch(source).map_err(|_| metadata_missing())?;
                 let mut index = CatalogIndex::decode(&bytes).map_err(|_| metadata_missing())?;
@@ -101,24 +104,31 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
                 index
             }
         };
-        release_for(&index, request.identity)
+        entry_for(&index, request.identity).cloned()
+    }
+    #[implements("FR-202-AC-1")]
+    fn selected_entry(
+        &self,
+        request: ArtifactRequest<'_>,
+        access: ArtifactAccess,
+    ) -> Result<CatalogEntry> {
+        let source = self.source(request)?;
+        if matches!(source.location(), SourceLocation::Local { .. }) {
+            return LocalArtifacts::new(self.sources)
+                .entry(request, Some(self.cache))
+                .map(|(_, entry)| entry);
+        }
+        if let Some((_, entry)) = self.bundled(source, request) {
+            return Ok(entry);
+        }
+        self.remote_entry(source, request, access)
     }
 }
 
 impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
     #[implements("FR-202-AC-1")]
     fn review(&self, request: ArtifactRequest<'_>) -> Option<crate::ReviewRecord> {
-        let source = self.source(request).ok()?;
-        if matches!(source.location(), SourceLocation::Local { .. }) {
-            return LocalArtifacts::new(self.sources).review(request);
-        }
-        if let Some(snapshot) = self.cache.read(source).ok().flatten()
-            && let Ok(entry) = super::artifact::entry_for(&snapshot.index, request.identity)
-        {
-            return entry.review().cloned();
-        }
-        let (_, index) = self.cache.bundled(source).ok()??;
-        super::artifact::entry_for(&index, request.identity)
+        self.selected_entry(request, self.planning_access)
             .ok()?
             .review()
             .cloned()
@@ -135,16 +145,10 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         request: ArtifactRequest<'_>,
         access: ArtifactAccess,
     ) -> Result<CatalogRelease> {
-        let source = self.source(request)?;
-        if matches!(source.location(), SourceLocation::Local { .. }) {
-            return LocalArtifacts::new(self.sources)
-                .entry(request, Some(self.cache))
-                .and_then(|(_, entry)| entry.release().cloned().ok_or_else(metadata_missing));
-        }
-        if let Some((_, release)) = self.bundled(source, request) {
-            return Ok(release);
-        }
-        self.remote_release(source, request, access)
+        self.selected_entry(request, access)?
+            .release()
+            .cloned()
+            .ok_or_else(metadata_missing)
     }
 
     #[implements("FR-061-AC-2", "FR-116-AC-3", "FR-116-AC-4", "FR-187-AC-1")]
@@ -153,8 +157,9 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         if matches!(source.location(), SourceLocation::Local { .. }) {
             return LocalArtifacts::new(self.sources).open(request, access);
         }
-        if let Some((directory, release)) = self.bundled(source, request)
-            && let Some(locator) = package_locator(&release, request.identity)
+        if let Some((directory, entry)) = self.bundled(source, request)
+            && let Some(release) = entry.release()
+            && let Some(locator) = package_locator(release, request.identity)
             && let Ok(file) = contained_file(&directory, locator.as_str())
         {
             return Ok(Box::new(file));
@@ -162,9 +167,10 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         if access == ArtifactAccess::Offline {
             return Err(artifact_missing(access));
         }
-        let release = self.remote_release(source, request, access)?;
+        let entry = self.remote_entry(source, request, access)?;
+        let release = entry.release().ok_or_else(metadata_missing)?;
         let locator =
-            package_locator(&release, request.identity).ok_or_else(|| artifact_missing(access))?;
+            package_locator(release, request.identity).ok_or_else(|| artifact_missing(access))?;
         let limit = usize::try_from(self.limits.package_bytes).unwrap_or(usize::MAX);
         let bytes =
             self.fetcher

@@ -39,6 +39,73 @@ use serde_json::json;
 use fixture::{Fault, Fixture, Manifest, Package, add, in_child, receipt_action, run_child};
 
 #[test]
+#[trace("FR-203-AC-3", "FR-203-AC-6", "FR-203-AC-8")]
+fn an_unbound_catalog_receipt_cannot_bypass_its_release_decision() {
+    let fixture = Fixture::new();
+    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let installer = fixture.installer();
+    add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap();
+    let scope = fixture.scope_directory();
+    let current: serde_json::Value =
+        serde_json::from_slice(&fs::read(scope.join("current.json")).unwrap()).unwrap();
+    let path = scope
+        .join("generations")
+        .join(format!("{}.json", current.get("id").unwrap()));
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let registration = snapshot.pointer_mut("/receipts/0/registration").unwrap();
+    assert!(registration.is_array());
+    *registration = serde_json::Value::Null;
+    fs::write(&path, snapshot.to_string()).unwrap();
+    assert_eq!(
+        installer.list().unwrap_err().code(),
+        LifecycleCode::StateInvalid
+    );
+}
+
+#[test]
+#[trace("FR-202-AC-1")]
+fn approval_refuses_a_changed_review_with_the_same_digest() {
+    let fixture = Fixture::new();
+    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let index = |reviewer: &str| {
+        fixture.edit_index(|index| {
+            let entry = index
+                .pointer_mut("/entries/0")
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            entry.insert(
+                "review".into(),
+                json!({"reviewer": reviewer, "date":"2026-11-18"}),
+            );
+        });
+    };
+    index("Reviewer A");
+    let installer = fixture.installer();
+    let lock = fixture.lock(&[&package]);
+    let plan = installer.plan(lock, true, None).unwrap();
+    let request = plan.requests().next().unwrap();
+    assert_eq!(
+        plan.review(&request.identity.module).unwrap().reviewer,
+        "Reviewer A"
+    );
+    let approval = plan.authorize(|_| true).unwrap();
+    index("Reviewer B");
+    let error = installer
+        .install(
+            &plan,
+            &approval,
+            None,
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), LifecycleCode::ApprovalRequired);
+    assert!(installer.list().unwrap().is_empty());
+}
+
+#[test]
 #[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
 fn offline_local_install_verifies_raw_bytes_and_rejects_unsafe_packages() {
     let fixture = Fixture::new();

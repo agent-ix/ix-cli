@@ -606,8 +606,13 @@ routes = [
         );
         let reserved = BTreeSet::new();
         let install = |access| {
-            let artifacts =
-                CatalogArtifacts::new(&sources, &cache, &fetcher, ArtifactLimits::default());
+            let artifacts = CatalogArtifacts::new(
+                &sources,
+                &cache,
+                &fetcher,
+                ArtifactLimits::default(),
+                access,
+            );
             let installer = Installer::new(
                 scope.clone(),
                 &artifacts,

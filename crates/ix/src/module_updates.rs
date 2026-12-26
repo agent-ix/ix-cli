@@ -369,7 +369,13 @@ pub(crate) fn update(
     let cache = catalog_cache(&roots);
     let credentials = CatalogCredentials::new(&roots);
     let packages = fetcher().with_credentials(&credentials);
-    let artifacts = CatalogArtifacts::new(&sources, &cache, &packages, ArtifactLimits::default());
+    let artifacts = CatalogArtifacts::new(
+        &sources,
+        &cache,
+        &packages,
+        ArtifactLimits::default(),
+        access,
+    );
     let reservations = crate::routes::reserved_roots();
     let admission = crate::installed::admission()?;
     let installer = Installer::new(

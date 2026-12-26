@@ -128,10 +128,10 @@ impl CanonicalAdmission {
                 )));
             }
             if self.tool_roots.contains(&command.root)
-                && (command
+                && command
                     .routes
                     .iter()
-                    .any(|route| route.executable.mode != DispatchMode::Passthrough))
+                    .any(|route| route.executable.mode != DispatchMode::Passthrough)
             {
                 return Err(rejected(LifecycleCause::Manifest(
                     ManifestErrorCode::ReservedRoute,

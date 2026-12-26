@@ -205,7 +205,7 @@ fn a_community_source_cannot_claim_a_reserved_route_even_with_the_assigned_ident
     let fixture = Fixture::new();
     let package = publish(&fixture, MANIFEST, TOOL);
     let lock = fixture.lock(&[&package]);
-    let node = lock.artifacts().first().expect("tool");
+    let node = lock.artifacts().first().unwrap();
     let routes = [(vec!["tool".to_owned()], node.identity().module.clone())].into();
     let adapter = admission(&[]).with_reserved_routes(routes);
     let installer = installer(&fixture, &adapter);

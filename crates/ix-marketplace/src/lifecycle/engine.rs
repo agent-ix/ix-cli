@@ -121,6 +121,7 @@ pub struct ReceiptApproval(ReceiptPlan);
 /// Exact install or link selection presented to the host's approval provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallPlan {
+    registrations: BTreeMap<ModuleId, [u8; 32]>,
     reviews: BTreeMap<ModuleId, crate::ReviewRecord>,
     scope: ScopePlan,
     lock: ResolutionLock,
@@ -438,12 +439,21 @@ impl<'a, A: Admission> Installer<'a, A> {
             None => ArtifactOrigin::Catalog,
         };
         let mut plan = InstallPlan {
+            registrations: BTreeMap::new(),
             reviews: BTreeMap::new(),
             scope: self.scope_plan()?,
             lock,
             activate,
             origin,
         };
+        plan.registrations = plan
+            .requests()
+            .filter_map(|request| {
+                self.artifacts
+                    .registration(request)
+                    .map(|binding| (request.identity.module.clone(), binding))
+            })
+            .collect();
         plan.reviews = plan
             .requests()
             .filter_map(|request| {
@@ -462,6 +472,25 @@ impl<'a, A: Admission> Installer<'a, A> {
     fn check_release(&self, request: ArtifactRequest<'_>) -> Result<()> {
         let binding = self.artifacts.registration(request);
         reject_withdrawn(self.store.scope(), binding.as_ref(), request.identity)
+    }
+
+    #[implements("FR-202-AC-1", "FR-203-AC-6", "FR-203-AC-8")]
+    fn validate_approval(&self, plan: &InstallPlan) -> Result<()> {
+        for request in plan.requests() {
+            if matches!(request.origin, ArtifactOrigin::Catalog) {
+                let registration = self
+                    .artifacts
+                    .registration(request)
+                    .ok_or_else(super::artifact::metadata_missing)?;
+                if plan.registrations.get(&request.identity.module) != Some(&registration)
+                    || self.artifacts.review(request).as_ref()
+                        != plan.review(&request.identity.module)
+                {
+                    return Err(approval_required());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Verifies and installs a host-approved exact plan.
@@ -490,6 +519,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         if &approval.0 != plan || plan.scope.scope != *self.store.scope() {
             return Err(approval_required());
         }
+        self.validate_approval(plan)?;
         let adapter = self.require_admission()?;
         let link_binding = match (&plan.origin, link.as_ref()) {
             (ArtifactOrigin::Catalog, None) => None,
@@ -516,6 +546,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             }
         }
         let prepared = self.prepare(plan, link.as_ref(), link_binding, access, adapter, control)?;
+        self.validate_approval(plan)?;
         for request in plan.requests() {
             self.check_release(request)?;
         }
@@ -625,6 +656,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 .find(|item| item.identity() == &receipt.artifact)
                 .ok_or_else(invalid)?;
             if receipt.artifact != *node.identity()
+                || receipt.review.as_ref() != plan.review(&node.identity().module)
                 || receipt.registration
                     != self
                         .artifacts
@@ -675,6 +707,9 @@ impl<'a, A: Admission> Installer<'a, A> {
                 Sealed::Link(&link.stage)
             } else {
                 let release = self.artifacts.release(request, access)?;
+                if self.artifacts.review(request).as_ref() != plan.review(&node.identity().module) {
+                    return Err(approval_required());
+                }
                 validate_release(&plan.lock, node, &release)?;
                 if let Some(retained) = self.retained_candidate(request)? {
                     retained
@@ -819,6 +854,9 @@ impl<'a, A: Admission> Installer<'a, A> {
         let registration = self
             .artifacts
             .registration(self.request(item.node.identity(), item.origin));
+        if matches!(item.origin, ArtifactOrigin::Catalog) && registration.is_none() {
+            return Err(super::artifact::metadata_missing());
+        }
         if let Some(receipt) = snapshot.receipts.iter().find(|receipt| {
             receipt.artifact == *item.node.identity()
                 && receipt.review.as_ref() == item.review
@@ -1911,6 +1949,14 @@ fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Result<()> {
     let key = scope_key(scope)?;
     let mut ids = BTreeSet::new();
     for receipt in &snapshot.receipts {
+        match (&receipt.origin, receipt.registration) {
+            (ArtifactOrigin::Catalog, Some(_))
+                if receipt.artifact.source.as_str() != crate::official::LINK_SOURCE_ID => {}
+            (ArtifactOrigin::Link { .. }, None)
+                if receipt.artifact.source.as_str() == crate::official::LINK_SOURCE_ID
+                    && receipt.review.is_none() => {}
+            _ => return Err(invalid()),
+        }
         if receipt.id.scope != key
             || receipt.id.generation.0 == 0
             || receipt.id.generation > snapshot.id

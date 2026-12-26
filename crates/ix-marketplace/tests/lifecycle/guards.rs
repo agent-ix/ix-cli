@@ -129,7 +129,7 @@ fn withdrawal_follows_the_receipt_after_refresh_and_source_removal() {
     let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
     let lock = fixture.lock(&[&tool]);
-    let installed = add(&installer, lock.clone(), true, &Uninterrupted).unwrap();
+    let publication = add(&installer, lock.clone(), true, &Uninterrupted).unwrap();
     let binding = bound(&installer, "tool", "tool");
     let source = fixture.catalog.source.clone();
     let cache = fixture.root.join("cache");
@@ -162,7 +162,7 @@ fn withdrawal_follows_the_receipt_after_refresh_and_source_removal() {
     assert_eq!(refused.code(), LifecycleCode::ReleaseWithdrawn);
     assert!(refused.to_string().contains("1.0.1"));
     assert_eq!(
-        receipt_action(&installer, ReceiptAction::Rollback, &installed.receipts)
+        receipt_action(&installer, ReceiptAction::Rollback, &publication.receipts)
             .unwrap_err()
             .code(),
         LifecycleCode::ReleaseWithdrawn

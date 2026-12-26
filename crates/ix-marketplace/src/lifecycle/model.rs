@@ -352,9 +352,7 @@ pub trait ArtifactProvider {
 
     /// Registration to bind to this catalog receipt, independent of later registry edits.
     #[must_use]
-    fn registration(&self, _request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
-        None
-    }
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]>;
 
     /// Find the authoritative release declaration for the entire artifact identity.
     ///
