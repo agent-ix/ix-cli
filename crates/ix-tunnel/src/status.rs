@@ -107,7 +107,7 @@ pub struct ExposureStatus {
 }
 
 /// Whether the status command may report success, a warning or an unreadable exposure.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum StatusSummary {
     /// The connector is ready and every selected-instance exposure is proven.
@@ -125,7 +125,7 @@ pub enum StatusSummary {
 }
 
 /// Independent observations of the connector and its routes.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunnelStatus {
     /// Whether Helm reports the connector release.
