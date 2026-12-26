@@ -293,7 +293,7 @@ impl<'a, E: Executor> Provider<'a, E> {
     ) -> Result<ReleaseView, Error> {
         let view = self.view_values(release, entry)?;
         let ingresses = self.ingresses()?;
-        Ok(Self::with_ingresses(view, release, &ingresses))
+        Ok(self.with_ingresses(view, release, &ingresses))
     }
 
     pub(crate) fn view_values(
