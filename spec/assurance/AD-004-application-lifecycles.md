@@ -245,7 +245,16 @@ A connector that is `Ready` with an exposure that is `Drifted`, pending or `Unkn
 | `AgeFallback(reason)` | Automatic selection found no usable keyring. The reason is `absent`, `locked` or `failed`. |
 | `Unavailable(reason)` | The selected backend cannot be used. |
 
-A session selects its backend once. A fallback reads the age store and keeps its reason. Writes to shared age storage stay refused under every selection.
+A session selects its backend once. A fallback reads the age store and keeps its reason. Before a takeover, writes to shared age storage stay refused under every selection.
+
+The shared age store of a user config root has one writer.
+
+| Shared writer | Evidence | Transitions |
+|---|---|---|
+| `Npm` | No valid takeover record exists. | `ix config takeover` to `Rust`, unless the store cannot be read or a TypeScript `ix` is on `PATH`. |
+| `Rust` | The takeover record exists. | `ix config takeover --undo` to `Npm`. |
+
+In `Rust`, a TypeScript `ix` on `PATH` refuses each write and keeps the record. In both states the Rust `ix` reads the store. [FR-204](../functional/host/FR-204-take-over-shared-state.md) owns these rules.
 
 | Age store state | Evidence |
 |---|---|
