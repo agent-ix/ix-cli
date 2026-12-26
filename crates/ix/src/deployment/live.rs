@@ -13,10 +13,10 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::{Cluster, DeploymentGuard, Executor, ReleaseState};
+use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, ReleaseState};
 use ix_deploy::{
     ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
-    Plan, RenderScope,
+    Plan,
 };
 use ix_discovery::{ChartSource, PublicChartSource};
 use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
@@ -172,7 +172,7 @@ pub(super) fn deploy<E: Executor + Sync>(
         json.push('\n');
         json
     } else {
-        report(&plan, &reports, inputs, output.renderer)
+        report(&plan, &reports, inputs, &bound, output.renderer)
     };
     if complete && selected.expose {
         for release in plan.releases() {
@@ -343,11 +343,12 @@ fn preflight(plan: &Plan) -> Result<Vec<String>, DeployError> {
     Ok(lines)
 }
 
-#[implements("FR-162-AC-3")]
+#[implements("FR-162-AC-3", "FR-162-AC-9", "FR-065-AC-5")]
 pub(super) fn report(
     plan: &Plan,
     reports: &[ApplyReport],
     inputs: &Inputs,
+    bound: &DeploymentContext,
     renderer: Renderer,
 ) -> String {
     let mut text = String::new();
@@ -359,7 +360,7 @@ pub(super) fn report(
         }
         for address in release
             .scope()
-            .map(RenderScope::addresses)
+            .map(|scope| scope.addresses(bound.published_ports()))
             .unwrap_or_default()
         {
             if !addresses.contains(&address) {
@@ -370,5 +371,6 @@ pub(super) fn report(
     let urls = addresses.iter().map(String::as_str).collect::<Vec<_>>();
     let hosts = inputs.hosts.iter().map(String::as_str).collect::<Vec<_>>();
     text.push_str(&renderer.ingress(&urls, &hosts));
+    let _ = writeln!(text, "Cluster: {}", bound.target().name());
     text
 }

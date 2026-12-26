@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Two clusters at once on real Docker and kind.
+//!
+//! Every cluster has a unique name and chosen ports, so the everyday cluster is not
+//! touched. The operator's kubeconfig and configuration are never read.
+
+#![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
+
+#[path = "support/package.rs"]
+mod package;
+#[path = "support/stack.rs"]
+#[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
+mod stack;
+
+use std::error::Error;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ix_cluster::{LocalReport, Observed};
+use ix_discovery::{
+    Chart, ChartCache, ChartSource, DiscoveryError, DiscoveryMode, GhcrOrganization,
+};
+use ix_marketplace::CatalogSources;
+use ix_trace_rs::trace;
+use tempfile::TempDir;
+
+type Test<T = ()> = Result<T, Box<dyn Error>>;
+
+/// Each test creates two clusters, so the tests take turns.
+static CLUSTERS: Mutex<()> = Mutex::new(());
+
+const DOMAIN: &str = "pair.test";
+
+/// A web server whose page is written once to a volume of its cluster.
+const WEB: &str = r#"apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: NAME
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 16Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: NAME
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: NAME}
+  template:
+    metadata:
+      labels: {app: NAME}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: main
+          image: busybox:1.36
+          command: [sh, -c, 'test -f /data/index.html || echo "{{ .Values.marker }} $(date +%s%N)" > /data/index.html; exec httpd -f -p 8080 -h /data']
+          volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: NAME}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: NAME
+spec:
+  selector: {app: NAME}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: NAME
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [NAME.pair.test]
+  rules:
+    - host: NAME.pair.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: NAME, port: {number: 80}}
+"#;
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn run(command: &mut Command) -> Test<String> {
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(format!("{command:?}: {}", text(&output)).into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// A registry without charts, so that init has no default release.
+struct NoCharts;
+
+impl ChartSource for NoCharts {
+    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The isolated state of one operator.
+struct Operator(TempDir);
+
+impl Operator {
+    fn create() -> Test<Self> {
+        let operator = Self(TempDir::new()?);
+        for directory in ["home", "state/config.d", "work"] {
+            fs::create_dir_all(operator.path(directory))?;
+        }
+        fs::write(
+            operator.path("state/config.d/local.yaml"),
+            "cluster:\n  defaultTags: []\n",
+        )?;
+        ChartCache::new(operator.path("state/cache/deployments/metadata")).load(
+            &NoCharts,
+            &GhcrOrganization::try_new("agent-ix")?,
+            DiscoveryMode::CacheFirst,
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        )?;
+        Ok(operator)
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.path().join(relative)
+    }
+
+    fn ix(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+        command
+            .arg("--config-root")
+            .arg(self.path("state"))
+            .arg("--no-project-config")
+            .args(args)
+            .current_dir(self.path("work"))
+            .stdin(Stdio::null())
+            .env("HOME", self.path("home"))
+            .env("IX_OFFICIAL_CATALOG", "off")
+            // The value has the form of a token and opens nothing.
+            .env("IX_GHCR_TOKEN", "synthetic")
+            .env("IX_INTERNAL_BASE_DOMAINS", DOMAIN)
+            .env("NO_COLOR", "1")
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("KUBECONFIG")
+            .env_remove("IX_KIND_CLUSTER_NAME")
+            .env_remove("IX_CONFIG_ROOT");
+        command
+    }
+}
+
+/// Clusters of one operator that share a kubeconfig. Each is deleted when the test ends.
+struct Pair {
+    operator: Operator,
+    names: [String; 2],
+}
+
+impl Pair {
+    fn create() -> Test<Self> {
+        let operator = Operator::create()?;
+        let id = std::process::id();
+        let pair = Self {
+            operator,
+            names: [
+                format!("ix-pair-{id}-first"),
+                format!("ix-pair-{id}-second"),
+            ],
+        };
+        let mut settings = String::new();
+        for name in &pair.names {
+            let _ = write!(settings, "{name}:\n  httpPort: auto\n  httpsPort: auto\n");
+            pair.chart(name, "web")?;
+        }
+        pair.chart(&pair.names[0], "extra")?;
+        let file = pair.operator.path("state/config.d/clusters.yaml");
+        fs::write(&file, settings)?;
+        fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        Ok(pair)
+    }
+
+    /// A source checkout of one web server, whose page names its cluster.
+    fn chart(&self, cluster: &str, name: &str) -> Test {
+        let helm = self
+            .operator
+            .path("dev")
+            .join(cluster)
+            .join(name)
+            .join("helm");
+        fs::create_dir_all(helm.join("templates"))?;
+        fs::write(
+            helm.join("Chart.yaml"),
+            format!(
+                "apiVersion: v2\nname: {name}\nversion: 1.0.0\nannotations:\n  org.agent-ix.namespace: apps\n"
+            ),
+        )?;
+        fs::write(helm.join("values.yaml"), format!("marker: {cluster}\n"))?;
+        fs::write(helm.join("templates/all.yaml"), WEB.replace("NAME", name))?;
+        Ok(())
+    }
+
+    fn kubeconfig(&self) -> PathBuf {
+        self.operator.path("kubeconfig")
+    }
+
+    /// Run one route on one cluster and return its standard output.
+    fn ix(&self, cluster: &str, args: &[&str]) -> Result<String, String> {
+        let mut command = self.operator.ix(args);
+        command
+            .env("KUBECONFIG", self.kubeconfig())
+            .env("IX_KIND_CLUSTER_NAME", cluster)
+            .env("IX_DEV_DIR", self.operator.path("dev").join(cluster));
+        run(&mut command).map_err(|error| error.to_string())
+    }
+
+    /// Run the same kind of route on both clusters at the same time.
+    fn both(&self, routes: [&[&str]; 2]) -> Test<[String; 2]> {
+        let [first, second] = &self.names;
+        let (one, two) = thread::scope(|scope| {
+            let one = scope.spawn(|| self.ix(first, routes[0]));
+            let two = self.ix(second, routes[1]);
+            (one.join(), two)
+        });
+        Ok([one.map_err(|_| "a route panicked")??, two?])
+    }
+
+    /// The kubeconfig entry of one cluster.
+    fn entry(&self, cluster: &str) -> Test<String> {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(self.kubeconfig())
+            .args(["config", "view", "--raw", "--minify", "--context"])
+            .arg(format!("kind-{cluster}"))
+            .args(["-o", "jsonpath={.clusters}{.users}{.contexts}"]))
+    }
+
+    /// Every settings file with its text.
+    fn settings(&self) -> Test<Vec<(PathBuf, String)>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(self.operator.path("state/config.d"))? {
+            let path = entry?.path();
+            let text = fs::read_to_string(&path)?;
+            files.push((path, text));
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// The full app identities, retaining duplicates, reported for the selected cluster.
+    fn apps(&self, cluster: &str) -> Test<Vec<(String, String)>> {
+        let report: LocalReport =
+            serde_json::from_str(&self.ix(cluster, &["local", "list", "--json"])?)?;
+        assert_eq!(report.cluster.name, cluster);
+        let Observed::Read { value } = &report.apps else {
+            return Err(format!("the apps were not read: {report:?}").into());
+        };
+        let mut identities = value
+            .iter()
+            .map(|app| (app.namespace.clone(), app.name.clone()))
+            .collect::<Vec<_>>();
+        identities.sort();
+        Ok(identities)
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        for name in &self.names {
+            let deleted = Command::new("kind")
+                .args(["delete", "cluster", "--name", name])
+                .arg("--kubeconfig")
+                .arg(self.operator.path("kubeconfig"))
+                .status();
+            if !deleted.is_ok_and(|status| status.success()) {
+                eprintln!("delete the test cluster {name} by hand");
+            }
+        }
+    }
+}
+
+/// The page that an app serves over HTTPS on a port of this host.
+fn page(app: &str, port: &str) -> Test<String> {
+    let host = format!("{app}.{DOMAIN}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        // The controller takes a moment to route a new ingress.
+        let answer = run(Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--insecure",
+                "--max-time",
+                "10",
+            ])
+            .args(["--resolve", &format!("{host}:{port}:127.0.0.1")])
+            .arg(format!("https://{host}:{port}/")));
+        match answer {
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_secs(2)),
+            answer => return answer,
+        }
+    }
+}
+
+/// The HTTPS port that init printed for the cluster that it created.
+fn https_port(init: &str) -> Test<String> {
+    init.lines()
+        .find_map(|line| line.strip_prefix("HTTPS: https://127.0.0.1:"))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("no HTTPS address in:\n{init}").into())
+}
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two disposable clusters"]
+#[trace("FR-184-AC-5", "FR-162-AC-9", "FR-065-AC-5", "FR-190-AC-6")]
+fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let [first, second] = &pair.names;
+    let init: &[&str] = &["local", "init", "--skip-auth"];
+    let [one, two] = pair.both([init, init])?;
+    let (port, other) = (https_port(&one)?, https_port(&two)?);
+    assert_ne!(port, other);
+    let (baseline, other_baseline) = (pair.apps(first)?, pair.apps(second)?);
+
+    let [one, two] = pair.both([
+        &["local", "up", "web", "extra", "--from-source"],
+        &["local", "up", "web", "--from-source"],
+    ])?;
+    for (output, name, port) in [(&one, first, &port), (&two, second, &other)] {
+        let address = format!("https://web.{DOMAIN}:{port}");
+        assert!(output.contains(&address), "{output}");
+        assert!(output.contains(&format!("Cluster: {name}")), "{output}");
+    }
+    let mut expected_first = baseline.clone();
+    expected_first.extend([
+        ("apps".to_owned(), "extra".to_owned()),
+        ("apps".to_owned(), "web".to_owned()),
+    ]);
+    expected_first.sort();
+    let mut expected_second = other_baseline.clone();
+    expected_second.push(("apps".to_owned(), "web".to_owned()));
+    expected_second.sort();
+    assert_eq!(
+        pair.apps(second)?,
+        expected_second,
+        "full inventory for {second}"
+    );
+    let served = page("web", &port)?;
+    assert!(served.starts_with(first.as_str()), "{served}");
+    assert!(page("web", &other)?.starts_with(second.as_str()));
+
+    let data = pair.operator.path("home/.ix/clusters").join(first);
+    fs::write(data.join("marker"), "kept")?;
+    let (entry, settings) = (pair.entry(first)?, pair.settings()?);
+    let deleted = pair.ix(second, &["local", "cluster", "down", "--yes"])?;
+    assert!(deleted.contains(second.as_str()), "{deleted}");
+    let clusters = run(Command::new("kind").args(["get", "clusters"]))?;
+    assert!(!clusters.lines().any(|line| line == second), "{clusters}");
+    assert_eq!(page("web", &port)?, served);
+    assert_eq!(fs::read_to_string(data.join("marker"))?, "kept");
+    assert_eq!(pair.entry(first)?, entry);
+    assert_eq!(pair.settings()?, settings);
+    assert_eq!(
+        pair.apps(first)?,
+        expected_first,
+        "full inventory for surviving cluster {first}"
+    );
+
+    // Delete the first cluster and restore only one of its two apps.
+    pair.ix(first, &["local", "cluster", "down", "--yes"])?;
+    pair.ix(first, init)?;
+    let recreated_baseline = pair.apps(first)?;
+    assert_eq!(
+        recreated_baseline, baseline,
+        "baseline after recreating {first}"
+    );
+    pair.ix(first, &["local", "up", "web", "--from-source"])?;
+    let mut restored = recreated_baseline;
+    restored.push(("apps".to_owned(), "web".to_owned()));
+    restored.sort();
+    assert_eq!(
+        pair.apps(first)?,
+        restored,
+        "partial restore inventory for {first}"
+    );
+    Ok(())
+}
+
+const APP_RESPONSE: &str = "paired-app-response";
+const PROBE_MANIFEST: &str = r#"apiVersion: v1
+kind: ConfigMap
+metadata: {name: pair-probe}
+data: {index.html: "paired-app-response"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: pair-probe}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: pair-probe}}
+  template:
+    metadata: {labels: {app: pair-probe}}
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          volumeMounts: [{name: page, mountPath: /usr/share/nginx/html}]
+      volumes: [{name: page, configMap: {name: pair-probe}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: pair-probe}
+spec:
+  selector: {app: pair-probe}
+  ports: [{port: 80, targetPort: 80}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: pair-probe}
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: probe.pair.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: pair-probe, port: {number: 80}}}
+"#;
+
+fn install_probe(context: &str, response: &str) -> Test {
+    let mut apply = Command::new("kubectl")
+        .args(["--context", context, "apply", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    apply
+        .stdin
+        .take()
+        .ok_or("kubectl stdin was unavailable")?
+        .write_all(PROBE_MANIFEST.replace(APP_RESPONSE, response).as_bytes())?;
+    let output = apply.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!("kubectl apply failed: {}", text(&output)).into());
+    }
+    Ok(())
+}
+
+fn probe(base: &str) -> Test<String> {
+    run(Command::new("curl")
+        .args(["--silent", "--show-error", "--fail", "--max-time", "10"])
+        .args(["--header", "Host: probe.pair.test"])
+        .arg(base))
+}
+
+fn wait_for_probe(base: &str, expected: &str) -> Test {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if probe(base).is_ok_and(|body| body.trim() == expected) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("fixture app did not answer at {base}").into());
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+fn wait_for_peer(meeting: &std::path::Path) -> Test<Vec<String>> {
+    let both_deadline = Instant::now() + Duration::from_secs(180);
+    while fs::read_dir(meeting)?.count() < 2 {
+        if Instant::now() >= both_deadline {
+            return Err("the other fixture child did not become ready".into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    let mut names = fs::read_dir(meeting)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
+fn wait_for_cluster_removal(first: &str) -> Test {
+    let gone_deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let clusters = run(Command::new("kind").args(["get", "clusters"]))?;
+        if !clusters.lines().any(|line| line == first) {
+            break;
+        }
+        if Instant::now() >= gone_deadline {
+            return Err(format!("first cluster {first} was not deleted").into());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
+}
+
+fn fixture_child() -> Test {
+    let name = std::env::var("IX_KIND_CLUSTER_NAME")?;
+    let context = std::env::var("IX_KUBE_CONTEXT")?;
+    let base = std::env::var("IX_CLUSTER_HTTP_URL")?;
+    let meeting = PathBuf::from(std::env::var_os("MEETING").ok_or("missing MEETING")?);
+    let expected = format!("{APP_RESPONSE}:{name}");
+    install_probe(&context, &expected)?;
+    wait_for_probe(&base, &expected)?;
+    fs::write(meeting.join(&name), &base)?;
+    let names = wait_for_peer(&meeting)?;
+    let peer = names
+        .iter()
+        .find(|peer| *peer != &name)
+        .ok_or("no peer cluster name")?;
+    let peer_base = fs::read_to_string(meeting.join(peer))?;
+    if peer_base.trim() == base {
+        return Err("both fixture children selected the same cluster URL".into());
+    }
+    if names.first() == Some(&name) {
+        return Ok(());
+    }
+    let first = names.first().ok_or("no first cluster name")?;
+    wait_for_cluster_removal(first)?;
+    if probe(&base)?.trim() != expected {
+        return Err("survivor app response changed after peer cleanup".into());
+    }
+    fs::write(meeting.with_extension("done"), name)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "invoked as the Rust child fixture by the paired kind acceptance test"]
+fn ephemeral_probe_child() -> Test {
+    fixture_child()
+}
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
+#[trace("FR-185-AC-9")]
+fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let operator = Operator::create()?;
+    CatalogSources::new(operator.path("state/marketplace"))
+        .add(package::source(operator.0.path())?)?;
+    stack::publish_services(operator.0.path(), "1.0.0")?;
+    stack::publish_stack(operator.0.path(), "1.0.0", stack::API_DEFAULTS)?;
+    run(operator
+        .ix(&["install", stack::STACK])
+        .env("IX_APPROVED_RELEASE", format!("{}@1.0.0", stack::STACK)))?;
+    let meeting = operator.path("meeting");
+    fs::create_dir(&meeting)?;
+
+    let spawn = |logs: &str| {
+        operator
+            .ix(&[
+                "local",
+                "ephemeral",
+                "run",
+                "--skip-auth",
+                "--logs-dir",
+                logs,
+            ])
+            .args(["--profile", &format!("{}:development", stack::STACK)])
+            .arg("--")
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "ephemeral_probe_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MEETING", &meeting)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let runs = [spawn("logs-one")?, spawn("logs-two")?];
+    let outputs = thread::scope(|scope| {
+        let waits = runs.map(|child| scope.spawn(|| child.wait_with_output()));
+        waits.map(std::thread::ScopedJoinHandle::join)
+    });
+    let mut succeeded = 0;
+    for output in outputs {
+        let output = output.map_err(|_| "a run panicked")??;
+        succeeded += usize::from(output.status.success());
+        if !output.status.success() {
+            eprintln!("{}", text(&output));
+        }
+    }
+    let cleaned = run(&mut operator.ix(&["local", "ephemeral", "cleanup"]));
+    assert_eq!(succeeded, 2);
+    cleaned?;
+    assert!(operator.path("meeting.done").exists());
+    let clusters = run(Command::new("kind").args(["get", "clusters"]))?;
+    for entry in fs::read_dir(&meeting)? {
+        let name = entry?.file_name();
+        assert!(!clusters.lines().any(|line| *line == *name), "{clusters}");
+    }
+    Ok(())
+}

@@ -342,6 +342,7 @@ fn missing(message: &'static str) -> HostError {
 
 /// Run one cluster operation with the given admissions.
 #[implements(
+    "FR-065-AC-5",
     "FR-123-AC-3",
     "FR-124-AC-1",
     "FR-125-AC-2",
@@ -366,6 +367,7 @@ fn perform<E: Executor>(
         _ => Some(bound.lease()?),
     };
     let target = bound.deployment_context()?;
+    let cluster = ("Cluster".to_owned(), bound.target().name().to_owned());
     let tunnel = Tunnel::new(
         executor,
         (target.identity(), target.context()),
@@ -377,7 +379,7 @@ fn perform<E: Executor>(
         Request::Up => {
             let credentials =
                 credentials.ok_or_else(|| missing("No Cloudflare tunnel token is available."))?;
-            render_start(output, &tunnel.up(credentials)?)
+            render_start(output, cluster, &tunnel.up(credentials)?)
         }
         Request::Down => {
             let removal = tunnel.down()?;
@@ -386,7 +388,12 @@ fn perform<E: Executor>(
             } else {
                 "platform/cloudflared is not installed. Exposures stay recorded."
             };
-            let code = render(output, "ix tunnel down", &[], Completion::Success(summary))?;
+            let code = render(
+                output,
+                "ix tunnel down",
+                &[cluster],
+                Completion::Success(summary),
+            )?;
             if let Some(reason) = removal.deferred {
                 let message = format!(
                     "The connector credential Secret stays in the cluster: {}",
@@ -411,21 +418,24 @@ fn perform<E: Executor>(
             render(
                 output,
                 "ix tunnel expose",
-                &[(
-                    exposed.host.to_string(),
-                    release_label(&exposed.key.namespace, exposed.key.name.as_str()),
-                )],
+                &[
+                    cluster,
+                    (
+                        exposed.host.to_string(),
+                        release_label(&exposed.key.namespace, exposed.key.name.as_str()),
+                    ),
+                ],
                 Completion::Success(summary),
             )
         }
         Request::Unexpose(selector) => {
             let removed = tunnel.unexpose(selector)?;
             let label = release_label(&removed.key.namespace, removed.key.name.as_str());
-            let rows: Vec<_> = removed
+            let hosts = removed
                 .hosts
                 .iter()
-                .map(|host| (host.to_string(), label.clone()))
-                .collect();
+                .map(|host| (host.to_string(), label.clone()));
+            let rows: Vec<_> = std::iter::once(cluster).chain(hosts).collect();
             render(
                 output,
                 "ix tunnel unexpose",
@@ -506,13 +516,14 @@ fn row_name(row: &ReconcileRow) -> String {
 #[implements("FR-129-AC-2")]
 fn render_start(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    cluster: (String, String),
     report: &StartReport,
 ) -> Result<ExitCode, HostError> {
-    let rows: Vec<_> = report
+    let exposures = report
         .rows
         .iter()
-        .map(|row| (row_name(row), describe(&row.outcome)))
-        .collect();
+        .map(|row| (row_name(row), describe(&row.outcome)));
+    let rows: Vec<_> = std::iter::once(cluster).chain(exposures).collect();
     let completion = if report.is_incomplete() {
         Completion::Diagnostic(Record::error(
             "tunnel_incomplete",

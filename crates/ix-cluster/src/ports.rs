@@ -59,6 +59,15 @@ impl HostPorts {
         Ok(Self { http, https })
     }
 
+    /// Ports that a node container publishes. An absent one keeps its default.
+    pub(crate) fn published(http: Option<u16>, https: Option<u16>) -> Self {
+        let default = Self::default();
+        Self {
+            http: http.unwrap_or(default.http),
+            https: https.unwrap_or(default.https),
+        }
+    }
+
     /// Host port of HTTP.
     #[must_use]
     pub const fn http(self) -> u16 {

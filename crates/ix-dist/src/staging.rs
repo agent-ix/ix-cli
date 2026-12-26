@@ -30,7 +30,13 @@ const STATE_READS: [&[&str]; 4] = [
 /// # Errors
 /// Refuses bytes or an identity that differ from the record, and a binary that cannot
 /// use the current state.
-#[implements("FR-214-AC-3", "FR-214-AC-4", "FR-214-AC-5", "FR-057-AC-2")]
+#[implements(
+    "FR-214-AC-3",
+    "FR-214-AC-4",
+    "FR-214-AC-5",
+    "FR-214-AC-8",
+    "FR-057-AC-2"
+)]
 pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
     let host = Platform::host()?;
     let mut records = Record::read_all(candidate)?;
@@ -39,21 +45,42 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
         let message = format!("found {} archives for {}", records.len(), host.target);
         return Err(Error::new(Code::Platform, message));
     };
-    let bytes = record.binary(candidate)?;
+    let contents = record.contents(candidate)?;
 
     let revisions = root.join("revisions");
     fs::create_dir_all(&revisions).map_err(Error::storage(&revisions))?;
     let directory = revisions.join(&record.revision);
     if directory.exists() {
+        let record_path = directory.join(RECORD);
+        let installed_record: Record =
+            serde_json::from_slice(&read(&record_path)?).map_err(|error| {
+                Error::new(
+                    Code::Mismatch,
+                    format!("{}: {error}", record_path.display()),
+                )
+            })?;
         let installed = directory.join(BINARY);
-        if digest(&read(&installed)?) != record.binary_sha256 {
+        let present = |(name, bytes): &(String, Vec<u8>)| {
+            read(&directory.join(name)).is_ok_and(|found| found == *bytes)
+        };
+        if installed_record != *record
+            || digest(&read(&installed)?) != record.binary_sha256
+            || !contents.catalog.iter().all(present)
+        {
             let message = format!("{} is another build of this revision", installed.display());
             return Err(Error::new(Code::Mismatch, message));
         }
     } else {
         let stage = tempfile::tempdir_in(&revisions).map_err(Error::storage(&revisions))?;
         let binary = stage.path().join(BINARY);
-        fs::write(&binary, &bytes).map_err(Error::storage(&binary))?;
+        fs::write(&binary, &contents.binary).map_err(Error::storage(&binary))?;
+        for (name, bytes) in &contents.catalog {
+            let path = stage.path().join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(Error::storage(parent))?;
+            }
+            fs::write(&path, bytes).map_err(Error::storage(&path))?;
+        }
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
             .map_err(Error::storage(&binary))?;
         let found = identity(&binary)?;

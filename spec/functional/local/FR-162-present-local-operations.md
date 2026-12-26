@@ -53,7 +53,9 @@ that workload as failed.
 
 After a successful apply, print the hosts of the Ingress objects that this
 invocation rendered for the successful releases, each once and with its observed
-scheme. Print no host that no rendered object declares and no wildcard host. With
+scheme. When the cluster publishes that scheme on another host port than 80 for
+HTTP or 443 for HTTPS, the address names the port. Name the cluster in this
+result. Print no host that no rendered object declares and no wildcard host. With
 `--json` the result is the outcome record of
 [FR-111](./FR-111-report-partial-deployments.md), and progress goes only to the
 diagnostic stream. The command succeeds only when every release converged or was
@@ -88,6 +90,7 @@ registry read or a pull Secret.
 | FR-162-AC-5 | Refresh shows a new and a changed deployable with versions, shows no change for an equal catalog, and keeps the former catalog after a failed read. | Test |
 | FR-162-AC-6 | `ix up`, `ix down` and `ix list` select the canonical handler with identical validated arguments. | Test |
 | FR-162-AC-7 | The registry token comes from the first declared source that is set. A list from the cache and an offline preview look up no token. No output contains the token. | Test |
+| FR-162-AC-9 | On a cluster that publishes other host ports than 80 and 443, each printed address names the port of its scheme. The text result names the cluster. | Test |
 | FR-162-AC-8 | `--expose` with source mode or without an admitted connector chart is refused before cluster access. With an admission, each deployed release is exposed once, and a failed deployment exposes none. A failed exposure keeps the deployment and fails the command. | Test |
 
 ## Dependencies

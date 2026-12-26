@@ -97,12 +97,7 @@ impl Site {
         site.programs()?;
         fs::write(
             site.path("kind"),
-            kubeconfig(
-                "kind-platform",
-                &site.server,
-                &trust(),
-                "kind-administrator",
-            ),
+            kubeconfig("kind-fixture", &site.server, &trust(), "kind-administrator"),
         )?;
         let (requests, subject) = (Arc::clone(&site.requests), Arc::clone(&site.subject));
         thread::spawn(move || {
@@ -210,6 +205,7 @@ esac"#
             )
             .env("IX_TELEMETRY", "false")
             .env("IX_AGE_STORE", "isolated")
+            .env("IX_KIND_CLUSTER_NAME", "fixture")
             .current_dir(self.root.path())
             .output()?)
     }
@@ -222,6 +218,10 @@ esac"#
             .map(|(subject, route)| {
                 let output = self.run(subject, &ambient, route)?;
                 assert!(output.status.success(), "{route:?}: {output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("Cluster  fixture"),
+                    "{output:?}"
+                );
                 self.check_captured(route)?;
                 Ok(output)
             })
@@ -378,7 +378,7 @@ fn another_cluster_with_the_same_context_name_receives_nothing() -> Test {
 }
 
 #[test]
-#[trace("FR-095-AC-1")]
+#[trace("FR-095-AC-1", "FR-065-AC-5")]
 fn an_alias_keeps_its_captured_cluster_when_the_caller_selects_another() -> Test {
     let site = Site::new()?;
     site.run_both()?;

@@ -24,6 +24,9 @@ enum Operation {
         /// Existing directory for the archive and its record
         #[arg(long)]
         dir: PathBuf,
+        /// Catalog to carry beside `ix`, which makes the standard download
+        #[arg(long)]
+        catalog: Option<PathBuf>,
     },
     /// Make the npm packages and the manifest from the archives in a directory
     Assemble {
@@ -52,7 +55,11 @@ enum Operation {
 fn main() -> ExitCode {
     let repository = PathBuf::from(".");
     let result = match Cli::parse().command {
-        Operation::Archive { binary, dir } => ix_dist::archive(&repository, &binary, &dir)
+        Operation::Archive {
+            binary,
+            dir,
+            catalog,
+        } => ix_dist::archive(&repository, &binary, catalog.as_deref(), &dir)
             .map(|record| format!("{}  {}", record.archive.sha256, record.archive.file)),
         Operation::Assemble { dir, previous } => ix_dist::assemble(&repository, &dir, &previous)
             .map(|candidate| {
