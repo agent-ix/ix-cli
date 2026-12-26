@@ -473,6 +473,9 @@ fn install_online<F: PackageFetcher>(
             );
         }
     }
+    let encoded = plan.lock().encode().expect("encode");
+    let replay = ix_marketplace::ResolutionLock::decode(&encoded, &scope).expect("decode");
+    let plan = installer.plan(replay, true, None).expect("replay");
     authority
         .trust(&plan.requests().collect::<Vec<_>>())
         .expect("trust");
@@ -526,7 +529,12 @@ fn community_provenance_survives_selection_and_offline_listing() {
     assert_eq!(rows[0]["party"], "community");
     assert_eq!(rows[0]["review"]["reviewer"], "Alice");
     let text = ix_with(root.path(), "on", ["search", "copper/meter", "--offline"]);
-    assert!(String::from_utf8_lossy(&text.stdout).contains("reviewed by Alice"));
+    success(&text);
+    let report = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        report.contains("community") && report.contains("Alice"),
+        "{report}"
+    );
     fs::remove_file(file).expect("remove remote index");
     let listed = result(&ix_with(root.path(), "off", ["modules", "--json"]));
     assert_eq!(listed[0]["artifact"]["module"], "copper/meter");
