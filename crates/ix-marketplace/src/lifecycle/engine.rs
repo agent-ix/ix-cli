@@ -139,10 +139,13 @@ impl InstallPlan {
     #[implements("FR-060-AC-7")]
     pub fn check_rollback(&self) -> Result<()> {
         super::window::check(self.scope.scope.state_root())?;
-        if !self.assignments.is_empty() || !self.reviews.is_empty()
+        if !self.assignments.is_empty()
+            || !self.reviews.is_empty()
             || !self.registrations.is_empty()
-            || self.requests().any(|request| matches!(request.origin, ArtifactOrigin::Catalog)
-                || self.party(request.identity) != crate::ModuleOrigin::Linked)
+            || self.requests().any(|request| {
+                matches!(request.origin, ArtifactOrigin::Catalog)
+                    || self.party(request.identity) != crate::ModuleOrigin::Linked
+            })
         {
             return Err(super::window::refusal());
         }
@@ -1271,7 +1274,6 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed reference, retirement or storage failure.
     #[implements("FR-063-AC-8")]
     pub fn repair(&self, control: &dyn LifecycleControl) -> Result<Publication> {
-        let _window = super::window::before_write(self.store.scope().state_root())?;
         self.store.repair(control, |snapshot: &Snapshot| {
             validate_snapshot(snapshot, self.store.scope())
         })
@@ -1302,16 +1304,22 @@ impl<'a, A: Admission> Installer<'a, A> {
                 .active
                 .iter()
                 .find(|item| item.receipt == receipt.id);
-            let ineligible = activation.and_then(|activation| {
-                authority
-                    .as_ref()
-                    .map_err(LifecycleError::code)
-                    .and_then(|authority| {
-                        self.check_activation(&snapshot, activation, authority.as_ref())
-                            .map_err(|error| error.code())
+            let ineligible = receipt
+                .require_evidence()
+                .err()
+                .map(|error| error.code())
+                .or_else(|| {
+                    activation.and_then(|activation| {
+                        authority
+                            .as_ref()
+                            .map_err(LifecycleError::code)
+                            .and_then(|authority| {
+                                self.check_activation(&snapshot, activation, authority.as_ref())
+                                    .map_err(|error| error.code())
+                            })
+                            .err()
                     })
-                    .err()
-            });
+                });
             rows.push(ModuleListing {
                 assignments: receipt.assignments.clone(),
                 publisher: receipt.artifact.module.publisher().to_owned(),
@@ -1569,16 +1577,6 @@ impl<'a, A: Admission> Installer<'a, A> {
         let receipt = snapshot
             .receipt(binding.receipt)
             .ok_or_else(stale_binding)?;
-        if let Some(item) = crate::withdrawal::decision(
-            self.store.scope().state_root(),
-            receipt.registration.as_ref(),
-            &receipt.artifact,
-        )
-        .map_err(|_| invalid())?
-            && item.status == crate::WithdrawalStatus::Blocked
-        {
-            return Err(LifecycleError::withdrawn(&item));
-        }
         if !declares(receipt, self.store.scope(), &binding.contribution)? {
             return Err(stale_binding());
         }
@@ -1605,6 +1603,16 @@ impl<'a, A: Admission> Installer<'a, A> {
             .map(|id| {
                 let receipt = snapshot.receipt(*id).ok_or_else(invalid)?;
                 receipt.require_evidence()?;
+                if let Some(record) = crate::withdrawal::decision(
+                    self.store.scope().state_root(),
+                    receipt.registration.as_ref(),
+                    &receipt.artifact,
+                )
+                .map_err(|_| invalid())?
+                    && record.status == crate::WithdrawalStatus::Blocked
+                {
+                    return Err(LifecycleError::withdrawn(&record));
+                }
                 Ok((
                     *id,
                     authority.authorization(self.request(&receipt.artifact, &receipt.origin))?,

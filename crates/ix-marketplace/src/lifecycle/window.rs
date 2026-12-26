@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use ix_trace_rs::implements;
 
-use super::authority::AuthorityStore;
+use super::authority::{AuthorityRecord, AuthorityStore};
 use super::model::{LifecycleCode, LifecycleError, Result, storage};
-use super::store::{Store, lifecycle_directory};
+use super::store::Store;
 use crate::InstallScope;
 
 /// Held from the first compatibility read until the active link is replaced.
@@ -26,7 +26,7 @@ pub struct RollbackGuard {
 #[derive(Debug, Eq, PartialEq)]
 struct Evidence {
     generations: Vec<(PathBuf, u64, u64)>,
-    authority: Option<u64>,
+    authority: Option<AuthorityRecord>,
 }
 
 impl RollbackGuard {
@@ -36,7 +36,7 @@ impl RollbackGuard {
     /// Returns a lifecycle error for unreadable or changed authority or module state.
     #[implements("FR-214-AC-11")]
     pub fn confirm(&self) -> std::result::Result<(), LifecycleError> {
-        if inspect(&self.root)? != self.observed {
+        if inspect(&self.root, true)? != self.observed {
             return Err(refusal());
         }
         Ok(())
@@ -48,13 +48,19 @@ impl RollbackGuard {
 ///
 /// # Errors
 /// Refuses damaged state or evidence the pinned rollback binary cannot enforce.
-#[implements("FR-057-AC-2", "FR-214-AC-4", "FR-214-AC-5", "FR-214-AC-10", "FR-214-AC-11")]
+#[implements(
+    "FR-057-AC-2",
+    "FR-214-AC-4",
+    "FR-214-AC-5",
+    "FR-214-AC-10",
+    "FR-214-AC-11"
+)]
 pub fn rollback_guard(root: &Path) -> std::result::Result<RollbackGuard, LifecycleError> {
     let gate = directory_guard(root, true)?;
     Ok(RollbackGuard {
         _gate: gate,
         root: root.to_owned(),
-        observed: inspect(root)?,
+        observed: inspect(root, true)?,
     })
 }
 
@@ -88,23 +94,39 @@ pub(super) fn before_write(root: &Path) -> Result<File> {
 }
 
 pub(super) fn check(root: &Path) -> Result<()> {
-    inspect(root).map(drop)
+    inspect(root, false).map(drop)
 }
 
-fn inspect(root: &Path) -> Result<Evidence> {
+#[implements("FR-060-AC-7", "FR-214-AC-11")]
+pub(crate) fn catalog_publication(directory: &Path) -> Result<File> {
+    let root = directory.parent().ok_or_else(storage)?;
+    before_write(root)
+}
+
+fn inspect(root: &Path, switching: bool) -> Result<Evidence> {
     if !root.try_exists().map_err(|_| storage())? {
-        return Ok(Evidence { generations: Vec::new(), authority: None });
+        return Ok(Evidence {
+            generations: Vec::new(),
+            authority: None,
+        });
     }
     let scope = InstallScope::user(root).map_err(|_| storage())?;
-    let generations = Store::new(scope.clone())?.window()?;
+    let generations = Store::new(scope.clone())?.window(switching)?;
     let authority = AuthorityStore::new(&scope).window()?;
-    if crate::withdrawal::has_decisions(&root.join("marketplace")).map_err(|_| super::model::invalid())? {
+    if crate::withdrawal::has_decisions(&root.join("marketplace"))
+        .map_err(|_| super::model::invalid())?
+    {
         return Err(refusal());
     }
-    Ok(Evidence { generations, authority })
+    Ok(Evidence {
+        generations,
+        authority,
+    })
 }
 
 pub(super) fn refusal() -> LifecycleError {
-    LifecycleError::new(LifecycleCode::RollbackIncompatible,
-        "Module authority cannot be preserved by rust-v0.1.0 during the rollback window.")
+    LifecycleError::new(
+        LifecycleCode::RollbackIncompatible,
+        "Module authority cannot be preserved by rust-v0.1.0 during the rollback window.",
+    )
 }

@@ -3,11 +3,13 @@
 
 //! Strict generation-one receipt shapes. Deserialization records evidence; it cannot grant trust.
 
-use serde::{Deserialize, Deserializer};
 use ix_trace_rs::implements;
+use serde::{Deserialize, Deserializer};
 
 use super::model::{ArtifactOrigin, Receipt, ReceiptId, TrustId};
-use crate::{ArtifactDigest, ArtifactIdentity, ModuleId, ModuleOrigin, ReviewRecord, RootAssignment};
+use crate::{
+    ArtifactDigest, ArtifactIdentity, ModuleId, ModuleOrigin, ReviewRecord, RootAssignment,
+};
 
 /// Distinguishes an omitted member from an explicitly recorded null.
 enum Member<T> {
@@ -55,7 +57,11 @@ impl TryFrom<StoredReceipt> for Receipt {
     fn try_from(wire: StoredReceipt) -> Result<Self, Self::Error> {
         use Member::{Missing, Present};
         let local = matches!(wire.origin, ArtifactOrigin::Link { .. });
-        let inferred = if local { ModuleOrigin::Linked } else { ModuleOrigin::Community };
+        let inferred = if local {
+            ModuleOrigin::Linked
+        } else {
+            ModuleOrigin::Community
+        };
         let (party, review, registration, assignments, enriched) =
             match (wire.party, wire.review, wire.registration, wire.assignments) {
                 (Missing, Missing, Missing, Missing) => (inferred, None, None, Vec::new(), false),
@@ -74,7 +80,8 @@ impl TryFrom<StoredReceipt> for Receipt {
         if local != (party == ModuleOrigin::Linked)
             || (local && (review.is_some() || registration.is_some() || !assignments.is_empty()))
             || (!local && enriched && registration.is_none())
-            || (party == ModuleOrigin::FirstParty && wire.artifact.module.publisher() != crate::OFFICIAL_PUBLISHER)
+            || (party == ModuleOrigin::FirstParty
+                && wire.artifact.module.publisher() != crate::OFFICIAL_PUBLISHER)
         {
             return Err("contradictory receipt evidence");
         }
@@ -109,7 +116,9 @@ impl Receipt {
             let official = crate::CatalogSource::official().map_err(|_| super::model::invalid())?;
             if self.party == ModuleOrigin::FirstParty
                 && (self.artifact.source != *official.id()
-                    || crate::storage::registration(&official).map_err(|_| super::model::invalid())? != binding
+                    || crate::storage::registration(&official)
+                        .map_err(|_| super::model::invalid())?
+                        != binding
                     || !self.assignments.is_empty())
             {
                 return Err(super::model::LifecycleError::new(
@@ -123,15 +132,30 @@ impl Receipt {
 }
 
 #[implements("FR-060-AC-4", "FR-060-AC-8")]
-pub(super) fn check_assignments(receipt: &Receipt, lock: &crate::ResolutionLock) -> super::model::Result<()> {
+pub(super) fn check_assignments(
+    receipt: &Receipt,
+    lock: &crate::ResolutionLock,
+) -> super::model::Result<()> {
     let mut roots = std::collections::BTreeSet::new();
-    let node = lock.artifacts().iter().find(|entry| entry.identity() == &receipt.artifact)
+    let node = lock
+        .artifacts()
+        .iter()
+        .find(|entry| entry.identity() == &receipt.artifact)
         .ok_or_else(super::model::invalid)?;
     for item in &receipt.assignments {
-        if receipt.party != ModuleOrigin::FirstParty || item.module != receipt.artifact.module
+        if receipt.party != ModuleOrigin::FirstParty
+            || item.module != receipt.artifact.module
             || !roots.insert(&item.root)
-            || !node.contributions().iter().any(|entry| entry.key.kind == crate::ContributionKind::Command && entry.key.name.as_str() == item.root.as_str())
-            || item.environment.iter().collect::<std::collections::BTreeSet<_>>().len() != item.environment.len()
+            || !node.contributions().iter().any(|entry| {
+                entry.key.kind == crate::ContributionKind::Command
+                    && entry.key.name.as_str() == item.root.as_str()
+            })
+            || item
+                .environment
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != item.environment.len()
         {
             return Err(super::model::invalid());
         }

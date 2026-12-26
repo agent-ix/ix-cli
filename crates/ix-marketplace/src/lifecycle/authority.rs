@@ -136,9 +136,9 @@ impl Revocation {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AuthorityRecord {
+pub(super) struct AuthorityRecord {
     version: u8,
     root: PathBuf,
     /// Highest trust or grant ID that was ever issued.
@@ -229,12 +229,11 @@ impl AuthorityStore {
         self.directory.join("authority.lock")
     }
 
-    pub(super) fn window(&self) -> Result<Option<u64>> {
+    pub(super) fn window(&self) -> Result<Option<AuthorityRecord>> {
         if !exists(&self.record())? {
             return Ok(None);
         }
-        let _guard = self.open_lock()?;
-        Ok(Some(self.load()?.serial))
+        Ok(Some(self.load()?))
     }
 
     fn load(&self) -> Result<AuthorityRecord> {
@@ -380,6 +379,12 @@ impl AuthorityStore {
     /// Returns a typed failure without changing the record.
     #[implements("FR-130-AC-1", "FR-130-AC-2")]
     pub fn trust(&self, requests: &[ArtifactRequest<'_>]) -> Result<Vec<TrustId>> {
+        if requests
+            .iter()
+            .any(|request| matches!(request.origin, ArtifactOrigin::Catalog))
+        {
+            return Err(super::window::refusal());
+        }
         self.change(|record| {
             requests
                 .iter()

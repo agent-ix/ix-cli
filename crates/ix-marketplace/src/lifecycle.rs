@@ -15,7 +15,7 @@ mod installed;
 mod model;
 mod receipt;
 mod store;
-mod window;
+pub(crate) mod window;
 
 pub use window::{RollbackGuard, rollback_guard};
 mod update;

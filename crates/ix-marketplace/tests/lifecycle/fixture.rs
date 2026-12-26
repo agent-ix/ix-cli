@@ -267,7 +267,7 @@ impl Catalog {
                     Vec::new()
                 };
                 json!({"artifact":{
-                "source":"fixture", "module":format!("fixture/{}", package.name),
+                "source":if package.path.as_os_str().is_empty() { "local-link" } else { "fixture" }, "module":format!("fixture/{}", package.name),
                 "version":package.version,"platform":"linux/x86_64","digest":package.digest,
             }, "dependencies":dependencies,"contributions":package.manifest.contributions})
             })

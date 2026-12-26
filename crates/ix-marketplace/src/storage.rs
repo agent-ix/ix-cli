@@ -146,6 +146,8 @@ impl CatalogCache {
         if !index.withdrawals().is_empty() {
             return Err(crate::withdrawal::rollback_refusal());
         }
+        let _publication = crate::lifecycle::window::catalog_publication(&self.registry)
+            .map_err(catalog_publication_failure)?;
         let binding = source.registration()?;
         let registry = crate::CatalogSources::new(&self.registry);
         if !self.registry.try_exists().map_err(|e| write_failed(&e))?
@@ -481,6 +483,16 @@ fn cache_invalid() -> CatalogError {
     CatalogError::new(
         CatalogErrorCode::CacheInvalid,
         "invalid marketplace cache snapshot",
+    )
+}
+
+pub(crate) fn catalog_publication_failure(error: crate::lifecycle::LifecycleError) -> CatalogError {
+    if error.code() == crate::lifecycle::LifecycleCode::RollbackIncompatible {
+        return crate::withdrawal::rollback_refusal();
+    }
+    CatalogError::new(
+        CatalogErrorCode::CacheInvalid,
+        "invalid state at the catalog publication boundary",
     )
 }
 

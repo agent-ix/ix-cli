@@ -38,29 +38,149 @@ use serde_json::json;
 
 use fixture::{Fault, Fixture, Manifest, Package, add, in_child, receipt_action, run_child};
 
+fn linked_receipt(fixture: &Fixture) -> (std::path::PathBuf, serde_json::Value) {
+    let installer = fixture.installer();
+    let link = installer
+        .capture_link(&fixture.link_dir("one"), &Uninterrupted)
+        .unwrap();
+    let package = Package::linked(link.digest());
+    let plan = installer
+        .plan(fixture.lock(&[&package]), true, Some(&link))
+        .unwrap();
+    let result = installer
+        .install(
+            &plan,
+            &plan.authorize(|_| true).unwrap(),
+            Some(link),
+            ArtifactAccess::Offline,
+            &Uninterrupted,
+        )
+        .unwrap();
+    let path = fixture
+        .scope_directory()
+        .join("generations")
+        .join(format!("{}.json", result.generation));
+    let snapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    (path, snapshot)
+}
+
 #[test]
-#[trace("FR-203-AC-3", "FR-203-AC-6", "FR-203-AC-8")]
+#[trace("FR-060-AC-5", "FR-060-AC-7", "FR-214-AC-11")]
+fn receipt_window_reads_link_shapes_without_rewriting_them() {
+    let fixture = Fixture::new();
+    let (path, mut snapshot) = linked_receipt(&fixture);
+    let installer = fixture.installer();
+    let before = installer.bindings().unwrap();
+    let receipt = &mut snapshot["receipts"][0];
+    for extra in ["party", "review", "registration", "assignments"] {
+        assert!(receipt.get(extra).is_none());
+    }
+    ix_marketplace::lifecycle::rollback_guard(&fixture.root)
+        .unwrap()
+        .confirm()
+        .unwrap();
+    snapshot["receipts"][0]["registration"] = json!(null);
+    snapshot["receipts"][0]["review"] = json!(null);
+    for enriched in [false, true] {
+        if enriched {
+            snapshot["receipts"][0]["party"] = json!("linked");
+        }
+        fs::write(&path, snapshot.to_string()).unwrap();
+        let original = fixture::files(&fixture.root);
+        assert_eq!(installer.bindings().unwrap(), before);
+        assert_eq!(
+            installer.reclaim().unwrap_err().code(),
+            LifecycleCode::RollbackIncompatible
+        );
+        assert_eq!(
+            ix_marketplace::lifecycle::rollback_guard(&fixture.root)
+                .unwrap_err()
+                .code(),
+            LifecycleCode::RollbackIncompatible
+        );
+        assert_eq!(fixture::files(&fixture.root), original);
+    }
+}
+
+#[test]
+#[trace(
+    "FR-060-AC-5",
+    "FR-060-AC-6",
+    "FR-203-AC-3",
+    "FR-203-AC-6",
+    "FR-203-AC-8"
+)]
 fn an_unbound_catalog_receipt_cannot_bypass_its_release_decision() {
     let fixture = Fixture::new();
-    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let (path, mut snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();
-    add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap();
-    let scope = fixture.scope_directory();
-    let current: serde_json::Value =
-        serde_json::from_slice(&fs::read(scope.join("current.json")).unwrap()).unwrap();
-    let path = scope
-        .join("generations")
-        .join(format!("{}.json", current.get("id").unwrap()));
-    let mut snapshot: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let registration = snapshot.pointer_mut("/receipts/0/registration").unwrap();
-    assert!(registration.is_array());
-    *registration = serde_json::Value::Null;
+    let receipt = &mut snapshot["receipts"][0];
+    receipt["origin"] = json!({"kind":"catalog"});
+    receipt["verification"] = json!(1);
+    receipt["artifact"]["source"] = json!("fixture");
+    receipt["lock"]["artifacts"][0]["artifact"]["source"] = json!("fixture");
+    snapshot["active"][0]["trust"][0][1] = json!(1);
+    fs::write(&path, snapshot.to_string()).unwrap();
+    let before = fixture::files(&fixture.root);
+    let row = installer.list().unwrap().pop().unwrap();
+    assert_eq!(row.ineligible, Some(LifecycleCode::TrustDenied));
+    assert!(row.assignments.is_empty());
+    assert!(installer.bindings().unwrap().is_empty());
+    assert_eq!(fixture::files(&fixture.root), before);
+    snapshot["receipts"][0]["registration"] = json!(vec![1; 32]);
+    snapshot["receipts"][0]["review"] = json!(null);
+    fs::write(&path, snapshot.to_string()).unwrap();
+    assert_eq!(installer.bindings().unwrap().len(), 1);
+    snapshot["receipts"][0]["registration"] = json!(null);
     fs::write(&path, snapshot.to_string()).unwrap();
     assert_eq!(
         installer.list().unwrap_err().code(),
         LifecycleCode::StateInvalid
     );
+}
+
+#[test]
+#[trace("FR-060-AC-7")]
+fn receipt_window_denies_catalog_install_before_the_first_write() {
+    let fixture = Fixture::new();
+    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let installer = fixture.installer();
+    let lock = fixture.lock(&[&package]);
+    let before = fixture::files(&fixture.root);
+    let err = add(&installer, lock, true, &Uninterrupted).unwrap_err();
+    assert_eq!(err.code(), LifecycleCode::RollbackIncompatible);
+    assert_eq!(fixture::files(&fixture.root), before);
+}
+
+#[test]
+#[trace("FR-060-AC-4", "FR-060-AC-8")]
+fn receipt_window_rejects_partial_and_mismatched_extensions() {
+    let fixture = Fixture::new();
+    let (path, snapshot) = linked_receipt(&fixture);
+    let installer = fixture.installer();
+    for shape in [
+        json!({"registration":null}),
+        json!({"registration":null, "review":null, "party":"community"}),
+        json!({"registration":[0,1], "review":null}),
+        json!({"extra":null}),
+    ] {
+        let mut broken = snapshot.clone();
+        broken["receipts"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(shape.as_object().unwrap().clone());
+        fs::write(&path, broken.to_string()).unwrap();
+        let before = fixture::files(&fixture.root);
+        assert_eq!(
+            installer.list().unwrap_err().code(),
+            LifecycleCode::StateInvalid
+        );
+        assert_eq!(
+            installer.reclaim().unwrap_err().code(),
+            LifecycleCode::StateInvalid
+        );
+        assert_eq!(fixture::files(&fixture.root), before);
+    }
 }
 
 #[test]
@@ -101,7 +221,7 @@ fn approval_refuses_a_changed_review_with_the_same_digest() {
             &Uninterrupted,
         )
         .unwrap_err();
-    assert_eq!(error.code(), LifecycleCode::ApprovalRequired);
+    assert_eq!(error.code(), LifecycleCode::RollbackIncompatible);
     assert!(installer.list().unwrap().is_empty());
 }
 

@@ -354,9 +354,12 @@ impl Store {
     }
 
     fn write_generation(&self, snapshot: &Snapshot) -> Result<()> {
-        if snapshot.receipts.iter().any(|receipt| receipt.enriched || receipt.registration.is_some()
-            || receipt.review.is_some() || !receipt.assignments.is_empty())
-        {
+        if snapshot.receipts.iter().any(|receipt| {
+            receipt.enriched
+                || receipt.registration.is_some()
+                || receipt.review.is_some()
+                || !receipt.assignments.is_empty()
+        }) {
             return Err(super::window::refusal());
         }
         let path = self.generation_path(snapshot.id);
@@ -566,12 +569,12 @@ impl Store {
 
     /// Inspect every retained generation without repairing, pinning or publishing it.
     #[implements("FR-060-AC-4", "FR-060-AC-7", "FR-060-AC-8", "FR-214-AC-11")]
-    pub(super) fn window(&self) -> Result<Vec<(PathBuf, u64, u64)>> {
+    pub(super) fn window(&self, switching: bool) -> Result<Vec<(PathBuf, u64, u64)>> {
         self.checked_root()?;
         let mut evidence = Vec::new();
         let mut incompatible = false;
         for store in self.enrolled()? {
-            if store.marker().try_exists().map_err(|_| storage())? {
+            if switching && store.marker().try_exists().map_err(|_| storage())? {
                 return Err(uncertain());
             }
             let current = store.authoritative()?.ok_or_else(invalid)?;
@@ -592,13 +595,17 @@ impl Store {
                     || snapshot.version != FORMAT
                     || path != store.generation_path(snapshot.id)
                     || snapshot.id > serial.id
-                    || (snapshot.id.0 == 0 && (!snapshot.receipts.is_empty() || !snapshot.active.is_empty()))
+                    || (snapshot.id.0 == 0
+                        && (!snapshot.receipts.is_empty() || !snapshot.active.is_empty()))
                 {
                     return Err(invalid());
                 }
                 super::engine::validate_snapshot(&snapshot, &store.scope)?;
                 found |= snapshot.id == current;
-                incompatible |= snapshot.receipts.iter().any(|receipt| receipt.enriched);
+                incompatible |= snapshot
+                    .receipts
+                    .iter()
+                    .any(|receipt| receipt.enriched || receipt.require_evidence().is_err());
                 evidence.push((path, current.0, serial.id.0));
             }
             if !found {
