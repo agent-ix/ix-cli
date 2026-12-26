@@ -289,10 +289,8 @@ pub(crate) fn report_unconfirmed(
     let Ok(store) = ConfigStore::new(roots, &NAMESPACES) else {
         return;
     };
-    for setting in store
-        .with_telemetry_confirmation_check(crate::telemetry::file_opt_in)
-        .doubtful_settings()
-    {
+    let store = store.with_telemetry_confirmation_check(crate::telemetry::file_opt_in);
+    for setting in store.doubtful_settings() {
         let effect = match setting {
             CoercedSetting::Telemetry => "It does not turn telemetry on until you confirm it.",
             CoercedSetting::UpdateCheck | CoercedSetting::ExternalDomain => {

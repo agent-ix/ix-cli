@@ -10,9 +10,9 @@ use std::cell::Cell;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, Permissions};
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use age::{secrecy::ExposeSecret as _, x25519::Identity};
 use ix_secrets::{
@@ -381,6 +381,55 @@ fn a_changed_identity_is_busy_only_after_a_valid_read() -> Result {
         }
         assert_eq!(code(write(NEVER)), initial_error);
         assert_eq!(fs::read(home.root.join(CORE))?, before);
+    }
+    Ok(())
+}
+
+#[trace("FR-204-AC-2")]
+#[test]
+fn a_namespace_that_becomes_structurally_invalid_is_busy_only_after_observation() -> Result {
+    type Change = fn(&Path) -> io::Result<()>;
+    let changes: [(Code, Change); 3] = [
+        (Code::AgeAlias, |path| {
+            fs::remove_file(path)?;
+            fs::create_dir(path)
+        }),
+        (Code::PermissionsDenied, |path| {
+            fs::set_permissions(path, Permissions::from_mode(0o644))
+        }),
+        (Code::AgeLimit, |path| {
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_len(16 * 1024 * 1024 + 1)
+        }),
+    ];
+    for (initial_error, change) in changes {
+        let home = Home::npm()?;
+        home.stores().take_over(NEVER)?;
+        let namespace = home.root.join(CORE);
+        let pending = home.root.join("secrets.d/.write");
+        let mode_and_size = || -> io::Result<(u32, u64)> {
+            let metadata = fs::symlink_metadata(&namespace)?;
+            Ok((metadata.permissions().mode(), metadata.len()))
+        };
+        let changed_state = Cell::new(None);
+        let change_namespace = || {
+            if pending.exists() {
+                change(&namespace).expect("namespace change before publication");
+                changed_state.set(Some(mode_and_size().expect("changed namespace")));
+            }
+            false
+        };
+        let write = |check: &dyn Fn() -> bool| {
+            home.session()
+                .set(&declaration(GITHUB), &token("after"), check)
+        };
+        assert_eq!(code(write(&change_namespace)), Some(Code::AgeBusy));
+        assert_eq!(Some(mode_and_size()?), changed_state.get());
+        assert!(!pending.exists());
+        assert_eq!(code(write(NEVER)), Some(initial_error));
+        assert_eq!(Some(mode_and_size()?), changed_state.get());
     }
     Ok(())
 }

@@ -258,10 +258,16 @@ impl Observed<'_> {
                 _ => return Err(error),
             },
         }
-        if stored(self.blobs, self.name)? != self.original {
-            return Err(Code::AgeBusy.into());
+        match stored(self.blobs, self.name) {
+            Ok(current) if current == self.original => Ok(()),
+            Ok(_) => Err(Code::AgeBusy.into()),
+            Err(error) => match error.code() {
+                Code::AgeAlias | Code::PermissionsDenied | Code::AgeLimit => {
+                    Err(Code::AgeBusy.into())
+                }
+                _ => Err(error),
+            },
         }
-        Ok(())
     }
 
     #[implements("FR-204-AC-2")]

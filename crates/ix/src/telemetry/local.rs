@@ -59,13 +59,14 @@ pub(crate) fn file_opt_in(path: &Path) -> bool {
             .map_err(|_| Errno::IO)?;
         let state = open_directory(&root, STATE_DIRECTORY.as_ref(), false)?;
         let record_name = confirmation_record(CORE.id());
+        let record_name = record_name.as_ref();
         let (record, record_before) =
-            verified_file(&state, &record_name, OFlags::RDONLY, true)?.ok_or(Errno::NOENT)?;
+            verified_file(&state, record_name, OFlags::RDONLY, true)?.ok_or(Errno::NOENT)?;
         let record = File::from(record);
         let settings_bytes = contents(&settings)?;
         let record_bytes = contents(&record)?;
         Ok::<_, Errno>(
-            unchanged(&state, record_name.as_ref(), &record, &record_before)?
+            unchanged(&state, record_name, &record, &record_before)?
                 && unchanged(&root, settings_name, &settings, &settings_before)?
                 && telemetry_opt_in(&settings_bytes, modified, &record_bytes),
         )
