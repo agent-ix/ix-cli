@@ -6,12 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
+use ix_lifecycle::EventSink;
 use ix_trace_rs::implements;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::cluster::{PROVIDER_LIMIT, argv, malformed};
-use crate::{ApiReadiness, Cluster, Context, Error, ErrorCode, Executor};
+use crate::{
+    ApiReadiness, Cluster, ClusterCompletion, ClusterEvent, Context, Error, ErrorCode, Executor,
+};
 
 /// A value that was read, or the reason that it is missing.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -317,6 +320,21 @@ impl<E: Executor> Cluster<'_, E> {
     #[implements("FR-071-AC-1", "FR-071-AC-2", "FR-071-AC-3")]
     pub fn status(&self) -> Result<ClusterStatus, Error> {
         Ok(self.probe()?.status)
+    }
+
+    /// Read cluster status, emitting only the completed report or stable error code.
+    ///
+    /// # Errors
+    /// Returns the same error as [`Self::status`].
+    pub fn status_with_events(
+        &self,
+        events: &mut impl EventSink<ClusterEvent>,
+    ) -> Result<ClusterStatus, Error> {
+        let result = self.status();
+        events.emit(ClusterEvent::Finished(ClusterCompletion::Status(
+            result.as_ref().cloned().map_err(Error::code),
+        )));
+        result
     }
 
     /// Read one Kubernetes list under a verified context.
