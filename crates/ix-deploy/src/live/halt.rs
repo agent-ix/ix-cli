@@ -330,7 +330,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         Ok(())
     }
 
-    fn check_interrupted(&self) -> Result<(), DeployError> {
+    pub(super) fn check_interrupted(&self) -> Result<(), DeployError> {
         self.executor.check_cancelled().map_err(|_| interrupted())
     }
 
