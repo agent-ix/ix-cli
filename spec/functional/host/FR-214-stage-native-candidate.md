@@ -22,6 +22,7 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 - The tool shall write a record beside the archive: version, revision, platform, license, digest of `Cargo.lock`, Git sources in it, digests of the binary and the archive, state formats, and the standard and optional command inventory. The optional inventory lists the routes of the modules that the binary names but does not contain.
 - On Linux, the record shall name the newest glibc version that the binary needs.
 - When it assembles a candidate, the tool shall refuse records that differ in version, revision, license, inputs, state formats or inventory, and archives or binaries whose digest differs from their record.
+- npm admits every combination of the operating systems and processors that the launcher names. If a combination has no archive, then the tool shall refuse to assemble the set. On every other platform npm refuses the launcher before it changes the installed `ix`.
 - The candidate manifest shall name the supported previous version with its revision, and state that source availability is pending the owner's approval. Each npm package is marked `private`, so npm refuses to publish it until a release changes that.
 - The npm launcher shall start the binary of the matching platform package with the same arguments, streams and exit status. FR-205 owns its refusals.
 - When it installs a candidate, the tool shall place the binary under its revision in a separate staging root, compare digest and identity with the record, and then switch the root's `bin/ix` link in one step. Earlier revisions stay in the root.
@@ -37,6 +38,7 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 | FR-214-AC-4 | Installation and rollback in a staging root change no file of an `ix` installed elsewhere. Rollback activates the previous revision, which reads the state that the candidate wrote. | Test |
 | FR-214-AC-5 | A target that cannot read the current state, or that supports an older format, is refused before the switch. The link, both binaries and the state are unchanged. | Test |
 | FR-214-AC-6 | The candidate manifest names the license, input revisions, previous version and pending source availability, and npm refuses to publish its packages. | Test |
+| FR-214-AC-7 | Assembly refuses archives for Linux x64 and macOS arm64 together and writes no package. On a platform without an archive, npm refuses the assembled launcher, and the `ix` that npm installed earlier still runs. | Test |
 
 ## Dependencies
 
