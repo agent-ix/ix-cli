@@ -8,22 +8,35 @@ mod narrow;
 mod policy;
 mod protobuf;
 
-use std::fmt::Write as _;
-use std::fs::{OpenOptions, Permissions};
-use std::io::{self, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+
+#[cfg(unix)]
+use std::fmt::Write as _;
+#[cfg(unix)]
+use std::fs::{OpenOptions, Permissions};
+#[cfg(unix)]
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::{Mutex, PoisonError};
+#[cfg(unix)]
 use std::thread;
 
 use ix_cluster::KubernetesApi;
 use ix_trace_rs::implements;
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use tempfile::TempDir;
+#[cfg(unix)]
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
 use policy::Policy;
 pub(crate) use policy::{Admission, Operation, Verdict};
 #[cfg(test)]
@@ -39,6 +52,7 @@ use crate::error::unavailable;
 ///
 /// # Errors
 /// Fails before the command starts when the endpoint cannot be created.
+#[cfg(unix)]
 #[implements("FR-160-AC-1", "FR-160-AC-7")]
 pub(crate) fn run<T>(
     api: &dyn KubernetesApi,
@@ -78,12 +92,29 @@ pub(crate) fn run<T>(
     Ok((result, policy.verdict()))
 }
 
+/// Refuse to expose credential-bearing Helm configuration when the platform's
+/// temporary-file API cannot establish the owner-only permissions used by the gate.
+#[cfg(not(unix))]
+#[implements("FR-160-AC-1", "FR-160-AC-7")]
+pub(crate) fn run<T>(
+    _api: &dyn KubernetesApi,
+    _admission: Admission<'_>,
+    _context: &str,
+    _command: impl FnOnce(&Path) -> T,
+) -> Result<(T, Verdict), DeployError> {
+    Err(unavailable(
+        "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
+    ))
+}
+
 /// Ends the accept loop, also when the command panics.
+#[cfg(unix)]
 struct Stop<'a> {
     flag: &'a AtomicBool,
     address: SocketAddr,
 }
 
+#[cfg(unix)]
 impl Drop for Stop<'_> {
     fn drop(&mut self) {
         self.flag.store(true, Ordering::Release);
@@ -92,6 +123,7 @@ impl Drop for Stop<'_> {
     }
 }
 
+#[cfg(unix)]
 fn serve(
     mut connection: TcpStream,
     policy: &Mutex<Policy<'_>>,
@@ -123,6 +155,7 @@ fn token() -> Option<Zeroizing<String>> {
 }
 
 /// File name of the kubeconfig in its private directory.
+#[cfg(unix)]
 const CONFIG: &str = "config";
 
 /// Name the endpoint with the token as its base path.
@@ -130,6 +163,7 @@ const CONFIG: &str = "config";
 /// Kubernetes clients send user credentials only to a TLS server, but they keep the base
 /// path of a plain one in every request.
 /// The directory also takes the discovery cache of Helm and ends with the command.
+#[cfg(unix)]
 fn kubeconfig(address: SocketAddr, context: &str, token: &str) -> io::Result<TempDir> {
     const NAME: &str = "ix";
     let directory = tempfile::Builder::new()
