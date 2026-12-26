@@ -204,6 +204,13 @@ pub struct ModuleRoute<'a> {
 }
 
 impl<'a> ModuleRoute<'a> {
+    /// Operator notice or denial for this exact installed release.
+    #[must_use]
+    #[implements("FR-203-AC-2", "FR-203-AC-5")]
+    pub fn withdrawal(&self) -> Option<crate::Withdrawal> {
+        self.authority().withdrawal()
+    }
+
     /// Return the command that declares the route.
     #[must_use]
     pub fn command(&self) -> ModuleCommand<'a> {

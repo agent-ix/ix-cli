@@ -413,6 +413,7 @@ impl<'a> Resolver<'a> {
     }
 }
 
+#[implements("FR-203-AC-1", "FR-203-AC-3", "FR-203-AC-4")]
 fn collect_candidates(snapshots: &[Snapshot]) -> BTreeMap<ModuleId, Vec<Candidate<'_>>> {
     let mut catalog = BTreeMap::<_, Vec<_>>::new();
     for snapshot in snapshots {
@@ -423,6 +424,9 @@ fn collect_candidates(snapshots: &[Snapshot]) -> BTreeMap<ModuleId, Vec<Candidat
             else {
                 continue;
             };
+            if crate::withdrawal::withdrawn(&snapshot.index, &module, entry.version()) {
+                continue;
+            }
             catalog.entry(module).or_default().push(Candidate {
                 source: snapshot.source_id(),
                 entry,

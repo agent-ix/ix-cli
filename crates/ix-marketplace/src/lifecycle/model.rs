@@ -38,6 +38,8 @@ macro_rules! lifecycle_codes {
 }
 
 lifecycle_codes! {
+    /// The source withdrew the selected release.
+    ReleaseWithdrawn => "release_withdrawn",
     /// The artifact source or current authorization denies use.
     TrustDenied => "trust_denied",
     /// The exact artifact could not be retrieved.
@@ -135,7 +137,7 @@ impl LifecycleCause {
 #[error("{message}")]
 pub struct LifecycleError {
     code: LifecycleCode,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
     cause: Option<LifecycleCause>,
     module: Option<Box<ModuleId>>,
     committed: Option<Publication>,
@@ -147,11 +149,21 @@ impl LifecycleError {
     pub const fn new(code: LifecycleCode, message: &'static str) -> Self {
         Self {
             code,
-            message,
+            message: std::borrow::Cow::Borrowed(message),
             cause: None,
             module: None,
             committed: None,
         }
+    }
+
+    #[implements("FR-203-AC-1", "FR-203-AC-5")]
+    pub(super) fn withdrawn(record: &crate::Withdrawal) -> Self {
+        let mut error = Self::new(
+            LifecycleCode::ReleaseWithdrawn,
+            "The catalog withdrew this release.",
+        );
+        error.message = std::borrow::Cow::Owned(record.to_string());
+        error.with_module(&record.module)
     }
 
     /// Attaches the condition that produced this refusal.
@@ -332,6 +344,12 @@ pub enum ArtifactAccess {
 
 /// A source adapter providing inert exact package bytes and validated release metadata.
 pub trait ArtifactProvider {
+    /// Registration to bind to this catalog receipt, independent of later registry edits.
+    #[must_use]
+    fn registration(&self, _request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Find the authoritative release declaration for the entire artifact identity.
     ///
     /// # Errors
@@ -520,6 +538,7 @@ impl LifecycleControl for Uninterrupted {}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
+    pub(super) registration: Option<[u8; 32]>,
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,
     pub(super) origin: ArtifactOrigin,

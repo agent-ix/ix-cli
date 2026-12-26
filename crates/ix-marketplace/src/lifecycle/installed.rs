@@ -187,6 +187,15 @@ struct InstalledRoute {
 }
 
 impl RouteAuthority for InstalledRoute {
+    #[implements("FR-203-AC-2", "FR-203-AC-5", "FR-203-AC-8")]
+    fn withdrawal(&self) -> Option<crate::Withdrawal> {
+        self.host
+            .installer(&self.binding.scope)
+            .ok()?
+            .withdrawal(&self.binding)
+            .ok()?
+    }
+
     fn origin(&self) -> ModuleOrigin {
         self.origin
     }
@@ -244,7 +253,7 @@ fn refused(error: LifecycleError) -> BrokerFailure {
 
 const fn denial(code: LifecycleCode) -> BrokerFailure {
     match code {
-        LifecycleCode::TrustDenied => BrokerFailure::TrustDenied,
+        LifecycleCode::ReleaseWithdrawn | LifecycleCode::TrustDenied => BrokerFailure::TrustDenied,
         LifecycleCode::ModuleInactive => BrokerFailure::ModuleInactive,
         LifecycleCode::ActivationStale | LifecycleCode::ReceiptMissing => {
             BrokerFailure::ActivationStale

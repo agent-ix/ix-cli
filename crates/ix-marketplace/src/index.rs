@@ -214,6 +214,16 @@ struct CatalogDocument {
 pub struct CatalogIndex(CatalogDocument);
 
 impl CatalogIndex {
+    #[implements("FR-203-AC-1", "FR-203-AC-3", "FR-203-AC-4")]
+    pub(crate) fn apply_withdrawals(&mut self, decisions: Vec<crate::Withdrawal>) {
+        self.0.withdrawals = decisions;
+    }
+
+    #[implements("FR-203-AC-1", "FR-203-AC-4")]
+    pub(crate) fn withdrawals(&self) -> &[crate::Withdrawal] {
+        &self.0.withdrawals
+    }
+
     /// Constructs and canonicalizes a V1 document for the supplied publisher.
     ///
     /// # Errors

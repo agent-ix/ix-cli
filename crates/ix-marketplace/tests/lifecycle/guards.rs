@@ -112,6 +112,76 @@ fn refused_unchanged(
     assert_eq!(after, generation, "{case}");
 }
 
+#[test]
+#[trace(
+    "FR-203-AC-1",
+    "FR-203-AC-2",
+    "FR-203-AC-3",
+    "FR-203-AC-4",
+    "FR-203-AC-5",
+    "FR-203-AC-6",
+    "FR-203-AC-7",
+    "FR-203-AC-8"
+)]
+fn withdrawal_follows_the_receipt_after_refresh_and_source_removal() {
+    use ix_marketplace::{CatalogCache, Marketplace, NativeFetcher, SearchMode, SearchRequest};
+    let fixture = Fixture::new();
+    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let installer = fixture.installer();
+    let lock = fixture.lock(&[&tool]);
+    let installed = add(&installer, lock.clone(), true, &Uninterrupted).unwrap();
+    let binding = bound(&installer, "tool", "tool");
+    let source = fixture.catalog.source.clone();
+    let cache = fixture.root.join("cache");
+    let registry = fixture.root.join("marketplace");
+    let search = |source: &ix_marketplace::CatalogSource| {
+        let cache = CatalogCache::new(&cache).with_registry(&registry);
+        Marketplace::try_new([source.clone()], cache, NativeFetcher::new())
+            .unwrap()
+            .search(SearchRequest {
+                source: None,
+                query: None,
+                mode: SearchMode::Refresh,
+                now: 1,
+            })
+            .unwrap()
+    };
+    let publish = |status: &str, revision: u64| {
+        fixture.edit_index(|index| {
+            index["withdrawals"] = json!([{
+                "module":"fixture/tool","version":"1.0.0","digests":[tool.digest()],
+                "status":status,"reason":"Incorrect output","revision":revision,
+                "replacement":"1.0.1"
+            }]);
+        });
+        search(&source)
+    };
+    assert!(publish("advisory", 2).rows.is_empty());
+    assert!(installer.authorize(&binding).is_ok());
+    let refused = installer.plan(lock, true, None).err().unwrap();
+    assert_eq!(refused.code(), LifecycleCode::ReleaseWithdrawn);
+    assert!(refused.to_string().contains("1.0.1"));
+    assert_eq!(
+        receipt_action(&installer, ReceiptAction::Rollback, &installed.receipts)
+            .unwrap_err()
+            .code(),
+        LifecycleCode::ReleaseWithdrawn
+    );
+    assert!(!publish("blocked", 2).failures.is_empty());
+    assert!(installer.authorize(&binding).is_ok());
+    assert!(publish("blocked", 3).rows.is_empty());
+    assert!(publish("lifted", 1).rows.is_empty());
+    fixture.edit_index(|index| index["withdrawals"] = json!([]));
+    assert!(search(&source).rows.is_empty());
+    fs::remove_dir_all(&cache).unwrap();
+    fs::remove_file(&fixture.catalog.index).unwrap();
+    assert_eq!(
+        installer.authorize(&binding).err().unwrap().code(),
+        LifecycleCode::ReleaseWithdrawn
+    );
+    assert_eq!(installer.bindings().unwrap().len(), 1);
+}
+
 /// A scope with one active module and an unpublished tool release.
 fn installed_prior() -> (Fixture, Package) {
     let fixture = Fixture::new();

@@ -274,6 +274,10 @@ impl Catalog {
 }
 
 impl ArtifactProvider for Catalog {
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
+        LocalArtifacts::new(std::slice::from_ref(&self.source)).registration(request)
+    }
+
     fn release(
         &self,
         request: ArtifactRequest<'_>,

@@ -413,6 +413,15 @@ pub(crate) fn run(
         &invocation;
     let name = route.command_path().join(" ");
     let fail = |failure: Failure| HostError::from(ModuleError::from_failure(&name, failure));
+    if let Some(record) = route.withdrawal() {
+        let message = record.to_string();
+        if record.status == ix_marketplace::WithdrawalStatus::Blocked {
+            return Err(fail(report("release_withdrawn", Outcome::Refused, message)));
+        }
+        let _ = output
+            .terminal
+            .diagnostic(Record::warning("release_withdrawn", &message));
+    }
     let supervision = supervision.map_err(|error| fail(Failure::Supervision(error)))?;
     let environment = optional::environment(route, config_root);
     match invocation {

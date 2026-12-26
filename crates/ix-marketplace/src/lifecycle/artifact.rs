@@ -57,7 +57,11 @@ impl<'a> LocalArtifacts<'a> {
     }
 
     #[implements("FR-116-AC-2")]
-    fn entry(&self, request: ArtifactRequest<'_>) -> Result<(PathBuf, CatalogRelease)> {
+    pub(super) fn entry(
+        &self,
+        request: ArtifactRequest<'_>,
+        cache: Option<&crate::CatalogCache>,
+    ) -> Result<(PathBuf, CatalogRelease)> {
         let missing = metadata_missing;
         if *request.origin != ArtifactOrigin::Catalog {
             return Err(missing());
@@ -84,25 +88,39 @@ impl<'a> LocalArtifacts<'a> {
         let file = crate::storage::open_regular(path.as_path()).map_err(|_| missing())?;
         let bytes =
             crate::storage::read_bounded(file, crate::MAX_INDEX_BYTES).map_err(|_| missing())?;
-        let index = CatalogIndex::decode(&bytes).map_err(|_| missing())?;
+        let mut index = CatalogIndex::decode(&bytes).map_err(|_| missing())?;
         index.permitted_by(source).map_err(|_| missing())?;
+        if let Some(cache) = cache {
+            cache.observe(source, &mut index).map_err(|_| missing())?;
+        }
         Ok((directory, release_for(&index, identity)?))
     }
 }
 
 impl ArtifactProvider for LocalArtifacts<'_> {
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
+        let source = self
+            .sources
+            .iter()
+            .find(|item| item.id() == &request.identity.source)?;
+        crate::storage::registration(source).ok()
+    }
+
     fn release(
         &self,
         request: ArtifactRequest<'_>,
         _access: ArtifactAccess,
     ) -> Result<CatalogRelease> {
-        self.entry(request).map(|(_, release)| release)
+        let directory = request.scope.state_root().join("marketplace");
+        let cache = crate::CatalogCache::new(&directory).with_registry(directory);
+        self.entry(request, Some(&cache))
+            .map(|(_, release)| release)
     }
 
     #[implements("FR-116-AC-2", "FR-116-AC-3")]
     fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
         let missing = || artifact_missing(access);
-        let (directory, release) = self.entry(request).map_err(|_| missing())?;
+        let (directory, release) = self.entry(request, None).map_err(|_| missing())?;
         let locator = package_locator(&release, request.identity).ok_or_else(missing)?;
         let file = contained_file(&directory, locator.as_str()).map_err(|_| missing())?;
         Ok(Box::new(file))
@@ -134,6 +152,9 @@ pub(super) fn release_for(
     index: &CatalogIndex,
     identity: &ArtifactIdentity,
 ) -> Result<CatalogRelease> {
+    if crate::withdrawal::withdrawn(index, &identity.module, &identity.version) {
+        return Err(super::engine::withdrawn_release().with_module(&identity.module));
+    }
     index
         .own_entries()
         .find(|entry| {

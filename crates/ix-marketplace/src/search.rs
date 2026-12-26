@@ -273,6 +273,11 @@ impl<F: CatalogFetcher> Marketplace<F> {
         let (failures, skipped) = self.visit_sources(request, |source, snapshot, origin| {
             let publisher = snapshot.index.publisher();
             for entry in snapshot.index.own_entries() {
+                if let Ok(module) = ModuleId::try_new(publisher.as_str(), entry.name().as_str())
+                    && crate::withdrawal::withdrawn(&snapshot.index, &module, entry.version())
+                {
+                    continue;
+                }
                 if let Some(query) = &query
                     && !entry.name().as_str().contains(query)
                     && !format!("{publisher}/{}", entry.name()).contains(query)
@@ -351,6 +356,9 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 else {
                     continue;
                 };
+                if crate::withdrawal::withdrawn(&snapshot.index, &module, entry.version()) {
+                    continue;
+                }
                 for declaration in &release.contributions {
                     if declaration.key.kind != kind
                         || query.as_ref().is_some_and(|query| {
@@ -516,8 +524,8 @@ impl<F: CatalogFetcher> Marketplace<F> {
             )
         } else {
             match self.fetch_snapshot(source, now) {
-                Ok(snapshot) => {
-                    self.cache.publish(&snapshot)?;
+                Ok(mut snapshot) => {
+                    self.cache.publish(&mut snapshot)?;
                     return Ok((snapshot, MetadataOrigin::Fetched));
                 }
                 Err(error) => error,

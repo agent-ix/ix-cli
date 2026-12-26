@@ -635,7 +635,7 @@ routes = [
             (Err(LifecycleCode::ReleaseMetadataUnavailable), 0)
         );
         cache
-            .publish(&Snapshot::new(
+            .publish(&mut Snapshot::new(
                 sources.first().unwrap(),
                 1,
                 CatalogIndex::decode(index.as_bytes()).unwrap(),

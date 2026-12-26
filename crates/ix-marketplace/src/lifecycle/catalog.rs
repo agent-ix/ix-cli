@@ -93,8 +93,11 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
                     return release_for(index, request.identity);
                 }
                 let bytes = self.fetcher.fetch(source).map_err(|_| metadata_missing())?;
-                let index = CatalogIndex::decode(&bytes).map_err(|_| metadata_missing())?;
+                let mut index = CatalogIndex::decode(&bytes).map_err(|_| metadata_missing())?;
                 index.permitted_by(source).map_err(|_| metadata_missing())?;
+                self.cache
+                    .observe(source, &mut index)
+                    .map_err(|_| metadata_missing())?;
                 self.fetched
                     .borrow_mut()
                     .insert(source.id().clone(), index.clone());
@@ -106,6 +109,11 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
 }
 
 impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
+    #[implements("FR-203-AC-6", "FR-203-AC-8")]
+    fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
+        crate::storage::registration(self.source(request).ok()?).ok()
+    }
+
     #[implements("FR-116-AC-3")]
     fn release(
         &self,
@@ -114,7 +122,9 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
     ) -> Result<CatalogRelease> {
         let source = self.source(request)?;
         if matches!(source.location(), SourceLocation::Local { .. }) {
-            return LocalArtifacts::new(self.sources).release(request, access);
+            return LocalArtifacts::new(self.sources)
+                .entry(request, Some(self.cache))
+                .map(|(_, release)| release);
         }
         if let Some((_, release)) = self.bundled(source, request) {
             return Ok(release);

@@ -428,12 +428,22 @@ impl<'a, A: Admission> Installer<'a, A> {
             }
             None => ArtifactOrigin::Catalog,
         };
-        Ok(InstallPlan {
+        let plan = InstallPlan {
             scope: self.scope_plan()?,
             lock,
             activate,
             origin,
-        })
+        };
+        for request in plan.requests() {
+            self.check_release(request)?;
+        }
+        Ok(plan)
+    }
+
+    #[implements("FR-203-AC-1", "FR-203-AC-3", "FR-203-AC-6")]
+    fn check_release(&self, request: ArtifactRequest<'_>) -> Result<()> {
+        let binding = self.artifacts.registration(request);
+        reject_withdrawn(self.store.scope(), binding.as_ref(), request.identity)
     }
 
     /// Verifies and installs a host-approved exact plan.
@@ -488,6 +498,9 @@ impl<'a, A: Admission> Installer<'a, A> {
             }
         }
         let prepared = self.prepare(plan, link.as_ref(), link_binding, access, adapter, control)?;
+        for request in plan.requests() {
+            self.check_release(request)?;
+        }
         cancellation(control)?;
         let trust = self.authority.read()?;
         self.store.initialize(control)?;
@@ -594,6 +607,10 @@ impl<'a, A: Admission> Installer<'a, A> {
                 .find(|item| item.identity() == &receipt.artifact)
                 .ok_or_else(invalid)?;
             if receipt.artifact != *node.identity()
+                || receipt.registration
+                    != self
+                        .artifacts
+                        .registration(self.request(node.identity(), origin))
                 || receipt.origin != *origin
                 || bound_node != node
                 || self.check_activation(snapshot, activation, trust).is_err()
@@ -779,8 +796,12 @@ impl<'a, A: Admission> Installer<'a, A> {
         lock: &RawValue,
         trust: &dyn AuthorityRead,
     ) -> Result<ReceiptId> {
+        let registration = self
+            .artifacts
+            .registration(self.request(item.node.identity(), item.origin));
         if let Some(receipt) = snapshot.receipts.iter().find(|receipt| {
             receipt.artifact == *item.node.identity()
+                && receipt.registration == registration
                 && receipt.origin == *item.origin
                 && receipt.dependencies == dependencies
                 && &receipt.seal == item.stage.seal()
@@ -799,6 +820,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             index: index(snapshot.receipts.len())?,
         };
         snapshot.receipts.push(Receipt {
+            registration,
             id,
             artifact: item.node.identity().clone(),
             origin: item.origin.clone(),
@@ -939,6 +961,14 @@ impl<'a, A: Admission> Installer<'a, A> {
             closure.extend(receipt_closure(&snapshot, *id)?);
         }
         let current = self.closure_trust(&snapshot, &closure, trust.as_ref())?;
+        for id in &closure {
+            let receipt = snapshot.receipt(*id).ok_or_else(receipt_missing)?;
+            reject_withdrawn(
+                self.store.scope(),
+                receipt.registration.as_ref(),
+                &receipt.artifact,
+            )?;
+        }
         if snapshot.active.iter().any(|active| {
             closure.contains(&active.receipt)
                 && !ids.contains(&active.receipt)
@@ -1340,6 +1370,27 @@ impl<'a, A: Admission> Installer<'a, A> {
         Ok((lease, grant))
     }
 
+    #[implements("FR-203-AC-2", "FR-203-AC-5", "FR-203-AC-8")]
+    pub(super) fn withdrawal(
+        &self,
+        binding: &ContributionBinding,
+    ) -> Result<Option<crate::Withdrawal>> {
+        let gate = self.store.read_guard()?.ok_or_else(stale_binding)?;
+        let snapshot = self.snapshot(true)?;
+        let receipt = snapshot
+            .receipt(binding.receipt)
+            .ok_or_else(stale_binding)?;
+        let result = crate::withdrawal::decision(
+            self.store.scope().state_root(),
+            receipt.registration.as_ref(),
+            &receipt.artifact,
+        )
+        .map_err(|_| invalid());
+        drop(gate);
+        result
+    }
+
+    #[implements("FR-203-AC-2", "FR-203-AC-6", "FR-203-AC-8")]
     fn authorize_start(&self, binding: &ContributionBinding) -> Result<ReceiptLease<'_>> {
         if binding.scope != *self.store.scope() {
             return Err(stale_binding());
@@ -1353,6 +1404,16 @@ impl<'a, A: Admission> Installer<'a, A> {
         let receipt = snapshot
             .receipt(binding.receipt)
             .ok_or_else(stale_binding)?;
+        if let Some(item) = crate::withdrawal::decision(
+            self.store.scope().state_root(),
+            receipt.registration.as_ref(),
+            &receipt.artifact,
+        )
+        .map_err(|_| invalid())?
+            && item.status == crate::WithdrawalStatus::Blocked
+        {
+            return Err(LifecycleError::withdrawn(&item));
+        }
         if !declares(receipt, self.store.scope(), &binding.contribution)? {
             return Err(stale_binding());
         }
@@ -1655,6 +1716,27 @@ fn approval_required() -> LifecycleError {
         LifecycleCode::ApprovalRequired,
         "Explicit approval of the exact scoped module plan is required.",
     )
+}
+
+pub(super) fn withdrawn_release() -> LifecycleError {
+    LifecycleError::new(
+        LifecycleCode::ReleaseWithdrawn,
+        "This release was withdrawn by its catalog.",
+    )
+}
+
+#[implements("FR-203-AC-1", "FR-203-AC-6")]
+fn reject_withdrawn(
+    scope: &InstallScope,
+    registration: Option<&[u8; 32]>,
+    identity: &ArtifactIdentity,
+) -> Result<()> {
+    if let Some(record) = crate::withdrawal::decision(scope.state_root(), registration, identity)
+        .map_err(|_| invalid())?
+    {
+        return Err(LifecycleError::withdrawn(&record));
+    }
+    Ok(())
 }
 
 fn receipt_missing() -> LifecycleError {
