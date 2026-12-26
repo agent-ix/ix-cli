@@ -18,6 +18,7 @@ use tempfile::NamedTempFile;
 
 mod archive;
 mod npm;
+mod preflight;
 mod record;
 mod staging;
 

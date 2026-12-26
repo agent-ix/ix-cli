@@ -44,14 +44,10 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
         return Err(Error::new(Code::Mismatch, message));
     }
     admit_platforms(&platforms)?;
-    let commit = git(
-        repository,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("refs/tags/{previous}^{{commit}}"),
-        ],
-    )?;
+    // The reviewed rollback identity is fixed even in a checkout with no local tags.
+    if previous != "rust-v0.1.0" {
+        return Err(Error::new(Code::Inputs, "the pinned reader is rust-v0.1.0"));
+    }
 
     let license = git(
         repository,
@@ -108,7 +104,7 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
         source_availability: "pending the owner's approval".to_owned(),
         previous: Previous {
             tag: previous.to_owned(),
-            revision: String::from_utf8_lossy(&commit).trim().to_owned(),
+            revision: crate::preflight::READER.to_owned(),
         },
         npm: packages
             .iter()

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use ix_trace_rs::implements;
 use semver::Version;
 
-use crate::index::{encode, index_invalid};
-use crate::storage::{open_regular, publish_bytes, read_bounded};
+use crate::index::index_invalid;
+use crate::storage::{open_regular, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogError, CatalogErrorCode, CatalogIndex, ModuleId, Withdrawal,
     WithdrawalStatus,
@@ -21,6 +21,47 @@ const MAX_DECISIONS: usize = 32 * 1024 * 1024;
 
 fn path(directory: &Path, registration: &[u8; 32]) -> PathBuf {
     directory.join(format!("withdrawals-{}.json", hex::encode(registration)))
+}
+
+#[implements("FR-060-AC-6", "FR-214-AC-5")]
+pub(crate) fn decisions(
+    directory: &Path,
+) -> Result<BTreeMap<PathBuf, Vec<Withdrawal>>, CatalogError> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(items) => items,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(crate::storage::write_failed(&error)),
+    };
+    let mut ledgers = BTreeMap::new();
+    for item in entries {
+        let entry = item.map_err(|error| crate::storage::write_failed(&error))?;
+        let name = entry.file_name();
+        let Some(name) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("withdrawals-"))
+        else {
+            continue;
+        };
+        let key = name.strip_suffix(".json").ok_or_else(invalid_ledger)?;
+        let mut binding = [0; 32];
+        hex::decode_to_slice(key, &mut binding).map_err(|_| invalid_ledger())?;
+        if path(directory, &binding) != entry.path() {
+            return Err(invalid_ledger());
+        }
+        let records = read(directory, &binding)?;
+        if merge(Vec::new(), records.clone())? != records {
+            return Err(invalid_ledger());
+        }
+        ledgers.insert(entry.path(), records);
+    }
+    Ok(ledgers)
+}
+
+fn invalid_ledger() -> CatalogError {
+    CatalogError::new(
+        CatalogErrorCode::CacheInvalid,
+        "Malformed withdrawal decisions.",
+    )
 }
 
 fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, CatalogError> {
@@ -39,9 +80,10 @@ fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, Ca
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
-/// Call under the source registration lock. Nothing is written until the entire batch agrees.
+/// Resolve an already persisted decision set. The pinned reader cannot enforce
+/// a new ledger entry, so a changing batch fails before catalog publication.
 #[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
-pub(crate) fn record(
+pub(crate) fn retained(
     directory: &Path,
     registration: &[u8; 32],
     index: &CatalogIndex,
@@ -49,13 +91,19 @@ pub(crate) fn record(
     let prior = read(directory, registration)?;
     let next = merge(prior.clone(), index.declarations().withdrawals)?;
     if next != prior {
-        let bytes = encode(&next, MAX_DECISIONS)?;
-        publish_bytes(directory, &path(directory, registration), &bytes)?;
+        return Err(rollback_refusal());
     }
     Ok(next)
 }
 
-#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
+#[implements("FR-060-AC-7")]
+pub(crate) fn rollback_refusal() -> CatalogError {
+    CatalogError::new(
+        CatalogErrorCode::RollbackIncompatible,
+        "The rollback reader rust-v0.1.0 cannot enforce catalog withdrawals.",
+    )
+}
+
 fn merge(
     previous: Vec<Withdrawal>,
     incoming: Vec<Withdrawal>,
@@ -85,7 +133,14 @@ pub(crate) fn withdrawn(index: &CatalogIndex, module: &ModuleId, version: &Versi
     })
 }
 
-#[implements("FR-203-AC-2", "FR-203-AC-5", "FR-203-AC-6", "FR-203-AC-8")]
+#[implements(
+    "FR-060-AC-6",
+    "FR-060-AC-7",
+    "FR-203-AC-2",
+    "FR-203-AC-5",
+    "FR-203-AC-6",
+    "FR-203-AC-8"
+)]
 pub(crate) fn decision(
     root: &Path,
     registration: Option<&[u8; 32]>,
@@ -141,7 +196,7 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{decision, record};
+    use super::{decision, path, retained};
     use crate::{ArtifactIdentity, CatalogIndex};
 
     #[test]
@@ -172,12 +227,20 @@ mod tests {
             let index = CatalogIndex::decode(json!({
                 "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":withdrawals
             }).to_string().as_bytes()).unwrap();
-            record(&directory, &[1; 32], &index)
+            retained(&directory, &[1; 32], &index)
         };
         let active = || decision(root.path(), Some(&[1; 32]), &identity).unwrap();
         let mut original = item("1.0.0", "blocked", 1);
         original["replacement"] = json!("1.1.0");
-        update(json!([original])).unwrap();
+        let ledger = path(&directory, &[1; 32]);
+        let persisted =
+            |items: serde_json::Value| std::fs::write(&ledger, items.to_string()).unwrap();
+        assert_eq!(
+            update(json!([original])).unwrap_err().code(),
+            crate::CatalogErrorCode::RollbackIncompatible
+        );
+        assert!(!ledger.exists());
+        persisted(json!([original]));
         assert!(active().unwrap().to_string().contains("1.1.0"));
         assert!(
             decision(root.path(), Some(&[2; 32]), &identity)
@@ -186,14 +249,17 @@ mod tests {
         );
         assert!(decision(root.path(), None, &identity).unwrap().is_none());
         let later = item("1.1.0", "advisory", 1);
-        update(json!([later])).unwrap();
+        assert!(update(json!([later])).is_err());
+        persisted(json!([original, later]));
         let reason = active().unwrap().to_string();
         assert!(reason.contains("broken output"));
         assert!(reason.contains("No fixed version is available"));
         let lift = item("1.0.0", "lifted", 2);
         assert!(update(json!([lift, item("1.1.0", "blocked", 1)])).is_err());
         assert!(active().is_some());
-        update(json!([lift])).unwrap();
+        assert!(update(json!([lift])).is_err());
+        assert!(active().is_some());
+        persisted(json!([lift, later]));
         assert!(active().is_none());
     }
 }

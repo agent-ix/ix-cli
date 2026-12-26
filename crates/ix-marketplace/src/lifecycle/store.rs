@@ -88,6 +88,15 @@ struct Pointer {
     id: GenerationId,
 }
 
+/// Direct evidence for one retained generation, read from the validated bytes.
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct RetainedGeneration {
+    path: PathBuf,
+    current: GenerationId,
+    serial: GenerationId,
+    contents: Vec<u8>,
+}
+
 pub(super) struct Store {
     root: PathBuf,
     directory: PathBuf,
@@ -354,6 +363,14 @@ impl Store {
     }
 
     fn write_generation(&self, snapshot: &Snapshot) -> Result<()> {
+        if snapshot.receipts.iter().any(|receipt| {
+            receipt.enriched
+                || receipt.registration.is_some()
+                || receipt.review.is_some()
+                || !receipt.assignments.is_empty()
+        }) {
+            return Err(super::window::refusal());
+        }
         let path = self.generation_path(snapshot.id);
         if path.try_exists().map_err(|_| storage())? {
             return Err(invalid());
@@ -549,6 +566,12 @@ impl Store {
             let intent = directory.join("intent.json");
             let pointer: Option<Pointer> = read(&directory.join("current.json"))?;
             if intent.try_exists().map_err(|_| storage())?
+                || children(&directory.join("generations"))?
+                    .iter()
+                    .any(|path| {
+                        path.extension().is_some_and(|ext| ext == "json")
+                            && path.file_name().is_none_or(|name| name != "0.json")
+                    })
                 || pointer.is_some_and(|pointer| pointer.version != FORMAT || pointer.id.0 != 0)
             {
                 return Err(invalid());
@@ -556,6 +579,85 @@ impl Store {
         }
         scopes.sort_unstable_by(|left, right| left.directory.cmp(&right.directory));
         Ok(scopes)
+    }
+
+    /// Inspect every retained generation without repairing, pinning or publishing it.
+    #[implements("FR-060-AC-4", "FR-060-AC-7", "FR-060-AC-8", "FR-214-AC-11")]
+    pub(super) fn window(
+        &self,
+        switching: bool,
+        authority: Option<&super::authority::AuthorityRecord>,
+        validate_manifest: fn(&Receipt, &InstallScope) -> Result<()>,
+    ) -> Result<Vec<RetainedGeneration>> {
+        self.checked_root()?;
+        let mut evidence = Vec::new();
+        let mut incompatible = false;
+        for store in self.enrolled()? {
+            let current = store.authoritative()?.ok_or_else(invalid)?;
+            if let Some(marker) = read::<Intent>(&store.marker())? {
+                if marker.version != FORMAT
+                    || marker.scope != ScopeRecord::from(&store.scope)
+                    || marker.predecessor >= marker.successor
+                    || (current != marker.predecessor && current != marker.successor)
+                {
+                    return Err(invalid());
+                }
+                if switching {
+                    return Err(uncertain());
+                }
+            }
+            let serial = read::<Pointer>(&store.serial())?.unwrap_or(Pointer {
+                version: FORMAT,
+                id: GenerationId(0),
+            });
+            if serial.version != FORMAT || serial.id < current {
+                return Err(invalid());
+            }
+            let mut found = false;
+            for path in children(&store.directory.join("generations"))? {
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let (snapshot, contents) = read_record::<Snapshot>(&path)?.ok_or_else(invalid)?;
+                if snapshot.scope != ScopeRecord::from(&store.scope)
+                    || snapshot.version != FORMAT
+                    || path != store.generation_path(snapshot.id)
+                    || snapshot.id > serial.id
+                    || (snapshot.id.0 == 0
+                        && (!snapshot.receipts.is_empty() || !snapshot.active.is_empty()))
+                {
+                    return Err(invalid());
+                }
+                super::engine::validate_snapshot(&snapshot, &store.scope)?;
+                for receipt in &snapshot.receipts {
+                    validate_manifest(receipt, &store.scope)?;
+                }
+                if let Some(authority) = authority {
+                    authority.validate_generation(&snapshot, &store.scope, switching)?;
+                }
+                found |= snapshot.id == current;
+                incompatible |= snapshot
+                    .receipts
+                    .iter()
+                    .any(|receipt| receipt.enriched || receipt.require_evidence().is_err());
+                if switching {
+                    evidence.push(RetainedGeneration {
+                        path,
+                        current,
+                        serial: serial.id,
+                        contents,
+                    });
+                }
+            }
+            if !found {
+                return Err(invalid());
+            }
+        }
+        if incompatible {
+            return Err(super::window::refusal());
+        }
+        evidence.sort_unstable();
+        Ok(evidence)
     }
 
     fn checked_root(&self) -> Result<()> {
@@ -835,6 +937,10 @@ pub(super) fn exclusive(path: &Path) -> Result<File> {
 }
 
 pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    Ok(read_record(path)?.map(|(record, _)| record))
+}
+
+fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<(T, Vec<u8>)>> {
     let file = match open_read(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -848,9 +954,8 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     if u64::try_from(bytes.len()).map_err(|_| invalid())? > RECORD_LIMIT {
         return Err(invalid());
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| invalid())
+    let record = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    Ok(Some((record, bytes)))
 }
 
 fn replace(path: &Path, value: &impl Serialize) -> Result<()> {

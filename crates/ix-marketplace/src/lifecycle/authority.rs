@@ -22,8 +22,8 @@ use super::model::{
     LifecycleCause, LifecycleCode, LifecycleError, ReceiptId, Result, TrustId, invalid, storage,
 };
 use super::store::{
-    create_lock, ensure_dir, highest_trust, is_current, lifecycle_directory, open_read, owner_only,
-    quiesced, read, root_guard, write,
+    Snapshot, create_lock, ensure_dir, highest_trust, is_current, lifecycle_directory, open_read,
+    owner_only, quiesced, read, root_guard, scope_key, write,
 };
 use crate::execution::OperationGrant;
 use crate::{
@@ -136,9 +136,9 @@ impl Revocation {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AuthorityRecord {
+pub(super) struct AuthorityRecord {
     version: u8,
     root: PathBuf,
     /// Highest trust or grant ID that was ever issued.
@@ -169,6 +169,65 @@ impl AuthorityRecord {
             || self.root != root
             || !issued.all(|id| id != 0 && id <= self.serial && ids.insert(id))
             || !self.grants.iter().all(|item| valid_binding(&item.binding))
+            || self.grants.iter().any(|item| {
+                let binding = &item.binding;
+                let scope = InstallScope::from_stored(root, binding.project.as_deref());
+                binding.receipt.scope != binding.activation.scope
+                    || binding.receipt.generation.0 == 0
+                    || binding.activation.generation < binding.receipt.generation
+                    || scope.and_then(|scope| scope_key(&scope).ok()) != Some(binding.receipt.scope)
+            })
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// A missing decision is a revocation. A live serial naming a different
+    /// artifact, project or approval is corrupt, even in a retired activation.
+    pub(super) fn validate_generation(
+        &self,
+        generation: &Snapshot,
+        scope: &InstallScope,
+        switching: bool,
+    ) -> Result<()> {
+        for receipt in &generation.receipts {
+            self.check_reference(scope, receipt, receipt.verification)?;
+        }
+        for activation in &generation.active {
+            for (id, trust) in &activation.trust {
+                self.check_reference(scope, generation.receipt(*id).ok_or_else(invalid)?, *trust)?;
+            }
+            for grant in self
+                .grants
+                .iter()
+                .filter(|item| item.binding.activation == activation.id)
+            {
+                let binding = &grant.binding;
+                let receipt = generation.receipt(activation.receipt).ok_or_else(invalid)?;
+                if binding.module != activation.module || binding.receipt != activation.receipt {
+                    return Err(invalid());
+                }
+                verify_grant(binding, receipt, scope, switching)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_reference(
+        &self,
+        scope: &InstallScope,
+        receipt: &super::model::Receipt,
+        id: TrustId,
+    ) -> Result<()> {
+        if id.0 > self.serial
+            || self.grants.iter().any(|entry| entry.id.0 == id.0)
+            || self.trust.iter().any(|entry| {
+                entry.id == id
+                    && (entry.project.as_deref() != scope.project_root()
+                        || entry.artifact != receipt.artifact
+                        || entry.origin != receipt.origin)
+            })
         {
             return Err(invalid());
         }
@@ -190,6 +249,38 @@ impl AuthorityRecord {
             })
             .map(|item| item.id)
     }
+}
+
+fn verify_grant(
+    binding: &GrantBinding,
+    receipt: &super::model::Receipt,
+    scope: &InstallScope,
+    native: bool,
+) -> Result<()> {
+    let (root, path) = binding.command.split_first().ok_or_else(invalid)?;
+    if native {
+        let manifest = receipt.native_manifest()?;
+        if !manifest
+            .commands
+            .iter()
+            .any(|item| item.root == *root && item.routes.iter().any(|route| route.path == path))
+            || binding
+                .secret
+                .as_ref()
+                .is_some_and(|key| !manifest.secrets.iter().any(|item| item.name == *key))
+        {
+            return Err(invalid());
+        }
+    }
+    let node = super::engine::locked_node(receipt, scope)?;
+    if !node.contributions().iter().any(|item| {
+        item.key.kind == crate::ContributionKind::Command && item.key.name.as_str() == root
+    }) || binding.project.as_deref() != scope.project_root()
+    {
+        return Err(invalid());
+    }
+
+    Ok(())
 }
 
 fn valid_binding(binding: &GrantBinding) -> bool {
@@ -227,6 +318,16 @@ impl AuthorityStore {
 
     fn lock(&self) -> PathBuf {
         self.directory.join("authority.lock")
+    }
+
+    pub(super) fn window(&self, require_lock: bool) -> Result<Option<AuthorityRecord>> {
+        if !exists(&self.record())? {
+            return Ok(None);
+        }
+        if require_lock {
+            let _lock = self.open_lock()?;
+        }
+        Ok(Some(self.load()?))
     }
 
     fn load(&self) -> Result<AuthorityRecord> {
@@ -293,6 +394,7 @@ impl AuthorityStore {
         "FR-130-AC-9"
     )]
     fn change<T>(&self, edit: impl FnOnce(&mut AuthorityRecord) -> Result<T>) -> Result<T> {
+        let _window = super::window::before_write(&self.root)?;
         ensure_dir(&self.directory)?;
         if !exists(&self.record())? && !exists(&self.lock())? {
             self.create_lock()?;
@@ -326,6 +428,7 @@ impl AuthorityStore {
     /// or if the record or an existing lock cannot be read.
     #[implements("FR-130-AC-7", "FR-130-AC-8")]
     pub fn repair(&self) -> Result<bool> {
+        let _window = super::window::before_lock_repair(&self.root)?;
         if !exists(&self.record())? {
             return Ok(false);
         }
@@ -370,6 +473,12 @@ impl AuthorityStore {
     /// Returns a typed failure without changing the record.
     #[implements("FR-130-AC-1", "FR-130-AC-2")]
     pub fn trust(&self, requests: &[ArtifactRequest<'_>]) -> Result<Vec<TrustId>> {
+        if requests
+            .iter()
+            .any(|request| matches!(request.origin, ArtifactOrigin::Catalog))
+        {
+            return Err(super::window::refusal());
+        }
         self.change(|record| {
             requests
                 .iter()
@@ -390,19 +499,45 @@ impl AuthorityStore {
         })
     }
 
+    /// Refuse an incompatible decision before presenting the operator prompt.
+    ///
+    /// # Errors
+    /// Returns a typed lifecycle failure if an approval cannot be persisted safely.
+    #[implements("FR-060-AC-7")]
+    pub fn check_approval(&self) -> Result<()> {
+        super::window::check(&self.root)
+    }
+
     /// Records an approved grant for one exact command activation.
     ///
     /// # Errors
     /// Returns `capability_denied` for an invalid binding, or a storage failure.
     #[implements("FR-130-AC-3")]
     pub fn grant(&self, binding: GrantBinding) -> Result<GrantId> {
+        self.check_approval()?;
         if !valid_binding(&binding) {
             return Err(LifecycleError::new(
                 LifecycleCode::CapabilityDenied,
                 "The grant binding is invalid.",
             ));
         }
+        let scope = InstallScope::from_stored(&self.root, binding.project.as_deref())
+            .ok_or_else(invalid)?;
+        let store = super::store::Store::new(scope.clone())?;
         self.change(|record| {
+            let gate = store.read_guard()?;
+            let snapshot = store.snapshot(gate.is_some())?;
+            let target = snapshot
+                .active
+                .iter()
+                .find(|activation| {
+                    activation.id == binding.activation
+                        && activation.receipt == binding.receipt
+                        && activation.module == binding.module
+                })
+                .ok_or_else(invalid)?;
+            let receipt = snapshot.receipt(target.receipt).ok_or_else(invalid)?;
+            verify_grant(&binding, receipt, &scope, true)?;
             if let Some(current) = record.grants.iter().find(|item| item.binding == binding) {
                 return Ok(current.id);
             }
