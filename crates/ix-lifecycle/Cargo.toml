@@ -1,0 +1,12 @@
+[package]
+name = "ix-lifecycle"
+version = "0.1.0"
+description = "Shared lifecycle transition, event sink and clock contracts"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
