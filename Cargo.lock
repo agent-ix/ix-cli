@@ -1817,7 +1817,7 @@ dependencies = [
 [[package]]
 name = "ix-module"
 version = "0.1.0"
-source = "git+https://github.com/agent-ix/ix-module?rev=bd0bf8202d2719db278810f4610bef95c3a28b5f#bd0bf8202d2719db278810f4610bef95c3a28b5f"
+source = "git+https://github.com/agent-ix/ix-module?rev=4e8f0b6faa1942f6166ed56c406f313d73ee3805#4e8f0b6faa1942f6166ed56c406f313d73ee3805"
 dependencies = [
  "ix-trace-rs 0.1.0",
  "semver",

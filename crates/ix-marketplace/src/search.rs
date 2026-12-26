@@ -72,7 +72,11 @@ impl MetadataOrigin {
 pub struct CatalogRow {
     /// Registered catalog source ID.
     pub source: CatalogSourceId,
-    /// Publisher bound to the source.
+    /// Relation of the publisher to the distribution.
+    pub party: crate::ModuleOrigin,
+    /// Recorded review, if the source provides one.
+    pub review: Option<crate::ReviewRecord>,
+    /// Qualified publisher name.
     pub publisher: PublisherId,
     /// Unqualified module name.
     pub name: ModuleName,
@@ -267,12 +271,12 @@ impl<F: CatalogFetcher> Marketplace<F> {
     /// Returns `catalog_source_unknown` if the requested source ID is unregistered.
     /// Fetch, cache and publisher failures appear in the returned report.
     #[implements("FR-073-AC-1", "FR-073-AC-3")]
+    #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
     pub fn search(&self, request: SearchRequest<'_>) -> Result<SearchReport, CatalogError> {
         let mut rows = Vec::new();
         let query = request.query.map(str::to_ascii_lowercase);
         let (failures, skipped) = self.visit_sources(request, |source, snapshot, origin| {
-            let publisher = snapshot.index.publisher();
-            for entry in snapshot.index.own_entries() {
+            for (publisher, entry) in snapshot.index.published_entries() {
                 if let Ok(module) = ModuleId::try_new(publisher.as_str(), entry.name().as_str())
                     && crate::withdrawal::withdrawn(&snapshot.index, &module, entry.version())
                 {
@@ -286,6 +290,8 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 }
                 rows.push(CatalogRow {
                     source: source.id().clone(),
+                    party: crate::ModuleOrigin::classify(source.id(), publisher.as_str()),
+                    review: entry.review().cloned(),
                     publisher: publisher.clone(),
                     name: entry.name().clone(),
                     version: entry.version().clone(),
@@ -338,6 +344,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
     }
 
     /// Lists the named offers of one contribution kind.
+    #[implements("FR-202-AC-1")]
     fn search_offers(
         &self,
         offered: Offered,
@@ -347,8 +354,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
         let mut offers = Vec::new();
         let query = request.query.map(str::to_ascii_lowercase);
         let (failures, skipped) = self.visit_sources(request, |source, snapshot, origin| {
-            let publisher = snapshot.index.publisher();
-            for entry in snapshot.index.own_entries() {
+            for (publisher, entry) in snapshot.index.published_entries() {
                 let Some(release) = entry.release() else {
                     continue;
                 };

@@ -344,6 +344,12 @@ pub enum ArtifactAccess {
 
 /// A source adapter providing inert exact package bytes and validated release metadata.
 pub trait ArtifactProvider {
+    /// Review bound to the exact selected catalog artifact, if any.
+    #[must_use]
+    fn review(&self, _request: ArtifactRequest<'_>) -> Option<crate::ReviewRecord> {
+        None
+    }
+
     /// Registration to bind to this catalog receipt, independent of later registry edits.
     #[must_use]
     fn registration(&self, _request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
@@ -447,6 +453,12 @@ pub struct ContributionBinding {
 /// One row of a scoped lifecycle result.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModuleListing {
+    /// Publisher from the admitted module identity.
+    pub publisher: String,
+    /// Source classification at installation.
+    pub party: crate::ModuleOrigin,
+    /// Review retained from the approved catalog selection.
+    pub review: Option<crate::ReviewRecord>,
     /// Exact artifact.
     pub artifact: ArtifactIdentity,
     /// Exact retained receipt.
@@ -538,6 +550,7 @@ impl LifecycleControl for Uninterrupted {}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Receipt {
+    pub(super) review: Option<crate::ReviewRecord>,
     pub(super) registration: Option<[u8; 32]>,
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,

@@ -369,10 +369,15 @@ impl PackageFetcher for Published {
 /// Publish a command that prints one setting and one credential variable.
 #[cfg(unix)]
 fn publish_command(directory: &Path, name: &str) {
+    publish_as(directory, "agent-ix", name);
+}
+
+#[cfg(unix)]
+fn publish_as(directory: &Path, publisher: &str, name: &str) {
     let manifest = format!(
         r#"
         manifest_version = 1
-        id = "agent-ix/{name}"
+        id = "{publisher}/{name}"
         version = "1.0.0"
         [compatibility]
         host = "*"
@@ -401,11 +406,24 @@ fn install_online<F: PackageFetcher>(
     let scope = InstallScope::user(root).expect("scope");
     let roots = names
         .iter()
-        .map(|name| ModuleRequest {
-            name: ModuleName::try_new(name).expect("name"),
-            publisher: None,
-            version: "*".parse().expect("requirement"),
-            source: None,
+        .map(|selector| {
+            let (publisher, name) =
+                selector
+                    .split_once('/')
+                    .map_or((None, *selector), |(publisher, name)| {
+                        (
+                            Some(
+                                ix_marketplace::PublisherId::try_new(publisher).expect("publisher"),
+                            ),
+                            name,
+                        )
+                    });
+            ModuleRequest {
+                name: ModuleName::try_new(name).expect("name"),
+                publisher,
+                version: "*".parse().expect("requirement"),
+                source: None,
+            }
         })
         .collect::<Vec<_>>();
     let resolution = Marketplace::try_new(sources.to_vec(), cache.clone(), Shared(fetcher))
@@ -441,6 +459,20 @@ fn install_online<F: PackageFetcher>(
     let plan = installer
         .plan(resolution.into_lock(), true, None)
         .expect("plan");
+    for request in plan.requests() {
+        if request.identity.module.publisher() == "copper" {
+            assert_eq!(
+                request.identity.origin(),
+                ix_marketplace::ModuleOrigin::Community
+            );
+            assert_eq!(
+                plan.review(&request.identity.module)
+                    .expect("selected review")
+                    .reviewer,
+                "Alice"
+            );
+        }
+    }
     authority
         .trust(&plan.requests().collect::<Vec<_>>())
         .expect("trust");
@@ -454,6 +486,55 @@ fn install_online<F: PackageFetcher>(
             &Uninterrupted,
         )
         .expect("install");
+}
+
+/// The same module name occurs under two publishers with different artifacts.
+#[cfg(unix)]
+#[trace("FR-202-AC-1", "FR-202-AC-4", "FR-072-AC-7")]
+#[test]
+fn community_provenance_survives_selection_and_offline_listing() {
+    let published = tempdir().expect("published directory");
+    publish_as(published.path(), "copper", "meter");
+    let file = published.path().join(INDEX_FILENAME);
+    let mut index: Value = serde_json::from_slice(&fs::read(&file).expect("index")).expect("JSON");
+    index["publishers"] = json!([{"name":"copper","repository":"https://example.org/copper"}]);
+    index["entries"][0]["review"] = json!({"reviewer":"Bob","date":"2026-11-10"});
+    let mut other = index["entries"][0].clone();
+    other["publisher"] = json!("copper");
+    other["review"] = json!({"reviewer":"Alice","date":"2026-11-11"});
+    index["entries"][0]["release"]["artifacts"][0]["digest"] =
+        json!(format!("sha256:{}", "0".repeat(64)));
+    index["entries"]
+        .as_array_mut()
+        .expect("entries")
+        .push(other);
+    fs::write(&file, index.to_string()).expect("publish index");
+    let root = tempdir().expect("root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    install_online(
+        root.path(),
+        &cache,
+        &Published(published.path().to_owned()),
+        &["copper/meter"],
+    );
+    let rows = result(&ix_with(
+        root.path(),
+        "on",
+        ["search", "copper/meter", "--offline", "--json"],
+    ));
+    assert_eq!(rows[0]["publisher"], "copper");
+    assert_eq!(rows[0]["party"], "community");
+    assert_eq!(rows[0]["review"]["reviewer"], "Alice");
+    let text = ix_with(root.path(), "on", ["search", "copper/meter", "--offline"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("reviewed by Alice"));
+    fs::remove_file(file).expect("remove remote index");
+    let listed = result(&ix_with(root.path(), "off", ["modules", "--json"]));
+    assert_eq!(listed[0]["artifact"]["module"], "copper/meter");
+    assert_eq!(listed[0]["artifact"]["source"], "official");
+    assert_eq!(listed[0]["party"], "community");
+    assert_eq!(listed[0]["review"]["reviewer"], "Alice");
+    let text = ix_with(root.path(), "off", ["modules"]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("community, reviewed by Alice"));
 }
 
 /// Lends one fetcher to the marketplace while the artifact reader uses it too.
@@ -543,6 +624,8 @@ fn a_fresh_root_searches_and_installs_from_the_official_source() {
         ["search", "quire", "--offline", "--json"],
     ));
     assert_eq!(found[0]["source"], "official");
+    assert_eq!(found[0]["party"], "first_party");
+    assert_eq!(found[0]["review"], Value::Null);
     let modules = result(&ix_with(root.path(), "on", ["modules", "--json"]));
     assert_eq!(modules[0]["artifact"]["source"], "official");
     assert_eq!(modules[0]["ineligible"], Value::Null);

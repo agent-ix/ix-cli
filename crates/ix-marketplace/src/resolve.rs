@@ -413,15 +413,19 @@ impl<'a> Resolver<'a> {
     }
 }
 
-#[implements("FR-203-AC-1", "FR-203-AC-3", "FR-203-AC-4")]
+#[implements(
+    "FR-072-AC-7",
+    "FR-202-AC-4",
+    "FR-203-AC-1",
+    "FR-203-AC-3",
+    "FR-203-AC-4"
+)]
 fn collect_candidates(snapshots: &[Snapshot]) -> BTreeMap<ModuleId, Vec<Candidate<'_>>> {
     let mut catalog = BTreeMap::<_, Vec<_>>::new();
     for snapshot in snapshots {
-        for entry in snapshot.index.own_entries() {
+        for (publisher, entry) in snapshot.index.published_entries() {
             // An index rejects a release whose identity the module contract refuses.
-            let Ok(module) =
-                ModuleId::try_new(snapshot.index.publisher().as_str(), entry.name().as_str())
-            else {
+            let Ok(module) = ModuleId::try_new(publisher.as_str(), entry.name().as_str()) else {
                 continue;
             };
             if crate::withdrawal::withdrawn(&snapshot.index, &module, entry.version()) {

@@ -829,9 +829,11 @@ fn optional_index_members_round_trip_and_bind_to_the_kind_of_source() {
     };
     let outside = decode(&declared()).unwrap();
     assert_eq!(written(&outside), declared());
-    let own: Vec<_> = outside.own_entries().collect();
-    assert_eq!(own.len(), 1);
-    assert!(own[0].publisher().is_none());
+    let names: Vec<_> = outside
+        .published_entries()
+        .map(|(publisher, _)| publisher.as_str())
+        .collect();
+    assert_eq!(names, ["alpha", "beta"]);
 
     let assigned = json!({
         "schema_version": 1, "publisher": "agent-ix",
@@ -959,12 +961,12 @@ fn broken_rules_for_optional_index_members_are_refused() {
     assert!(decode(&twice).is_err());
 }
 
-#[trace("FR-072-AC-7")]
+#[trace("FR-072-AC-7", "FR-202-AC-1", "FR-202-AC-4")]
 #[test]
-fn an_entry_of_another_publisher_is_neither_found_nor_resolved() {
+fn published_entries_qualify_the_same_name_by_publisher() {
     let root = tempdir().unwrap();
     let mut index = declared();
-    index["entries"][0]["name"] = json!("gauge");
+    index["withdrawals"] = json!([]);
     let marketplace = Marketplace::try_new(
         [official()],
         CatalogCache::new(root.path()),
@@ -973,15 +975,32 @@ fn an_entry_of_another_publisher_is_neither_found_nor_resolved() {
     .unwrap();
     let report = search(&marketplace, None, None, SearchMode::Refresh, 1);
     assert!(report.failures.is_empty(), "{:?}", report.failures);
-    let names: Vec<_> = report.rows.iter().map(|row| row.name.as_str()).collect();
-    assert_eq!(names, ["gauge"]);
-    for selector in ["meter", "alpha/meter", "beta/meter"] {
+    assert_eq!(report.rows.len(), 2);
+    for publisher in ["alpha", "beta"] {
+        let rows = marketplace
+            .select(&format!("{publisher}/meter"), None, SearchMode::Offline, 1)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.publisher.as_str(), publisher);
+        assert_eq!(row.party, ModuleOrigin::Community);
+        assert_eq!(row.review.as_ref().unwrap().reviewer, "A. Reviewer");
+    }
+}
+
+#[trace("FR-202-AC-2")]
+#[test]
+fn publisher_claims_cannot_resemble_the_operator_or_escape_the_roster() {
+    for name in ["ix", "agent-ix", "ag3nt-ix", "unlisted"] {
+        let mut index = declared();
+        index["entries"][1]["publisher"] = json!(name);
+        if name != "unlisted" {
+            index["publishers"][0]["name"] = json!(name);
+            index["withdrawals"] = json!([]);
+        }
         assert_eq!(
-            marketplace
-                .select(selector, None, SearchMode::Offline, 1)
-                .unwrap_err()
-                .code(),
-            CatalogErrorCode::ModuleMissing
+            decode(&index).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid
         );
     }
 }

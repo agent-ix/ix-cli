@@ -61,7 +61,7 @@ impl<'a> LocalArtifacts<'a> {
         &self,
         request: ArtifactRequest<'_>,
         cache: Option<&crate::CatalogCache>,
-    ) -> Result<(PathBuf, CatalogRelease)> {
+    ) -> Result<(PathBuf, crate::CatalogEntry)> {
         let missing = metadata_missing;
         if *request.origin != ArtifactOrigin::Catalog {
             return Err(missing());
@@ -70,10 +70,7 @@ impl<'a> LocalArtifacts<'a> {
         let source = self
             .sources
             .iter()
-            .find(|item| {
-                item.id() == &identity.source
-                    && item.publisher().as_str() == identity.module.publisher()
-            })
+            .find(|item| item.id() == &identity.source)
             .ok_or_else(missing)?;
         let SourceLocation::Local { path } = source.location() else {
             return Err(missing());
@@ -93,11 +90,16 @@ impl<'a> LocalArtifacts<'a> {
         if let Some(cache) = cache {
             cache.observe(source, &mut index).map_err(|_| missing())?;
         }
-        Ok((directory, release_for(&index, identity)?))
+        Ok((directory, entry_for(&index, identity)?.clone()))
     }
 }
 
 impl ArtifactProvider for LocalArtifacts<'_> {
+    #[implements("FR-202-AC-1")]
+    fn review(&self, request: ArtifactRequest<'_>) -> Option<crate::ReviewRecord> {
+        self.entry(request, None).ok()?.1.review().cloned()
+    }
+
     fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
         let source = self
             .sources
@@ -114,14 +116,15 @@ impl ArtifactProvider for LocalArtifacts<'_> {
         let directory = request.scope.state_root().join("marketplace");
         let cache = crate::CatalogCache::new(&directory).with_registry(directory);
         self.entry(request, Some(&cache))
-            .map(|(_, release)| release)
+            .and_then(|(_, entry)| entry.release().cloned().ok_or_else(metadata_missing))
     }
 
     #[implements("FR-116-AC-2", "FR-116-AC-3")]
     fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
         let missing = || artifact_missing(access);
-        let (directory, release) = self.entry(request, None).map_err(|_| missing())?;
-        let locator = package_locator(&release, request.identity).ok_or_else(missing)?;
+        let (directory, entry) = self.entry(request, None).map_err(|_| missing())?;
+        let locator = package_locator(entry.release().ok_or_else(missing)?, request.identity)
+            .ok_or_else(missing)?;
         let file = contained_file(&directory, locator.as_str()).map_err(|_| missing())?;
         Ok(Box::new(file))
     }
@@ -148,25 +151,40 @@ pub(super) fn artifact_missing(access: ArtifactAccess) -> LifecycleError {
 }
 
 /// Finds the release that declares every field of the locked identity.
+#[implements("FR-202-AC-1", "FR-202-AC-4")]
 pub(super) fn release_for(
     index: &CatalogIndex,
     identity: &ArtifactIdentity,
 ) -> Result<CatalogRelease> {
+    entry_for(index, identity)?
+        .release()
+        .cloned()
+        .ok_or_else(metadata_missing)
+}
+
+#[implements("FR-202-AC-1", "FR-202-AC-4")]
+pub(super) fn entry_for<'a>(
+    index: &'a CatalogIndex,
+    identity: &ArtifactIdentity,
+) -> Result<&'a crate::CatalogEntry> {
     if crate::withdrawal::withdrawn(index, &identity.module, &identity.version) {
         return Err(super::engine::withdrawn_release().with_module(&identity.module));
     }
     index
-        .own_entries()
-        .find(|entry| {
-            entry.name().as_str() == identity.module.name() && entry.version() == &identity.version
+        .published_entries()
+        .find(|(publisher, entry)| {
+            publisher.as_str() == identity.module.publisher()
+                && entry.name().as_str() == identity.module.name()
+                && entry.version() == &identity.version
         })
-        .and_then(crate::CatalogEntry::release)
-        .filter(|release| {
-            release.artifacts.iter().any(|artifact| {
-                artifact.platform == identity.platform && artifact.digest == identity.digest
+        .map(|(_, entry)| entry)
+        .filter(|entry| {
+            entry.release().is_some_and(|release| {
+                release.artifacts.iter().any(|artifact| {
+                    artifact.platform == identity.platform && artifact.digest == identity.digest
+                })
             })
         })
-        .cloned()
         .ok_or_else(metadata_missing)
 }
 

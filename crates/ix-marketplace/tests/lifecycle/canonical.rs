@@ -200,6 +200,22 @@ fn an_admitted_module_keeps_its_typed_manifest_and_does_not_run() {
 }
 
 #[test]
+#[trace("FR-202-AC-3", "FR-202-AC-4")]
+fn a_community_source_cannot_claim_a_reserved_route_even_with_the_assigned_identity() {
+    let fixture = Fixture::new();
+    let package = publish(&fixture, MANIFEST, TOOL);
+    let lock = fixture.lock(&[&package]);
+    let node = lock.artifacts().first().expect("tool");
+    let routes = [(vec!["tool".to_owned()], node.identity().module.clone())].into();
+    let adapter = admission(&[]).with_reserved_routes(routes);
+    let installer = installer(&fixture, &adapter);
+    let error = add(&installer, lock, true, &Uninterrupted).unwrap_err();
+    assert_eq!(error.cause(), Some(LifecycleCause::ReservedRoute));
+    assert!(installer.list().unwrap().is_empty());
+    assert_inert(&fixture.root);
+}
+
+#[test]
 #[trace("FR-118-AC-3")]
 fn a_link_takes_external_members_only_from_the_supplied_lock() {
     let fixture = Fixture::new();

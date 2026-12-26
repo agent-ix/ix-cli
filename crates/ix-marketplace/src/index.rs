@@ -303,16 +303,12 @@ impl CatalogIndex {
         &self.0.entries
     }
 
-    /// Returns the entries of the catalog's own publisher.
-    ///
-    /// This host presents and installs no entry of another publisher, because it cannot yet show
-    /// who published it.
-    #[implements("FR-072-AC-7")]
-    pub fn own_entries(&self) -> impl Iterator<Item = &CatalogEntry> {
-        self.0
-            .entries
+    /// Pairs each entry with its qualified publisher, including implicit catalog ownership.
+    #[implements("FR-072-AC-7", "FR-202-AC-2")]
+    pub fn published_entries(&self) -> impl Iterator<Item = (&PublisherId, &CatalogEntry)> {
+        self.entries()
             .iter()
-            .filter(|entry| entry.publisher.is_none())
+            .map(|entry| (entry.publisher().unwrap_or(self.publisher()), entry))
     }
 
     /// Returns the publishers, withdrawals and root assignments of the index.
@@ -330,7 +326,7 @@ impl CatalogIndex {
     /// # Errors
     /// Returns `catalog_publisher_mismatch` for another catalog publisher and
     /// `catalog_index_invalid` for a declaration that this kind of source cannot make.
-    #[implements("FR-072-AC-1", "FR-072-AC-7")]
+    #[implements("FR-072-AC-1", "FR-072-AC-7", "FR-202-AC-2")]
     pub fn permitted_by(&self, source: &CatalogSource) -> Result<(), CatalogError> {
         if self.publisher() != source.publisher() {
             return Err(CatalogError::new(
@@ -360,6 +356,7 @@ impl CatalogIndex {
     #[implements(
         "FR-072-AC-2",
         "FR-072-AC-7",
+        "FR-202-AC-2",
         "FR-074-AC-1",
         "FR-084-AC-1",
         "FR-084-AC-2"
@@ -376,6 +373,10 @@ impl CatalogIndex {
             assignments: std::mem::take(&mut document.assignments),
         };
         declarations.canonicalize(&document.publisher)?;
+        for declaration in &declarations.publishers {
+            ix_module::publisher::check_claim(declaration.name.as_str(), [])
+                .map_err(|_| index_invalid("invalid community publisher claim"))?;
+        }
         for entry in &mut document.entries {
             if entry.publisher.as_ref().is_some_and(|publisher| {
                 *publisher == document.publisher

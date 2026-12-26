@@ -75,6 +75,7 @@ impl CanonicalAdmission {
     /// # Errors
     /// Returns `admission_rejected` with the contract's typed cause.
     #[implements("FR-061-AC-5")]
+    #[implements("FR-202-AC-3", "FR-202-AC-4")]
     pub fn module(
         &self,
         reserved_roots: &BTreeSet<String>,
@@ -97,6 +98,15 @@ impl CanonicalAdmission {
             reserved_storage: &self.reserved_storage,
         })
         .map_err(|error| rejected(LifecycleCause::Manifest(error.code())))?;
+        if identity.origin() == crate::ModuleOrigin::Community
+            && admitted.manifest().commands.iter().any(|command| {
+                self.reserved_routes
+                    .keys()
+                    .any(|route| route.first() == Some(&command.root))
+            })
+        {
+            return Err(rejected(LifecycleCause::ReservedRoute));
+        }
         if admitted.manifest().version != identity.version {
             return Err(rejected(LifecycleCause::VersionMismatch));
         }

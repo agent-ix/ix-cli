@@ -121,6 +121,7 @@ pub struct ReceiptApproval(ReceiptPlan);
 /// Exact install or link selection presented to the host's approval provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InstallPlan {
+    reviews: BTreeMap<ModuleId, crate::ReviewRecord>,
     scope: ScopePlan,
     lock: ResolutionLock,
     activate: bool,
@@ -154,6 +155,13 @@ impl InstallPlan {
                 },
             }
         })
+    }
+
+    /// Review supplied for this exact module during planning.
+    #[must_use]
+    #[implements("FR-202-AC-1")]
+    pub fn review(&self, module: &ModuleId) -> Option<&crate::ReviewRecord> {
+        self.reviews.get(module)
     }
 
     /// Whether the installed receipts are to become active.
@@ -406,6 +414,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     ///
     /// # Errors
     /// Refuses a mismatched lock or link snapshot, or unavailable committed state.
+    #[implements("FR-202-AC-1")]
     pub fn plan(
         &self,
         lock: ResolutionLock,
@@ -428,12 +437,21 @@ impl<'a, A: Admission> Installer<'a, A> {
             }
             None => ArtifactOrigin::Catalog,
         };
-        let plan = InstallPlan {
+        let mut plan = InstallPlan {
+            reviews: BTreeMap::new(),
             scope: self.scope_plan()?,
             lock,
             activate,
             origin,
         };
+        plan.reviews = plan
+            .requests()
+            .filter_map(|request| {
+                self.artifacts
+                    .review(request)
+                    .map(|review| (request.identity.module.clone(), review))
+            })
+            .collect();
         for request in plan.requests() {
             self.check_release(request)?;
         }
@@ -688,6 +706,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 return Err(admission_mismatch());
             }
             prepared.push(Prepared {
+                review: plan.review(&node.identity().module),
                 node,
                 stage,
                 origin,
@@ -787,6 +806,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         Ok(Installation { ids, publication })
     }
 
+    #[implements("FR-202-AC-1")]
     fn select_receipt(
         &self,
         snapshot: &mut Snapshot,
@@ -801,6 +821,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             .registration(self.request(item.node.identity(), item.origin));
         if let Some(receipt) = snapshot.receipts.iter().find(|receipt| {
             receipt.artifact == *item.node.identity()
+                && receipt.review.as_ref() == item.review
                 && receipt.registration == registration
                 && receipt.origin == *item.origin
                 && receipt.dependencies == dependencies
@@ -820,6 +841,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             index: index(snapshot.receipts.len())?,
         };
         snapshot.receipts.push(Receipt {
+            review: item.review.cloned(),
             registration,
             id,
             artifact: item.node.identity().clone(),
@@ -1133,6 +1155,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// # Errors
     /// Returns a typed state or publication error when the scope cannot be read.
     #[implements("FR-119-AC-1", "FR-119-AC-2", "FR-119-AC-3")]
+    #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
     pub fn list(&self) -> Result<Vec<ModuleListing>> {
         let authority = self.authority.read();
         let gate = self.store.read_guard()?;
@@ -1154,6 +1177,9 @@ impl<'a, A: Admission> Installer<'a, A> {
                     .err()
             });
             rows.push(ModuleListing {
+                publisher: receipt.artifact.module.publisher().to_owned(),
+                party: receipt.artifact.origin(),
+                review: receipt.review.clone(),
                 artifact: receipt.artifact.clone(),
                 receipt: receipt.id,
                 activation: activation.map(|item| item.id),
@@ -1614,6 +1640,7 @@ struct Installation {
 }
 
 struct Prepared<'a, M> {
+    review: Option<&'a crate::ReviewRecord>,
     node: &'a LockedArtifact,
     stage: Sealed<'a>,
     origin: &'a ArtifactOrigin,

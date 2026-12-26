@@ -55,10 +55,7 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
         }
         self.sources
             .iter()
-            .find(|item| {
-                *item.id() == request.identity.source
-                    && item.publisher().as_str() == request.identity.module.publisher()
-            })
+            .find(|item| *item.id() == request.identity.source)
             .ok_or_else(metadata_missing)
     }
 
@@ -109,6 +106,24 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
 }
 
 impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
+    #[implements("FR-202-AC-1")]
+    fn review(&self, request: ArtifactRequest<'_>) -> Option<crate::ReviewRecord> {
+        let source = self.source(request).ok()?;
+        if matches!(source.location(), SourceLocation::Local { .. }) {
+            return LocalArtifacts::new(self.sources).review(request);
+        }
+        if let Some(snapshot) = self.cache.read(source).ok().flatten()
+            && let Ok(entry) = super::artifact::entry_for(&snapshot.index, request.identity)
+        {
+            return entry.review().cloned();
+        }
+        let (_, index) = self.cache.bundled(source).ok()??;
+        super::artifact::entry_for(&index, request.identity)
+            .ok()?
+            .review()
+            .cloned()
+    }
+
     #[implements("FR-203-AC-6", "FR-203-AC-8")]
     fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]> {
         crate::storage::registration(self.source(request).ok()?).ok()
@@ -124,7 +139,7 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         if matches!(source.location(), SourceLocation::Local { .. }) {
             return LocalArtifacts::new(self.sources)
                 .entry(request, Some(self.cache))
-                .map(|(_, release)| release);
+                .and_then(|(_, entry)| entry.release().cloned().ok_or_else(metadata_missing));
         }
         if let Some((_, release)) = self.bundled(source, request) {
             return Ok(release);

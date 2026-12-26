@@ -333,6 +333,7 @@ fn module_request(value: &str) -> Option<ModuleRequest> {
 
 /// Present an install and record trust for the artifacts it newly covers.
 #[implements("FR-115-AC-2", "FR-133-AC-1")]
+#[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
 pub(crate) fn confirm_install(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &InstallPlan,
@@ -366,9 +367,20 @@ pub(crate) fn confirm_install(
                 ArtifactOrigin::Catalog => format!("catalog {}", request.identity.source),
                 ArtifactOrigin::Link { directory } => directory.display().to_string(),
             };
+            let party = request.identity.origin();
+            let attribution = party.attribution(plan.review(&request.identity.module));
+            if party == ix_marketplace::ModuleOrigin::Community
+                && request.identity.module.publisher() == ix_marketplace::OFFICIAL_PUBLISHER
+            {
+                let _ = write!(
+                    report,
+                    " {} is not an Agent IX source.",
+                    request.identity.source
+                );
+            }
             let _ = write!(
                 report,
-                " {} {} from {origin} ({}, {}) is {trust}.",
+                " {} {} from {origin} ({}, {}, {attribution}) is {trust}.",
                 request.identity.module,
                 request.identity.version,
                 request.identity.platform.as_str(),
@@ -534,6 +546,7 @@ fn publication(
     )
 }
 
+#[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
 fn listings(
     rows: &[ModuleListing],
     json: bool,
@@ -558,13 +571,14 @@ fn listings(
         );
         let _ = writeln!(
             report,
-            "{} {} {} {} {} {} {status}",
+            "{} {} {} {} {} {} {status} {}",
             row.artifact.module,
             row.artifact.version,
             row.artifact.source,
             row.artifact.platform.as_str(),
             row.artifact.digest.as_str(),
-            row.receipt
+            row.receipt,
+            row.party.attribution(row.review.as_ref())
         );
     }
     write_output(stdout, report.as_bytes())
