@@ -7,6 +7,8 @@ relationships:
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-051"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/host/FR-204"
+    type: requires
 ---
 
 # FR-087: Authorize telemetry through operator consent
@@ -22,6 +24,7 @@ The Rust host shall admit telemetry only under explicit operator consent.
 - The host shall select one default root for both file-backed consent and the shipped local sink. A nonempty absolute inherited `XDG_CONFIG_HOME` selects `$XDG_CONFIG_HOME/ix`. If XDG is unset or empty, a nonempty absolute inherited `HOME` selects `$HOME/.config/ix`. A relative value at the selected tier or the absence of both inputs yields no root. The host does not look up an operating-system account home or consult the current directory, project settings, `--config-root` or `IX_CONFIG_ROOT`.
 - When inherited `IX_TELEMETRY` is absent, the host shall admit only a YAML boolean `true` at `telemetry.enabled` in the selected root's `config.yaml`, and only if the root records that the Rust `ix` confirmed that value in that file. The confirmation rule is in [FR-204](./FR-204-take-over-shared-state.md#settings-that-npm-may-have-changed), because the npm `ix` stores `true` for any entered text. Without a root, the shipped sink is unavailable. Exact inherited `true` still authorizes an injected exporter with no dependency on that root.
 - When resolving file-backed consent, the host shall verify the path, the open file and the open confirmation record against the process UID reported by `geteuid` or the corresponding platform identity before reading. Failure to verify ownership, access, file type or link safety disables consent. On Linux, a filesystem that [credential storage](../secrets/FR-080-shared-age-store.md) refuses, including XFS and OverlayFS, cannot be verified. On macOS, a filesystem other than APFS or HFS, or an access control list entry that allows access on the path or file, cannot be verified. Other platforms have no file-backed consent. Absent, unreadable, oversized, ambiguous or invalid documents and missing fields disable consent.
+- The opened settings file and confirmation record must remain stable during the read. If either changes or the checked settings revision does not match the record, file-backed consent is disabled. When a doctor command reports whether a stored `true` is confirmed, it applies these same checks to the selected user settings root.
 - The `telemetry.enabled` setting shall follow the exact boolean rule of [FR-075](./FR-075-config-snapshot.md), so that setting it to `false` withdraws file-backed consent and editing another setting never grants it.
 - While consent is disabled, the host shall perform zero operation timing, event creation, exporter initialization, delivery, or telemetry writes. A disabling inherited value and ineligible or offline routes bypass user root inspection. When the file is the only possible authority, the initial read-only check has a 50 ms deadline and expires to disabled.
 

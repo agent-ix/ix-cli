@@ -63,7 +63,11 @@ The npm entrypoint is the sole writer for a shared legacy age store until the op
 
 The operator can explicitly initialize and select a dedicated Rust-owned age store under Rust-managed state. Provision it at a distinct canonical path, outside the legacy age files, and reject aliases to legacy paths. Selection uses operator-owned input outside project config and does not redirect the npm entrypoint. An optional explicit import reads a validated legacy snapshot, verifies owner permissions and all encrypted blobs, and atomically publishes the import only to an empty destination. An invalid source or occupied destination fails before publication. Keep the legacy identity and ciphertext intact. The Rust store uses the same format and serializes the complete read/modify/encrypt/publish transaction, including initial identity creation.
 
-A takeover changes the write authority of one shared store in place. The npm entrypoint takes no lock on that store, so the host cannot exclude it from a write. The host therefore requires the operator's statement that no npm `ix` is in use, checks `PATH` for one before each write, and compares the stored bytes before it replaces them.
+A takeover changes the write authority of one shared store in place. Rust holds the store's writer lock while it checks the takeover record, looks for a recognizable TypeScript `ix` on the invoking process's absolute `PATH`, and updates a namespace. The npm entrypoint takes no lock. The operator confirms that it is out of use, including installations the `PATH` check cannot find. Rust compares the identity and affected ciphertext with the versions it read just before publication. A detected change refuses publication with `secret_age_busy`. An unlocked writer can still race after that comparison.
+
+Cancellation or failure before publishing a namespace leaves its previous contents in place. The first write to an empty store may already have installed the identity. Failure to sync after publication returns `secret_age_commit_unconfirmed`. The change may already be visible, with durability unknown.
+
+Before returning to npm, run `ix config takeover --undo` successfully for each root taken over. The command removes the record under the writer lock. Later Rust writes to those roots are refused even if the TypeScript `ix` is hidden by a version-manager shim, outside `PATH`, or absent.
 
 ## Providers and executable boundary
 

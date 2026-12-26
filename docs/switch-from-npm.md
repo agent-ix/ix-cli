@@ -45,10 +45,17 @@ The refusal starts with one of these codes:
 | `secret_age_unavailable` | Choose one of the options below. |
 | `secret_permissions_denied` | Remove access by others to the reported path, then repeat. |
 
-The same check runs before each later change to the age store, so an npm `ix`
-that you install again blocks those changes. `ix` finds it only on `PATH`. It
-cannot find one under another Node version or behind the shim of a version
-manager.
+Each later change to the age store checks the invoking process's absolute
+`PATH`. A recognizable TypeScript `ix` there blocks the change. An installation
+under another Node version or behind a version-manager shim can escape detection.
+
+`secret_age_busy` means the shared store changed during a write or was locked
+by another Rust process. Stop other writers before retrying. The TypeScript
+`ix` takes no lock and can still race after Rust compares the files.
+
+`secret_age_commit_unconfirmed` means a file was published or removed before a
+sync failed. Check the current store before retrying. The change may be visible
+and its durability is unknown.
 
 `secret_age_unavailable` means that the Rust `ix` cannot protect the files where
 they are. This is the case on XFS, OverlayFS and network filesystems. Choose one:
@@ -86,7 +93,9 @@ file later, the notice returns.
 
 Version 0.10.3 is the last TypeScript version.
 
-1. If you took over the age store, give it back:
+1. If you took over the age store, give it back before installing or running the
+   TypeScript version. Run this command successfully for each configuration root
+   you took over:
 
    ```sh
    ix config takeover --undo
@@ -108,5 +117,7 @@ Settings, credentials and clusters stay in place. Credentials that you stored wi
 `IX_AGE_STORE=isolated`, and credentials of modules and catalogs, are not available
 in version 0.10.3.
 
-A Rust `ix` that stays on the computer refuses to change the age store, also if
-you skip the first step.
+After a successful `--undo`, any Rust `ix` still on the computer refuses to
+change the shared age store for that root until another takeover. If you skip
+`--undo`, the takeover remains active. Rust can detect the return to npm only
+if a recognizable TypeScript `ix` is on the invoking process's absolute `PATH`.

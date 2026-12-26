@@ -247,14 +247,14 @@ A connector that is `Ready` with an exposure that is `Drifted`, pending or `Unkn
 
 A session selects its backend once. A fallback reads the age store and keeps its reason. Before a takeover, writes to shared age storage stay refused under every selection.
 
-The shared age store of a user config root has one writer.
+The takeover record of a user config root selects its intended shared age writer.
 
 | Shared writer | Evidence | Transitions |
 |---|---|---|
-| `Npm` | No valid takeover record exists. | `ix config takeover` to `Rust`, unless the store cannot be read or a TypeScript `ix` is on `PATH`. |
-| `Rust` | The takeover record exists. | `ix config takeover --undo` to `Npm`. |
+| `Npm` | The record is absent, malformed, or fails the protected file read. | `ix config takeover` to `Rust`, unless the store cannot be read or a TypeScript `ix` is detected. |
+| `Rust` | The record is valid and passes the protected file read. | A successful `ix config takeover --undo` removes the record and returns to `Npm`. |
 
-In `Rust`, a TypeScript `ix` on `PATH` refuses each write and keeps the record. In both states the Rust `ix` reads the store. [FR-204](../functional/host/FR-204-take-over-shared-state.md) owns these rules.
+Rust can write only in `Rust` and only when the write detects no TypeScript `ix` on the invoking process's absolute `PATH`. A detected TypeScript `ix` blocks that write and leaves the record in place. In either state Rust can read a store that meets [FR-080](../functional/secrets/FR-080-shared-age-store.md). [FR-204](../functional/host/FR-204-take-over-shared-state.md) owns the write authority and the comparison made against the unlocked npm writer.
 
 | Age store state | Evidence |
 |---|---|
@@ -262,7 +262,7 @@ In `Rust`, a TypeScript `ix` on `PATH` refuses each write and keeps the record. 
 | `Staged` | A complete store waits in the stage directory under the writer lock. |
 | `Published` | The identity and blobs are published and valid. |
 | `Replacing` | A pending blob exists under the writer lock. |
-| `CommitUnconfirmed` | The new content is visible and the directory sync failed. |
+| `CommitUnconfirmed` | Publication or removal succeeded, and the directory sync failed. The change may already be visible and durability is unknown. |
 | `Invalid(reason)` | A file is an alias, has unsafe permissions or cannot be decrypted. |
 
 The transitions are `Absent` to `Staged` to `Published`, and `Published` to `Replacing` to `Published`. Cancellation is honored until publication. An abandoned stage or pending file grants nothing, and the next writer removes it. `CommitUnconfirmed` recovers through a read and a repeated sync. ix never replaces an `Invalid` store.

@@ -76,7 +76,8 @@ A command gives no message when `ix` cannot record it. Check these conditions:
 - The path contains no symbolic links.
 - You or root own each directory on the path, and no group or other user can
   write to it. A shared directory with the sticky bit, such as `/tmp`, is accepted.
-- You own `config.yaml`, and its mode is `600`.
+- You own `config.yaml` and `rust-state/confirmed-core.json`, and both have
+  mode `600`.
 - You confirmed the value with `ix config set` after the last change by another
   program. `ix config doctor` names an unconfirmed value.
 
@@ -85,5 +86,5 @@ These commands show the filesystem on Linux and correct the modes:
 ```sh
 findmnt -T ~/.config/ix -o FSTYPE
 chmod go-w ~/.config ~/.config/ix
-chmod 600 ~/.config/ix/config.yaml
+chmod 600 ~/.config/ix/config.yaml ~/.config/ix/rust-state/confirmed-core.json
 ```
