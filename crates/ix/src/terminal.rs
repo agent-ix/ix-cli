@@ -45,7 +45,7 @@ impl Terminal {
         let roots = crate::config::invocation_roots(args).ok()?;
         let store = ConfigStore::new(roots, &[CORE]).ok()?;
         let core = store
-            .snapshot(CORE.id(), &crate::config::process_env, &[])
+            .snapshot(CORE.id().as_str(), &crate::config::process_env, &[])
             .ok()?;
         let theme = match core.get("theme")?.as_str()? {
             "light" => Theme::Light,
