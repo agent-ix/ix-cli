@@ -6,6 +6,9 @@
 use super::*;
 use std::ffi::OsStr;
 
+#[path = "live.rs"]
+mod live;
+
 #[derive(Debug, Eq, PartialEq)]
 enum Evidence {
     Directory,
@@ -138,8 +141,12 @@ impl Site<'_> {
         Ok(())
     }
 
-    fn refused_receipt(&self, host: &Path) -> Test {
-        let output = self.run(host, &["--diagnostics-format", "json", "modules", "--json"])?;
+    fn refused_inventory(&self, host: &Path) -> Test {
+        self.invalid_state(host, &["modules", "--json"])
+    }
+
+    fn invalid_state(&self, host: &Path, args: &[&str]) -> Test {
+        let output = self.run(host, &[&["--diagnostics-format", "json"], args].concat())?;
         assert_eq!(
             output.status.code(),
             Some(i32::from(ix_cli_kit::Outcome::Internal.code())),
@@ -475,7 +482,7 @@ fn reviewed_catalog(lab: &Lab) -> Test {
         launch = Some(output);
         assert_eq!(before, snapshot(&site.state())?);
     }
-    site.refused_receipt(&lab.reader)?;
+    site.refused_inventory(&lab.reader)?;
     site.refuse(|| site.install("reader"))?;
     Ok(())
 }
@@ -487,7 +494,7 @@ fn historical(lab: &Lab) -> Test {
     old.link(&old.active());
     old.listen(&lab.reader)?;
     let before = snapshot(&old.state())?;
-    old.refused_receipt(&lab.broken)?;
+    old.refused_inventory(&lab.broken)?;
     assert_eq!(snapshot(&old.state())?, before);
     assert_eq!(old.selected(&lab.reader)?, old.selected(&lab.writer)?);
     old.listen(&lab.writer)?;
@@ -516,7 +523,7 @@ fn historical(lab: &Lab) -> Test {
         grants,
         rich.record(&lab.writer, &["modules", "authority", "--json"])?
     );
-    rich.refused_receipt(&lab.reader)?;
+    rich.refused_inventory(&lab.reader)?;
     let original = rich.selected(&lab.broken)?;
     let reopened = rich.selected(&lab.writer)?;
     assert_eq!(original, reopened);
@@ -595,6 +602,8 @@ fn damaged(lab: &Lab) -> Test {
     metadata.refuse(|| metadata.rollback(READER))?;
     malformed_receipt(lab)?;
     damaged_project(lab)?;
+    retained_generation(lab)?;
+    damaged_authority(lab)?;
     withdrawn(lab)
 }
 
@@ -603,27 +612,13 @@ fn malformed_receipt(lab: &Lab) -> Test {
     success(&invalid.install("reader")?);
     invalid.link(&invalid.active());
     success(&invalid.install("writer")?);
-    let records = snapshot(&invalid.state())?;
-    let receipt = records
-        .iter()
-        .find_map(|(file, record)| match record {
-            Evidence::Bytes(raw)
-                if file.parent().and_then(Path::file_name) == Some(OsStr::new("generations"))
-                    && String::from_utf8_lossy(raw).contains(DEMO) =>
-            {
-                Some(file)
-            }
-            _ => None,
-        })
-        .ok_or("missing active receipt")?;
-    let path = invalid.state().join(receipt);
-    let mut damaged: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    *damaged
-        .pointer_mut("/receipts/0/verification")
-        .ok_or("missing verification")? = Value::Null;
-    fs::write(path, serde_json::to_vec(&damaged)?)?;
-    invalid.refused_receipt(&lab.reader)?;
-    invalid.refused_receipt(&lab.writer)?;
+    let (path, mut current) = live::generation(&invalid.state(), None)?;
+    live::damage_verification(&mut current)?;
+    fs::write(path, serde_json::to_vec(&current)?)?;
+    let before = snapshot(&invalid.state())?;
+    invalid.refused_inventory(&lab.reader)?;
+    invalid.refused_inventory(&lab.writer)?;
+    assert_eq!(snapshot(&invalid.state())?, before);
     invalid.refuse(|| invalid.rollback(READER))?;
 
     Ok(())
@@ -648,19 +643,55 @@ fn damaged_project(lab: &Lab) -> Test {
         .arg("--project");
     success(&approval::answer(link, "y"));
     success(&malformed.install("writer")?);
-    let records = snapshot(&malformed.state())?;
-    let generation = records
-        .keys()
-        .find(|file| {
-            file.parent().and_then(Path::file_name) == Some(OsStr::new("generations"))
-                && fs::read(malformed.state().join(file))
-                    .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(DEMO))
-        })
-        .ok_or("missing project receipt")?;
-    fs::write(malformed.state().join(generation), b"{")?;
+    let (generation, current) = live::generation(&malformed.state(), Some(&elsewhere))?;
+    live::demo_receipt(&current)?;
+    fs::write(generation, b"{")?;
     malformed.refuse(|| malformed.rollback(READER))?;
 
     Ok(())
+}
+
+/// Both inventories can read the new activation. A damaged prior publication
+/// still prevents deactivation of the host that enforces the rollback window.
+#[implements("FR-214-AC-5", "FR-214-AC-11")]
+fn retained_generation(lab: &Lab) -> Test {
+    let site = lab.site("inactive-generation")?;
+    success(&site.install("reader")?);
+    site.link(&site.active());
+    let (retained, prior) = live::generation(&site.state(), None)?;
+    live::demo_receipt(&prior)?;
+    success(&site.install("writer")?);
+    let upgraded = manifest(DEMO, "demo").replace("1.0.0", "1.0.1");
+    fs::write(site.home.join("demo/ix-module.toml"), upgraded)?;
+    site.link(&site.active());
+    let (current, generation) = live::generation(&site.state(), None)?;
+    live::demo_receipt(&generation)?;
+    assert_ne!(current, retained);
+    let selected = site.selected(&lab.writer)?;
+    fs::write(&retained, b"{")?;
+    for host in [&lab.reader, &lab.writer] {
+        assert_eq!(site.selected(host)?, selected);
+        site.listen(host)?;
+    }
+    site.refuse(|| site.rollback(READER))
+}
+
+#[implements("FR-214-AC-5", "FR-214-AC-11")]
+fn damaged_authority(lab: &Lab) -> Test {
+    let site = lab.site("malformed-authority")?;
+    success(&site.install("reader")?);
+    site.link(&site.active());
+    success(&site.install("writer")?);
+    let path = site.state().join("module-lifecycle/v1/authority.json");
+    let original = fs::read(&path)?;
+    site.listen(&site.active())?;
+    fs::write(&path, b"{}")?;
+    for host in [&lab.reader, &lab.writer] {
+        site.invalid_state(host, &["modules", "authority", "--json"])?;
+    }
+    site.refuse(|| site.rollback(READER))?;
+    fs::write(path, original)?;
+    site.listen(&site.active())
 }
 
 fn withdrawn(lab: &Lab) -> Test {
