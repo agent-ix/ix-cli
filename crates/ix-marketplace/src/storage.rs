@@ -26,6 +26,8 @@ const MAX_SNAPSHOT_BYTES: usize = MAX_INDEX_BYTES + 16 * 1024;
 /// Directory reserved for marketplace snapshots by the host.
 #[derive(Clone, Debug)]
 pub struct CatalogCache {
+    endpoints: Vec<crate::HttpsEndpoint>,
+    reserved: std::collections::BTreeSet<String>,
     registry: PathBuf,
     path: PathBuf,
     /// Directory of the catalog that the distribution carries, if it carries one.
@@ -38,10 +40,84 @@ impl CatalogCache {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         Self {
+            endpoints: Vec::new(),
+            reserved: std::collections::BTreeSet::new(),
             registry: path.join("decisions"),
             path,
             bundle: None,
         }
+    }
+
+    /// Binds the distribution's private indexes and the roots they cannot assign.
+    #[must_use]
+    pub fn with_assignment_policy(
+        mut self,
+        endpoints: Vec<crate::HttpsEndpoint>,
+        reserved: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.endpoints = endpoints;
+        self.reserved = reserved;
+        self
+    }
+
+    #[implements("FR-200-AC-5")]
+    pub(crate) fn validate_source(
+        &self,
+        source: &CatalogSource,
+        index: &CatalogIndex,
+    ) -> Result<(), CatalogError> {
+        let trusted = self.trusted(source);
+        index.check_source(source, trusted)?;
+        if index
+            .assignments()
+            .iter()
+            .any(|item| self.reserved.contains(item.root.as_str()))
+        {
+            return Err(crate::index::index_invalid(
+                "the source cannot assign this command root",
+            ));
+        }
+        Ok(())
+    }
+
+    #[implements("FR-202-AC-5", "FR-202-AC-1")]
+    pub(crate) fn origin(&self, source: &CatalogSource, publisher: &str) -> crate::ModuleOrigin {
+        source.module_origin(publisher, &self.endpoints)
+    }
+
+    pub(crate) fn trusted(&self, source: &CatalogSource) -> bool {
+        !self.reserved.is_empty()
+            && matches!(source.location(), SourceLocation::Private { .. })
+            && self.origin(source, crate::OFFICIAL_PUBLISHER) == crate::ModuleOrigin::FirstParty
+    }
+
+    /// Reads approved-source assignments without fetching or accepting stale registrations.
+    ///
+    /// # Errors
+    /// Rejects an unreadable private snapshot or conflicting assignments.
+    #[implements("FR-200-AC-4", "FR-200-AC-5")]
+    pub fn assignments(
+        &self,
+        sources: &[CatalogSource],
+    ) -> Result<Vec<(CatalogSourceId, crate::RootAssignment)>, CatalogError> {
+        let mut roots = std::collections::BTreeSet::new();
+        let mut result = Vec::new();
+        for source in sources {
+            if !self.trusted(source) {
+                continue;
+            }
+            if let Some(snapshot) = self.read(source)? {
+                for assignment in snapshot.index.assignments() {
+                    if !roots.insert(assignment.root.clone()) {
+                        return Err(crate::index::index_invalid(
+                            "multiple indexes assign the same root",
+                        ));
+                    }
+                    result.push((source.id().clone(), assignment.clone()));
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Keeps withdrawal decisions with the source registry, outside the snapshot cache.
@@ -127,7 +203,7 @@ impl CatalogCache {
         };
         let bytes = read_bounded(file, MAX_INDEX_BYTES).map_err(|_| invalid())?;
         let mut index = CatalogIndex::decode(&bytes)?;
-        index.permitted_by(source)?;
+        self.validate_source(source, &index)?;
         self.observe(source, &mut index)?;
         Ok(Some((bundle.clone(), index)))
     }
@@ -150,9 +226,7 @@ impl CatalogCache {
         if snapshot.source != SnapshotSource::bind(source) {
             return Ok(None);
         }
-        snapshot
-            .index
-            .permitted_by(source)
+        self.validate_source(source, &snapshot.index)
             .map_err(|_| cache_invalid())?;
         self.observe(source, &mut snapshot.index)?;
         Ok(Some(snapshot))

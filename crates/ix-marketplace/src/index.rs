@@ -311,6 +311,10 @@ impl CatalogIndex {
             .map(|entry| (entry.publisher().unwrap_or(self.publisher()), entry))
     }
 
+    pub(crate) fn assignments(&self) -> &[RootAssignment] {
+        &self.0.assignments
+    }
+
     /// Returns the publishers, withdrawals and root assignments of the index.
     #[must_use]
     pub fn declarations(&self) -> CatalogDeclarations {
@@ -328,6 +332,15 @@ impl CatalogIndex {
     /// `catalog_index_invalid` for a declaration that this kind of source cannot make.
     #[implements("FR-072-AC-1", "FR-072-AC-7", "FR-202-AC-2")]
     pub fn permitted_by(&self, source: &CatalogSource) -> Result<(), CatalogError> {
+        self.check_source(source, false)
+    }
+
+    #[implements("FR-200-AC-5")]
+    pub(crate) fn check_source(
+        &self,
+        source: &CatalogSource,
+        trusted: bool,
+    ) -> Result<(), CatalogError> {
         if self.publisher() != source.publisher() {
             return Err(CatalogError::new(
                 CatalogErrorCode::PublisherMismatch,
@@ -338,7 +351,7 @@ impl CatalogIndex {
         }
         let (publishers, assignments) = match source.location() {
             SourceLocation::Official { .. } => (true, false),
-            SourceLocation::Private { .. } => (false, true),
+            SourceLocation::Private { .. } => (false, trusted),
             SourceLocation::Https { .. }
             | SourceLocation::Git { .. }
             | SourceLocation::Local { .. } => (false, false),

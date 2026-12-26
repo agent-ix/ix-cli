@@ -94,7 +94,17 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
                 }
                 let bytes = self.fetcher.fetch(source).map_err(|_| metadata_missing())?;
                 let mut index = CatalogIndex::decode(&bytes).map_err(|_| metadata_missing())?;
-                index.permitted_by(source).map_err(|_| metadata_missing())?;
+                self.cache
+                    .validate_source(source, &index)
+                    .map_err(|_| metadata_missing())?;
+                if self.cache.trusted(source) {
+                    let approved = self.cache.read(source).map_err(|_| metadata_missing())?;
+                    if approved.as_ref().map_or(&[][..], |s| s.index.assignments())
+                        != index.assignments()
+                    {
+                        return Err(super::engine::approval_required());
+                    }
+                }
                 self.cache
                     .observe(source, &mut index)
                     .map_err(|_| metadata_missing())?;
@@ -132,6 +142,24 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
             .ok()?
             .review()
             .cloned()
+    }
+
+    #[implements("FR-202-AC-5")]
+    fn module_origin(&self, request: ArtifactRequest<'_>) -> crate::ModuleOrigin {
+        self.source(request).map_or_else(
+            |_| request.identity.origin(),
+            |source| {
+                self.cache
+                    .origin(source, request.identity.module.publisher())
+            },
+        )
+    }
+
+    #[implements("FR-200-AC-4", "FR-200-AC-7")]
+    fn assignments(&self) -> Result<Vec<(CatalogSourceId, crate::RootAssignment)>> {
+        self.cache
+            .assignments(self.sources)
+            .map_err(|_| metadata_missing())
     }
 
     #[implements("FR-203-AC-6", "FR-203-AC-8")]

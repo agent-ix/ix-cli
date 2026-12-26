@@ -438,11 +438,17 @@ fn external<'a>(
         .command(name)
         .map_err(|error| ModuleError::new(name, error))?;
     let Some(command) = command else {
+        if let Some(module) = modules.assigned_provider(name) {
+            return Err(HostError::OptionalUnavailable {
+                route: name.to_owned(),
+                activation: format!("ix install {module}"),
+            });
+        }
         return Err(
             OptionalRoute::from_name(name).map_or(HostError::UnknownCommand, |route| {
                 HostError::OptionalUnavailable {
-                    route: route.name(),
-                    activation: route.activation(),
+                    route: route.name().to_owned(),
+                    activation: route.activation().to_owned(),
                 }
             }),
         );

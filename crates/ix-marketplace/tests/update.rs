@@ -164,6 +164,7 @@ impl Fixture {
             .map(|((name, needs), index)| {
                 let serial = json!({"scope": vec![0_u8; 32], "generation": 1, "index": index});
                 ModuleListing {
+                    assignments: Vec::new(),
                     publisher: id(name).publisher().to_owned(),
                     party: ix_marketplace::ModuleOrigin::Community,
                     review: None,

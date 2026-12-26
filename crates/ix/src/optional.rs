@@ -225,7 +225,7 @@ pub(crate) fn environment(
     route: &ModuleRoute<'_>,
     config_root: Option<&OsStr>,
 ) -> Vec<(OsString, OsString)> {
-    let settings = route
+    let mut settings = route
         .command_path()
         .first()
         .and_then(|root| OptionalRoute::from_name(root))
@@ -237,5 +237,12 @@ pub(crate) fn environment(
             },
             <[&str]>::to_vec,
         );
+    settings.extend(
+        route
+            .command()
+            .assigned_environment()
+            .iter()
+            .map(ix_marketplace::VariablePattern::as_str),
+    );
     child_environment(std::env::vars_os(), config_root, &settings)
 }

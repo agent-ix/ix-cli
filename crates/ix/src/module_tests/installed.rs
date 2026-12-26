@@ -317,6 +317,195 @@ impl InstalledHost {
     }
 }
 
+/// Synthetic transport whose package is fetched once before the offline replay.
+struct InstrumentSource {
+    index: Vec<u8>,
+    package: Vec<u8>,
+}
+
+impl ix_marketplace::CatalogFetcher for InstrumentSource {
+    fn fetch(
+        &self,
+        _: &ix_marketplace::CatalogSource,
+    ) -> std::result::Result<Vec<u8>, ix_marketplace::CatalogError> {
+        Ok(self.index.clone())
+    }
+}
+
+impl ix_marketplace::PackageFetcher for InstrumentSource {
+    fn fetch_package(
+        &self,
+        _: &ix_marketplace::CatalogSource,
+        _: &ix_marketplace::PackageLocation,
+        _: usize,
+    ) -> std::result::Result<Vec<u8>, ix_marketplace::CatalogError> {
+        Ok(self.package.clone())
+    }
+}
+
+#[test]
+#[trace("FR-200-AC-4", "FR-200-AC-7", "FR-201-AC-3", "FR-202-AC-5")]
+fn cached_assignment_drives_invocation_approval_and_removed_source_dispatch() -> Result {
+    use ix_marketplace::lifecycle::CatalogArtifacts;
+    use ix_marketplace::{
+        CatalogCache, CatalogSource, Marketplace, ModuleOrigin, SearchMode, SearchRequest,
+    };
+
+    let state = State::new()?;
+    let demo = state.publish(&module(DEMO, "meter", "1.0.0"), &[])?;
+    let registered: CatalogSource = serde_json::from_value(json!({
+        "id": "fixture", "publisher":"agent-ix",
+        "location":{"kind":"private", "endpoint":"https://test.example.test/index.json"}
+    }))?;
+    let mut index: Value =
+        serde_json::from_slice(&fs::read(state.directory.join("ix-index.json"))?)?;
+    index["assignments"] =
+        json!([{"root":"meter","module":DEMO,"environment":["METER_HOME","METER_CACHE_*"]}]);
+    fs::write(state.directory.join("ix-index.json"), index.to_string())?;
+    let transport = InstrumentSource {
+        index: index.to_string().into_bytes(),
+        package: fs::read(&demo.file)?,
+    };
+    let mut reserved = routes::reserved_roots();
+    reserved.extend(crate::optional::reserved_routes().into_keys().flatten());
+    let cache = CatalogCache::new(state.directory.join("offline-index")).with_assignment_policy(
+        vec![ix_marketplace::HttpsEndpoint::try_new(
+            "https://test.example.test/index.json",
+        )?],
+        reserved.clone(),
+    );
+    let sources = [registered.clone()];
+    let market = Marketplace::try_new(sources.clone(), cache.clone(), transport)?;
+    let report = market.search(SearchRequest {
+        query: None,
+        source: Some(registered.id()),
+        mode: SearchMode::Refresh,
+        now: 1,
+    })?;
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert!(
+        report
+            .rows
+            .iter()
+            .all(|entry| entry.party == ModuleOrigin::FirstParty)
+    );
+    let mut inactive = state.user_host()?;
+    inactive.modules = inactive
+        .modules
+        .with_assignments(cache.assignments(&sources)?);
+    let unavailable = inactive.run(&["meter"]);
+    assert!(
+        unavailable.stderr.contains("provider_unavailable"),
+        "{unavailable:?}"
+    );
+    assert!(unavailable.stderr.contains(DEMO), "{unavailable:?}");
+    let mut removed = state.user_host()?;
+    removed.modules = removed.modules.with_assignments(cache.assignments(&[])?);
+    let absent = removed.run(&["meter"]);
+    assert!(absent.stderr.contains("command_not_found"), "{absent:?}");
+    assert!(!absent.stderr.contains(DEMO));
+    assert!(!inactive.run(&["--help"]).stdout.contains(DEMO));
+
+    let adapter = State::admission()?;
+    let store = state.store();
+    let offline_fetcher = InstrumentSource {
+        index: fs::read(state.directory.join("ix-index.json"))?,
+        package: fs::read(&demo.file)?,
+    };
+    let catalog = CatalogArtifacts::new(
+        &sources,
+        &cache,
+        &offline_fetcher,
+        ArtifactLimits::default(),
+        ArtifactAccess::Offline,
+    );
+    let installer = Installer::new(
+        state.user.clone(),
+        &catalog,
+        &store,
+        Some(&adapter),
+        &reserved,
+        ArtifactLimits::default(),
+    )?;
+    let document = json!({"schema_version":1,"scope":state.user,"platform":format!("{OS}/{ARCH}"),"roots":[DEMO],"artifacts":[demo.node]});
+    let lock = ResolutionLock::decode(document.to_string().as_bytes(), &state.user)?;
+    let plan = installer.plan(lock.clone(), true, None)?;
+    let release = format!("{DEMO}@1.0.0").parse::<ix_marketplace::ApprovedRelease>()?;
+    assert!(release.covers(&lock));
+    assert_eq!(
+        plan.party(
+            lock.artifacts()
+                .first()
+                .ok_or("a locked artifact")?
+                .identity()
+        ),
+        ModuleOrigin::FirstParty
+    );
+    let terminal = Terminal::piped();
+    let mut diagnostics = Vec::new();
+    {
+        let mut session = terminal.diagnostic_session(
+            &mut diagnostics,
+            ix_cli_kit::streams::DiagnosticsFormat::default(),
+        );
+        let mut output = crate::dispatch::InvocationOutput {
+            stdout: &mut Vec::new(),
+            renderer: terminal.stdout,
+            terminal: &mut session,
+            command_failed: false,
+        };
+        assert!(
+            crate::lifecycle::confirm_install(&mut output, &plan, &store, "", Some(&release))
+                .is_err()
+        );
+    }
+    let report = String::from_utf8(diagnostics)?;
+    assert!(
+        report.contains("METER_CACHE_*") && report.contains("METER_HOME"),
+        "{report}"
+    );
+    assert!(
+        report.contains("first-party") && report.contains("fixture"),
+        "{report}"
+    );
+    assert!(!report.contains("module_install_preapproved"));
+    assert!(installer.list()?.is_empty());
+    store.trust(&plan.requests().collect::<Vec<_>>())?;
+    let approval = plan.authorize(|_| true)?;
+    installer.install(
+        &plan,
+        &approval,
+        None,
+        ArtifactAccess::Online,
+        &Uninterrupted,
+    )?;
+    let offline = installer.plan(lock, true, None)?;
+    installer.install(
+        &offline,
+        &offline.authorize(|_| true)?,
+        None,
+        ArtifactAccess::Offline,
+        &Uninterrupted,
+    )?;
+    let active = state.user_host()?;
+    let registry = active.modules();
+    let command = registry
+        .command("meter")
+        .map_err(|e| format!("{e:?}"))?
+        .ok_or("meter not assigned")?;
+    assert_eq!(command.origin(), ModuleOrigin::FirstParty);
+    assert!(
+        installer
+            .list()?
+            .iter()
+            .all(|row| row.party == ModuleOrigin::FirstParty)
+    );
+    active
+        .run(&["meter", "inspect", "ok"])
+        .succeeded("{\"exact\": 1.50, \"large\": 12345678901234567890123}\n");
+    Ok(())
+}
+
 /// Assert that `path` starts and leaves its mark.
 fn assert_starts(host: &InstalledHost, path: &[&str], file: &Path) -> Result {
     host.mark(path, file).succeeded("{}\n");
