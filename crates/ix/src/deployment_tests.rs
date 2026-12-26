@@ -52,6 +52,7 @@ use crate::dispatch::InvocationOutput;
 use crate::module_tests::{package, stack};
 use crate::terminal::Terminal;
 
+#[path = "deployment_tests/certificates.rs"]
 mod certificates;
 
 /// Result of one operation with its two output streams.
