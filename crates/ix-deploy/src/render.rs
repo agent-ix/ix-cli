@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aws_lc_rs::digest::{SHA256, digest};
+use ix_cluster::HostPorts;
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::Deserialize;
@@ -168,21 +169,21 @@ impl RenderScope {
     }
 
     /// Address of each concrete host that a rendered Ingress declares, once.
+    /// An address names the host port of its scheme when the cluster publishes another one.
     #[must_use]
-    #[implements("FR-162-AC-3")]
-    pub fn addresses(&self) -> Vec<String> {
+    #[implements("FR-162-AC-3", "FR-162-AC-9")]
+    pub fn addresses(&self, ports: HostPorts) -> Vec<String> {
         let mut addresses = Vec::new();
         for (key, object) in &self.objects {
             if key.kind() != "Ingress" || object.hook.is_some() {
                 continue;
             }
             for host in ingress_hosts(&object.body) {
-                let scheme = if is_encrypted(&object.body, host) {
-                    "https"
+                let address = if is_encrypted(&object.body, host) {
+                    address("https", host, ports.https(), 443)
                 } else {
-                    "http"
+                    address("http", host, ports.http(), 80)
                 };
-                let address = format!("{scheme}://{host}");
                 if !addresses.contains(&address) {
                     addresses.push(address);
                 }
@@ -439,6 +440,14 @@ fn hook_for(annotations: &BTreeMap<String, String>, mode: RenderMode) -> Result<
         })
         .collect::<Result<_, _>>()?;
     Ok(Hook::Active(deletion))
+}
+
+fn address(scheme: &str, host: &str, port: u16, usual: u16) -> String {
+    if port == usual {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    }
 }
 
 fn ingress_hosts(ingress: &serde_json::Value) -> impl Iterator<Item = &str> {

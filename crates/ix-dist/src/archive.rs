@@ -10,7 +10,7 @@ use std::process::Command;
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
-use crate::record::{BINARY, Platform};
+use crate::record::{BINARY, CATALOG, INDEX, Platform};
 use crate::{
     Artifact, Code, Error, Inputs, Inventory, OptionalModule, Record, Result, digest, pack,
     publish, read,
@@ -74,13 +74,52 @@ fn parse(file: &str, text: &str) -> Result<toml::Table> {
     toml::from_str(text).map_err(|error| Error::new(Code::Inputs, format!("{file}: {error}")))
 }
 
-/// Archives `binary` into `output` with a record of the commit it was built from.
+/// Every file of a catalog directory by its name within it, in name order.
+#[implements("FR-214-AC-8")]
+fn catalog_files(directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![directory.to_owned()];
+    while let Some(current) = pending.pop() {
+        for entry in current.read_dir().map_err(Error::storage(&current))? {
+            let entry = entry.map_err(Error::storage(&current))?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(Error::storage(&path))?;
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let name = path
+                .strip_prefix(directory)
+                .ok()
+                .and_then(Path::to_str)
+                .filter(|_| kind.is_file());
+            let Some(name) = name else {
+                let message = format!("{} is not a regular file", path.display());
+                return Err(Error::new(Code::Inputs, message));
+            };
+            found.insert(name.to_owned(), read(&path)?);
+        }
+    }
+    if !found.contains_key(INDEX) {
+        let message = format!("{} has no {INDEX}", directory.display());
+        return Err(Error::new(Code::Inputs, message));
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Archives `binary` into `output` with a record of the commit it was built from. With a
+/// `catalog` directory the archive is the standard download, else it holds `ix` alone.
 ///
 /// # Errors
-/// Refuses a binary that does not name a clean commit of `repository`, and an archive
-/// that already exists.
-#[implements("FR-214-AC-1", "FR-057-AC-2")]
-pub fn archive(repository: &Path, binary: &Path, output: &Path) -> Result<Record> {
+/// Refuses a binary that does not name a clean commit of `repository`, a catalog without
+/// an index or with another entry than files, and an archive that already exists.
+#[implements("FR-214-AC-1", "FR-214-AC-8", "FR-057-AC-2")]
+pub fn archive(
+    repository: &Path,
+    binary: &Path,
+    catalog: Option<&Path>,
+    output: &Path,
+) -> Result<Record> {
     let platform = Platform::host()?;
     let binary = binary.canonicalize().map_err(Error::storage(binary))?;
     let identity = identity(&binary)?;
@@ -110,17 +149,34 @@ pub fn archive(repository: &Path, binary: &Path, output: &Path) -> Result<Record
         .to_owned();
 
     let bytes = read(&binary)?;
-    let packed = pack(&[
+    let catalog = catalog.map(catalog_files).transpose()?.unwrap_or_default();
+    let beside: Vec<_> = catalog
+        .iter()
+        .map(|(name, bytes)| (format!("{CATALOG}/{name}"), bytes))
+        .collect();
+    let mut files: Vec<(&str, &[u8], u32)> = vec![
         (BINARY, &bytes, 0o755),
         ("LICENSE", license_text.as_bytes(), 0o644),
-    ])
-    .map_err(Error::storage(output))?;
+    ];
+    files.extend(
+        beside
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice(), 0o644)),
+    );
+    let packed = pack(&files).map_err(Error::storage(output))?;
     let record = Record {
         archive: Artifact {
             file: format!("ix-{}-{}.tar.gz", identity.version, platform.target),
             sha256: digest(&packed),
         },
         target: platform.target.to_owned(),
+        catalog: catalog
+            .iter()
+            .map(|(name, bytes)| Artifact {
+                file: name.clone(),
+                sha256: digest(bytes),
+            })
+            .collect(),
         license,
         inputs: Inputs {
             cargo_lock_sha256: digest(lock.as_bytes()),

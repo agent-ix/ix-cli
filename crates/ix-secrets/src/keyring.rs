@@ -132,8 +132,18 @@ fn platform_probe() -> Result<(), SecretsError> {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        Err(SecretsErrorCode::KeyringUnavailable.into())
+        probe_unsupported()
     }
+}
+
+/// A target without a native store. Tests build it on every host.
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+))]
+#[implements("FR-079-AC-3")]
+fn probe_unsupported() -> Result<(), SecretsError> {
+    Err(SecretsErrorCode::KeyringUnavailable.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -280,5 +290,21 @@ mod tests {
             let error = keyring::macos::decode_error(Error::from_code(status));
             assert_eq!(map_error(map(&error)).code(), expected, "{status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod unsupported_target {
+    use ix_trace_rs::trace;
+
+    use super::{SecretsErrorCode, probe_unsupported};
+
+    #[test]
+    #[trace("FR-079-AC-3")]
+    fn a_target_without_a_store_is_unavailable() {
+        assert_eq!(
+            probe_unsupported().map_err(|error| error.code()),
+            Err(SecretsErrorCode::KeyringUnavailable)
+        );
     }
 }

@@ -331,3 +331,38 @@ fn saved_text_holds_no_secret() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[trace("FR-185-AC-5")]
+#[test]
+fn saved_text_holds_no_short_or_escaped_secret() -> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let value = "p@ss word/\"quoted\"+<é😀>";
+    let listing = serde_json::json!({"items": [{"data": {
+        "short": STANDARD.encode("q7"),
+        "long": STANDARD.encode(value),
+        "block": STANDARD.encode("{\nfirst-line-of-key\n}"),
+    }}]});
+    let redactor =
+        Redactor::from_secrets(listing.to_string().as_bytes()).ok_or("a valid listing")?;
+    for written in [
+        // JSON, plain and with every escape that an encoder may add.
+        r#"{"v":"p@ss word/\"quoted\"+<é😀>"}"#,
+        r#"{"v":"p@ss word\/\"quoted\"+\u003c\u00e9\ud83d\ude00\u003e"}"#,
+        // Percent encoding in either case, and the form that writes a space as `+`.
+        "v=p%40ss%20word%2F%22quoted%22%2B%3C%C3%A9%F0%9F%98%80%3E&n=1",
+        "v=p%40ss+word%2f%22quoted%22%2b%3c%c3%a9%f0%9f%98%80%3e&n=1",
+    ] {
+        let clean = redactor.clean(written);
+        assert!(
+            clean.contains("[redacted]") && !clean.contains("quoted") && !clean.contains("word"),
+            "{clean}"
+        );
+    }
+    assert_eq!(
+        redactor.clean("pin q7, id=q7; seq77 xq7 {} first-line-of-key"),
+        "pin [redacted], id=[redacted]; seq77 xq7 {} [redacted]\n"
+    );
+    Ok(())
+}

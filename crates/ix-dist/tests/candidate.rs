@@ -127,6 +127,7 @@ esac
         let record = archive(
             &self.path("repo"),
             &self.binary("clean", formats, reads)?,
+            None,
             &directory,
         )?;
         Ok((directory, record))
@@ -191,19 +192,19 @@ fn a_clean_binary_is_archived_with_its_source_and_others_are_refused() -> TestRe
     let repository = fixture.path("repo");
     let dirty = fixture.binary("dirty", FORMATS, 1)?;
     assert_eq!(
-        code(archive(&repository, &dirty, &output)),
+        code(archive(&repository, &dirty, None, &output)),
         Some(Code::Identity)
     );
     fs::write(&dirty, "#!/bin/sh\necho ix 1.0.0\n")?;
     assert_eq!(
-        code(archive(&repository, &dirty, &output)),
+        code(archive(&repository, &dirty, None, &output)),
         Some(Code::Identity)
     );
     let unknown = fixture.binary("clean", FORMATS, 1)?;
     let body = fs::read_to_string(&unknown)?.replace(&record.revision, &"a".repeat(40));
     fs::write(&unknown, body)?;
     assert_eq!(
-        code(archive(&repository, &unknown, &output)),
+        code(archive(&repository, &unknown, None, &output)),
         Some(Code::Inputs)
     );
     assert_eq!(files(&output)?, 0);
@@ -484,4 +485,54 @@ fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one()
     }
     fs::remove_dir_all(&package)?;
     refused(&mut Command::new(&ix), "is not installed")
+}
+
+#[test]
+#[trace("FR-214-AC-8")]
+fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> TestResult {
+    let fixture = Fixture::new()?;
+    let catalog = fixture.path("catalog");
+    fs::create_dir_all(catalog.join("packages"))?;
+    let repository = fixture.path("repo");
+    let binary = fixture.binary("clean", FORMATS, 1)?;
+    let output = fixture.path("standard");
+    fs::create_dir(&output)?;
+    let refused = || code(archive(&repository, &binary, Some(&catalog), &output));
+    // Without an index `ix` would ignore the directory.
+    fs::write(catalog.join("packages/flow.tar"), "package")?;
+    assert_eq!(refused(), Some(Code::Inputs));
+    fs::write(catalog.join("ix-index.json"), "{}")?;
+    std::os::unix::fs::symlink("ix-index.json", catalog.join("alias"))?;
+    assert_eq!(refused(), Some(Code::Inputs));
+    fs::remove_file(catalog.join("alias"))?;
+    assert_eq!(files(&output)?, 0);
+
+    let record = archive(&repository, &binary, Some(&catalog), &output)?;
+    let names: Vec<_> = record.catalog.iter().map(|file| &*file.file).collect();
+    assert_eq!(names, ["ix-index.json", "packages/flow.tar"]);
+    install(&output, &fixture.path("root"))?;
+    assemble(&repository, &output, "rust-v1")?;
+    let installed = fixture.path("root/bin/ix").canonicalize()?;
+    let beside = installed.with_file_name("ix-catalog");
+    assert_eq!(fs::read(beside.join("packages/flow.tar"))?, b"package");
+    let platform = fs::read_dir(&output)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            let name = path.to_string_lossy();
+            name.ends_with(".tgz") && (name.contains("-linux-") || name.contains("-darwin-"))
+        })
+        .ok_or("a platform package")?;
+    let listed = Command::new("tar").arg("-tzf").arg(platform).output()?;
+    let listed = String::from_utf8(listed.stdout)?;
+    for name in ["ix-index.json", "packages/flow.tar"] {
+        assert!(listed.contains(&format!("package/bin/ix-catalog/{name}")));
+    }
+
+    let (small, record) = fixture.archived("small", FORMATS, 1)?;
+    assert!(record.catalog.is_empty());
+    install(&small, &fixture.path("small-root"))?;
+    let installed = fixture.path("small-root/bin/ix").canonicalize()?;
+    assert!(!installed.with_file_name("ix-catalog").exists());
+    Ok(())
 }

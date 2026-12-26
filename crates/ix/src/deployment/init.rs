@@ -429,6 +429,7 @@ where
             &result.plan,
             &result.reports,
             &self.settings.inputs,
+            guard.deployment(),
             self.renderer,
         ));
         self.providers.executor.check_cancelled()?;
@@ -576,7 +577,13 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
                 stages.borrow_mut().close();
                 finished
             });
-            publish(self.settings, result, observed, output)
+            publish(
+                self.settings,
+                cluster.target().name(),
+                result,
+                observed,
+                output,
+            )
         })
     }
 
@@ -639,6 +646,7 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
 #[implements("FR-054-AC-5", "FR-055-AC-6")]
 fn publish(
     settings: &Settings,
+    cluster: &str,
     result: Result<InitReport, HostError>,
     observed: Observed,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -658,7 +666,7 @@ fn publish(
         write_output(output.stdout, addresses.as_bytes())?;
     }
     let rules = dns_rules(&settings.inputs.hosts, node_ip);
-    render_bootstrap(observed.seed, &rules, output)
+    render_bootstrap(cluster, observed.seed, &rules, output)
 }
 
 fn dns_rules(hosts: &[String], node: Option<IpAddr>) -> Vec<String> {

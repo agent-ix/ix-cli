@@ -1040,7 +1040,7 @@ mod tests {
             terminal: &mut session,
             command_failed: false,
         };
-        super::super::render_bootstrap(Some(report), &[], &mut output)?;
+        super::super::render_bootstrap("platform", Some(report), &[], &mut output)?;
         let stdout = String::from_utf8(stdout)?;
         assert_eq!(stdout.matches(SECRET_SENTINEL).count(), 1);
         assert!(stdout.contains("kubeconfig issue"));

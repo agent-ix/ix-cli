@@ -545,7 +545,7 @@ fn the_three_machine_routes_write_one_local_report() -> Result<(), Box<dyn std::
 }
 
 #[test]
-#[trace("FR-053-AC-3", "FR-068-AC-5")]
+#[trace("FR-053-AC-3", "FR-068-AC-5", "FR-065-AC-5")]
 fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result()
 -> Result<(), Box<dyn std::error::Error>> {
     for auto_start in [true, false] {
@@ -555,6 +555,12 @@ fn enabled_auto_start_without_a_tunnel_provider_warns_and_keeps_the_start_result
         assert!(kind.worker_running.get());
         assert!(
             outcome.stdout.contains("Started all nodes. API reachable."),
+            "{}",
+            outcome.stdout
+        );
+        let row = outcome.stdout.lines().find(|line| line.contains("Cluster"));
+        assert!(
+            row.is_some_and(|row| row.contains(NAME)),
             "{}",
             outcome.stdout
         );

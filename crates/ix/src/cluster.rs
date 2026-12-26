@@ -95,6 +95,16 @@ impl Ambient {
     }
 }
 
+/// The cluster that this invocation selects.
+pub(crate) fn selected_target() -> Result<Target, Error> {
+    Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())
+}
+
+/// The row by which a result names the cluster that it changed.
+pub(crate) const fn cluster_row(name: &str) -> ListingRow<'_> {
+    ListingRow::Info("Cluster", name)
+}
+
 #[implements("FR-047-AC-14", "FR-071-AC-1", "FR-069-AC-1")]
 pub(crate) fn run(
     route: Route,
@@ -108,7 +118,7 @@ pub(crate) fn run(
         )
         .into());
     }
-    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+    let target = selected_target()?;
     let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
     let name = target.name().to_owned();
@@ -146,7 +156,7 @@ fn status_exit(complete: bool, written: ExitCode) -> ExitCode {
 }
 
 /// Run one lifecycle route against an already bound cluster.
-#[implements("FR-068-AC-5")]
+#[implements("FR-068-AC-5", "FR-065-AC-5")]
 fn perform<E: Executor>(
     route: Route,
     args: &ArgMatches,
@@ -167,9 +177,13 @@ fn perform<E: Executor>(
             let roots = crate::config::invocation_roots(args)?;
             let mut tunnel = AutoStart::new(roots, executor, &credentials);
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
-            render_power(output, route, bound.power(Power::Start, hook))
+            let outcome = bound.power(Power::Start, hook);
+            render_power(output, route, bound.target().name(), outcome)
         }
-        Route::Stop => render_power(output, route, bound.power(Power::Stop, None)),
+        Route::Stop => {
+            let outcome = bound.power(Power::Stop, None);
+            render_power(output, route, bound.target().name(), outcome)
+        }
         Route::Down => {
             let result = bound.down(args.get_flag("yes"), |question| {
                 prompt(output, question, executor)
@@ -199,10 +213,13 @@ fn perform<E: Executor>(
                 RefreshMode::Apply
             };
             let report = bound.refresh(mode, &ingress.hosts, timeout)?;
-            let rows = report
-                .ingress_sans
-                .iter()
-                .map(|name| ListingRow::Item(name, Some("DNS SAN")))
+            let rows = std::iter::once(cluster_row(bound.target().name()))
+                .chain(
+                    report
+                        .ingress_sans
+                        .iter()
+                        .map(|name| ListingRow::Item(name, Some("DNS SAN"))),
+                )
                 .collect::<Vec<_>>();
             let hosts = ingress.hosts.join(", ");
             let summary = if report.applied {
@@ -300,6 +317,7 @@ pub(crate) fn prompt(
 fn render_power(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     route: Route,
+    name: &str,
     outcome: Result<PowerReport, PowerFailure>,
 ) -> Result<ExitCode, HostError> {
     let (report, error) = match outcome {
@@ -309,10 +327,13 @@ fn render_power(
             (report, Some(error))
         }
     };
-    let rows = report
-        .nodes
-        .iter()
-        .map(|node| ListingRow::Item(&node.node, Some(node.outcome.state())))
+    let rows = std::iter::once(cluster_row(name))
+        .chain(
+            report
+                .nodes
+                .iter()
+                .map(|node| ListingRow::Item(&node.node, Some(node.outcome.state()))),
+        )
         .collect::<Vec<_>>();
     if let Some(error) = error {
         return render_power_failure(output, route, &rows, error);
@@ -349,7 +370,8 @@ fn render_power_failure(
     rows: &[ListingRow<'_>],
     error: Error,
 ) -> Result<ExitCode, HostError> {
-    if !rows.is_empty() {
+    // The first row names the cluster, so a list of one row has no observation.
+    if rows.len() > 1 {
         let text = output
             .renderer
             .listing(route.title(), FrameStatus::Failed, &[], rows, None);
