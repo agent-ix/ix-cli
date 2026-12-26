@@ -65,7 +65,7 @@ pub(crate) struct Secret {
 }
 
 /// One recorded provider call with everything that left the process.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Call {
     pub(crate) program: Program,
     pub(crate) args: Vec<String>,
