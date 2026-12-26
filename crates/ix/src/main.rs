@@ -147,6 +147,15 @@ fn execute_with_telemetry(
         Plan::Parser(_) => dispatch::machine_result_on_parse_error(args),
         Plan::Rejected(_) => false,
     };
+    let configured = match (&plan, &parsed) {
+        (Plan::Dispatch(selected), Ok(args))
+            if !machine_result && selected.uses_configured_theme() =>
+        {
+            terminal.configured_theme(args)
+        }
+        _ => None,
+    };
+    let terminal = configured.as_ref().unwrap_or(terminal);
     let settings = match &plan {
         Plan::Dispatch(selected) => selected.settings_report(terminal.stderr_is_tty),
         _ => None,
