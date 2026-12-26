@@ -59,6 +59,8 @@ pub enum ScopePhase {
     Settled(GenerationId),
     /// The reference is confirmed and no intent is visible, pending directory sync.
     RetirementPending(GenerationId),
+    /// Repair saw this reference without an intent. Its prior sync history is unknown.
+    Observed(GenerationId),
     /// A durable intent protects publication of this successor.
     Publishing(GenerationId),
     /// The writer released a scope whose intent remains.

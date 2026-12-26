@@ -549,7 +549,7 @@ impl Store {
         let previous = if intent.is_some() {
             ScopePhase::Uncertain
         } else {
-            ScopePhase::RetirementPending(id)
+            ScopePhase::Observed(id)
         };
         let key = scope_key(&self.scope)?;
         self.retire(control, &committed, intent.is_some())?;

@@ -86,7 +86,7 @@ fn two_commits_have_one_report_and_status_replays_no_effect() {
     assert_eq!((active.from, active.to), (Installed, Active));
     assert_eq!(
         serde_json::to_value(report).unwrap(),
-        serde_json::to_value(result).unwrap()
+        serde_json::to_value(&result).unwrap()
     );
     assert!(!format!("{events:?}").contains("credential-canary"));
 
@@ -104,6 +104,20 @@ fn two_commits_have_one_report_and_status_replays_no_effect() {
         serde_json::to_value(rows).unwrap()
     );
     assert!(!format!("{events:?}").contains("credential-canary"));
+
+    // A clean repair sees the same absent marker as a writer interrupted
+    // during retirement. The current reference is all a fresh reader knows.
+    events.clear();
+    fixture
+        .installer()
+        .observed(&mut |event| events.push(event))
+        .repair(&Uninterrupted)
+        .unwrap();
+    assert!(
+        matches!(events.as_slice(), [Event::Scope(change), Event::Finished(_)]
+        if change.from == ScopePhase::Observed(result.generation)
+            && change.to == Settled(result.generation))
+    );
 }
 
 struct Interrupt(FailurePoint);
@@ -250,7 +264,7 @@ fn activation_faults_preserve_only_the_last_confirmed_publication() {
                 .repair(&Uninterrupted)
                 .unwrap();
             assert!(
-                matches!(repair.as_slice(), [Event::Scope(change), Event::Finished(_)] if change.from == pending && change.to == ScopePhase::Settled(publication.generation))
+                matches!(repair.as_slice(), [Event::Scope(change), Event::Finished(_)] if change.from == ScopePhase::Observed(last.generation) && change.to == ScopePhase::Settled(publication.generation))
             );
         }
     }
