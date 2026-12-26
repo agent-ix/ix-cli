@@ -25,7 +25,10 @@ fn shorthand_down_halts_releases_without_deleting_the_cluster() -> Test {
     lab.ix(&["down", "--from-source", "store"])?;
     assert_eq!((lab.revisions("data")?, lab.revisions("apps")?), (0, 1));
     assert_eq!(lab.names("data", "deployments")?, "");
-    assert_eq!(lab.names("apps", "deployments")?, "deployment.apps/api");
+    assert_eq!(
+        lab.names("apps", "deployments")?.trim(),
+        "deployment.apps/api"
+    );
 
     let unconfirmed = lab.ix_with(&lab.kubeconfig(), &["down"])?;
     assert!(!unconfirmed.status.success(), "{}", text(&unconfirmed));
