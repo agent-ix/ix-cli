@@ -1669,6 +1669,7 @@ name = "ix-cluster"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ix-lifecycle",
  "ix-trace-rs 0.1.2",
  "jiff",
  "reqwest",
