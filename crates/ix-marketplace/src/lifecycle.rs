@@ -12,6 +12,9 @@ mod deployment;
 mod engine;
 mod inputs;
 mod installed;
+#[cfg(test)]
+mod invariant_tests;
+mod invariants;
 mod model;
 mod receipt;
 mod store;

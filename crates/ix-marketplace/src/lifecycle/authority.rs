@@ -240,14 +240,19 @@ impl AuthorityRecord {
     }
 
     fn trusted(&self, request: ArtifactRequest<'_>) -> Option<TrustId> {
-        self.trust
-            .iter()
-            .find(|item| {
-                item.project.as_deref() == request.scope.project_root()
-                    && item.artifact == *request.identity
-                    && item.origin == *request.origin
-            })
-            .map(|item| item.id)
+        super::invariants::trusted(
+            self.trust.iter().map(|item| {
+                (
+                    item.project.as_deref(),
+                    &item.artifact,
+                    &item.origin,
+                    item.id,
+                )
+            }),
+            request.scope.project_root(),
+            request.identity,
+            request.origin,
+        )
     }
 }
 
@@ -622,16 +627,29 @@ impl AuthorityRead for AuthorityLease {
             .iter()
             .map(|item| &item.binding)
             .find(|item| {
-                binding.scope.state_root() == self.record.root
-                    && binding.contribution.kind == ContributionKind::Command
-                    && command.first().map(String::as_str)
-                        == Some(binding.contribution.name.as_str())
-                    && item.project.as_deref() == binding.scope.project_root()
-                    && item.module == binding.module
-                    && item.receipt == binding.receipt
-                    && item.activation == binding.activation
-                    && item.command == command
-                    && item.operation == *operation
+                super::invariants::grants(
+                    binding.scope.state_root(),
+                    self.record.root.as_path(),
+                    (binding.contribution.kind == ContributionKind::Command)
+                        .then_some(binding.contribution.name.as_str()),
+                    command,
+                    (
+                        binding.scope.project_root(),
+                        &binding.module,
+                        &binding.receipt,
+                        &binding.activation,
+                        command,
+                        operation,
+                    ),
+                    (
+                        item.project.as_deref(),
+                        &item.module,
+                        &item.receipt,
+                        &item.activation,
+                        item.command.as_slice(),
+                        &item.operation,
+                    ),
+                )
             })
             .map(|item| OperationGrant {
                 operation: item.operation.clone(),

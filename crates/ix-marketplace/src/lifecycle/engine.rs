@@ -616,7 +616,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
         let _window = super::window::for_admission::<A>(self.store.scope().state_root())?;
-        if &approval.0 != plan || plan.scope.scope != *self.store.scope() {
+        if !super::invariants::approved(&approval.0, plan, &plan.scope.scope, self.store.scope()) {
             return Err(approval_required());
         }
         self.validate_approval(plan)?;
@@ -1274,7 +1274,12 @@ impl<'a, A: Admission> Installer<'a, A> {
         approval: &ReceiptApproval,
         action: ReceiptAction,
     ) -> Result<&'b [ReceiptId]> {
-        if plan.scope.scope != *self.store.scope() || plan.action != action || &approval.0 != plan {
+        if !super::invariants::approved(
+            &approval.0,
+            plan,
+            (&plan.scope.scope, plan.action),
+            (self.store.scope(), action),
+        ) {
             return Err(approval_required());
         }
         Ok(&plan.ids)
@@ -2142,11 +2147,13 @@ fn validate_active(snapshot: &Snapshot, key: [u8; 32]) -> Result<()> {
     for activation in &snapshot.active {
         let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
         let closure = receipt_closure(snapshot, activation.receipt).map_err(|_| invalid())?;
-        if activation.id.scope != key
-            || activation.id.generation.0 == 0
-            || activation.trust.iter().any(|(_, trust)| trust.0 == 0)
-            || activation.id.generation > snapshot.id
-            || receipt.artifact.module != activation.module
+        if !super::invariants::valid_activation(
+            &activation.id.scope,
+            &key,
+            activation.id.generation.0,
+            snapshot.id.0,
+            activation.trust.iter().map(|(_, trust)| trust.0),
+        ) || receipt.artifact.module != activation.module
             || !modules.insert(&activation.module)
             || !ids.insert(activation.id)
             || !closure

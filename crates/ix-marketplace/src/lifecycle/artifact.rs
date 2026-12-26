@@ -339,16 +339,7 @@ impl Stage {
 }
 
 pub(super) fn validate_member(name: &str) -> Result<()> {
-    if name.len() > 1024
-        || name.split('/').count() > 64
-        || !name.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && !part.ends_with('.')
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        })
-    {
+    if !super::invariants::valid_member(name.as_bytes()) {
         return Err(unsafe_artifact());
     }
     Ok(())
