@@ -441,7 +441,13 @@ impl World {
 }
 
 #[test]
-#[trace("FR-125-AC-2", "FR-129-AC-2", "FR-129-AC-3", "FR-065-AC-5")]
+#[trace(
+    "FR-125-AC-2",
+    "FR-129-AC-2",
+    "FR-129-AC-3",
+    "FR-065-AC-5",
+    "FR-160-AC-4"
+)]
 fn routes_report_the_confirmed_result() -> TestResult {
     let world = World::new()?;
     world.cluster.install("apps", "docs", Release::service());

@@ -856,11 +856,20 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
     ///
     /// Application releases, their ingress and the exposure records stay as they are.
     ///
+    /// Remove the connector through the caller's guarded, revision-bound path.
+    ///
+    /// The callback receives only the exact release observed by the tunnel controller. It must
+    /// verify that release under the deployment guard before uninstalling it. Credential cleanup
+    /// and the final absence check remain inside this method after the callback returns.
+    ///
     /// # Errors
     /// Fails for an unavailable observation, a foreign release, a failed marker write or an
     /// unconfirmed removal. A credential that has to stay is reported in the result.
-    #[implements("FR-124-AC-1", "FR-124-AC-2", "FR-124-AC-3")]
-    pub fn down(&self) -> Result<ConnectorRemoval, Error> {
+    #[implements("FR-124-AC-1", "FR-124-AC-2", "FR-124-AC-3", "FR-160-AC-4")]
+    pub fn down_with(
+        &self,
+        mut remove_release: impl FnMut(&InstalledRelease) -> Result<(), Error>,
+    ) -> Result<ConnectorRemoval, Error> {
         let provider = &self.provider;
         let present = || -> Result<Option<InstalledRelease>, Error> {
             Ok(provider.releases()?.into_iter().find(is_connector))
@@ -876,15 +885,7 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
                 self.store
                     .set_cleanup(self.identity, Some(secret.identity))?;
             }
-            provider.write_helm(args([
-                "uninstall",
-                RELEASE,
-                "--namespace",
-                NAMESPACE,
-                "--cascade",
-                "foreground",
-                "--wait",
-            ]))?;
+            remove_release(&release)?;
             if present()?.is_some() {
                 return Err(Error::new(
                     ErrorCode::Unresolved,

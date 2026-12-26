@@ -5,13 +5,18 @@
 
 use std::ffi::OsString;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::{Record, Severity};
 use ix_cluster::{Cluster, ClusterIdentity, Context, Executor, SystemExecutor, Target, TunnelHook};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, Namespace as Schema, Origin};
-use ix_deploy::ReleaseName;
+use ix_deploy::{
+    CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployProgress, LiveOptions,
+    LiveParts, LiveSession, ReleaseKey, ReleaseName,
+};
 use ix_discovery::Namespace;
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
 use ix_trace_rs::implements;
@@ -350,7 +355,7 @@ fn missing(message: &'static str) -> HostError {
     "FR-128-AC-1",
     "FR-129-AC-2"
 )]
-fn perform<E: Executor>(
+fn perform<E: Executor + Sync>(
     request: &Request,
     credentials: Option<&Credentials>,
     args: &ArgMatches,
@@ -363,7 +368,7 @@ fn perform<E: Executor>(
     let settings = Settings::capture(&config, &snapshot)?;
     let state = StateStore::new(config.roots().user());
     let _lease = match request {
-        Request::Status => None,
+        Request::Status | Request::Down => None,
         _ => Some(bound.lease()?),
     };
     let target = bound.deployment_context()?;
@@ -382,7 +387,29 @@ fn perform<E: Executor>(
             render_start(output, cluster, &tunnel.up(credentials)?)
         }
         Request::Down => {
-            let removal = tunnel.down()?;
+            let guard = bound.guard_deployment(&target)?;
+            let api = guard.context().api()?;
+            let mut credentials = NoDeploymentCredentials;
+            let mut progress = QuietDeploymentProgress;
+            let mut session = LiveSession::new(
+                LiveParts {
+                    executor,
+                    cluster: bound,
+                    guard: &guard,
+                    api: &api,
+                    credentials: &mut credentials,
+                    progress: &mut progress,
+                    receipts: None,
+                    certificate_hosts: None,
+                    certificate_timeout: Duration::ZERO,
+                },
+                LiveOptions {
+                    watchers: NonZeroUsize::MIN,
+                    rollout: Duration::ZERO,
+                },
+            );
+            let removal =
+                tunnel.down_with(|release| guarded_connector_removal(&mut session, release))?;
             let summary = if removal.removed {
                 "Removed platform/cloudflared. Exposures stay recorded."
             } else {
@@ -444,6 +471,67 @@ fn perform<E: Executor>(
             )
         }
     }
+}
+
+struct NoDeploymentCredentials;
+
+impl CredentialSource for NoDeploymentCredentials {
+    fn environment(&mut self, _: &str) -> Result<Option<SecretValue>, DeployError> {
+        Ok(None)
+    }
+
+    fn prompt(&mut self, _: &str) -> Result<Option<SecretValue>, DeployError> {
+        Ok(None)
+    }
+
+    fn registry_token(&mut self) -> Result<Option<SecretValue>, DeployError> {
+        Ok(None)
+    }
+}
+
+struct QuietDeploymentProgress;
+
+impl DeployProgress for QuietDeploymentProgress {
+    fn event(&mut self, _: DeployEvent) {}
+}
+
+fn guarded_connector_removal<E: Executor + Sync>(
+    session: &mut LiveSession<'_, '_, E>,
+    release: &ix_tunnel::InstalledRelease,
+) -> Result<(), Error> {
+    let version = release
+        .chart
+        .strip_prefix("cloudflared-")
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unadmitted,
+                "The connector chart is not admitted.",
+            )
+        })?;
+    let name = ReleaseName::try_new("cloudflared").map_err(deployment_error)?;
+    let namespace = Namespace::try_new("platform")
+        .map_err(|_| Error::new(ErrorCode::Invalid, "The connector namespace is invalid."))?;
+    let key = ReleaseKey::new(name, namespace);
+    let expected = session
+        .observe_tunnel_revision(&key, release.revision, "cloudflared", version)
+        .map_err(deployment_error)?;
+    session
+        .remove_tunnel_release(&key, &expected)
+        .map(|_| ())
+        .map_err(deployment_error)
+}
+
+fn deployment_error(error: DeployError) -> Error {
+    let code = match error.code() {
+        DeployErrorCode::Invalid => ErrorCode::Invalid,
+        DeployErrorCode::Conflict => ErrorCode::Conflict,
+        DeployErrorCode::Unavailable => ErrorCode::Unadmitted,
+        DeployErrorCode::Indeterminate => ErrorCode::Unresolved,
+        DeployErrorCode::Interrupted => ErrorCode::Interrupted,
+        DeployErrorCode::Provider => ErrorCode::Provider,
+    };
+    Error::new(code, error.to_string())
 }
 
 fn release_label(namespace: &Namespace, name: &str) -> String {

@@ -414,6 +414,48 @@ fn down_removes_only_the_connector_and_its_credential() -> TestResult {
 }
 
 #[test]
+#[trace("FR-160-AC-4")]
+fn guarded_down_holds_cleanup_until_the_typed_release_remover_returns() -> TestResult {
+    let world = World::new()?;
+    world.up()??;
+    let mut observed = None;
+    let result = world.run(|tunnel, _| {
+        tunnel.down_with(|release| {
+            observed = Some((
+                release.name.as_str().to_owned(),
+                release.namespace.as_str().to_owned(),
+                release.revision,
+                release.chart.clone(),
+            ));
+            Err(ix_tunnel::Error::new(
+                ErrorCode::Provider,
+                "synthetic guarded refusal",
+            ))
+        })
+    })?;
+    assert_eq!(code(&result), Some(ErrorCode::Provider));
+    assert_eq!(
+        observed,
+        Some((
+            "cloudflared".to_owned(),
+            "platform".to_owned(),
+            1,
+            "cloudflared-0.12.0".to_owned(),
+        ))
+    );
+    assert!(world.cluster.release("platform", "cloudflared").is_some());
+    assert!(world.cluster.secrets.borrow().contains_key(SECRET));
+    assert!(
+        world
+            .state()?
+            .get("cleanups")
+            .and_then(Value::as_array)
+            .is_some_and(|cleanups| !cleanups.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
 #[trace("FR-124-AC-3")]
 fn a_fresh_down_resumes_after_an_interrupted_uninstall() -> TestResult {
     let world = World::new()?;
