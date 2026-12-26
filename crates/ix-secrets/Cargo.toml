@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 ix-cli-kit = { workspace = true, features = ["secrets"] }
+ix-lifecycle = { path = "../ix-lifecycle" }
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 sha2 = "0.10.9"
 hex = "0.4.3"

@@ -22,6 +22,7 @@ ix-deploy = { path = "../ix-deploy" }
 ix-discovery = { path = "../ix-discovery" }
 ix-cluster = { path = "../ix-cluster" }
 ix-elements = { path = "../ix-elements" }
+ix-lifecycle = { path = "../ix-lifecycle" }
 ix-marketplace = { path = "../ix-marketplace" }
 ix-programs = { path = "../ix-programs" }
 ix-module.workspace = true
