@@ -363,10 +363,13 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
         })
     };
     foreign_withdrawal(&site, catalog.clone(), decision("blocked", 1));
-    assert!(refresh(json!([decision("advisory", 1)])).is_empty());
+    assert_eq!(
+        refresh(json!([decision("advisory", 1)])),
+        Vec::<Value>::new()
+    );
     let advisory = site.run(&["probe", "exit", "7"]);
     assert_eq!(advisory.status.code(), Some(7), "{advisory:?}");
-    assert!(advisory.stdout.is_empty());
+    assert_eq!(advisory.stdout, []);
     let notice = text(&advisory.stderr);
     assert!(
         notice.contains("Incorrect totals") && notice.contains("1.1.0"),
@@ -379,14 +382,16 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
         "module":"agent-ix/probe", "version":"1.1.0", "digests":[format!("sha256:{}", "a".repeat(64))],
         "status":"blocked", "revision":1, "reason":"Incorrect totals"
     });
-    assert!(refresh(json!([decision("blocked", 2), unsafe_fix])).is_empty());
-    assert!(refresh(json!([])).is_empty());
+    assert_eq!(
+        refresh(json!([decision("blocked", 2), unsafe_fix])),
+        Vec::<Value>::new()
+    );
+    assert_eq!(refresh(json!([])), Vec::<Value>::new());
     let cached = site.run(&["search", "probe", "--offline", "--json"]);
     success(&cached);
-    assert!(
-        serde_json::from_slice::<Vec<Value>>(&cached.stdout)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cached.stdout).unwrap(),
+        json!([])
     );
     let blocked = run();
     assert_eq!(
@@ -395,7 +400,7 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
         "{blocked:?}"
     );
     assert!(!marker.exists(), "the blocked program ran");
-    assert!(blocked.stdout.is_empty());
+    assert_eq!(blocked.stdout, []);
     let denial = text(&blocked.stderr)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -418,9 +423,12 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
         site.command(&["uninstall", &receipt.to_string()]),
         "y",
     ));
-    assert!(site.receipts().is_empty());
+    assert_eq!(site.receipts(), []);
     success(&answer(site.command(&["install", "agent-ix/probe"]), "y"));
-    assert!(refresh(json!([decision("blocked", 4)])).is_empty());
+    assert_eq!(
+        refresh(json!([decision("blocked", 4)])),
+        Vec::<Value>::new()
+    );
     success(&site.run(&["marketplace", "remove", "fixture"]));
     fs::remove_file(&marker).unwrap();
     fs::remove_file(index).unwrap();
