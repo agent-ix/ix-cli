@@ -24,7 +24,10 @@ use crate::index::index_too_large;
 use crate::storage::read_bounded;
 use crate::{CatalogError, CatalogErrorCode, GitRevision, HttpsEndpoint};
 
-const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
+/// Staging space of one commit: the largest package and 64 MiB for the other files.
+///
+/// Every read acquires the whole commit, so an index read needs the space of the packages too.
+const STAGING_PACK_BYTES: u64 = super::MAX_PACKAGE_BYTES + 64 * 1024 * 1024;
 
 pub(super) fn fetch(
     repository: &HttpsEndpoint,
@@ -326,6 +329,8 @@ fn git_unavailable() -> CatalogError {
     )
 }
 
+/// Bounds the pack that a fetch stages.
+#[implements("FR-072-AC-3")]
 fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
     let mut bytes = 0_u64;
     for entry in fs::read_dir(directory.join("objects/pack")).map_err(|error| git_io(&error))? {
@@ -335,7 +340,7 @@ fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(git_io(&error)),
         }
-        if bytes > MAX_PACK_BYTES {
+        if bytes > STAGING_PACK_BYTES {
             return Err(CatalogError::new(
                 CatalogErrorCode::FetchFailed,
                 "Git catalog pack exceeds its staging limit",
@@ -433,6 +438,56 @@ mod tests {
             .unwrap();
         assert_ne!(selected, other);
         assert_eq!(git.head(repository).unwrap(), selected);
+    }
+
+    #[trace("FR-072-AC-3")]
+    #[test]
+    fn a_pack_over_the_staging_limit_is_refused() -> std::io::Result<()> {
+        let staging = tempfile::tempdir()?;
+        let packs = staging.path().join("objects/pack");
+        fs::create_dir_all(&packs)?;
+        let pack = fs::File::create(packs.join("tmp_pack"))?;
+        let allowed = 192 * 1024 * 1024;
+        pack.set_len(allowed)?;
+        assert!(super::check_pack_size(staging.path()).is_ok());
+        pack.set_len(allowed + 1)?;
+        assert_eq!(
+            super::check_pack_size(staging.path()).map_err(|error| error.code()),
+            Err(CatalogErrorCode::FetchFailed)
+        );
+        Ok(())
+    }
+
+    #[trace("FR-072-AC-3")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_index_is_read_beside_a_package_of_the_largest_size() {
+        const PACKAGE: &str = "packages/tool-1.0.0.tar";
+        let package_bytes = crate::fetch::MAX_PACKAGE_BYTES;
+        let publisher = tempfile::tempdir().unwrap();
+        let publisher_git = Git::new(publisher.path(), Instant::now() + FETCH_TIMEOUT).unwrap();
+        publisher_git
+            .output(&["init", "--template=", "."], 4096)
+            .unwrap();
+        // Without compression the pack is as large as an incompressible package makes it.
+        publisher_git
+            .output(&["config", "core.compression", "0"], 128)
+            .unwrap();
+        publish_fixture_revision(&publisher_git, "index", INDEX_FILENAME, b"index");
+        let package = vec![0; usize::try_from(package_bytes).unwrap()];
+        let revision = publish_fixture_revision(&publisher_git, "package", PACKAGE, &package);
+
+        let staging = tempfile::tempdir().unwrap();
+        let repository = Repository::LocalFixture(publisher.path().to_str().unwrap());
+        let index = Git::new(staging.path(), Instant::now() + FETCH_TIMEOUT)
+            .unwrap()
+            .acquire(repository, &revision, INDEX_FILENAME, MAX_INDEX_BYTES);
+        assert_eq!(index.unwrap(), b"index");
+        let staged: u64 = fs::read_dir(staging.path().join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(staged > package_bytes, "{staged}");
     }
 
     #[cfg(unix)]

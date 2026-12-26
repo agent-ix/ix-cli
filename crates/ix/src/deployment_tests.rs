@@ -1329,7 +1329,7 @@ fn an_incomplete_or_failed_operation_never_looks_complete() -> Test {
 }
 
 #[test]
-#[trace("FR-163-AC-4")]
+#[trace("FR-163-AC-4", "FR-209-AC-6")]
 fn a_read_operation_returns_only_its_listed_fields() -> Test {
     let mut fixture = Fixture::new()?;
     cataloged(&mut fixture, &["service/alpha@1.0.0#apps"])?;
@@ -1370,6 +1370,32 @@ fn a_read_operation_returns_only_its_listed_fields() -> Test {
             ],
         }))
     );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-209-AC-6")]
+fn the_status_operation_needs_a_proved_cluster_state() -> Result<(), Box<dyn Error>> {
+    let fixture = Arc::new(Fixture::new()?);
+    let healthy = ("get pods -A -o json", json!({"items": []}).to_string());
+    locked(&fixture.host.replies).push(healthy);
+    assert_eq!(
+        fixture.operate("ix.local.status", &json!({}), None)?,
+        Ok(json!({
+            "nodes": [{"name": "example-control-plane", "control_plane": true, "ready": true}],
+            "unhealthy_pods": [],
+        }))
+    );
+    for reply in [
+        ("get clusters", "neighbor\n".to_owned()),
+        ("get pods -A -o json", "{}".to_owned()),
+    ] {
+        *locked(&fixture.host.replies) = vec![reply];
+        assert_eq!(
+            fixture.operate("ix.local.status", &json!({}), None)?,
+            Err(BrokerFailure::OperationFailed)
+        );
+    }
     Ok(())
 }
 

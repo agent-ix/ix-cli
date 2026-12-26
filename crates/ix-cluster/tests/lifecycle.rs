@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{
     ApiConnection, ApiReadiness, BootstrapCapabilities, BootstrapConfig, BootstrapRequest,
-    BootstrapServices, CatalogEntry, Cluster, ClusterIdentity, CommandRequest, CommandResult,
-    Context, CredentialBroker, DeploymentGuard, DownReport, Environment, Error, ErrorCode,
-    Executor, ManifestSource, MemberOutcome, Mount, Phase, PhaseResult, Power, Program,
-    PromptReply, Question, RefreshMode, Target, TunnelHook,
+    BootstrapServices, CatalogEntry, Cluster, ClusterIdentity, ClusterReason, ClusterState,
+    CommandRequest, CommandResult, Context, CredentialBroker, DeploymentGuard, DownReport,
+    Environment, Error, ErrorCode, Executor, ManifestSource, MemberOutcome, Mount, Observed, Phase,
+    PhaseResult, PodPhase, Power, Program, PromptReply, Question, RefreshMode, Target, TunnelHook,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ use tempfile::TempDir;
 mod bootstrap;
 #[path = "lifecycle/power_and_teardown.rs"]
 mod power_and_teardown;
+#[path = "lifecycle/status.rs"]
+mod status;
 
 const TARGET: &str = "example";
 const CONTROL: &str = "example-control-plane";
@@ -40,6 +42,8 @@ struct Fixture {
     state: RefCell<State>,
     started: Instant,
     paused: Cell<Duration>,
+    /// Shared lock of a status check, which ends at the next pause.
+    checking: Cell<Option<File>>,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +131,8 @@ struct State {
     admission_fault: Option<AdmissionFault>,
     fail_export: bool,
     fail_pods: bool,
+    /// Kubernetes lists by resource. Null refuses the read.
+    lists: BTreeMap<&'static str, Value>,
     cancel_after_leaf: bool,
     leaf_fault: Option<(&'static str, LeafFault)>,
     leaves: BTreeMap<String, BTreeSet<String>>,
@@ -169,6 +175,7 @@ impl Fixture {
                 admission_fault: None,
                 fail_export: false,
                 fail_pods: false,
+                lists: BTreeMap::new(),
                 cancel_after_leaf: false,
                 leaf_fault: None,
                 leaves: BTreeMap::new(),
@@ -179,6 +186,7 @@ impl Fixture {
             }),
             started: Instant::now(),
             paused: Cell::new(Duration::ZERO),
+            checking: Cell::new(None),
         }
     }
 
@@ -268,6 +276,7 @@ impl Executor for Fixture {
     }
 
     fn pause(&self, duration: Duration) {
+        drop(self.checking.take());
         self.paused.set(self.paused.get() + duration);
     }
 
@@ -536,6 +545,15 @@ impl Executor for Fixture {
     reason = "the fixture enumerates the exact Kubernetes argv surface"
 )]
 fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult, Error> {
+    if let ["get", resource, .., "-o", "json"] = args
+        && let Some(list) = state.lists.get(*resource)
+    {
+        return if list.is_null() {
+            Ok(failed())
+        } else {
+            json_result(list)
+        };
+    }
     match args {
         ["get", "--raw=/apis/admissionregistration.k8s.io"] => json_result(&json!({
             "name":"admissionregistration.k8s.io","versions":[{"version":"v1"}]
@@ -611,7 +629,8 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
                 return Ok(failed());
             }
             json_result(&json!({"items":[
-                {"metadata":{"name":"running","namespace":"apps"},"status":{"phase":"Running"}},
+                {"metadata":{"name":"running","namespace":"apps"},"status":{"phase":"Running",
+                "conditions":[{"type":"Ready","status":"True"}]}},
                 {"metadata":{"name":"done","namespace":"apps"},"status":{"phase":"Succeeded"}},
                 {"metadata":{"name":"waiting","namespace":"apps"},"status":{"phase":"Pending",
                 "containerStatuses":[{"restartCount":2},{"restartCount":3}]}}
@@ -747,23 +766,29 @@ fn status_uses_the_verified_target_and_preserves_scoped_authority()
     let tmp = TempDir::new()?;
     let fixture = Fixture::new();
     let cluster = fixture.cluster(tmp.path())?;
-    let health = cluster.health()?;
-    assert_eq!(health.nodes.len(), 1);
+    let status = cluster.status()?;
+    assert_eq!(status.state, ClusterState::Degraded);
+    let Observed::Read { value: nodes } = &status.nodes else {
+        return Err("the nodes were not read".into());
+    };
     assert_eq!(
-        health.nodes.first().map(|node| node.name.as_str()),
-        Some(CONTROL)
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        [CONTROL]
     );
-    assert_eq!(health.unhealthy_pods.len(), 1);
+    let Observed::Read { value: pods } = &status.unhealthy_pods else {
+        return Err("the pods were not read".into());
+    };
     assert_eq!(
-        health.unhealthy_pods.first().map(|pod| (
-            pod.name.as_str(),
-            pod.phase.as_str(),
-            pod.restarts
-        )),
-        Some(("waiting", "Pending", 5))
+        pods.iter()
+            .map(|pod| (pod.name.as_str(), pod.phase, pod.restarts))
+            .collect::<Vec<_>>(),
+        [("waiting", PodPhase::Pending, 5)]
     );
     fixture.state.borrow_mut().use_scoped = true;
-    cluster.health()?;
+    cluster.status()?;
     assert_eq!(
         fixture.state.borrow().users,
         [
@@ -773,16 +798,15 @@ fn status_uses_the_verified_target_and_preserves_scoped_authority()
             "fixture-scoped"
         ]
     );
+    let unread = |code| ClusterReason::ApiUnreadable { code };
     fixture.state.borrow_mut().fail_pods = true;
-    assert_eq!(
-        cluster.health().err().map(|error| error.code()),
-        Some(ErrorCode::Provider)
-    );
+    let status = cluster.status()?;
+    assert_eq!(status.state, ClusterState::Unknown);
+    assert!(status.reasons.contains(&unread(ErrorCode::Provider)));
     fixture.state.borrow_mut().forged = true;
-    assert_eq!(
-        cluster.health().err().map(|error| error.code()),
-        Some(ErrorCode::Target)
-    );
+    let status = cluster.status()?;
+    assert_eq!(status.state, ClusterState::Unknown);
+    assert!(status.reasons.contains(&unread(ErrorCode::Target)));
     assert_eq!(fixture.writes(), [] as [String; 0]);
     Ok(())
 }
@@ -1540,6 +1564,7 @@ fn bootstrap_config(root: &Path) -> Result<BootstrapConfig, Error> {
     Ok(BootstrapConfig {
         mounts: vec![Mount::try_new(root.join("mounted"), true)?],
         hosts: vec!["dev.ix".into()],
+        ports: ix_cluster::HostPorts::default(),
         cert_manager: ManifestSource::cert_manager("v1.14.5")?,
         ingress: ManifestSource::ingress_nginx("v1.15.1")?,
         cert_manager_timeout: TIMEOUT,

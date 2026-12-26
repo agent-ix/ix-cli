@@ -12,12 +12,16 @@ use ix_trace_rs::implements;
 use super::broker::OperationGrant;
 use super::error::ExecutionError;
 use super::supervise::Supervised;
+use crate::ModuleOrigin;
 
 /// Current authority for one registered command root.
 ///
 /// An implementation is bound to the exact receipt, activation and contribution
 /// that were registered. It revalidates that binding on every call.
 pub trait RouteAuthority {
+    /// Who vouches for the registered module.
+    fn origin(&self) -> ModuleOrigin;
+
     /// Start `route` while holding the short authorization lease.
     ///
     /// Confirm the binding, artifact trust and the route's `requires_config` and

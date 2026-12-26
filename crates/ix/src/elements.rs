@@ -30,7 +30,7 @@ use ix_ui::{Completion, FrameStatus, ListingRow};
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::secrets::catalog::{CatalogCredentials, registry};
+use crate::secrets::catalog::{CatalogCredentials, configured_sources};
 use crate::{installed, lifecycle, marketplace, routes};
 
 const DEFAULT_ORGANIZATION: &str = "agent-ix";
@@ -207,6 +207,9 @@ impl<'a> Elements<'a> {
                 .diagnostic(record(error, &error.to_string()))
                 .map_err(HostError::OutputWrite)?;
         }
+        if let Ok(report) = &catalog {
+            marketplace::note_skipped(output, report.skipped())?;
+        }
         for error in &unavailable {
             output
                 .terminal
@@ -227,7 +230,7 @@ impl<'a> Elements<'a> {
         mode: SearchMode,
         now: Duration,
     ) -> Result<ContributionSearchReport, CatalogError> {
-        let sources = registry(self.roots.user()).list()?;
+        let sources = configured_sources(self.roots.user())?;
         let cache = CatalogCache::new(self.roots.cache().join("marketplace"));
         let credentials = CatalogCredentials::new(&self.roots);
         let fetcher = (self.fetcher)().with_credentials(&credentials);

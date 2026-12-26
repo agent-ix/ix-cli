@@ -52,6 +52,10 @@ The plan also marks each artifact that approval would newly trust under
 is read from a file in the lock contract of the selected scope. A module
 request is resolved from configured catalogs.
 
+The help of `ix modules` shall name `quoin module`, which manages the
+specification modules that Quoin and Quire read, because both commands are about
+modules and neither manages the other's.
+
 The commands shall report the committed phase using the host's result and
 diagnostic contract. Durable receipt publication followed by a failed
 activation identifies the installed receipts and the activation failure.
@@ -65,6 +69,7 @@ activation identifies the installed receipts and the activation failure.
 | FR-115-AC-3 | Install from a matching approved lock, then request an inactive installation of a different version. The first reports the committed activation. The second reports the retained receipt and leaves the first activation selected. A failed activation after receipt commit reports that receipt as installed. | Test |
 | FR-115-AC-4 | Undo or remove by exact receipt IDs selected from the same scope. An unknown or wrong-scope rollback receipt returns `receipt_missing`. An already removed receipt reports absence and writes no generation. | Test |
 | FR-115-AC-5 | Request noninteractive removal of an active receipt, an inactive receipt and an already removed receipt. The presented plan names the scope and generation, the module and version of both retained receipts, the activation that ends and the absent receipt. The request returns `approval_required` and changes no state. | Test |
+| FR-115-AC-6 | `ix modules --help` names `quoin module`. | Test |
 
 ## Dependencies
 

@@ -11,8 +11,12 @@ use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::index::encode;
+use crate::official::LINK_SOURCE_ID;
 use crate::storage::{create_private_dir, open_regular, publish_bytes, read_bounded, write_failed};
-use crate::{CatalogError, CatalogErrorCode, CatalogSource, CatalogSourceId, SourceLocation};
+use crate::{
+    CatalogError, CatalogErrorCode, CatalogSource, CatalogSourceId, OFFICIAL_SOURCE_ID,
+    SourceLocation,
+};
 
 const REGISTRY_FILENAME: &str = "sources.json";
 const REGISTRY_VERSION: u8 = 1;
@@ -44,11 +48,12 @@ impl CatalogSources {
     /// Returns a typed registry, write or duplicate-source error.
     #[implements("FR-072-AC-4")]
     pub fn add(&self, source: CatalogSource) -> Result<(), CatalogError> {
-        if matches!(source.location(), SourceLocation::Official { .. }) {
+        if reserved(&source) {
             return Err(CatalogError::new(
                 CatalogErrorCode::SourceInvalid,
-                "official catalog registrations require distribution provenance",
-            ));
+                "the source ID or kind is reserved for the distribution",
+            )
+            .with_context("source", source.id().as_str()));
         }
         create_private_dir(&self.0)?;
         let _lock = self.lock()?;
@@ -113,10 +118,7 @@ impl CatalogSources {
             .sources
             .sort_unstable_by(|left, right| left.id().cmp(right.id()));
         if registry.version != REGISTRY_VERSION
-            || registry
-                .sources
-                .iter()
-                .any(|source| matches!(source.location(), SourceLocation::Official { .. }))
+            || registry.sources.iter().any(reserved)
             || registry
                 .sources
                 .windows(2)
@@ -131,6 +133,13 @@ impl CatalogSources {
         let bytes = encode(registry, MAX_REGISTRY_BYTES)?;
         publish_bytes(&self.0, &self.0.join(REGISTRY_FILENAME), &bytes)
     }
+}
+
+/// Whether only the distribution may supply this source.
+#[implements("FR-186-AC-1", "FR-201-AC-2")]
+fn reserved(source: &CatalogSource) -> bool {
+    matches!(source.location(), SourceLocation::Official { .. })
+        || [OFFICIAL_SOURCE_ID, LINK_SOURCE_ID].contains(&source.id().as_str())
 }
 
 #[derive(Deserialize, Serialize)]

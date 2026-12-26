@@ -3,10 +3,11 @@
 
 //! Rollout details and restart evidence from controller and pod snapshots.
 
+use ix_cluster::workload::current_pods;
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
-use crate::rollout::{current_pods, restart_evidence, restart_value, rollout};
+use crate::rollout::{restart_evidence, restart_value, rollout};
 use crate::{RestartEvidence, RolloutDetail};
 
 fn controller(status: &Value) -> Value {

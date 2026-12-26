@@ -4,18 +4,30 @@
 //! IT-003 on real Docker and kind: source deployment, halt, power and teardown.
 //!
 //! The run creates two clusters with unique names and deletes them when it ends.
-//! It never reads the operator's kubeconfig or configuration.
+//! It never reads the operator's kubeconfig or configuration. Another run lets the
+//! throwaway command create and delete its own clusters.
 
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+#[path = "support/package.rs"]
+mod package;
+#[path = "support/stack.rs"]
+#[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
+mod stack;
+
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ix_cluster::{ClusterState, LocalReport, NotReadReason, Observed, ReleaseState};
+use ix_discovery::{
+    Chart, ChartCache, ChartSource, DiscoveryError, DiscoveryMode, GhcrOrganization,
+};
+use ix_marketplace::CatalogSources;
 use ix_trace_rs::trace;
 use tempfile::TempDir;
 
@@ -181,6 +193,16 @@ impl Lab {
         Ok(String::from_utf8(output.stdout)?)
     }
 
+    /// The machine form of the local status, which every read must have proved.
+    fn report(&self) -> Test<LocalReport> {
+        let report: LocalReport = serde_json::from_str(&self.ix(&["local", "status", "--json"])?)?;
+        if report.complete() {
+            Ok(report)
+        } else {
+            Err(format!("incomplete report: {report:?}").into())
+        }
+    }
+
     /// Observe one cluster without the program under test.
     fn kubectl(&self, cluster: &str, args: &[&str]) -> Test<String> {
         run(Command::new("kubectl")
@@ -328,7 +350,10 @@ impl Drop for Lab {
     "FR-068-AC-1",
     "FR-065-AC-2",
     "FR-069-AC-2",
-    "FR-069-AC-3"
+    "FR-069-AC-3",
+    "FR-190-AC-2",
+    "FR-209-AC-2",
+    "FR-210-AC-6"
 )]
 fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     let lab = Lab::create()?;
@@ -361,7 +386,41 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         "{status}"
     );
 
-    for action in ["stop", "stop", "start", "start"] {
+    let report = lab.report()?;
+    assert_eq!(report.cluster.state, ClusterState::Ready, "{report:?}");
+    let Observed::Read { value: apps } = &report.apps else {
+        return Err(format!("the apps were not read: {report:?}").into());
+    };
+    for (namespace, name, claims) in [("data", "store", 1), ("apps", "api", 0)] {
+        let app = apps
+            .iter()
+            .find(|app| app.namespace == namespace && app.name == name)
+            .ok_or("a deployed app is missing from the report")?;
+        assert_eq!(app.state, ReleaseState::Ready {}, "{app:?}");
+        assert!(
+            matches!(&app.volumes, Observed::Read { value } if value.len() == claims),
+            "{app:?}"
+        );
+        assert!(
+            app.images
+                .iter()
+                .all(|image| matches!(image.digest, Observed::Read { .. })),
+            "{app:?}"
+        );
+    }
+
+    for action in ["stop", "stop"] {
+        lab.ix(&["local", "cluster", action])?;
+    }
+    let halted = lab.report()?;
+    assert_eq!(halted.cluster.state, ClusterState::Halted);
+    assert_eq!(
+        halted.apps,
+        Observed::NotRead {
+            reason: NotReadReason::ClusterHalted
+        }
+    );
+    for action in ["start", "start"] {
         lab.ix(&["local", "cluster", action])?;
     }
     assert_eq!(Lab::node_id(&lab.target)?, node);
@@ -404,6 +463,7 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
 
     lab.ix(&["local", "cluster", "down", "--yes"])?;
     lab.ix(&["local", "cluster", "down", "--yes"])?;
+    assert_eq!(lab.report()?.cluster.state, ClusterState::Absent);
     let clusters = run(Command::new("kind").args(["get", "clusters"]))?;
     assert!(
         !clusters.lines().any(|name| name == lab.target),
@@ -417,5 +477,170 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         lab.kubectl(&lab.sentinel, &["get", "namespaces", "-o", "name"])?,
         sentinel_before
     );
+    Ok(())
+}
+
+/// A registry without charts, so that init has no default release.
+struct NoCharts;
+
+impl ChartSource for NoCharts {
+    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The isolated state of an operator who runs throwaway clusters.
+struct Operator(TempDir);
+
+impl Operator {
+    /// Install a synthetic stack whose charts have no workload.
+    fn create() -> Test<Self> {
+        let operator = Self(TempDir::new()?);
+        for directory in ["home", "state/config.d", "work"] {
+            fs::create_dir_all(operator.path(directory))?;
+        }
+        fs::write(
+            operator.path("state/config.d/local.yaml"),
+            "cluster:\n  defaultTags: []\n",
+        )?;
+        ChartCache::new(operator.path("state/cache/deployments/metadata")).load(
+            &NoCharts,
+            &GhcrOrganization::try_new("agent-ix")?,
+            DiscoveryMode::CacheFirst,
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        )?;
+        CatalogSources::new(operator.path("state/marketplace"))
+            .add(package::source(operator.0.path())?)?;
+        stack::publish_services(operator.0.path(), "1.0.0")?;
+        stack::publish_stack(operator.0.path(), "1.0.0", stack::API_DEFAULTS)?;
+        run(operator
+            .ix(&["install", stack::STACK])
+            .env("IX_APPROVED_RELEASE", format!("{}@1.0.0", stack::STACK)))?;
+        Ok(operator)
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.path().join(relative)
+    }
+
+    fn ix(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+        command
+            .arg("--config-root")
+            .arg(self.path("state"))
+            .arg("--no-project-config")
+            .args(args)
+            .current_dir(self.path("work"))
+            .stdin(Stdio::null())
+            .env("HOME", self.path("home"))
+            .env("IX_OFFICIAL_CATALOG", "off")
+            // The value has the form of a token and opens nothing.
+            .env("IX_GHCR_TOKEN", "synthetic")
+            // An everyday cluster keeps its data here.
+            .env("IX_VAULT_KEYS_DIR", self.path("everyday"))
+            .env("NO_COLOR", "1")
+            .env_remove("KUBECONFIG")
+            .env_remove("IX_KIND_CLUSTER_NAME")
+            .env_remove("IX_CONFIG_ROOT");
+        command
+    }
+
+    /// `ix local ephemeral run` of one shell script.
+    fn ephemeral(&self, script: &str) -> Command {
+        self.ix(&[
+            "local",
+            "ephemeral",
+            "run",
+            "--skip-auth",
+            "--profile",
+            &format!("{}:development", stack::STACK),
+            "--logs-dir",
+            "logs",
+            "--",
+            "/bin/sh",
+            "-euc",
+            script,
+        ])
+    }
+
+    /// Nothing of the named cluster is left.
+    fn assert_gone(&self, name: &str) -> Test {
+        assert!(name.starts_with("ix-e2e-"), "{name}");
+        let clusters = run(Command::new("kind").args(["get", "clusters"]))?;
+        assert!(!clusters.lines().any(|line| line == name), "{clusters}");
+        for place in [".ix/clusters", ".cache/ix/ephemeral"] {
+            let path = self.path("home").join(place).join(name);
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert!(!self.path("everyday").exists());
+        Ok(())
+    }
+}
+
+impl Drop for Operator {
+    fn drop(&mut self) {
+        // Only a failed test leaves a record behind.
+        let cleaned = self.ix(&["local", "ephemeral", "cleanup"]).status();
+        if !cleaned.is_ok_and(|status| status.success()) {
+            eprintln!("delete the throwaway test clusters by hand");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl and Helm; creates two throwaway clusters"]
+#[trace(
+    "FR-185-AC-1",
+    "FR-185-AC-2",
+    "FR-185-AC-7",
+    "FR-185-AC-8",
+    "FR-184-AC-4"
+)]
+fn a_throwaway_environment_deploys_runs_and_leaves_nothing() -> Test {
+    let operator = Operator::create()?;
+    // The node writes files that this user cannot delete.
+    let output = operator
+        .ephemeral(
+            r#"echo "$IX_KIND_CLUSTER_NAME" > name
+            helm list -A -q --kube-context "$IX_KUBE_CONTEXT" > releases
+            data="$HOME/.ix/clusters/$IX_KIND_CLUSTER_NAME/vault-keys"
+            docker exec "$IX_KIND_CLUSTER_NAME-control-plane" \
+                sh -c 'mkdir -m 700 "$1/closed" && echo x > "$1/closed/key"' sh "$data"
+            test -d "$data/closed"
+            ! ls "$data/closed" 2>/dev/null
+            curl -s -o /dev/null "$IX_CLUSTER_HTTP_URL""#,
+        )
+        .output()?;
+    assert!(output.status.success(), "{}", text(&output));
+    let name = fs::read_to_string(operator.path("work/name"))?;
+    operator.assert_gone(name.trim())?;
+    let releases = fs::read_to_string(operator.path("work/releases"))?;
+    let mut releases: Vec<_> = releases.lines().collect();
+    releases.sort_unstable();
+    assert_eq!(releases, ["api", "store"]);
+    let states = String::from_utf8(output.stderr)?;
+    assert!(
+        states.contains(&format!("ephemeral {}: deleted", name.trim())),
+        "{states}"
+    );
+
+    // An interrupt during the command ends it, saves diagnostics and deletes the cluster.
+    fs::remove_file(operator.path("work/name"))?;
+    let mut child = operator
+        .ephemeral(r#"echo "$IX_KIND_CLUSTER_NAME" > name.part; mv name.part name; sleep 3000"#)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(600);
+    while !operator.path("work/name").exists() {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("the run ended early: {status}").into());
+        }
+        assert!(Instant::now() < deadline, "the command did not start");
+        thread::sleep(Duration::from_millis(200));
+    }
+    run(Command::new("/bin/kill").args(["-INT", &child.id().to_string()]))?;
+    assert_eq!(child.wait()?.code(), Some(130));
+    let name = fs::read_to_string(operator.path("work/name"))?;
+    operator.assert_gone(name.trim())?;
+    assert!(fs::read_to_string(operator.path("work/logs/pods.txt"))?.contains("kube-system"));
     Ok(())
 }

@@ -19,14 +19,12 @@ use super::engine::LinkCandidate;
 use super::model::{
     Admission, AdmissionContext, Admitted, LifecycleCause, LifecycleCode, LifecycleError, Result,
 };
+use crate::official::LINK_SOURCE_ID;
 use crate::storage::{open_regular, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogSourceId, ContributionDeclaration, InstallScope, LockedArtifact,
     ResolutionLock, TargetPlatform, manifest_contributions,
 };
-
-/// Source recorded for linked content, which no catalog supplies.
-const LINK_SOURCE: &str = "local-link";
 
 /// Canonical admission for one running host.
 #[derive(Clone, Debug)]
@@ -137,7 +135,7 @@ impl CanonicalAdmission {
             }
         }
         let artifact = ArtifactIdentity {
-            source: CatalogSourceId::try_new(LINK_SOURCE).map_err(|_| unselected())?,
+            source: CatalogSourceId::try_new(LINK_SOURCE_ID).map_err(|_| unselected())?,
             module: manifest.id.clone(),
             version: manifest.version.clone(),
             platform: self.platform.clone(),

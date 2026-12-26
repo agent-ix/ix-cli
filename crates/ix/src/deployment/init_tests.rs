@@ -106,7 +106,8 @@ impl Machine {
         let args = self
             .fixture
             .parse(&[&["local", "init"], options].concat())?;
-        let mut settings = Settings::read(&args)?;
+        let (ports, _) = host_ports(&args, &|_| None)?;
+        let mut settings = Settings::read(&args, ports, DataOwner::Recorded)?;
         let hosts = vec!["dev.ix".to_owned(), "luna.ix".to_owned()];
         let home = self.fixture.root.path();
         settings.inputs.hosts.clone_from(&hosts);
@@ -638,6 +639,46 @@ fn the_operator_principal_cannot_seed_the_administrator() -> Test {
     );
     place(&stderr, "Administrator: seed failed")?;
     assert!(!machine.called("seed"));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-184-AC-1", "FR-184-AC-2")]
+fn a_port_flag_precedes_its_variable_and_an_empty_variable_is_unset() -> Test {
+    let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
+    let read = |options: &[&str], http: &'static str, https: &'static str| {
+        let args = machine
+            .fixture
+            .parse(&[&["local", "init"], options].concat())?;
+        let environment = move |name: &str| match name {
+            "IX_CLUSTER_HTTP_PORT" => Some(OsString::from(http)),
+            "IX_CLUSTER_HTTPS_PORT" => Some(OsString::from(https)),
+            _ => None,
+        };
+        let (ports, chosen) = host_ports(&args, &environment)?;
+        Ok::<_, Box<dyn StdError>>((ports.http(), ports.https(), chosen))
+    };
+    assert_eq!(read(&[], "", "")?, (80, 443, false));
+    assert_eq!(read(&[], "8080", "")?, (8080, 443, true));
+    assert_eq!(read(&[], "8080", "8443")?, (8080, 8443, true));
+    let flag = ["--http-port", "9080"];
+    assert_eq!(read(&flag, "8080", "8443")?, (9080, 8443, true));
+    assert_eq!(read(&flag, "", "")?, (9080, 443, true));
+    for refused in ["0", "http", "65536", "443"] {
+        assert!(read(&[], refused, "").is_err(), "{refused}");
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-184-AC-4")]
+fn chosen_ports_give_own_data_only_to_a_cluster_that_does_not_exist() -> Test {
+    let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
+    assert_eq!(data_owner(&machine, false)?, DataOwner::Recorded);
+    assert_eq!(data_owner(&machine, true)?, DataOwner::Created);
+    let (exit, stdout, stderr) = machine.init(&[])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    assert_eq!(data_owner(&machine, true)?, DataOwner::Recorded);
     Ok(())
 }
 

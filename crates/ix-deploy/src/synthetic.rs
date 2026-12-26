@@ -52,6 +52,8 @@ pub struct Host {
     /// Digest that the next `make build` produces.
     pub build: Mutex<char>,
     pub calls: Mutex<Vec<String>>,
+    /// Replies that replace those of `cluster_reply`, by the last program arguments.
+    pub replies: Mutex<Vec<(&'static str, String)>>,
     start: Instant,
     elapsed: AtomicU64,
     pub cancelled: AtomicBool,
@@ -66,6 +68,7 @@ impl Host {
             images: Mutex::default(),
             build: Mutex::new('1'),
             calls: Mutex::default(),
+            replies: Mutex::default(),
             start: Instant::now(),
             elapsed: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
@@ -148,7 +151,15 @@ impl Host {
                 images.loaded = images.built;
                 Some(String::new())
             }
-            _ => cluster_reply(program, args),
+            _ => {
+                let replies = self.replies.lock().unwrap_or_else(PoisonError::into_inner);
+                let line = args.join(" ");
+                replies
+                    .iter()
+                    .find(|(call, _)| line.ends_with(call))
+                    .map(|(_, reply)| reply.clone())
+                    .or_else(|| cluster_reply(program, args))
+            }
         }
     }
 }

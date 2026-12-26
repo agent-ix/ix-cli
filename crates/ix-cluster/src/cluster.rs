@@ -6,8 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ix_trace_rs::implements;
@@ -15,12 +16,16 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    ApiConnection, ApiReadiness, CommandRequest, CommandResult, Error, ErrorCode, Executor, Program,
+    ApiConnection, ApiReadiness, CommandRequest, CommandResult, Error, ErrorCode, Executor, Holder,
+    Program,
 };
 
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
 const API_LIMIT: Duration = Duration::from_secs(60);
 const API_INTERVAL: Duration = Duration::from_secs(2);
+/// Time in which a mutation retries a refused lease, so that a status check cannot fail it.
+const LEASE_LIMIT: Duration = Duration::from_secs(1);
+const LEASE_INTERVAL: Duration = Duration::from_millis(50);
 const CLUSTER_LABEL: &str = "io.x-k8s.kind.cluster";
 
 /// Validated exact kind cluster name.
@@ -270,6 +275,13 @@ impl Instance {
         self.members.values()
     }
 
+    /// Every member name with whether its container runs.
+    pub(crate) fn powers(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.members
+            .iter()
+            .map(|(name, member)| (name.as_str(), member.running))
+    }
+
     pub(crate) fn same_members(&self, other: &Self) -> bool {
         self.members
             .iter()
@@ -466,6 +478,27 @@ impl<E: Executor> Cluster<'_, E> {
         &self.target
     }
 
+    /// Return the resolved address of the bound Docker daemon.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Return the identity that the bound Docker daemon reported.
+    #[must_use]
+    pub fn daemon_id(&self) -> &str {
+        &self.daemon_id
+    }
+
+    /// Whether the bound daemon has this cluster.
+    ///
+    /// # Errors
+    /// Refuses a changed daemon and an unobservable membership.
+    #[implements("FR-184-AC-4")]
+    pub fn exists(&self) -> Result<bool, Error> {
+        Ok(self.observe()?.is_some())
+    }
+
     /// Capture the exact instance and its verified client context without taking a write lease.
     ///
     /// # Errors
@@ -576,35 +609,61 @@ impl<E: Executor> Cluster<'_, E> {
 
     /// Hold the selected cluster's mutation lock for the lifetime of the file.
     ///
+    /// A refused lock is retried for one second, because a status check can hold it briefly.
+    ///
     /// # Errors
     /// Refuses a conflicting operation or an unusable lock directory.
-    #[implements("FR-065-AC-4", "FR-103-AC-4")]
+    #[implements("FR-065-AC-4", "FR-103-AC-4", "FR-209-AC-4")]
     pub fn lease(&self) -> Result<File, Error> {
         self.executor.check_cancelled()?;
         fs::create_dir_all(self.lock_root).map_err(|_| lock_error())?;
+        let file = lock_options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .map_err(|_| lock_error())?;
+        let deadline = self.executor.now() + LEASE_LIMIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(_)) => return Err(lock_error()),
+            }
+            if time_left(self.executor, deadline).is_none() {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "A lifecycle mutation for the selected cluster is already running.",
+                ));
+            }
+            nap(
+                self.executor,
+                deadline.min(self.executor.now() + LEASE_INTERVAL),
+            )?;
+        }
+    }
+
+    /// Whether another process holds the mutation lock now.
+    ///
+    /// The check takes a shared lock, so two checks do not report each other.
+    #[implements("FR-209-AC-4")]
+    pub(crate) fn holder(&self) -> Holder {
+        let file = match lock_options().open(self.lock_path()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Holder::Idle,
+            Err(_) => return Holder::Unknown,
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Holder::Idle,
+            Err(TryLockError::WouldBlock) => Holder::Held,
+            Err(TryLockError::Error(_)) => Holder::Unknown,
+        }
+    }
+
+    fn lock_path(&self) -> PathBuf {
         let id = self.daemon_id.replace(':', ".");
-        let path = self
-            .lock_root
-            .join(format!("{id}.{}.lock", self.target.name()));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use rustix::fs::OFlags;
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options
-                .mode(0o600)
-                .custom_flags(OFlags::NOFOLLOW.bits().cast_signed());
-        }
-        let file = options.open(path).map_err(|_| lock_error())?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(TryLockError::WouldBlock) => Err(Error::new(
-                ErrorCode::Busy,
-                "A lifecycle mutation for the selected cluster is already running.",
-            )),
-            Err(TryLockError::Error(_)) => Err(lock_error()),
-        }
+        self.lock_root
+            .join(format!("{id}.{}.lock", self.target.name()))
     }
 
     pub(crate) fn provider(
@@ -1157,6 +1216,21 @@ fn invalid_provider() -> Error {
         ErrorCode::Target,
         "The selected Docker provider is not a verified local Unix socket.",
     )
+}
+
+/// Options that open the lock file for reading and never follow a link.
+fn lock_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits().cast_signed());
+    }
+    options
 }
 
 fn lock_error() -> Error {

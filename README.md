@@ -33,6 +33,9 @@ the [ix-agent-skills README](../ix-agent-skills/README.md).
 `ix local up --profile <publisher>/<module>:<name>` deploys the servers of
 an installed module, and `--plan` previews them. See [docs/local-profiles.md](docs/local-profiles.md).
 
+A second or a throwaway cluster can run beside it. See
+[docs/local-clusters.md](docs/local-clusters.md).
+
 ## Updates
 
 `ix update` updates the Rust `ix` through Cargo, and `ix doctor` checks its

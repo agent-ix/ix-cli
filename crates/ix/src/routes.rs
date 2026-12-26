@@ -64,40 +64,20 @@ pub(crate) fn command() -> Command {
         marketplace(),
         marketplace_search(),
         module(),
-        leaf("modules", "List installed modules")
-            .args([flag("project").global(true), flag("json").global(true)])
-            .subcommands([
-                leaf(
-                    "authority",
-                    "List module trust decisions and operation grants",
-                ),
-                leaf("grant", "Permit one operation to an active module command").args([
-                    required("module", "PUBLISHER/NAME"),
-                    required("command", "COMMAND").num_args(1..),
-                    option("operation").required(true),
-                    option("audience").required(true),
-                    option("secret"),
-                ]),
-                leaf("repair", "Recover the selected module scope"),
-                leaf("revoke", "Withdraw module trust or one operation grant")
-                    .args([
-                        option("source"),
-                        option("publisher"),
-                        option("artifact"),
-                        option("grant"),
-                    ])
-                    .group(
-                        ArgGroup::new("selection")
-                            .args(["source", "publisher", "artifact", "grant"])
-                            .required(true),
-                    ),
-            ]),
+        modules(),
         lifecycle_mutation("rollback", "Activate selected retained module receipts")
             .arg(receipt_ids()),
         secrets(),
         tunnel(),
         lifecycle_mutation("uninstall", "Remove selected module receipts").arg(receipt_ids()),
         leaf("update", "Check or update the Rust IX installation").args([
+            positional("module", "PUBLISHER/NAME")
+                .conflicts_with("check")
+                .help("Update one installed module"),
+            flag("modules")
+                .conflicts_with_all(["check", "module"])
+                .help("Update every installed module that has a newer version"),
+            flag("project").help("Update modules of the project scope"),
             flag("check").help("Report the available update without installing it"),
             flag("offline").help("Use the cached check without contacting the source"),
             option("registry"),
@@ -110,6 +90,50 @@ pub(crate) fn command() -> Command {
         )
         .arg(required("shell", "SHELL").value_parser(value_parser!(Shell))),
     ])
+}
+
+fn modules() -> Command {
+    leaf("modules", "List installed modules")
+        .long_about(
+            "List installed modules. These are the command modules of ix. The specification modules that Quoin and Quire \
+             read are managed by `quoin module`, or `ix quoin module`.",
+        )
+        .args([
+            flag("project").global(true),
+            flag("json").global(true),
+            flag("outdated").help("List modules with a newer version, and pinned modules"),
+            flag("offline").help("Use cached catalogs only"),
+        ])
+        .subcommands([
+            leaf("pin", "Keep a module at its installed version")
+                .arg(required("module", "PUBLISHER/NAME")),
+            leaf("unpin", "Let a pinned module update again")
+                .arg(required("module", "PUBLISHER/NAME")),
+            leaf(
+                "authority",
+                "List module trust decisions and operation grants",
+            ),
+            leaf("grant", "Permit one operation to an active module command").args([
+                required("module", "PUBLISHER/NAME"),
+                required("command", "COMMAND").num_args(1..),
+                option("operation").required(true),
+                option("audience").required(true),
+                option("secret"),
+            ]),
+            leaf("repair", "Recover the selected module scope"),
+            leaf("revoke", "Withdraw module trust or one operation grant")
+                .args([
+                    option("source"),
+                    option("publisher"),
+                    option("artifact"),
+                    option("grant"),
+                ])
+                .group(
+                    ArgGroup::new("selection")
+                        .args(["source", "publisher", "artifact", "grant"])
+                        .required(true),
+                ),
+        ])
 }
 
 /// Return every root owned by a built-in route. Modules cannot claim them.
@@ -258,6 +282,7 @@ fn marketplace() -> Command {
             option("output-dir")
                 .required(true)
                 .value_parser(value_parser!(PathBuf)),
+            flag("from-source-list").help("Read the shared plugin and module source list"),
         ]),
     ])
 }
@@ -281,9 +306,11 @@ fn local() -> Command {
             leaf("down", "Delete the local cluster").arg(flag("yes").short('y')),
             leaf("refresh-cert", "Refresh local cluster certificates").arg(flag("if-needed")),
             leaf("start", "Start the local cluster"),
-            leaf("status", "Show local cluster status"),
+            leaf("status", "Show local cluster status")
+                .arg(flag("json").help("Write what runs in the cluster as JSON")),
             leaf("stop", "Stop the local cluster"),
         ]),
+        ephemeral(),
         leaf("halt", "Stop selected services").args([
             services(),
             flag("from-source"),
@@ -298,15 +325,21 @@ fn local() -> Command {
             option("include-tag"),
             option("exclude-tag"),
             flag("skip-auth"),
+            option("http-port").help("Host port of HTTP on a new cluster, or auto"),
+            option("https-port").help("Host port of HTTPS on a new cluster, or auto"),
         ]),
         leaf("list", "List deployable services").args([
             flag("refresh"),
             choice("role", ["app", "service"]),
             option("category"),
             option("tag"),
+            flag("json")
+                .help("Write what runs in the cluster as JSON")
+                .conflicts_with_all(["refresh", "role", "category", "tag"]),
         ]),
         leaf("refresh", "Refresh the deployable service catalog"),
-        leaf("status", "Show the status of local services"),
+        leaf("status", "Show the status of local services")
+            .arg(flag("json").help("Write what runs in the cluster as JSON")),
         leaf("up", "Deploy selected services")
             .args([
                 services(),
@@ -353,6 +386,33 @@ fn local() -> Command {
                 flag("json").help("Write the preview or the deployment result as JSON"),
             ])
             .group(ArgGroup::new("module").args(["profile", "bundle", "server"])),
+    ])
+}
+
+fn ephemeral() -> Command {
+    group("ephemeral", "Run commands in throwaway clusters").subcommands([
+        leaf("cleanup", "Delete throwaway clusters that no run owns"),
+        leaf(
+            "run",
+            "Create a cluster, deploy a profile, run a command and delete it",
+        )
+        .args([
+            option("profile")
+                .value_name("PUBLISHER/MODULE:NAME")
+                .required(true),
+            option("timeout")
+                .value_name("SECONDS")
+                .value_parser(value_parser!(u64)),
+            option("logs-dir").value_parser(value_parser!(PathBuf)),
+            flag("keep").help("Keep the cluster for a look"),
+            flag("skip-auth").help("Create the cluster without the identity service"),
+            Arg::new("command")
+                .value_name("COMMAND")
+                .value_parser(OsStringValueParser::new())
+                .num_args(1..)
+                .last(true)
+                .required(true),
+        ]),
     ])
 }
 
@@ -599,6 +659,8 @@ mod tests {
                 "marketplace search",
                 "marketplace refresh",
                 "marketplace index",
+                "local ephemeral cleanup",
+                "local ephemeral run",
                 "install",
                 "link",
                 "module new",
@@ -607,8 +669,10 @@ mod tests {
                 "module validate",
                 "modules authority",
                 "modules grant",
+                "modules pin",
                 "modules repair",
                 "modules revoke",
+                "modules unpin",
                 "rollback",
                 "search",
                 "secrets age import",

@@ -135,11 +135,19 @@ impl Providers for BaseDistribution<'_> {
     ) -> Result<ExitCode, HostError> {
         match route.0.as_slice() {
             ["config", action] => crate::config::run(action, args, output),
+            ["update"] if args.get_flag("modules") || args.contains_id("module") => {
+                crate::module_updates::update(args, self.catalog_fetcher, output)
+            }
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
+            ["local", "ephemeral", "run"] => crate::ephemeral::run(args),
+            ["local", "ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
             ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),
             ["local", "halt"] => crate::deployment::halt(&Process, args, output),
+            ["local", "list"] if args.get_flag("json") => {
+                cluster::run(ClusterRoute::Status, args, output)
+            }
             ["local", "list"] => crate::deployment::list(&Process, args, output),
             ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
             ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
@@ -176,7 +184,7 @@ impl Providers for BaseDistribution<'_> {
         args: &ArgMatches,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) {
-        crate::update::automatic(args, output);
+        crate::update::automatic(args, self.catalog_fetcher, output);
     }
 }
 
@@ -235,9 +243,8 @@ impl Selection<'_> {
             ["tunnel", _] => Observed::Tunnel,
             ["module", _] => Observed::ModuleAuthoring,
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
-            ["install" | "link" | "uninstall" | "rollback" | "modules"] | ["modules", "repair"] => {
-                Observed::ModuleLifecycle
-            }
+            ["install" | "link" | "uninstall" | "rollback" | "modules"]
+            | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
             ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
             ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
             ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
@@ -254,7 +261,9 @@ impl Selection<'_> {
                     || (crate::lifecycle::selected(&invocation.route.0)
                         || matches!(
                             *invocation.route.0,
-                            ["module", "validate" | "package"] | ["local", "up"]
+                            ["module", "validate" | "package"]
+                                | ["local", "up" | "status" | "list"]
+                                | ["local", "cluster", "status"]
                         ))
                         && invocation.args.get_flag("json")
             }
@@ -268,9 +277,13 @@ pub(crate) fn machine_result_on_parse_error(args: &[OsString]) -> bool {
     let mut args = args.iter().skip(1);
     let supports_json = match route_token(&mut args) {
         Some(
-            "version" | "search" | "up" | "modules" | "install" | "link" | "rollback" | "uninstall",
+            "version" | "search" | "up" | "list" | "modules" | "install" | "link" | "rollback"
+            | "uninstall",
         ) => true,
-        Some("local") => matches!(route_token(&mut args), Some("up")),
+        Some("local") => match route_token(&mut args) {
+            Some("cluster") => matches!(route_token(&mut args), Some("status")),
+            route => matches!(route, Some("up" | "status" | "list")),
+        },
         Some("module") => matches!(route_token(&mut args), Some("validate" | "package")),
         Some("marketplace") => {
             matches!(route_token(&mut args), Some("list" | "search" | "refresh"))
@@ -544,6 +557,8 @@ mod tests {
             ("module validate .", Some(Observed::ModuleAuthoring)),
             ("modules", Some(Observed::ModuleLifecycle)),
             ("modules repair", Some(Observed::ModuleLifecycle)),
+            ("modules pin a/b", Some(Observed::ModuleLifecycle)),
+            ("modules unpin a/b", Some(Observed::ModuleLifecycle)),
             ("install a/b", Some(Observed::ModuleLifecycle)),
             ("install a/b --offline", None),
             ("link .", Some(Observed::ModuleLifecycle)),
@@ -594,6 +609,25 @@ mod tests {
                 BuiltinRoute(route.clone()).allows_automatic_work(),
                 allowed,
                 "{route:?}"
+            );
+        }
+    }
+
+    #[trace("FR-048-AC-7", "FR-209-AC-5")]
+    #[test]
+    fn every_status_route_keeps_its_machine_form_after_a_parse_error() {
+        for (line, machine) in [
+            ("ix local status --json --unknown", true),
+            ("ix local cluster status --json --unknown", true),
+            ("ix local list --json --unknown", true),
+            ("ix local cluster stop --json", false),
+            ("ix local cluster status --unknown", false),
+        ] {
+            let args: Vec<_> = line.split(' ').map(OsString::from).collect();
+            assert_eq!(
+                super::machine_result_on_parse_error(&args),
+                machine,
+                "{line}"
             );
         }
     }

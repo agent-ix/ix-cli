@@ -40,6 +40,7 @@ impl Workspace {
     pub(super) fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
         command
+            .env("IX_OFFICIAL_CATALOG", "off")
             .args(["--diagnostics-format=json", "--config-root"])
             .arg(self.path("root"));
         command

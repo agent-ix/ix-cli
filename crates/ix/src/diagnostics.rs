@@ -16,6 +16,7 @@ use ix_config::{ConfigError, ErrorCode as ConfigErrorCode};
 use ix_elements::{ElementError, ElementErrorCode};
 use ix_marketplace::lifecycle::{LifecycleCause, LifecycleCode, LifecycleError};
 use ix_marketplace::{CatalogError, CatalogErrorCode};
+use ix_module::manifest::ManifestErrorCode;
 use ix_secrets::{SecretsError, SecretsErrorCode};
 use ix_trace_rs::implements;
 use ix_ui::{Severity, TerminalSession};
@@ -24,6 +25,9 @@ use crate::elements;
 use crate::marketplace;
 use crate::modules::ModuleError;
 use crate::update::UpdateError;
+
+/// Remedy for a module that a newer host can run.
+pub(crate) const NEWER_HOST: &str = "Run `ix update`, then try again.";
 
 #[derive(Clone, Copy)]
 enum ErrorCode {
@@ -54,7 +58,7 @@ impl ErrorCode {
             Self::ProviderUnavailable => "provider_unavailable",
             Self::OutputFailed => "output_failed",
             Self::Configuration(reason) => reason.diagnostic_kind(),
-            Self::Cluster(reason) => cluster_kind(reason),
+            Self::Cluster(reason) => reason.as_str(),
             Self::Deployment(reason) => reason.as_str(),
             Self::Discovery(reason) => reason.as_str(),
             Self::Identity(reason) => reason.as_str(),
@@ -273,6 +277,9 @@ impl HostError {
                     },
                 );
                 let remedy = match (error.code(), error.cause()) {
+                    (_, Some(LifecycleCause::Manifest(ManifestErrorCode::IncompatibleHost))) => {
+                        Some(NEWER_HOST)
+                    }
                     (_, Some(LifecycleCause::AuthorityLockMissing)) => {
                         Some("Run ix modules repair to restore the lock.")
                     }
@@ -282,9 +289,10 @@ impl HostError {
                     ) => Some("Run ix modules repair for the affected scope."),
                     _ => None,
                 };
+                let module = error.module().map(ToString::to_string);
                 return write(Record::error(error.code().as_str(), &message).with_fields(
                     DiagnosticFields {
-                        subject: Some("modules"),
+                        subject: Some(module.as_deref().unwrap_or("modules")),
                         reason: error.cause().map(LifecycleCause::as_str),
                         remedy,
                         ..DiagnosticFields::default()
@@ -323,25 +331,6 @@ impl HostError {
             _ => DiagnosticFields::default(),
         };
         write(Record::error(self.code().as_str(), &self.to_string()).with_fields(fields))
-    }
-}
-
-const fn cluster_kind(reason: ix_cluster::ErrorCode) -> &'static str {
-    use ix_cluster::ErrorCode as Cluster;
-
-    match reason {
-        Cluster::Invalid => "cluster_invalid",
-        Cluster::Absent => "cluster_absent",
-        Cluster::Provider => "cluster_provider_failed",
-        Cluster::Target => "cluster_target_unverified",
-        Cluster::ApiDenied => "cluster_api_denied",
-        Cluster::ApiAuthUnsupported => "cluster_api_auth_unsupported",
-        Cluster::Busy => "cluster_busy",
-        Cluster::Interrupted => "cluster_interrupted",
-        Cluster::Timeout => "cluster_timeout",
-        Cluster::Mismatch => "cluster_name_mismatch",
-        Cluster::Unavailable => "cluster_unavailable",
-        Cluster::Failed => "cluster_failed",
     }
 }
 

@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+use ix_marketplace::ModuleOrigin;
 use ix_marketplace::execution::{OperationGrant, RetainedArtifact, RouteAuthority};
 use ix_module::manifest::{CommandRoute, DispatchMode, ModuleManifest};
 use ix_module::protocol::{BrokerFailure, Operation, TerminalReport};
@@ -235,6 +236,11 @@ impl RetainedArtifact for Retained {}
 
 /// Starts fixtures from the module's private copy and denies every operation.
 impl RouteAuthority for InspectedModule {
+    /// The author selected the directory, as an operator does for a link.
+    fn origin(&self) -> ModuleOrigin {
+        ModuleOrigin::Linked
+    }
+
     #[implements("FR-137-AC-1")]
     fn launch(
         &self,

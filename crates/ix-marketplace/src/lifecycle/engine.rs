@@ -330,6 +330,44 @@ impl<'a, A: Admission> Installer<'a, A> {
         })
     }
 
+    /// Adds to `ids` every receipt that contributes only bundles and needs one of them.
+    ///
+    /// A bundle stands for its exact set, so it cannot outlive a member.
+    ///
+    /// # Errors
+    /// Returns a typed state failure when the scope cannot be read.
+    #[implements("FR-187-AC-3")]
+    pub fn with_dependent_bundles(&self, ids: &[ReceiptId]) -> Result<Vec<ReceiptId>> {
+        let gate = self.store.read_guard()?;
+        let snapshot = self.snapshot(gate.is_some())?;
+        let mut selected = ids.to_owned();
+        loop {
+            let mut found = Vec::new();
+            for receipt in &snapshot.receipts {
+                let needs = receipt
+                    .dependencies
+                    .iter()
+                    .any(|(_, dependency)| selected.contains(dependency));
+                if !needs || selected.contains(&receipt.id) {
+                    continue;
+                }
+                let node = locked_node(receipt, self.store.scope())?;
+                let contributions = node.contributions();
+                if !contributions.is_empty()
+                    && contributions
+                        .iter()
+                        .all(|item| item.key.kind == ContributionKind::Bundle)
+                {
+                    found.push(receipt.id);
+                }
+            }
+            if found.is_empty() {
+                return Ok(selected);
+            }
+            selected.extend(found);
+        }
+    }
+
     /// Takes an explicit immutable snapshot of a development directory.
     ///
     /// # Errors
@@ -617,14 +655,16 @@ impl<'a, A: Admission> Installer<'a, A> {
             control
                 .checkpoint(FailurePoint::Staged)
                 .map_err(|_| storage())?;
-            let mut admitted = admission.admit(
-                AdmissionContext {
-                    scope: self.store.scope(),
-                    reserved_roots: self.reservations,
-                },
-                node.identity(),
-                &stage.content(),
-            )?;
+            let mut admitted = admission
+                .admit(
+                    AdmissionContext {
+                        scope: self.store.scope(),
+                        reserved_roots: self.reservations,
+                    },
+                    node.identity(),
+                    &stage.content(),
+                )
+                .map_err(|error| error.with_module(&node.identity().module))?;
             if !canonicalize_contributions(&mut admitted.contributions)
                 || admitted.contributions != node.contributions()
             {
@@ -1088,6 +1128,11 @@ impl<'a, A: Admission> Installer<'a, A> {
                 receipt: receipt.id,
                 activation: activation.map(|item| item.id),
                 ineligible,
+                dependencies: receipt
+                    .dependencies
+                    .iter()
+                    .map(|(module, _)| module.clone())
+                    .collect(),
             });
         }
         rows.sort_unstable_by(|left, right| {

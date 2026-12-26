@@ -16,7 +16,7 @@ use crate::storage::Snapshot;
 use crate::{
     CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource,
     CatalogSourceId, ContributionKind, ContributionRef, ModuleId, ModuleName, PublisherId,
-    Resolution, ResolutionRequest,
+    Resolution, ResolutionRequest, SourceLocation,
 };
 
 /// Controls whether search can obtain a new catalog snapshot.
@@ -88,6 +88,8 @@ pub struct SearchReport {
     pub rows: Vec<CatalogRow>,
     /// Failures in source-ID order, including in a partial search.
     pub failures: Vec<SearchFailure>,
+    /// Sources without a published index, which are no failure unless the search names them.
+    pub skipped: Vec<CatalogSourceId>,
 }
 
 /// An advertised named contribution for one exact module release.
@@ -111,6 +113,7 @@ pub struct ContributionSearchReport {
     kind: ContributionKind,
     offers: Vec<ContributionOffer>,
     failures: Vec<SearchFailure>,
+    skipped: Vec<CatalogSourceId>,
     source: Option<CatalogSourceId>,
     has_query: bool,
 }
@@ -134,6 +137,12 @@ impl ContributionSearchReport {
         &self.failures
     }
 
+    /// Returns sources without a published index, in source-ID order.
+    #[must_use]
+    pub fn skipped(&self) -> &[CatalogSourceId] {
+        &self.skipped
+    }
+
     /// Reports whether selection has a complete view for the given source.
     ///
     /// Passing no source requires coverage of every source registered in the marketplace.
@@ -150,6 +159,10 @@ impl ContributionSearchReport {
                 .failures
                 .iter()
                 .all(|failure| required_source.is_some_and(|source| source != &failure.source))
+            && self
+                .skipped
+                .iter()
+                .all(|skipped| required_source != Some(skipped))
     }
 }
 
@@ -207,16 +220,31 @@ impl<F: CatalogFetcher> Marketplace<F> {
         now: u64,
     ) -> Result<Resolution, CatalogError> {
         request.validate()?;
-        let snapshots = self
-            .sources
-            .values()
-            .map(|source| {
-                self.snapshot(source, mode, now)
-                    .map(|(snapshot, _)| snapshot)
-                    .map_err(|error| error.with_context("source", source.id().as_str()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        resolve::resolve(request, &snapshots)
+        let mut snapshots = Vec::new();
+        let mut skipped = Vec::new();
+        for source in self.sources.values() {
+            let named = request
+                .roots
+                .iter()
+                .any(|root| root.source.as_ref() == Some(source.id()))
+                || request.pins.iter().any(|pin| pin.source == *source.id());
+            match self.snapshot(source, mode, now) {
+                Ok((snapshot, _)) => snapshots.push(snapshot),
+                Err(error) if !named && self.is_unpublished(source, &error) => {
+                    skipped.push(source.id().clone());
+                }
+                Err(error) => return Err(error.with_context("source", source.id().as_str())),
+            }
+        }
+        let mut resolution = resolve::resolve(request, &snapshots).map_err(|error| {
+            if !skipped.is_empty() && error.code() == CatalogErrorCode::ModuleMissing {
+                error.with_context("reason", "the official catalog has no published index")
+            } else {
+                error
+            }
+        })?;
+        resolution.skipped = skipped;
+        Ok(resolution)
     }
 
     /// Returns matching rows and source diagnostics under the requested fetch policy.
@@ -228,9 +256,9 @@ impl<F: CatalogFetcher> Marketplace<F> {
     pub fn search(&self, request: SearchRequest<'_>) -> Result<SearchReport, CatalogError> {
         let mut rows = Vec::new();
         let query = request.query.map(str::to_ascii_lowercase);
-        let failures = self.visit_sources(request, |source, snapshot, origin| {
+        let (failures, skipped) = self.visit_sources(request, |source, snapshot, origin| {
             let publisher = snapshot.index.publisher();
-            for entry in snapshot.index.entries() {
+            for entry in snapshot.index.own_entries() {
                 if let Some(query) = &query
                     && !entry.name().as_str().contains(query)
                     && !format!("{publisher}/{}", entry.name()).contains(query)
@@ -253,7 +281,11 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 .cmp(&(&right.name, &right.publisher, &right.source))
                 .then_with(|| newest_first(&left.version, &right.version))
         });
-        Ok(SearchReport { rows, failures })
+        Ok(SearchReport {
+            rows,
+            failures,
+            skipped,
+        })
     }
 
     /// Lists named server offers without reading any artifact or activation state.
@@ -295,9 +327,9 @@ impl<F: CatalogFetcher> Marketplace<F> {
         let kind = ContributionKind::from(offered);
         let mut offers = Vec::new();
         let query = request.query.map(str::to_ascii_lowercase);
-        let failures = self.visit_sources(request, |source, snapshot, origin| {
+        let (failures, skipped) = self.visit_sources(request, |source, snapshot, origin| {
             let publisher = snapshot.index.publisher();
-            for entry in snapshot.index.entries() {
+            for entry in snapshot.index.own_entries() {
                 let Some(release) = entry.release() else {
                     continue;
                 };
@@ -337,6 +369,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
             kind,
             offers,
             failures,
+            skipped,
             source: request.source.cloned(),
             has_query: request.query.is_some(),
         })
@@ -409,11 +442,15 @@ impl<F: CatalogFetcher> Marketplace<F> {
         &self,
         request: SearchRequest<'_>,
         mut visit: impl FnMut(&CatalogSource, Snapshot, MetadataOrigin),
-    ) -> Result<Vec<SearchFailure>, CatalogError> {
+    ) -> Result<(Vec<SearchFailure>, Vec<CatalogSourceId>), CatalogError> {
         let mut failures = Vec::new();
+        let mut skipped = Vec::new();
         let mut collect =
             |source: &CatalogSource| match self.snapshot(source, request.mode, request.now) {
                 Ok((snapshot, origin)) => visit(source, snapshot, origin),
+                Err(error) if request.source.is_none() && self.is_unpublished(source, &error) => {
+                    skipped.push(source.id().clone());
+                }
                 Err(error) => failures.push(SearchFailure {
                     source: source.id().clone(),
                     error: error.with_context("source", source.id().as_str()),
@@ -430,7 +467,20 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 collect(source);
             }
         }
-        Ok(failures)
+        Ok((failures, skipped))
+    }
+
+    /// Whether the official catalog has nothing to read yet, which is no failure (FR-186).
+    #[implements("FR-186-AC-3")]
+    fn is_unpublished(&self, source: &CatalogSource, error: &CatalogError) -> bool {
+        matches!(source.location(), SourceLocation::Official { .. })
+            && match error.code() {
+                CatalogErrorCode::OfflineCacheMiss => true,
+                CatalogErrorCode::SourceUnpublished => {
+                    matches!(self.cache.read(source), Ok(None))
+                }
+                _ => false,
+            }
     }
 
     #[implements("FR-073-AC-1", "FR-073-AC-2", "FR-073-AC-4")]
@@ -460,14 +510,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
     fn fetch_snapshot(&self, source: &CatalogSource, now: u64) -> Result<Snapshot, CatalogError> {
         let bytes = self.fetcher.fetch(source)?;
         let index = CatalogIndex::decode(&bytes)?;
-        if index.publisher() != source.publisher() {
-            return Err(CatalogError::new(
-                CatalogErrorCode::PublisherMismatch,
-                "publisher does not match the registered catalog source",
-            )
-            .with_context("publisher", index.publisher().as_str())
-            .with_context("expected_publisher", source.publisher().as_str()));
-        }
+        index.permitted_by(source)?;
         Ok(Snapshot::new(source, now, index))
     }
 }
