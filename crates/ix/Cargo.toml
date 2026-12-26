@@ -49,6 +49,7 @@ nix = { version = "0.31", default-features = false, features = ["poll"] }
 ix-cli-kit.workspace = true
 
 [dev-dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["derive"] }
 ix-deploy = { path = "../ix-deploy", features = ["synthetic"] }
 ix-auth = { path = "../ix-auth" }
 aws-lc-rs = { version = "1.20.0", default-features = false }
@@ -56,6 +57,7 @@ flate2 = "1.1.11"
 hex = "0.4.3"
 sha2 = "0.11.3"
 tar = "0.4.46"
+yaml_serde = "0.10.7"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs", "poll", "process", "signal", "term"] }

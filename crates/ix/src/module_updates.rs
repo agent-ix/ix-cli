@@ -397,6 +397,16 @@ pub(crate) fn update(
     if before.is_empty() {
         return report(&UpdateEvent::NothingToMove, output);
     }
+    if before.iter().any(|row| {
+        row.activation.is_some()
+            && row.party != ix_marketplace::ModuleOrigin::Linked
+            && match &selection {
+                UpdateSelection::All => true,
+                UpdateSelection::One(module) => row.artifact.module == *module,
+            }
+    }) {
+        InstallPlan::check_catalog_install(roots.user())?;
+    }
     let marketplace = Marketplace::try_new(
         sources.clone(),
         cache.clone(),

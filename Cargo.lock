@@ -1609,6 +1609,7 @@ dependencies = [
  "thiserror 2.0.24",
  "toml 1.2.3+spec-1.1.0",
  "url",
+ "yaml_serde",
  "zeroize",
 ]
 
@@ -1750,7 +1751,11 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
+ "ix-cli-kit",
+ "ix-config",
+ "ix-marketplace",
  "ix-trace-rs 0.1.2",
+ "ix-tunnel",
  "serde",
  "serde_json",
  "sha2 0.11.3",

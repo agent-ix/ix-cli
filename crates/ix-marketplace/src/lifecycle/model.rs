@@ -84,6 +84,8 @@ lifecycle_codes! {
     RetirementUnconfirmed => "retirement_unconfirmed",
     /// Persisted state is malformed or inconsistent.
     StateInvalid => "state_invalid",
+    /// The pinned rollback reader cannot preserve this publication's authority.
+    RollbackIncompatible => "rollback_incompatible",
     /// Storage cannot provide the required guarantees.
     StorageUnavailable => "storage_unavailable",
     /// Cancellation arrived before publication.
@@ -564,12 +566,17 @@ pub struct Uninterrupted;
 impl LifecycleControl for Uninterrupted {}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "super::receipt::StoredReceipt")]
 pub(super) struct Receipt {
+    #[serde(skip_serializing)]
+    pub(super) enriched: bool,
+    #[serde(skip_serializing)]
     pub(super) party: crate::ModuleOrigin,
+    #[serde(skip_serializing)]
     pub(super) review: Option<crate::ReviewRecord>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing)]
     pub(super) assignments: Vec<crate::RootAssignment>,
+    #[serde(skip_serializing)]
     pub(super) registration: Option<[u8; 32]>,
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,

@@ -49,6 +49,7 @@ pub(crate) fn grant(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    store.check_approval()?;
     let binding = requested_grant(installer, args)?;
     let report = format!("Permit {}.", describe_grant(&binding));
     if !approve(
@@ -146,6 +147,7 @@ pub(crate) fn revoke(
     let removed = if matching.is_empty() {
         matching
     } else {
+        store.check_approval()?;
         let report = format!("Withdraw these decisions.\n{}", describe(&matching));
         if !approve(
             output,

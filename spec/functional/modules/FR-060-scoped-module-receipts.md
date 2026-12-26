@@ -71,6 +71,107 @@ enforcing the current approvals, activation and revocation rules.
 [Native distribution rollback](../host/FR-057-distribution-update-and-parity.md)
 owns the compatibility window and incompatible-format refusal.
 
+### Persisted lifecycle records
+
+The marketplace shall interpret the following JSON records together, including
+inactive receipts, retained generations used for recovery or ID allocation,
+and every enrolled user and project scope of the root. A successful decode
+alone grants no authority.
+
+| Record | Binding the reader and writer shall preserve |
+|---|---|
+| Module generation v1 | `version`, canonical `scope` (root and optional project), generation `id`, `receipts` and `active`. Each activation binds `module`, activation `id`, `receipt` and the exact `trust` pairs of receipt and trust ID for its closure. |
+| Publication v1 | Enrollment binds scope to store. Current and serial records bind version and generation ID. Intent binds version, scope, predecessor, successor, phase and affected receipts. [FR-063](./FR-063-recover-module-publication.md) governs recovery. Reading for compatibility never commits or retires an intent. |
+| Module authority v1 | [FR-130](./FR-130-persist-operator-authority.md) binds `version`, `root`, high-water `serial`, `trust` and `grants`. Keep exact trust IDs, artifacts and origins, activation-specific operation bindings and revocations. Neither receipt verification nor an old generation restores a revoked ID. |
+| Withdrawal decisions | The existing unversioned array per registration retains each module, version, digests, status, reason, optional replacement and revision under [FR-203](../catalog/FR-203-withdrawn-releases.md). Check it offline, even after source removal. Reusing a source ID at another location never transfers or lifts a decision. |
+
+The trust record shall retain each scope, artifact, origin and trust ID.
+Each grant retains its ID, project, module, receipt, activation, command,
+operation, audience and optional secret name. [FR-064](./FR-064-authorize-module-use.md)
+governs live use. Withdrawal decisions use the
+exact 32-byte registration key, the SHA-256 of the bound source record,
+including the endpoint digest for a private source. An absent ledger means
+no recorded decisions for that registration. An unreadable ledger never
+counts as an empty one.
+
+### Receipts already stored in generation version 1
+
+Every receipt has exactly the base members `id`, `artifact`, `origin`,
+`verification`, `seal`, `manifest`, `lock` and `dependencies` plus the
+additions for one row below. The artifact binds the source, qualified module,
+version, platform and digest. Origin is `catalog` or `link` with a canonical
+directory. The reader shall validate the seal and the exact manifest, lock,
+same-scope dependency edges and activation bindings before authorizing use.
+
+| Input under version 1 | Additional receipt members |
+|---|---|
+| Original (`rust-v0.1.0`) | None. |
+| Catalog review and withdrawals (`a3650f6`) | `review` (reviewer and date, or null) and `registration` (the 32-byte source binding, null for a link). |
+| Enriched (`83bf2a1`) | Both preceding members plus `party` (`linked`, `first_party` or `community`). Optional `assignments` holds approved root, module and environment patterns per assignment. Omission means an empty list. |
+
+The candidate shall recognize each complete historical shape without rewriting
+it. Read each receipt independently, preserving the original bytes of the
+manifest and lock. A missing optional value carries no evidence. The reader
+shall reject a broken extension before considering the original shape.
+Duplicate or unknown members, partial
+extensions, invalid types, inconsistent scope or references, contradictory
+origins and unsupported versions yield `state_invalid` without publication.
+The same rules apply when scanning retained generations. Existing authority
+and catalog errors retain their own refusals.
+
+The candidate shall recover only facts verified for that exact installation.
+A validated linked origin and its matching trust decision establish the local
+binding. A linked receipt has no catalog review, registration or assignments.
+A catalog receipt needs evidence binding the artifact to its original
+registration. Validate the recorded party and grants against that binding
+and the exact approved module, root and variable list. A missing party never
+implies first-party approval. A name, today's source list or a newly fetched index cannot
+supply that evidence. The host shall preserve recorded review and assignment
+decisions under [FR-202](../catalog/FR-202-listing-provenance.md) and
+[FR-200](../optional/FR-200-reserve-tool-roots.md). Missing evidence never
+confers review, first-party rights, reserved commands or extra variables.
+If required authority is unproven, the host shall allow read-only inventory
+with the uncertainty identified, deny use with `trust_denied` before spawn
+and require fresh verified approval before use. No approval clears a withdrawal.
+The host shall continue to enforce [FR-201](../optional/FR-201-tool-module-environment.md)
+and require a current authorization for each dependency before dispatch.
+
+### Writes during the supported rollback window
+
+Before any durable change the marketplace shall determine whether the pinned
+reader can enforce the whole resulting state under the same approvals.
+This includes trust and grant changes, install, link, activation, update,
+module rollback, removal, recovery, source registration and index refresh.
+The decision covers every affected scope and dependency under the same
+publication and authority guards as the change.
+
+With `rust-v0.1.0` pinned, the candidate shall write the original receipt
+shape for representable changes, including installation and activation of a
+trusted local link with an ordinary route, replacement of that link and
+revocation of its trust or operation grant. The previous host must enforce
+the same allow and deny decisions. Mandatory authority that it cannot enforce
+makes the change unrepresentable, even if it can parse every file. Examples
+include a new approval that requires a registration binding or a review,
+an assignment that authorizes additional variables, and a decision that
+depends on a withdrawal unknown to that reader.
+
+For such a change the candidate shall return `rollback_incompatible` (Refused)
+with the affected record kind and pinned reader before the first persistent
+effect. This includes accepting an index that needs a new durable withdrawal
+decision. Refuse the whole refresh before publishing a snapshot or changing
+the decision ledger. Keep prior blocks effective. Refusal leaves enrollment,
+serials, content, intents, pointers, generations, authority, caches and decisions
+unchanged. The host shall neither discard richer fields nor move decisions
+into a file the pinned reader ignores to permit a write or switch.
+It shall never authorize installation or execution from an index it refused.
+A successful read of richer state does not authorize changing it in this
+window. Recovery requiring an incompatible write stays blocked pending a
+separately approved recovery plan.
+
+Any future writer of additional authority shall use an explicit new format
+under a separately approved window and recovery plan. This contract permits
+no automatic migration or change of rollback target.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -79,6 +180,10 @@ owns the compatibility window and incompatible-format refusal.
 | FR-060-AC-2 | The scope contract distinguishes user versus project and separates roots and project identities. Host-managed storage names derive from qualified module IDs under ADR-001. | Inspection |
 | FR-060-AC-3 | Each versioned lifecycle record has one type shared by reader and writer. Its schema admits neither undeclared data nor credential values. | Inspection |
 | FR-060-AC-4 | Reopening a record with an unknown field, a scope different from the containing store, a malformed identity or an unsupported format produces `state_invalid`. None yields an authorized binding. | Test |
+| FR-060-AC-5 | Original linked, original catalog, review and registration, enriched and assigned receipts in user and project scopes reopen without writes. Exact receipt, activation, closure, trust and grant IDs survive. Missing evidence yields no privileged variables or reserved routes. An unbound catalog artifact cannot start, even after source ID reuse. | Test |
+| FR-060-AC-6 | A blocked release remains blocked offline after source removal. A higher lifted revision permits use only with valid authority. Restoring a retained activation after trust or grant revocation never restores the revoked rights. | Test |
+| FR-060-AC-7 | Each incompatible install, update, grant expansion or withdrawal refresh returns `rollback_incompatible` with zero persisted changes. Repeat with a retained receipt that would lose an assignment, an environment grant or a registration. The refusal precedes publication in every scope. | Test |
+| FR-060-AC-8 | In a retained generation, a duplicate field, a partial extension, a mismatched link and party, a wrong-length registration or a broken dependency binding produces `state_invalid`. No operation uses that generation or changes the state to repair it. | Test |
 
 ## Dependencies
 
