@@ -50,7 +50,7 @@ fn lifecycle_seed_only_claims_confirmed_publication() -> Result<(), Box<dyn std:
         let result = seed_admin_observed(
             &fixture,
             &context,
-            &|_| Ok(Box::new(Fake::elevated())),
+            &|_| Ok(Fake::elevated().api(None)),
             "example.test",
             &mut |event| {
                 if matches!(
@@ -110,7 +110,7 @@ fn lifecycle_closed_seed_sink_preserves_effects_and_outcome()
         let result = seed_admin_observed(
             &fixture,
             &context,
-            &|_| Ok(Box::new(Fake::elevated())),
+            &|_| Ok(Fake::elevated().api(None)),
             "example.test",
             sink,
         );
