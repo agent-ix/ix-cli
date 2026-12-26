@@ -35,11 +35,12 @@ fn anonymous_public_chart_contract_is_refused_before_credential_preflight() -> T
         },
     )?;
     let release = first(&plan)?;
+    let key = release.key().clone();
     let scope = Helm::new(&Provider::rendering(deployment("demo", "demo")))
         .render(release, RenderMode::Install)?;
 
     let error = plan
-        .bind_renders(BTreeMap::from([(release.key().clone(), scope)]))
+        .bind_renders(BTreeMap::from([(key, scope)]))
         .err()
         .ok_or_else(|| io::Error::other("anonymous public credentials were admitted"))?;
     assert_eq!(error.code(), DeployErrorCode::Unavailable);
@@ -67,6 +68,7 @@ fn anonymous_public_chart_cannot_use_a_cross_namespace_secret() -> Test {
         },
     )?;
     let release = first(&plan)?;
+    let key = release.key().clone();
     let rendered = object(
         "demo",
         "apps/v1",
@@ -77,7 +79,7 @@ fn anonymous_public_chart_cannot_use_a_cross_namespace_secret() -> Test {
     let scope = Helm::new(&Provider::rendering(rendered)).render(release, RenderMode::Install)?;
 
     let error = plan
-        .bind_renders(BTreeMap::from([(release.key().clone(), scope)]))
+        .bind_renders(BTreeMap::from([(key, scope)]))
         .err()
         .ok_or_else(|| io::Error::other("cross-namespace credential was admitted"))?;
     assert_eq!(error.code(), DeployErrorCode::Unavailable);
