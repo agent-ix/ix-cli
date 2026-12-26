@@ -31,6 +31,47 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 - An installed revision identifies its complete candidate, including whether its archive carries a catalog. A different candidate for an already installed revision is refused without changing the record, catalog files or active link.
 - When the root already has an active binary, the tool shall first run read-only state commands with both binaries. If the new target fails one that the active binary passes, or supports only an older version of a state format, then the tool shall refuse the switch and change neither the link nor the state. This applies to installation and to rollback.
 
+### Proving the switch safe
+
+The staging tool shall retain the format comparison and the read-only probes
+`config doctor`, `marketplace list`, `modules` and `modules authority`. Under
+[FR-057](./FR-057-distribution-update-and-parity.md), the candidate shall also
+prove that the proposed reader can enforce the [lifecycle contract](../modules/FR-060-scoped-module-receipts.md)
+for the root, including retained generations, enrolled projects outside the
+working directory and durable withdrawals. The tool shall check the
+target's ability to write within the declared window before activation.
+The proof shall hold through the link change. A concurrent publication invalidates an earlier observation.
+
+Equal version numbers, a missing format map and two failed probes give no
+proof of compatibility. Both hosts must pass the applicable reads on valid
+shared state. A release without a format map still needs successful reads
+and evidence for that exact revision. If either fails, a record is malformed,
+an intent is unresolved or the proposed reader would ignore an effective
+restriction, then the tool
+shall refuse with `Code::Incompatible` before activation. A candidate may
+inspect enriched version 1 records on an isolated copy without making those
+records eligible for a switch to the original reader.
+
+### Qualification evidence
+
+Use real executables built from clean, recorded revisions in separate,
+disposable user and project roots. For this window the previous binary is
+`rust-v0.1.0` at `c012d02`. Keep `83bf2a1` as the enriched writer and
+negative control. Record full revisions, platform, executable and input
+digests, exact command arguments, both streams and exit statuses. Compare
+the active link target and the relative names and digests of all persisted
+files before and after each refusal. Record the installed candidate record
+and active link explicitly. Count launches and broker effects with
+a synthetic module. Keep fixtures free of private registrations and secrets.
+For the negative control use each original writer and its own reader first,
+then attempt both cross-reads. Preserve the binaries and failing roots for
+comparison. A successful settings-only switch cannot qualify module state.
+
+Qualify a replacement only from the reviewed fix at its exact merged revision.
+The evidence shall identify which binary wrote each state and which binaries
+can read and enforce it. Native rebuild and platform rollout retain their
+independent release gates.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -38,11 +79,14 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 | FR-214-AC-1 | A binary with a source state other than clean, an unknown revision or an unreadable identity is refused and leaves no output. A clean one produces an archive and a record with every listed member, equal for two runs. | Test |
 | FR-214-AC-2 | Assembly refuses records with different revisions or lockfile digests, and an archive changed after its record was written. | Test |
 | FR-214-AC-3 | The binary in the archive, the platform package and the staging root have the recorded digest, version and revision. | Test |
-| FR-214-AC-4 | Installation and rollback in a staging root change no file of an `ix` installed elsewhere. Rollback activates the previous revision, which reads the state that the candidate wrote. Installing a candidate with the same revision but a different catalog variant is refused, and leaves the installed record and active link unchanged, in either staging order. | Test |
-| FR-214-AC-5 | A target that cannot read the current state, or that supports an older format, is refused before the switch. The link, both binaries and the state are unchanged. | Test |
+| FR-214-AC-4 | Install and activate a trusted linked command with the original binary. Switch forward, list the same receipt and activation and invoke it. In a fresh root install and activate a representable link with the candidate. Roll back and invoke it with the original binary. In both cases both tools agree on IDs, exact arguments, stdout, stderr and status. Neither switch changes the operator state or another installation. Both staging orders still refuse a different catalog variant for the same revision without changing the record or active link. | Test |
+| FR-214-AC-5 | Stage an unsupported target, a lower format, an enriched receipt for the original reader, a withdrawal the target would ignore, an unreadable project generation and a malformed receipt that both readers reject. Each incompatible switch fails with `Code::Incompatible`, exit 1 and a diagnostic on stderr. The active link, installed records, binaries, state file set and digests are unchanged. | Test |
 | FR-214-AC-6 | The candidate manifest names the license, input revisions, previous version and pending source availability, and npm refuses to publish its packages. | Test |
 | FR-214-AC-7 | Assembly refuses archives for Linux x64 and macOS arm64 together and writes no package. On a platform without an archive, npm refuses the assembled launcher, and the `ix` that npm installed earlier still runs. | Test |
 | FR-214-AC-8 | An archive made with a catalog holds its files beside the binary, and so do the npm platform package and the installed revision. An archive made without one holds `ix` alone. A catalog without an index, with another kind of entry, or with a file above 512 MiB unpacked is refused and leaves no output. | Test |
+| FR-214-AC-9 | Upgrade a linked module with a dependency, change an approval and exercise its command and granted operation. Roll back to the pinned reader. It selects the updated receipt closure, launches the approved module and honors only the new activation's grants. Repeat after revoking a grant and after revoking dependency trust. The revoked grant returns `capability_denied` with zero broker effects. Revoked trust returns `trust_denied` with zero launches. Both denials use Refused and leave stdout empty. | Test |
+| FR-214-AC-10 | The pinned reader rejects the enriched writer's generation and the enriched reader rejects the original receipt. Neither attempted switch changes the link or persisted digests. The corrected reader opens each isolated fixture without rewriting it. It preserves the recorded review, approved variables and withdrawal decisions on enriched input. A blocked command exits Refused with a diagnostic on stderr, empty stdout and zero launches. A candidate-only mutation during the window is refused before any affected file changes. | Test |
+| FR-214-AC-11 | Compare host JSON, archive record and manifest with actual changes to receipts, active bindings and trust. A mismatched declaration, an ignored block despite successful probes, or a changed generation between preflight and link replacement cannot authorize the switch. | Test |
 
 ## Dependencies
 
