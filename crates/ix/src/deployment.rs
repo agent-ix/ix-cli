@@ -42,7 +42,7 @@ use ix_marketplace::{ContributionKey, ContributionKind, ModuleId};
 use ix_trace_rs::implements;
 
 pub(crate) use catalog::{chart_packages, list, refresh};
-pub(crate) use halt::run as halt;
+pub(crate) use halt::{remove, run as halt};
 pub(crate) use init::run as init;
 pub(crate) use operations::{LocalOperation, local_operations};
 

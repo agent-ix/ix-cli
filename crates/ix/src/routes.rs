@@ -306,6 +306,8 @@ fn local() -> Command {
             .args(catalog_options())
             .arg(flag("json").help("Write the deployable service catalog as JSON")),
         group("cluster", "Manage an existing local cluster").subcommands([
+            leaf("create", "Create a kind cluster and wait for its API")
+                .args([option("name"), flag("json")]),
             leaf("down", "Delete the local cluster").arg(flag("yes").short('y')),
             leaf("refresh-cert", "Refresh local cluster certificates").arg(flag("if-needed")),
             leaf("start", "Start the local cluster"),
@@ -340,6 +342,15 @@ fn local() -> Command {
             ),
         leaf("refresh", "Refresh the deployable service catalog")
             .arg(flag("json").help("Write the catalog count and refresh result as JSON")),
+        group("release", "Manage one exact local Helm release").subcommands([leaf(
+            "remove",
+            "Remove an exact release from a namespace",
+        )
+        .args([
+            required("release", "RELEASE"),
+            option("namespace").short('n').default_value("default"),
+            flag("json"),
+        ])]),
         leaf("status", "Show the status of local services")
             .arg(flag("json").help("Write what runs in the cluster as JSON")),
         leaf("up", "Deploy selected services")
@@ -671,8 +682,10 @@ pub(crate) mod tests {
                 "marketplace refresh",
                 "marketplace index",
                 "local catalog",
+                "local cluster create",
                 "local ephemeral cleanup",
                 "local ephemeral run",
+                "local release remove",
                 "install",
                 "link",
                 "module new",

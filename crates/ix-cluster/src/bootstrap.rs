@@ -663,20 +663,7 @@ impl<E: Executor> Cluster<'_, E> {
                 }
             }
             let config = kind_config(self.target.name(), ports, mounts)?;
-            self.provider(
-                Program::Kind,
-                &argv([
-                    "create",
-                    "cluster",
-                    "--config",
-                    "-",
-                    "--name",
-                    self.target.name(),
-                ]),
-                &config,
-                Duration::from_secs(300),
-            )?;
-            self.existing()?;
+            self.create_kind(&config)?;
         }
         self.provider(
             Program::Kind,

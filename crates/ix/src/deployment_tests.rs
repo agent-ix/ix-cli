@@ -19,7 +19,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{Cluster, Context, DeploymentContext, Environment, KubernetesApi, Target};
-use ix_deploy::synthetic::{Api, Host};
+use ix_deploy::synthetic::{Api, Host, with_state};
 use ix_deploy::{DeployErrorCode, HaltTarget, ReleaseKey};
 use ix_discovery::{
     Chart, ChartArtifact, ChartPin, ChartRepository, ChartSource, ChartTag, DeployableRole,
@@ -757,6 +757,61 @@ fn a_halt_removes_the_selected_releases_and_reports_absent_ones() -> Test {
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}");
     place(&stdout, "apps/other  — removed, release halted")?;
     place(&stdout, "Deleted 1 persistent volume claim(s).")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-162-AC-13")]
+fn mcp_lifecycle_removal_leaves_child_and_neighbor_releases_and_reports_absence() -> Test {
+    let mut fixture = Fixture::new()?;
+    for service in ["suite", "first", "other"] {
+        fixture.checkout(service, &[CONFIG])?;
+    }
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    assert_eq!(
+        resolved(&fixture, &["suite"])?.0,
+        ["apps/suite", "apps/first", "apps/second"]
+    );
+    let prior_registry_reads = fixture.registry.reads();
+    assert_eq!(
+        fixture.up(&["suite", "first", "other"])?.0?,
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        fixture.up(&["suite", "--namespace", "neighbor"])?.0?,
+        ExitCode::SUCCESS
+    );
+    let secret = "/api/v1/namespaces/apps/secrets/sh.helm.release.v1.suite.v1";
+    {
+        let mut state = fixture.api.state();
+        let deployed = state.get(secret).ok_or("release revision not installed")?;
+        let pending = with_state(deployed, "pending-upgrade")?;
+        state.insert(secret, pending);
+    }
+    let args = fixture.parse(&[
+        "local", "release", "remove", "suite", "-n", "apps", "--json",
+    ])?;
+    for status in ["removed", "absent"] {
+        let (exit, stdout, stderr) =
+            Streams::capture(|output| halt::remove(&fixture, &args, output));
+        assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+        let value: Value = serde_json::from_str(&stdout)?;
+        assert_eq!(value["status"], status);
+    }
+    let state = fixture.api.state();
+    assert!(
+        state
+            .get("/api/v1/namespaces/apps/configmaps/suite")
+            .is_none()
+    );
+    for path in [
+        "/api/v1/namespaces/apps/configmaps/first",
+        "/api/v1/namespaces/apps/configmaps/other",
+        "/api/v1/namespaces/neighbor/configmaps/suite",
+    ] {
+        assert!(state.get(path).is_some(), "{path}");
+    }
+    assert_eq!(fixture.registry.reads(), prior_registry_reads);
     Ok(())
 }
 
