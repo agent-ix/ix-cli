@@ -22,9 +22,9 @@ use crate::{
 pub(crate) struct Identity {
     pub(crate) version: String,
     pub(crate) revision: String,
-    source_state: String,
+    pub(crate) source_state: String,
     #[serde(default)]
-    state_formats: BTreeMap<String, u8>,
+    pub(crate) state_formats: BTreeMap<String, u8>,
 }
 
 /// Runs a binary without operator settings or modules.

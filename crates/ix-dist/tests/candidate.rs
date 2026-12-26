@@ -60,7 +60,6 @@ impl Fixture {
         )?;
         fixture.git(&["init", "-q"])?;
         fixture.commit("previous")?;
-        fixture.git(&["tag", "rust-v1"])?;
         fs::write(fixture.path("state"), "1")?;
         Ok(fixture)
     }
@@ -233,7 +232,7 @@ fn records_that_disagree_or_changed_archives_make_no_packages() -> TestResult {
         edit(&mut changed);
         fs::write(&other, serde_json::to_vec(&changed)?)?;
         assert_eq!(
-            code(assemble(&repository, &directory, "rust-v1")),
+            code(assemble(&repository, &directory, "rust-v0.1.0")),
             Some(Code::Mismatch)
         );
     }
@@ -248,7 +247,7 @@ fn records_that_disagree_or_changed_archives_make_no_packages() -> TestResult {
     bytes.push(0);
     fs::write(&file, bytes)?;
     assert_eq!(
-        code(assemble(&repository, &directory, "rust-v1")),
+        code(assemble(&repository, &directory, "rust-v0.1.0")),
         Some(Code::Mismatch)
     );
     assert_eq!(
@@ -261,7 +260,7 @@ fn records_that_disagree_or_changed_archives_make_no_packages() -> TestResult {
 
 #[test]
 #[trace("FR-214-AC-4", "FR-214-AC-5", "FR-057-AC-2")]
-fn a_switch_needs_a_target_that_reads_the_current_state() -> TestResult {
+fn unpinned_revisions_do_not_authorize_a_switch() -> TestResult {
     let fixture = Fixture::new()?;
     let root = fixture.path("root");
     let elsewhere = fixture.path("bin");
@@ -271,28 +270,38 @@ fn a_switch_needs_a_target_that_reads_the_current_state() -> TestResult {
     install(&previous, &root)?;
     fixture.commit("candidate")?;
     let (candidate, new) = fixture.archived("candidate", FORMATS, 2)?;
-    install(&candidate, &root)?;
     let active = root.join("bin/ix");
-    assert_eq!(sha256(&active)?, new.binary_sha256);
-
-    rollback(&root, &old.revision)?;
-    assert_eq!(sha256(&active)?, old.binary_sha256);
-    rollback(&root, &new.revision)?;
-
-    // The candidate now writes state that only it can read.
-    fs::write(fixture.path("state"), "2")?;
-    for refused in [
-        rollback(&root, &old.revision),
-        install(&previous, &root).map(|_| ()),
-    ] {
-        assert_eq!(code(refused), Some(Code::Incompatible));
+    let selected = fs::read_link(&active)?;
+    let bytes = fs::read(
+        root.join("revisions")
+            .join(&old.revision)
+            .join("record.json"),
+    )?;
+    // Neither equal versions nor two successful or two failing probes establish authority.
+    for state in ["1", "9"] {
+        fs::write(fixture.path("state"), state)?;
+        assert_eq!(code(install(&candidate, &root)), Some(Code::Incompatible));
+        assert_eq!(
+            code(rollback(&root, &new.revision)),
+            Some(Code::Incompatible)
+        );
+        assert_eq!(fs::read_link(&active)?, selected);
+        assert_eq!(
+            fs::read(
+                root.join("revisions")
+                    .join(&old.revision)
+                    .join("record.json")
+            )?,
+            bytes
+        );
+        assert_eq!(fs::read(fixture.path("state"))?, state.as_bytes());
     }
     fs::write(fixture.path("state"), "1")?;
     fixture.commit("older format")?;
     let (older, record) = fixture.archived("older", r#","state_formats":{"modules":0}"#, 9)?;
     assert_eq!(code(install(&older, &root)), Some(Code::Incompatible));
 
-    assert_eq!(sha256(&active)?, new.binary_sha256);
+    assert_eq!(sha256(&active)?, old.binary_sha256);
     for kept in [&old, &new, &record] {
         let binary = root.join("revisions").join(&kept.revision).join("ix");
         assert_eq!(sha256(&binary)?, kept.binary_sha256);
@@ -338,12 +347,12 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
     let other = directory.join(format!("ix-1.0.0-{}.json", opposite.target));
     fs::write(&other, serde_json::to_vec(&opposite)?)?;
     assert_eq!(
-        code(assemble(&repository, &directory, "rust-v1")),
+        code(assemble(&repository, &directory, "rust-v0.1.0")),
         Some(Code::Platform)
     );
     assert_eq!(files(&directory)?, 3);
     fs::remove_file(&other)?;
-    let candidate = assemble(&repository, &directory, "rust-v1")?;
+    let candidate = assemble(&repository, &directory, "rust-v0.1.0")?;
 
     let earlier = fixture.path("earlier");
     fs::create_dir_all(&earlier)?;
@@ -398,10 +407,10 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
 fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one() -> TestResult {
     let fixture = Fixture::new()?;
     let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
-    let candidate = assemble(&fixture.path("repo"), &directory, "rust-v1")?;
+    let candidate = assemble(&fixture.path("repo"), &directory, "rust-v0.1.0")?;
     assert_eq!(
         candidate.previous.revision,
-        fixture.git(&["rev-parse", "rust-v1"])?
+        "c012d02de7b8696d8886e9439b9b6e83f3d8943f"
     );
     assert!(candidate.source_availability.starts_with("pending"));
     assert_eq!(candidate.platforms, std::slice::from_ref(&record));
@@ -511,7 +520,7 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
     let names: Vec<_> = record.catalog.iter().map(|file| &*file.file).collect();
     assert_eq!(names, ["ix-index.json", "packages/flow.tar"]);
     install(&output, &fixture.path("root"))?;
-    assemble(&repository, &output, "rust-v1")?;
+    assemble(&repository, &output, "rust-v0.1.0")?;
     let installed = fixture.path("root/bin/ix").canonicalize()?;
     let beside = installed.with_file_name("ix-catalog");
     assert_eq!(fs::read(beside.join("packages/flow.tar"))?, b"package");
