@@ -297,6 +297,35 @@ fn token(kind: &str, slug: &str) -> Declaration {
     Declaration::legacy(id, None).unwrap()
 }
 
+/// A second registration cannot withdraw an installed copy, even with identical bytes.
+fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
+    let directory = site.build.path().join("other-source");
+    fs::create_dir(&directory).unwrap();
+    *decision.get_mut("status").unwrap() = json!("blocked");
+    catalog
+        .as_object_mut()
+        .unwrap()
+        .insert("withdrawals".into(), json!([decision]));
+    let index = directory.join("ix-index.json");
+    fs::write(&index, catalog.to_string()).unwrap();
+    success(&site.run(&[
+        "marketplace",
+        "add",
+        "alternate",
+        "--kind",
+        "local",
+        "--location",
+        index.to_str().unwrap(),
+        "--publisher",
+        "agent-ix",
+    ]));
+    success(&site.run(&["marketplace", "refresh", "--source", "alternate"]));
+    let unchanged = site.run(&["probe", "exit", "7"]);
+    assert_eq!(unchanged.status.code(), Some(7), "{unchanged:?}");
+    assert!(unchanged.stderr.is_empty(), "{unchanged:?}");
+    success(&site.run(&["marketplace", "remove", "alternate"]));
+}
+
 #[test]
 #[trace(
     "FR-203-AC-1",
@@ -318,42 +347,23 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
     let catalog: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
     let refresh = |decisions: Value| {
         let mut document = catalog.clone();
-        document["withdrawals"] = decisions;
+        document
+            .as_object_mut()
+            .unwrap()
+            .insert("withdrawals".into(), decisions);
         fs::write(&index, document.to_string()).unwrap();
         let output = site.run(&["search", "probe", "--refresh", "--json"]);
         success(&output);
         serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
     };
-    let mut decision = json!({
-        "module":"agent-ix/probe", "version":"1.0.0", "digests":[package.digest],
-        "status":"advisory", "revision":1, "reason":"Incorrect totals", "replacement":"1.1.0"
-    });
-    // Another catalog cannot withdraw the installed copy, even with identical bytes.
-    let second = site.build.path().join("other-source");
-    fs::create_dir(&second).unwrap();
-    let mut foreign = catalog.clone();
-    let mut foreign_block = decision.clone();
-    foreign_block["status"] = json!("blocked");
-    foreign["withdrawals"] = json!([foreign_block]);
-    let other_index = second.join("ix-index.json");
-    fs::write(&other_index, foreign.to_string()).unwrap();
-    success(&site.run(&[
-        "marketplace",
-        "add",
-        "alternate",
-        "--kind",
-        "local",
-        "--location",
-        other_index.to_str().unwrap(),
-        "--publisher",
-        "agent-ix",
-    ]));
-    success(&site.run(&["marketplace", "refresh", "--source", "alternate"]));
-    let unchanged = site.run(&["probe", "exit", "7"]);
-    assert_eq!(unchanged.status.code(), Some(7), "{unchanged:?}");
-    assert!(unchanged.stderr.is_empty(), "{unchanged:?}");
-    success(&site.run(&["marketplace", "remove", "alternate"]));
-    assert!(refresh(json!([decision])).is_empty());
+    let decision = |status: &str, revision: u64| {
+        json!({
+            "module":"agent-ix/probe", "version":"1.0.0", "digests":[package.digest],
+            "status":status, "revision":revision, "reason":"Incorrect totals", "replacement":"1.1.0"
+        })
+    };
+    foreign_withdrawal(&site, catalog.clone(), decision("blocked", 1));
+    assert!(refresh(json!([decision("advisory", 1)])).is_empty());
     let advisory = site.run(&["probe", "exit", "7"]);
     assert_eq!(advisory.status.code(), Some(7), "{advisory:?}");
     assert!(advisory.stdout.is_empty());
@@ -365,19 +375,18 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
 
     let marker = site.path("work/started");
     let run = || site.run(&["probe", "record", marker.to_str().unwrap()]);
-    decision["status"] = json!("blocked");
-    decision["revision"] = json!(2);
     let unsafe_fix = json!({
         "module":"agent-ix/probe", "version":"1.1.0", "digests":[format!("sha256:{}", "a".repeat(64))],
         "status":"blocked", "revision":1, "reason":"Incorrect totals"
     });
-    assert!(refresh(json!([decision, unsafe_fix])).is_empty());
+    assert!(refresh(json!([decision("blocked", 2), unsafe_fix])).is_empty());
     assert!(refresh(json!([])).is_empty());
     let cached = site.run(&["search", "probe", "--offline", "--json"]);
     success(&cached);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&cached.stdout).unwrap(),
-        json!([])
+    assert!(
+        serde_json::from_slice::<Vec<Value>>(&cached.stdout)
+            .unwrap()
+            .is_empty()
     );
     let blocked = run();
     assert_eq!(
@@ -397,17 +406,21 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
     );
     assert!(!denial.contains("1.1.0"), "{denial}");
 
-    decision["status"] = json!("lifted");
-    decision["revision"] = json!(3);
-    assert_eq!(refresh(json!([decision])).len(), 1);
+    assert_eq!(refresh(json!([decision("lifted", 3)])).len(), 1);
     let restored = run();
     success(&restored);
     assert!(marker.is_file());
     assert!(!text(&restored.stderr).contains("Incorrect totals"));
 
-    decision["revision"] = json!(4);
-    decision["status"] = json!("blocked");
-    assert!(refresh(json!([decision])).is_empty());
+    let receipts = site.receipts();
+    let (_, receipt) = receipts.first().unwrap();
+    success(&answer(
+        site.command(&["uninstall", &receipt.to_string()]),
+        "y",
+    ));
+    assert!(site.receipts().is_empty());
+    success(&answer(site.command(&["install", "agent-ix/probe"]), "y"));
+    assert!(refresh(json!([decision("blocked", 4)])).is_empty());
     success(&site.run(&["marketplace", "remove", "fixture"]));
     fs::remove_file(&marker).unwrap();
     fs::remove_file(index).unwrap();
