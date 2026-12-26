@@ -23,6 +23,8 @@ mod history;
 mod interruption;
 #[path = "lifecycle/invariants.rs"]
 mod invariants;
+#[path = "lifecycle/reopened_authority.rs"]
+mod reopened_authority;
 #[path = "lifecycle/review_regressions.rs"]
 mod review_regressions;
 

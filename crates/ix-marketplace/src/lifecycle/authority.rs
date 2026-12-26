@@ -363,7 +363,7 @@ impl AuthorityStore {
         guard.lock_shared().map_err(|_| storage())?;
         Ok(AuthorityLease {
             record: self.load()?,
-            lock: Some((guard, self.lock())),
+            lock: Some((guard, self.clone())),
         })
     }
 
@@ -582,20 +582,25 @@ fn exists(path: &Path) -> Result<bool> {
 
 struct AuthorityLease {
     record: AuthorityRecord,
-    /// The held lock and its path, or `None` without a record.
-    lock: Option<(File, PathBuf)>,
+    /// The held lock and the root whose decisions were observed.
+    lock: Option<(File, AuthorityStore)>,
 }
 
 impl AuthorityLease {
-    /// Refuses a lease whose lock no longer excludes a change.
+    /// Refuse an earlier decision if the record changed under the same lock.
     ///
     /// The caller holds a scope gate, which repair of the lock waits for.
-    #[implements("FR-130-AC-8")]
+    #[implements("FR-130-AC-4", "FR-130-AC-8", "FR-064-AC-6")]
     fn confirm(&self) -> Result<()> {
-        match &self.lock {
-            Some((guard, path)) if !is_current(guard, path)? => Err(lock_missing()),
-            _ => Ok(()),
+        if let Some((guard, store)) = &self.lock {
+            if !is_current(guard, &store.lock())? {
+                return Err(lock_missing());
+            }
+            if store.load()? != self.record {
+                return Err(invalid());
+            }
         }
+        Ok(())
     }
 }
 
