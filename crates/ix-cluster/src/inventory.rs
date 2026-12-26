@@ -176,4 +176,19 @@ impl<E: Executor> Cluster<'_, E> {
         };
         Ok(LocalReport::of(status, assemble::apps(&responses)))
     }
+
+    /// Read the inventory and deliver exactly one completed report or a stable error code.
+    ///
+    /// # Errors
+    /// Returns the same error as [`Self::inventory`].
+    pub fn inventory_with_events(
+        &self,
+        events: &mut impl ix_lifecycle::EventSink<crate::ClusterEvent>,
+    ) -> Result<LocalReport, Error> {
+        let result = self.inventory();
+        events.emit(crate::ClusterEvent::Finished(
+            crate::ClusterCompletion::Inventory(result.as_ref().cloned().map_err(Error::code)),
+        ));
+        result
+    }
 }
