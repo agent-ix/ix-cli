@@ -124,8 +124,8 @@ ix local auth config social add example --display-name Example --type oidc \
 - `social` also has `list` and `remove <id>`. An `oauth2` provider needs
   `--authorize-url`, `--token-url` and `--userinfo-url`.
 
-`email` and `social` changes restart the identity service and wait 120 seconds
-for it. `--rollout-timeout` changes the limit.
+Each change restarts the identity service and waits up to 120 seconds for it.
+`--rollout-timeout` changes the limit.
 
 ## Recover access
 

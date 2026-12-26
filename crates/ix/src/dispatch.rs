@@ -248,6 +248,7 @@ impl Selection<'_> {
             | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
             ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
             ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
+            ["local", "ephemeral", _] => Observed::LocalEphemeral,
             ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
             route => marketplace::Route::from_path(route)?.telemetry_operation(invocation.args),
         })
@@ -586,6 +587,11 @@ mod tests {
             ("local refresh", Some(Observed::LocalDeployment)),
             ("local status", Some(Observed::LocalCluster)),
             ("local cluster stop", Some(Observed::LocalCluster)),
+            (
+                "local ephemeral run --profile a/b:c -- true",
+                Some(Observed::LocalEphemeral),
+            ),
+            ("local ephemeral cleanup", Some(Observed::LocalEphemeral)),
             ("local admin-reset", Some(Observed::LocalIdentity)),
             ("local auth tenant list a@b", Some(Observed::LocalIdentity)),
             ("tunnel status", Some(Observed::Tunnel)),
@@ -594,6 +600,30 @@ mod tests {
         ] {
             assert_eq!(selected(line), expected, "{line}");
         }
+    }
+
+    #[trace("FR-088-AC-5")]
+    #[test]
+    #[allow(clippy::panic)]
+    fn only_version_and_completion_have_no_identifier() {
+        // Required arguments are left out, because only the route selects the identifier.
+        let command = crate::routes::command().ignore_errors(true);
+        let registry =
+            ix_marketplace::execution::ModuleRegistry::new(crate::routes::reserved_roots());
+        let mut routes = std::collections::BTreeSet::new();
+        crate::routes::tests::leaf_routes(&command, "", &mut routes);
+        let unobserved = routes
+            .into_iter()
+            .filter(|route| {
+                let matches = command
+                    .clone()
+                    .try_get_matches_from(std::iter::once("ix").chain(route.split(' ')))
+                    .unwrap_or_else(|error| panic!("{route}: {error}"));
+                !super::select(&command, &matches, || &registry)
+                    .is_ok_and(|selection| selection.telemetry_operation().is_some())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(unobserved, ["completion", "version"]);
     }
 
     #[trace("FR-142-AC-2")]

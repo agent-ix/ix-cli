@@ -230,9 +230,13 @@ mod native {
 
     pub(super) fn map(error: &keyring::Error) -> SecretError {
         match error {
-            keyring::Error::NoStorageAccess(_) => SecretError::Locked,
             #[cfg(target_os = "macos")]
             keyring::Error::PlatformFailure(cause) if is_refusal(&**cause) => SecretError::Locked,
+            // Here the crate means a missing, invalid, read-only or unavailable keychain.
+            #[cfg(target_os = "macos")]
+            keyring::Error::NoStorageAccess(_) => SecretError::Unavailable,
+            #[cfg(not(target_os = "macos"))]
+            keyring::Error::NoStorageAccess(_) => SecretError::Locked,
             keyring::Error::PlatformFailure(_) => SecretError::Unavailable,
             _ => SecretError::BackendFailure,
         }
@@ -267,9 +271,13 @@ mod tests {
             (-25293, Code::KeyringLocked),
             (-25308, Code::KeyringLocked),
             (-25315, Code::KeyringLocked),
+            (-25291, Code::KeyringUnavailable),
+            (-25292, Code::KeyringUnavailable),
+            (-25294, Code::KeyringUnavailable),
+            (-25295, Code::KeyringUnavailable),
             (-25307, Code::KeyringUnavailable),
         ] {
-            let error = keyring::Error::PlatformFailure(Box::new(Error::from_code(status)));
+            let error = keyring::macos::decode_error(Error::from_code(status));
             assert_eq!(map_error(map(&error)).code(), expected, "{status}");
         }
     }

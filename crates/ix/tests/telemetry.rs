@@ -489,6 +489,37 @@ fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Re
         assert!(!value.to_string().contains("sentinel"));
         fs::remove_file(fixture.record())?;
     }
+    // Without a Docker program or daemon, the run ends before it records a cluster.
+    for (route, succeeds) in [
+        (
+            &[
+                "local",
+                "ephemeral",
+                "run",
+                "--profile",
+                "sentinel/module:name",
+                "--",
+                "sentinel-command",
+            ][..],
+            false,
+        ),
+        (&["local", "ephemeral", "cleanup"], true),
+    ] {
+        let result = fixture
+            .command(route)
+            .env("IX_TELEMETRY", "true")
+            .env("PATH", &fixture.command_root)
+            .env("DOCKER_HOST", "unix:///sentinel/docker.sock")
+            .output()?;
+        assert_eq!(result.status.success(), succeeds, "{result:?}");
+        let value: Value = serde_json::from_slice(&fs::read(fixture.record())?)?;
+        assert_eq!(
+            value.get("operation").and_then(Value::as_str),
+            Some("local_ephemeral")
+        );
+        assert!(!value.to_string().contains("sentinel"));
+        fs::remove_file(fixture.record())?;
+    }
     for route in [
         &["search", "sentinel-query"][..],
         &["marketplace", "search", "sentinel-query"],

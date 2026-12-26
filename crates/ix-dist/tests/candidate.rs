@@ -302,16 +302,87 @@ fn a_switch_needs_a_target_that_reads_the_current_state() -> TestResult {
     Ok(())
 }
 
-fn npm(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
-    Command::new("npm")
+fn npm_command(fixture: &Fixture, args: &[&str]) -> Command {
+    let mut command = Command::new("npm");
+    command
         .args(args)
         .args(["--offline", "--no-audit", "--no-fund"])
         .env("HOME", fixture.path("home"))
         .env("npm_config_prefix", fixture.path("prefix"))
         .env("npm_config_cache", fixture.path("cache"))
         .env("npm_config_registry", "http://127.0.0.1:9/")
-        .current_dir(fixture.root.path())
-        .output()
+        .current_dir(fixture.root.path());
+    command
+}
+
+fn npm(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
+    npm_command(fixture, args).output()
+}
+
+#[test]
+#[trace("FR-214-AC-7")]
+fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    let repository = fixture.path("repo");
+    // The other operating system and the other processor.
+    let mut opposite = record.clone();
+    match &*record.target {
+        "x86_64-unknown-linux-gnu" => "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu" => "x86_64-apple-darwin",
+        "aarch64-apple-darwin" => "x86_64-unknown-linux-gnu",
+        _ => "aarch64-unknown-linux-gnu",
+    }
+    .clone_into(&mut opposite.target);
+    let other = directory.join(format!("ix-1.0.0-{}.json", opposite.target));
+    fs::write(&other, serde_json::to_vec(&opposite)?)?;
+    assert_eq!(
+        code(assemble(&repository, &directory, "rust-v1")),
+        Some(Code::Platform)
+    );
+    assert_eq!(files(&directory)?, 3);
+    fs::remove_file(&other)?;
+    let candidate = assemble(&repository, &directory, "rust-v1")?;
+
+    let earlier = fixture.path("earlier");
+    fs::create_dir_all(&earlier)?;
+    fs::create_dir(fixture.path("home"))?;
+    fs::write(
+        earlier.join("package.json"),
+        r#"{"name":"@agent-ix/ix","version":"0.10.3","bin":{"ix":"ix.js"}}"#,
+    )?;
+    fs::write(
+        earlier.join("ix.js"),
+        "#!/usr/bin/env node\nconsole.log('earlier');\n",
+    )?;
+    let packed = npm(&fixture, &["pack", "./earlier"])?;
+    assert!(packed.status.success(), "{packed:?}");
+    let installed = npm(&fixture, &["install", "-g", "./agent-ix-ix-0.10.3.tgz"])?;
+    assert!(installed.status.success(), "{installed:?}");
+
+    let processor = if record.target.starts_with("x86_64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let preload = fixture.path("processor.js");
+    fs::write(
+        &preload,
+        format!("Object.defineProperty(process, 'arch', {{ value: '{processor}' }});"),
+    )?;
+    let launcher = candidate.npm.last().ok_or("no launcher")?;
+    let launcher = directory.join(&launcher.file).display().to_string();
+    let refused = npm_command(&fixture, &["install", "-g", &launcher])
+        .env("NODE_OPTIONS", format!("--require={}", preload.display()))
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("EBADPLATFORM"),
+        "{refused:?}"
+    );
+    let kept = Command::new(fixture.path("prefix/bin/ix")).output()?;
+    assert_eq!(kept.stdout, b"earlier\n");
+    Ok(())
 }
 
 #[test]

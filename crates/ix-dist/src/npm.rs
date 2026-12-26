@@ -29,6 +29,7 @@ const CANDIDATE: &str = "candidate.json";
     "FR-214-AC-2",
     "FR-214-AC-3",
     "FR-214-AC-6",
+    "FR-214-AC-7",
     "FR-205-AC-2",
     "FR-057-AC-4"
 )]
@@ -41,6 +42,7 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
         let message = format!("{} and {} differ in source", first.target, other.target);
         return Err(Error::new(Code::Mismatch, message));
     }
+    admit_platforms(&platforms)?;
     let commit = git(
         repository,
         &[
@@ -115,6 +117,28 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
         .map_err(|error| Error::new(Code::Storage, error.to_string()))?;
     publish(&directory.join(CANDIDATE), &json)?;
     Ok(candidate)
+}
+
+/// Refuses a set for which npm would admit the launcher on a platform without a binary.
+///
+/// npm checks `os` and `cpu` separately, so it admits every combination of the two.
+#[implements("FR-214-AC-7")]
+fn admit_platforms(records: &[Record]) -> Result<()> {
+    let pairs: BTreeSet<_> = records
+        .iter()
+        .map(|record| Platform::of(record).map(|platform| (platform.npm_os, platform.npm_cpu)))
+        .collect::<Result<_>>()?;
+    for (os, _) in &pairs {
+        for (_, cpu) in &pairs {
+            if !pairs.contains(&(*os, *cpu)) {
+                let message = format!(
+                    "npm would also install these packages on {os}-{cpu}, which has no archive; add it or assemble fewer platforms"
+                );
+                return Err(Error::new(Code::Platform, message));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn same_source(one: &Record, other: &Record) -> bool {

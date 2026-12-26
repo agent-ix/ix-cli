@@ -34,8 +34,20 @@ want to support.
 
 ## Make the npm packages
 
-Copy all archives and records into one `dist/candidate`, then name the release
-that a rollback returns to:
+Choose the platforms to assemble together. npm checks the operating system and
+the processor separately, so the set must have an archive for each combination of
+the two. These sets work:
+
+- one platform
+- both Linux platforms, or both macOS platforms
+- Linux and macOS for the same processor
+- all four platforms
+
+Linux x64 with macOS arm64 is refused. npm would also install that set on Linux
+arm64 and replace a working `ix` with one that can't start.
+
+Copy the archives and records of the set into one `dist/candidate`, then name the
+release that a rollback returns to:
 
 ```sh
 cargo run --locked -p ix-dist --example ix-dist -- \

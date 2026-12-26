@@ -135,7 +135,8 @@ fn registers_all_baseline_builtin_routes_and_flags() {
     "FR-047-AC-2",
     "FR-049-AC-7",
     "FR-162-AC-6",
-    "FR-161-AC-6"
+    "FR-161-AC-6",
+    "FR-054-AC-4"
 )]
 #[test]
 fn aliases_use_the_same_native_route_and_validation() -> Result<(), Box<dyn std::error::Error>> {
