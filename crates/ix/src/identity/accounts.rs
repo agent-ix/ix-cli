@@ -432,6 +432,48 @@ enum Exchange<'a> {
     },
 }
 
+impl Exchange<'_> {
+    fn effect(&self) -> super::events::ExchangeEffect {
+        use super::events::ExchangeEffect;
+
+        match self {
+            Self::Invite { .. } => ExchangeEffect::Invitation,
+            Self::ObserveCreation { .. } => ExchangeEffect::CreationReadback,
+            Self::Revoke { .. } => ExchangeEffect::Revocation,
+            Self::Claim { .. } => ExchangeEffect::Claim,
+            Self::Reset { .. } => ExchangeEffect::Reset,
+            Self::PasswordGrant { .. } => ExchangeEffect::PasswordGrant,
+            Self::Rotate { .. } => ExchangeEffect::Rotation,
+            Self::Lookup { .. } => ExchangeEffect::AccountLookup,
+            Self::Membership { .. } => ExchangeEffect::Membership,
+            Self::Vault { .. } => ExchangeEffect::Vault,
+        }
+    }
+}
+
+struct ObservedTransport<'a, 'sink, T> {
+    transport: T,
+    events: &'a mut super::events::Events<'sink>,
+}
+
+impl<T: Transport> Transport for ObservedTransport<'_, '_, T> {
+    fn actor(&self) -> Option<&ScopedActor> {
+        self.transport.actor()
+    }
+
+    fn admit(&mut self, request: &Command) -> Result<Authority, Failure> {
+        self.transport.admit(request)
+    }
+
+    #[implements("FR-207-AC-4")]
+    fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure> {
+        let effect = request.effect();
+        let result = self.transport.exchange(request);
+        self.events.exchange(effect, &result);
+        result
+    }
+}
+
 /// Add names a person who is not yet a member; every other change names a resolved ID.
 #[derive(Clone, Copy)]
 enum Member<'a> {
@@ -569,8 +611,13 @@ pub(super) fn run(
     request: Request,
     client: &kube::Client<'_, impl Executor>,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+    events: &mut super::events::Events<'_>,
 ) -> Result<Report, Failure> {
-    run_with(request, &mut scoped::Scoped::new(client), read)
+    let mut transport = ObservedTransport {
+        transport: scoped::Scoped::new(client),
+        events,
+    };
+    run_with(request, &mut transport, read)
 }
 
 fn read_password(
