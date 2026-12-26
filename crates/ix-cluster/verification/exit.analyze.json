@@ -1,0 +1,45 @@
+{
+  "format": "native-analyze/1",
+  "request": {
+    "models": [
+      {
+        "format": "native-model-unit/1",
+        "source": {
+          "file": "cluster-exit-model.fsl",
+          "authority": "agent-ix",
+          "identity": "ix-cli:cluster-exit-model",
+          "document": "ClusterModel",
+          "formal_revision": 1
+        }
+      }
+    ],
+    "program": {
+      "source": {
+        "file": "cluster-exit.fsl",
+        "authority": "agent-ix",
+        "identity": "ix-cli:cluster-exit",
+        "document": "ClusterRules",
+        "formal_revision": 1
+      }
+    },
+    "documents": [
+      {
+        "file": "exit.start.json"
+      }
+    ],
+    "items": [
+      {
+        "claim": "UnknownExitsOne"
+      },
+      {
+        "claim": "AbsentAndHaltedExitZero"
+      },
+      {
+        "claim": "ExitOneNeedsFailedRead"
+      },
+      {
+        "claim": "ReadyExitsZero"
+      }
+    ]
+  }
+}

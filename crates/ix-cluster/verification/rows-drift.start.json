@@ -1,0 +1,53 @@
+{
+  "format": "filament.state.snapshot/v1",
+  "identity": {
+    "authority": "agent-ix",
+    "identity": "ix://ix-cli/cluster/data/start"
+  },
+  "model": {
+    "identity": "ix-cli/cluster"
+  },
+  "observation": "current",
+  "anchor": {
+    "kind": "initialization",
+    "name": "start"
+  },
+  "populations": [
+    {
+      "population": "ix://ix-cli/cluster/clusters",
+      "complete": true,
+      "objects": [
+        {
+          "key": "c1",
+          "type": "ix://ix-cli/cluster/Cluster",
+          "fields": {
+            "state": {
+              "variant": {
+                "type": "ix://ix-cli/cluster/State",
+                "case": "Absent"
+              }
+            },
+            "last": {
+              "variant": {
+                "type": "ix://ix-cli/cluster/Op",
+                "case": "None"
+              }
+            },
+            "source": {
+              "variant": {
+                "type": "ix://ix-cli/cluster/State",
+                "case": "Absent"
+              }
+            },
+            "prose": {
+              "boolean": false
+            },
+            "drift": {
+              "boolean": true
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
