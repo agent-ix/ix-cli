@@ -108,9 +108,11 @@ impl Site<'_> {
         )?;
         success(&result);
         let record = fs::read(&marker)?;
-        assert!(record.starts_with(b"one\0two words\0--literal\0\n"));
+        let environment = record
+            .strip_prefix(&b"one\0two words\0--literal\0\n"[..])
+            .ok_or("the module received different arguments")?;
         assert!(
-            !record
+            !environment
                 .split(|byte| *byte == 0)
                 .any(|part| part == b"IX_WINDOW_SENTINEL")
         );
@@ -428,6 +430,56 @@ fn unbound_dependency(site: &Site<'_>) -> Test {
     Ok(())
 }
 
+/// Let the historical host resolve, approve and persist a reviewed community
+/// release. Take the entire source offline before either host reopens it.
+#[implements("FR-214-AC-10")]
+fn reviewed_catalog(lab: &Lab) -> Test {
+    let site = lab.site("reviewed-community")?;
+    success(&site.install("broken")?);
+    let source = site.home.join("published");
+    fs::create_dir(&source)?;
+    package::publish(
+        &source,
+        &lab.directory.join("demo/bin/demo"),
+        &manifest(DEMO, "demo"),
+        &[],
+    )?;
+    let index = source.join("ix-index.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    let review = json!({"reviewer":"Morgan","date":"2026-11-11"});
+    document
+        .pointer_mut("/entries/0")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing community release")?
+        .insert("review".to_owned(), review.clone());
+    fs::write(index, serde_json::to_vec(&document)?)?;
+    CatalogSources::new(site.state().join("marketplace")).add(package::source(&source)?)?;
+    site.approve(&site.active(), &["install", DEMO]);
+    fs::rename(&source, site.home.join("offline"))?;
+
+    let before = snapshot(&site.state())?;
+    let original = site.selected(&lab.broken)?;
+    let mut launch = None;
+    for binary in [&lab.broken, &lab.writer] {
+        let rows = site.record(binary, &["modules", "--json"])?;
+        assert_eq!(rows.pointer("/0/party"), Some(&json!("community")));
+        assert_eq!(rows.pointer("/0/review"), Some(&review));
+        assert!(rows.pointer("/0/assignments").is_none());
+        assert_eq!(original, site.selected(binary)?);
+        // The argument recorder runs the installed package and rejects delivery
+        // of the unassigned IX_WINDOW_SENTINEL provided by Site::run.
+        let output = site.observe_args(binary)?;
+        if let Some(previous) = &launch {
+            same(previous, &output);
+        }
+        launch = Some(output);
+        assert_eq!(before, snapshot(&site.state())?);
+    }
+    site.refused_receipt(&lab.reader)?;
+    site.refuse(|| site.install("reader"))?;
+    Ok(())
+}
+
 #[implements("FR-214-AC-5", "FR-214-AC-10")]
 fn historical(lab: &Lab) -> Test {
     let old = lab.site("original-receipt")?;
@@ -453,6 +505,7 @@ fn historical(lab: &Lab) -> Test {
     old.listen(&lab.reader)?;
     old.refused_mutation(&["install", "agent-ix/other"])?;
 
+    reviewed_catalog(lab)?;
     let rich = lab.site("enriched-receipt")?;
     success(&rich.install("broken")?);
     rich.link(&rich.active());
