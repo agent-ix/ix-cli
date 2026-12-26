@@ -264,15 +264,19 @@ fn a_stored_true_records_nothing_until_the_operator_confirms_it() -> io::Result<
         let output = fixture
             .command(route)
             .env_remove("IX_CONFIG_ROOT")
+            .env("PATH", &fixture.command_root)
+            .env("DOCKER_HOST", "unix:///fixture/docker.sock")
             .output()?;
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stderr, b"");
         Ok(())
     };
     let read = ["config", "get", "theme"];
+    let cleanup = ["local", "ephemeral", "cleanup"];
     // The npm `ix` stores this for `config set telemetry.enabled false`.
     private_file(&fixture.consent(), YES)?;
     run(&read)?;
+    run(&cleanup)?;
     run(&["config", "set", "theme", "dark"])?;
     run(&read)?;
     assert!(!fixture.record().exists());
@@ -280,6 +284,9 @@ fn a_stored_true_records_nothing_until_the_operator_confirms_it() -> io::Result<
     run(&["config", "set", "telemetry.enabled", "true"])?;
     run(&read)?;
     let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+    run(&cleanup)?;
+    let _ = event(&fixture.record(), "local_ephemeral", "ok")?;
     fs::remove_file(fixture.record())?;
     // That edit is itself recorded, unless a busy host ends the delivery early.
     run(&["config", "set", "theme", "light"])?;
