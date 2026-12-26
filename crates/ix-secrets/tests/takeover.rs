@@ -375,7 +375,7 @@ fn a_changed_identity_is_busy_only_after_a_valid_read() -> Result {
         assert!(!pending.exists());
         match changed {
             Some(content) => {
-                assert_eq!(fs::read(home.root.join("secrets.key"))?, content.as_bytes())
+                assert_eq!(fs::read(home.root.join("secrets.key"))?, content.as_bytes());
             }
             None => assert!(!home.root.join("secrets.key").exists()),
         }
