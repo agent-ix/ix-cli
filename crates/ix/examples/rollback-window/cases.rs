@@ -123,8 +123,8 @@ impl Site<'_> {
         Ok(result)
     }
 
-    fn no_launch(&self, host: &Path, root: &str, reason: &str) -> Test {
-        let marker = self.home.join("unauthorized-launch");
+    fn launch_probe(&self, host: &Path, root: &str) -> Test<(Output, PathBuf)> {
+        let marker = self.home.join("launch-probe");
         let output = self.run(
             host,
             &[
@@ -136,8 +136,21 @@ impl Site<'_> {
                 marker.to_str().ok_or("marker")?,
             ],
         )?;
+        Ok((output, marker))
+    }
+
+    fn no_launch(&self, host: &Path, root: &str, reason: &str) -> Test {
+        let (output, marker) = self.launch_probe(host, root)?;
         refused(&output, reason);
         assert!(!marker.try_exists()?);
+        let records = String::from_utf8(output.stderr)?;
+        let last: Value = serde_json::from_str(
+            records
+                .lines()
+                .last()
+                .ok_or("missing dispatch diagnostic")?,
+        )?;
+        assert_eq!(last.get("kind"), Some(&json!(reason)), "{records}");
         Ok(())
     }
 
@@ -698,22 +711,69 @@ fn damaged_authority(lab: &Lab) -> Test {
     site.listen(&site.active())
 }
 
+/// Distinguish the catalog decision from an unrelated loss of artifact trust.
+#[implements("FR-214-AC-10")]
+fn other_activation(inventory: &Value, expected: &Value) -> Test<(Value, Value, Value)> {
+    let [row] = inventory
+        .as_array()
+        .ok_or("expected an inventory")?
+        .as_slice()
+    else {
+        return Err("expected only the catalog module".into());
+    };
+    if row.pointer("/artifact/module").and_then(Value::as_str) != Some("agent-ix/other")
+        || row.get("ineligible") != Some(expected)
+    {
+        return Err(
+            format!("expected agent-ix/other with ineligible={expected}, got {row}").into(),
+        );
+    }
+    let field = |name: &str| {
+        row.get(name)
+            .filter(|value| !value.is_null())
+            .cloned()
+            .ok_or("missing selected identity")
+    };
+    Ok((field("artifact")?, field("receipt")?, field("activation")?))
+}
+
+#[implements("FR-214-AC-5", "FR-214-AC-10")]
 fn withdrawn(lab: &Lab) -> Test {
     let catalog = lab.site("enriched-catalog")?;
     success(&catalog.install("reader")?);
     success(&catalog.install("writer")?);
     catalog.add_catalog()?;
     catalog.approve(&lab.broken, &["install", "agent-ix/other"]);
+    let inventory = || catalog.record(&lab.writer, &["modules", "--json"]);
+    let installed = other_activation(&inventory()?, &Value::Null)?;
+    let (allowed, marker) = catalog.launch_probe(&lab.writer, "other")?;
+    success(&allowed);
+    // The empty argument list ends at the newline. Environment names follow it.
+    assert!(fs::read(&marker)?.starts_with(b"\n"));
+    fs::remove_file(&marker)?;
     let index = lab.directory.join("ix-index.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&index)?)?;
     let digest = document
         .pointer("/entries/0/release/artifacts/0/digest")
         .ok_or("no digest")?
         .clone();
-    document.as_object_mut().ok_or("invalid fixture document")?.insert("withdrawals".to_owned(),json!([{"module":"agent-ix/other","version":"1.0.0","digests":[digest],"status":"blocked","revision":1,"reason":"qualification block"}]));
+    let decision = json!({
+        "module": "agent-ix/other", "version": "1.0.0", "digests": [digest],
+        "status": "blocked", "revision": 1, "reason": "qualification block"
+    });
+    document
+        .as_object_mut()
+        .ok_or("invalid fixture document")?
+        .insert("withdrawals".to_owned(), json!([decision]));
     fs::write(&index, serde_json::to_vec(&document)?)?;
     success(&catalog.run(&lab.broken, &["search", "other", "--refresh", "--json"])?);
-    catalog.no_launch(&lab.writer, "other", "release_withdrawn")?;
+    // Inventory reports the withdrawal. An already ineligible command root
+    // is refused by the registry before dispatch can inspect a live route.
+    assert_eq!(
+        other_activation(&inventory()?, &json!("release_withdrawn"))?,
+        installed
+    );
+    catalog.no_launch(&lab.writer, "other", "trust_denied")?;
     let directory = catalog.state().join("marketplace");
     let ledger = directory
         .read_dir()?
@@ -750,6 +810,32 @@ fn withdrawn(lab: &Lab) -> Test {
     isolated.refuse(|| isolated.rollback(READER))?;
     catalog.refuse(|| catalog.rollback(READER))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ix_trace_rs::trace;
+
+    #[test]
+    #[trace("FR-214-AC-10")]
+    fn a_generic_trust_refusal_is_not_evidence_of_a_withdrawal() -> Test {
+        let mut rows = json!([{
+            "artifact": {"module":"agent-ix/other","version":"1.0.0"},
+            "receipt": 1, "activation": 2, "ineligible": null
+        }]);
+        let selected = other_activation(&rows, &Value::Null)?;
+        let blocked = json!("release_withdrawn");
+        *rows.pointer_mut("/0/ineligible").ok_or("missing status")? = json!("trust_denied");
+        assert!(other_activation(&rows, &blocked).is_err());
+        *rows.pointer_mut("/0/ineligible").ok_or("missing status")? = blocked.clone();
+        assert_eq!(other_activation(&rows, &blocked)?, selected);
+        *rows
+            .pointer_mut("/0/activation")
+            .ok_or("missing activation")? = json!(3);
+        assert_ne!(other_activation(&rows, &blocked)?, selected);
+        Ok(())
+    }
 }
 
 #[implements(
