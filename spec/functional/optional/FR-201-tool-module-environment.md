@@ -34,7 +34,7 @@ are planned in AGE-2379.
 | `agent-ix/quire` | Module and schema roots, self-test programs | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUIRE_SELFTEST_CACHE_DIR` |
 | `agent-ix/quire` | `quire validate` can start `quoin` | Every variable of `agent-ix/quoin` |
 | `agent-ix/quoin` | Module and schema roots | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUOIN_MODULE_PATHS`, `QUOIN_SEMANTIC_ROOT` |
-| `agent-ix/quoin` | Settings and programs | `QUOIN_ORG`, `QUIRE_DRIVER_BIN`, `FILAMENT_ANALYZE_BIN`, `QUOIN_SELFTEST_CACHE_DIR`, `VISUAL`, `EDITOR` |
+| `agent-ix/quoin` | Settings and programs | `QUOIN_ORG`, `QUIRE_DRIVER_BIN`, `FILAMENT_ANALYZE_BIN`, `FSL_DRIVER_BIN`, `Z3_BIN`, `CVC5_BIN`, `QUOIN_SELFTEST_CACHE_DIR`, `VISUAL`, `EDITOR` |
 | `agent-ix/quoin` | `git` and network | `SSH_AUTH_SOCK`, `GIT_*`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms |
 | `agent-ix/quoin` | Build facts that `quoin observe` records | `CI`, `GITHUB_ACTIONS`, `GITHUB_JOB`, `RUNNER_ARCH`, `RUNNER_OS`, `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER`, `CARGO_BUILD_RUSTDOC`, `CARGO_BUILD_RUSTDOCFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_INCREMENTAL`, `CARGO_PROFILE_DEV_DEBUG`, `CARGO_PROFILE_TEST_DEBUG`, `CARGO_TARGET_*`, `CLIPPY_CONF_DIR`, `RUSTC`, `RUSTC_BOOTSTRAP`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTC_WRAPPER`, `RUSTDOC`, `RUSTDOCFLAGS`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `RUST_TEST_NOCAPTURE` |
 
