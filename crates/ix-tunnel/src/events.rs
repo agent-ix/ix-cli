@@ -158,6 +158,10 @@ impl<'a> OperationEvents<'a> {
         self.report.exposure = Some(state);
     }
 
+    pub(crate) const fn exposure_state(&self) -> Option<ExposureLifecycleState> {
+        self.report.exposure
+    }
+
     pub(crate) fn finish(mut self, error: Option<ErrorCode>) {
         self.report.error = error.map(|code| code.as_str().to_owned());
         self.sink.emit(TunnelEvent::Finished(self.report));
