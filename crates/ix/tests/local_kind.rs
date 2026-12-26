@@ -692,9 +692,9 @@ fn a_throwaway_environment_deploys_runs_and_leaves_nothing() -> Test {
     // A late run is interrupted too, because cleanup leaves the cluster of a live run.
     let started = operator.path("work/name").exists();
     run(Command::new("/bin/kill").args(["-INT", &child.id().to_string()]))?;
-    let status = child.wait()?;
-    assert!(started, "the command did not start: {status}");
-    assert_eq!(status.code(), Some(130));
+    let ended = child.wait()?;
+    assert!(started, "the command did not start: {ended}");
+    assert_eq!(ended.code(), Some(130));
     let name = fs::read_to_string(operator.path("work/name"))?;
     operator.assert_gone(name.trim())?;
     assert!(fs::read_to_string(operator.path("work/logs/pods.txt"))?.contains("kube-system"));
