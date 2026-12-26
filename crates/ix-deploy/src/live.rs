@@ -732,11 +732,6 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         command: &HelmUpgrade,
     ) -> Result<(), DeployError> {
         let key = release.key();
-        self.progress
-            .event(DeployEvent::Phase(key.clone(), DeployPhase::Secrets));
-        self.ensure_namespace(key.namespace())?;
-        self.ensure_namespace(&release.workload_namespace)?;
-        self.write_secrets(release)?;
         let revisions = self.revisions(key)?;
         let unchanged = match expected {
             ReleaseObservation::Absent => revisions.is_empty() && change == Change::Install,
@@ -753,6 +748,11 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         }
         let intent = release.intent()?;
         let admitted = self.admit(release, &revisions)?;
+        self.progress
+            .event(DeployEvent::Phase(key.clone(), DeployPhase::Secrets));
+        self.ensure_namespace(key.namespace())?;
+        self.ensure_namespace(&release.workload_namespace)?;
+        self.write_secrets(release)?;
         let mut labels = format!("{INTENT_LABEL}={}", revision::intent_label(intent));
         if let Some(image) = self.images.get(key) {
             labels = format!("{labels},{IMAGE_LABEL}={image}");

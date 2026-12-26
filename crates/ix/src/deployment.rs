@@ -479,7 +479,7 @@ impl Inputs {
     }
 
     /// Read the operator values of every selected chart, then its verified package.
-    #[implements("FR-107-AC-2", "FR-108-AC-2", "FR-114-AC-1")]
+    #[implements("FR-107-AC-2", "FR-108-AC-2", "FR-113-AC-1", "FR-114-AC-1")]
     fn acquire(
         &self,
         catalog: &Catalog,
@@ -504,6 +504,7 @@ impl Inputs {
         }
         let mut packages = Vec::new();
         for (selection, site) in selections {
+            let anonymous_public = matches!(&selection, Selection::Public(_, _));
             let package: StoredChart = match selection {
                 Selection::Public(organization, repository) => {
                     catalog
@@ -521,7 +522,7 @@ impl Inputs {
                 )
                 .into());
             }
-            packages.push((package, site));
+            packages.push((package, site, anonymous_public));
         }
         let (excluded_children, advertised_versions) =
             child_reporting(charts, tags, selected.latest);
@@ -533,7 +534,7 @@ impl Inputs {
     }
 
     /// Compile acquired charts into a plan for one cluster.
-    #[implements("FR-107-AC-3", "FR-108-AC-2")]
+    #[implements("FR-107-AC-3", "FR-108-AC-2", "FR-113-AC-1")]
     fn compile(
         &self,
         acquired: &Acquired,
@@ -543,11 +544,12 @@ impl Inputs {
         let packages = acquired
             .packages
             .iter()
-            .map(|(package, site)| ImagePackage {
+            .map(|(package, site, anonymous_public)| ImagePackage {
                 chart: &package.chart,
                 manifest: &package.manifest,
                 archive: &package.package,
                 site: site.clone(),
+                anonymous_public: *anonymous_public,
             })
             .collect();
         Ok(plan_image(
@@ -567,7 +569,7 @@ impl Inputs {
 
 /// Verified charts with the operator's values, independent of a cluster.
 struct Acquired {
-    packages: Vec<(StoredChart, Option<(PathBuf, Values)>)>,
+    packages: Vec<(StoredChart, Option<(PathBuf, Values)>, bool)>,
     excluded_children: BTreeSet<ReleaseName>,
     advertised_versions: BTreeMap<ReleaseName, ChartTag>,
 }
