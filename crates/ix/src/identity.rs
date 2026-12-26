@@ -5,6 +5,7 @@
 
 mod accounts;
 mod admin;
+mod events;
 #[cfg(test)]
 mod fixture;
 mod kube;
@@ -13,6 +14,7 @@ mod settings;
 
 pub(crate) use admin::BootstrapReport;
 pub(crate) use admin::{admit_render, seed_admin};
+pub(crate) use events::IdentityEvent;
 pub(crate) use principal::OpenApi;
 
 use std::borrow::Cow;
@@ -23,6 +25,7 @@ use std::process::ExitCode;
 use clap::ArgMatches;
 use ix_cluster::{Cluster, Executor, SystemExecutor, Target};
 use ix_config::LocalIngress;
+use ix_lifecycle::EventSink;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow};
@@ -147,6 +150,34 @@ pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    run_observed(route, args, output, &mut |_| {})
+}
+
+pub(crate) fn run_observed(
+    route: &[&str],
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    sink: &mut dyn EventSink<IdentityEvent>,
+) -> Result<ExitCode, HostError> {
+    let mut events = events::Events::new(sink);
+    let report = run_operation(route, args, &mut events);
+    let error = match &report {
+        Ok(report) => report.status.as_ref().map(|error| error.code.as_str()),
+        Err(error) => Some(error.stable_code()),
+    };
+    events.finish(error);
+    render(
+        &format!("ix local auth {}", route.join(" ")),
+        report?,
+        output,
+    )
+}
+
+fn run_operation(
+    route: &[&str],
+    args: &ArgMatches,
+    events: &mut events::Events<'_>,
+) -> Result<Report, HostError> {
     let request = Operation::parse(route, args)?;
     let executor = SystemExecutor::process()?;
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
@@ -157,7 +188,7 @@ pub(crate) fn run(
     let client = kube::Client::new(&executor, &context);
     let mut report = match request {
         Operation::Account(request) => {
-            accounts::run(request, &client, || protected_input(&executor))?
+            accounts::run(request, &client, || protected_input(&executor), events)?
         }
         Operation::Recover(selector) => {
             let _lease = cluster.lease()?;
@@ -166,7 +197,7 @@ pub(crate) fn run(
             let domain = ingress.hosts.first().ok_or_else(|| {
                 Failure::invalid("Recovery requires a configured internal domain.")
             })?;
-            admin::recover(&client, selector.as_ref(), domain)?
+            admin::recover_observed(&client, selector.as_ref(), domain, events)?
         }
         Operation::Issue(request) => request.issue(&client)?,
         Operation::Settings(request) => {
@@ -175,15 +206,11 @@ pub(crate) fn run(
             } else {
                 None
             };
-            settings::run(request, &client, || protected_input(&executor))?
+            settings::run(request, &client, || protected_input(&executor), events)?
         }
     };
     report.field("Cluster", cluster.target().name());
-    render(
-        &format!("ix local auth {}", route.join(" ")),
-        report,
-        output,
-    )
+    Ok(report)
 }
 
 enum Operation {
