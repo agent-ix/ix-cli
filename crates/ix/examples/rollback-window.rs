@@ -223,32 +223,87 @@ impl Lab {
             &manifest("agent-ix/other", "other"),
             &[],
         )?;
+        let catalog = lab.directory.join("catalog");
+        fs::create_dir(&catalog)?;
+        fs::hard_link(
+            lab.directory.join("ix-index.json"),
+            catalog.join("ix-index.json"),
+        )?;
         for (name, binary) in [
             ("reader", &lab.reader),
             ("broken", &lab.broken),
             ("writer", &lab.writer),
+            ("bundled", &lab.writer),
         ] {
             let dir = lab.directory.join(name);
             fs::create_dir(&dir)?;
-            let status = run(command(&lab.directory, &lab.dist)
+            let mut archive = command(&lab.directory, &lab.dist);
+            archive
                 .current_dir(std::env::current_dir()?)
                 .args(["archive", "--binary"])
                 .arg(binary)
                 .arg("--dir")
-                .arg(&dir))?;
-            success(&status);
+                .arg(&dir);
+            if name == "bundled" {
+                archive.arg("--catalog").arg(&catalog);
+            }
+            success(&run(&mut archive)?);
         }
+        lab.check_candidate()?;
         Ok(lab)
+    }
+
+    /// Cross-check the writer report against both published metadata surfaces.
+    fn check_candidate(&self) -> Test {
+        let metadata = self.directory.join("writer");
+        let file = metadata
+            .read_dir()?
+            .filter_map(Result::ok)
+            .map(|file| file.path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .ok_or("no archive record")?;
+        let archive: Value = serde_json::from_slice(&fs::read(file)?)?;
+        let host: Value = serde_json::from_slice(
+            &run(command(&self.directory, &self.writer).args(["version", "--json"]))?.stdout,
+        )?;
+        let report = host.get("state_formats").ok_or("no writer declarations")?;
+        assert_eq!(
+            report,
+            &json!({"catalog-sources":1,"module-generations":1,"module-authority":1,"tunnel-exposures":1})
+        );
+        assert_eq!(archive.get("state_formats"), Some(report));
+        success(&run(command(&self.directory, &self.dist)
+            .current_dir(std::env::current_dir()?)
+            .arg("assemble")
+            .arg("--dir")
+            .arg(&metadata)
+            .args(["--previous", "rust-v0.1.0"]))?);
+        let published: Value = serde_json::from_slice(&fs::read(metadata.join("candidate.json"))?)?;
+        assert_eq!(published.pointer("/platforms/0"), Some(&archive));
+        assert_eq!(
+            published.pointer("/previous/revision"),
+            Some(&json!(READER))
+        );
+        Ok(())
     }
 
     fn site(&self, name: &str) -> Test<Site<'_>> {
         let home = self.directory.join(name);
         fs::create_dir(&home)?;
         fs::create_dir(home.join("state"))?;
-        let site = Site { lab: self, home };
-        CatalogSources::new(site.state().join("marketplace"))
-            .add(package::source(&self.directory)?)?;
-        Ok(site)
+        let tools = home.join("tools");
+        fs::create_dir(&tools)?;
+        for program in ["helm", "kubectl", "docker"] {
+            fs::hard_link(self.directory.join("demo/bin/demo"), tools.join(program))?;
+        }
+        let link = home.join("demo");
+        fs::create_dir_all(link.join("bin"))?;
+        fs::hard_link(self.directory.join("demo/bin/demo"), link.join("bin/demo"))?;
+        fs::write(link.join("ix-module.toml"), manifest(DEMO, "demo"))?;
+        Ok(Site { lab: self, home })
     }
 }
 
@@ -258,6 +313,12 @@ struct Site<'a> {
 }
 
 impl Site<'_> {
+    fn add_catalog(&self) -> Test {
+        CatalogSources::new(self.state().join("marketplace"))
+            .add(package::source(&self.lab.directory)?)?;
+        Ok(())
+    }
+
     fn state(&self) -> PathBuf {
         self.home.join("state")
     }
@@ -266,7 +327,17 @@ impl Site<'_> {
     }
 
     fn run(&self, host: &Path, args: &[&str]) -> Test<Output> {
-        run(command(&self.home, host).args(args))
+        let path = std::env::join_paths([
+            self.home.join("tools"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])?;
+        let output = run(command(&self.home, host)
+            .env("PATH", path)
+            .env("IX_WINDOW_SENTINEL", "synthetic")
+            .args(args))?;
+        assert!(!self.home.join("broker-effect").try_exists()?);
+        Ok(output)
     }
 
     fn approve(&self, host: &Path, args: &[&str]) {
@@ -294,10 +365,7 @@ impl Site<'_> {
     }
 
     fn link(&self, host: &Path) {
-        self.approve(
-            host,
-            &["link", self.lab.directory.join("demo").to_str().unwrap()],
-        );
+        self.approve(host, &["link", self.home.join("demo").to_str().unwrap()]);
     }
 }
 

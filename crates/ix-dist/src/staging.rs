@@ -116,8 +116,6 @@ fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) ->
     // Serialize staging operations independently of operator publications.
     let directory = root.join("bin");
     fs::create_dir_all(&directory).map_err(Error::storage(&directory))?;
-    let selector = fs::File::open(&directory).map_err(Error::storage(&directory))?;
-    selector.try_lock().map_err(incompatible)?;
     let link = root.join("bin").join(BINARY);
     let relative = |revision: &str| Path::new("../revisions").join(revision).join(BINARY);
     let installed = root.join("revisions").join(revision);
@@ -145,6 +143,10 @@ fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) ->
     };
     let previous = current.as_ref().map(|link| directory.join(link));
     let proof = admit_switch(previous.as_deref(), &binary)?;
+    // Take the operator lock first. If an operator root aliases bin,
+    // the nonblocking selector acquisition refuses instead of deadlocking.
+    let selector = fs::File::open(&directory).map_err(Error::storage(&directory))?;
+    selector.try_lock().map_err(incompatible)?;
     let stage = tempfile::tempdir_in(root).map_err(Error::storage(root))?;
     let staged = stage.path().join(BINARY);
     symlink(relative(revision), &staged).map_err(Error::storage(&staged))?;
