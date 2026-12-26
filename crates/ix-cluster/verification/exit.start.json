@@ -1,0 +1,47 @@
+{
+  "format": "filament.state.snapshot/v1",
+  "identity": {
+    "authority": "agent-ix",
+    "identity": "ix://ix-cli/cluster-exit/data/start"
+  },
+  "model": {
+    "identity": "ix-cli/cluster-exit"
+  },
+  "observation": "current",
+  "anchor": {
+    "kind": "initialization",
+    "name": "start"
+  },
+  "populations": [
+    {
+      "population": "ix://ix-cli/cluster-exit/clusters",
+      "complete": true,
+      "objects": [
+        {
+          "key": "c1",
+          "type": "ix://ix-cli/cluster-exit/Cluster",
+          "fields": {
+            "state": {
+              "variant": {
+                "type": "ix://ix-cli/cluster-exit/State",
+                "case": "Absent"
+              }
+            },
+            "reported": {
+              "variant": {
+                "type": "ix://ix-cli/cluster-exit/State",
+                "case": "Absent"
+              }
+            },
+            "appFailed": {
+              "boolean": false
+            },
+            "exit": {
+              "integer": "0"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

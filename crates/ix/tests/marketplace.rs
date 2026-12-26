@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use ix_cli_kit::Outcome;
 use ix_marketplace::lifecycle::{
@@ -21,9 +22,9 @@ use ix_marketplace::lifecycle::{
     Installer, Uninterrupted,
 };
 use ix_marketplace::{
-    CatalogCache, CatalogError, CatalogFetcher, CatalogIndex, CatalogSource, INDEX_FILENAME,
-    InstallScope, Marketplace, ModuleName, ModuleRequest, OFFICIAL_INDEX_URL, PackageFetcher,
-    PackageLocation, ResolutionRequest, SearchMode, SourceLocation, TargetPlatform,
+    CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource,
+    INDEX_FILENAME, InstallScope, Marketplace, ModuleName, ModuleRequest, OFFICIAL_INDEX_URL,
+    PackageFetcher, PackageLocation, ResolutionRequest, SearchMode, SourceLocation, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -307,6 +308,42 @@ fn an_unpublished_official_catalog_is_skipped_with_one_note() {
 /// The published directory behind the address of the official index.
 struct Published(PathBuf);
 
+/// The official address with or without a published index, which records its package requests.
+struct Recorded {
+    published: Option<Published>,
+    packages: Mutex<Vec<String>>,
+}
+
+impl CatalogFetcher for Recorded {
+    fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        match &self.published {
+            Some(published) => published.fetch(source),
+            None => Err(CatalogError::new(
+                CatalogErrorCode::SourceUnpublished,
+                "no published index",
+            )),
+        }
+    }
+}
+
+impl PackageFetcher for Recorded {
+    fn fetch_package(
+        &self,
+        source: &CatalogSource,
+        location: &PackageLocation,
+        limit: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        self.packages
+            .lock()
+            .expect("package requests")
+            .push(location.as_str().to_owned());
+        self.published
+            .as_ref()
+            .expect("a package request without a published index")
+            .fetch_package(source, location, limit)
+    }
+}
+
 impl CatalogFetcher for Published {
     fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
         let SourceLocation::Official { endpoint } = source.location() else {
@@ -329,68 +366,62 @@ impl PackageFetcher for Published {
     }
 }
 
-/// Publish a `quire` command that prints one setting and one credential variable.
+/// Publish a command that prints one setting and one credential variable.
 #[cfg(unix)]
-fn publish_quire(directory: &Path) {
-    let manifest = r#"
+fn publish_command(directory: &Path, name: &str) {
+    let manifest = format!(
+        r#"
         manifest_version = 1
-        id = "agent-ix/quire"
+        id = "agent-ix/{name}"
         version = "1.0.0"
         [compatibility]
         host = "*"
         [[commands]]
-        root = "quire"
+        root = "{name}"
         routes = [
-          { path = [], help = "Run", executable = { entrypoint = "bin/run", mode = "passthrough" } },
+          {{ path = [], help = "Run", executable = {{ entrypoint = "bin/run", mode = "passthrough" }} }},
         ]
-    "#;
+    "#
+    );
     let program = b"#!/bin/sh\necho \"schemas=$IX_SCHEMA_PATH token=$GITHUB_TOKEN\"\n";
-    package::publish_files(directory, manifest, &[("bin/run", program, 0o500)], &[])
+    package::publish_files(directory, &manifest, &[("bin/run", program, 0o500)], &[])
         .expect("publish");
 }
 
+/// Resolve `names` from the official source with a new index read and install them online.
 #[cfg(unix)]
-#[trace("FR-186-AC-1", "FR-201-AC-2")]
-#[test]
-fn a_fresh_root_searches_and_installs_from_the_official_source() {
-    let published = tempdir().expect("published directory");
-    publish_quire(published.path());
-
-    // The host itself supplies the source. Nothing is registered.
-    let root = tempdir().expect("user root");
-    let listed = result(&ix_with(
-        root.path(),
-        "on",
-        ["marketplace", "list", "--json"],
-    ));
-    let sources: Vec<CatalogSource> = serde_json::from_value(listed).expect("sources");
-    assert_eq!(sources, [CatalogSource::official().expect("official")]);
-
-    let fetcher = Published(published.path().to_owned());
-    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
-    let marketplace =
-        Marketplace::try_new(sources.clone(), cache.clone(), Published(fetcher.0.clone()))
-            .expect("marketplace");
+fn install_online<F: PackageFetcher>(
+    root: &Path,
+    cache: &CatalogCache,
+    fetcher: &F,
+    names: &[&str],
+) {
+    let sources = [CatalogSource::official().expect("official")];
     let platform = TargetPlatform::try_new(&format!("{OS}/{ARCH}")).expect("platform");
-    let scope = InstallScope::user(root.path()).expect("scope");
-    let resolution = marketplace
+    let scope = InstallScope::user(root).expect("scope");
+    let roots = names
+        .iter()
+        .map(|name| ModuleRequest {
+            name: ModuleName::try_new(name).expect("name"),
+            publisher: None,
+            version: "*".parse().expect("requirement"),
+            source: None,
+        })
+        .collect::<Vec<_>>();
+    let resolution = Marketplace::try_new(sources.to_vec(), cache.clone(), Shared(fetcher))
+        .expect("marketplace")
         .resolve(
             ResolutionRequest {
                 scope: &scope,
                 platform: &platform,
-                roots: &[ModuleRequest {
-                    name: ModuleName::try_new("quire").expect("name"),
-                    publisher: None,
-                    version: "*".parse().expect("requirement"),
-                    source: None,
-                }],
+                roots: &roots,
                 pins: &[],
             },
             SearchMode::Refresh,
             1,
         )
         .expect("resolve");
-    let artifacts = CatalogArtifacts::new(&sources, &cache, &fetcher, ArtifactLimits::default());
+    let artifacts = CatalogArtifacts::new(&sources, cache, fetcher, ArtifactLimits::default());
     let authority = AuthorityStore::new(&scope);
     let admission = CanonicalAdmission::new(
         env!("CARGO_PKG_VERSION").parse().expect("host version"),
@@ -423,6 +454,88 @@ fn a_fresh_root_searches_and_installs_from_the_official_source() {
             &Uninterrupted,
         )
         .expect("install");
+}
+
+/// Lends one fetcher to the marketplace while the artifact reader uses it too.
+#[cfg(unix)]
+struct Shared<'a, F>(&'a F);
+
+#[cfg(unix)]
+impl<F: CatalogFetcher> CatalogFetcher for Shared<'_, F> {
+    fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        self.0.fetch(source)
+    }
+}
+
+#[cfg(unix)]
+#[trace("FR-116-AC-4", "FR-187-AC-1")]
+#[test]
+fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
+    let bundle = tempdir().expect("bundled catalog");
+    publish_command(bundle.path(), "quire");
+    let published = tempdir().expect("published directory");
+    publish_command(published.path(), "quire");
+    publish_command(published.path(), "quoin");
+
+    for (index, names, requested) in [
+        (None, &["quire"][..], &[][..]),
+        (
+            Some(Published(published.path().to_owned())),
+            &["quire", "quoin"],
+            &["quoin-1.0.0.tar"],
+        ),
+    ] {
+        let root = tempdir().expect("user root");
+        let cache =
+            CatalogCache::new(root.path().join("cache/marketplace")).with_bundle(bundle.path());
+        let fetcher = Recorded {
+            published: index,
+            packages: Mutex::default(),
+        };
+        install_online(root.path(), &cache, &fetcher, names);
+        assert_eq!(
+            *fetcher.packages.lock().expect("package requests"),
+            requested
+        );
+        let modules = result(&ix_with(root.path(), "on", ["modules", "--json"]));
+        let installed = modules
+            .as_array()
+            .expect("modules")
+            .iter()
+            .map(|module| module["artifact"]["module"].as_str().expect("module ID"))
+            .collect::<Vec<_>>();
+        let expected = names
+            .iter()
+            .map(|name| format!("agent-ix/{name}"))
+            .collect::<Vec<_>>();
+        assert_eq!(installed, expected);
+    }
+}
+
+#[cfg(unix)]
+#[trace("FR-186-AC-1", "FR-201-AC-2")]
+#[test]
+fn a_fresh_root_searches_and_installs_from_the_official_source() {
+    let published = tempdir().expect("published directory");
+    publish_command(published.path(), "quire");
+
+    // The host itself supplies the source. Nothing is registered.
+    let root = tempdir().expect("user root");
+    let listed = result(&ix_with(
+        root.path(),
+        "on",
+        ["marketplace", "list", "--json"],
+    ));
+    let sources: Vec<CatalogSource> = serde_json::from_value(listed).expect("sources");
+    assert_eq!(sources, [CatalogSource::official().expect("official")]);
+
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    install_online(
+        root.path(),
+        &cache,
+        &Published(published.path().to_owned()),
+        &["quire"],
+    );
 
     let found = result(&ix_with(
         root.path(),

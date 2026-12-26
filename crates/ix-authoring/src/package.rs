@@ -103,6 +103,7 @@ pub fn publish_package<'a>(
 }
 
 /// Adds the artifact to the current index without changing any published release.
+#[implements("FR-138-AC-3")]
 fn release(
     module: &InspectedModule,
     artifact: PlatformArtifact,
@@ -144,6 +145,7 @@ fn release(
         })
         .map(|position| entries.remove(position));
     let mut release = CatalogRelease {
+        host: Some(manifest.compatibility.host.clone()),
         artifacts: Vec::new(),
         dependencies: Vec::new(),
         contributions: module.contributions().to_vec(),
@@ -153,7 +155,7 @@ fn release(
             return Err(conflict());
         }
         if let Some(current) = entry.release() {
-            if current.contributions != release.contributions {
+            if current.contributions != release.contributions || current.host != release.host {
                 return Err(conflict());
             }
             release.clone_from(current);

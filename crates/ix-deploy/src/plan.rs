@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest::{Context, SHA256};
+use ix_cluster::{ReleaseDegraded, ReleaseState, ReleaseUnknown};
 use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
@@ -257,19 +258,9 @@ impl Intent {
     pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
-
-    /// Intent of a record that names none. It never equals a selected intent.
-    pub(crate) fn of_record(record: &[u8]) -> Self {
-        let mut digest = Context::new(&SHA256);
-        add_part(&mut digest, b"recorded release");
-        add_part(&mut digest, record);
-        let mut bytes = [0; 32];
-        bytes.copy_from_slice(digest.finish().as_ref());
-        Self(bytes)
-    }
 }
 
-/// Provider-confirmed release state. A present release without matching intent is indeterminate.
+/// Provider-confirmed evidence of one release.
 #[derive(Clone, Copy)]
 pub enum ReleaseObservation {
     /// The exact release was confirmed absent.
@@ -278,15 +269,80 @@ pub enum ReleaseObservation {
     Deployed {
         /// Helm release revision.
         revision: u64,
-        /// Evidence of the intent applied to this revision, when available.
+        /// Intent that this revision records, if it records one.
         intent: Option<Intent>,
-        /// All expected and revision-matching workloads are ready.
-        ready: bool,
+        /// First observed reason that the release needs work.
+        degraded: Option<ReleaseDegraded>,
     },
     /// A failed revision may be upgraded after its ownership is verified.
     Failed,
     /// Release authority, revision or result cannot be established.
-    Unknown,
+    Unknown(ReleaseUnknown),
+}
+
+impl ReleaseObservation {
+    /// The state of this release for the selected intent.
+    #[must_use]
+    #[implements("FR-210-AC-1", "FR-210-AC-2", "FR-210-AC-5")]
+    pub fn state(self, selected: Intent) -> ReleaseState {
+        let reason = match self {
+            Self::Absent => return ReleaseState::Absent {},
+            Self::Unknown(reason) => return ReleaseState::Unknown { reason },
+            Self::Failed => ReleaseDegraded::HelmFailed,
+            Self::Deployed { intent, .. } if intent != Some(selected) => {
+                ReleaseDegraded::IntentDiffers
+            }
+            Self::Deployed { degraded: None, .. } => return ReleaseState::Ready {},
+            Self::Deployed {
+                degraded: Some(reason),
+                ..
+            } => reason,
+        };
+        ReleaseState::Degraded { reason }
+    }
+}
+
+/// State of a release that no observation proves.
+pub(crate) const UNREADABLE: ReleaseState = ReleaseState::Unknown {
+    reason: ReleaseUnknown::Unreadable,
+};
+
+/// Whether no workload of a deployed release has work left.
+pub(crate) const fn is_settled(degraded: Option<ReleaseDegraded>) -> bool {
+    matches!(degraded, None | Some(ReleaseDegraded::ScaledToZero))
+}
+
+/// The state that an observation proves. A failed observation proves none.
+#[implements("FR-210-AC-4")]
+fn observed_state(
+    observed: &Result<ReleaseObservation, DeployError>,
+    intent: Intent,
+) -> ReleaseState {
+    observed
+        .as_ref()
+        .map_or(UNREADABLE, |observation| observation.state(intent))
+}
+
+/// Why an operation refuses a release whose state is not known.
+#[implements("FR-110-AC-2", "FR-110-AC-6", "FR-161-AC-8", "FR-210-AC-3")]
+pub(crate) fn refusal(key: &ReleaseKey, reason: ReleaseUnknown) -> DeployError {
+    let name = key.name().as_str();
+    match reason {
+        ReleaseUnknown::OperationPending => DeployError::new(
+            DeployErrorCode::Indeterminate,
+            format!(
+                "Release {name} has an unfinished revision. Run ix local halt {name} --namespace {} to remove it.",
+                key.namespace(),
+            ),
+        ),
+        ReleaseUnknown::ForeignOwner => {
+            conflict(format!("Release {name} belongs to another chart."))
+        }
+        ReleaseUnknown::Unreadable => DeployError::new(
+            DeployErrorCode::Indeterminate,
+            format!("The state of release {name} cannot be read."),
+        ),
+    }
 }
 
 /// A prospective operation derived from current release state.
@@ -585,7 +641,8 @@ impl Plan {
 
     /// Apply admitted actions through one bound provider session.
     ///
-    /// The session owns the cluster mutation guard. Every planned release gets an outcome.
+    /// The session owns the cluster mutation guard. Every planned release gets an outcome. While
+    /// the state of one release is not known, no release is changed.
     ///
     /// # Errors
     /// Refuses the entire plan if its read-only preflight cannot establish authority
@@ -596,7 +653,8 @@ impl Plan {
         "FR-110-AC-2",
         "FR-111-AC-1",
         "FR-111-AC-3",
-        "FR-113-AC-1"
+        "FR-113-AC-1",
+        "FR-210-AC-2"
     )]
     pub fn apply(
         &self,
@@ -628,7 +686,31 @@ impl Plan {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let required = self.required_credentials()?;
-        provider.preflight(self)?;
+        let observed = provider.preflight(self)?;
+        let state =
+            |release: &DesiredRelease| observed.get(&release.key).copied().unwrap_or(UNREADABLE);
+        if self
+            .releases
+            .iter()
+            .any(|release| matches!(state(release), ReleaseState::Unknown { .. }))
+        {
+            return Ok(self
+                .releases
+                .iter()
+                .map(|release| {
+                    let report = match state(release) {
+                        ReleaseState::Unknown { reason } => {
+                            ApplyReport::refused(release, Stage::Preflight, reason)
+                        }
+                        known => {
+                            ApplyReport::new(release, known, Stage::Preflight, Outcome::Unstarted)
+                        }
+                    };
+                    provider.finished(&report);
+                    report
+                })
+                .collect());
+        }
         for requirement in &required {
             if !provider.credential_available(requirement)? {
                 return Err(unavailable(format!(
@@ -649,9 +731,14 @@ impl Plan {
                     .is_none_or(|outcome: &Outcome| !outcome.succeeded())
             });
             let mut report = if blocked {
-                ApplyReport::new(release, Stage::Preflight, Outcome::Blocked)
+                ApplyReport::new(release, state(release), Stage::Preflight, Outcome::Blocked)
             } else if stopped {
-                ApplyReport::new(release, Stage::Preflight, Outcome::Unstarted)
+                ApplyReport::new(
+                    release,
+                    state(release),
+                    Stage::Preflight,
+                    Outcome::Unstarted,
+                )
             } else {
                 apply_release(provider, release, intent, &command)
             };
@@ -690,21 +777,19 @@ fn classify(intent: Intent, current: ReleaseObservation) -> Change {
         ReleaseObservation::Absent => Change::Install,
         ReleaseObservation::Failed => Change::Upgrade,
         ReleaseObservation::Deployed {
-            intent: Some(applied),
-            ready,
+            intent: applied,
+            degraded,
             ..
         } => {
-            if applied != intent {
+            if applied != Some(intent) {
                 Change::Upgrade
-            } else if ready {
+            } else if is_settled(degraded) {
                 Change::Unchanged
             } else {
                 Change::Observe
             }
         }
-        ReleaseObservation::Deployed { intent: None, .. } | ReleaseObservation::Unknown => {
-            Change::Indeterminate
-        }
+        ReleaseObservation::Unknown(_) => Change::Indeterminate,
     }
 }
 
@@ -719,16 +804,18 @@ fn apply_release(
         Err(error) => {
             return ApplyReport::diagnostic(
                 release,
+                UNREADABLE,
                 Stage::Observe,
                 &error,
                 Outcome::Indeterminate,
             );
         }
     };
-    let change = classify(intent, current);
-    if change == Change::Indeterminate {
-        return ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate);
+    if let ReleaseObservation::Unknown(reason) = current {
+        return ApplyReport::refused(release, Stage::Observe, reason);
     }
+    let state = current.state(intent);
+    let change = classify(intent, current);
     let mode = release.scope.as_ref().map(RenderScope::mode);
     if matches!(change, Change::Install | Change::Upgrade)
         && mode
@@ -740,21 +827,24 @@ fn apply_release(
     {
         return ApplyReport::diagnostic(
             release,
+            state,
             Stage::Observe,
             &conflict("The release changed between absent and deployed after its render."),
             Outcome::Failed,
         );
     }
-    let (images, nodes) = match load_images(provider, release) {
+    let (images, nodes) = match load_images(provider, release, state) {
         Ok(loaded) => loaded,
         Err(report) => return *report,
     };
     let mut report = match change {
         Change::Unchanged if images == ImageChange::Unchanged => {
-            ApplyReport::new(release, Stage::Complete, Outcome::Unchanged)
+            ApplyReport::new(release, state, Stage::Complete, Outcome::Unchanged)
         }
-        Change::Unchanged | Change::Observe => finish(provider, release, current, images),
-        Change::Indeterminate => ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate),
+        Change::Unchanged | Change::Observe => finish(provider, release, intent, current, images),
+        Change::Indeterminate => {
+            ApplyReport::new(release, state, Stage::Observe, Outcome::Indeterminate)
+        }
         change @ (Change::Install | Change::Upgrade) => {
             let sent = provider.dispatch(release, change, current, command);
             ApplyReport {
@@ -771,6 +861,7 @@ fn apply_release(
 fn load_images(
     provider: &mut impl ApplySession,
     release: &DesiredRelease,
+    state: ReleaseState,
 ) -> Result<(ImageChange, Vec<NodeLoadReport>), Box<ApplyReport>> {
     if !release.requires_local_build() {
         return Ok((ImageChange::Unchanged, Vec::new()));
@@ -778,6 +869,7 @@ fn load_images(
     let prepared = provider.prepare_image(release).map_err(|error| {
         Box::new(ApplyReport::diagnostic(
             release,
+            state,
             Stage::BuildLoad,
             &error,
             Outcome::Indeterminate,
@@ -794,13 +886,13 @@ fn load_images(
         Err(Box::new(ApplyReport {
             nodes: prepared.nodes,
             diagnostic: Some(DeployErrorCode::Indeterminate.as_str()),
-            ..ApplyReport::new(release, Stage::BuildLoad, Outcome::Indeterminate)
+            ..ApplyReport::new(release, state, Stage::BuildLoad, Outcome::Indeterminate)
         }))
     }
 }
 
 /// Decide a dispatched release from observed state, never from its reply alone.
-#[implements("FR-109-AC-3", "FR-110-AC-1", "FR-110-AC-2")]
+#[implements("FR-109-AC-3", "FR-110-AC-1", "FR-110-AC-2", "FR-210-AC-4")]
 fn settle(
     provider: &mut impl ApplySession,
     release: &DesiredRelease,
@@ -809,11 +901,12 @@ fn settle(
     images: ImageChange,
 ) -> ApplyReport {
     let observed = provider.observe(release);
+    let state = observed_state(&observed, intent);
     if let Ok(
         deployed @ ReleaseObservation::Deployed {
             revision,
             intent: Some(applied),
-            ready,
+            degraded,
         },
     ) = observed
         && applied == intent
@@ -821,63 +914,68 @@ fn settle(
         return match sent {
             Err(error) if error.code() == DeployErrorCode::Interrupted => {
                 // An interruption permits no more work, so a restart may still be missing.
-                let outcome = if ready && images == ImageChange::Unchanged {
+                let outcome = if is_settled(degraded) && images == ImageChange::Unchanged {
                     Outcome::Converged
                 } else {
                     Outcome::Indeterminate
                 };
                 ApplyReport {
                     revision: Some(revision),
-                    ..ApplyReport::diagnostic(release, Stage::Helm, &error, outcome)
+                    ..ApplyReport::diagnostic(release, state, Stage::Helm, &error, outcome)
                 }
             }
             // A refused write leaves an object behind that the revision records.
             Err(error) if error.code() == DeployErrorCode::Conflict => ApplyReport {
                 revision: Some(revision),
-                ..ApplyReport::diagnostic(release, Stage::Helm, &error, Outcome::Failed)
+                ..ApplyReport::diagnostic(release, state, Stage::Helm, &error, Outcome::Failed)
             },
-            _ => finish(provider, release, deployed, images),
+            _ => finish(provider, release, intent, deployed, images),
         };
     }
     match (observed, sent) {
         (Ok(ReleaseObservation::Absent | ReleaseObservation::Failed), Err(error))
             if !error.code().uncertain() =>
         {
-            ApplyReport::diagnostic(release, Stage::Helm, &error, Outcome::Failed)
+            ApplyReport::diagnostic(release, state, Stage::Helm, &error, Outcome::Failed)
         }
         (_, Err(error)) | (Err(error), Ok(())) => {
-            ApplyReport::diagnostic(release, Stage::Helm, &error, Outcome::Indeterminate)
+            ApplyReport::diagnostic(release, state, Stage::Helm, &error, Outcome::Indeterminate)
         }
-        _ => ApplyReport::new(release, Stage::Helm, Outcome::Indeterminate),
+        _ => ApplyReport::new(release, state, Stage::Helm, Outcome::Indeterminate),
     }
 }
 
 fn finish(
     provider: &mut impl ApplySession,
     release: &DesiredRelease,
+    intent: Intent,
     observed: ReleaseObservation,
     images: ImageChange,
 ) -> ApplyReport {
+    let state = observed.state(intent);
     let ReleaseObservation::Deployed {
-        revision, ready, ..
+        revision, degraded, ..
     } = observed
     else {
-        return ApplyReport::new(release, Stage::Observe, Outcome::Indeterminate);
+        return ApplyReport::new(release, state, Stage::Observe, Outcome::Indeterminate);
     };
-    let mut report = if ready && images == ImageChange::Unchanged {
-        ApplyReport::new(release, Stage::Complete, Outcome::Converged)
+    let mut report = if is_settled(degraded) && images == ImageChange::Unchanged {
+        ApplyReport::new(release, state, Stage::Complete, Outcome::Converged)
     } else {
-        match provider.finish(release, revision, images) {
+        let finished = provider.finish(release, revision, images);
+        // The workloads changed since the last observation.
+        let last = observed_state(&provider.observe(release), intent);
+        match finished {
             Ok(workloads) => {
                 let outcome = readiness(release, &workloads);
-                let stage = if outcome == Outcome::Converged {
+                let reached = if outcome == Outcome::Converged {
                     Stage::Complete
                 } else {
                     Stage::Readiness
                 };
                 ApplyReport {
                     workloads,
-                    ..ApplyReport::new(release, stage, outcome)
+                    ..ApplyReport::new(release, last, reached, outcome)
                 }
             }
             Err(error) => {
@@ -886,7 +984,7 @@ fn finish(
                 } else {
                     Outcome::Failed
                 };
-                ApplyReport::diagnostic(release, Stage::Readiness, &error, outcome)
+                ApplyReport::diagnostic(release, last, Stage::Readiness, &error, outcome)
             }
         }
     };
@@ -935,11 +1033,13 @@ pub trait ApplySession {
 
     /// Reobserve the bound target, reauthorize each handoff and verify all admitted effects.
     ///
-    /// This runs before the first credential lookup.
+    /// This runs before the first credential lookup and returns the observed state of every
+    /// release. If one of them is not known, no other check is needed, because nothing starts.
     ///
     /// # Errors
     /// Returns a typed refusal without effects.
-    fn preflight(&mut self, plan: &Plan) -> Result<(), DeployError>;
+    fn preflight(&mut self, plan: &Plan)
+    -> Result<BTreeMap<ReleaseKey, ReleaseState>, DeployError>;
 
     /// Check that a declared source can supply one required credential.
     ///
@@ -1054,10 +1154,14 @@ pub struct ApplyReport {
     pub stage: Stage,
     /// Verifiable outcome.
     pub outcome: Outcome,
+    /// State that was observed last.
+    pub state: ReleaseState,
     /// Confirmed Helm revision, when available.
     pub revision: Option<u64>,
     /// Stable diagnostic code, when available.
     pub diagnostic: Option<&'static str>,
+    /// Explanation of a refused release, with the command that recovers it.
+    pub message: Option<String>,
     /// Whether Helm dispatch started during this invocation.
     pub helm_started: bool,
     /// Exact node outcomes when the release required local image preparation.
@@ -1067,7 +1171,7 @@ pub struct ApplyReport {
 }
 
 impl fmt::Display for ApplyReport {
-    #[implements("FR-111-AC-2", "FR-111-AC-3", "FR-111-AC-4")]
+    #[implements("FR-111-AC-2", "FR-111-AC-3", "FR-111-AC-4", "FR-210-AC-3")]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
@@ -1085,6 +1189,10 @@ impl fmt::Display for ApplyReport {
         }
         if !self.helm_started {
             formatter.write_str(", Helm not started")?;
+        }
+        write!(formatter, ", release {}", self.state)?;
+        if let Some(message) = &self.message {
+            write!(formatter, "\n  {message}")?;
         }
         for node in &self.nodes {
             write!(formatter, "\n  Node {}: {}", node.node, label(&node.state)?)?;
@@ -1115,28 +1223,50 @@ fn label(value: &impl Serialize) -> Result<String, fmt::Error> {
 }
 
 impl ApplyReport {
-    fn new(release: &DesiredRelease, stage: Stage, outcome: Outcome) -> Self {
+    fn new(release: &DesiredRelease, last: ReleaseState, stage: Stage, outcome: Outcome) -> Self {
         Self {
             key: release.key.clone(),
             stage,
             outcome,
+            state: last,
             revision: None,
             diagnostic: None,
+            message: None,
             helm_started: false,
             nodes: Vec::new(),
             workloads: Vec::new(),
         }
     }
 
+    /// Report a release that keeps its unknown state, because no effect can start from it.
+    fn refused(release: &DesiredRelease, stage: Stage, reason: ReleaseUnknown) -> Self {
+        let error = refusal(&release.key, reason);
+        let outcome = match reason {
+            ReleaseUnknown::ForeignOwner => Outcome::Failed,
+            ReleaseUnknown::Unreadable | ReleaseUnknown::OperationPending => Outcome::Indeterminate,
+        };
+        Self {
+            message: Some(error.to_string()),
+            ..Self::diagnostic(
+                release,
+                ReleaseState::Unknown { reason },
+                stage,
+                &error,
+                outcome,
+            )
+        }
+    }
+
     fn diagnostic(
         release: &DesiredRelease,
+        last: ReleaseState,
         stage: Stage,
         error: &DeployError,
         outcome: Outcome,
     ) -> Self {
         Self {
             diagnostic: Some(error.code().as_str()),
-            ..Self::new(release, stage, outcome)
+            ..Self::new(release, last, stage, outcome)
         }
     }
 }

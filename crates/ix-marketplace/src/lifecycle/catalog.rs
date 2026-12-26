@@ -6,12 +6,13 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
+use std::path::PathBuf;
 
 use ix_trace_rs::implements;
 
 use super::artifact::{
-    ArtifactLimits, LocalArtifacts, artifact_missing, metadata_missing, package_locator,
-    release_for, too_large,
+    ArtifactLimits, LocalArtifacts, artifact_missing, contained_file, metadata_missing,
+    package_locator, release_for, too_large,
 };
 use super::model::{ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, Result};
 use crate::{
@@ -21,7 +22,7 @@ use crate::{
 
 /// Artifact reads through the transport bound to each configured source.
 ///
-/// Offline requests use local files and cached metadata only.
+/// Offline requests use local files, the bundled catalog and cached metadata only.
 pub struct CatalogArtifacts<'a, F> {
     sources: &'a [CatalogSource],
     cache: &'a CatalogCache,
@@ -59,6 +60,18 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
                     && item.publisher().as_str() == request.identity.module.publisher()
             })
             .ok_or_else(metadata_missing)
+    }
+
+    /// The release and the package directory of the bundled catalog, if it has the exact artifact.
+    #[implements("FR-116-AC-4", "FR-187-AC-1")]
+    fn bundled(
+        &self,
+        source: &CatalogSource,
+        request: ArtifactRequest<'_>,
+    ) -> Option<(PathBuf, CatalogRelease)> {
+        let (directory, index) = self.cache.bundled(source).ok()??;
+        let release = release_for(&index, request.identity).ok()?;
+        Some((directory, release))
     }
 
     fn remote_release(
@@ -103,14 +116,23 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         if matches!(source.location(), SourceLocation::Local { .. }) {
             return LocalArtifacts::new(self.sources).release(request, access);
         }
+        if let Some((_, release)) = self.bundled(source, request) {
+            return Ok(release);
+        }
         self.remote_release(source, request, access)
     }
 
-    #[implements("FR-061-AC-2", "FR-116-AC-3")]
+    #[implements("FR-061-AC-2", "FR-116-AC-3", "FR-116-AC-4", "FR-187-AC-1")]
     fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
         let source = self.source(request)?;
         if matches!(source.location(), SourceLocation::Local { .. }) {
             return LocalArtifacts::new(self.sources).open(request, access);
+        }
+        if let Some((directory, release)) = self.bundled(source, request)
+            && let Some(locator) = package_locator(&release, request.identity)
+            && let Ok(file) = contained_file(&directory, locator.as_str())
+        {
+            return Ok(Box::new(file));
         }
         if access == ArtifactAccess::Offline {
             return Err(artifact_missing(access));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Schemas registered by the shipped IX CLI and local runtime overrides (FR-075).
+//! Schemas registered by the shipped IX CLI and local runtime overrides (FR-075, FR-184).
 
 use std::collections::BTreeMap;
 
@@ -100,6 +100,19 @@ pub static UPDATE: Namespace = Namespace::new(
             .with_env("IX_UPDATE_AUTO_INSTALL"),
     ],
     None,
+);
+
+/// Clusters owns the host ports of each named cluster, outside the strict file that npm reads.
+pub static CLUSTERS: Namespace = Namespace::new(
+    NamespaceId::builtin("clusters"),
+    &[],
+    Some(&Kind::Object(
+        &[
+            Field::new("httpPort", Kind::Port, None),
+            Field::new("httpsPort", Kind::Port, None),
+        ],
+        None,
+    )),
 );
 
 /// Local owns cluster, auth audience, ingress and tunnel intent settings.
@@ -312,5 +325,43 @@ impl LocalIngress {
             values.insert("global.publicBaseUrl".to_owned(), url.clone());
         }
         values
+    }
+}
+
+/// Configured host ports of one cluster, each a number or `auto`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClusterPorts {
+    /// Host port of HTTP, if the entry has one.
+    pub http: Option<String>,
+    /// Host port of HTTPS, if the entry has one.
+    pub https: Option<String>,
+}
+
+impl ClusterPorts {
+    /// Read the entry of one cluster and no other one.
+    ///
+    /// # Errors
+    /// Returns an error for another namespace, and for a file that cannot be read or has an
+    /// invalid value.
+    #[implements("FR-184-AC-1", "FR-184-AC-2")]
+    pub fn resolve(snapshot: ConfigSnapshot, cluster: &str) -> Result<Self, ConfigError> {
+        if snapshot.namespace() != CLUSTERS.id() {
+            return Err(ConfigError::InvalidDeclaration(
+                "cluster ports require cluster settings",
+            ));
+        }
+        // A cluster name can contain a dot, so it is one key and not a path.
+        let port = |field: &str| {
+            snapshot.value(cluster)?.get(field).map(|value| {
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned)
+            })
+        };
+        let ports = Self {
+            http: port("httpPort"),
+            https: port("httpsPort"),
+        };
+        snapshot.into_error().map_or(Ok(ports), Err)
     }
 }

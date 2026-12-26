@@ -58,6 +58,12 @@ impl CanonicalAdmission {
         self
     }
 
+    /// Version of the running host.
+    #[must_use]
+    pub const fn host_version(&self) -> &Version {
+        &self.host_version
+    }
+
     /// Platform for which artifacts are admitted.
     #[must_use]
     pub const fn platform(&self) -> &TargetPlatform {

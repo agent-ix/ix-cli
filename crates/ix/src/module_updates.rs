@@ -19,18 +19,19 @@ use ix_marketplace::lifecycle::{
     Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };
 use ix_marketplace::{
-    ArtifactIdentity, CatalogCache, CatalogError, InstallScope, Marketplace, ModuleId,
-    ModuleRequest, NativeFetcher, Resolution, ResolutionLock, ResolutionRequest, SearchMode,
-    SearchRequest, TargetPlatform,
+    ArtifactIdentity, CatalogError, InstallScope, Marketplace, ModuleId, ModuleName, ModuleRequest,
+    NativeFetcher, PublisherId, Resolution, ResolutionRequest, SearchMode, SearchRequest,
+    TargetPlatform,
 };
 use ix_module::manifest::ManifestErrorCode;
 use ix_trace_rs::implements;
+use semver::{Version, VersionReq};
 
 use crate::diagnostics::{HostError, NEWER_HOST};
 use crate::dispatch::{InvocationOutput, write_output};
 use crate::lifecycle::{confirm_install, project_directory, write_json};
 use crate::marketplace::note_skipped;
-use crate::secrets::catalog::{CatalogCredentials, configured_sources};
+use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources};
 
 type Fetcher = fn() -> NativeFetcher<'static>;
 
@@ -139,26 +140,62 @@ fn refresh(
     Ok(SearchMode::Offline)
 }
 
-fn resolve(
+fn select(
     marketplace: &Marketplace<NativeFetcher<'_>>,
     scope: &InstallScope,
     platform: &TargetPlatform,
     mode: SearchMode,
     roots: &[ModuleRequest],
     pins: &[ArtifactIdentity],
-) -> Result<ResolutionLock, CatalogError> {
-    marketplace
-        .resolve(
-            ResolutionRequest {
-                scope,
-                platform,
-                roots,
-                pins,
-            },
-            mode,
-            now(),
-        )
-        .map(Resolution::into_lock)
+) -> Result<Resolution, CatalogError> {
+    marketplace.resolve(
+        ResolutionRequest {
+            scope,
+            platform,
+            roots,
+            pins,
+        },
+        mode,
+        now(),
+    )
+}
+
+/// The host requirement that keeps a listed version from an update, as the catalog states it.
+///
+/// A version that works with the installed modules or with the newest ones has none.
+#[implements("FR-188-AC-1")]
+fn needs_host(
+    status: &ModuleStatus,
+    available: &Version,
+    kept: &[ArtifactIdentity],
+    ix: &Version,
+    select: impl Fn(&[ModuleRequest], &[ArtifactIdentity]) -> Result<Resolution, CatalogError>,
+) -> Result<Option<VersionReq>, HostError> {
+    let installed = &status.installed;
+    let root = ModuleRequest {
+        name: ModuleName::try_new(installed.module.name())?,
+        publisher: Some(PublisherId::try_new(installed.module.publisher())?),
+        version: VersionReq::parse(&format!("={available}"))
+            .map_err(|_| HostError::InvalidInvocation("The catalog lists an invalid version."))?,
+        source: Some(installed.source.clone()),
+    };
+    let pins = kept
+        .iter()
+        .filter(|artifact| artifact.module != installed.module)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut unmet = None;
+    for pins in [&*pins, &[]] {
+        // The versions that an update moves together can be unusable alone.
+        let Ok(resolution) = select(std::slice::from_ref(&root), pins) else {
+            continue;
+        };
+        unmet = resolution.unmet_host(ix).cloned();
+        if unmet.is_none() {
+            break;
+        }
+    }
+    Ok(unmet)
 }
 
 /// List the modules that are behind or pinned, changing nothing.
@@ -180,15 +217,40 @@ pub(crate) fn outdated(
         let credentials = CatalogCredentials::new(&roots);
         let marketplace = Marketplace::try_new(
             configured_sources(roots.user())?,
-            CatalogCache::new(roots.cache().join("marketplace")),
+            catalog_cache(&roots),
             fetcher().with_credentials(&credentials),
         )?;
         let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
-        let platform = crate::installed::admission()?.platform().clone();
+        let admission = crate::installed::admission()?;
         let pins = ModulePins::new(&scope).read()?;
+        let select = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
+            select(
+                &marketplace,
+                &scope,
+                admission.platform(),
+                mode,
+                wanted,
+                held,
+            )
+        };
         statuses = standings(&rows, &pins, &|wanted, held| {
-            resolve(&marketplace, &scope, &platform, mode, wanted, held)
+            select(wanted, held).map(Resolution::into_lock)
         })?;
+        let kept = statuses
+            .iter()
+            .map(|status| status.installed.clone())
+            .collect::<Vec<_>>();
+        for status in &mut statuses {
+            if let ModuleStanding::Behind { available, .. } = &status.standing {
+                let available = available.clone();
+                let unmet =
+                    needs_host(status, &available, &kept, admission.host_version(), select)?;
+                status.standing = ModuleStanding::Behind {
+                    available,
+                    needs_host: unmet,
+                };
+            }
+        }
     }
     statuses.retain(|status| {
         matches!(
@@ -207,11 +269,21 @@ fn listing(statuses: &[ModuleStatus]) -> String {
     for status in statuses {
         let installed = &status.installed;
         let _ = match &status.standing {
-            ModuleStanding::Behind { available } => writeln!(
-                text,
-                "{} {} -> {available}",
-                installed.module, installed.version
-            ),
+            ModuleStanding::Behind {
+                available,
+                needs_host,
+            } => {
+                let note = if needs_host.is_some() {
+                    " needs a newer ix. Run `ix update`."
+                } else {
+                    ""
+                };
+                writeln!(
+                    text,
+                    "{} {} -> {available}{note}",
+                    installed.module, installed.version
+                )
+            }
             ModuleStanding::Pinned => {
                 writeln!(text, "{} {} pinned", installed.module, installed.version)
             }
@@ -294,7 +366,7 @@ pub(crate) fn update(
     };
     let authority = AuthorityStore::new(&scope);
     let sources = configured_sources(roots.user())?;
-    let cache = CatalogCache::new(roots.cache().join("marketplace"));
+    let cache = catalog_cache(&roots);
     let credentials = CatalogCredentials::new(&roots);
     let packages = fetcher().with_credentials(&credentials);
     let artifacts = CatalogArtifacts::new(&sources, &cache, &packages, ArtifactLimits::default());
@@ -327,7 +399,7 @@ pub(crate) fn update(
     let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
     let pins = ModulePins::new(&scope).read()?;
     let resolver = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
-        resolve(
+        select(
             &marketplace,
             &scope,
             admission.platform(),
@@ -335,6 +407,7 @@ pub(crate) fn update(
             wanted,
             held,
         )
+        .map(Resolution::into_lock)
     };
     let statuses = standings(&before, &pins, &resolver)?;
     let change = Change {
@@ -523,14 +596,14 @@ pub(crate) fn cached_behind(roots: &ConfigRoots, fetcher: Fetcher) -> Option<usi
     let rows = installed(&scope).ok()?;
     let marketplace = Marketplace::try_new(
         configured_sources(roots.user()).ok()?,
-        CatalogCache::new(roots.cache().join("marketplace")),
+        catalog_cache(roots),
         fetcher(),
     )
     .ok()?;
     let platform = crate::installed::admission().ok()?.platform().clone();
     let pins = ModulePins::new(&scope).read().ok()?;
     let statuses = standings(&rows, &pins, &|wanted, held| {
-        resolve(
+        select(
             &marketplace,
             &scope,
             &platform,
@@ -538,6 +611,7 @@ pub(crate) fn cached_behind(roots: &ConfigRoots, fetcher: Fetcher) -> Option<usi
             wanted,
             held,
         )
+        .map(Resolution::into_lock)
     })
     .ok()?;
     let behind = statuses

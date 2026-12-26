@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ix_cluster::{
     Cluster, CommandRequest, DeploymentGuard, ErrorCode, Executor, KubernetesApi, Program,
+    ReleaseDegraded, ReleaseState,
 };
 use ix_discovery::Namespace;
 use ix_marketplace::ArtifactDigest;
@@ -31,13 +33,14 @@ use crate::error::{conflict, unavailable};
 use crate::gate::{self, Admission, Operation, Verdict};
 use crate::kube::{Kube, content, job_state, object_version};
 use crate::materialize::{self, Credentials};
+use crate::plan::{UNREADABLE, is_settled};
 use crate::render::Binding;
 use crate::revision::{self, IMAGE_LABEL, INTENT_LABEL, Revision, RevisionState};
 use crate::rollout::{self, RolloutDetail};
 use crate::source_image;
 use crate::{
     ApplyReport, ApplySession, Change, CredentialRequirement, CredentialSource, DeployError,
-    DeployErrorCode, DesiredRelease, EffectOwner, EffectSet, HelmUpgrade, ImageChange,
+    DeployErrorCode, DesiredRelease, EffectOwner, EffectSet, HelmUpgrade, ImageChange, Intent,
     ModulePlanError, ModuleReceipts, ObjectKey, ObjectObservation, Outcome, Plan, PreparedImage,
     ReleaseKey, ReleaseName, ReleaseObservation, RenderMode, RenderScope, RestartEvidence, Rollout,
     WorkloadReport, plan_helm_effects, reconcile_workloads,
@@ -77,6 +80,8 @@ pub enum DeployEvent {
         workload: ObjectKey,
         /// Present rollout state.
         rollout: Rollout,
+        /// State of all workloads of the release, or of the child when there is one.
+        state: ReleaseState,
     },
     /// A release reached its final outcome.
     Finished(ReleaseKey, Outcome),
@@ -351,27 +356,127 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
         materialize::write(self.kube, changes)
     }
 
-    /// Whether every rendered workload finished its rollout and required restart.
-    fn is_ready(
+    /// The state of a deployed revision that the workloads of `scope` prove.
+    ///
+    /// A failed workload decides the state, also when another one cannot be read.
+    #[implements("FR-210-AC-1")]
+    fn workloads(
+        &self,
+        release: &ReleaseKey,
+        scope: &RenderScope,
+        revision: &Revision,
+    ) -> Result<ReleaseState, DeployError> {
+        let image = self.images.get(release);
+        let mut failure = None;
+        let states = scope
+            .workloads()
+            .map(|(workload, _)| {
+                self.workload(workload, image, revision)
+                    .unwrap_or_else(|error| {
+                        failure.get_or_insert(error);
+                        UNREADABLE
+                    })
+            })
+            .collect::<Vec<_>>();
+        let state = ReleaseState::of_workloads(states).unwrap_or(ReleaseState::Ready {});
+        match failure {
+            Some(error) if state == UNREADABLE => Err(error),
+            _ => Ok(state),
+        }
+    }
+
+    fn workload(
+        &self,
+        workload: &ObjectKey,
+        image: Option<&String>,
+        revision: &Revision,
+    ) -> Result<ReleaseState, DeployError> {
+        let degraded = |reason| ReleaseState::Degraded { reason };
+        let Some(live) = self.kube.read(&workload.path())? else {
+            return Ok(degraded(ReleaseDegraded::WorkloadFailed));
+        };
+        let restarted = image.is_none_or(|image| {
+            rollout::restart_evidence(&live, revision.number, image, revision.image.as_deref())
+                == RestartEvidence::Complete
+        });
+        if restarted {
+            Ok(rollout::observe(self.kube, workload, &live)?.state())
+        } else {
+            Ok(degraded(ReleaseDegraded::WorkloadPending))
+        }
+    }
+
+    /// Classify a release from its revisions and workloads, without a credential lookup.
+    #[implements("FR-210-AC-1", "FR-210-AC-2", "FR-210-AC-5")]
+    fn classify(
         &self,
         release: &DesiredRelease,
-        revision: u64,
-        installed: Option<&str>,
-    ) -> Result<bool, DeployError> {
-        for (workload, _) in classified(release)?.workloads() {
-            let Some(live) = self.kube.read(&workload.path())? else {
-                return Ok(false);
-            };
-            let restarted = self.images.get(release.key()).is_none_or(|image| {
-                rollout::restart_evidence(&live, revision, image, installed)
-                    == RestartEvidence::Complete
-            });
-            if !restarted || !rollout::is_finished(&live) {
-                return Ok(false);
+        revisions: &[Revision],
+    ) -> Result<ReleaseObservation, DeployError> {
+        let last = match revision::current(&release.chart_name, revisions) {
+            Err(reason) => return Ok(ReleaseObservation::Unknown(reason)),
+            Ok(None) => return Ok(ReleaseObservation::Absent),
+            Ok(Some(last)) if last.state == RevisionState::Failed => {
+                return Ok(ReleaseObservation::Failed);
             }
-        }
-        Ok(true)
+            Ok(Some(last)) => last,
+        };
+        let state = if last.intent == Some(release.intent()?) {
+            self.workloads(release.key(), classified(release)?, last)?
+        } else {
+            ReleaseState::Degraded {
+                reason: ReleaseDegraded::IntentDiffers,
+            }
+        };
+        let degraded = match state {
+            ReleaseState::Unknown { reason } => return Ok(ReleaseObservation::Unknown(reason)),
+            ReleaseState::Degraded { reason } => Some(reason),
+            ReleaseState::Absent {} | ReleaseState::Halted {} | ReleaseState::Ready {} => None,
+        };
+        Ok(ReleaseObservation::Deployed {
+            revision: last.number,
+            intent: last.intent,
+            degraded,
+        })
     }
+
+    /// Read the revisions and the state of every planned release.
+    ///
+    /// Without a readable state the revisions are empty. An interruption ends the whole plan.
+    #[implements("FR-210-AC-2")]
+    fn states<'p>(&self, plan: &'p Plan) -> Result<Vec<Observation<'p>>, DeployError> {
+        plan.releases()
+            .iter()
+            .map(|release| {
+                let intent = release.intent()?;
+                let observed = self.revisions(release.key()).and_then(|revisions| {
+                    let state = self.classify(release, &revisions)?.state(intent);
+                    Ok((revisions, state))
+                });
+                self.executor.check_cancelled().map_err(|_| {
+                    DeployError::new(
+                        DeployErrorCode::Interrupted,
+                        "The observation of the releases was interrupted.",
+                    )
+                })?;
+                let (revisions, state) = observed.unwrap_or((Vec::new(), UNREADABLE));
+                Ok(Observation {
+                    release,
+                    intent,
+                    revisions,
+                    state,
+                })
+            })
+            .collect()
+    }
+}
+
+/// One planned release as the first observation of an apply found it.
+struct Observation<'p> {
+    release: &'p DesiredRelease,
+    intent: Intent,
+    revisions: Vec<Revision>,
+    state: ReleaseState,
 }
 
 /// Objects of one release as the cluster holds them.
@@ -521,33 +626,51 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         "FR-110-AC-6",
         "FR-112-AC-1",
         "FR-112-AC-4",
-        "FR-113-AC-4"
+        "FR-113-AC-4",
+        "FR-210-AC-2"
     )]
-    fn preflight(&mut self, plan: &Plan) -> Result<(), DeployError> {
+    fn preflight(
+        &mut self,
+        plan: &Plan,
+    ) -> Result<BTreeMap<ReleaseKey, ReleaseState>, DeployError> {
         if plan.cluster() != self.guard.deployment().identity().to_string() {
             return Err(conflict("The plan belongs to another cluster instance."));
         }
         self.leases = self.reauthorize(plan)?;
         self.check_helm()?;
-        for release in plan.releases() {
-            let key = release.key();
+        let observed = self.states(plan)?;
+        let states = observed
+            .iter()
+            .map(|observation| (observation.release.key().clone(), observation.state))
+            .collect::<BTreeMap<_, _>>();
+        if states
+            .values()
+            .any(|state| matches!(state, ReleaseState::Unknown { .. }))
+        {
+            return Ok(states);
+        }
+        for Observation {
+            release,
+            intent,
+            revisions,
+            ..
+        } in &observed
+        {
             if release.requires_local_build() && release.local_build.is_none() {
                 return Err(unavailable(
                     "The load recipe of a source names no comparable image identity.",
                 ));
             }
-            let revisions = self.revisions(key)?;
-            check_revision(release, &revisions)?;
             materialize::check_owners(self.kube, release)?;
             let applied = revisions.last().and_then(|last| {
                 last.intent
                     .filter(|_| last.state == RevisionState::Deployed)
             });
-            if applied != Some(release.intent()?) {
-                self.admit(release, &revisions)?;
+            if applied != Some(*intent) {
+                self.admit(release, revisions)?;
             }
         }
-        Ok(())
+        Ok(states)
     }
 
     fn credential_available(
@@ -560,26 +683,17 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
     #[implements("FR-110-AC-1", "FR-110-AC-2", "FR-110-AC-6")]
     fn observe(&mut self, release: &DesiredRelease) -> Result<ReleaseObservation, DeployError> {
         let revisions = self.revisions(release.key())?;
-        let Some(last) = revisions.last() else {
-            return Ok(ReleaseObservation::Absent);
-        };
-        if check_revision(release, &revisions).is_err() {
-            return Ok(ReleaseObservation::Unknown);
+        let mut observed = self.classify(release, &revisions)?;
+        if let ReleaseObservation::Deployed {
+            intent, degraded, ..
+        } = &mut observed
+            && *intent == Some(release.intent()?)
+            && is_settled(*degraded)
+            && !self.credentials.changes(self.kube, release)?.is_empty()
+        {
+            *degraded = Some(ReleaseDegraded::IntentDiffers);
         }
-        if last.state == RevisionState::Failed {
-            return Ok(ReleaseObservation::Failed);
-        }
-        let intent = last
-            .intent
-            .unwrap_or_else(|| last.record.unlabeled_intent());
-        let ready = intent == release.intent()?
-            && self.is_ready(release, last.number, last.image.as_deref())?
-            && self.credentials.changes(self.kube, release)?.is_empty();
-        Ok(ReleaseObservation::Deployed {
-            revision: last.number,
-            intent: Some(intent),
-            ready,
-        })
+        Ok(observed)
     }
 
     #[implements("FR-110-AC-4", "FR-110-AC-5")]
@@ -632,7 +746,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
             ReleaseObservation::Failed => revisions
                 .last()
                 .is_some_and(|last| last.state == RevisionState::Failed),
-            ReleaseObservation::Unknown => false,
+            ReleaseObservation::Unknown(_) => false,
         };
         if !unchanged {
             return Err(conflict("The release changed after its observation."));
@@ -699,6 +813,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
                 installed: installed.as_deref(),
                 limit: options.rollout,
                 events,
+                reported: Mutex::default(),
             };
             reconcile_workloads(&watcher, scope, image.is_some(), options.watchers)
         });
@@ -714,40 +829,6 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
     fn finished(&mut self, report: &ApplyReport) {
         self.progress
             .event(DeployEvent::Finished(report.key.clone(), report.outcome));
-    }
-}
-
-/// Refuse a release that another chart owns.
-#[implements("FR-110-AC-6", "FR-161-AC-8")]
-fn check_chart(key: &ReleaseKey, chart: &str, last: &Revision) -> Result<(), DeployError> {
-    if last.record.chart() == Some(chart) {
-        Ok(())
-    } else {
-        Err(conflict(format!(
-            "Release {} belongs to another chart.",
-            key.name().as_str()
-        )))
-    }
-}
-
-/// Refuse a release that another chart owns or that a command left unfinished.
-#[implements("FR-110-AC-2", "FR-110-AC-6")]
-fn check_revision(release: &DesiredRelease, revisions: &[Revision]) -> Result<(), DeployError> {
-    let Some(last) = revisions.last() else {
-        return Ok(());
-    };
-    let key = release.key();
-    check_chart(key, &release.chart_name, last)?;
-    match last.state {
-        RevisionState::Deployed | RevisionState::Failed => Ok(()),
-        RevisionState::Pending | RevisionState::Past => Err(DeployError::new(
-            DeployErrorCode::Indeterminate,
-            format!(
-                "Release {name} has an unfinished revision. Run ix local halt {name} --namespace {} to remove it.",
-                key.namespace(),
-                name = key.name().as_str(),
-            ),
-        )),
     }
 }
 

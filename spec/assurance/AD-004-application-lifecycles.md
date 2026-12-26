@@ -83,8 +83,9 @@ Absent -> Creating -> Ready <-> Degraded
              |          v          v
              |        Halting -> Halted -> Starting -> Ready
              |
-Absent <- Deleting <- any observed state that exists
+Absent <- Deleting <- any state with proven members
 
+Unknown(api_unreadable) -> Creating, Halting, Starting or Deleting
 Unknown -> the state that the next complete observation proves
 ```
 
@@ -102,21 +103,23 @@ Unknown -> the state that the next complete observation proves
 
 `Creating`, `Halting`, `Starting` and `Deleting` belong to the process that holds the lease. Another process reports the last observable state with the holder `Held`. It does not guess the operation. The holder is `Idle`, `Held` or `Unknown`.
 
-Every status command has one exit rule. It exits 1 only when a read failed. `Absent`, `Halted` and `Degraded` are complete answers and exit 0.
+Every status command has one exit rule. It exits 1 only when a read failed. `Absent`, `Halted` and `Degraded` are complete answers and exit 0. The rule covers the whole document: a `Ready` cluster with an unreadable app part exits 1.
 
 | From | To | Trigger and guard | Failure and recovery |
 |---|---|---|---|
-| `Absent`, `Halted`, `Degraded`, `Ready` | `Creating` | `init`. It resumes stopped members in place and never recreates an existing cluster. Preflight of tools, manifests, credentials and deadlines, then the lease. | The first failed stage ends the run. Later stages are `Skipped`. A new `init` observes and resumes. |
-| `Creating` | `Ready` | All selected bootstrap phases completed. | `Degraded` when the cluster exists, otherwise `Absent`. Completed effects stay. |
-| `Ready`, `Degraded` | `Halting` | `stop`. The member set is unchanged. | Each node reports its own outcome. A mixed result is `Degraded`. |
+| `Absent`, `Halted`, `Degraded`, `Ready`, `Unknown(api_unreadable)` | `Creating` | `init`. It resumes stopped members in place and never recreates an existing cluster. Preflight of tools, manifests, credentials and deadlines, then the lease. | The first failed stage ends the run. Later stages are `Skipped`. A new `init` observes and resumes. |
+| `Creating` | `Ready` | All selected bootstrap phases completed. | `Degraded` when the cluster exists, `Absent` when kind answers that it does not, and `Unknown` when the evidence cannot be read. Completed effects stay. |
+| `Ready`, `Degraded`, `Halted`, `Unknown(api_unreadable)` | `Halting` | `stop`. The member set is unchanged. A stopped member gets no effect, so a repeated `stop` of a `Halted` cluster changes nothing. | Each node reports its own outcome. A mixed result is `Degraded`. |
 | `Halting` | `Halted` | Every member was observed stopped. | `Degraded` or `Unknown`. Run `stop` again. |
-| `Halted`, `Degraded` | `Starting` | `start`. The member set is unchanged. | Each node reports its own outcome. |
-| `Starting` | `Ready` | Members run and the API answers before its deadline. | `Degraded` with `api_not_ready`. A tunnel failure adds a warning and does not change the state. |
-| any observed state except `Absent` | `Deleting` | `down`. Two confirmations or `--yes`, the same members as displayed. | `Unknown` until observed again. |
-| `Deleting` | `Absent` | kind no longer lists the target. | `Degraded` with `cluster_failed`. |
-| `Unknown` | the proven state | The next invocation observes the cluster again. No effect is needed. | `Unknown`. |
+| `Halted`, `Degraded`, `Ready`, `Unknown(api_unreadable)` | `Starting` | `start`. The member set is unchanged. A running member gets no effect, so a repeated `start` of a `Ready` cluster only waits for the API. | Each node reports its own outcome. |
+| `Starting` | `Ready` | Members run and the API answers before its deadline. | `Degraded` with `api_not_ready`, or `Unknown` when the evidence cannot be read. A tunnel failure adds a warning and does not change the state. |
+| `Ready`, `Degraded`, `Halted`, `Unknown(api_unreadable)` | `Deleting` | `down`. Two confirmations or `--yes`, the same members as displayed. | `Unknown` until observed again. |
+| `Deleting` | `Absent` | kind no longer lists the target. | `Degraded` with `cluster_failed`, or `Unknown` when the evidence cannot be read. |
+| `Unknown(reason)` | the proven state | The next invocation observes the cluster again. No effect is needed. | `Unknown`. |
 
 `Unknown(membership_unreadable)` refuses `init`, `start`, `stop` and `down`. `Unknown(api_unreadable)` refuses every operation that needs the Kubernetes API. `init`, `start`, `stop` and `down` rest on proven members, so they stay available and can repair the cluster.
+
+The FSL model in `crates/ix-cluster/verification/` states these rows. It proves that every state can be reached, that a path to `Ready` and to `Absent` remains from each of them, and which state can start each command. A change of a row changes the model too.
 
 The bootstrap phases are the thirteen values of `Phase` in `ix-cluster`. Each has the result `Running`, `Completed`, `Failed`, `Skipped` or `Interrupted`.
 
@@ -137,8 +140,8 @@ Absent -> Creating -> Ready <-> Degraded
 | `Absent` | A complete revision list has no revision of this release. |
 | `Creating` | This process dispatched a Helm install. |
 | `Updating` | This process dispatched a Helm upgrade or a workload repair. |
-| `Ready` | All workloads of the deployed release are ready. When the operation selected an intent, the revision records that intent and the credentials match. |
-| `Degraded(reason)` | The release exists. The reason is `helm_failed`, `workload_failed`, `workload_pending`, `scaled_to_zero` or `intent_differs`. A deployed revision of the selected chart without a recorded intent has `intent_differs`. |
+| `Ready` | All workloads of the deployed release are ready. When the operation selected an intent, the revision records that intent and the credentials match. The observation before the first credential lookup compares no credential. |
+| `Degraded(reason)` | The release exists. The reason is `helm_failed`, `workload_failed`, `workload_pending`, `scaled_to_zero` or `intent_differs`. A deployed revision of the selected chart without a recorded intent has `intent_differs`, and so has a release whose managed credentials differ. [FR-210](../functional/local/FR-210-report-release-state.md) gives the order of the reasons. |
 | `Halting` | This process uninstalls the release. |
 | `Halted` | This process removed the release and observed that no revision remains. A later read reports `Absent`, because claims name no release. |
 | `Unknown(reason)` | The reason is `unreadable`, `foreign_owner` or `operation_pending`. |

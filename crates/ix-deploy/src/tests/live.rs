@@ -9,6 +9,7 @@
 
 mod halt;
 mod inputs;
+mod state;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,7 +20,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use ix_cluster::{Cluster, Environment, Target};
+use ix_cluster::{Cluster, Environment, ReleaseDegraded, ReleaseState, ReleaseUnknown, Target};
 use ix_secrets::SecretValue;
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -152,6 +153,24 @@ impl Fixture {
             Helm::new(host)
                 .prepare_apply(&api, plan)?
                 .apply(session, true)
+        })
+    }
+
+    /// The states that an apply observes before its first effect, in plan order.
+    fn states(
+        &mut self,
+        services: &[&str],
+    ) -> Result<Vec<ReleaseState>, Box<dyn std::error::Error>> {
+        let (root, api) = (self.root.path().to_owned(), self.api.clone());
+        self.session(|session, host, cluster| {
+            let plan = planned_for(cluster, &root, services, |_| {})?;
+            let plan = Helm::new(host).prepare_apply(&api, plan)?;
+            let states = session.preflight(&plan)?;
+            Ok(plan
+                .releases()
+                .iter()
+                .filter_map(|release| states.get(release.key()).copied())
+                .collect())
         })
     }
 
@@ -642,16 +661,27 @@ fn recovers_failed_and_unfinished_revisions(helm: Option<&Path>) -> Test {
     };
     change(&fixture, "pending-upgrade")?;
     fixture.api.take_writes();
-    let refused = fixture.apply(&["demo"]);
+    let refused = fixture.apply(&["demo"])?;
+    assert_eq!(outcomes(&refused), [Outcome::Indeterminate]);
     assert!(
-        refused.is_err_and(|error| error
+        refused.iter().all(|report| report
             .to_string()
-            .contains("ix local halt demo --namespace apps")),
-        "an unfinished revision names its recovery"
+            .contains("Run ix local halt demo --namespace apps to remove it.")),
+        "an unfinished revision names its recovery: {refused:?}"
     );
     assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
-    let report = fixture.halt(&[("demo", "apps")], false)?;
-    assert!(report.succeeded(), "{report:?}");
+    for expected in [ReleaseState::Halted {}, ReleaseState::Absent {}] {
+        let report = fixture.halt(&[("demo", "apps")], false)?;
+        assert!(report.succeeded(), "{report:?}");
+        assert_eq!(
+            report
+                .releases
+                .iter()
+                .map(|row| row.state)
+                .collect::<Vec<_>>(),
+            [expected]
+        );
+    }
     assert_eq!(outcomes(&fixture.apply(&["demo"])?), [Outcome::Converged]);
     change(&fixture, "failed")?;
     let reports = fixture.apply(&["demo"])?;
@@ -681,7 +711,7 @@ fn an_object_with_only_a_new_status_is_still_written() -> Test {
 }
 
 #[test]
-#[trace("FR-110-AC-6")]
+#[trace("FR-110-AC-6", "FR-210-AC-5")]
 fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Test {
     const INTENT: &str = "/metadata/labels/ix.agent-ix.org~1intent";
     const VALUE: &str = "input-sentinel";
@@ -697,6 +727,12 @@ fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Tes
                 .as_object_mut()
                 .map(|labels| labels.remove("ix.agent-ix.org/intent"));
         });
+    assert_eq!(
+        fixture.states(&["demo"])?,
+        [ReleaseState::Degraded {
+            reason: ReleaseDegraded::IntentDiffers
+        }]
+    );
     let reports = fixture.apply(&["demo"])?;
     assert_eq!(outcomes(&reports), [Outcome::Converged]);
     assert_eq!(reports.first().and_then(|report| report.revision), Some(2));
@@ -716,10 +752,13 @@ fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Tes
     // The same release name with another chart belongs to someone else.
     let chart = fixture.root.path().join("dev/demo/helm/Chart.yaml");
     write(&chart, CHART.replace("name: demo", "name: other"))?;
-    let refused = fixture.apply(&["demo"]).err().ok_or("not refused")?;
+    let refused = fixture.apply(&["demo"])?;
+    assert_eq!(outcomes(&refused), [Outcome::Failed]);
     assert!(
-        refused.to_string().contains("belongs to another chart"),
-        "{refused}"
+        refused
+            .iter()
+            .all(|report| report.to_string().contains("belongs to another chart")),
+        "{refused:?}"
     );
     assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
     Ok(())
@@ -744,7 +783,7 @@ fn halt_removes_owned_objects_and_the_claims_of_its_namespaces() -> Test {
 }
 
 #[test]
-#[trace("FR-110-AC-2", "FR-161-AC-3")]
+#[trace("FR-110-AC-2", "FR-161-AC-3", "FR-210-AC-3")]
 fn failed_and_unfinished_revisions_have_a_recovery() -> Test {
     recovers_failed_and_unfinished_revisions(None)
 }

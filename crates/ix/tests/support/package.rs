@@ -113,6 +113,7 @@ pub(crate) fn publish_files(
         .push(json!({
             "name": parsed.id.name(), "version": parsed.version, "contributions": kinds,
             "release": {
+                "host": parsed.compatibility.host,
                 "artifacts": [{"platform": platform, "digest": digest, "location": location}],
                 "dependencies": requirements, "contributions": contributions,
             },

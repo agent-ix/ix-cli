@@ -71,7 +71,8 @@ not move until the bundle does.
 installed and then update separately.
 
 A module whose newer version needs a newer `ix` keeps its version, and the other
-modules update. The warning names the held module. Run `ix update`, then try
+modules update. The warning names the held module, and `ix modules --outdated`
+already marks it if the catalog states the requirement. Run `ix update`, then try
 again. After an update, `ix` prints the `ix rollback` command that restores the
 earlier versions.
 
@@ -84,8 +85,10 @@ IX_APPROVED_RELEASE=agent-ix/quire@1.2.0 ix install agent-ix/quire
 The variable has no effect on `ix link`, which always asks.
 
 `ix` reads the official catalog and your registered sources. While the official
-catalog has no index, `ix` skips it with a note. `IX_OFFICIAL_CATALOG=off` leaves
-it out.
+catalog has no index, `ix` skips it with a note. A download that carries modules in
+the directory `ix-catalog` beside `ix` can install them without a network, for
+example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off`
+leaves the official catalog and this directory out.
 
 ## Doctor
 

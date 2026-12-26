@@ -3,12 +3,13 @@
 
 //! Derive rollout state from observed controllers and pods (FR-111 and FR-162).
 
-use ix_cluster::workload::{Progress, progress, terminal_reason};
+use ix_cluster::workload::{Progress, current_pods, progress, terminal_reason};
+use ix_cluster::{ReleaseDegraded, ReleaseState};
 use ix_trace_rs::implements;
 use serde_json::Value;
 
-use crate::RestartEvidence;
-use crate::kube::fields;
+use crate::kube::{Kube, fields};
+use crate::{DeployError, ObjectKey, RestartEvidence};
 
 /// Pod template annotation that records a completed restart.
 pub(crate) const RESTART: &str = "ix.agent-ix.org/restarted";
@@ -41,12 +42,54 @@ pub struct Rollout {
     pub detail: RolloutDetail,
 }
 
+impl Rollout {
+    /// The release state that this workload proves.
+    #[must_use]
+    #[implements("FR-210-AC-1")]
+    pub const fn state(self) -> ReleaseState {
+        let reason = match self.detail {
+            RolloutDetail::Ready if self.total > 0 => return ReleaseState::Ready {},
+            RolloutDetail::Ready => ReleaseDegraded::ScaledToZero,
+            RolloutDetail::Failed(_) => ReleaseDegraded::WorkloadFailed,
+            RolloutDetail::Scheduling
+            | RolloutDetail::Initializing
+            | RolloutDetail::Starting
+            | RolloutDetail::Settling => ReleaseDegraded::WorkloadPending,
+        };
+        ReleaseState::Degraded { reason }
+    }
+}
+
 fn text<'v>(object: &'v Value, pointer: &str) -> Option<&'v str> {
     object.pointer(pointer).and_then(Value::as_str)
 }
 
+/// Read what one live workload states, with its pods while the rollout is not finished.
+///
+/// Without a plain pod selector, the controller alone states the rollout.
+pub(crate) fn observe(
+    kube: Kube<'_>,
+    workload: &ObjectKey,
+    live: &Value,
+) -> Result<Rollout, DeployError> {
+    let selector = match selector(live) {
+        Some(selector) if !is_finished(live) => selector,
+        _ => return Ok(rollout(live, &[])),
+    };
+    let namespace = workload.namespace();
+    let sets = if workload.kind() == "Deployment" {
+        let path = format!("/apis/apps/v1/namespaces/{namespace}/replicasets");
+        kube.list(&path, Some(&selector))?
+    } else {
+        Vec::new()
+    };
+    let path = format!("/api/v1/namespaces/{namespace}/pods");
+    let pods = kube.list(&path, Some(&selector))?;
+    Ok(rollout(live, &current_pods(live, &sets, &pods)))
+}
+
 /// Whether the controller alone decides the state, so no pod must be read.
-pub(crate) fn is_finished(workload: &Value) -> bool {
+fn is_finished(workload: &Value) -> bool {
     progress(workload).finished
 }
 
@@ -101,7 +144,7 @@ fn is_ready(pod: &Value) -> bool {
 }
 
 /// Label selector of the pods that a controller manages.
-pub(crate) fn selector(workload: &Value) -> Option<String> {
+fn selector(workload: &Value) -> Option<String> {
     let labels = workload
         .pointer("/spec/selector/matchLabels")?
         .as_object()?;

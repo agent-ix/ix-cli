@@ -18,6 +18,10 @@ test: build
 test-json: build
 	pnpm run test:json
 
+.PHONY: check-local-report
+check-local-report:
+	cargo test -p ix-cluster --test lifecycle each_report_conforms_to_the_published_schema_and_refuses_an_unknown_member
+
 .PHONY: lint
 lint:
 	pnpm run lint
@@ -127,3 +131,4 @@ help:
 	@echo "  make install     install all workspace dependencies"
 	@echo "  make version     show computed version"
 	@echo "  make info        show git info"
+	@echo "  make check-local-report  check the local report against its published schema"

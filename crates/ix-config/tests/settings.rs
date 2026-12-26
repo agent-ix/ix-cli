@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use ix_config::{
-    CORE, ConfigError, ConfigRoots, ConfigStore, ErrorCode, Field, FieldKind, FileState,
-    FlagOverride, LOCAL, LocalIngress, Namespace, NamespaceId, Origin, OwnerFile,
+    CLUSTERS, CORE, ClusterPorts, ConfigError, ConfigRoots, ConfigStore, ErrorCode, Field,
+    FieldKind, FileState, FlagOverride, LOCAL, LocalIngress, Namespace, NamespaceId, Origin,
+    OwnerFile,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -430,6 +431,43 @@ fn exact_booleans_store_only_what_was_typed() -> Result<(), Box<dyn Error>> {
             assert!(stored(false)?, "{key} {value}");
         }
     }
+    Ok(())
+}
+
+#[trace("FR-184-AC-1", "FR-184-AC-2")]
+#[test]
+fn cluster_ports_are_set_by_name_and_an_invalid_file_supplies_none() -> Result<(), Box<dyn Error>> {
+    let fixture = Fixture::new()?;
+    let schemas = [CLUSTERS];
+    let store = ConfigStore::new(fixture.roots(true)?, &schemas)?;
+    let ports = |cluster: &str| {
+        store
+            .snapshot("clusters", &empty_env, &[])
+            .and_then(|snapshot| ClusterPorts::resolve(snapshot, cluster))
+    };
+    assert_eq!(ports("trial")?, ClusterPorts::default());
+    let file = store.set("clusters", "trial.httpPort", "8080")?;
+    store.set("clusters", "trial.httpsPort", "auto")?;
+    assert_eq!(file, fixture.path("user/config.d/clusters.yaml"));
+    assert_eq!(
+        ports("trial")?,
+        ClusterPorts {
+            http: Some("8080".to_owned()),
+            https: Some("auto".to_owned()),
+        }
+    );
+    assert_eq!(ports("platform")?, ClusterPorts::default());
+    let before = fs::read(&file)?;
+    for refused in ["0", "65536", "http", ""] {
+        let error = store
+            .set("clusters", "trial.httpPort", refused)
+            .expect_err("only a port is accepted");
+        assert_eq!(error.code(), ErrorCode::InvalidField, "{refused}");
+        assert_eq!(fs::read(&file)?, before);
+    }
+    // One invalid entry refuses the whole file, also for another cluster.
+    fixture.yaml("user/config.d/clusters.yaml", "trial:\n  httpPort: 0\n")?;
+    assert!(ports("platform").is_err());
     Ok(())
 }
 

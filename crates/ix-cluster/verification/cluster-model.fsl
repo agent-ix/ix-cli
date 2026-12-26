@@ -1,0 +1,25 @@
+language "ix:native" edition "1-draft";
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+// FR-209: data of the AD-004 cluster lifecycle model. The rules are in
+// cluster-lifecycle.fsl. `drift` lets any observation follow any settled state.
+domain "ix-cli/cluster";
+enum State { Absent, Creating, Ready, Degraded, Halting, Halted, Starting, Deleting, UnknownMembers, UnknownApi }
+enum Op { None, Init, Stop, Start, Down }
+object Cluster {
+  state: State;
+  last: Op;
+  source: State;
+  drift: Boolean;
+  operation init() modifies self.state, self.last, self.source;
+  operation stop() modifies self.state, self.last, self.source;
+  operation start() modifies self.state, self.last, self.source;
+  operation down() modifies self.state, self.last, self.source;
+  operation finishInit() modifies self.state;
+  operation finishStop() modifies self.state;
+  operation finishStart() modifies self.state;
+  operation finishDown() modifies self.state;
+  operation observe() modifies self.state;
+}
+population clusters: Cluster;

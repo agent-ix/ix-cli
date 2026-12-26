@@ -21,8 +21,7 @@ use ix_elements::{
 };
 use ix_marketplace::lifecycle::{ArtifactLimits, AuthorityStore, Installer, LocalArtifacts};
 use ix_marketplace::{
-    CatalogCache, CatalogError, ContributionSearchReport, Marketplace, MetadataOrigin,
-    NativeFetcher, SearchMode, SearchRequest,
+    CatalogError, ContributionSearchReport, Marketplace, NativeFetcher, SearchMode, SearchRequest,
 };
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow};
@@ -30,7 +29,7 @@ use ix_ui::{Completion, FrameStatus, ListingRow};
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::secrets::catalog::{CatalogCredentials, configured_sources};
+use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources};
 use crate::{installed, lifecycle, marketplace, routes};
 
 const DEFAULT_ORGANIZATION: &str = "agent-ix";
@@ -163,10 +162,7 @@ impl<'a> Elements<'a> {
         if let Ok(report) = &catalog {
             for offer in report.offers() {
                 let title = format!("{} (marketplace)", offer.source);
-                let origin = match offer.origin {
-                    MetadataOrigin::Fetched => "fetched",
-                    MetadataOrigin::Cached => "cached",
-                };
+                let origin = offer.origin.as_str();
                 let item = (
                     format!("{}:{}", offer.contribution.module, offer.contribution.name),
                     format!("{} ({origin}, {}s)", offer.version, offer.age_seconds),
@@ -231,7 +227,7 @@ impl<'a> Elements<'a> {
         now: Duration,
     ) -> Result<ContributionSearchReport, CatalogError> {
         let sources = configured_sources(self.roots.user())?;
-        let cache = CatalogCache::new(self.roots.cache().join("marketplace"));
+        let cache = catalog_cache(&self.roots);
         let credentials = CatalogCredentials::new(&self.roots);
         let fetcher = (self.fetcher)().with_credentials(&credentials);
         Marketplace::try_new(sources, cache, fetcher)?.search_elements(SearchRequest {
