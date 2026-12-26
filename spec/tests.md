@@ -1,13 +1,18 @@
 ---
 id: TM-001
 type: TestMatrix
-name: ix-cli / packages/local + packages/elements
+name: ix-cli pinned npm baseline
 title: "Test Matrix"
 ---
 
 # Test Matrix
 
-## Overview
+> **Historical snapshot.** Test paths and completion marks in this table belong
+> to the archived [npm baseline](../docs/compatibility.md). The Rust trace
+> matrix is computed from the current criteria and the tests that bind them.
+> See [FR-206](./functional/host/FR-206-retire-typescript-packages.md) for the disposition of the old source checks.
+
+## Archived npm coverage
 
 This matrix covers `packages/local` (`@agent-ix/ix-cli-local`), the package that
 implements the migrated ix-local-cli command set inside the ix-cli monorepo.

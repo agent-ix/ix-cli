@@ -3,10 +3,6 @@ __pycache__/
 dist/
 *.egg-info/
 .idea
-node_modules
-.pnpm-store
-coverage/
-oclif.manifest.json
 .npmrc
 .claude/
 /target/

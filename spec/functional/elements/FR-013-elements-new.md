@@ -1,12 +1,20 @@
 ---
 id: FR-013
-title: "packages/elements — ix elements new"
+title: "ix elements new"
 type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/stakeholder/StR-001"
     type: "implements"
     cardinality: "N:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-148 owns built-in scaffolds and collision refusal.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
 
 ## Description
 

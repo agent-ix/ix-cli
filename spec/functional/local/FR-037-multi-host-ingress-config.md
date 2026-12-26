@@ -18,6 +18,14 @@ relationships:
     cardinality: "1:1"
 ---
 
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-120 owns host projection and FR-075 through FR-077 own settings. References to the old core describe the YAML baseline only.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 ## Description
 
 The `local` plugin SHALL support configuring multiple internal base-domain

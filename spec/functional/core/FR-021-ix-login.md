@@ -9,16 +9,14 @@ relationships:
   - target: "ix://agent-ix/ix-cli/spec/functional/core/FR-020"
     type: "requires"
     cardinality: "1:1"
-  - target: "ix://agent-ix/ix-cli-core/spec/functional/FR-015"
-    type: "calls"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-cli-core/spec/functional/FR-016"
-    type: "calls"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-cli-core/spec/functional/FR-017"
-    type: "calls"
-    cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-170 and FR-171 own service discovery, browser prompts and device login. FR-172 owns credential boundaries. The npm wrapper and its UI imports are withdrawn because this route runs in the admitted auth module.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
 
 ## Description
 

@@ -1,17 +1,16 @@
 # ix-cli
 
-See `CLAUDE.md` for repository-wide engineering contracts and structure.
+See [CLAUDE.md](CLAUDE.md) for the engineering contracts.
 
 ## Commands
 
-```bash
-make build                      # build library
-make test                       # run jest
-make lint                       # eslint + prettier check
-make format                     # prettier format
-make update-lock                # update pnpm-lock.yaml
-make add-packages p=<name>      # add runtime dependency
-make add-dev-packages p=<name>  # add dev dependency
-make use-local p=<name>         # switch dep to local npm.ix
-make use-upstream p=<name>      # switch dep back to upstream
+Run Cargo at the repository root. Use the current ticket on shared hosts.
+For example, to check the retained distribution and launcher:
+
+```text
+ix-build run --ticket AGE-2382 --class point -- cargo test --locked -p ix-dist --test retirement --test candidate -j 4 -- --test-threads=4
 ```
+
+`make check-local-report` checks the published report schema. Replay uses the
+[separate pinned baseline](docs/compatibility.md). Keep the switch and rollback
+procedure in [Switch from npm](docs/switch-from-npm.md).

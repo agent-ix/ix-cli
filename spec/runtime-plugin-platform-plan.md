@@ -3,8 +3,8 @@ id: PL-001
 type: Plan
 name: runtime-plugin-platform
 status: superseded
-superseded_by: oclif-native composition (see StR-008, FR-021–FR-025 as revised 2026-05-10)
-title: "Runtime Plugin Platform Plan"
+superseded_by: "FR-050 and FR-052"
+title: "Archived runtime plugin platform plan"
 ---
 
 # Runtime Plugin Platform Plan
@@ -21,10 +21,11 @@ Date: 2026-05-10
 > per-project plugin enable/disable feature that justified the on-disk
 > manifest loader was dropped as not actually required.
 >
-> See the revised StR-008 and [FR-021](./functional/core/FR-021-ix-login.md)–FR-025 for the current shape:
-> oclif-native plugin discovery + `@agent-ix/ix-cli-core` library
-> (`BaseCommand`, `ConfigService`, `SecretsService`, `CapabilityResolver`,
-> `IxPluginSchema`).
+> **Withdrawn under FR-206.** Both the custom loader and oclif-native
+> composition belong to the pinned comparison host. The supported registry
+> and admission model are [FR-050](./functional/host/FR-050-composition-and-build.md)
+> and [FR-052](./functional/host/FR-052-module-contribution-integration.md). The remaining commands are
+> historical.
 
 ## Scope
 
@@ -39,7 +40,7 @@ FR-025 is complete and provides the contract foundation: `IxPlugin`,
 `registerIxPlugin`, command metadata, config schema registration, secret
 registration, and capability declarations.
 
-## Current State
+## State of the archived prototype
 
 - `@agent-ix/ix-cli-core` owns config, secrets, and the new `IxPlugin`
   contract.
@@ -124,7 +125,7 @@ Add capability resolution for plugin command execution:
 6. Update `spec/tests.md` statuses from in-progress to complete only as tests
    land.
 
-## Verification
+## Verification in the historical checkout
 
 Run at each completed slice:
 

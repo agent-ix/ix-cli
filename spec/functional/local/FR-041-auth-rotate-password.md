@@ -13,6 +13,15 @@ relationships:
     type: "extends"
     cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-100 owns password changes.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 # FR-041: `ix local auth rotate-password` — Headless must_rotate flow
 
 ## Description

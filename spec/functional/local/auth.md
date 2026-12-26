@@ -28,7 +28,17 @@ relationships:
     type: "constrained_by"
     cardinality: "1:1"
 ---
+
 # FR-046: `ix local auth` — Command Suite & Namespace Contract
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-095 through FR-104 and FR-150 through FR-152 own identity, transport and
+credential isolation. Withdraw the TypeScript file checks in CON-1 through
+CON-4, AC-1 and AC-6 because the Rust provider enforces namespace selection
+and the admitted transport at the execution boundary. References to source
+paths below belong to the [pinned npm baseline](../../../docs/compatibility.md).
+Preserve all namespace restrictions, protocol checks and secret handling.
 
 ## Description
 

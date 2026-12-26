@@ -6,15 +6,6 @@ relationships:
   - target: "ix://agent-ix/ix-local-cli/spec/functional/FR-022"
     type: "migrated_from"
     cardinality: "1:1"
-  - target: "ix://agent-ix/ix-ui/spec/functional/cli/FR-001"
-    type: "requires"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-ui/spec/functional/cli/FR-002"
-    type: "requires"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-ui/spec/functional/cli/FR-003"
-    type: "requires"
-    cardinality: "1:1"
   - target: "ix://agent-ix/ix-cli/spec/usecase/US-002"
     type: "implements"
     cardinality: "1:1"
@@ -22,6 +13,13 @@ relationships:
     type: "requires"
     cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-048 and FR-162 own phase order, transitions and ingress output. The imports, component constructor, grep and single-file type layout in AC-1 through AC-4 are withdrawn because the Rust renderer owns the table.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
 
 ## Description
 
@@ -31,7 +29,7 @@ The multi-service startup display (`ix up <app>`) is implemented using `PhaseTab
 
 The local package defines the `Phase` type in `src/phases.ts`:
 
-```ts
+```text
 export type Phase = "secrets" | "pull" | "install" | "ready";
 export const PHASES: readonly Phase[] = ["secrets", "pull", "install", "ready"];
 export const PHASE_LABELS: Record<Phase, string> = {
@@ -44,7 +42,7 @@ export const PHASE_LABELS: Record<Phase, string> = {
 
 ## Construction Pattern
 
-```ts
+```text
 const display = new PhaseTable<Phase>(serviceNames, {
   phases: PHASES,
   phaseLabels: PHASE_LABELS,
