@@ -4,7 +4,7 @@
 //! Versioned identity settings and credential references.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver};
@@ -558,28 +558,17 @@ pub(super) fn secret_declares(
 pub(super) fn identity_container(
     deployment: &serde_json::Value,
 ) -> Option<(&str, &serde_json::Value)> {
-    let mut matches = deployment
+    let containers = deployment
         .pointer("/spec/template/spec/containers")?
         .as_array()?
+        .as_slice();
+    settings_container(containers)
+}
+
+fn settings_container(containers: &[serde_json::Value]) -> Option<(&str, &serde_json::Value)> {
+    let mut matches = containers
         .iter()
-        .filter(|container| {
-            container
-                .get("envFrom")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|sources| {
-                    [
-                        ("/configMapRef/name", "identity-config"),
-                        ("/secretRef/name", "identity-secrets"),
-                    ]
-                    .into_iter()
-                    .all(|(path, expected)| {
-                        sources.iter().any(|source| {
-                            source.pointer(path).and_then(serde_json::Value::as_str)
-                                == Some(expected)
-                        })
-                    })
-                })
-        });
+        .filter(|container| has_settings_bindings(container));
     let container = matches.next()?;
     if matches.next().is_some() {
         return None;
@@ -850,13 +839,8 @@ fn ready_pod_for_replica_set(
         && pod
             .pointer("/spec/containers")
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|containers| {
-                let mut matches = containers.iter().filter(|candidate| {
-                    candidate.get("name").and_then(serde_json::Value::as_str) == Some(container)
-                        && has_settings_bindings(candidate)
-                });
-                matches.next().is_some() && matches.next().is_none()
-            })
+            .and_then(|containers| settings_container(containers))
+            .is_some_and(|(name, _)| name == container)
         && pod
             .pointer("/status/containerStatuses")
             .and_then(serde_json::Value::as_array)
@@ -940,24 +924,7 @@ impl PortForward {
             )
         })?;
         let reader = std::thread::spawn(move || {
-            let mut line = Vec::new();
-            let mut byte = [0u8; 1];
-            let address = loop {
-                line.clear();
-                match stdout.read(&mut byte) {
-                    Ok(0) => break None,
-                    Ok(_) if byte[0] == b'\n' => {
-                        if let Ok(line) = std::str::from_utf8(&line)
-                            && let Some(address) = parse_forward_address(line)
-                        {
-                            break Some(address);
-                        }
-                    }
-                    Ok(_) if line.len() < 4096 => line.push(byte[0]),
-                    Ok(_) => line.clear(),
-                    Err(_) => break None,
-                }
-            };
+            let address = read_forward_address(&mut stdout);
             let _ = send_ready.send(address);
             let _ = io::copy(&mut stdout, &mut io::sink());
         });
@@ -1056,6 +1023,26 @@ fn parse_forward_address(line: &str) -> Option<SocketAddr> {
     (address.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).then_some(address)
 }
 
+fn read_forward_address(reader: &mut impl Read) -> Option<SocketAddr> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) if byte[0] == b'\n' => {
+                if let Ok(line) = std::str::from_utf8(&line)
+                    && let Some(address) = parse_forward_address(line)
+                {
+                    return Some(address);
+                }
+                line.clear();
+            }
+            Ok(_) if line.len() < 4096 => line.push(byte[0]),
+            Ok(_) => line.clear(),
+        }
+    }
+}
+
 fn post_test_email(
     client: &Client<'_, impl Executor>,
     address: SocketAddr,
@@ -1131,7 +1118,12 @@ fn post_test_email(
             ));
         }
         match stream.read(&mut byte) {
-            Ok(0) => break,
+            Ok(0) => {
+                return Err(Failure::new(
+                    Code::Failed,
+                    "Identity could not send the test email.",
+                ));
+            }
             Ok(_) => {
                 status_line.push(byte[0]);
                 if byte[0] == b'\n' {
@@ -1155,18 +1147,37 @@ fn post_test_email(
             }
         }
     }
-    let successful = std::str::from_utf8(&status_line)
-        .ok()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|status| status.parse::<u16>().ok())
-        .is_some_and(|status| (200..300).contains(&status));
-    if !successful {
+    if !successful_http_status_line(&status_line) {
         return Err(Failure::new(
             Code::Failed,
             "Identity could not send the test email.",
         ));
     }
     Ok(())
+}
+
+fn successful_http_status_line(line: &[u8]) -> bool {
+    let Some(line) = line.strip_suffix(b"\r\n") else {
+        return false;
+    };
+    let Some(version_end) = line.iter().position(|byte| *byte == b' ') else {
+        return false;
+    };
+    if !matches!(&line[..version_end], b"HTTP/1.0" | b"HTTP/1.1") {
+        return false;
+    }
+    let status_and_reason = &line[version_end + 1..];
+    let Some(status_end) = status_and_reason.iter().position(|byte| *byte == b' ') else {
+        return false;
+    };
+    let status = &status_and_reason[..status_end];
+    if status.len() != 3 || !status.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let status = (status[0] - b'0') as u16 * 100
+        + (status[1] - b'0') as u16 * 10
+        + (status[2] - b'0') as u16;
+    (200..300).contains(&status)
 }
 
 #[implements(
@@ -1887,6 +1898,26 @@ mod tests {
             .err()
             .ok_or_else(Failure::protocol)?;
         assert_eq!(error.code, Code::Unavailable);
+
+        let host = Host::new();
+        let binding = serde_json::json!([
+            {"configMapRef":{"name":"identity-config"}},
+            {"secretRef":{"name":"identity-secrets"}}
+        ]);
+        *host
+            .pods
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vec![serde_json::json!({
+            "metadata":{"name":"identity-3-current","uid":"identity-current-pod-uid","ownerReferences":[{"kind":"ReplicaSet","uid":"identity-rs-uid"}]},
+            "spec":{"containers":[{"name":"fastapi","envFrom":binding},{"name":"sidecar","envFrom":binding}]},
+            "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"fastapi","ready":true},{"name":"sidecar","ready":true}]}
+        })]);
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let client = Client::with_principals(&host, &context, &principal);
+        let error = email_test_target(&client)
+            .err()
+            .ok_or_else(Failure::protocol)?;
+        assert_eq!(error.code, Code::Unavailable);
         Ok(())
     }
 
@@ -1949,11 +1980,11 @@ mod tests {
             let mut body = vec![0; content_length];
             reader.read_exact(&mut body)?;
             let location = location.map_or(String::new(), |value| format!("Location: {value}\r\n"));
-            write!(
-                stream,
+            let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{location}\r\n{response_body}",
                 response_body.len()
-            )?;
+            );
+            stream.write_all(response.as_bytes())?;
             Ok((request_line, body))
         });
         Ok((address, server))
@@ -2007,6 +2038,29 @@ mod tests {
         let (request_line, body) = server.join().map_err(|_| "server panicked")??;
         assert!(request_line.starts_with("POST /internal/email/test HTTP/1.1"));
         assert_eq!(body, br#"{"to":"person@example.test"}"#);
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_parses_complete_forward_and_http_status_lines() -> Result<(), Failure> {
+        let mut output = std::io::Cursor::new(
+            b"Starting port forward\nForwarding from 127.0.0.1:40123 -> 8000\nHandling connection for 8000\n",
+        );
+        assert_eq!(
+            read_forward_address(&mut output),
+            Some("127.0.0.1:40123".parse().map_err(|_| Failure::protocol())?)
+        );
+        let mut remaining = String::new();
+        output
+            .read_to_string(&mut remaining)
+            .map_err(|_| Failure::protocol())?;
+        assert_eq!(remaining, "Handling connection for 8000\n");
+
+        assert!(successful_http_status_line(b"HTTP/1.1 204 No Content\r\n"));
+        assert!(!successful_http_status_line(b"garbage 204 No Content\r\n"));
+        assert!(!successful_http_status_line(b"HTTP/1.1 204 No Content"));
+        assert!(!successful_http_status_line(b"HTTP/1.1 500 Error\r\n"));
         Ok(())
     }
 
