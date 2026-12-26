@@ -156,7 +156,10 @@ fn withdrawal_follows_the_receipt_after_refresh_and_source_removal() {
         });
         search(&source)
     };
-    assert!(publish("advisory", 2).rows.is_empty());
+    assert_eq!(
+        publish("advisory", 2).rows,
+        Vec::<ix_marketplace::CatalogRow>::new()
+    );
     assert!(installer.authorize(&binding).is_ok());
     let refused = installer.plan(lock, true, None).err().unwrap();
     assert_eq!(refused.code(), LifecycleCode::ReleaseWithdrawn);
@@ -169,10 +172,19 @@ fn withdrawal_follows_the_receipt_after_refresh_and_source_removal() {
     );
     assert!(!publish("blocked", 2).failures.is_empty());
     assert!(installer.authorize(&binding).is_ok());
-    assert!(publish("blocked", 3).rows.is_empty());
-    assert!(publish("lifted", 1).rows.is_empty());
+    assert_eq!(
+        publish("blocked", 3).rows,
+        Vec::<ix_marketplace::CatalogRow>::new()
+    );
+    assert_eq!(
+        publish("lifted", 1).rows,
+        Vec::<ix_marketplace::CatalogRow>::new()
+    );
     fixture.edit_index(|index| index["withdrawals"] = json!([]));
-    assert!(search(&source).rows.is_empty());
+    assert_eq!(
+        search(&source).rows,
+        Vec::<ix_marketplace::CatalogRow>::new()
+    );
     fs::remove_dir_all(&cache).unwrap();
     fs::remove_file(&fixture.catalog.index).unwrap();
     assert_eq!(

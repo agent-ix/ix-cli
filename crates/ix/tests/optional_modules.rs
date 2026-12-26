@@ -345,17 +345,7 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
     success(&answer(site.command(&["install", "agent-ix/probe"]), "y"));
     let index = site.catalog().join("ix-index.json");
     let catalog: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
-    let refresh = |decisions: Value| {
-        let mut document = catalog.clone();
-        document
-            .as_object_mut()
-            .unwrap()
-            .insert("withdrawals".into(), decisions);
-        fs::write(&index, document.to_string()).unwrap();
-        let output = site.run(&["search", "probe", "--refresh", "--json"]);
-        success(&output);
-        serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
-    };
+    let refresh = |decisions| refresh_probe(&site, &catalog, decisions);
     let decision = |status: &str, revision: u64| {
         json!({
             "module":"agent-ix/probe", "version":"1.0.0", "digests":[package.digest],
@@ -369,7 +359,7 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
     );
     let advisory = site.run(&["probe", "exit", "7"]);
     assert_eq!(advisory.status.code(), Some(7), "{advisory:?}");
-    assert_eq!(advisory.stdout, []);
+    assert_eq!(advisory.stdout, Vec::<u8>::new());
     let notice = text(&advisory.stderr);
     assert!(
         notice.contains("Incorrect totals") && notice.contains("1.1.0"),
@@ -400,7 +390,7 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
         "{blocked:?}"
     );
     assert!(!marker.exists(), "the blocked program ran");
-    assert_eq!(blocked.stdout, []);
+    assert_eq!(blocked.stdout, Vec::<u8>::new());
     let denial = text(&blocked.stderr)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -443,6 +433,18 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
         "{offline:?}"
     );
     assert!(!marker.exists(), "a removed source cleared the block");
+}
+
+fn refresh_probe(site: &Site, catalog: &Value, decisions: Value) -> Vec<Value> {
+    let mut document = catalog.clone();
+    document
+        .as_object_mut()
+        .unwrap()
+        .insert("withdrawals".into(), decisions);
+    fs::write(site.catalog().join("ix-index.json"), document.to_string()).unwrap();
+    let output = site.run(&["search", "probe", "--refresh", "--json"]);
+    success(&output);
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 fn example(name: &str) -> PathBuf {
