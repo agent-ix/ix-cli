@@ -13,13 +13,14 @@ mod helm;
 mod kube;
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ix_cluster::{
@@ -42,6 +43,50 @@ pub struct Images {
 
 fn digest(fill: char) -> String {
     format!("sha256:{}", fill.to_string().repeat(64))
+}
+
+/// Longest one command of a real Helm binary may run.
+const HELM_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Run to completion, or kill and reap the child once `deadline` passes.
+///
+/// Both streams go to files, so a child that writes more than a pipe holds
+/// still exits while it is only being polled.
+fn output_within(command: &mut Command, deadline: Duration) -> io::Result<Output> {
+    let mut stdout = tempfile::tempfile()?;
+    let mut stderr = tempfile::tempfile()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(stdout.try_clone()?)
+        .stderr(stderr.try_clone()?)
+        .spawn()?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the command passed its deadline",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    Ok(Output {
+        status,
+        stdout: contents(&mut stdout)?,
+        stderr: contents(&mut stderr)?,
+    })
+}
+
+fn contents(file: &mut File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Provider programs of one operator host.
@@ -79,15 +124,15 @@ impl Host {
         if let Some(binary) = &self.helm {
             let mut cache = config.unwrap_or_default().to_owned();
             cache.push(".cache");
-            let output = Command::new("timeout")
-                .arg("30")
-                .arg(binary)
-                .args(args)
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("KUBECONFIG", config.unwrap_or_default())
-                .env("KUBECACHEDIR", cache)
-                .output()?;
+            let output = output_within(
+                Command::new(binary)
+                    .args(args)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("KUBECONFIG", config.unwrap_or_default())
+                    .env("KUBECACHEDIR", cache),
+                HELM_DEADLINE,
+            )?;
             if std::env::var_os("IX_TEST_VERBOSE").is_some() && !output.stderr.is_empty() {
                 eprintln!("{args:?}: {}", String::from_utf8_lossy(&output.stderr));
             }
@@ -265,5 +310,36 @@ pub fn cluster_reply(program: Program, args: &[&str]) -> Option<String> {
             .to_string(),
         ),
         _ => None,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_past_its_deadline_is_killed() {
+        let start = Instant::now();
+        let result = output_within(
+            Command::new("/bin/sleep").arg("60"),
+            Duration::from_millis(100),
+        );
+        assert_eq!(
+            result.map(|output| output.status).map_err(|e| e.kind()),
+            Err(io::ErrorKind::TimedOut)
+        );
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn output_larger_than_a_pipe_is_returned_whole() -> io::Result<()> {
+        let script = "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2";
+        let output = output_within(Command::new("/bin/sh").args(["-c", script]), HELM_DEADLINE)?;
+        assert!(output.status.success());
+        assert_eq!(
+            (output.stdout.len(), output.stderr.len()),
+            (1 << 20, 1 << 20)
+        );
+        Ok(())
     }
 }
