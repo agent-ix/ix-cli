@@ -6,10 +6,12 @@
 use std::collections::BTreeSet;
 
 use ix_cluster::Executor;
+use ix_lifecycle::EventSink;
 use ix_trace_rs::implements;
 
 use crate::connector::{NAMESPACE, RELEASE, Rollout};
 use crate::controller::Tunnel;
+use crate::events::{OperationEvents, TunnelEvent, TunnelOperation};
 use crate::provider::Ingress;
 use crate::state::Exposure;
 use crate::{Authority, Error, Hostname, InstalledRelease, LegacyEntry};
@@ -89,6 +91,24 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
         "FR-124-AC-1"
     )]
     pub fn status(&self) -> Result<StatusReport, Error> {
+        self.status_with_events(&mut |_| {})
+    }
+
+    /// Observe the connector and exposures, emitting only a final typed report.
+    pub fn status_with_events(
+        &self,
+        sink: &mut dyn EventSink<TunnelEvent>,
+    ) -> Result<StatusReport, Error> {
+        let mut events = OperationEvents::new(TunnelOperation::Status, sink);
+        let result = self.status_inner();
+        if let Ok(status) = &result {
+            events.report_mut().status = Some(status.clone());
+        }
+        events.finish(result.as_ref().err().map(Error::code));
+        result
+    }
+
+    fn status_inner(&self) -> Result<StatusReport, Error> {
         let state = self.store.load()?;
         let releases = self.provider.releases()?;
         let installed = releases.iter().any(|release| {
