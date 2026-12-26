@@ -127,15 +127,15 @@ impl Credential {
         .map_err(|_| Failure::protocol())
     }
 
-    fn report(&self) -> Report {
+    fn report(self) -> Report {
         let mut details = Report::new("Administrator credential published.");
         details.field("User ID", &self.user_id);
         details.field("Username", &self.username);
         details.field("Email", &self.email);
-        details.field("Temp password", self.password.expose_secret());
         details.field("Expires", self.expires_at.to_string());
         details.field("Log in at", self.login_url.as_str());
         details.field("Secret", "system/admin-bootstrap");
+        details.temporary_admin_password = Some(self.password);
         details
     }
 }
@@ -278,7 +278,11 @@ fn execute(
         }
     })?;
     let failure = remote_failure(&result);
-    if result.code == Some(0) || failure.is_some() {
+    let named_absent = matches!(
+        (menu, result.code, failure.as_deref()),
+        (Menu::Recover, Some(4), Some("no_admin_found"))
+    ) && selector.is_some();
+    if !named_absent && (result.code == Some(0) || failure.is_some()) {
         events.bootstrap(match menu {
             Menu::Seed => BootstrapState::Seeding,
             Menu::Recover => BootstrapState::Recovering,
@@ -539,7 +543,7 @@ impl BootstrapReport {
     pub(super) fn into_report(self) -> Report {
         self.0.map_or_else(
             || Report::new("Administrator already initialized."),
-            |credential| credential.report(),
+            Credential::report,
         )
     }
 }
@@ -1016,10 +1020,17 @@ mod tests {
                 .any(|line| line.contains("--email operator@example.test"))
         );
         assert!(
-            report
+            !report
                 .fields
                 .iter()
-                .any(|(name, value)| *name == "Temp password" && value == SECRET_SENTINEL)
+                .any(|(_, value)| value.contains(SECRET_SENTINEL))
+        );
+        assert_eq!(
+            report
+                .temporary_admin_password
+                .as_ref()
+                .map(SecretValue::expose_secret),
+            Some(SECRET_SENTINEL)
         );
         Ok(())
     }
