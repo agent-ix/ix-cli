@@ -31,7 +31,8 @@ fn shorthand_down_halts_releases_without_deleting_the_cluster() -> Test {
     );
 
     let unconfirmed = lab.ix_with(&lab.kubeconfig(), &["down"])?;
-    assert!(!unconfirmed.status.success(), "{}", text(&unconfirmed));
+    assert!(unconfirmed.status.success(), "{}", text(&unconfirmed));
+    assert!(text(&unconfirmed).contains("Cancelled. No releases uninstalled."));
     assert_eq!(lab.revisions("apps")?, 1);
 
     lab.ix(&["down", "--yes"])?;
