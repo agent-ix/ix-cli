@@ -387,7 +387,10 @@ fn withdrawal_changes_command_admission_without_replacing_the_installed_binary()
     );
     assert!(!marker.exists(), "the blocked program ran");
     assert!(blocked.stdout.is_empty());
-    let denial = text(&blocked.stderr);
+    let denial = text(&blocked.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     assert!(
         denial.contains("Incorrect totals") && denial.contains("No fixed version is available"),
         "{denial}"
@@ -480,6 +483,42 @@ fn the_base_distribution_offers_no_optional_command() {
     }
     assert_eq!(listed_roots(&site), [""; 0]);
     assert_eq!(fs::read_dir(site.path("state")).unwrap().count(), 0);
+}
+
+#[test]
+#[trace("FR-202-AC-1", "FR-202-AC-3")]
+fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
+    let site = Site::new();
+    site.register_catalog_with(&[("agent-ix/probe", "probe"), (AUTH, "login")]);
+    let path = site.catalog().join("ix-index.json");
+    let mut index: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for entry in index["entries"].as_array_mut().unwrap() {
+        entry["review"] = json!({"reviewer":"Morgan","date":"2026-11-11"});
+    }
+    fs::write(&path, index.to_string()).unwrap();
+    let output = answer(site.command(&["install", "agent-ix/probe"]), "y");
+    success(&output);
+    let prompt = format!("{} {}", text(&output.stderr), text(&output.stdout));
+    for word in [
+        "agent-ix/probe",
+        "fixture",
+        "community",
+        "Morgan",
+        "not an Agent IX source",
+    ] {
+        assert!(prompt.contains(word), "{prompt}");
+    }
+    let denied = answer(site.command(&["install", AUTH]), "y");
+    assert!(!denied.status.success(), "{denied:?}");
+    let receipts = site.receipts();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].0, "agent-ix/probe");
+    let listed = site.run(&["modules", "--json"]);
+    success(&listed);
+    let rows: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rows[0]["publisher"], "agent-ix");
+    assert_eq!(rows[0]["party"], "community");
+    assert_eq!(rows[0]["review"]["reviewer"], "Morgan");
 }
 
 #[test]
