@@ -186,7 +186,10 @@ impl Pair {
         let id = std::process::id();
         let pair = Self {
             operator,
-            names: [format!("ix-pair-{id}-first"), format!("ix-pair-{id}-second")],
+            names: [
+                format!("ix-pair-{id}-first"),
+                format!("ix-pair-{id}-second"),
+            ],
         };
         let mut settings = String::new();
         for name in &pair.names {
@@ -304,7 +307,14 @@ fn page(app: &str, port: &str) -> Test<String> {
     loop {
         // The controller takes a moment to route a new ingress.
         let answer = run(Command::new("curl")
-            .args(["--silent", "--show-error", "--fail", "--insecure", "--max-time", "10"])
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--insecure",
+                "--max-time",
+                "10",
+            ])
             .args(["--resolve", &format!("{host}:{port}:127.0.0.1")])
             .arg(format!("https://{host}:{port}/")));
         match answer {
@@ -412,7 +422,14 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
 
     let spawn = |logs: &str| {
         operator
-            .ix(&["local", "ephemeral", "run", "--skip-auth", "--logs-dir", logs])
+            .ix(&[
+                "local",
+                "ephemeral",
+                "run",
+                "--skip-auth",
+                "--logs-dir",
+                logs,
+            ])
             .args(["--profile", &format!("{}:development", stack::STACK)])
             .args(["--", "/bin/sh", "-euc", RENDEZVOUS])
             .env("MEETING", &meeting)

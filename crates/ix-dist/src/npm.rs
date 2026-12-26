@@ -76,8 +76,7 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
             .iter()
             .map(|(name, bytes)| (format!("package/bin/{name}"), bytes))
             .collect();
-        let mut files: Vec<(&str, &[u8], u32)> =
-            vec![("package/bin/ix", &contents.binary, 0o755)];
+        let mut files: Vec<(&str, &[u8], u32)> = vec![("package/bin/ix", &contents.binary, 0o755)];
         files.extend(
             beside
                 .iter()
