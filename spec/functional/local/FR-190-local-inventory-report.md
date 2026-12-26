@@ -49,6 +49,7 @@ Without `--json`, `ix local list` keeps its catalog output. `ix local list --jso
 | FR-190-AC-3 | An app without a chart label reports its version as `not_stated`, and the report stays complete. | Test |
 | FR-190-AC-4 | A failed pod, volume claim, service or ingress read marks only the dependent values `unreadable`. A failed workload read marks `apps` `unreadable`. | Test |
 | FR-190-AC-5 | The report contains no environment value or chart value, and no Secret or ConfigMap is requested. | Test |
+| FR-190-AC-6 | After a cluster is deleted, created again and only part of its apps deployed again, the report lists exactly those apps. | Test |
 
 ## Dependencies
 

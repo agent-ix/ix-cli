@@ -17,6 +17,7 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 
 ## Behavior
 
+- With `--catalog DIR`, the archive also holds every file of that directory under `ix-catalog/`, beside the binary. This is the standard download. Without it, the archive holds `ix` alone, which is the small download. The record names each catalog file with its digest. The directory holds `ix-index.json` and only regular files and directories, else the tool shall refuse and write nothing. All platforms of one candidate carry the same catalog. Installation and the npm platform package keep `ix-catalog` beside the binary, where [FR-187](../catalog/FR-187-starter-bundle.md) reads it.
 - The `ix-dist` tool is internal to this repository. It uploads nothing and starts no registry command.
 - When it archives a binary, the tool shall ask that binary for its version, source revision, source state and state formats, on the platform that runs it. It shall read `Cargo.lock`, the license and the optional modules' manifests from that revision in Git. If the source state is not clean or the revision is absent, then the tool shall refuse and write nothing.
 - The tool shall write a record beside the archive: version, revision, platform, license, digest of `Cargo.lock`, Git sources in it, digests of the binary and the archive, state formats, and the standard and optional command inventory. The optional inventory lists the routes of the modules that the binary names but does not contain.
@@ -39,6 +40,7 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 | FR-214-AC-5 | A target that cannot read the current state, or that supports an older format, is refused before the switch. The link, both binaries and the state are unchanged. | Test |
 | FR-214-AC-6 | The candidate manifest names the license, input revisions, previous version and pending source availability, and npm refuses to publish its packages. | Test |
 | FR-214-AC-7 | Assembly refuses archives for Linux x64 and macOS arm64 together and writes no package. On a platform without an archive, npm refuses the assembled launcher, and the `ix` that npm installed earlier still runs. | Test |
+| FR-214-AC-8 | An archive made with a catalog holds its files beside the binary, and so do the npm platform package and the installed revision. An archive made without one holds `ix` alone. A catalog without an index, or with another kind of entry, is refused and leaves no output. | Test |
 
 ## Dependencies
 

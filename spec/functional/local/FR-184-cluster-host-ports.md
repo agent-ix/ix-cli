@@ -30,6 +30,8 @@ Ports apply when the cluster is created. An existing cluster keeps the ports it 
 
 A named cluster has its own kubeconfig context `kind-<name>` and its own in-cluster secrets. When init creates a cluster other than `platform` on chosen ports, that cluster keeps the host data that it would share under `~/.ix` in `~/.ix/clusters/<name>` instead, so that two running clusters never write one database. The directory marks the cluster from then on: a later command uses it exactly when it exists. A port setting never moves the host data of a cluster that already exists. An explicit data directory variable still applies.
 
+Clusters on different host ports run at the same time. Deleting one leaves every other one running, with its data, its settings and its kubeconfig entry unchanged.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -38,6 +40,7 @@ A named cluster has its own kubeconfig context `kind-<name>` and its own in-clus
 | FR-184-AC-2 | `auto` yields two different non-zero ports. Zero, a non-number, a number above 65535 and two equal ports are refused before any provider effect, from each of the three places. | Test |
 | FR-184-AC-3 | The kind node configuration maps node ports 80 and 443 to the selected host ports. | Test |
 | FR-184-AC-4 | A named cluster that init creates on chosen ports keeps its host data under `~/.ix/clusters/<name>`. The `platform` cluster keeps the shared directories. So does a cluster that already exists on them, also when a later command has a port flag, variable or entry. | Test |
+| FR-184-AC-5 | Two clusters on chosen ports, created at the same time, each answer an app over HTTPS. After one is deleted, the other still answers, and its data directory, its settings and its kubeconfig entry are unchanged. | Test |
 
 ## Dependencies
 
