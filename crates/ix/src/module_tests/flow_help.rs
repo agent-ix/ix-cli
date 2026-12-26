@@ -27,12 +27,14 @@ fn flow_forwards_a_native_first_argument_starting_with_short_help() -> Result {
         let result = select(command, &[std::ffi::OsStr::new(argument)])?;
         assert!(matches!(result, ModuleSelection::Help(_)));
     }
-    let args = ["-hello", "canary"].map(std::ffi::OsStr::new);
-    let result = select(command, &args)?;
-    assert!(matches!(
-        result,
-        ModuleSelection::Run(ModuleInvocation::Passthrough { args: native, .. })
-            if native == args
-    ));
+    for native in ["-hello", "--help=workflow", "--", ""] {
+        let args = [native, "--help"].map(std::ffi::OsStr::new);
+        let result = select(command, &args)?;
+        assert!(matches!(
+            result,
+            ModuleSelection::Run(ModuleInvocation::Passthrough { args: native, .. })
+                if native == args
+        ));
+    }
     Ok(())
 }
