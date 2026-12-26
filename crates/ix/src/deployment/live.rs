@@ -16,7 +16,7 @@ use ix_cli_kit::streams::Record;
 use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, ReleaseState};
 use ix_deploy::{
     ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
-    Plan, RenderScope,
+    Plan,
 };
 use ix_discovery::{ChartSource, PublicChartSource};
 use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
