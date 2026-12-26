@@ -179,6 +179,84 @@ fn failed_effects_never_promote_an_unconfirmed_generation() {
 }
 
 #[test]
+#[trace("FR-207-AC-2")]
+fn activation_faults_preserve_only_the_last_confirmed_publication() {
+    struct ActivationFault {
+        installed: std::cell::Cell<bool>,
+        stop: FailurePoint,
+    }
+    impl LifecycleControl for ActivationFault {
+        fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
+            if point == FailurePoint::Installed {
+                self.installed.set(true);
+            }
+            if self.installed.get() && point == self.stop {
+                return Err(io::Error::other("activation interrupted"));
+            }
+            Ok(())
+        }
+    }
+    for stop in [
+        FailurePoint::Prepared,
+        FailurePoint::ReferenceSync,
+        FailurePoint::RetireRemove,
+        FailurePoint::RetireSync,
+    ] {
+        let fixture = Fixture::new();
+        let fault = ActivationFault {
+            installed: false.into(),
+            stop,
+        };
+        let mut events = Vec::new();
+        let error = install(&fixture, &fault, &mut |event| events.push(event)).unwrap_err();
+        let Some((
+            Event::Finished(ModuleReport::Failed {
+                code,
+                committed: Some(last),
+            }),
+            prior,
+        )) = events.split_last()
+        else {
+            panic!("{stop:?} {events:?}")
+        };
+        assert_eq!(*code, error.code());
+        let active = matches!(stop, FailurePoint::RetireRemove | FailurePoint::RetireSync);
+        assert_eq!(
+            last.phase,
+            if active {
+                CommitPhase::Active
+            } else {
+                CommitPhase::Installed
+            }
+        );
+        assert_eq!(
+            prior.iter().any(
+                |event| matches!(event, Event::Module(change) if change.to == ModulePhase::Active)
+            ),
+            active
+        );
+        if stop == FailurePoint::RetireSync {
+            let pending = ScopePhase::RetirementPending(last.generation);
+            assert!(
+                prior
+                    .iter()
+                    .any(|event| matches!(event, Event::Scope(change) if change.to == pending))
+            );
+            let installer = fixture.installer();
+            assert_eq!(installer.list().unwrap()[0].receipt, last.receipts[0]);
+            let mut repair = Vec::new();
+            let publication = installer
+                .observed(&mut |event| repair.push(event))
+                .repair(&Uninterrupted)
+                .unwrap();
+            assert!(
+                matches!(repair.as_slice(), [Event::Scope(change), Event::Finished(_)] if change.from == pending && change.to == ScopePhase::Settled(publication.generation))
+            );
+        }
+    }
+}
+
+#[test]
 #[trace("FR-207-AC-3")]
 fn a_broken_writer_cannot_cancel_activation() {
     let fixture = Fixture::new();

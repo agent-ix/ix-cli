@@ -4,6 +4,7 @@
 //! Typed observations at the admission, publication and recovery boundaries.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io;
 
 use ix_lifecycle::{EventSink, Transition};
@@ -56,6 +57,8 @@ pub enum ScopePhase {
     NeverEnrolled,
     /// A confirmed reference with its intent retired.
     Settled(GenerationId),
+    /// The reference is confirmed and no intent is visible, pending directory sync.
+    RetirementPending(GenerationId),
     /// A durable intent protects publication of this successor.
     Publishing(GenerationId),
     /// The writer released a scope whose intent remains.
@@ -132,7 +135,7 @@ pub(super) fn committed(
 }
 
 /// Only the v1 active set can prove an old receipt's state. During the same
-/// operation the journal can also prove a transition from a fresh installation.
+/// operation the observer can also prove a transition from a fresh installation.
 pub(super) fn previous(snapshot: &Snapshot, receipt: ReceiptId) -> ModulePhase {
     if snapshot.active.iter().any(|entry| entry.receipt == receipt) {
         ModulePhase::Active
@@ -141,7 +144,8 @@ pub(super) fn previous(snapshot: &Snapshot, receipt: ReceiptId) -> ModulePhase {
     }
 }
 
-/// Borrowed lifecycle view that releases all locks before calling the consumer.
+/// Observes durable effects in order. The host sink must enqueue or project
+/// immediately and must never reenter the installer while a writer owns the scope.
 pub struct Observed<'run, 'a, A: Admission> {
     installer: &'run Installer<'a, A>,
     sink: &'run mut dyn EventSink<ModuleLifecycleEvent>,
@@ -160,12 +164,13 @@ impl<'a, A: Admission> Installer<'a, A> {
     }
 }
 
-struct Journal<'a> {
+struct Observer<'a> {
     control: &'a dyn LifecycleControl,
-    events: RefCell<Vec<ModuleLifecycleEvent>>,
+    sink: RefCell<&'a mut dyn EventSink<ModuleLifecycleEvent>>,
+    installed: RefCell<BTreeSet<ReceiptId>>,
 }
 
-impl LifecycleControl for Journal<'_> {
+impl LifecycleControl for Observer<'_> {
     fn cancelled(&self) -> bool {
         self.control.cancelled()
     }
@@ -174,21 +179,19 @@ impl LifecycleControl for Journal<'_> {
         self.control.checkpoint(point)
     }
 
-    fn record(&self, event: ModuleLifecycleEvent) {
-        let mut events = self.events.borrow_mut();
-        let mut event = event;
+    fn record(&self, mut event: ModuleLifecycleEvent) {
         if let ModuleLifecycleEvent::Module(change) = &mut event
-            && change.from == ModulePhase::Unknown
-            && let Some(prior) = events.iter().rev().find_map(|event| match event {
-                ModuleLifecycleEvent::Module(prior) if prior.subject == change.subject => {
-                    Some(prior.to)
-                }
-                _ => None,
-            })
+            && let Some(receipt) = change.subject.receipt
         {
-            change.from = prior;
+            if change.to == ModulePhase::Installed {
+                self.installed.borrow_mut().insert(receipt);
+            } else if change.from == ModulePhase::Unknown
+                && self.installed.borrow().contains(&receipt)
+            {
+                change.from = ModulePhase::Installed;
+            }
         }
-        events.push(event);
+        self.sink.borrow_mut().emit(event);
     }
 }
 
@@ -205,14 +208,12 @@ impl<A: Admission> Observed<'_, '_, A> {
         control: &dyn LifecycleControl,
         run: impl FnOnce(&Installer<'_, A>, &dyn LifecycleControl) -> Result<Publication>,
     ) -> Result<Publication> {
-        let journal = Journal {
+        let observer = Observer {
             control,
-            events: RefCell::default(),
+            installed: RefCell::default(),
+            sink: RefCell::new(self.sink),
         };
-        let result = run(self.installer, &journal);
-        for event in journal.events.into_inner() {
-            self.sink.emit(event);
-        }
+        let result = run(self.installer, &observer);
         self.finish(result, ModuleReport::Published)
     }
 
@@ -244,8 +245,8 @@ impl<A: Admission> Observed<'_, '_, A> {
         access: ArtifactAccess,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.publish(control, |installer, journal| {
-            installer.install(plan, approval, link, access, journal)
+        self.publish(control, |installer, observer| {
+            installer.install(plan, approval, link, access, observer)
         })
     }
 
@@ -259,8 +260,8 @@ impl<A: Admission> Observed<'_, '_, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.publish(control, |installer, journal| {
-            installer.rollback(plan, approval, journal)
+        self.publish(control, |installer, observer| {
+            installer.rollback(plan, approval, observer)
         })
     }
 
@@ -274,8 +275,8 @@ impl<A: Admission> Observed<'_, '_, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.publish(control, |installer, journal| {
-            installer.uninstall(plan, approval, journal)
+        self.publish(control, |installer, observer| {
+            installer.uninstall(plan, approval, observer)
         })
     }
 
@@ -284,7 +285,7 @@ impl<A: Admission> Observed<'_, '_, A> {
     /// # Errors
     /// Preserves the original repair error.
     pub fn repair(&mut self, control: &dyn LifecycleControl) -> Result<Publication> {
-        self.publish(control, |installer, journal| installer.repair(journal))
+        self.publish(control, |installer, observer| installer.repair(observer))
     }
 
     /// Reports [`Installer::list`] without replaying transitions.
