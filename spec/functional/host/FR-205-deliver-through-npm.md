@@ -23,7 +23,8 @@ supported platform, the package shall put the released Rust `ix` binary on
 
 ## Behavior
 
-The package carries no TypeScript command code. The last TypeScript version
+The package carries no TypeScript command code. Its launcher is a small
+JavaScript file, because npm starts a package through Node.js. The last TypeScript version
 stays installable by its exact version. Planned in AGE-2381.
 
 ### Registry
@@ -79,5 +80,6 @@ applies with the package version in place of the Cargo receipt.
 
 ## Dependencies
 
+- [Candidate staging](./FR-214-stage-native-candidate.md)
 - [Update owner](./FR-139-prove-update-owner.md)
 - [Shared state takeover](./FR-204-take-over-shared-state.md)

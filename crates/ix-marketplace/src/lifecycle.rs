@@ -16,6 +16,9 @@ mod model;
 mod store;
 mod update;
 
+pub(crate) use authority::FORMAT as AUTHORITY_FORMAT;
+pub(crate) use store::FORMAT as GENERATION_FORMAT;
+
 pub use admission::CanonicalAdmission;
 pub use artifact::{ArtifactLimits, LocalArtifacts};
 pub use authority::{

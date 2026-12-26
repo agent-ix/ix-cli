@@ -39,7 +39,8 @@ A second or a throwaway cluster can run beside it. See
 ## Updates
 
 `ix update` updates the Rust `ix` through Cargo, and `ix doctor` checks its
-external tools. See [docs/update.md](docs/update.md).
+external tools. See [docs/update.md](docs/update.md). To build and try a
+release candidate, see [docs/release-candidates.md](docs/release-candidates.md).
 
 ## Optional modules
 

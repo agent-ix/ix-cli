@@ -18,7 +18,7 @@ use super::model::{
 };
 use crate::{ArtifactDigest, InstallScope};
 
-const FORMAT: u8 = 1;
+pub(crate) const FORMAT: u8 = 1;
 const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
 const ROOT_LOCK: &str = "root.lock";
 const PUBLICATION_LOCK: &str = "publication.lock";

@@ -1,0 +1,105 @@
+# Build and try a native release candidate
+
+A release candidate is one `ix` binary per platform, packed as a native archive
+and as npm packages. You can install it beside the `ix` that you use, and return
+to the previous version. Building one publishes nothing.
+
+Run the commands in a clean checkout of the commit to release. You need Rust,
+Git, Node.js and npm.
+
+## Build the archives
+
+On a computer of each platform, build the binary once and archive it:
+
+```sh
+mkdir -p dist/candidate
+cargo build --locked --release -p ix
+cargo run --locked -p ix-dist --example ix-dist -- archive --dir dist/candidate
+```
+
+This writes `ix-<version>-<target>.tar.gz` and a `.json` record. The record has
+the source commit, the digests, the exact Git dependencies and the commands of
+the binary. A binary from modified files is refused.
+
+A Linux binary needs the glibc version of the computer that built it, or newer.
+The record names that version as `glibc`. Build on the oldest system that you
+want to support.
+
+| Platform | Target | Build on |
+|---|---|---|
+| Linux, Intel or AMD | `x86_64-unknown-linux-gnu` | Linux x86_64 |
+| Linux, Arm | `aarch64-unknown-linux-gnu` | Linux arm64 |
+| macOS, Apple silicon | `aarch64-apple-darwin` | macOS arm64 |
+| macOS, Intel | `x86_64-apple-darwin` | macOS x86_64 |
+
+## Make the npm packages
+
+Copy all archives and records into one `dist/candidate`, then name the release
+that a rollback returns to:
+
+```sh
+cargo run --locked -p ix-dist --example ix-dist -- \
+  assemble --dir dist/candidate --previous rust-v0.1.0
+```
+
+This adds one npm package per platform, the `@agent-ix/ix` launcher package and
+`candidate.json`. The npm packages contain the archived binaries. Archives from
+different commits are refused.
+
+## Try the candidate
+
+Install into a separate directory:
+
+```sh
+cargo run --locked -p ix-dist --example ix-dist -- \
+  install --dir dist/candidate --root ~/ix-candidate
+~/ix-candidate/bin/ix version
+```
+
+To try the npm packages, install both files into a separate prefix:
+
+```sh
+npm install -g --prefix ~/ix-candidate-npm \
+  dist/candidate/agent-ix-ix-linux-x64-*.tgz dist/candidate/agent-ix-ix-[0-9]*.tgz
+~/ix-candidate-npm/bin/ix version
+```
+
+Neither command changes the `ix` on your `PATH`. The candidate uses your normal
+configuration. To keep it separate, set `IX_CONFIG_ROOT` to an empty directory.
+
+## Return to the previous version
+
+Each installed revision stays in the directory. Activate an earlier one by its
+commit:
+
+```sh
+cargo run --locked -p ix-dist --example ix-dist -- \
+  rollback --root ~/ix-candidate --revision <commit>
+```
+
+The earlier binary must first read your current configuration, catalog sources,
+installed modules and trust decisions. If it can't, the rollback is refused and
+nothing changes. The check does not cover other project directories, so run it in
+the project that you use.
+
+## Standard and optional commands
+
+`candidate.json` lists every command route. The standard ones are in the binary.
+The optional ones come from modules that you install:
+
+| Module | Commands |
+|---|---|
+| `agent-ix/auth` | `login`, `logout`, `whoami` |
+| `agent-ix/flow` | `flow` |
+
+See [Optional modules](./optional-modules.md).
+
+## Before a public release
+
+1. The owner approves the license and source availability. Until then
+   `candidate.json` says that the decision is pending, and npm refuses to publish
+   the packages because they are marked `private`.
+2. The version is higher than 0.10.3, the last TypeScript version on npm.
+3. The candidate is rebuilt from the release commit on every supported platform.
+4. The TypeScript `ix`, the npm `latest` tag and other tools that install `ix`
+   change only when the owner says so.

@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -473,6 +474,9 @@ pub(crate) struct VersionReport {
     pub(crate) version: Cow<'static, str>,
     pub(crate) revision: Cow<'static, str>,
     pub(crate) source_state: Cow<'static, str>,
+    /// Persisted record formats. A binary that predates this member has none.
+    #[serde(default)]
+    pub(crate) state_formats: BTreeMap<Cow<'static, str>, u8>,
 }
 
 fn version(format: VersionFormat, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
@@ -481,6 +485,11 @@ fn version(format: VersionFormat, stdout: &mut impl Write) -> Result<ExitCode, H
             version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
             revision: Cow::Borrowed(env!("IX_SOURCE_REVISION")),
             source_state: Cow::Borrowed(env!("IX_SOURCE_STATE")),
+            state_formats: ix_marketplace::STATE_FORMATS
+                .into_iter()
+                .chain([("tunnel-exposures", ix_tunnel::STATE_VERSION)])
+                .map(|(name, format)| (Cow::Borrowed(name), format))
+                .collect(),
         };
         let output = ix_cli_kit::json::encode_canonical(&version, false)
             .map_err(HostError::OutputEncoding)?;

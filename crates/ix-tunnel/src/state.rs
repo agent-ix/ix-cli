@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DesiredHost, Error, ErrorCode, LegacyEntry, Projection, ReleaseKey};
 
-const VERSION: u32 = 1;
+/// Version of the exposure record that another `ix` version must be able to read.
+pub const VERSION: u8 = 1;
 
 /// Exact identity of one credential Secret, without its contents.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -68,7 +69,7 @@ pub(crate) struct ConnectorCleanup {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Document {
-    version: u32,
+    version: u8,
     pub(crate) exposures: Vec<Record>,
     pub(crate) cleanups: Vec<ConnectorCleanup>,
 }
