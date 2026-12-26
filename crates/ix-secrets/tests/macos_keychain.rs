@@ -8,6 +8,7 @@
 use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -48,7 +49,10 @@ impl Fixture {
             );
         }
         let keychain = absolute_fixture("IX_TEST_KEYCHAIN_PATH")?;
-        if !keychain.is_file()
+        let metadata = keychain.metadata()?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != rustix::process::geteuid().as_raw()
             || !keychain
                 .file_name()
                 .is_some_and(|name| name.as_encoded_bytes().starts_with(b"ix-test-"))
@@ -69,9 +73,14 @@ impl Fixture {
             .path()
             .file_name()
             .ok_or_else(|| io::Error::other("No scratch name"))?
-            .to_string_lossy();
+            .to_string_lossy()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
         let accounts =
-            ["primary", "secondary", "control"].map(|role| format!("ix-keychain-{role}-{suffix}"));
+            ["primary", "secondary", "control"].map(|role| format!("ix-keychain.{role}-{suffix}"));
+        for account in &accounts {
+            LegacyId::try_new(account)?;
+        }
         let mut fixture = Self {
             keychain,
             node,
@@ -149,6 +158,8 @@ impl Fixture {
             Some("test-tool-control")
         );
         let read_control = self.npm(control, "get", "")?;
+        // Retain the ACL-relaxed control even when the primary direction fails earlier.
+        eprintln!("NAPI explicit Keychain control: {read_control}");
         let missing = self.npm(account, "get", "")?;
         let set = self.npm(account, "set", "test-from-npm")?;
         assert!(set.get("result").is_some(), "NAPI create: {set}");
@@ -171,6 +182,7 @@ impl Fixture {
                 .map(SecretValue::expose_secret),
             Some("test-from-npm")
         );
+        self.verify_scope()?;
         SystemKeyring.set(&address, &SecretValue::new("test-from-rust"))?;
         let updated = self.npm(account, "get", "")?;
         assert_eq!(
