@@ -210,7 +210,7 @@ fn a_community_source_cannot_claim_a_reserved_route_even_with_the_assigned_ident
     let adapter = admission(&[]).with_reserved_routes(routes);
     let installer = installer(&fixture, &adapter);
     let error = add(&installer, lock, true, &Uninterrupted).unwrap_err();
-    assert_eq!(error.cause(), Some(LifecycleCause::ReservedRoute));
+    assert_eq!(error.cause(), Some(LifecycleCause::Manifest(ManifestErrorCode::ReservedRoute)));
     assert!(installer.list().unwrap().is_empty());
     assert_inert(&fixture.root);
 }

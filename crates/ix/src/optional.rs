@@ -30,6 +30,45 @@ const LOGIN_SETTINGS: &[&str] = &[
     "NO_BROWSER",
 ];
 
+/// Shared by relay's board queries, SSH discovery, and both tools' session lookups.
+const RELAY_SETTINGS: &[&str] = &[
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_SERVER",
+    "HERDR_SOCKET_PATH",
+    "IX_RELAY_*",
+    "AGENT_MSG_ROLE",
+    "CODEX_HOME",
+    "CODEX_THREAD_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "LINEAR_API_KEY",
+    "IX_BOARD_*",
+    "SSH_AUTH_SOCK",
+];
+
+/// Only board uses the GitHub credentials, host label and metrics endpoints.
+const BOARD_SETTINGS: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "HOSTNAME",
+    "IX_PROMETHEUS_URL",
+    "IX_BUILD_METRICS_URL",
+    "TEAM_RETRO_HOME",
+];
+
+/// Proxy settings shared by tools that make network requests.
+const PROXY_SETTINGS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 /// Settings that only the program of the `agent-ix/quire` module reads.
 const QUIRE_SETTINGS: &[&str] = &["QUIRE_SELFTEST_CACHE_DIR"];
 
@@ -51,14 +90,6 @@ const QUOIN_SETTINGS: &[&str] = &[
     "EDITOR",
     "SSH_AUTH_SOCK",
     "GIT_*",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
     // Exact names, because `CARGO_*` would also pass registry tokens.
     "CI",
     "GITHUB_ACTIONS",
@@ -96,8 +127,10 @@ fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
         return Vec::new();
     }
     match module.name() {
-        "quire" => [QUIRE_SETTINGS, QUOIN_SETTINGS].concat(),
-        "quoin" => QUOIN_SETTINGS.to_vec(),
+        "board" => [BOARD_SETTINGS, RELAY_SETTINGS, PROXY_SETTINGS].concat(),
+        "relay" => [RELAY_SETTINGS, PROXY_SETTINGS].concat(),
+        "quire" => [QUIRE_SETTINGS, QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
+        "quoin" => [QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
         _ => Vec::new(),
     }
 }
@@ -108,10 +141,19 @@ pub(crate) enum OptionalRoute {
     Logout,
     Whoami,
     Flow,
+    Board,
+    Relay,
 }
 
 impl OptionalRoute {
-    const ALL: [Self; 4] = [Self::Login, Self::Logout, Self::Whoami, Self::Flow];
+    const ALL: [Self; 6] = [
+        Self::Login,
+        Self::Logout,
+        Self::Whoami,
+        Self::Flow,
+        Self::Board,
+        Self::Relay,
+    ];
 
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|route| route.name() == name)
@@ -123,6 +165,8 @@ impl OptionalRoute {
             Self::Logout => "logout",
             Self::Whoami => "whoami",
             Self::Flow => "flow",
+            Self::Board => "board",
+            Self::Relay => "relay",
         }
     }
 
@@ -131,6 +175,7 @@ impl OptionalRoute {
         match self {
             Self::Login | Self::Logout | Self::Whoami => AUTH,
             Self::Flow => FLOW,
+            Self::Board | Self::Relay => self.name(),
         }
     }
 
@@ -138,21 +183,32 @@ impl OptionalRoute {
         match self {
             Self::Login | Self::Logout | Self::Whoami => "ix install agent-ix/auth",
             Self::Flow => "ix install agent-ix/flow",
+            Self::Board => "ix install agent-ix/board",
+            Self::Relay => "ix install agent-ix/relay",
         }
     }
 
-    const fn settings(self) -> &'static [&'static str] {
+    const fn settings(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Login | Self::Logout | Self::Whoami => LOGIN_SETTINGS,
-            Self::Flow => &[],
+            Self::Login | Self::Logout | Self::Whoami => Some(LOGIN_SETTINGS),
+            Self::Flow => Some(&[]),
+            Self::Board | Self::Relay => None,
         }
     }
+}
+
+/// Tool roots that require a first-party source or an explicit link and native dispatch.
+#[implements("FR-200-AC-8", "FR-200-AC-3")]
+pub(crate) fn tool_roots() -> std::collections::BTreeSet<String> {
+    [OptionalRoute::Board, OptionalRoute::Relay]
+        .map(|route| route.name().to_owned())
+        .into()
 }
 
 /// Return the exact reserved paths and the modules that may declare them.
 ///
 /// The contract refuses a reserved path that this table omits.
-#[implements("FR-170-AC-2")]
+#[implements("FR-170-AC-2", "FR-200-AC-1", "FR-200-AC-2")]
 pub(crate) fn reserved_routes() -> BTreeMap<Vec<String>, ModuleId> {
     OptionalRoute::ALL
         .into_iter()
@@ -164,7 +220,7 @@ pub(crate) fn reserved_routes() -> BTreeMap<Vec<String>, ModuleId> {
 }
 
 /// Select the variables that the child of an admitted route receives.
-#[implements("FR-170-AC-3")]
+#[implements("FR-170-AC-3", "FR-201-AC-1", "FR-201-AC-2")]
 pub(crate) fn environment(
     route: &ModuleRoute<'_>,
     config_root: Option<&OsStr>,
@@ -173,12 +229,13 @@ pub(crate) fn environment(
         .command_path()
         .first()
         .and_then(|root| OptionalRoute::from_name(root))
+        .and_then(OptionalRoute::settings)
         .map_or_else(
             || {
                 let command = route.command();
                 tool_settings(command.module_id(), command.origin())
             },
-            |route| route.settings().to_vec(),
+            <[&str]>::to_vec,
         );
     child_environment(std::env::vars_os(), config_root, &settings)
 }
