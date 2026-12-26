@@ -32,7 +32,7 @@ use ix_ui::{Renderer, TerminalSession};
 
 use super::catalog::{Catalog, RegistryTokens};
 use super::exposure::{Routes, TunnelRoutes};
-use super::live::{Providers, Request, converge, options, report};
+use super::live::{Presentation, Providers, Request, converge, options, report};
 use super::{Acquired, DataOwner, Inputs, Selected, Systems, invalid, unavailable};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds, snapshot};
 use crate::config::process_env;
@@ -93,7 +93,7 @@ impl Settings {
             certificates: config.certificate_timeout,
             options: options(inputs.watchers)?,
             continue_on_error: false,
-            json: false,
+            presentation: Presentation::Init,
         };
         let domain = inputs
             .hosts
