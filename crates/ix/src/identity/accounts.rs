@@ -190,7 +190,6 @@ enum Command {
         selector: String,
         action: Membership,
     },
-    TestEmail,
 }
 
 pub(super) struct Request(Command);
@@ -310,10 +309,6 @@ impl Request {
                     _ => return Err(Failure::invalid("Unknown membership operation.")),
                 },
             },
-            ["config", "email", "test"] => {
-                email(required(args, "to")?)?;
-                Command::TestEmail
-            }
             _ => return Err(Failure::invalid("Unknown local identity operation.")),
         }))
     }
@@ -344,7 +339,7 @@ impl Command {
                 Membership::SetDefault(_) => ScopedOperation::Promote,
                 Membership::Remove(_) => ScopedOperation::Remove,
             },
-            Self::Claim { .. } | Self::Rotate { .. } | Self::TestEmail => return None,
+            Self::Claim { .. } | Self::Rotate { .. } => return None,
         })
     }
 
@@ -567,13 +562,6 @@ fn run_with(
             Code::Denied,
             "The identity provider did not admit this operation under the required authority.",
         )),
-    }
-}
-
-impl Request {
-    /// Whether any admitted provider contract has this operation.
-    pub(super) const fn has_provider(&self) -> bool {
-        !matches!(self.0, Command::TestEmail)
     }
 }
 

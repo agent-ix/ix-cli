@@ -152,6 +152,18 @@ impl<'a, E: Executor> Client<'a, E> {
         ])
     }
 
+    pub(super) fn allow_portforward(&self) -> Result<(), Failure> {
+        self.access(&[
+            "auth",
+            "can-i",
+            "create",
+            "pods",
+            "--subresource=portforward",
+            "-n",
+            AUTH,
+        ])
+    }
+
     fn access(&self, argv: &[&str]) -> Result<(), Failure> {
         let result = self.call(argv, &[], DEADLINE);
         match result {
