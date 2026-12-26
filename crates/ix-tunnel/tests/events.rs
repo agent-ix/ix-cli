@@ -18,7 +18,7 @@ use ix_tunnel::{
 };
 use std::io::{self, Write};
 use support::{HelmFault, Release, TestResult};
-use world::{World, selector};
+use world::{World, legacy, selector};
 
 const APPS: &str = "apps";
 
@@ -175,6 +175,35 @@ fn a_drifted_active_record_transitions_from_the_observed_state() -> TestResult {
         if transition.from == State::Drifted && transition.to == State::Applying));
     assert!(matches!(&events[1], TunnelEvent::Exposure(transition)
         if transition.from == State::Applying && transition.to == State::Active));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-207-AC-1")]
+fn unexpose_of_a_legacy_route_starts_from_unexposed() -> TestResult {
+    let world = World::new()?;
+    world.set_legacy("docs", None)?;
+    world.cluster.install(
+        APPS,
+        "docs",
+        Release::service()
+            .set(
+                "/global/tunnelBaseDomains",
+                serde_json::json!(["example.dev"]),
+            )
+            .set(
+                "/ix-service/ingress/exposeOnTunnel",
+                serde_json::json!(true),
+            ),
+    );
+    let mut events = Vec::new();
+    world.run(|tunnel, _| {
+        tunnel.unexpose_with_events(&legacy("docs", "dev/apps"), &mut |event| {
+            events.push(event);
+        })
+    })??;
+    assert!(matches!(&events[0], TunnelEvent::Exposure(transition)
+        if transition.from == State::Unexposed && transition.to == State::Removing));
     Ok(())
 }
 
