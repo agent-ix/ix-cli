@@ -56,6 +56,19 @@ impl<E: Executor> Watcher<'_, E> {
         })
     }
 
+    /// Require every rendered init and regular container image to match the live template.
+    fn selected_images_match(&self, workload: &ObjectKey, live: &Value) -> bool {
+        self.scope
+            .body(workload)
+            .and_then(container_images)
+            .zip(container_images(live))
+            .is_some_and(|(selected, observed)| {
+                selected
+                    .iter()
+                    .all(|(name, image)| observed.get(name) == Some(image))
+            })
+    }
+
     /// Report one workload with the state of all workloads of its release or child.
     ///
     /// A workload without an observation is pending.
@@ -91,7 +104,7 @@ impl<E: Executor> Watcher<'_, E> {
 }
 
 impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
-    #[implements("FR-162-AC-1", "FR-162-AC-2")]
+    #[implements("FR-110-AC-5", "FR-162-AC-1", "FR-162-AC-2")]
     fn observe(&self, workload: &ObjectKey) -> Result<WorkloadObservation, DeployError> {
         let deadline = self.executor.now() + self.limit;
         let mut reported = None;
@@ -106,6 +119,11 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
             if !is_owned(self.release, &live) {
                 return Err(conflict(
                     "A rendered workload is no longer owned by its release.",
+                ));
+            }
+            if self.image.is_some() && !self.selected_images_match(workload, &live) {
+                return Err(conflict(
+                    "A rendered workload no longer uses its selected container images.",
                 ));
             }
             let restart = self.evidence(&live);
@@ -172,6 +190,7 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
             // Only the exact object from the missing-restart observation is eligible.
             if !is_owned(self.release, &live)
                 || version.uid() != observed_uid
+                || !self.selected_images_match(workload, &live)
                 || self.evidence(&live) != RestartEvidence::Missing
             {
                 return result;
@@ -187,4 +206,26 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
         }
         result
     }
+}
+
+/// Exact init and regular container names and references from one pod template.
+fn container_images(object: &Value) -> Option<BTreeMap<(String, String), String>> {
+    let pod = object.pointer("/spec/template/spec")?;
+    let mut images = BTreeMap::new();
+    for field in ["initContainers", "containers"] {
+        let Some(containers) = pod.get(field) else {
+            continue;
+        };
+        for container in containers.as_array()? {
+            let name = container.get("name")?.as_str()?;
+            let image = container.get("image")?.as_str()?;
+            if images
+                .insert((field.to_owned(), name.to_owned()), image.to_owned())
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    (!images.is_empty()).then_some(images)
 }
