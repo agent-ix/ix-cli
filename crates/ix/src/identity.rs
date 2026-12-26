@@ -117,6 +117,7 @@ impl Failure {
 struct Report {
     summary: &'static str,
     fields: Vec<(&'static str, String)>,
+    temporary_admin_password: Option<SecretValue>,
     disclose: Option<SecretValue>,
     status: Option<Failure>,
 }
@@ -126,6 +127,7 @@ impl Report {
         Self {
             summary,
             fields: Vec::new(),
+            temporary_admin_password: None,
             disclose: None,
             status: None,
         }
@@ -256,6 +258,11 @@ fn render(
     let exit = write_output(output.stdout, text.as_bytes())?;
     if let Some(status) = report.status {
         return Err(status.into());
+    }
+    if let Some(password) = report.temporary_admin_password {
+        writeln!(output.stdout, "Temp password: {}", password.expose_secret())
+            .and_then(|()| output.stdout.flush())
+            .map_err(HostError::OutputWrite)?;
     }
     if let Some(secret) = report.disclose {
         output

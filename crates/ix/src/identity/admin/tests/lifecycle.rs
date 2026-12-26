@@ -138,3 +138,45 @@ fn lifecycle_closed_seed_sink_preserves_effects_and_outcome()
     assert_eq!(failures, events.len());
     Ok(())
 }
+
+#[test]
+#[trace("FR-207-AC-2")]
+fn a_named_administrator_refusal_does_not_claim_recovery() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
+    let fixture = ExecutorFixture::default();
+    fixture
+        .replies
+        .borrow_mut()
+        .push_back(error_reply(4, "no_admin_found"));
+    let context = fixture.context(root.path())?;
+    let elevated = Fake::elevated();
+    let client = Client::with_principals(&fixture, &context, &elevated);
+    let mut events = Vec::new();
+    let mut sink = |event| events.push(event);
+    let mut observer = Events::new(&mut sink);
+    let selector = Selector::parse(Some("operator"))?;
+    let result = recover_observed(&client, selector.as_ref(), "example.test", &mut observer);
+    assert_eq!(
+        result.err().map(|failure| failure.code),
+        Some(Code::Missing)
+    );
+    observer.finish(Some(Code::Missing.as_str()));
+    assert_eq!(*fixture.writes.borrow(), 0);
+    assert_eq!(
+        events,
+        [
+            IdentityEvent::Bootstrap(Transition::new(
+                AdministratorBootstrap,
+                BootstrapState::Unavailable,
+                BootstrapState::Unproven,
+            )),
+            IdentityEvent::Finished(IdentityCompletion {
+                bootstrap: Some(BootstrapState::Unproven),
+                error: Some(Code::Missing.as_str()),
+                ..IdentityCompletion::default()
+            }),
+        ]
+    );
+    Ok(())
+}
