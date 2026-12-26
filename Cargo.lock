@@ -1584,6 +1584,7 @@ dependencies = [
  "ix-config",
  "ix-deploy",
  "ix-discovery",
+ "ix-dist",
  "ix-elements",
  "ix-marketplace",
  "ix-module",
@@ -1797,6 +1798,10 @@ dependencies = [
  "ix-trace-rs 0.1.2",
  "ix-ui",
 ]
+
+[[package]]
+name = "ix-lifecycle"
+version = "0.1.0"
 
 [[package]]
 name = "ix-marketplace"
