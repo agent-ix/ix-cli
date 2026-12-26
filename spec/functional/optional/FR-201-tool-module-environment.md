@@ -21,16 +21,16 @@ variables listed for that module in addition to the
 
 Without this, `ix board` and `ix relay` lose credentials and session identity
 that `ix-board` and `agent-msg` read when run by name, and `ix quire` finds
-other modules than `quire`. The rows of `agent-ix/board` and `agent-ix/relay`
-are planned in AGE-2379.
+other modules than `quire`.
 
 | Module | Purpose | Additional variables |
 |---|---|---|
 | `agent-ix/board` | Credentials | `LINEAR_API_KEY`, `GITHUB_TOKEN`, `GH_TOKEN`, `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK` |
 | `agent-ix/board` | Settings and metrics | `IX_BOARD_*`, `IX_PROMETHEUS_URL`, `IX_BUILD_METRICS_URL`, `TEAM_RETRO_HOME` |
-| `agent-ix/board` | Session | `HERDR_SERVER`, `HERDR_SOCKET_PATH`, and every variable of `agent-ix/relay` |
-| `agent-ix/board` | Proxy | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms |
+| `agent-ix/board` | Session | `HOSTNAME` and every variable of `agent-ix/relay` |
 | `agent-ix/relay` | Session and relay | `HERDR_ENV`, `HERDR_PANE_ID`, `IX_RELAY_*`, `AGENT_MSG_ROLE`, `CODEX_HOME`, `CODEX_THREAD_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`, `DBUS_SESSION_BUS_ADDRESS` |
+| `agent-ix/relay` | Board queries, Herdr and SSH | `LINEAR_API_KEY`, `IX_BOARD_*`, `HERDR_SERVER`, `HERDR_SOCKET_PATH`, `SSH_AUTH_SOCK` |
+| `agent-ix/relay` | Proxy | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms |
 | `agent-ix/quire` | Module and schema roots, self-test programs | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUIRE_SELFTEST_CACHE_DIR` |
 | `agent-ix/quire` | `quire validate` can start `quoin` | Every variable of `agent-ix/quoin` |
 | `agent-ix/quoin` | Module and schema roots | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUOIN_MODULE_PATHS`, `QUOIN_SEMANTIC_ROOT` |
