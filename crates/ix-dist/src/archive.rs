@@ -127,7 +127,9 @@ pub fn archive(repository: &Path, binary: &Path, output: &Path) -> Result<Record
             git_sources: git_sources(&lock),
         },
         binary_sha256: digest(&bytes),
-        glibc: glibc(&bytes),
+        glibc: (platform.npm_os == "linux")
+            .then(|| glibc(&bytes))
+            .flatten(),
         inventory: Inventory {
             standard: standard(&binary)?,
             optional: optional(repository, revision)?,

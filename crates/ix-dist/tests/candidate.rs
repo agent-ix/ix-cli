@@ -171,7 +171,8 @@ fn a_clean_binary_is_archived_with_its_source_and_others_are_refused() -> TestRe
         record.archive.sha256,
         sha256(&first.join(&record.archive.file))?
     );
-    assert_eq!(record.glibc.as_deref(), Some("2.17"));
+    let glibc = cfg!(target_os = "linux").then_some("2.17");
+    assert_eq!(record.glibc.as_deref(), glibc);
     assert_eq!(record.state_formats.get("modules"), Some(&1));
     assert_eq!(record.inventory.standard, ["config get", "up"]);
     let [flow] = record.inventory.optional.as_slice() else {
