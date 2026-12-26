@@ -11,13 +11,14 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ix_lifecycle::{EventSink, Transition};
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
-    ApiConnection, ApiReadiness, CommandRequest, CommandResult, Error, ErrorCode, Executor, Holder,
-    HostPorts, Program,
+    ApiConnection, ApiReadiness, ClusterCompletion, ClusterEvent, CommandRequest, CommandResult,
+    Error, ErrorCode, Executor, Holder, HostPorts, PowerCompletion, PowerState, Program,
 };
 
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
@@ -317,7 +318,7 @@ pub enum Power {
 }
 
 /// Result for one member node.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberReport {
     /// Verified container name for operator display.
     pub node: String,
@@ -944,16 +945,91 @@ impl<E: Executor> Cluster<'_, E> {
         desired: Power,
         optional_hook: Option<&mut dyn TunnelHook>,
     ) -> Result<PowerReport, PowerFailure> {
+        self.power_with_events(desired, optional_hook, &mut |_| {})
+    }
+
+    /// Start or stop the cluster and deliver typed evidence to the caller's sink.
+    ///
+    /// # Errors
+    /// Returns the same error and partial report as [`Self::power`].
+    pub fn power_with_events(
+        &self,
+        desired: Power,
+        optional_hook: Option<&mut dyn TunnelHook>,
+        events: &mut impl EventSink<ClusterEvent>,
+    ) -> Result<PowerReport, PowerFailure> {
         let mut report = PowerReport::default();
+        let mut active = None;
+        let mut tunnel_warning_code = None;
+        let mut verified_ready = false;
         let result = (|| {
             let _lease = self.lease()?;
             let instance = self.existing()?;
+            self.executor.check_cancelled()?;
+            let prior = if instance.powers().all(|(_, running)| !running) {
+                Some(PowerState::Halted)
+            } else if instance.powers().any(|(_, running)| !running) {
+                Some(PowerState::Degraded)
+            } else {
+                None
+            };
+            let phase = match desired {
+                Power::Start => PowerState::Starting,
+                Power::Stop => PowerState::Halting,
+            };
+            let identity = self.identity(&instance);
+            events.emit(ClusterEvent::State(Transition::new(
+                identity.clone(),
+                prior,
+                Some(phase),
+            )));
+            active = Some((identity, phase));
             self.set_power(&instance, desired, &mut report.nodes)?;
             if desired == Power::Start {
-                self.observe_start(&instance, &mut report, optional_hook)?;
+                verified_ready = self.observe_start(
+                    &instance,
+                    &mut report,
+                    optional_hook,
+                    &mut tunnel_warning_code,
+                )?;
             }
             self.executor.check_cancelled()
         })();
+        for member in &report.nodes {
+            events.emit(ClusterEvent::Member(member.clone()));
+        }
+        if let Some(code) = tunnel_warning_code {
+            events.emit(ClusterEvent::Warning(code));
+        }
+        let code = if let Err(error) = &result {
+            Some(error.code())
+        } else if report.api_ready == Some(false) {
+            Some(ErrorCode::Timeout)
+        } else if report.nodes.iter().any(|member| !member.outcome.verified()) {
+            Some(ErrorCode::Failed)
+        } else {
+            None
+        };
+        if let Some((identity, phase)) = active {
+            let final_state = match (result.is_ok(), code, desired) {
+                (true, None, Power::Stop) => Some(PowerState::Halted),
+                (true, None, Power::Start) if verified_ready => Some(PowerState::Ready),
+                (true, Some(ErrorCode::Timeout), _) => Some(PowerState::Degraded),
+                _ => None,
+            };
+            events.emit(ClusterEvent::State(Transition::new(
+                identity,
+                Some(phase),
+                final_state,
+            )));
+        }
+        events.emit(ClusterEvent::Finished(ClusterCompletion::Power(
+            PowerCompletion {
+                nodes: report.nodes.clone(),
+                api_ready: report.api_ready,
+                code,
+            },
+        )));
         match result {
             Ok(()) => Ok(report),
             Err(error) => Err(PowerFailure { error, report }),
@@ -965,28 +1041,35 @@ impl<E: Executor> Cluster<'_, E> {
         initial: &Instance,
         report: &mut PowerReport,
         optional_hook: Option<&mut dyn TunnelHook>,
-    ) -> Result<(), Error> {
+        warning: &mut Option<ErrorCode>,
+    ) -> Result<bool, Error> {
         let context = self.context()?;
         let ready = self.wait_api(&context)?;
         report.api_ready = Some(ready);
-        if ready && let Some(hook) = optional_hook {
+        if ready {
             self.executor.check_cancelled()?;
             let identity = match self.existing() {
                 Ok(current) if current.same_members(initial) => self.identity(&current),
                 Ok(_) => return Err(changed()),
-                Err(error) if observation_unavailable(&error) => {
+                Err(error) if optional_hook.is_some() && observation_unavailable(&error) => {
+                    *warning = Some(error.code());
                     report.tunnel_warning = Some(error.to_string());
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(error) => return Err(error),
             };
-            match hook.reconcile(&identity, &context) {
-                Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
-                Err(error) => report.tunnel_warning = Some(error.to_string()),
-                Ok(()) => {}
+            if let Some(hook) = optional_hook {
+                match hook.reconcile(&identity, &context) {
+                    Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
+                    Err(error) => {
+                        *warning = Some(error.code());
+                        report.tunnel_warning = Some(error.to_string());
+                    }
+                    Ok(()) => {}
+                }
             }
         }
-        Ok(())
+        Ok(ready)
     }
 
     pub(crate) fn set_power(
