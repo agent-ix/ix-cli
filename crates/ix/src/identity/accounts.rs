@@ -1153,7 +1153,6 @@ mod tests {
 
     #[test]
     #[trace("FR-100-AC-1", "FR-100-AC-2", "FR-100-AC-3", "FR-055-AC-2")]
-
     fn reset_checks_admitted_expiry_and_rotation_uses_only_rotation_bearer()
     -> Result<(), Box<dyn std::error::Error>> {
         let reset = |expiry| {
