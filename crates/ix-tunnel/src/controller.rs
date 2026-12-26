@@ -459,7 +459,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             let Some(intent) = confirmed(&view, prior.as_ref(), proposed)? else {
                 return Err(pending(key));
             };
-            record.exposure = Exposure::Active(intent);
+            record.exposure = Exposure::Active(intent.clone());
             self.store.put(record.clone())?;
         }
         let intent = match &record.exposure {
