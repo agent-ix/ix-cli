@@ -5,7 +5,9 @@
 
 use ix_lifecycle::Transition;
 
-use crate::{ClusterIdentity, ErrorCode, MemberReport};
+use crate::{
+    ClusterIdentity, ClusterStatus, ErrorCode, InitProgress, InitReport, LocalReport, MemberReport,
+};
 
 /// State evidenced by a power operation on one cluster instance.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +41,11 @@ pub enum ClusterCompletion {
     /// Cluster power result.
     Power(PowerCompletion),
     /// Read-only report or stable read error.
-    Status(Result<crate::ClusterStatus, ErrorCode>),
+    Status(Result<ClusterStatus, ErrorCode>),
+    /// Complete inventory or the stable code of an interrupted read.
+    Inventory(Result<LocalReport, ErrorCode>),
+    /// Bootstrap guidance or the stable code of the failed phase.
+    Init(Result<InitReport, ErrorCode>),
 }
 
 /// One typed, evidence-backed cluster observation.
@@ -47,6 +53,8 @@ pub enum ClusterCompletion {
 pub enum ClusterEvent {
     /// The observed power state changed. The prior state may be unobserved.
     State(Transition<ClusterIdentity, Option<PowerState>>),
+    /// One reported bootstrap phase observation.
+    Phase(InitProgress),
     /// One selected member's outcome.
     Member(MemberReport),
     /// An optional follow-up failed with this stable code.
