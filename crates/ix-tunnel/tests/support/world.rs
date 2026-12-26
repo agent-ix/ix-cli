@@ -224,33 +224,36 @@ impl World {
 
     pub(crate) fn down(&self) -> Result<std::result::Result<ConnectorRemoval, Error>> {
         self.run(|tunnel, _| {
-            tunnel.down_with(|release| {
-                let args = [
-                    OsString::from("uninstall"),
-                    OsString::from(release.name.as_str()),
-                    OsString::from("--namespace"),
-                    OsString::from(release.namespace.as_str()),
-                    OsString::from("--cascade"),
-                    OsString::from("foreground"),
-                    OsString::from("--wait"),
-                ];
-                let result = self.cluster.execute(CommandRequest {
-                    program: Program::Helm,
-                    args: &args,
-                    input: &[],
-                    docker_host: None,
-                    kubeconfig: None,
-                    timeout: Duration::from_secs(30),
-                })?;
-                if result.code == Some(0) {
-                    Ok(())
-                } else {
-                    Err(Error::new(
-                        ix_tunnel::ErrorCode::Provider,
-                        "The synthetic Helm uninstall was not confirmed.",
-                    ))
-                }
-            })
+            tunnel.down_with(
+                |release| Ok(release.clone()),
+                |release, _| {
+                    let args = [
+                        OsString::from("uninstall"),
+                        OsString::from(release.name.as_str()),
+                        OsString::from("--namespace"),
+                        OsString::from(release.namespace.as_str()),
+                        OsString::from("--cascade"),
+                        OsString::from("foreground"),
+                        OsString::from("--wait"),
+                    ];
+                    let result = self.cluster.execute(CommandRequest {
+                        program: Program::Helm,
+                        args: &args,
+                        input: &[],
+                        docker_host: None,
+                        kubeconfig: None,
+                        timeout: Duration::from_secs(30),
+                    })?;
+                    if result.code == Some(0) {
+                        Ok(())
+                    } else {
+                        Err(Error::new(
+                            ix_tunnel::ErrorCode::Provider,
+                            "The synthetic Helm uninstall was not confirmed.",
+                        ))
+                    }
+                },
+            )
         })
     }
 

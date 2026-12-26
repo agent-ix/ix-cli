@@ -15,7 +15,7 @@ use ix_cluster::{Cluster, ClusterIdentity, Context, Executor, SystemExecutor, Ta
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, Namespace as Schema, Origin};
 use ix_deploy::{
     CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployProgress, LiveOptions,
-    LiveParts, LiveSession, ReleaseKey, ReleaseName,
+    LiveParts, LiveSession, ReleaseKey, ReleaseName, TunnelRevision,
 };
 use ix_discovery::Namespace;
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
@@ -114,6 +114,8 @@ pub(crate) fn run(
     let target = Target::try_new(std::env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
     let ambient = Ambient::capture()?;
     let bound = Cluster::connect(&executor, target, ambient.environment())?;
+    let deployment = bound.deployment_context()?;
+    let mut connector_removal = GuardedConnectorRemoval::new(&bound, &executor, &deployment);
     perform(
         &request,
         credentials.as_ref(),
@@ -121,6 +123,8 @@ pub(crate) fn run(
         output,
         (&bound, &executor),
         &authority,
+        &deployment,
+        &mut connector_removal,
     )
 }
 
@@ -355,13 +359,15 @@ fn missing(message: &'static str) -> HostError {
     "FR-128-AC-1",
     "FR-129-AC-2"
 )]
-fn perform<E: Executor + Sync>(
+fn perform<E: Executor>(
     request: &Request,
     credentials: Option<&Credentials>,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     (bound, executor): (&Cluster<'_, E>, &E),
     authority: &impl Authority,
+    target: &ix_cluster::DeploymentContext,
+    connector_removal: &mut dyn ConnectorReleaseRemover,
 ) -> Result<ExitCode, HostError> {
     let config = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
     let snapshot = config.snapshot("local", &process_env, &[])?;
@@ -371,7 +377,6 @@ fn perform<E: Executor + Sync>(
         Request::Status | Request::Down => None,
         _ => Some(bound.lease()?),
     };
-    let target = bound.deployment_context()?;
     let cluster = ("Cluster".to_owned(), bound.target().name().to_owned());
     let tunnel = Tunnel::new(
         executor,
@@ -387,29 +392,10 @@ fn perform<E: Executor + Sync>(
             render_start(output, cluster, &tunnel.up(credentials)?)
         }
         Request::Down => {
-            let guard = bound.guard_deployment(&target)?;
-            let api = guard.context().api()?;
-            let mut credentials = NoDeploymentCredentials;
-            let mut progress = QuietDeploymentProgress;
-            let mut session = LiveSession::new(
-                LiveParts {
-                    executor,
-                    cluster: bound,
-                    guard: &guard,
-                    api: &api,
-                    credentials: &mut credentials,
-                    progress: &mut progress,
-                    receipts: None,
-                    certificate_hosts: None,
-                    certificate_timeout: Duration::ZERO,
-                },
-                LiveOptions {
-                    watchers: NonZeroUsize::MIN,
-                    rollout: Duration::ZERO,
-                },
-            );
-            let removal =
-                tunnel.down_with(|release| guarded_connector_removal(&mut session, release))?;
+            let removal = tunnel.down_with(
+                |release| connector_removal.observe(release),
+                |release, expected| connector_removal.remove(release, expected),
+            )?;
             let summary = if removal.removed {
                 "Removed platform/cloudflared. Exposures stay recorded."
             } else {
@@ -473,6 +459,120 @@ fn perform<E: Executor + Sync>(
     }
 }
 
+trait ConnectorReleaseRemover {
+    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<TunnelRevision, Error>;
+
+    fn remove(
+        &mut self,
+        release: &ix_tunnel::InstalledRelease,
+        expected: TunnelRevision,
+    ) -> Result<(), Error>;
+}
+
+struct GuardedConnectorRemoval<'a, 'c, E: Executor + Sync> {
+    cluster: &'a Cluster<'c, E>,
+    executor: &'a E,
+    target: &'a ix_cluster::DeploymentContext,
+    guard: Option<ix_cluster::DeploymentGuard<'a>>,
+}
+
+impl<'a, 'c, E: Executor + Sync> GuardedConnectorRemoval<'a, 'c, E> {
+    const fn new(
+        cluster: &'a Cluster<'c, E>,
+        executor: &'a E,
+        target: &'a ix_cluster::DeploymentContext,
+    ) -> Self {
+        Self {
+            cluster,
+            executor,
+            target,
+            guard: None,
+        }
+    }
+
+    fn session<'s>(
+        &'s self,
+        api: &'s dyn ix_cluster::KubernetesApi,
+        credentials: &'s mut NoDeploymentCredentials,
+        progress: &'s mut QuietDeploymentProgress,
+    ) -> Result<LiveSession<'s, 'c, E>, Error> {
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The connector deployment guard is unavailable.",
+            )
+        })?;
+        Ok(LiveSession::new(
+            LiveParts {
+                executor: self.executor,
+                cluster: self.cluster,
+                guard,
+                api,
+                credentials,
+                progress,
+                receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
+            },
+            LiveOptions {
+                watchers: NonZeroUsize::MIN,
+                rollout: Duration::ZERO,
+            },
+        ))
+    }
+
+    fn ensure_guard(&mut self) -> Result<(), Error> {
+        if self.guard.is_none() {
+            self.guard = Some(
+                self.cluster
+                    .guard_deployment(self.target)
+                    .map_err(deployment_error)?,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<E: Executor + Sync> ConnectorReleaseRemover for GuardedConnectorRemoval<'_, '_, E> {
+    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<TunnelRevision, Error> {
+        self.ensure_guard()?;
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The connector deployment guard is unavailable.",
+            )
+        })?;
+        let api = guard.context().api().map_err(Error::from)?;
+        let mut credentials = NoDeploymentCredentials;
+        let mut progress = QuietDeploymentProgress;
+        self.session(&api, &mut credentials, &mut progress)?
+            .and_then(|session| guarded_connector_revision(&session, release))
+    }
+
+    fn remove(
+        &mut self,
+        _: &ix_tunnel::InstalledRelease,
+        expected: TunnelRevision,
+    ) -> Result<(), Error> {
+        self.ensure_guard()?;
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The connector deployment guard is unavailable.",
+            )
+        })?;
+        let api = guard.context().api().map_err(Error::from)?;
+        let mut credentials = NoDeploymentCredentials;
+        let mut progress = QuietDeploymentProgress;
+        let mut session = self.session(&api, &mut credentials, &mut progress)?;
+        let key = connector_key()?;
+        session
+            .remove_tunnel_release(&key, &expected)
+            .map(|_| ())
+            .map_err(deployment_error)
+    }
+}
+
 struct NoDeploymentCredentials;
 
 impl CredentialSource for NoDeploymentCredentials {
@@ -495,10 +595,10 @@ impl DeployProgress for QuietDeploymentProgress {
     fn event(&mut self, _: DeployEvent) {}
 }
 
-fn guarded_connector_removal<E: Executor + Sync>(
-    session: &mut LiveSession<'_, '_, E>,
+fn guarded_connector_revision<E: Executor + Sync>(
+    session: &LiveSession<'_, '_, E>,
     release: &ix_tunnel::InstalledRelease,
-) -> Result<(), Error> {
+) -> Result<TunnelRevision, Error> {
     let version = release
         .chart
         .strip_prefix("cloudflared-")
@@ -509,17 +609,17 @@ fn guarded_connector_removal<E: Executor + Sync>(
                 "The connector chart is not admitted.",
             )
         })?;
+    let key = connector_key()?;
+    session
+        .observe_tunnel_revision(&key, release.revision, "cloudflared", version)
+        .map_err(deployment_error)
+}
+
+fn connector_key() -> Result<ReleaseKey, Error> {
     let name = ReleaseName::try_new("cloudflared").map_err(deployment_error)?;
     let namespace = Namespace::try_new("platform")
         .map_err(|_| Error::new(ErrorCode::Invalid, "The connector namespace is invalid."))?;
-    let key = ReleaseKey::new(name, namespace);
-    let expected = session
-        .observe_tunnel_revision(&key, release.revision, "cloudflared", version)
-        .map_err(deployment_error)?;
-    session
-        .remove_tunnel_release(&key, &expected)
-        .map(|_| ())
-        .map_err(deployment_error)
+    Ok(ReleaseKey::new(name, namespace))
 }
 
 fn deployment_error(error: DeployError) -> Error {
