@@ -51,6 +51,20 @@ pub enum MetadataOrigin {
     Fetched,
     /// A previous refresh or search fetched and validated this catalog.
     Cached,
+    /// The distribution of `ix` carries this part of the official catalog.
+    Bundled,
+}
+
+impl MetadataOrigin {
+    /// The published spelling of this origin.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fetched => "fetched",
+            Self::Cached => "cached",
+            Self::Bundled => "bundled",
+        }
+    }
 }
 
 /// Marketplace metadata for one advertised module version.
@@ -495,15 +509,45 @@ impl<F: CatalogFetcher> Marketplace<F> {
         {
             return Ok((snapshot, MetadataOrigin::Cached));
         }
-        if mode == SearchMode::Offline {
-            return Err(CatalogError::new(
+        let missing = if mode == SearchMode::Offline {
+            CatalogError::new(
                 CatalogErrorCode::OfflineCacheMiss,
                 "catalog source has no matching cached snapshot",
-            ));
+            )
+        } else {
+            match self.fetch_snapshot(source, now) {
+                Ok(snapshot) => {
+                    self.cache.publish(&snapshot)?;
+                    return Ok((snapshot, MetadataOrigin::Fetched));
+                }
+                Err(error) => error,
+            }
+        };
+        self.bundled_snapshot(source, &missing, now)?
+            .map(|snapshot| (snapshot, MetadataOrigin::Bundled))
+            .ok_or(missing)
+    }
+
+    /// The bundled catalog, where neither the network nor the cache supplies an index.
+    #[implements("FR-186-AC-6", "FR-187-AC-1")]
+    fn bundled_snapshot(
+        &self,
+        source: &CatalogSource,
+        missing: &CatalogError,
+        now: u64,
+    ) -> Result<Option<Snapshot>, CatalogError> {
+        let replaced = matches!(
+            missing.code(),
+            CatalogErrorCode::OfflineCacheMiss
+                | CatalogErrorCode::SourceUnpublished
+                | CatalogErrorCode::FetchFailed
+                | CatalogErrorCode::FetchTimedOut
+        );
+        if !replaced || !matches!(self.cache.read(source), Ok(None)) {
+            return Ok(None);
         }
-        let snapshot = self.fetch_snapshot(source, now)?;
-        self.cache.publish(&snapshot)?;
-        Ok((snapshot, MetadataOrigin::Fetched))
+        let bundled = self.cache.bundled(source)?;
+        Ok(bundled.map(|(_, index)| Snapshot::new(source, now, index)))
     }
 
     #[implements("FR-072-AC-1", "FR-073-AC-2")]

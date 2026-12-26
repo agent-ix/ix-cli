@@ -29,6 +29,11 @@ pub enum ModuleStanding {
     Behind {
         /// Version the resolver selects.
         available: Version,
+        /// Requirement of that version, or of a module it needs, that this `ix` does not meet.
+        ///
+        /// It comes from the catalog. The standings of the resolver alone leave it empty.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        needs_host: Option<VersionReq>,
     },
     /// The operator keeps the installed version.
     Pinned,
@@ -309,6 +314,7 @@ fn selected_standing(installed: &ArtifactIdentity, lock: &ResolutionLock) -> Mod
         .filter(|identity| identity.version > installed.version)
         .map_or(ModuleStanding::Current, |identity| ModuleStanding::Behind {
             available: identity.version.clone(),
+            needs_host: None,
         })
 }
 

@@ -214,6 +214,15 @@ pub struct ContributionDeclaration {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogRelease {
+    /// Versions of `ix` that the module manifest admits, if the index states them.
+    ///
+    /// This only informs an operator. The manifest decides the admission.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host: Option<VersionReq>,
     /// Artifacts available for exact platforms.
     pub artifacts: Vec<PlatformArtifact>,
     /// Direct module version and source requirements.

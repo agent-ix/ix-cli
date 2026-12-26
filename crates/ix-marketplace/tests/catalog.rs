@@ -715,6 +715,84 @@ fn only_an_unpublished_official_source_without_a_snapshot_is_skipped() {
     );
 }
 
+#[trace("FR-186-AC-6")]
+#[test]
+fn a_bundled_catalog_serves_the_official_source_until_a_snapshot_exists() {
+    let cache = tempdir().unwrap();
+    let bundle = tempdir().unwrap();
+    let index = bundle.path().join(INDEX_FILENAME);
+    fs::write(&index, ALPHA).unwrap();
+    let fetcher = FixtureFetcher::new();
+    let marketplace = Marketplace::try_new(
+        [
+            official(),
+            https("beta", "beta", "https://beta.example.test/"),
+        ],
+        CatalogCache::new(cache.path()).with_bundle(bundle.path()),
+        fetcher.clone(),
+    )
+    .unwrap();
+    let origins = |mode| {
+        let report = search(&marketplace, None, Some(&id("official")), mode, 1);
+        assert_eq!(report.skipped, [] as [CatalogSourceId; 0]);
+        report.rows.iter().map(|row| row.origin).collect::<Vec<_>>()
+    };
+    for (answer, mode) in [
+        (FixtureAnswer::Refused, SearchMode::Offline),
+        (FixtureAnswer::Refused, SearchMode::CacheFirst),
+        (FixtureAnswer::TimedOut, SearchMode::Refresh),
+        (FixtureAnswer::Unpublished, SearchMode::Refresh),
+    ] {
+        fetcher.answer(answer);
+        let origins = origins(mode);
+        assert!(!origins.is_empty(), "{mode:?}");
+        assert!(
+            origins
+                .iter()
+                .all(|origin| *origin == MetadataOrigin::Bundled),
+            "{mode:?}"
+        );
+        assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+    // An invalid answer is a failure of the source, and another source has no bundle.
+    let failure = |source: &str, mode| {
+        let report = search(&marketplace, None, Some(&id(source)), mode, 1);
+        assert_eq!(report.rows.len(), 0);
+        report.failures[0].error.code()
+    };
+    fetcher.answer(FixtureAnswer::Invalid);
+    assert_eq!(
+        failure("official", SearchMode::Refresh),
+        CatalogErrorCode::IndexInvalid
+    );
+    assert_eq!(
+        failure("beta", SearchMode::Offline),
+        CatalogErrorCode::OfflineCacheMiss
+    );
+    fs::write(&index, "{}").unwrap();
+    assert_eq!(
+        failure("official", SearchMode::Offline),
+        CatalogErrorCode::IndexInvalid
+    );
+
+    // A snapshot replaces the bundled index, also when a later fetch fails.
+    fs::write(&index, ALPHA).unwrap();
+    fetcher.answer(FixtureAnswer::PublisherIndex);
+    assert_eq!(
+        origins(SearchMode::Refresh).first(),
+        Some(&MetadataOrigin::Fetched)
+    );
+    assert_eq!(
+        origins(SearchMode::Offline).first(),
+        Some(&MetadataOrigin::Cached)
+    );
+    fetcher.answer(FixtureAnswer::Refused);
+    assert_eq!(
+        failure("official", SearchMode::Refresh),
+        CatalogErrorCode::FetchFailed
+    );
+}
+
 /// An index of `alpha` that uses every optional member.
 fn declared() -> serde_json::Value {
     let digest = |fill: &str| format!("sha256:{}", fill.repeat(64));

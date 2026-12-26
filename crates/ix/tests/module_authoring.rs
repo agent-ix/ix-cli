@@ -669,9 +669,17 @@ fn a_published_release_only_gains_platforms() {
     assert_eq!(platforms, ["linux/aarch64", "linux/x86_64"]);
     assert_eq!(read()["entries"][0]["release"]["dependencies"], requirement);
 
+    // The index states the host requirement of the manifest.
+    assert_eq!(read()["entries"][0]["release"]["host"], json!(">=0.1.0"));
+
     let before = tree(&out);
     let manifest = module.join("ix-module.toml");
     for (edit, platform, kind) in [
+        (
+            ("host = \">=0.1.0\"", "host = \">=0.0.1\""),
+            "darwin/aarch64",
+            "release_conflict",
+        ),
         (("integer", "string"), "linux/x86_64", "release_conflict"),
         (
             ("name = \"starter\"\nrepo", "name = \"other\"\nrepo"),

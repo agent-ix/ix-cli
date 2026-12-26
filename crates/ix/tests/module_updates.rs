@@ -252,6 +252,45 @@ fn a_new_dependency_that_needs_a_newer_host_holds_the_module_that_needs_it() -> 
     Ok(())
 }
 
+#[trace("FR-188-AC-1")]
+#[test]
+fn a_listed_version_that_needs_a_newer_host_says_so() -> Test {
+    let site = Site::new()?;
+    for name in ["alpha", "beta", "gamma"] {
+        site.publish(name, "1.0.0", "*", &[])?;
+        site.approve(&["install", &format!("agent-ix/{name}")]);
+    }
+    site.publish("alpha", "1.1.0", "*", &[])?;
+    site.publish("beta", "1.1.0", ">=99.0.0", &[])?;
+    site.publish("gamma", "1.1.0", "*", &["agent-ix/extra"])?;
+    site.publish("extra", "1.0.0", ">=99.0.0", &[])?;
+    // The answer needs only the catalog, so the packages can be absent.
+    for name in ["alpha", "beta", "gamma", "extra"] {
+        let version = if name == "extra" { "1.0.0" } else { "1.1.0" };
+        fs::remove_file(site.0.path().join(format!("{name}-{version}.tar")))?;
+    }
+
+    let text = site.run(&["modules", "--outdated"])?;
+    assert!(text.status.success(), "{text:?}");
+    assert_eq!(
+        String::from_utf8(text.stdout)?.lines().collect::<Vec<_>>(),
+        [
+            "agent-ix/alpha 1.0.0 -> 1.1.0",
+            "agent-ix/beta 1.0.0 -> 1.1.0 needs a newer ix. Run `ix update`.",
+            "agent-ix/gamma 1.0.0 -> 1.1.0 needs a newer ix. Run `ix update`.",
+        ]
+    );
+    let listed = site.run(&["modules", "--outdated", "--json"])?;
+    let rows: Vec<Value> = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.get("needs_host").and_then(Value::as_str))
+            .collect::<Vec<_>>(),
+        [None, Some(">=99.0.0"), Some(">=99.0.0")]
+    );
+    Ok(())
+}
+
 #[trace("FR-188-AC-1", "FR-188-AC-3", "FR-188-AC-4")]
 #[test]
 fn outdated_modules_are_listed_and_change_only_with_approval() -> Test {
@@ -447,6 +486,75 @@ fn an_approval_in_advance_covers_one_catalog_release_and_no_directory() -> Test 
     let linked = Site::new()?;
     linked.approve(&["link", directory]);
     assert_eq!(linked.active()?, versions(&[("alpha", "1.0.0")]));
+    Ok(())
+}
+
+#[trace("FR-187-AC-1", "FR-186-AC-6")]
+#[test]
+fn the_bundled_starter_set_installs_without_a_network() -> Test {
+    let site = Site::new()?;
+    let distribution = site.0.path().join("distribution");
+    let catalog = distribution.join("ix-catalog");
+    fs::create_dir_all(&catalog)?;
+    let host = distribution.join("ix");
+    if fs::hard_link(IX, &host).is_err() {
+        fs::copy(IX, &host)?;
+    }
+    let tools = ["flow", "quire", "quoin"];
+    for name in tools {
+        let program = format!("#!/bin/sh\necho \"{name} 1.0.0 $1\"\n");
+        package::publish_files(
+            &catalog,
+            &manifest(name, "1.0.0", "*"),
+            &[("bin/run", program.as_bytes(), 0o500)],
+            &[],
+        )?;
+    }
+    let members = tools.map(|name| {
+        format!("{{ module = \"agent-ix/{name}\", kind = \"command\", name = \"{name}\" }}")
+    });
+    let starter = format!(
+        "manifest_version = 1\nid = \"agent-ix/starter\"\nversion = \"1.0.0\"\n\
+         [compatibility]\nhost = \"*\"\n\
+         [[bundles]]\nname = \"starter\"\nmembers = [{}]\n",
+        members.join(", ")
+    );
+    let exact = tools.map(|name| format!("agent-ix/{name}@=1.0.0"));
+    package::publish_files(
+        &catalog,
+        &starter,
+        &[],
+        &exact.each_ref().map(|item| &**item),
+    )?;
+
+    let run = |args: &[&str]| -> Result<Output, Box<dyn Error>> {
+        let state = site.0.path().join("fresh");
+        fs::create_dir_all(&state)?;
+        Ok(Command::new(&host)
+            .current_dir(site.0.path().join("project"))
+            .env_remove("IX_CONFIG_ROOT")
+            .env("IX_UPDATE_CHECK", "false")
+            .env("IX_OFFICIAL_CATALOG", "on")
+            .env("IX_APPROVED_RELEASE", "agent-ix/starter@1.0.0")
+            .arg("--config-root")
+            .arg(state)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?)
+    };
+    let found = run(&["search", "starter", "--offline", "--json"])?;
+    let rows: Value = serde_json::from_slice(&found.stdout)?;
+    assert_eq!(rows.pointer("/0/origin"), Some(&json!("bundled")));
+    let installed = run(&["install", "agent-ix/starter", "--offline"])?;
+    assert!(installed.status.success(), "{installed:?}");
+    for name in tools {
+        let answer = run(&[name, "--version"])?;
+        assert!(answer.status.success(), "{answer:?}");
+        assert_eq!(
+            String::from_utf8(answer.stdout)?,
+            format!("{name} 1.0.0 --version\n")
+        );
+    }
     Ok(())
 }
 

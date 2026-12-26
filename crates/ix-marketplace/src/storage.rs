@@ -25,13 +25,56 @@ const MAX_SNAPSHOT_BYTES: usize = MAX_INDEX_BYTES + 16 * 1024;
 
 /// Directory reserved for marketplace snapshots by the host.
 #[derive(Clone, Debug)]
-pub struct CatalogCache(PathBuf);
+pub struct CatalogCache {
+    path: PathBuf,
+    /// Directory of the catalog that the distribution carries, if it carries one.
+    bundle: Option<PathBuf>,
+}
 
 impl CatalogCache {
     /// Selects a cache directory without creating or reading it.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
+        Self {
+            path: path.into(),
+            bundle: None,
+        }
+    }
+
+    /// Adds the directory that can hold a part of the official catalog with its packages.
+    #[must_use]
+    pub fn with_bundle(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.bundle = Some(directory.into());
+        self
+    }
+
+    /// The directory and the index of the bundled catalog, which only the official source has.
+    #[implements("FR-186-AC-6")]
+    pub(crate) fn bundled(
+        &self,
+        source: &CatalogSource,
+    ) -> Result<Option<(PathBuf, CatalogIndex)>, CatalogError> {
+        let Some(bundle) = &self.bundle else {
+            return Ok(None);
+        };
+        if !matches!(source.location(), SourceLocation::Official { .. }) {
+            return Ok(None);
+        }
+        let invalid = || {
+            CatalogError::new(
+                CatalogErrorCode::IndexInvalid,
+                "the bundled catalog is invalid",
+            )
+        };
+        let file = match open_regular(&bundle.join(INDEX_FILENAME)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(invalid()),
+        };
+        let bytes = read_bounded(file, MAX_INDEX_BYTES).map_err(|_| invalid())?;
+        let index = CatalogIndex::decode(&bytes)?;
+        index.permitted_by(source)?;
+        Ok(Some((bundle.clone(), index)))
     }
 
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
@@ -62,12 +105,12 @@ impl CatalogCache {
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
     pub(crate) fn publish(&self, snapshot: &Snapshot) -> Result<(), CatalogError> {
         let bytes = encode(snapshot, MAX_SNAPSHOT_BYTES)?;
-        create_private_dir(&self.0)?;
-        publish_bytes(&self.0, &self.path(snapshot.source.id()), &bytes)
+        create_private_dir(&self.path)?;
+        publish_bytes(&self.path, &self.path(snapshot.source.id()), &bytes)
     }
 
     fn path(&self, source: &CatalogSourceId) -> PathBuf {
-        self.0.join(format!("{source}.json"))
+        self.path.join(format!("{source}.json"))
     }
 }
 
