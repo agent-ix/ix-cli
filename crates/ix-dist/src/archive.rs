@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use ix_trace_rs::implements;
 use serde::Deserialize;
@@ -28,15 +28,20 @@ pub(crate) struct Identity {
 }
 
 /// Runs a binary without operator settings or modules.
-fn ask(binary: &Path, args: &[&str]) -> Result<String> {
+fn isolated(binary: &Path, args: &[&str]) -> Result<Output> {
     let home = tempfile::tempdir().map_err(Error::storage(binary))?;
-    let output = Command::new(binary)
+    Command::new(binary)
         .args(args)
         .env_clear()
         .env("HOME", home.path())
+        .env("IX_CONFIG_ROOT", home.path().join("config"))
         .current_dir(home.path())
         .output()
-        .map_err(Error::storage(binary))?;
+        .map_err(Error::storage(binary))
+}
+
+fn ask(binary: &Path, args: &[&str]) -> Result<String> {
+    let output = isolated(binary, args)?;
     if !output.status.success() {
         let message = format!("{} {} failed", binary.display(), args.join(" "));
         return Err(Error::new(Code::Identity, message));
@@ -206,7 +211,7 @@ pub fn archive(
             .flatten(),
         inventory: Inventory {
             standard: standard(&binary)?,
-            optional: optional(repository, revision)?,
+            optional: optional(repository, revision, &binary)?,
         },
         version: identity.version,
         revision: identity.revision,
@@ -280,8 +285,41 @@ fn standard(binary: &Path) -> Result<Vec<String>> {
     Ok(routes.into_iter().collect())
 }
 
-/// Routes of the modules that this repository builds.
-fn optional(repository: &Path, revision: &str) -> Result<Vec<OptionalModule>> {
+/// A reserved external root names its provider even when no module is installed.
+#[implements("FR-214-AC-1")]
+fn external_tool(root: &str, output: &Output) -> Result<Option<OptionalModule>> {
+    let invalid = || {
+        Error::new(
+            Code::Identity,
+            format!("the binary did not identify the status of {root}"),
+        )
+    };
+    let record: serde_json::Value =
+        serde_json::from_slice(&output.stderr).map_err(|_| invalid())?;
+    if !output.stdout.is_empty() || record["severity"] != "error" {
+        return Err(invalid());
+    }
+    // The pinned reader reports unknown command (5) for unreserved roots.
+    // A host that names the provider refuses (2) with its install command.
+    match (output.status.code(), record["kind"].as_str()) {
+        (Some(5), Some("command_not_found")) => Ok(None),
+        (Some(2), Some("provider_unavailable")) => {
+            let module = format!("agent-ix/{root}");
+            if record["subject"] != root || record["remedy"] != format!("ix install {module}") {
+                return Err(invalid());
+            }
+            Ok(Some(OptionalModule {
+                module,
+                routes: vec![root.to_owned()],
+            }))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// Committed module routes and external tool roots reserved by this binary.
+#[implements("FR-214-AC-1")]
+fn optional(repository: &Path, revision: &str, binary: &Path) -> Result<Vec<OptionalModule>> {
     #[derive(Deserialize)]
     struct Module {
         id: String,
@@ -321,5 +359,58 @@ fn optional(repository: &Path, revision: &str) -> Result<Vec<OptionalModule>> {
             module: module.id,
         });
     }
+    // FR-200 lists planned roots too. Only the archived host decides which it names.
+    for root in ["board", "relay"] {
+        let output = isolated(binary, &["--diagnostics-format=json", root])?;
+        if let Some(tool) = external_tool(root, &output)? {
+            modules.push(tool);
+        }
+    }
     Ok(modules)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{ExitStatus, Output};
+
+    use ix_trace_rs::trace;
+    use serde_json::json;
+
+    use super::{OptionalModule, external_tool};
+
+    #[test]
+    #[trace("FR-214-AC-1")]
+    fn external_roots_require_the_archived_hosts_matching_refusal() -> crate::Result<()> {
+        for root in ["board", "relay"] {
+            let module = format!("agent-ix/{root}");
+            let mut output = Output {
+                status: ExitStatus::from_raw(2 << 8),
+                stdout: Vec::new(),
+                stderr: json!({
+                    "kind": "provider_unavailable", "subject": root,
+                    "remedy": format!("ix install {module}"), "severity": "error"
+                })
+                .to_string()
+                .into_bytes(),
+            };
+            assert_eq!(
+                external_tool(root, &output)?,
+                Some(OptionalModule {
+                    module,
+                    routes: vec![root.to_owned()]
+                })
+            );
+            assert!(external_tool("other", &output).is_err());
+            output.status = ExitStatus::from_raw(4 << 8);
+            assert!(external_tool(root, &output).is_err());
+            output.status = ExitStatus::from_raw(5 << 8);
+            output.stderr =
+                br#"{"kind":"command_not_found","severity":"error","remedy":"ix --help"}"#.to_vec();
+            assert_eq!(external_tool(root, &output)?, None);
+            output.stderr.clear();
+            assert!(external_tool(root, &output).is_err());
+        }
+        Ok(())
+    }
 }

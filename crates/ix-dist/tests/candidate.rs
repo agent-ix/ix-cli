@@ -100,6 +100,7 @@ impl Fixture {
 case "$*" in
 "version --json") echo '{{"version":"1.0.0","revision":"{revision}","source_state":"{source_state}"{formats},"later":1}}' ;;
 "--help") printf 'TOPICS\n  config  Settings\n\nCOMMANDS\n  up      Deploy\n          selected\n  help    Help\n' ;;
+"--diagnostics-format=json board"|"--diagnostics-format=json relay") echo '{{"kind":"command_not_found","message":"Unknown command.","severity":"error","remedy":"ix --help"}}' >&2; exit 5 ;;
 "config --help") printf 'COMMANDS\n  config get   Read\n  config help  Help\n' ;;
 "modules") [ "$(cat '{}')" -le {reads} ] ;;
 "echo "*) shift; echo "$*"; exit 7 ;;
