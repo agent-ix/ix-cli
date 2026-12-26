@@ -44,6 +44,17 @@ impl Published {
         entry: Option<&str>,
     ) -> Result<Self> {
         let archive = archive(declared.0, declared.1, role)?;
+        Self::packaged(name, version, role, entry, archive)
+    }
+
+    /// Wrap a local Helm archive in the fixture registry's pinned manifest.
+    pub(crate) fn packaged(
+        name: &str,
+        version: &str,
+        role: &str,
+        entry: Option<&str>,
+        archive: Vec<u8>,
+    ) -> Result<Self> {
         let mut manifest = json!({
             "schemaVersion": 2,
             "config": {"mediaType": "application/vnd.cncf.helm.config.v1+json"},
