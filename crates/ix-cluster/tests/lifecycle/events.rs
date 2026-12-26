@@ -38,6 +38,12 @@ fn power_events_follow_observed_members_and_status_finishes_without_transitions(
         [ClusterEvent::Finished(ClusterCompletion::Status(Ok(report)))] if report == &status
     ));
     events.clear();
+    let inventory = cluster.inventory_with_events(&mut |event| events.push(event))?;
+    assert!(matches!(
+        events.as_slice(),
+        [ClusterEvent::Finished(ClusterCompletion::Inventory(Ok(report)))] if report == &inventory
+    ));
+    events.clear();
     let started = cluster.power_with_events(Power::Start, None, &mut |event| events.push(event))?;
     assert!(matches!(
         events.as_slice(),
