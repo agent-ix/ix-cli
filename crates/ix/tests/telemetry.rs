@@ -523,6 +523,7 @@ fn protected_roots_refuse_unsafe_consent_and_publication_paths() -> io::Result<(
     let target = fixture.home.join("consent-sentinel");
     confirmed(&fixture.consent(), YES)?;
     fs::rename(fixture.consent(), &target)?;
+    let original = fs::read(&target)?;
     symlink(&target, fixture.consent())?;
     assert!(fixture.command(&route).status()?.success());
     assert!(!fixture.record().exists());
@@ -565,7 +566,7 @@ fn protected_roots_refuse_unsafe_consent_and_publication_paths() -> io::Result<(
     fs::set_permissions(&telemetry, fs::Permissions::from_mode(0o700))?;
     symlink(&target, fixture.record())?;
     assert!(fixture.command(&route).status()?.success());
-    assert_eq!(fs::read_to_string(&target)?, YES);
+    assert_eq!(fs::read(&target)?, original);
     assert!(fs::symlink_metadata(fixture.record())?.is_symlink());
     fs::remove_file(fixture.record())?;
     File::create(fixture.record())?;
