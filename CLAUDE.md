@@ -13,6 +13,7 @@ make install                    # install all workspace dependencies
 make update-lock                # update pnpm-lock.yaml
 make version                    # show computed version
 make info                       # show git info
+make check-local-report         # check the local report against its published schema (Rust)
 make use-local p=<pkg>          # switch dep to local npm.ix
 make use-upstream p=<pkg>       # switch dep back to upstream
 ```
