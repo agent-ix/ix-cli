@@ -104,21 +104,6 @@ impl<'a, E: Executor> Client<'a, E> {
         })
     }
 
-    pub(super) fn exec(&self, args: &[&str]) -> Result<ProtectedCommandResult, Failure> {
-        self.exec_with_input(args, &[], DEADLINE)
-    }
-
-    pub(super) fn exec_with_input(
-        &self,
-        args: &[&str],
-        input: &[u8],
-        timeout: Duration,
-    ) -> Result<ProtectedCommandResult, Failure> {
-        self.command(args, input, timeout, |executor, request| {
-            executor.execute_protected(request).map_err(Failure::from)
-        })
-    }
-
     fn command<T>(
         &self,
         args: &[&str],
@@ -156,6 +141,18 @@ impl<'a, E: Executor> Client<'a, E> {
             "create",
             "pods",
             "--subresource=exec",
+            "-n",
+            AUTH,
+        ])
+    }
+
+    pub(super) fn allow_portforward(&self) -> Result<(), Failure> {
+        self.access(&[
+            "auth",
+            "can-i",
+            "create",
+            "pods",
+            "--subresource=portforward",
             "-n",
             AUTH,
         ])

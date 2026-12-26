@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 use ix_cluster::{
     ApiConnection, ApiMethod, ApiReadiness, ApiReply, ApiRequest, Cluster, CommandRequest,
     CommandResult, Context, Environment, Error, ErrorCode, Executor, KubernetesApi, Program,
-    ProtectedCommandResult, Target,
+    Target,
 };
-use zeroize::Zeroizing;
 
 use super::Failure;
 use super::principal::{OPERATOR, Principals};
@@ -146,8 +145,9 @@ const KUBECONFIG: &[u8] = br#"{
 /// Local commands of one verified cluster, with a clock that tests can advance.
 pub(super) struct Host {
     pub(super) log: Mutex<Vec<String>>,
-    pub(super) protected_log: Mutex<Vec<(Vec<String>, Vec<u8>)>>,
-    pub(super) protected_code: Mutex<Option<i32>>,
+    pub(super) deployment_containers: Mutex<Option<Vec<serde_json::Value>>>,
+    pub(super) pods: Mutex<Option<Vec<serde_json::Value>>>,
+    pub(super) denied_permission: Mutex<Option<String>>,
     /// The `get namespaces` reply, or `None` when the list is denied.
     pub(super) namespaces: Option<Vec<&'static str>>,
     start: Instant,
@@ -158,8 +158,9 @@ impl Host {
     pub(super) fn new() -> Self {
         Self {
             log: Mutex::default(),
-            protected_log: Mutex::default(),
-            protected_code: Mutex::new(Some(0)),
+            deployment_containers: Mutex::default(),
+            pods: Mutex::default(),
+            denied_permission: Mutex::default(),
             namespaces: Some(vec!["auth", "platform", "system", "unrelated"]),
             start: Instant::now(),
             elapsed: Arc::default(),
@@ -203,7 +204,15 @@ impl Executor for Host {
             (Program::Docker, ["info", ..]) => reply(b"fixture-daemon".to_vec()),
             (Program::Kind, ["get", "kubeconfig", ..])
             | (Program::Kubectl, ["config", "view", ..]) => reply(KUBECONFIG.to_vec()),
-            (Program::Kubectl, [_, _, "auth", "can-i", ..]) => reply(b"yes".to_vec()),
+            (Program::Kubectl, [_, _, "auth", "can-i", ..]) => {
+                let denied = self
+                    .denied_permission
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|permission| args.contains(&permission.as_str()));
+                reply(if denied { b"no".to_vec() } else { b"yes".to_vec() })
+            }
             (
                 Program::Kubectl,
                 [
@@ -213,9 +222,36 @@ impl Executor for Host {
                     "deployment/identity",
                     ..,
                 ],
+            ) => {
+                let containers = self
+                    .deployment_containers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    .unwrap_or_else(|| {
+                        vec![
+                            serde_json::json!({"name":"sidecar"}),
+                            serde_json::json!({"name":"fastapi","envFrom":[
+                                {"configMapRef":{"name":"identity-config"}},
+                                {"secretRef":{"name":"identity-secrets"}}
+                            ]}),
+                        ]
+                    });
+                reply(
+                    serde_json::json!({
+                        "metadata":{"name":"identity","namespace":"auth","uid":"identity-deployment-uid","annotations":{"deployment.kubernetes.io/revision":"3"}},
+                        "spec":{"template":{"spec":{"containers":containers}}}
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            }
+            (
+                Program::Kubectl,
+                ["--context", "kind-platform", "get", "replicasets", "-n", "auth", "-o", "json"],
             ) => reply(
-                serde_json::json!({
-                    "metadata":{"name":"identity","namespace":"auth"},
+                serde_json::json!({"items":[{
+                    "metadata":{"name":"identity-3","uid":"identity-rs-uid","annotations":{"deployment.kubernetes.io/revision":"3"},"ownerReferences":[{"kind":"Deployment","uid":"identity-deployment-uid"}]},
                     "spec":{"template":{"spec":{"containers":[
                         {"name":"sidecar"},
                         {"name":"fastapi","envFrom":[
@@ -223,10 +259,28 @@ impl Executor for Host {
                             {"secretRef":{"name":"identity-secrets"}}
                         ]}
                     ]}}}
-                })
+                }]})
                 .to_string()
                 .into_bytes(),
             ),
+            (
+                Program::Kubectl,
+                ["--context", "kind-platform", "get", "pods", "-n", "auth", "-o", "json"],
+            ) => {
+                let pods = self
+                    .pods
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    .unwrap_or_else(|| {
+                        vec![serde_json::json!({
+                            "metadata":{"name":"identity-3-current","uid":"identity-current-pod-uid","ownerReferences":[{"kind":"ReplicaSet","uid":"identity-rs-uid"}]},
+                            "spec":{"containers":[{"name":"fastapi"}]},
+                            "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"fastapi","ready":true}]}
+                        })]
+                    });
+                reply(serde_json::json!({"items":pods}).to_string().into_bytes())
+            }
             (Program::Kubectl, [_, _, "get", "namespaces", ..]) => {
                 let names = self
                     .namespaces
@@ -255,30 +309,6 @@ impl Executor for Host {
             (Program::Browser, _) => reply(Vec::new()),
             _ => Err(Error::new(ErrorCode::Failed, "Unexpected fixture command.")),
         }
-    }
-
-    fn execute_protected(
-        &self,
-        request: CommandRequest<'_>,
-    ) -> Result<ProtectedCommandResult, Error> {
-        let args = request
-            .args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        self.protected_log
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((args, request.input.to_vec()));
-        let code = *self
-            .protected_code
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Ok(ProtectedCommandResult {
-            code,
-            stdout: Zeroizing::new(Vec::new()),
-            stderr: Zeroizing::new(Vec::new()),
-        })
     }
 
     fn connect_api(&self, _: SocketAddr, _: Duration) -> Result<ApiConnection, Error> {

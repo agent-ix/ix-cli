@@ -4,12 +4,25 @@
 //! Versioned identity settings and credential references.
 
 use std::collections::BTreeMap;
+use std::io::{self, BufRead as _};
+use std::net::SocketAddr;
+use std::process::Stdio;
+use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::ArgMatches;
 use ix_cluster::Executor;
 use ix_trace_rs::implements;
+use process_wrap::std::CommandWrap;
+#[cfg(windows)]
+use process_wrap::std::JobObject;
+#[cfg(unix)]
+use process_wrap::std::ProcessGroup;
+use reqwest::blocking::Client as HttpClient;
+use reqwest::{redirect, retry};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -17,6 +30,7 @@ use super::kube::{AUTH, Client, ObjectMetadata};
 use super::{Code, Failure, Report, accounts, required, text};
 
 const LIMIT: Duration = Duration::from_secs(30);
+const FORWARD_LIMIT: Duration = Duration::from_secs(15);
 const MAX_ROLLOUT_SECONDS: i64 = i64::MAX / 1_000_000_000;
 const CONFIG: &str = "configmap/identity-config";
 const SECRET: &str = "secret/identity-secrets";
@@ -657,46 +671,345 @@ pub(super) fn run(
 
 #[implements("FR-103-AC-1")]
 fn email_test(client: &Client<'_, impl Executor>, to: &str) -> Result<Report, Failure> {
+    let target = email_test_target(client)?;
+    let body =
+        serde_json::to_vec(&serde_json::json!({"to": to})).map_err(|_| Failure::protocol())?;
+    let forward = PortForward::start(client, &target.pod)?;
+    let current = email_test_target(client)?;
+    if current != target {
+        return Err(Failure::new(
+            Code::Conflict,
+            "The identity deployment changed before the test email was sent.",
+        ));
+    }
+    post_test_email(forward.address()?, &body)?;
+    let mut report = Report::new("Test email sent.");
+    report.field("Recipient", to);
+    Ok(report)
+}
+
+#[derive(PartialEq, Eq)]
+struct EmailTestTarget {
+    pod: String,
+    pod_uid: String,
+    container: String,
+}
+
+fn email_test_target(client: &Client<'_, impl Executor>) -> Result<EmailTestTarget, Failure> {
     client.allow("get", "deployments/identity", AUTH)?;
+    client.allow("list", "replicasets", AUTH)?;
+    client.allow("list", "pods", AUTH)?;
     let deployment = deployment(client)?;
     require_settings_bindings(&deployment)?;
+    let deployment_uid = deployment
+        .pointer("/metadata/uid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(Failure::protocol)?;
+    let revision = deployment
+        .pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
+        .and_then(serde_json::Value::as_str)
+        .filter(|revision| !revision.is_empty())
+        .ok_or_else(Failure::protocol)?;
     let container = identity_container(&deployment)
-        .map(|(name, _)| name)
+        .map(|(name, _)| name.to_owned())
         .ok_or_else(|| {
             Failure::new(
                 Code::Unavailable,
                 "The identity settings container is unavailable.",
             )
         })?;
-    client.allow_exec()?;
-    let body = Zeroizing::new(
-        serde_json::to_vec(&serde_json::json!({"to": to})).map_err(|_| Failure::protocol())?,
-    );
-    let result = client.exec_with_input(
-        &[
-            "exec",
-            "-n",
-            AUTH,
-            DEPLOYMENT,
-            "--container",
-            container,
-            "--",
-            "python",
-            "-c",
-            "import json,requests,sys; r=requests.post('http://localhost:8000/internal/email/test',json=json.loads(sys.stdin.read())); r.raise_for_status()",
-        ],
-        &body,
-        LIMIT,
-    )?;
-    if result.code != Some(0) {
+    let replica_sets = list_items(client, "replicasets")?;
+    let mut current = replica_sets.into_iter().filter(|replica_set| {
+        replica_set
+            .pointer("/metadata/annotations/deployment.kubernetes.io~1revision")
+            .and_then(serde_json::Value::as_str)
+            == Some(revision)
+            && replica_set
+                .pointer("/metadata/ownerReferences")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|owners| {
+                    owners.iter().any(|owner| {
+                        owner.get("kind").and_then(serde_json::Value::as_str) == Some("Deployment")
+                            && owner.get("uid").and_then(serde_json::Value::as_str)
+                                == Some(deployment_uid)
+                    })
+                })
+            && identity_container(replica_set).is_some_and(|(name, _)| name == container)
+    });
+    let replica_set = current.next().ok_or_else(|| {
+        Failure::new(
+            Code::Unavailable,
+            "The current identity replica set is unavailable.",
+        )
+    })?;
+    if current.next().is_some() {
+        return Err(Failure::protocol());
+    }
+    let replica_set_uid = replica_set
+        .pointer("/metadata/uid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(Failure::protocol)?;
+    let selected_pod = list_items(client, "pods")?
+        .into_iter()
+        .filter(|pod| ready_pod_for_replica_set(pod, replica_set_uid, &container))
+        .min_by_key(|pod| {
+            pod.pointer("/metadata/name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .ok_or_else(|| {
+            Failure::new(
+                Code::Unavailable,
+                "The current identity pod is unavailable.",
+            )
+        })?;
+    let pod = selected_pod
+        .pointer("/metadata/name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(Failure::protocol)?
+        .to_owned();
+    let pod_uid = selected_pod
+        .pointer("/metadata/uid")
+        .and_then(serde_json::Value::as_str)
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(Failure::protocol)?
+        .to_owned();
+    client.allow_portforward()?;
+    Ok(EmailTestTarget {
+        pod,
+        pod_uid,
+        container,
+    })
+}
+
+fn list_items(
+    client: &Client<'_, impl Executor>,
+    resource: &str,
+) -> Result<Vec<serde_json::Value>, Failure> {
+    let bytes = client.call(&["get", resource, "-n", AUTH, "-o", "json"], &[], LIMIT)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| Failure::protocol())?;
+    value
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .ok_or_else(Failure::protocol)
+}
+
+fn ready_pod_for_replica_set(
+    pod: &serde_json::Value,
+    replica_set_uid: &str,
+    container: &str,
+) -> bool {
+    pod.pointer("/metadata/ownerReferences")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|owners| {
+            owners.iter().any(|owner| {
+                owner.get("kind").and_then(serde_json::Value::as_str) == Some("ReplicaSet")
+                    && owner.get("uid").and_then(serde_json::Value::as_str) == Some(replica_set_uid)
+            })
+        })
+        && pod
+            .pointer("/status/phase")
+            .and_then(serde_json::Value::as_str)
+            == Some("Running")
+        && pod
+            .pointer("/status/conditions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|conditions| {
+                conditions.iter().any(|condition| {
+                    condition.get("type").and_then(serde_json::Value::as_str) == Some("Ready")
+                        && condition.get("status").and_then(serde_json::Value::as_str)
+                            == Some("True")
+                })
+            })
+        && pod
+            .pointer("/spec/containers")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|containers| {
+                containers.iter().any(|candidate| {
+                    candidate.get("name").and_then(serde_json::Value::as_str) == Some(container)
+                })
+            })
+        && pod
+            .pointer("/status/containerStatuses")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|statuses| {
+                statuses.iter().any(|status| {
+                    status.get("name").and_then(serde_json::Value::as_str) == Some(container)
+                        && status.get("ready").and_then(serde_json::Value::as_bool) == Some(true)
+                })
+            })
+}
+
+struct PortForward {
+    child: Box<dyn process_wrap::std::ChildWrapper>,
+    address: Option<SocketAddr>,
+    ready: Receiver<Option<SocketAddr>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl PortForward {
+    fn start(client: &Client<'_, impl Executor>, pod: &str) -> Result<Self, Failure> {
+        let kubeconfig = client.context().kubeconfig().as_os_str();
+        let context = client.context().name();
+        let args = [
+            "--kubeconfig".to_owned(),
+            kubeconfig.to_string_lossy().into_owned(),
+            "--context".to_owned(),
+            context.to_owned(),
+            "port-forward".to_owned(),
+            "--address=127.0.0.1".to_owned(),
+            "--pod-running-timeout=10s".to_owned(),
+            "-n".to_owned(),
+            AUTH.to_owned(),
+            format!("pod/{pod}"),
+            ":8000".to_owned(),
+        ];
+        let (send_ready, ready) = mpsc::sync_channel(1);
+        let mut command = CommandWrap::with_new("kubectl", |command| {
+            command
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+        });
+        #[cfg(unix)]
+        command.wrap(ProcessGroup::leader());
+        #[cfg(windows)]
+        command.wrap(JobObject);
+        let mut child = command.spawn().map_err(|_| {
+            Failure::new(
+                Code::Failed,
+                "Could not start the local identity port-forward.",
+            )
+        })?;
+        let mut stdout = child.stdout().take().ok_or_else(|| {
+            Failure::new(
+                Code::Failed,
+                "The local identity port-forward did not provide its address.",
+            )
+        })?;
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let address = stdout
+                .read_line(&mut line)
+                .ok()
+                .and_then(|_| parse_forward_address(&line));
+            let _ = send_ready.send(address);
+            let _ = io::copy(&mut stdout, &mut io::sink());
+        });
+        let mut forward = Self {
+            child,
+            address: None,
+            ready,
+            reader: Some(reader),
+        };
+        forward.wait_ready(client)?;
+        Ok(forward)
+    }
+
+    fn wait_ready(&mut self, client: &Client<'_, impl Executor>) -> Result<(), Failure> {
+        let deadline = Instant::now() + FORWARD_LIMIT;
+        loop {
+            client.executor().check_cancelled().map_err(Failure::from)?;
+            if self
+                .child
+                .try_wait()
+                .map_err(|_| Failure::new(Code::Failed, "The local identity port-forward failed."))?
+                .is_some()
+            {
+                return Err(Failure::new(
+                    Code::Failed,
+                    "The local identity port-forward failed.",
+                ));
+            }
+            match self.ready.try_recv() {
+                Ok(Some(address)) => {
+                    if address.ip().is_loopback() && address.port() != 0 {
+                        self.address = Some(address);
+                        return Ok(());
+                    }
+                    return Err(Failure::new(
+                        Code::Failed,
+                        "The local identity port-forward selected an invalid address.",
+                    ));
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(Failure::new(
+                        Code::Failed,
+                        "The local identity port-forward did not provide its address.",
+                    ));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::new(
+                    Code::Failed,
+                    "The local identity port-forward did not become ready.",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn address(&self) -> Result<SocketAddr, Failure> {
+        self.address.ok_or_else(Failure::protocol)
+    }
+}
+
+impl Drop for PortForward {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn parse_forward_address(line: &str) -> Option<SocketAddr> {
+    let (address, port) = line
+        .trim_end()
+        .strip_prefix("Forwarding from ")?
+        .split_once(" -> ")?;
+    if port != "8000" {
+        return None;
+    }
+    let address = address.parse().ok()?;
+    (address.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).then_some(address)
+}
+
+fn post_test_email(address: SocketAddr, body: &[u8]) -> Result<(), Failure> {
+    let client = HttpClient::builder()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .timeout(LIMIT)
+        .build()
+        .map_err(|_| {
+            Failure::new(
+                Code::Failed,
+                "Could not prepare the identity email request.",
+            )
+        })?;
+    let response = client
+        .post(format!("http://{address}/internal/email/test"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
+        .send()
+        .map_err(|_| Failure::new(Code::Failed, "Identity could not send the test email."))?;
+    if !response.status().is_success() {
         return Err(Failure::new(
             Code::Failed,
             "Identity could not send the test email.",
         ));
     }
-    let mut report = Report::new("Test email sent.");
-    report.field("Recipient", to);
-    Ok(report)
+    Ok(())
 }
 
 #[implements(
@@ -1127,6 +1440,7 @@ fn email_report(settings: &Values) -> Report {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::net::TcpListener;
 
     use ix_trace_rs::trace;
 
@@ -1274,7 +1588,8 @@ mod tests {
 
     #[test]
     #[trace("FR-103-AC-1")]
-    fn email_test_exec_uses_the_elevated_settings_container() -> Result<(), Failure> {
+    fn email_test_target_uses_current_ready_replica_and_portforward_authority()
+    -> Result<(), Failure> {
         use crate::identity::fixture::{Fake, Host};
 
         let host = Host::new();
@@ -1282,29 +1597,15 @@ mod tests {
         let context = host.context(directory.path()).map_err(Failure::from)?;
         let principal = Fake::elevated();
         let client = Client::with_principals(&host, &context, &principal);
-        let recipient = "person@example.test";
-        let report = run(
-            request(Command::EmailTest(recipient.into())),
-            &client,
-            || Err(Failure::protocol()),
-        )?;
-        assert_eq!(report.summary, "Test email sent.");
-        assert_eq!(report.fields, vec![("Recipient", recipient.to_owned())]);
-        let calls = host
-            .protected_log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(calls.len(), 1);
-        let (args, input) = &calls[0];
+        client.require_elevated()?;
+        let target = email_test_target(&client)?;
+        assert_eq!(target.pod, "identity-3-current");
         assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--container", "fastapi"])
-        );
-        assert!(args.iter().any(|arg| arg.contains("/internal/email/test")));
-        assert!(!args.iter().any(|arg| arg.contains(recipient)));
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(input).map_err(|_| Failure::protocol())?,
-            serde_json::json!({"to": recipient})
+            host.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|line| line.contains("--subresource=portforward"))
         );
         Ok(())
     }
@@ -1319,18 +1620,8 @@ mod tests {
         let context = host.context(directory.path()).map_err(Failure::from)?;
         let principal = Fake::operator();
         let client = Client::with_principals(&host, &context, &principal);
-        let result = run(
-            request(Command::EmailTest("person@example.test".into())),
-            &client,
-            || Err(Failure::protocol()),
-        );
+        let result = client.require_elevated();
         assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
-        assert!(
-            host.protected_log
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-        );
         assert!(
             !host
                 .log
@@ -1344,27 +1635,158 @@ mod tests {
 
     #[test]
     #[trace("FR-103-AC-1")]
-    fn email_test_suppresses_identity_exec_error_text() -> Result<(), Failure> {
+    fn email_test_refuses_missing_or_ambiguous_current_targets() -> Result<(), Failure> {
         use crate::identity::fixture::{Fake, Host};
 
+        let old_pod = serde_json::json!({
+            "metadata":{"name":"identity-old","uid":"identity-old-pod-uid","ownerReferences":[{"kind":"ReplicaSet","uid":"old-rs-uid"}]},
+            "spec":{"containers":[{"name":"fastapi"}]},
+            "status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}],"containerStatuses":[{"name":"fastapi","ready":true}]}
+        });
         let host = Host::new();
         *host
-            .protected_code
+            .pods
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(1);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vec![old_pod]);
         let directory = tempfile::tempdir().map_err(|_| Failure::protocol())?;
         let context = host.context(directory.path()).map_err(Failure::from)?;
         let principal = Fake::elevated();
         let client = Client::with_principals(&host, &context, &principal);
-        let error = run(
-            request(Command::EmailTest("person@example.test".into())),
-            &client,
-            || Err(Failure::protocol()),
-        )
-        .err()
-        .ok_or_else(Failure::protocol)?;
+        client.require_elevated()?;
+        let error = email_test_target(&client)
+            .err()
+            .ok_or_else(Failure::protocol)?;
+        assert_eq!(error.code, Code::Unavailable);
+
+        let host = Host::new();
+        *host
+            .deployment_containers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(vec![
+            serde_json::json!({"name":"first","envFrom":[{"configMapRef":{"name":"identity-config"}},{"secretRef":{"name":"identity-secrets"}}]}),
+            serde_json::json!({"name":"second","envFrom":[{"configMapRef":{"name":"identity-config"}},{"secretRef":{"name":"identity-secrets"}}]}),
+        ]);
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let client = Client::with_principals(&host, &context, &principal);
+        client.require_elevated()?;
+        let error = email_test_target(&client)
+            .err()
+            .ok_or_else(Failure::protocol)?;
+        assert_eq!(error.code, Code::Unavailable);
+        assert!(
+            !host
+                .log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|line| line.contains("list replicasets"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_refuses_missing_portforward_authority() -> Result<(), Failure> {
+        use crate::identity::fixture::{Fake, Host};
+
+        let host = Host::new();
+        *host
+            .denied_permission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some("--subresource=portforward".into());
+        let directory = tempfile::tempdir().map_err(|_| Failure::protocol())?;
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let principal = Fake::elevated();
+        let client = Client::with_principals(&host, &context, &principal);
+        client.require_elevated()?;
+        let error = email_test_target(&client)
+            .err()
+            .ok_or_else(Failure::protocol)?;
+        assert_eq!(error.code, Code::Denied);
+        Ok(())
+    }
+
+    fn request_server(
+        status: &'static str,
+        location: Option<String>,
+        response_body: &'static str,
+    ) -> Result<
+        (
+            SocketAddr,
+            std::thread::JoinHandle<io::Result<(String, Vec<u8>)>>,
+        ),
+        io::Error,
+    > {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line)?;
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or_default();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body)?;
+            let location = location.map_or(String::new(), |value| format!("Location: {value}\r\n"));
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{location}\r\n{response_body}",
+                response_body.len()
+            )?;
+            Ok((request_line, body))
+        });
+        Ok((address, server))
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_http_request_is_one_local_json_post_and_does_not_follow_redirects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let redirected = TcpListener::bind(("127.0.0.1", 0))?;
+        redirected.set_nonblocking(true)?;
+        let (address, server) = request_server(
+            "302 Found",
+            Some(format!("http://{}/other", redirected.local_addr()?)),
+            "provider diagnostic canary",
+        )?;
+        let body = br#"{"to":"person@example.test"}"#;
+        let error = post_test_email(address, body)
+            .err()
+            .ok_or("redirect was accepted")?;
         assert_eq!(error.code, Code::Failed);
-        assert_eq!(error.to_string(), "Identity could not send the test email.");
+        assert!(!error.to_string().contains("provider diagnostic canary"));
+        let (request_line, received_body) = server.join().map_err(|_| "server panicked")??;
+        assert!(request_line.starts_with("POST /internal/email/test HTTP/1.1"));
+        assert_eq!(received_body, body);
+        assert!(
+            matches!(redirected.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_http_request_accepts_success_status() -> Result<(), Box<dyn std::error::Error>> {
+        let (address, server) = request_server("204 No Content", None, "")?;
+        post_test_email(address, br#"{"to":"person@example.test"}"#)?;
+        let (request_line, body) = server.join().map_err(|_| "server panicked")??;
+        assert!(request_line.starts_with("POST /internal/email/test HTTP/1.1"));
+        assert_eq!(body, br#"{"to":"person@example.test"}"#);
         Ok(())
     }
 
