@@ -98,6 +98,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     /// Refuses uncertain release history or an unconfirmed uninstall.
     #[implements("FR-162-AC-13")]
     pub fn remove_release(&mut self, key: &ReleaseKey) -> Result<HaltOutcome, DeployError> {
+        crate::gate::require_supported_platform()?;
         self.check_helm()?;
         self.check_interrupted()?;
         self.uninstall(key, None, &mut Vec::new())
@@ -113,6 +114,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         releases: &[HaltTarget],
         delete_claims: bool,
     ) -> Result<HaltReport, DeployError> {
+        crate::gate::require_supported_platform()?;
         self.check_helm()?;
         let mut report = HaltReport::default();
         for target in releases {
@@ -186,6 +188,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         expected_chart: Option<&str>,
         kept: &mut Vec<ObjectKey>,
     ) -> Result<HaltOutcome, DeployError> {
+        crate::gate::require_supported_platform()?;
         let revisions = self.revisions(key)?;
         let Some(last) = revisions.last() else {
             return Ok(HaltOutcome::Absent);

@@ -7,8 +7,11 @@
 //! path of a Helm 3 or Helm 4 binary to run the ignored test, which repeats them with
 //! the real client.
 
+#[cfg(unix)]
 mod halt;
+#[cfg(unix)]
 mod inputs;
+#[cfg(unix)]
 mod state;
 
 use std::collections::BTreeMap;
@@ -693,24 +696,28 @@ fn recovers_failed_and_unfinished_revisions(helm: Option<&Path>) -> Test {
 type Scenario = fn(Option<&Path>) -> Test;
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-2", "FR-110-AC-1", "FR-112-AC-2", "FR-112-AC-4")]
 fn a_release_installs_then_matches_then_upgrades_with_a_prune() -> Test {
     converges_and_upgrades(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-4", "FR-112-AC-2", "FR-112-AC-4")]
 fn a_changed_or_occupied_object_survives_the_apply() -> Test {
     keeps_objects_that_changed_after_their_observation(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-4")]
 fn an_object_with_only_a_new_status_is_still_written() -> Test {
     a_status_update_does_not_refuse_the_write(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-110-AC-6", "FR-210-AC-5")]
 fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Test {
     const INTENT: &str = "/metadata/labels/ix.agent-ix.org~1intent";
@@ -765,30 +772,35 @@ fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Tes
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-5")]
 fn another_live_render_writes_no_object() -> Test {
     refuses_a_render_that_differs_in_the_live_cluster(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-6", "FR-112-AC-3")]
 fn hooks_are_cleaned_up_only_under_their_own_identity() -> Test {
     runs_and_cleans_up_hooks(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-161-AC-3", "FR-161-AC-5")]
 fn halt_removes_owned_objects_and_the_claims_of_its_namespaces() -> Test {
     halts_only_owned_objects(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-110-AC-2", "FR-161-AC-3", "FR-210-AC-3")]
 fn failed_and_unfinished_revisions_have_a_recovery() -> Test {
     recovers_failed_and_unfinished_revisions(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[ignore = "needs a Helm binary in IX_TEST_HELM"]
 #[trace(
     "FR-160-AC-2",
@@ -817,5 +829,38 @@ fn real_helm_passes_every_live_scenario() -> Test {
     for (name, scenario) in scenarios {
         scenario(Some(&helm)).map_err(|error| format!("{name}: {error}"))?;
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+#[trace("FR-160-AC-10")]
+fn guarded_apply_and_halt_refuse_before_cluster_writes() -> Test {
+    let mut apply = Fixture::new(None)?;
+    apply.chart("demo", &[("config", CONFIG)])?;
+    let refused = apply.apply(&["demo"])?;
+    assert_eq!(outcomes(&refused), [Outcome::Failed]);
+    assert!(
+        refused[0]
+            .to_string()
+            .contains("private temporary configuration")
+    );
+    assert!(apply.api.take_writes().is_empty());
+    assert!(
+        apply
+            .calls("Helm")
+            .iter()
+            .all(|call| !call.contains("upgrade"))
+    );
+
+    let mut halt = Fixture::new(None)?;
+    let refused = halt.halt(&[("demo", "apps")], true);
+    assert!(refused.is_err());
+    assert!(halt.api.take_writes().is_empty());
+    assert!(
+        halt.calls("Helm")
+            .iter()
+            .all(|call| !call.contains("uninstall"))
+    );
     Ok(())
 }

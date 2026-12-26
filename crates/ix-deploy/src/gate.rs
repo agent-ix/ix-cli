@@ -45,6 +45,22 @@ pub(crate) use protobuf::decode;
 use crate::DeployError;
 use crate::error::unavailable;
 
+/// Check whether a guarded Helm command can protect its invocation kubeconfig.
+#[cfg(unix)]
+pub(crate) fn require_supported_platform() -> Result<(), DeployError> {
+    Ok(())
+}
+
+/// Refuse before any live operation mutates cluster state when the temporary
+/// kubeconfig cannot be kept private on this platform.
+#[cfg(not(unix))]
+#[implements("FR-160-AC-10")]
+pub(crate) fn require_supported_platform() -> Result<(), DeployError> {
+    Err(unavailable(
+        "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
+    ))
+}
+
 /// Run one command against an endpoint that forwards only its admitted requests.
 ///
 /// The command receives the owner-only kubeconfig of the endpoint. Every thread of the
@@ -102,6 +118,7 @@ pub(crate) fn run<T>(
     _context: &str,
     _command: impl FnOnce(&Path) -> T,
 ) -> Result<(T, Verdict), DeployError> {
+    require_supported_platform()?;
     Err(unavailable(
         "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
     ))

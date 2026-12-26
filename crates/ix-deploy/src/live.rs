@@ -731,6 +731,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         expected: ReleaseObservation,
         command: &HelmUpgrade,
     ) -> Result<(), DeployError> {
+        gate::require_supported_platform()?;
         let key = release.key();
         self.progress
             .event(DeployEvent::Phase(key.clone(), DeployPhase::Secrets));
@@ -788,6 +789,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         revision: u64,
         _images: ImageChange,
     ) -> Result<Vec<WorkloadReport>, DeployError> {
+        gate::require_supported_platform()?;
         let key = release.key();
         self.write_secrets(release)?;
         self.progress
