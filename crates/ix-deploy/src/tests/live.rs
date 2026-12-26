@@ -12,6 +12,7 @@ mod inputs;
 mod preflight;
 mod restart_identity;
 mod state;
+mod tunnel;
 
 use std::collections::BTreeMap;
 use std::fs;

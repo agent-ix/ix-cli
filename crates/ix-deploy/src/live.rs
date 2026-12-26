@@ -4,6 +4,8 @@
 //! Guarded live provider for one bound cluster (FR-109 through FR-113, FR-160 and FR-162).
 
 mod halt;
+mod tunnel;
+pub use tunnel::TunnelRevision;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
