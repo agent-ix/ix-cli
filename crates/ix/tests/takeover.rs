@@ -21,6 +21,7 @@ use ix_secrets::{
 };
 use ix_trace_rs::trace;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 #[path = "support/approval.rs"]
 mod approval;
@@ -433,10 +434,12 @@ fn settings_that_npm_may_have_changed_are_named_until_they_are_confirmed() -> Re
 #[trace("FR-204-AC-7", "FR-047-AC-4")]
 #[test]
 fn an_unadmitted_filesystem_is_refused_with_the_choices() -> Result {
-    let launcher = baseline()?;
+    let _launcher = baseline()?;
     let filesystem = std::env::var("IX_TEST_AGE_FILESYSTEM")?;
     let home = Home::npm()?;
-    assert!(npm_reads(&home, &launcher, "core.github-token")?);
+    let before = store_hashes(&home)?;
+    #[cfg(target_os = "linux")]
+    assert!(npm_reads(&home, &_launcher, "core.github-token")?);
     let record = home.refused(
         &["config", "takeover", "--yes"],
         Outcome::Refused,
@@ -470,8 +473,21 @@ fn an_unadmitted_filesystem_is_refused_with_the_choices() -> Result {
         assert!(field(&record, "remedy").contains(choice), "{record}");
     }
     assert!(!home.root.join("rust-state").exists());
-    assert!(npm_reads(&home, &launcher, "core.github-token")?);
+    assert_eq!(
+        store_hashes(&home)?,
+        before,
+        "refused takeover changed store bytes"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(npm_reads(&home, &_launcher, "core.github-token")?);
     Ok(())
+}
+
+fn store_hashes(home: &Home) -> io::Result<[String; 2]> {
+    let digest = |relative: &str| {
+        fs::read(home.root.join(relative)).map(|bytes| hex::encode(Sha256::digest(bytes)))
+    };
+    Ok([digest("secrets.key")?, digest("secrets.d/core.age")?])
 }
 
 fn baseline() -> Result<OsString> {
@@ -525,6 +541,7 @@ fn the_npm_binary_and_the_host_share_one_home_across_the_switch() -> Result {
         .filter(|value| !value.expose_secret().is_empty())
         .ok_or("legacy fixture credential is missing or empty")?;
 
+    assert!(npm_reads(&home, &launcher, GITHUB)?);
     success(&home.ix(&["config", "takeover", "--yes"])?);
     assert_eq!(success(&home.ix(&WHICH)?), "age-file");
     home.set_secret(GHCR, "synthetic-token")?;
