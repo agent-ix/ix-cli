@@ -7,6 +7,7 @@
 //! `module-fixture` example, which `cargo test -p ix` builds.
 
 mod installed;
+mod flow_help;
 #[path = "../tests/support/package.rs"]
 pub(crate) mod package;
 #[cfg(target_os = "linux")]

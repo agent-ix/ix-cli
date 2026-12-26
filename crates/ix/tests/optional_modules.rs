@@ -1221,6 +1221,3 @@ fn removing_the_login_module_keeps_sessions_and_the_flow_module() {
     let flow = site.run(&["flow", "exit", "7"]);
     assert_eq!(flow.status.code(), Some(7), "{flow:?}");
 }
-
-#[path = "optional_modules/flow_help.rs"]
-mod flow_help;
