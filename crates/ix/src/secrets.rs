@@ -18,11 +18,12 @@ use std::process::ExitCode;
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_config::{CORE, ConfigRoots, ConfigStore, Namespace};
+use ix_lifecycle::EventSink;
 use ix_marketplace::CatalogCredentialRef;
 use ix_secrets::{
     AgeStores, BackendMode, BackendSelection, CredentialSource, Declaration, DeleteStatus, Keyring,
-    LegacyId, ModuleAddress, SecretValue, SecretsError, SecretsErrorCode, Session, SystemKeyring,
-    admitted_root,
+    LegacyId, ModuleAddress, SecretEvent, SecretReport, SecretValue, SecretsError,
+    SecretsErrorCode, Session, SystemKeyring, admitted_root,
 };
 use ix_trace_rs::implements;
 use ix_ui::{FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
@@ -268,8 +269,17 @@ pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    run_observed(action, args, output, &mut |_| {})
+}
+
+pub(crate) fn run_observed(
+    action: &str,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    sink: &mut dyn EventSink<SecretEvent>,
+) -> Result<ExitCode, HostError> {
     if action == "list" {
-        return list(&invocation_session(args)?, output);
+        return list(&invocation_session(args)?, output, sink);
     }
     let raw = args
         .get_one::<String>("id")
@@ -279,14 +289,15 @@ pub(crate) fn run(
     let (declaration, root) = reference.bind(&roots, args, action == "rm")?;
     let session = session_for(&roots, root.clone(), SystemKeyring)?;
     match action {
-        "which" => which(&session, &declaration, output.stdout),
-        "set" => set(&session, &declaration, &root, output),
+        "which" => which(&session, &declaration, output.stdout, sink),
+        "set" => set(&session, &declaration, &root, output, sink),
         "rm" => remove(
             &session,
             &declaration,
             &root,
             args.get_flag("strict"),
             output,
+            sink,
         ),
         _ => Err(HostError::UnknownCommand),
     }
@@ -295,18 +306,13 @@ pub(crate) fn run(
 fn list(
     session: &InvocationSecrets,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    sink: &mut dyn EventSink<SecretEvent>,
 ) -> Result<ExitCode, HostError> {
-    let selected = session.selected_backend()?;
-    let mut details = Vec::with_capacity(DECLARED.len());
-    for secret in DECLARED {
-        let source = session.which(&secret.declaration()?)?;
-        details.push(format!(
-            "{} (backend={}) — {}",
-            source.as_str(),
-            selected.backend().as_str(),
-            secret.description,
-        ));
-    }
+    let mut report = SecretReport::default();
+    let observed = observe_list(session, &mut report);
+    report.error = observed.as_ref().err().map(SecretsError::code);
+    sink.emit(SecretEvent::Finished(report));
+    let (selected, details) = observed?;
     let rows: Vec<_> = DECLARED
         .iter()
         .zip(&details)
@@ -321,12 +327,34 @@ fn list(
     write_output(output.stdout, listing.as_bytes())
 }
 
+fn observe_list(
+    session: &InvocationSecrets,
+    report: &mut SecretReport,
+) -> Result<(BackendSelection, Vec<String>), SecretsError> {
+    let selected = session.selected_backend()?;
+    report.backend = Some(selected.into());
+    let mut details = Vec::with_capacity(DECLARED.len());
+    for secret in DECLARED {
+        let declaration = secret.declaration()?;
+        let source = session.which(&declaration)?;
+        report.sources.push((declaration.address().clone(), source));
+        details.push(format!(
+            "{} (backend={}) — {}",
+            source.as_str(),
+            selected.backend().as_str(),
+            secret.description,
+        ));
+    }
+    Ok((selected, details))
+}
+
 fn which(
     session: &InvocationSecrets,
     declaration: &Declaration,
     stdout: &mut impl Write,
+    sink: &mut dyn EventSink<SecretEvent>,
 ) -> Result<ExitCode, HostError> {
-    let source = session.which(declaration)?;
+    let source = session.which_observed(declaration, sink)?;
     let mut report = format!("{}\n", source.as_str());
     if source != CredentialSource::Environment
         && let Some(fallback) = fallback_notice(session.selected_backend()?)
@@ -351,10 +379,28 @@ fn set(
     declaration: &Declaration,
     root: &Path,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    sink: &mut dyn EventSink<SecretEvent>,
 ) -> Result<ExitCode, HostError> {
+    let result = read_set_input(session, declaration, output);
+    if let Err(error) = &result {
+        sink.emit(SecretEvent::Finished(SecretReport {
+            error: Some(error.code()),
+            ..SecretReport::default()
+        }));
+    }
+    let value = result.map_err(|error| in_store(error, root))?;
     session
-        .preflight_set(declaration)
+        .set_observed(declaration, &value, &|| false, sink)
         .map_err(|error| in_store(error, root))?;
+    write_output(output.stdout, b"Stored credential.\n")
+}
+
+fn read_set_input(
+    session: &InvocationSecrets,
+    declaration: &Declaration,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<SecretValue, SecretsError> {
+    session.preflight_set(declaration)?;
     let answer = output
         .terminal
         .prompt(Prompt {
@@ -364,15 +410,12 @@ fn set(
         })
         .map_err(|error| prompt_error(error.kind()))?;
     let PromptAnswer::Masked(value) = answer else {
-        return Err(SecretsError::from(SecretsErrorCode::Interrupted).into());
+        return Err(SecretsErrorCode::Interrupted.into());
     };
     let value = value
         .into_string()
         .map_err(|error| prompt_error(error.kind()))?;
-    session
-        .set(declaration, &SecretValue::new(value), &|| false)
-        .map_err(|error| in_store(error, root))?;
-    write_output(output.stdout, b"Stored credential.\n")
+    Ok(SecretValue::new(value))
 }
 
 fn remove(
@@ -381,10 +424,28 @@ fn remove(
     root: &Path,
     strict: bool,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    sink: &mut dyn EventSink<SecretEvent>,
 ) -> Result<ExitCode, HostError> {
-    let retained = session.environment_overrides(declaration)?;
+    let retained = session
+        .environment_overrides(declaration)
+        .inspect_err(|error| {
+            sink.emit(SecretEvent::Finished(SecretReport {
+                error: Some(error.code()),
+                ..SecretReport::default()
+            }));
+        })?;
+    let mut observe = |mut event| {
+        if let SecretEvent::Finished(report) = &mut event
+            && report.error.is_none()
+            && retained
+            && strict
+        {
+            report.error = Some(SecretsErrorCode::EnvironmentRetained);
+        }
+        sink.emit(event);
+    };
     let deleted = session
-        .delete(declaration, &|| false)
+        .delete_observed(declaration, &|| false, &mut observe)
         .map_err(|error| in_store(error, root))?;
     if retained {
         let error = SecretsError::from(SecretsErrorCode::EnvironmentRetained);
@@ -431,6 +492,14 @@ pub(crate) fn import(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    import_observed(args, output, &mut |_| {})
+}
+
+pub(crate) fn import_observed(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    sink: &mut dyn EventSink<SecretEvent>,
+) -> Result<ExitCode, HostError> {
     let roots = invocation_roots(args)?;
     let session = Session::new(
         BackendMode::AgeFile,
@@ -438,7 +507,7 @@ pub(crate) fn import(
         age_stores(admitted_root(roots.user())),
         process_env,
     );
-    session.import_age(&|| false)?;
+    session.import_age_observed(&|| false, sink)?;
     write_output(
         output.stdout,
         b"Imported credentials into isolated age storage.\n",
