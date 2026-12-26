@@ -220,7 +220,7 @@ fn native_init_without_a_terminal_names_the_credential_setup_before_providers() 
 }
 
 #[test]
-#[trace("FR-078-AC-4", "FR-078-AC-6", "FR-082-AC-1")]
+#[trace("FR-078-AC-4", "FR-078-AC-6", "FR-082-AC-1", "FR-047-AC-4")]
 fn metadata_commands_report_sources_and_redact_failures() {
     let fixture = Fixture::new();
     fixture.npm();
