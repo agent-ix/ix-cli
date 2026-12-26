@@ -24,7 +24,8 @@ use crate::index::index_too_large;
 use crate::storage::read_bounded;
 use crate::{CatalogError, CatalogErrorCode, GitRevision, HttpsEndpoint};
 
-const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
+/// Staging space for the other files of the commit, beside the file that is read.
+const OTHER_PACK_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) fn fetch(
     repository: &HttpsEndpoint,
@@ -116,7 +117,7 @@ impl<'a> Git<'a> {
                 revision.as_str(),
             ],
             4096,
-            || check_pack_size(self.directory),
+            || check_pack_size(self.directory, limit),
         )?;
         self.read_blob(revision, path, limit)
     }
@@ -326,7 +327,12 @@ fn git_unavailable() -> CatalogError {
     )
 }
 
-fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
+/// Bounds the fetched pack for a file of at most `limit` bytes.
+#[implements("FR-072-AC-3")]
+fn check_pack_size(directory: &Path, limit: usize) -> Result<(), CatalogError> {
+    let allowed = u64::try_from(limit)
+        .unwrap_or(u64::MAX)
+        .saturating_add(OTHER_PACK_BYTES);
     let mut bytes = 0_u64;
     for entry in fs::read_dir(directory.join("objects/pack")).map_err(|error| git_io(&error))? {
         let entry = entry.map_err(|error| git_io(&error))?;
@@ -335,7 +341,7 @@ fn check_pack_size(directory: &Path) -> Result<(), CatalogError> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(git_io(&error)),
         }
-        if bytes > MAX_PACK_BYTES {
+        if bytes > allowed {
             return Err(CatalogError::new(
                 CatalogErrorCode::FetchFailed,
                 "Git catalog pack exceeds its staging limit",
@@ -433,6 +439,27 @@ mod tests {
             .unwrap();
         assert_ne!(selected, other);
         assert_eq!(git.head(repository).unwrap(), selected);
+    }
+
+    #[trace("FR-072-AC-3")]
+    #[test]
+    fn the_pack_has_room_for_the_file_and_no_more_than_its_staging_limit() -> std::io::Result<()> {
+        const MIB: usize = 1024 * 1024;
+        let staging = tempfile::tempdir()?;
+        let packs = staging.path().join("objects/pack");
+        fs::create_dir_all(&packs)?;
+        let pack = fs::File::create(packs.join("tmp_pack"))?;
+        for limit in [MIB, 128 * MIB] {
+            let allowed = u64::try_from(limit + 64 * MIB).unwrap_or(u64::MAX);
+            pack.set_len(allowed)?;
+            assert!(super::check_pack_size(staging.path(), limit).is_ok());
+            pack.set_len(allowed + 1)?;
+            assert_eq!(
+                super::check_pack_size(staging.path(), limit).map_err(|error| error.code()),
+                Err(CatalogErrorCode::FetchFailed)
+            );
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

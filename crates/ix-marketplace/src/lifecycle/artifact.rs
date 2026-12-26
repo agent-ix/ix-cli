@@ -33,9 +33,11 @@ pub struct ArtifactLimits {
 }
 
 impl Default for ArtifactLimits {
+    /// The limits of every install, link and package.
+    #[implements("FR-061-AC-4")]
     fn default() -> Self {
         Self {
-            package_bytes: 64 * 1024 * 1024,
+            package_bytes: 128 * 1024 * 1024,
             expanded_bytes: 256 * 1024 * 1024,
             entries: 16_384,
         }
