@@ -207,12 +207,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             .installed(&releases, &key)?
             .ok_or_else(|| absent(&key))?;
         let record = state.record(&key);
-        events.observed(
-            &key,
-            record.map_or(ExposureLifecycleState::Unexposed, |record| {
-                lifecycle_state(&record.exposure)
-            }),
-        );
+        events.report_mut().release = Some(key.clone());
         let legacy = self.bind_legacy(selector, &key, &state)?;
         let adopted = record.is_none().then_some(legacy.as_ref()).flatten();
         let host = match (
@@ -225,6 +220,17 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         };
         let chart = self.installed_chart(release)?;
         let view = self.provider.view(release, chart.entry.as_deref())?;
+        let observed = match record.map(|record| &record.exposure) {
+            Some(Exposure::Active(intent))
+                if view.classify(Some(&intent.projection), &intent.projection)
+                    != Classification::Proposed =>
+            {
+                ExposureLifecycleState::Drifted
+            }
+            Some(exposure) => lifecycle_state(exposure),
+            None => ExposureLifecycleState::Unexposed,
+        };
+        events.observed(&key, observed);
         let prior = match record.map(|record| &record.exposure) {
             None => match adopted {
                 Some(entry) => self.legacy_projection(release, &chart, &view, entry)?,
@@ -305,14 +311,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         let releases = self.provider.releases()?;
         let state = self.store.load()?;
         let key = self.select(selector, &releases, &state.exposures)?;
-        events.observed(
-            &key,
-            state
-                .record(&key)
-                .map_or(ExposureLifecycleState::Unexposed, |record| {
-                    lifecycle_state(&record.exposure)
-                }),
-        );
+        events.report_mut().release = Some(key.clone());
         let release = self.installed(&releases, &key)?;
         let release = release.as_ref();
         let legacy = self.bind_legacy(selector, &key, &state)?;
@@ -357,6 +356,17 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         if let (Some(release), Some(projection)) = (release, &projection) {
             let entry = projection.entry.as_deref();
             let view = self.provider.view(release, entry)?;
+            let observed = match state.record(&key).map(|record| &record.exposure) {
+                Some(Exposure::Active(intent))
+                    if view.classify(Some(&intent.projection), &intent.projection)
+                        != Classification::Proposed =>
+                {
+                    ExposureLifecycleState::Drifted
+                }
+                Some(exposure) => lifecycle_state(exposure),
+                None => ExposureLifecycleState::Unexposed,
+            };
+            events.observed(&key, observed);
             if view.holds_any(&view.withdrawn(Some(projection), None)) {
                 self.installed_chart(release)?;
                 self.provider.admit_reuse(release, entry)?;
@@ -365,8 +375,13 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         self.verify_binding(&key, legacy.as_ref(), &state)?;
         let from = state
             .record(&key)
-            .map_or(ExposureLifecycleState::Unexposed, |record| {
-                lifecycle_state(&record.exposure)
+            .map_or(ExposureLifecycleState::Drifted, |record| {
+                events
+                    .exposure_state()
+                    .unwrap_or_else(|| match record.exposure {
+                        Exposure::Active(_) => ExposureLifecycleState::Drifted,
+                        _ => lifecycle_state(&record.exposure),
+                    })
             });
         let record = Record {
             key: key.clone(),
@@ -753,9 +768,14 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         if release.is_deployed()
             && view.classify(owned, &proposed.projection) == Classification::Proposed
         {
-            let previous = record.map_or(ExposureLifecycleState::Unexposed, |record| {
-                lifecycle_state(&record.exposure)
-            });
+            let previous = events
+                .as_deref()
+                .and_then(OperationEvents::exposure_state)
+                .unwrap_or_else(|| {
+                    record.map_or(ExposureLifecycleState::Unexposed, |record| {
+                        lifecycle_state(&record.exposure)
+                    })
+                });
             let active = Record {
                 key: key.clone(),
                 legacy,
@@ -783,9 +803,14 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             ));
         }
         self.verify_binding(&key, legacy.as_ref(), &self.store.load()?)?;
-        let previous = record.map_or(ExposureLifecycleState::Unexposed, |record| {
-            lifecycle_state(&record.exposure)
-        });
+        let previous = events
+            .as_deref()
+            .and_then(OperationEvents::exposure_state)
+            .unwrap_or_else(|| {
+                record.map_or(ExposureLifecycleState::Unexposed, |record| {
+                    lifecycle_state(&record.exposure)
+                })
+            });
         let applying = Record {
             key: key.clone(),
             legacy,

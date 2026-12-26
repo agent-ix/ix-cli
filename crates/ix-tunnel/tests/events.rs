@@ -134,6 +134,51 @@ fn failed_write_finishes_with_the_persisted_pending_state_and_error_code() -> Te
 }
 
 #[test]
+#[trace("FR-207-AC-2")]
+fn a_persisted_active_record_is_not_echoed_without_live_proof() -> TestResult {
+    let world = World::new()?;
+    world.cluster.install(APPS, "docs", Release::service());
+    world.expose(&selector("docs"), None)??;
+    world
+        .cluster
+        .fail_read("ingresses.networking", support::ReadFault::Denied);
+
+    let mut events = Vec::new();
+    let result = world.run(|tunnel, _| {
+        tunnel.expose_with_events(&selector("docs"), None, &mut |event| events.push(event))
+    })?;
+    assert!(result.is_err());
+    assert!(matches!(
+        events.last(),
+        Some(TunnelEvent::Finished(TunnelReport {
+            operation: TunnelOperation::Expose,
+            exposure: None,
+            error: Some(_),
+            ..
+        }))
+    ));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-207-AC-1")]
+fn a_drifted_active_record_transitions_from_the_observed_state() -> TestResult {
+    let world = World::new()?;
+    world.cluster.install(APPS, "docs", Release::service());
+    world.expose(&selector("docs"), None)??;
+    world.cluster.install(APPS, "docs", Release::service());
+    let mut events = Vec::new();
+    world.run(|tunnel, _| {
+        tunnel.expose_with_events(&selector("docs"), None, &mut |event| events.push(event))
+    })??;
+    assert!(matches!(&events[0], TunnelEvent::Exposure(transition)
+        if transition.from == State::Drifted && transition.to == State::Applying));
+    assert!(matches!(&events[1], TunnelEvent::Exposure(transition)
+        if transition.from == State::Applying && transition.to == State::Active));
+    Ok(())
+}
+
+#[test]
 #[trace("FR-207-AC-5")]
 fn status_read_emits_only_finished() -> TestResult {
     let world = World::new()?;
