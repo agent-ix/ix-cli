@@ -3,6 +3,9 @@
 
 //! Cross-process scope enrollment, immutable generations and durable reference recovery.
 
+mod cleanup;
+pub(super) use cleanup::stage_owner;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -660,6 +663,7 @@ impl Store {
         Ok(evidence)
     }
 
+    #[implements("FR-063-AC-11", "FR-063-AC-5")]
     fn checked_root(&self) -> Result<()> {
         let mut path = self.root.as_path();
         while path != self.scope.state_root() {
@@ -671,10 +675,15 @@ impl Store {
             }
             path = path.parent().ok_or_else(storage)?;
         }
-        Ok(())
+        cleanup::check_directory(self.scope.state_root())?;
+        for name in ["staging", "content", "pins", "enrolled", "scopes"] {
+            cleanup::check_directory(&self.root.join(name))?;
+        }
+        cleanup::check_directory(&self.directory)?;
+        cleanup::check_directory(&self.directory.join("generations"))
     }
 
-    #[implements("FR-063-AC-6", "FR-063-AC-7")]
+    #[implements("FR-063-AC-6", "FR-063-AC-7", "FR-063-AC-11")]
     pub(super) fn reclaim(
         &self,
         validate: impl Fn(&Snapshot, &InstallScope) -> Result<()>,
@@ -684,16 +693,15 @@ impl Store {
             return Ok(());
         }
         let _root = self.root_guard()?;
+        self.checked_root()?;
         let staging = self.root.join("staging");
         for path in children(&staging)? {
             if path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("candidate-"))
-                && let Ok(owner) = open_read(&path.join("owner.lock"))
-                && owner.try_lock().is_ok()
             {
-                remove_tree(&path)?;
+                cleanup::abandoned(&path)?;
             }
         }
         if !self
@@ -728,12 +736,11 @@ impl Store {
             let Some(key) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if !reachable.contains(key)
-                && let Ok(pin) = open_read(&self.root.join("pins").join(key))
-                && pin.try_lock().is_ok()
-            {
-                remove_tree(&path)?;
-            }
+            cleanup::retired(
+                &path,
+                &self.root.join("pins").join(key),
+                reachable.contains(key),
+            )?;
         }
         drop(writers);
         Ok(())
@@ -831,14 +838,6 @@ fn children(directory: &Path) -> Result<Vec<PathBuf>> {
     reader
         .map(|entry| entry.map(|entry| entry.path()).map_err(|_| storage()))
         .collect()
-}
-
-fn remove_tree(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => sync_dir(path.parent().ok_or_else(storage)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(storage()),
-    }
 }
 
 fn uncertain() -> LifecycleError {

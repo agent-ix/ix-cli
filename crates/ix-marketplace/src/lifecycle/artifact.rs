@@ -259,6 +259,7 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    #[implements("FR-063-AC-7", "FR-063-AC-11")]
     fn owned(staging: &Path) -> Result<(TempDir, File)> {
         let directory = tempfile::Builder::new()
             .prefix("candidate-")
@@ -266,6 +267,11 @@ impl Stage {
             .map_err(storage_failure)?;
         let marker = NamedTempFile::new_in(directory.path()).map_err(storage_failure)?;
         marker.as_file().lock().map_err(storage_failure)?;
+        let stamp = super::store::stage_owner(directory.path())?;
+        marker
+            .as_file()
+            .write_all(&stamp)
+            .map_err(storage_failure)?;
         let owner = marker
             .persist(directory.path().join("owner.lock"))
             .map_err(|error| storage_failure(error.error))?;
