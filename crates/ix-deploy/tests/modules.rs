@@ -289,7 +289,7 @@ fn a_selected_server_is_planned_alone_without_profile_defaults() -> Test {
 }
 
 #[test]
-#[trace("FR-181-AC-5", "FR-064-AC-1")]
+#[trace("FR-181-AC-5", "FR-064-AC-1", "FR-054-AC-2")]
 fn a_plan_is_authorized_only_by_the_current_receipts_that_produced_it() -> Test {
     let modules = Modules::new()?;
     let directory = modules.root.path();

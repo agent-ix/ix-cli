@@ -20,7 +20,8 @@ const APP: &str = "name: app\ndependencies:\n  - name: child\n    version: 1.0.0
     "FR-106-AC-4",
     "FR-108-AC-1",
     "FR-108-AC-3",
-    "FR-114-AC-2"
+    "FR-114-AC-2",
+    "FR-054-AC-2"
 )]
 fn source_override_and_value_order_through_real_helm_argument_builder() -> Test {
     let root = TempDir::new()?;
@@ -240,7 +241,7 @@ fn inputs_that_leave_the_source_root_are_refused() -> Test {
 }
 
 #[test]
-#[trace("FR-108-AC-2", "FR-112-AC-1", "FR-114-AC-3")]
+#[trace("FR-108-AC-2", "FR-112-AC-1", "FR-114-AC-3", "FR-054-AC-2")]
 fn malformed_values_and_rendered_scope_refuse_without_exposing_payload() -> Test {
     let root = TempDir::new()?;
     project(root.path(), "one")?;
@@ -274,7 +275,7 @@ fn malformed_values_and_rendered_scope_refuse_without_exposing_payload() -> Test
 }
 
 #[test]
-#[trace("FR-105-AC-3")]
+#[trace("FR-105-AC-3", "FR-054-AC-1")]
 fn equal_release_names_in_distinct_namespaces_are_distinct_plan_targets() -> Test {
     let root = TempDir::new()?;
     project(root.path(), "demo")?;
@@ -315,7 +316,7 @@ fn linked(root: &Path, name: &str, needs: Option<&str>) -> io::Result<()> {
 }
 
 #[test]
-#[trace("FR-105-AC-2")]
+#[trace("FR-105-AC-2", "FR-054-AC-2")]
 fn releases_order_by_prerequisite_and_refuse_cycles_or_conflicting_inputs() -> Test {
     let root = TempDir::new()?;
     linked(root.path(), "last", Some("middle"))?;
@@ -363,7 +364,7 @@ fn releases_order_by_prerequisite_and_refuse_cycles_or_conflicting_inputs() -> T
 }
 
 #[test]
-#[trace("FR-106-AC-2")]
+#[trace("FR-106-AC-2", "FR-054-AC-2")]
 fn vendored_dependencies_need_no_resolution_and_offline_needs_refuse() -> Test {
     let root = TempDir::new()?;
     project(root.path(), "demo")?;

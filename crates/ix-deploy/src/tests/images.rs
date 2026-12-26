@@ -308,7 +308,7 @@ fn a_replaced_package_or_unprovable_child_is_refused() -> Test {
 }
 
 #[test]
-#[trace("FR-113-AC-3")]
+#[trace("FR-113-AC-3", "FR-054-AC-3")]
 fn one_registry_secret_serves_each_image_namespace_and_none_serves_source() -> Test {
     let root = TempDir::new()?;
     let pulls = |name: &str| {
@@ -543,8 +543,20 @@ impl ActivatedServerProvider for Activation {
     }
 }
 
+/// The planned rows and chart bytes without the locator of their source.
+fn unsourced(plan: &Plan) -> Result<(Vec<u8>, serde_json::Value), Box<dyn std::error::Error>> {
+    let mut rows = plan.preview(None)?;
+    for row in &mut rows {
+        row.provenance.clear();
+    }
+    Ok((
+        fs::read(first(plan)?.chart())?,
+        serde_json::to_value(&rows)?,
+    ))
+}
+
 #[test]
-#[trace("FR-105-AC-1", "FR-181-AC-5")]
+#[trace("FR-105-AC-1", "FR-181-AC-5", "FR-054-AC-1")]
 fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Test {
     let root = TempDir::new()?;
     let bytes = archive(&[("server/Chart.yaml", b"name: server\n")])?;
@@ -606,6 +618,11 @@ fn a_marketplace_server_keeps_its_lease_and_uses_only_its_admitted_chart() -> Te
         .authority::<ix_discovery::PinnedServer<Lease>>()
         .ok_or_else(|| io::Error::other("the exact handoff was dropped"))?;
     assert!(!handoff.lease().0.get());
+    let chart = Package::new(root.path(), "server", DeployableRole::Service, &bytes)?;
+    let oci = defaults(&settings, |options| {
+        plan_image("fixture".to_owned(), vec![chart.image()], options)
+    })?;
+    assert_eq!(unsourced(&plan)?, unsourced(&oci)?);
     // A handoff without receipt bindings cannot start an operation.
     assert!(matches!(
         plan.authorize(&NoReceipts),

@@ -80,6 +80,7 @@ impl Streams {
             stdout: &mut streams.stdout,
             renderer: terminal.stdout,
             terminal: &mut session,
+            command_failed: false,
         });
         (
             result,
@@ -553,7 +554,7 @@ fn a_live_deployment_shows_its_phases_and_prints_only_rendered_addresses() -> Te
 }
 
 #[test]
-#[trace("FR-162-AC-3", "FR-111-AC-1", "FR-111-AC-2")]
+#[trace("FR-162-AC-3", "FR-111-AC-1", "FR-111-AC-2", "FR-054-AC-3")]
 fn a_partial_deployment_fails_names_every_release_and_continues_on_retry() -> Test {
     let fixture = Fixture::new()?;
     fixture.checkout("first", &[CONFIG])?;
@@ -685,7 +686,7 @@ fn a_halt_selects_each_release_once_in_dependent_order() -> Test {
 }
 
 #[test]
-#[trace("FR-161-AC-1", "FR-161-AC-3", "FR-161-AC-5")]
+#[trace("FR-161-AC-1", "FR-161-AC-3", "FR-161-AC-5", "FR-054-AC-4")]
 fn a_halt_removes_the_selected_releases_and_reports_absent_ones() -> Test {
     let mut fixture = Fixture::new()?;
     fixture.checkout("first", &[CONFIG])?;
@@ -866,7 +867,7 @@ fn a_list_groups_filters_and_warns_when_nothing_matches() -> Test {
 }
 
 #[test]
-#[trace("FR-162-AC-5")]
+#[trace("FR-162-AC-5", "FR-054-AC-4")]
 fn a_refresh_shows_changed_versions_and_keeps_the_former_catalog_on_failure() -> Test {
     let mut fixture = Fixture::new()?;
     let catalog = fixture.catalog()?;
@@ -1130,7 +1131,8 @@ fn this_distribution_refuses_an_exposure_before_cluster_access() -> Test {
     "FR-162-AC-7",
     "FR-107-AC-3",
     "FR-113-AC-3",
-    "FR-161-AC-1"
+    "FR-161-AC-1",
+    "FR-054-AC-3"
 )]
 fn an_image_umbrella_shows_its_children_and_pulls_with_the_stored_token() -> Test {
     const TOKEN: &str = "synthetic-registry-token";

@@ -56,3 +56,10 @@ pub use source::{
     HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, RootName, SourceLocation,
 };
 pub use storage::{CatalogCache, StagedIndex, write_index};
+
+/// Versions of the persisted records that another `ix` version must be able to read.
+pub const STATE_FORMATS: [(&str, u8); 3] = [
+    ("catalog-sources", registry::REGISTRY_VERSION),
+    ("module-authority", lifecycle::AUTHORITY_FORMAT),
+    ("module-generations", lifecycle::GENERATION_FORMAT),
+];

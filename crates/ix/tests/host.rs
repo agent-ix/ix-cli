@@ -135,7 +135,8 @@ fn registers_all_baseline_builtin_routes_and_flags() {
     "FR-047-AC-2",
     "FR-049-AC-7",
     "FR-162-AC-6",
-    "FR-161-AC-6"
+    "FR-161-AC-6",
+    "FR-054-AC-4"
 )]
 #[test]
 fn aliases_use_the_same_native_route_and_validation() -> Result<(), Box<dyn std::error::Error>> {
@@ -196,7 +197,7 @@ fn named_image_selection_is_required_before_either_alias_resolves_a_provider() {
     }
 }
 
-#[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14")]
+#[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14", "FR-214-AC-1")]
 #[test]
 fn separates_unknown_invalid_and_inactive_commands_without_echoing_input() {
     let output = ix(&["--diagnostics-format=json", "unsupported-route"]);
@@ -242,7 +243,7 @@ fn separates_unknown_invalid_and_inactive_commands_without_echoing_input() {
     }
 }
 
-#[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14")]
+#[trace("FR-047-AC-2", "FR-047-AC-5", "FR-047-AC-14", "FR-214-AC-1")]
 #[test]
 fn renders_offline_help_completion_and_version() {
     let missing_root = std::env::temp_dir().join(format!("ix-host-help-{}", std::process::id()));
@@ -307,6 +308,15 @@ fn renders_offline_help_completion_and_version() {
     assert_eq!(field(&json, "version"), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(field(&json, "revision"), Some(env!("IX_SOURCE_REVISION")));
     assert_eq!(field(&json, "source_state"), Some(env!("IX_SOURCE_STATE")));
+    assert_eq!(
+        json.get("state_formats"),
+        Some(&serde_json::json!({
+            "catalog-sources": 1,
+            "module-authority": 1,
+            "module-generations": 1,
+            "tunnel-exposures": 1,
+        }))
+    );
 }
 
 #[trace("FR-047-AC-13")]

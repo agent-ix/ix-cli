@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Candidates made from scripts that answer as `ix`. npm runs offline with its own
+//! prefix and cache.
+
+#![cfg(unix)]
+
+use std::error::Error;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use ix_dist::{Code, Record, archive, assemble, install, rollback};
+use ix_trace_rs::trace;
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// Another test that starts a process could inherit a write handle of a new binary,
+/// which then cannot be executed.
+static PROCESSES: Mutex<()> = Mutex::new(());
+
+const MODULE: &str = r#"id = "agent-ix/flow"
+[[commands]]
+root = "flow"
+[[commands.routes]]
+path = []
+[[commands.routes]]
+path = ["run"]
+"#;
+
+struct Fixture {
+    root: TempDir,
+    _processes: MutexGuard<'static, ()>,
+}
+
+impl Fixture {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let fixture = Self {
+            _processes: PROCESSES.lock().unwrap_or_else(PoisonError::into_inner),
+            root: tempfile::tempdir()?,
+        };
+        fs::create_dir_all(fixture.path("repo/crates/ix-flow/module"))?;
+        fs::write(
+            fixture.path("repo/crates/ix-flow/module/ix-module.toml"),
+            MODULE,
+        )?;
+        fs::write(fixture.path("repo/LICENSE"), "license text")?;
+        fs::write(
+            fixture.path("repo/Cargo.toml"),
+            "[workspace.package]\nlicense = \"AGPL-3.0-or-later\"\n",
+        )?;
+        fs::write(
+            fixture.path("repo/Cargo.lock"),
+            "source = \"git+https://example.test/kit#aa\"\nsource = \"registry+x\"\n",
+        )?;
+        fixture.git(&["init", "-q"])?;
+        fixture.commit("previous")?;
+        fixture.git(&["tag", "rust-v1"])?;
+        fs::write(fixture.path("state"), "1")?;
+        Ok(fixture)
+    }
+
+    fn path(&self, location: &str) -> PathBuf {
+        self.root.path().join(location)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(self.path("repo"))
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    fn commit(&self, message: &str) -> TestResult {
+        self.git(&["add", "-A"])?;
+        self.git(&["commit", "-q", "--allow-empty", "-m", message])?;
+        Ok(())
+    }
+
+    /// A binary of the current commit that reads state up to version `reads`.
+    fn binary(
+        &self,
+        source_state: &str,
+        formats: &str,
+        reads: u8,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        let revision = self.git(&["rev-parse", "HEAD"])?;
+        let state = self.path("state");
+        let body = format!(
+            r#"#!/bin/sh
+# GLIBC_2.17 GLIBC_2.9
+case "$*" in
+"version --json") echo '{{"version":"1.0.0","revision":"{revision}","source_state":"{source_state}"{formats},"later":1}}' ;;
+"--help") printf 'TOPICS\n  config  Settings\n\nCOMMANDS\n  up      Deploy\n          selected\n  help    Help\n' ;;
+"config --help") printf 'COMMANDS\n  config get   Read\n  config help  Help\n' ;;
+"modules") [ "$(cat '{}')" -le {reads} ] ;;
+"echo "*) shift; echo "$*"; exit 7 ;;
+"terminate") kill -TERM $$ ;;
+esac
+"#,
+            state.display()
+        );
+        let path = self.path("ix");
+        fs::write(&path, body)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(path)
+    }
+
+    /// Archives the current commit into a new directory.
+    fn archived(
+        &self,
+        name: &str,
+        formats: &str,
+        reads: u8,
+    ) -> Result<(PathBuf, Record), Box<dyn Error>> {
+        let directory = self.path(name);
+        fs::create_dir(&directory)?;
+        let record = archive(
+            &self.path("repo"),
+            &self.binary("clean", formats, reads)?,
+            &directory,
+        )?;
+        Ok((directory, record))
+    }
+}
+
+const FORMATS: &str = r#","state_formats":{"modules":1}"#;
+
+fn sha256(path: &Path) -> std::io::Result<String> {
+    Ok(hex::encode(Sha256::digest(fs::read(path)?)))
+}
+
+fn code<T>(result: Result<T, ix_dist::Error>) -> Option<Code> {
+    result.err().map(|error| error.code())
+}
+
+fn files(directory: &Path) -> std::io::Result<usize> {
+    Ok(fs::read_dir(directory)?.count())
+}
+
+#[test]
+#[trace("FR-214-AC-1")]
+fn a_clean_binary_is_archived_with_its_source_and_others_are_refused() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (first, record) = fixture.archived("first", FORMATS, 1)?;
+    let (second, again) = fixture.archived("second", FORMATS, 1)?;
+    assert_eq!(record, again);
+    assert_eq!(
+        fs::read(first.join(&record.archive.file))?,
+        fs::read(second.join(&record.archive.file))?
+    );
+    assert_eq!(record.version, "1.0.0");
+    assert_eq!(record.revision, fixture.git(&["rev-parse", "HEAD"])?);
+    assert_eq!(record.license, "AGPL-3.0-or-later");
+    assert_eq!(record.inputs.git_sources, ["https://example.test/kit#aa"]);
+    assert_eq!(
+        record.inputs.cargo_lock_sha256,
+        sha256(&fixture.path("repo/Cargo.lock"))?
+    );
+    assert_eq!(record.binary_sha256, sha256(&fixture.path("ix"))?);
+    assert_eq!(
+        record.archive.sha256,
+        sha256(&first.join(&record.archive.file))?
+    );
+    let glibc = cfg!(target_os = "linux").then_some("2.17");
+    assert_eq!(record.glibc.as_deref(), glibc);
+    assert_eq!(record.state_formats.get("modules"), Some(&1));
+    assert_eq!(record.inventory.standard, ["config get", "up"]);
+    let [flow] = record.inventory.optional.as_slice() else {
+        return Err("one optional module".into());
+    };
+    assert_eq!(
+        (&*flow.module, &*flow.routes),
+        (
+            "agent-ix/flow",
+            &["flow".to_owned(), "flow run".to_owned()][..]
+        )
+    );
+
+    let output = fixture.path("refused");
+    fs::create_dir(&output)?;
+    let repository = fixture.path("repo");
+    let dirty = fixture.binary("dirty", FORMATS, 1)?;
+    assert_eq!(
+        code(archive(&repository, &dirty, &output)),
+        Some(Code::Identity)
+    );
+    fs::write(&dirty, "#!/bin/sh\necho ix 1.0.0\n")?;
+    assert_eq!(
+        code(archive(&repository, &dirty, &output)),
+        Some(Code::Identity)
+    );
+    let unknown = fixture.binary("clean", FORMATS, 1)?;
+    let body = fs::read_to_string(&unknown)?.replace(&record.revision, &"a".repeat(40));
+    fs::write(&unknown, body)?;
+    assert_eq!(
+        code(archive(&repository, &unknown, &output)),
+        Some(Code::Inputs)
+    );
+    assert_eq!(files(&output)?, 0);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-2")]
+fn records_that_disagree_or_changed_archives_make_no_packages() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    let repository = fixture.path("repo");
+    let other_target = if record.target == "aarch64-apple-darwin" {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-apple-darwin"
+    };
+    let other = directory.join(format!("ix-1.0.0-{other_target}.json"));
+    let edits: [fn(&mut Record); 2] = [
+        |record| record.revision = "b".repeat(40),
+        |record| record.inputs.cargo_lock_sha256 = "b".repeat(64),
+    ];
+    for edit in edits {
+        let mut changed = record.clone();
+        other_target.clone_into(&mut changed.target);
+        edit(&mut changed);
+        fs::write(&other, serde_json::to_vec(&changed)?)?;
+        assert_eq!(
+            code(assemble(&repository, &directory, "rust-v1")),
+            Some(Code::Mismatch)
+        );
+    }
+    fs::remove_file(&other)?;
+    assert_eq!(
+        code(assemble(&repository, &directory, "absent")),
+        Some(Code::Inputs)
+    );
+
+    let file = directory.join(&record.archive.file);
+    let mut bytes = fs::read(&file)?;
+    bytes.push(0);
+    fs::write(&file, bytes)?;
+    assert_eq!(
+        code(assemble(&repository, &directory, "rust-v1")),
+        Some(Code::Mismatch)
+    );
+    assert_eq!(
+        code(install(&directory, &fixture.path("root"))),
+        Some(Code::Mismatch)
+    );
+    assert_eq!(files(&directory)?, 2);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-4", "FR-214-AC-5", "FR-057-AC-2")]
+fn a_switch_needs_a_target_that_reads_the_current_state() -> TestResult {
+    let fixture = Fixture::new()?;
+    let root = fixture.path("root");
+    let elsewhere = fixture.path("bin");
+    fs::create_dir(&elsewhere)?;
+    fs::write(elsewhere.join("ix"), "npm reference")?;
+    let (previous, old) = fixture.archived("previous", "", 1)?;
+    install(&previous, &root)?;
+    fixture.commit("candidate")?;
+    let (candidate, new) = fixture.archived("candidate", FORMATS, 2)?;
+    install(&candidate, &root)?;
+    let active = root.join("bin/ix");
+    assert_eq!(sha256(&active)?, new.binary_sha256);
+
+    rollback(&root, &old.revision)?;
+    assert_eq!(sha256(&active)?, old.binary_sha256);
+    rollback(&root, &new.revision)?;
+
+    // The candidate now writes state that only it can read.
+    fs::write(fixture.path("state"), "2")?;
+    for refused in [
+        rollback(&root, &old.revision),
+        install(&previous, &root).map(|_| ()),
+    ] {
+        assert_eq!(code(refused), Some(Code::Incompatible));
+    }
+    fs::write(fixture.path("state"), "1")?;
+    fixture.commit("older format")?;
+    let (older, record) = fixture.archived("older", r#","state_formats":{"modules":0}"#, 9)?;
+    assert_eq!(code(install(&older, &root)), Some(Code::Incompatible));
+
+    assert_eq!(sha256(&active)?, new.binary_sha256);
+    for kept in [&old, &new, &record] {
+        let binary = root.join("revisions").join(&kept.revision).join("ix");
+        assert_eq!(sha256(&binary)?, kept.binary_sha256);
+    }
+    assert_eq!(fs::read_to_string(fixture.path("state"))?, "1");
+    assert_eq!(fs::read(elsewhere.join("ix"))?, b"npm reference");
+    assert_eq!(code(rollback(&root, "absent")), Some(Code::Storage));
+    Ok(())
+}
+
+fn npm_command(fixture: &Fixture, args: &[&str]) -> Command {
+    let mut command = Command::new("npm");
+    command
+        .args(args)
+        .args(["--offline", "--no-audit", "--no-fund"])
+        .env("HOME", fixture.path("home"))
+        .env("npm_config_prefix", fixture.path("prefix"))
+        .env("npm_config_cache", fixture.path("cache"))
+        .env("npm_config_registry", "http://127.0.0.1:9/")
+        .current_dir(fixture.root.path());
+    command
+}
+
+fn npm(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
+    npm_command(fixture, args).output()
+}
+
+#[test]
+#[trace("FR-214-AC-7")]
+fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    let repository = fixture.path("repo");
+    // The other operating system and the other processor.
+    let mut opposite = record.clone();
+    match &*record.target {
+        "x86_64-unknown-linux-gnu" => "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu" => "x86_64-apple-darwin",
+        "aarch64-apple-darwin" => "x86_64-unknown-linux-gnu",
+        _ => "aarch64-unknown-linux-gnu",
+    }
+    .clone_into(&mut opposite.target);
+    let other = directory.join(format!("ix-1.0.0-{}.json", opposite.target));
+    fs::write(&other, serde_json::to_vec(&opposite)?)?;
+    assert_eq!(
+        code(assemble(&repository, &directory, "rust-v1")),
+        Some(Code::Platform)
+    );
+    assert_eq!(files(&directory)?, 3);
+    fs::remove_file(&other)?;
+    let candidate = assemble(&repository, &directory, "rust-v1")?;
+
+    let earlier = fixture.path("earlier");
+    fs::create_dir_all(&earlier)?;
+    fs::create_dir(fixture.path("home"))?;
+    fs::write(
+        earlier.join("package.json"),
+        r#"{"name":"@agent-ix/ix","version":"0.10.3","bin":{"ix":"ix.js"}}"#,
+    )?;
+    fs::write(
+        earlier.join("ix.js"),
+        "#!/usr/bin/env node\nconsole.log('earlier');\n",
+    )?;
+    let packed = npm(&fixture, &["pack", "./earlier"])?;
+    assert!(packed.status.success(), "{packed:?}");
+    let installed = npm(&fixture, &["install", "-g", "./agent-ix-ix-0.10.3.tgz"])?;
+    assert!(installed.status.success(), "{installed:?}");
+
+    let processor = if record.target.starts_with("x86_64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let preload = fixture.path("processor.js");
+    fs::write(
+        &preload,
+        format!("Object.defineProperty(process, 'arch', {{ value: '{processor}' }});"),
+    )?;
+    let launcher = candidate.npm.last().ok_or("no launcher")?;
+    let launcher = directory.join(&launcher.file).display().to_string();
+    let refused = npm_command(&fixture, &["install", "-g", &launcher])
+        .env("NODE_OPTIONS", format!("--require={}", preload.display()))
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("EBADPLATFORM"),
+        "{refused:?}"
+    );
+    let kept = Command::new(fixture.path("prefix/bin/ix")).output()?;
+    assert_eq!(kept.stdout, b"earlier\n");
+    Ok(())
+}
+
+#[test]
+#[trace(
+    "FR-214-AC-3",
+    "FR-214-AC-6",
+    "FR-205-AC-2",
+    "FR-205-AC-6",
+    "FR-057-AC-2",
+    "FR-057-AC-4"
+)]
+fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    let candidate = assemble(&fixture.path("repo"), &directory, "rust-v1")?;
+    assert_eq!(
+        candidate.previous.revision,
+        fixture.git(&["rev-parse", "rust-v1"])?
+    );
+    assert!(candidate.source_availability.starts_with("pending"));
+    assert_eq!(candidate.platforms, std::slice::from_ref(&record));
+    let staged = install(&directory, &fixture.path("root"))?;
+    assert_eq!(staged, record);
+
+    let packages: Vec<_> = candidate
+        .npm
+        .iter()
+        .map(|package| {
+            let path = directory.join(&package.file);
+            assert_eq!(sha256(&path).ok().as_ref(), Some(&package.sha256));
+            path.display().to_string()
+        })
+        .collect();
+    let [platform, launcher] = packages.as_slice() else {
+        return Err("a platform package and the launcher".into());
+    };
+    fs::create_dir(fixture.path("home"))?;
+    // npm asks for a login before it looks at the package.
+    fs::write(
+        fixture.path("home/.npmrc"),
+        "//127.0.0.1:9/:_authToken=synthetic\n",
+    )?;
+    for package in &packages {
+        let refused = npm(&fixture, &["publish", package])?;
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("EPRIVATE"),
+            "{refused:?}"
+        );
+    }
+    let installed = npm(&fixture, &["install", "-g", platform, launcher])?;
+    assert!(installed.status.success(), "{installed:?}");
+
+    let modules = fixture.path("prefix/lib/node_modules/@agent-ix");
+    let (os, cpu) = match &*record.target {
+        "x86_64-unknown-linux-gnu" => ("linux", "x64"),
+        "aarch64-unknown-linux-gnu" => ("linux", "arm64"),
+        "aarch64-apple-darwin" => ("darwin", "arm64"),
+        _ => ("darwin", "x64"),
+    };
+    let package = modules.join(format!("ix-{os}-{cpu}"));
+    assert_eq!(sha256(&package.join("bin/ix"))?, record.binary_sha256);
+    assert_eq!(sha256(&fixture.path("root/bin/ix"))?, record.binary_sha256);
+
+    let ix = fixture.path("prefix/bin/ix");
+    let echoed = Command::new(&ix).args(["echo", "a b", "--c"]).output()?;
+    assert_eq!(echoed.status.code(), Some(7));
+    assert_eq!(echoed.stdout, b"a b --c\n");
+    let terminated = Command::new(&ix).arg("terminate").status()?;
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&terminated),
+        Some(15)
+    );
+
+    let refused = |command: &mut Command, reason: &str| -> TestResult {
+        let output = command.args(["echo", "started"]).output()?;
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{text}");
+        assert_eq!(output.stdout, b"");
+        for expected in [reason, "npm install -g @agent-ix/ix@0.10.3"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        Ok(())
+    };
+    let preload = fixture.path("platform.js");
+    fs::write(
+        &preload,
+        "Object.defineProperty(process, 'platform', { value: 'sunos' });",
+    )?;
+    refused(
+        Command::new("node").arg("--require").arg(&preload).arg(&ix),
+        "cannot start on sunos-",
+    )?;
+    if os == "linux" {
+        let manifest = package.join("package.json");
+        let text = fs::read_to_string(&manifest)?;
+        fs::write(&manifest, text.replace("2.17", "2.999"))?;
+        refused(&mut Command::new(&ix), "needs glibc 2.999")?;
+    }
+    fs::remove_dir_all(&package)?;
+    refused(&mut Command::new(&ix), "is not installed")
+}

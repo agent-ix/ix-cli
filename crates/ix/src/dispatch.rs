@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -35,6 +36,8 @@ pub(crate) struct InvocationOutput<'a, 'writer, W: Write, E: Write> {
     pub(crate) stdout: &'a mut W,
     pub(crate) renderer: Renderer,
     pub(crate) terminal: &'a mut TerminalSession<'writer, E>,
+    /// The exit status is the failure of a command that the operator gave, not of `ix`.
+    pub(crate) command_failed: bool,
 }
 
 pub(crate) trait Providers {
@@ -140,7 +143,7 @@ impl Providers for BaseDistribution<'_> {
             }
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
-            ["local", "ephemeral", "run"] => crate::ephemeral::run(args),
+            ["local", "ephemeral", "run"] => crate::ephemeral::run(args, output),
             ["local", "ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
             ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),
@@ -247,6 +250,7 @@ impl Selection<'_> {
             | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
             ["local", "init" | "up" | "halt" | "list" | "refresh"] => Observed::LocalDeployment,
             ["local", "status"] | ["local", "cluster", _] => Observed::LocalCluster,
+            ["local", "ephemeral", _] => Observed::LocalEphemeral,
             ["local", "admin-reset"] | ["local", "auth", ..] => Observed::LocalIdentity,
             route => marketplace::Route::from_path(route)?.telemetry_operation(invocation.args),
         })
@@ -473,6 +477,9 @@ pub(crate) struct VersionReport {
     pub(crate) version: Cow<'static, str>,
     pub(crate) revision: Cow<'static, str>,
     pub(crate) source_state: Cow<'static, str>,
+    /// Persisted record formats. A binary that predates this member has none.
+    #[serde(default)]
+    pub(crate) state_formats: BTreeMap<Cow<'static, str>, u8>,
 }
 
 fn version(format: VersionFormat, stdout: &mut impl Write) -> Result<ExitCode, HostError> {
@@ -481,6 +488,11 @@ fn version(format: VersionFormat, stdout: &mut impl Write) -> Result<ExitCode, H
             version: Cow::Borrowed(env!("CARGO_PKG_VERSION")),
             revision: Cow::Borrowed(env!("IX_SOURCE_REVISION")),
             source_state: Cow::Borrowed(env!("IX_SOURCE_STATE")),
+            state_formats: ix_marketplace::STATE_FORMATS
+                .into_iter()
+                .chain([("tunnel-exposures", ix_tunnel::STATE_VERSION)])
+                .map(|(name, format)| (Cow::Borrowed(name), format))
+                .collect(),
         };
         let output = ix_cli_kit::json::encode_canonical(&version, false)
             .map_err(HostError::OutputEncoding)?;
@@ -577,6 +589,11 @@ mod tests {
             ("local refresh", Some(Observed::LocalDeployment)),
             ("local status", Some(Observed::LocalCluster)),
             ("local cluster stop", Some(Observed::LocalCluster)),
+            (
+                "local ephemeral run --profile a/b:c -- true",
+                Some(Observed::LocalEphemeral),
+            ),
+            ("local ephemeral cleanup", Some(Observed::LocalEphemeral)),
             ("local admin-reset", Some(Observed::LocalIdentity)),
             ("local auth tenant list a@b", Some(Observed::LocalIdentity)),
             ("tunnel status", Some(Observed::Tunnel)),
@@ -585,6 +602,30 @@ mod tests {
         ] {
             assert_eq!(selected(line), expected, "{line}");
         }
+    }
+
+    #[trace("FR-088-AC-5")]
+    #[test]
+    #[allow(clippy::panic)]
+    fn only_version_and_completion_have_no_identifier() {
+        // Required arguments are left out, because only the route selects the identifier.
+        let command = crate::routes::command().ignore_errors(true);
+        let registry =
+            ix_marketplace::execution::ModuleRegistry::new(crate::routes::reserved_roots());
+        let mut routes = std::collections::BTreeSet::new();
+        crate::routes::tests::leaf_routes(&command, "", &mut routes);
+        let unobserved = routes
+            .into_iter()
+            .filter(|route| {
+                let matches = command
+                    .clone()
+                    .try_get_matches_from(std::iter::once("ix").chain(route.split(' ')))
+                    .unwrap_or_else(|error| panic!("{route}: {error}"));
+                !super::select(&command, &matches, || &registry)
+                    .is_ok_and(|selection| selection.telemetry_operation().is_some())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(unobserved, ["completion", "version"]);
     }
 
     #[trace("FR-142-AC-2")]

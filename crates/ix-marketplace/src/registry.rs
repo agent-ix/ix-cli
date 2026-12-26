@@ -19,7 +19,7 @@ use crate::{
 };
 
 const REGISTRY_FILENAME: &str = "sources.json";
-const REGISTRY_VERSION: u8 = 1;
+pub(crate) const REGISTRY_VERSION: u8 = 1;
 const MAX_REGISTRY_BYTES: usize = 1024 * 1024;
 
 /// Versioned source registry below the operator's selected user configuration root.

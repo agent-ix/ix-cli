@@ -31,7 +31,7 @@ use crate::{
     InstallScope, ModuleId, PublisherId,
 };
 
-const FORMAT: u8 = 1;
+pub(crate) const FORMAT: u8 = 1;
 const MAX_AUDIENCE_BYTES: usize = 2_048;
 
 /// Operator-issued grant serial.

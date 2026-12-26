@@ -32,3 +32,4 @@ description: "Requirements for the Rust IX host."
 * [FR-206 Retire TypeScript packages](./FR-206-retire-typescript-packages.md) - Retirement of the npm packages.
 * [FR-207 Emit typed lifecycle events](./FR-207-emit-lifecycle-events.md)
 * [FR-213 Recover an interrupted self-update](./FR-213-recover-interrupted-update.md)
+* [FR-214 Stage and roll back a native candidate](./FR-214-stage-native-candidate.md)

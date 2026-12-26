@@ -106,11 +106,26 @@ fn issue_over(
     host: &Host,
     api: &Fake,
 ) -> Result<(Option<Code>, Vec<u8>), Box<dyn std::error::Error>> {
+    let (code, file) = issue(host, api, Some(b"previous"))?;
+    Ok((code, file.ok_or("the file is gone")?))
+}
+
+/// The failure of an issuance and what its destination holds.
+type Issued = (Option<Code>, Option<Vec<u8>>);
+
+/// Issue with force, and report the result and what the destination holds.
+fn issue(
+    host: &Host,
+    api: &Fake,
+    previous: Option<&[u8]>,
+) -> Result<Issued, Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let context = host.context(directory.path())?;
     let client = Client::with_principals(host, &context, api);
     let output = directory.path().join("issued");
-    std::fs::write(&output, b"previous")?;
+    if let Some(previous) = previous {
+        std::fs::write(&output, previous)?;
+    }
     let result = Issue {
         path: output.clone(),
         context_name: "ix-local".into(),
@@ -119,8 +134,54 @@ fn issue_over(
     .issue(&client);
     Ok((
         result.err().map(|error| error.code),
-        std::fs::read(&output)?,
+        output
+            .exists()
+            .then(|| std::fs::read(&output))
+            .transpose()?,
     ))
+}
+
+#[test]
+#[trace("FR-102-AC-4")]
+fn an_unverified_candidate_leaves_the_destination_as_it_was()
+-> Result<(), Box<dyn std::error::Error>> {
+    let review = |kind: &str, version: &str| {
+        let status = json!({"userInfo":{"username":OPERATOR}});
+        json!({"apiVersion":version,"kind":kind,"status":status}).to_string()
+    };
+    let version = "authentication.k8s.io/v1";
+    for reply in [
+        // A foreign principal, an invalid token, a denied review and no answer.
+        Some(subject_reply("system:serviceaccount:other:ix-cli-admin")),
+        Some((401, "{}".to_owned())),
+        Some((403, "{}".to_owned())),
+        None,
+        Some((201, "not json".to_owned())),
+        Some((201, "{}".to_owned())),
+        Some((201, review("TokenReview", version))),
+        Some((201, review("SelfSubjectReview", "authentication.k8s.io/v2"))),
+    ] {
+        for previous in [None, Some(&b"previous"[..])] {
+            let candidate = reply.clone();
+            let api = Fake::new(move |call| {
+                if call.bearer.is_some() {
+                    candidate.clone()
+                } else {
+                    Some(subject_reply("kubernetes-admin"))
+                }
+            });
+            let (code, file) = issue(&Host::new(), &api, previous)?;
+            assert_eq!(code, Some(Code::Denied), "{reply:?}");
+            assert_eq!(file.as_deref(), previous, "{reply:?}");
+            let candidates = api
+                .calls()
+                .into_iter()
+                .filter(|call| call.bearer.as_deref() == Some("synthetic-candidate"))
+                .count();
+            assert_eq!(candidates, 1, "{reply:?}");
+        }
+    }
+    Ok(())
 }
 
 #[test]

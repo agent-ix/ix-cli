@@ -15,7 +15,7 @@ clap = { version = "4.6.10", default-features = false, features = ["std"] }
 ix-cli-kit.workspace = true
 ix-config = { path = "../ix-config" }
 ix-programs = { path = "../ix-programs" }
-ix-secrets = { path = "../ix-secrets" }
+ix-secrets = { path = "../ix-secrets", features = ["macos-age"] }
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 ix-ui = { path = "../ix-ui" }
 jiff = { version = "0.2", default-features = false, features = ["std"] }

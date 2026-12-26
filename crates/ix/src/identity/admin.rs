@@ -855,7 +855,13 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-097-AC-1", "FR-097-AC-2", "FR-097-AC-3", "FR-104-AC-1")]
+    #[trace(
+        "FR-097-AC-1",
+        "FR-097-AC-2",
+        "FR-097-AC-3",
+        "FR-104-AC-1",
+        "FR-055-AC-2"
+    )]
     fn recovery_binds_selector_and_refuses_seed_for_named_missing_admin()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -1032,6 +1038,7 @@ mod tests {
             stdout: &mut stdout,
             renderer: terminal.stdout,
             terminal: &mut session,
+            command_failed: false,
         };
         super::super::render_bootstrap(Some(report), &[], &mut output)?;
         let stdout = String::from_utf8(stdout)?;

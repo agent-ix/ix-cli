@@ -636,6 +636,7 @@ fn interrupted_power_renders_all_rows_and_keeps_interrupt_exit()
         stdout: &mut stdout,
         renderer: terminal.stdout,
         terminal: &mut session,
+        command_failed: false,
     };
     let rows = [
         ListingRow::Item("control-plane", Some("running")),

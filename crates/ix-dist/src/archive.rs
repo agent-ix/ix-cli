@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Archive a built binary with a record of its source.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Command;
+
+use ix_trace_rs::implements;
+use serde::Deserialize;
+
+use crate::record::{BINARY, Platform};
+use crate::{
+    Artifact, Code, Error, Inputs, Inventory, OptionalModule, Record, Result, digest, pack,
+    publish, read,
+};
+
+/// The `version --json` report. A later binary may add members.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Identity {
+    pub(crate) version: String,
+    pub(crate) revision: String,
+    source_state: String,
+    #[serde(default)]
+    state_formats: BTreeMap<String, u8>,
+}
+
+/// Runs a binary without operator settings or modules.
+fn ask(binary: &Path, args: &[&str]) -> Result<String> {
+    let home = tempfile::tempdir().map_err(Error::storage(binary))?;
+    let output = Command::new(binary)
+        .args(args)
+        .env_clear()
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .map_err(Error::storage(binary))?;
+    if !output.status.success() {
+        let message = format!("{} {} failed", binary.display(), args.join(" "));
+        return Err(Error::new(Code::Identity, message));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| Error::new(Code::Identity, "the binary printed text that is not UTF-8"))
+}
+
+pub(crate) fn identity(binary: &Path) -> Result<Identity> {
+    serde_json::from_str(&ask(binary, &["version", "--json"])?)
+        .map_err(|error| Error::new(Code::Identity, format!("{}: {error}", binary.display())))
+}
+
+pub(crate) fn git(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(args)
+        .output()
+        .map_err(Error::storage(repository))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        Err(Error::new(Code::Inputs, reason.trim()))
+    }
+}
+
+/// Text of a file as committed.
+fn committed(repository: &Path, revision: &str, file: &str) -> Result<String> {
+    String::from_utf8(git(repository, &["show", &format!("{revision}:{file}")])?)
+        .map_err(|_| Error::new(Code::Inputs, format!("{file} is not UTF-8")))
+}
+
+fn parse(file: &str, text: &str) -> Result<toml::Table> {
+    toml::from_str(text).map_err(|error| Error::new(Code::Inputs, format!("{file}: {error}")))
+}
+
+/// Archives `binary` into `output` with a record of the commit it was built from.
+///
+/// # Errors
+/// Refuses a binary that does not name a clean commit of `repository`, and an archive
+/// that already exists.
+#[implements("FR-214-AC-1", "FR-057-AC-2")]
+pub fn archive(repository: &Path, binary: &Path, output: &Path) -> Result<Record> {
+    let platform = Platform::host()?;
+    let binary = binary.canonicalize().map_err(Error::storage(binary))?;
+    let identity = identity(&binary)?;
+    let revision = &identity.revision;
+    if identity.source_state != "clean" {
+        let message = format!(
+            "the binary was built from a {} source",
+            identity.source_state
+        );
+        return Err(Error::new(Code::Identity, message));
+    }
+    if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::new(Code::Identity, "the binary names no commit"));
+    }
+
+    let lock = committed(repository, revision, "Cargo.lock")?;
+    let license_text = committed(repository, revision, "LICENSE")?;
+    let manifest = parse(
+        "Cargo.toml",
+        &committed(repository, revision, "Cargo.toml")?,
+    )?;
+    let license = ["workspace", "package", "license"]
+        .iter()
+        .try_fold(&toml::Value::Table(manifest), |value, key| value.get(key))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| Error::new(Code::Inputs, "Cargo.toml names no license"))?
+        .to_owned();
+
+    let bytes = read(&binary)?;
+    let packed = pack(&[
+        (BINARY, &bytes, 0o755),
+        ("LICENSE", license_text.as_bytes(), 0o644),
+    ])
+    .map_err(Error::storage(output))?;
+    let record = Record {
+        archive: Artifact {
+            file: format!("ix-{}-{}.tar.gz", identity.version, platform.target),
+            sha256: digest(&packed),
+        },
+        target: platform.target.to_owned(),
+        license,
+        inputs: Inputs {
+            cargo_lock_sha256: digest(lock.as_bytes()),
+            git_sources: git_sources(&lock),
+        },
+        binary_sha256: digest(&bytes),
+        glibc: (platform.npm_os == "linux")
+            .then(|| glibc(&bytes))
+            .flatten(),
+        inventory: Inventory {
+            standard: standard(&binary)?,
+            optional: optional(repository, revision)?,
+        },
+        version: identity.version,
+        revision: identity.revision,
+        state_formats: identity.state_formats,
+    };
+    publish(&output.join(&record.archive.file), &packed)?;
+    let json = serde_json::to_vec_pretty(&record)
+        .map_err(|error| Error::new(Code::Storage, error.to_string()))?;
+    publish(&output.join(record.file()), &json)?;
+    Ok(record)
+}
+
+fn git_sources(lock: &str) -> Vec<String> {
+    let sources: BTreeSet<_> = lock
+        .lines()
+        .filter_map(|line| line.strip_prefix("source = \"git+")?.strip_suffix('"'))
+        .map(str::to_owned)
+        .collect();
+    sources.into_iter().collect()
+}
+
+/// The newest `GLIBC_2.<minor>` symbol version in the binary.
+fn glibc(bytes: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"GLIBC_2.";
+    let minor = bytes
+        .windows(PREFIX.len() + 3)
+        .filter_map(|window| window.strip_prefix(PREFIX))
+        .filter_map(|tail| {
+            let digits: Vec<u8> = tail
+                .iter()
+                .copied()
+                .take_while(u8::is_ascii_digit)
+                .collect();
+            std::str::from_utf8(&digits).ok()?.parse::<u16>().ok()
+        })
+        .max()?;
+    Some(format!("2.{minor}"))
+}
+
+/// Every route in the help of the binary.
+#[implements("FR-214-AC-1")]
+fn standard(binary: &Path) -> Result<Vec<String>> {
+    let mut routes = BTreeSet::new();
+    let mut topics = vec![String::new()];
+    while let Some(topic) = topics.pop() {
+        let mut args: Vec<_> = topic.split_whitespace().collect();
+        args.push("--help");
+        let help = ask(binary, &args)?;
+        let mut section = "";
+        for line in help.lines() {
+            // A description that continues on the next line has a deeper indent.
+            match line.strip_prefix("  ").filter(|row| !row.starts_with(' ')) {
+                None if !line.starts_with(' ') => section = line,
+                Some(row) => {
+                    let name = row.split("  ").next().unwrap_or(row).trim_end();
+                    match section {
+                        "TOPICS" => topics.push(name.to_owned()),
+                        "COMMANDS" if name != "help" && !name.ends_with(" help") => {
+                            routes.insert(name.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if routes.is_empty() {
+        return Err(Error::new(Code::Identity, "the binary lists no commands"));
+    }
+    Ok(routes.into_iter().collect())
+}
+
+/// Routes of the modules that this repository builds.
+fn optional(repository: &Path, revision: &str) -> Result<Vec<OptionalModule>> {
+    #[derive(Deserialize)]
+    struct Module {
+        id: String,
+        commands: Vec<Root>,
+    }
+    #[derive(Deserialize)]
+    struct Root {
+        root: String,
+        routes: Vec<Route>,
+    }
+    #[derive(Deserialize)]
+    struct Route {
+        path: Vec<String>,
+    }
+
+    let files = git(
+        repository,
+        &["ls-tree", "-r", "--name-only", revision, "crates"],
+    )?;
+    let mut modules = Vec::new();
+    for file in String::from_utf8_lossy(&files).lines() {
+        let parts: Vec<_> = file.split('/').collect();
+        if !matches!(parts.as_slice(), ["crates", _, "module", "ix-module.toml"]) {
+            continue;
+        }
+        let module: Module = toml::from_str(&committed(repository, revision, file)?)
+            .map_err(|error| Error::new(Code::Inputs, format!("{file}: {error}")))?;
+        let routes = module.commands.iter().flat_map(|command| {
+            command.routes.iter().map(|route| {
+                [&[command.root.clone()][..], &route.path]
+                    .concat()
+                    .join(" ")
+            })
+        });
+        modules.push(OptionalModule {
+            routes: routes.collect(),
+            module: module.id,
+        });
+    }
+    Ok(modules)
+}

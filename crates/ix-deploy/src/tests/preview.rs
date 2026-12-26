@@ -44,7 +44,13 @@ fn config(name: &str, value: &str) -> String {
 }
 
 #[test]
-#[trace("FR-109-AC-2", "FR-114-AC-1", "FR-114-AC-2", "FR-114-AC-4")]
+#[trace(
+    "FR-109-AC-2",
+    "FR-114-AC-1",
+    "FR-114-AC-2",
+    "FR-114-AC-4",
+    "FR-054-AC-2"
+)]
 fn native_diff_compares_the_mode_specific_render_with_the_exact_revision() -> Test {
     let root = TempDir::new()?;
     project(root.path(), "demo")?;
@@ -139,7 +145,7 @@ fn native_diff_compares_the_mode_specific_render_with_the_exact_revision() -> Te
 }
 
 #[test]
-#[trace("FR-114-AC-1", "FR-114-AC-2")]
+#[trace("FR-114-AC-1", "FR-114-AC-2", "FR-054-AC-2")]
 fn dry_run_validates_the_observed_mode_and_refuses_an_unknown_one() -> Test {
     let root = TempDir::new()?;
     project(root.path(), "demo")?;

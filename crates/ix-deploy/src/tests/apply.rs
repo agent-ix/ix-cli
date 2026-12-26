@@ -384,7 +384,7 @@ fn apply_recovers_a_lost_helm_reply_without_a_duplicate_upgrade() -> Test {
 }
 
 #[test]
-#[trace("FR-111-AC-1", "FR-113-AC-2")]
+#[trace("FR-111-AC-1", "FR-113-AC-2", "FR-054-AC-3")]
 fn a_failed_release_blocks_its_dependent_and_keeps_committed_siblings() -> Test {
     let root = TempDir::new()?;
     for name in ["committed", "producer", "consumer", "independent"] {
@@ -608,7 +608,7 @@ fn plan_with_tag(root: &Path, tag: &str) -> Result<Intent, Box<dyn std::error::E
 }
 
 #[test]
-#[trace("FR-106-AC-3", "FR-110-AC-4", "FR-110-AC-5")]
+#[trace("FR-106-AC-3", "FR-110-AC-4", "FR-110-AC-5", "FR-054-AC-3")]
 fn source_apply_orders_build_load_helm_and_restart_on_the_bound_target() -> Test {
     let root = TempDir::new()?;
     project(root.path(), "demo")?;
@@ -783,7 +783,7 @@ fn a_partial_restart_resumes_only_missing_work_and_keeps_generated_keys() -> Tes
 }
 
 #[test]
-#[trace("FR-107-AC-1", "FR-111-AC-2")]
+#[trace("FR-107-AC-1", "FR-111-AC-2", "FR-054-AC-3")]
 fn umbrella_children_report_under_one_committed_release() -> Test {
     let fixture = images::Umbrella::new()?;
     let plan = fixture.prepared()?;

@@ -617,7 +617,7 @@ fn services() -> Arg {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeSet;
 
     use clap::Command;
@@ -625,7 +625,7 @@ mod tests {
 
     use super::command;
 
-    fn leaf_routes(command: &Command, prefix: &str, paths: &mut BTreeSet<String>) {
+    pub(crate) fn leaf_routes(command: &Command, prefix: &str, paths: &mut BTreeSet<String>) {
         for child in command.get_subcommands() {
             let name = child.get_name();
             let path = if prefix.is_empty() {

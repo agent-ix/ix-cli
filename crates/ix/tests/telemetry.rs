@@ -489,6 +489,37 @@ fn actual_binary_observes_canonical_routes_and_never_exports_offline() -> io::Re
         assert!(!value.to_string().contains("sentinel"));
         fs::remove_file(fixture.record())?;
     }
+    // Without a Docker program or daemon, the run ends before it records a cluster.
+    for (route, succeeds) in [
+        (
+            &[
+                "local",
+                "ephemeral",
+                "run",
+                "--profile",
+                "sentinel/module:name",
+                "--",
+                "sentinel-command",
+            ][..],
+            false,
+        ),
+        (&["local", "ephemeral", "cleanup"], true),
+    ] {
+        let result = fixture
+            .command(route)
+            .env("IX_TELEMETRY", "true")
+            .env("PATH", &fixture.command_root)
+            .env("DOCKER_HOST", "unix:///sentinel/docker.sock")
+            .output()?;
+        assert_eq!(result.status.success(), succeeds, "{result:?}");
+        let value: Value = serde_json::from_slice(&fs::read(fixture.record())?)?;
+        assert_eq!(
+            value.get("operation").and_then(Value::as_str),
+            Some("local_ephemeral")
+        );
+        assert!(!value.to_string().contains("sentinel"));
+        fs::remove_file(fixture.record())?;
+    }
     for route in [
         &["search", "sentinel-query"][..],
         &["marketplace", "search", "sentinel-query"],
@@ -550,5 +581,86 @@ fn credential_values_and_arguments_stay_out_of_every_observation() -> io::Result
     );
     let value = event(&fixture.record(), "config", "invalid")?;
     assert!(!value.to_string().contains("sentinel"));
+    Ok(())
+}
+
+/// Copy the built `ix` and the programs of an empty cluster into `directory`.
+///
+/// `docker` replaces the copy with a program that ends each stage with the status in the
+/// file `stage`. The running `ix` is the built one, and it starts its stages by path.
+fn ephemeral_site(directory: &Path) -> io::Result<()> {
+    let site = directory.display();
+    for (name, body) in [
+        ("stage-program", format!("exit \"$(cat '{site}/stage')\"")),
+        (
+            "docker",
+            format!(
+                "[ \"$1\" = info ] || exit 1\ncp '{site}/stage-program' '{site}/next' && mv '{site}/next' '{site}/ix'\necho daemon"
+            ),
+        ),
+        ("kind", String::new()),
+        ("kubectl", "exit 1".to_owned()),
+    ] {
+        let source = directory.join("script");
+        fs::write(&source, format!("#!/bin/sh\n{body}\n"))?;
+        install(&source, &directory.join(name))?;
+    }
+    Ok(())
+}
+
+/// Another process writes the executable. A write handle in this one could leak into a
+/// concurrent child and make the new file busy.
+fn install(source: &Path, target: &Path) -> io::Result<()> {
+    let status = Command::new("/usr/bin/install")
+        .args(["-m", "700"])
+        .args([source, target])
+        .status()?;
+    assert!(status.success());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-088-AC-5")]
+fn an_ephemeral_run_records_its_own_result_and_not_that_of_its_command() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let site = fixture.command_root.join("site");
+    fs::create_dir(&site)?;
+    ephemeral_site(&site)?;
+    let ix = site.join("ix");
+    for (stage, command, status, outcome) in [
+        ("0", &["true"][..], 0, Some("ok")),
+        ("0", &["sh", "-c", "exit 1"], 1, None),
+        ("0", &["sh", "-c", "exit 2"], 2, None),
+        ("0", &["sh", "-c", "exit 4"], 4, None),
+        ("0", &["sh", "-c", "exit 7"], 7, None),
+        ("0", &["sh", "-c", "kill -KILL $$"], 1, None),
+        ("0", &["sentinel-absent-program"], 1, Some("partial")),
+        ("3", &["true"], 3, Some("invalid")),
+    ] {
+        fs::write(site.join("stage"), stage)?;
+        install(Path::new(env!("CARGO_BIN_EXE_ix")), &ix)?;
+        let result = Command::new(&ix)
+            .args(["local", "ephemeral", "run", "--profile", "a/b:c", "--"])
+            .args(command)
+            .env_clear()
+            .env("HOME", &fixture.home)
+            .env("XDG_CONFIG_HOME", &fixture.xdg)
+            .env("PATH", format!("{}:/usr/bin:/bin", site.display()))
+            .env("DOCKER_HOST", "unix:///fixture/docker.sock")
+            .env("IX_TELEMETRY", "true")
+            .current_dir(&fixture.project)
+            .output()?;
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(status), "{command:?}: {log}");
+        assert_eq!(log.contains("running"), stage == "0", "{log}");
+        assert!(log.contains(": deleted"), "{log}");
+        if let Some(outcome) = outcome {
+            let value = event(&fixture.record(), "local_ephemeral", outcome)?;
+            assert!(!value.to_string().contains("sentinel"));
+            fs::remove_file(fixture.record())?;
+        } else {
+            assert!(!fixture.record().exists(), "{command:?}");
+        }
+    }
     Ok(())
 }

@@ -227,7 +227,8 @@ fn routes() -> Vec<Route> {
     "FR-151-AC-5",
     "FR-152-AC-1",
     "FR-152-AC-5",
-    "FR-101-AC-1"
+    "FR-101-AC-1",
+    "FR-055-AC-2"
 )]
 fn each_scoped_route_makes_one_exchange_and_its_exact_requests() -> Outcome {
     for route in routes() {
@@ -267,7 +268,13 @@ fn each_scoped_route_makes_one_exchange_and_its_exact_requests() -> Outcome {
 }
 
 #[test]
-#[trace("FR-151-AC-1", "FR-152-AC-1", "FR-152-AC-6", "FR-152-AC-7")]
+#[trace(
+    "FR-151-AC-1",
+    "FR-152-AC-1",
+    "FR-152-AC-6",
+    "FR-152-AC-7",
+    "FR-055-AC-2"
+)]
 fn acceptance_and_rotation_check_the_contract_and_make_no_exchange() -> Outcome {
     let api = provider(|_, _| None);
     let report = invoke(
@@ -466,6 +473,81 @@ fn policy_refuses_before_the_mutation_and_at_commit() -> Outcome {
         .err()
         .ok_or("admitted")?;
     assert_eq!(error.code, Code::Policy);
+    Ok(())
+}
+
+/// Answer the last request of `route` with `reply` and return the failure and the provider.
+///
+/// No request may follow that answer.
+fn answered(route: &Route, reply: Reply) -> Outcome<(Failure, Fake)> {
+    let (method, path) = route.requests.last().cloned().ok_or("no request")?;
+    let api = provider(move |call, _| {
+        (call.method == method && call.path.ends_with(&path)).then(|| reply.clone())
+    });
+    let failure = invoke(&Host::new(), &api, &route.argv, "")?
+        .err()
+        .ok_or("the change was reported as done")?;
+    let sent = identity_calls(&api)
+        .iter()
+        .map(|call| {
+            let path = call.path.split_once("/proxy").map_or("", |(_, path)| path);
+            (call.method, path.to_owned())
+        })
+        .collect::<Vec<_>>();
+    assert!(sent == route.requests, "{:?}", route.argv);
+    Ok((failure, api))
+}
+
+#[test]
+#[trace("FR-101-AC-3")]
+fn a_refused_or_lost_membership_change_is_sent_once_and_keeps_the_default() -> Outcome {
+    let mut messages = std::collections::BTreeSet::new();
+    for (action, error) in [
+        ("add", "membership_exists"),
+        ("set-default", "suspended_cannot_set_default"),
+        ("remove", "would_violate_default_invariant"),
+    ] {
+        let route = routes()
+            .into_iter()
+            .find(|route| route.argv.get(1) == Some(&action))
+            .ok_or("no route")?;
+        let body = json!({ "error": error }).to_string();
+        let (failure, api) = answered(&route, Some((409, body)))?;
+        assert_eq!(failure.code, Code::Conflict, "{action}");
+        messages.insert(failure.to_string());
+        let observed = invoke(&Host::new(), &api, &["tenant", "list", EMAIL], "")??;
+        assert!(
+            observed
+                .fields
+                .iter()
+                .any(|(_, value)| value.contains(TENANT) && value.contains("default=true"))
+        );
+
+        for reply in [None, Some((503, "{}".to_owned()))] {
+            let (failure, api) = answered(&route, reply)?;
+            assert_eq!(failure.code, Code::Unresolved, "{action}");
+            assert!(failure.to_string().contains("Observe the account"));
+            invoke(&Host::new(), &api, &["tenant", "list", EMAIL], "")??;
+        }
+    }
+    assert_eq!(messages.len(), 3);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-098-AC-4")]
+fn a_lost_invitation_reply_is_uncertain_and_starts_no_other_change() -> Outcome {
+    for action in ["invite", "uninvite"] {
+        let route = routes()
+            .into_iter()
+            .find(|route| route.argv.first() == Some(&action))
+            .ok_or("no route")?;
+        for reply in [None, Some((502, "{}".to_owned()))] {
+            let (failure, _) = answered(&route, reply)?;
+            assert_eq!(failure.code, Code::Unresolved, "{action}");
+            assert!(failure.to_string().contains("may or may not"));
+        }
+    }
     Ok(())
 }
 

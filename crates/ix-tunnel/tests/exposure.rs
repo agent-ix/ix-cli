@@ -342,7 +342,7 @@ fn a_domain_change_moves_only_admitted_derived_hosts() -> TestResult {
 }
 
 #[test]
-#[trace("FR-127-AC-3", "FR-127-AC-4")]
+#[trace("FR-127-AC-3", "FR-127-AC-4", "FR-055-AC-4")]
 fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
     let cases = [
         (HelmFault::Refused, Classification::Prior),
@@ -371,6 +371,7 @@ fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
                 prior.unwrap_or_default(),
                 "{fault:?}"
             );
+            assert_eq!(pending.get("active"), None, "{fault:?}");
 
             world.cluster.reset_calls();
             let report = world.up()??;
@@ -612,7 +613,7 @@ fn malformed_state_fails_without_being_rewritten() -> TestResult {
 }
 
 #[test]
-#[trace("FR-126-AC-1", "FR-128-AC-3")]
+#[trace("FR-126-AC-1", "FR-128-AC-3", "FR-055-AC-3")]
 fn clusters_and_namespaces_keep_separate_records() -> TestResult {
     let world = World::new()?;
     let other = Fixture::new("other");
@@ -676,7 +677,7 @@ fn clusters_and_namespaces_keep_separate_records() -> TestResult {
 }
 
 #[test]
-#[trace("FR-126-AC-2")]
+#[trace("FR-126-AC-2", "FR-055-AC-3")]
 fn a_name_only_entry_needs_explicit_binding() -> TestResult {
     let world = World::new()?;
     world.set_legacy("docs", None)?;
@@ -734,6 +735,69 @@ fn a_name_only_entry_needs_explicit_binding() -> TestResult {
     let stale = world.expose(&in_namespace("docs", APPS), Some("x.example.dev"))?;
     assert_eq!(code(&stale), Some(ErrorCode::Conflict));
     assert_eq!(world.route_writes(), [] as [Value; 0]);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-055-AC-3")]
+fn start_and_deployment_follow_only_the_bound_release() -> TestResult {
+    let world = World::new()?;
+    world
+        .profile
+        .entries
+        .borrow_mut()
+        .insert("portal".to_owned(), "web".to_owned());
+    let release = || {
+        Release::umbrella()
+            .set("/global/extraBaseDomains", json!(["luna.ix"]))
+            .set("/api/ix-service/ingress/exposeExtraHosts", json!(true))
+    };
+    let namespaces = [APPS, "team"];
+    for namespace in namespaces {
+        world.cluster.install(namespace, "portal", release());
+    }
+    world.set_legacy("portal", None)?;
+    assert!(matches!(
+        outcome(&world.up()??.rows, "portal"),
+        Some(RowOutcome::Skipped(_))
+    ));
+    assert_eq!(world.route_writes(), [] as [Value; 0]);
+
+    world.expose(&legacy("portal", "dev/apps"), None)??;
+    // Helm replaced the release and dropped the route.
+    world.cluster.install(APPS, "portal", release());
+    assert!(matches!(
+        outcome(&world.up()??.rows, "portal"),
+        Some(RowOutcome::Applied(_))
+    ));
+    let overlay = world.run(|tunnel, keys| {
+        assert_eq!(
+            tunnel.prepare_deployment(&keys.key("team", "portal"))?,
+            None
+        );
+        tunnel.prepare_deployment(&keys.key(APPS, "portal"))
+    })??;
+    assert_eq!(
+        overlay,
+        Some(json!({
+            "global": { "tunnelBaseDomains": ["example.dev"] },
+            "web": { "ix-service": { "ingress": { "exposeOnTunnel": true } } },
+        }))
+    );
+    assert_eq!(
+        world.cluster.hosts(APPS, "portal", "portal-web"),
+        ["portal-web.dev.ix", "portal-web.example.dev"]
+    );
+    assert_eq!(
+        world.cluster.hosts("team", "portal", "portal-web"),
+        ["portal-web.dev.ix"]
+    );
+    for namespace in namespaces {
+        assert_eq!(
+            world.cluster.hosts(namespace, "portal", "portal-api"),
+            ["portal-api.dev.ix", "portal-api.luna.ix"]
+        );
+    }
     Ok(())
 }
 

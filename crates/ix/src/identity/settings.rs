@@ -1269,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-103-AC-1", "FR-103-AC-2", "FR-104-AC-1")]
+    #[trace("FR-103-AC-1", "FR-103-AC-2", "FR-104-AC-1", "FR-055-AC-2")]
     fn settings_preserve_reset_email_invariants_and_hide_password() -> Result<(), Failure> {
         let fixture = Recorded::default();
         let denied = run_with(request(Command::ModeSet(RESET, "email")), &fixture, || {

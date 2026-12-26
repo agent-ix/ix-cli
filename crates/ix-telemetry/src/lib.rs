@@ -46,6 +46,8 @@ pub enum Operation {
     LocalDeployment,
     /// Manage the local cluster.
     LocalCluster,
+    /// Run a command in a throwaway cluster, or delete clusters that such a run left.
+    LocalEphemeral,
     /// Manage local identity.
     LocalIdentity,
     /// Manage tunnel exposure.

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Packages one built `ix` binary per platform as a native archive and npm packages,
+//! and stages candidates beside an installed `ix` (FR-214). Nothing here uploads.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::path::Path;
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use sha2::{Digest as _, Sha256};
+use tempfile::NamedTempFile;
+
+mod archive;
+mod npm;
+mod record;
+mod staging;
+
+pub use archive::archive;
+pub use npm::assemble;
+pub use record::{Artifact, Candidate, Inputs, Inventory, OptionalModule, Previous, Record};
+pub use staging::{install, rollback};
+
+/// Why a candidate operation was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Code {
+    /// The binary did not give a usable identity, or was not built from a clean commit.
+    Identity,
+    /// An input of the build is absent from its commit.
+    Inputs,
+    /// Two records, or a record and its bytes, disagree.
+    Mismatch,
+    /// The target binary cannot use the state of the active one.
+    Incompatible,
+    /// This platform has no candidate.
+    Platform,
+    /// A file or program could not be used.
+    Storage,
+}
+
+/// A refusal with the fact that caused it.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct Error {
+    code: Code,
+    message: String,
+}
+
+impl Error {
+    fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn storage(path: &Path) -> impl FnOnce(std::io::Error) -> Self {
+        move |error| Self::new(Code::Storage, format!("{}: {error}", path.display()))
+    }
+
+    /// The stable reason.
+    #[must_use]
+    pub const fn code(&self) -> Code {
+        self.code
+    }
+}
+
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Largest unpacked binary that is read into memory.
+const MAX_BINARY: u64 = 512 * 1024 * 1024;
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(Error::storage(path))
+}
+
+/// Writes a complete new file. An existing one is never replaced.
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut file = NamedTempFile::new_in(directory).map_err(Error::storage(directory))?;
+    file.write_all(bytes).map_err(Error::storage(path))?;
+    file.as_file().sync_all().map_err(Error::storage(path))?;
+    file.persist_noclobber(path)
+        .map_err(|error| Error::storage(path)(error.error))?;
+    Ok(())
+}
+
+/// Packs files without times or owners, so equal input gives equal bytes.
+fn pack(files: &[(&str, &[u8], u32)]) -> std::io::Result<Vec<u8>> {
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::best()));
+    for &(name, bytes, mode) in files {
+        let mut header = tar::Header::new_ustar();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(mode);
+        archive.append_data(&mut header, name, bytes)?;
+    }
+    archive.into_inner()?.finish()
+}
+
+/// Reads one file of a packed archive.
+fn unpack(archive: &[u8], name: &str) -> std::io::Result<Option<Vec<u8>>> {
+    for entry in tar::Archive::new(GzDecoder::new(archive)).entries()? {
+        let entry = entry?;
+        if entry.path()? == Path::new(name) {
+            let mut bytes = Vec::new();
+            entry.take(MAX_BINARY).read_to_end(&mut bytes)?;
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
