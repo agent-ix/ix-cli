@@ -8,11 +8,13 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ix_cluster::{Context, Executor, ProtectedCommandResult};
 use ix_deploy::RenderScope;
+use ix_lifecycle::EventSink;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::events::{BootstrapState, Events, IdentityEvent};
 use super::kube::{AUTH, Client, SYSTEM};
 use super::principal::{OpenApi, Opened};
 use super::{Code, Failure, Report, accounts, settings};
@@ -236,6 +238,7 @@ fn execute(
     selector: Option<&Selector>,
     email: &str,
     login: &Admission,
+    events: &mut Events<'_>,
 ) -> Result<ExecOutcome, Failure> {
     let (command, email_flag) = match menu {
         Menu::Seed => ("init-admin", "--email"),
@@ -274,12 +277,18 @@ fn execute(
             unknown()
         }
     })?;
+    let failure = remote_failure(&result);
+    if result.code == Some(0) || failure.is_some() {
+        events.bootstrap(match menu {
+            Menu::Seed => BootstrapState::Seeding,
+            Menu::Recover => BootstrapState::Recovering,
+        });
+    }
     if result.code == Some(0) {
         return Credential::parse(&result.stdout, login)
             .map(ExecOutcome::Credential)
             .map_err(|_| unknown());
     }
-    let failure = remote_failure(&result);
     match (menu, result.code, failure.as_deref()) {
         (Menu::Seed, Some(2), Some("admin_exists")) => Ok(ExecOutcome::AdminExists),
         (Menu::Recover, Some(4), Some("no_admin_found")) if selector.is_none() => {
@@ -441,31 +450,75 @@ fn publish_credential(
     })
 }
 
-#[implements("FR-097-AC-1", "FR-097-AC-2")]
+#[cfg(test)]
 pub(super) fn recover(
     client: &Client<'_, impl Executor>,
     selector: Option<&Selector>,
     domain: &str,
 ) -> Result<Report, Failure> {
+    recover_observed(client, selector, domain, &mut Events::new(&mut |_| {}))
+}
+
+#[implements("FR-097-AC-1", "FR-097-AC-2", "FR-207-AC-1", "FR-207-AC-2")]
+pub(super) fn recover_observed(
+    client: &Client<'_, impl Executor>,
+    selector: Option<&Selector>,
+    domain: &str,
+    events: &mut Events<'_>,
+) -> Result<Report, Failure> {
     let address = admin_email(domain)?;
     let login = preflight(client)?;
-    let outcome = execute(client, Menu::Recover, selector, &address, &login)?;
+    events.bootstrap(BootstrapState::Unproven);
+    let result = recover_credential(client, selector, &address, &login, events);
+    if let Err(error) = &result
+        && error.code == Code::Unresolved
+    {
+        events.bootstrap(BootstrapState::Unresolved);
+    }
+    result
+}
+
+fn recover_credential(
+    client: &Client<'_, impl Executor>,
+    selector: Option<&Selector>,
+    address: &str,
+    login: &Admission,
+    events: &mut Events<'_>,
+) -> Result<Report, Failure> {
+    let outcome = execute(client, Menu::Recover, selector, address, login, events)?;
     let credential = match outcome {
         ExecOutcome::Credential(credential) => credential,
-        ExecOutcome::AdminAbsent => match execute(client, Menu::Seed, None, &address, &login)? {
-            ExecOutcome::Credential(credential) => credential,
-            ExecOutcome::AdminExists => {
-                return Err(Failure::new(
-                    Code::Conflict,
-                    "An administrator appeared during recovery. Verify administrator access before retrying.",
-                ));
+        ExecOutcome::AdminAbsent => {
+            match execute(client, Menu::Seed, None, address, login, events)? {
+                ExecOutcome::Credential(credential) => credential,
+                ExecOutcome::AdminExists => {
+                    events.bootstrap(BootstrapState::Unresolved);
+                    return Err(Failure::new(
+                        Code::Conflict,
+                        "An administrator appeared during recovery. Verify administrator access before retrying.",
+                    ));
+                }
+                ExecOutcome::AdminAbsent => return Err(Failure::protocol()),
             }
-            ExecOutcome::AdminAbsent => return Err(Failure::protocol()),
-        },
+        }
         ExecOutcome::AdminExists => return Err(Failure::protocol()),
     };
-    publish_credential(client, &credential)?;
+    record_publication(client, &credential, events)?;
     Ok(credential.report())
+}
+
+fn record_publication(
+    client: &Client<'_, impl Executor>,
+    credential: &Credential,
+    events: &mut Events<'_>,
+) -> Result<(), Failure> {
+    if let Err(error) = publish_credential(client, credential) {
+        // The administrator change may be effective even if publication was interrupted.
+        events.bootstrap(BootstrapState::Unresolved);
+        return Err(error);
+    }
+    events.bootstrap(BootstrapState::Published);
+    Ok(())
 }
 
 fn admin_email(domain: &str) -> Result<String, Failure> {
@@ -515,15 +568,14 @@ struct ObservedBootstrap {
 }
 
 #[implements("FR-096-AC-3", "FR-096-AC-4")]
-fn existing_bootstrap(observation: Option<ObservedBootstrap>) -> Result<BootstrapReport, Failure> {
+fn existing_bootstrap(observation: Option<ObservedBootstrap>) -> Result<BootstrapState, Failure> {
     if let Some(ObservedBootstrap { current, evidence }) = observation {
-        let completed = match evidence {
-            BootstrapEvidence::Published(generation) | BootstrapEvidence::Consumed(generation) => {
-                generation
-            }
+        let (completed, state) = match evidence {
+            BootstrapEvidence::Published(generation) => (generation, BootstrapState::Published),
+            BootstrapEvidence::Consumed(generation) => (generation, BootstrapState::Operational),
         };
         if current == completed {
-            return Ok(BootstrapReport(None));
+            return Ok(state);
         }
     }
     Err(Failure::new(
@@ -532,19 +584,50 @@ fn existing_bootstrap(observation: Option<ObservedBootstrap>) -> Result<Bootstra
     ))
 }
 
+#[cfg(test)]
 fn bootstrap(
     client: &Client<'_, impl Executor>,
     domain: &str,
     observe: impl FnOnce() -> Result<Option<ObservedBootstrap>, Failure>,
 ) -> Result<BootstrapReport, Failure> {
+    bootstrap_observed(client, domain, observe, &mut Events::new(&mut |_| {}))
+}
+
+#[implements("FR-207-AC-1", "FR-207-AC-2", "FR-207-AC-4")]
+fn bootstrap_observed(
+    client: &Client<'_, impl Executor>,
+    domain: &str,
+    observe: impl FnOnce() -> Result<Option<ObservedBootstrap>, Failure>,
+    events: &mut Events<'_>,
+) -> Result<BootstrapReport, Failure> {
     let address = admin_email(domain)?;
     let login = preflight(client)?;
-    match execute(client, Menu::Seed, None, &address, &login)? {
+    events.bootstrap(BootstrapState::Unproven);
+    let result = seed_credential(client, &address, &login, observe, events);
+    if let Err(error) = &result
+        && error.code == Code::Unresolved
+    {
+        events.bootstrap(BootstrapState::Unresolved);
+    }
+    result
+}
+
+fn seed_credential(
+    client: &Client<'_, impl Executor>,
+    address: &str,
+    login: &Admission,
+    observe: impl FnOnce() -> Result<Option<ObservedBootstrap>, Failure>,
+    events: &mut Events<'_>,
+) -> Result<BootstrapReport, Failure> {
+    match execute(client, Menu::Seed, None, address, login, events)? {
         ExecOutcome::Credential(credential) => {
-            publish_credential(client, &credential)?;
+            record_publication(client, &credential, events)?;
             Ok(BootstrapReport(Some(credential)))
         }
-        ExecOutcome::AdminExists => existing_bootstrap(observe()?),
+        ExecOutcome::AdminExists => {
+            events.bootstrap(existing_bootstrap(observe()?)?);
+            Ok(BootstrapReport(None))
+        }
         ExecOutcome::AdminAbsent => Err(Failure::protocol()),
     }
 }
@@ -559,14 +642,29 @@ pub(crate) fn seed_admin(
     open: &OpenApi<'_>,
     domain: &str,
 ) -> Result<BootstrapReport, Failure> {
-    context.require_inline_auth()?;
-    let principals = Opened { context, open };
-    seed_with(
-        &Client::with_principals(executor, context, &principals),
-        domain,
-    )
+    seed_admin_observed(executor, context, open, domain, &mut |_| {})
 }
 
+pub(crate) fn seed_admin_observed(
+    executor: &impl Executor,
+    context: &Context,
+    open: &OpenApi<'_>,
+    domain: &str,
+    sink: &mut dyn EventSink<IdentityEvent>,
+) -> Result<BootstrapReport, Failure> {
+    let mut events = Events::new(sink);
+    let result = (|| {
+        context.require_inline_auth()?;
+        let principals = Opened { context, open };
+        let client = Client::with_principals(executor, context, &principals);
+        // The deployed CLI returns admin_exists without any generation-bound proof.
+        bootstrap_observed(&client, domain, || Ok(None), &mut events)
+    })();
+    events.finish(result.as_ref().err().map(|error| error.code.as_str()));
+    result
+}
+
+#[cfg(test)]
 fn seed_with(client: &Client<'_, impl Executor>, domain: &str) -> Result<BootstrapReport, Failure> {
     // The deployed CLI returns admin_exists without any generation-bound proof.
     bootstrap(client, domain, || Ok(None))
@@ -588,6 +686,7 @@ pub(crate) fn admit_render(scope: &RenderScope) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    mod lifecycle;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::ffi::OsStr;
@@ -957,9 +1056,14 @@ mod tests {
             .ok_or("missing route")?;
         let request = settings::Request::parse(&["registration", "set"], leaf)?;
         assert_eq!(
-            settings::run(request, &client, || Err(Failure::protocol()))
-                .err()
-                .map(|error| error.code),
+            settings::run(
+                request,
+                &client,
+                || Err(Failure::protocol()),
+                &mut Events::new(&mut |_| {}),
+            )
+            .err()
+            .map(|error| error.code),
             Some(Code::Denied)
         );
         assert_eq!(fixture.log.borrow().len(), 0);
