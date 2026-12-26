@@ -510,7 +510,7 @@ fn npm_reads(home: &Home, launcher: &OsStr, id: &str) -> io::Result<bool> {
         .map(|output| success(&output).contains("age-file"))
 }
 
-#[trace("FR-204-AC-1", "FR-204-AC-6", "FR-204-AC-9")]
+#[trace("FR-204-AC-1", "FR-204-AC-6", "FR-204-AC-7", "FR-204-AC-9")]
 #[test]
 #[ignore = "requires the pinned npm launcher from the compatibility replay instructions"]
 fn the_npm_binary_and_the_host_share_one_home_across_the_switch() -> Result {
