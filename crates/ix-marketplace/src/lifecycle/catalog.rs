@@ -63,7 +63,7 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
     }
 
     /// The release and the package directory of the bundled catalog, if it has the exact artifact.
-    #[implements("FR-187-AC-1")]
+    #[implements("FR-116-AC-4", "FR-187-AC-1")]
     fn bundled(
         &self,
         source: &CatalogSource,
@@ -122,7 +122,7 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         self.remote_release(source, request, access)
     }
 
-    #[implements("FR-061-AC-2", "FR-116-AC-3", "FR-187-AC-1")]
+    #[implements("FR-061-AC-2", "FR-116-AC-3", "FR-116-AC-4", "FR-187-AC-1")]
     fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
         let source = self.source(request)?;
         if matches!(source.location(), SourceLocation::Local { .. }) {
