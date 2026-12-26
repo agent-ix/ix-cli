@@ -20,7 +20,9 @@ for the reasons.
 | FR-031-AC-3, AC-6, AC-15 and AC-16 | Moved to FR-107, FR-111 and FR-162. Withdraw the class, prop and hook names because the operator sees the rendered deployment and ingress. |
 | FR-032-AC-1, AC-6 | Moved to FR-107 and FR-113. Withdraw the npm helper signature and file boundary because the contract covers registry credentials and their effect. |
 | FR-033-AC-1 through AC-4 | Moved to FR-107 and FR-113. Withdraw the export, import and constant checks because the native plan reads the fetched chart before admission. |
-| FR-034-AC-1 | Moved to FR-048 and FR-162. The npm listing method is withdrawn because the native renderer owns changed rows. |
+| FR-034-AC-1, AC-2 | FR-048 and FR-162-AC-5/11 own the native report and versions. Withdraw the npm Listing methods and exact title-based layout. |
+| FR-034-AC-3, AC-4 | FR-091-AC-3/4 owns the previous snapshot, organization isolation and comparison by full repository. Withdraw the loader names and chart-name-only identity. |
+| FR-034-AC-5, AC-6 | FR-162-AC-5 owns an unchanged catalog and failure retention. FR-091-AC-3 preserves the old snapshot. Withdraw success and error callbacks and JavaScript rethrow because the Rust command reports an outcome. |
 | FR-035-AC-8 | Moved to FR-161. Withdraw the TypeScript catch block check because the typed result controls diagnostics and status. |
 | FR-036 | Moved to FR-068. Withdraw oclif registration because FR-050 owns the native registry. |
 | FR-066 through FR-071 | Retain pinned npm path citations as compatibility references. The native behaviors are still required. |
