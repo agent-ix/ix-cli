@@ -106,9 +106,14 @@ impl SyntheticKind {
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
         lock_root: &Path,
     ) -> Result<ExitCode, HostError> {
+        let fallback = if matches!(route, Route::Create) {
+            "neighbor"
+        } else {
+            NAME
+        };
         let bound = Cluster::connect(
             self,
-            super::route_target(route, args, Some(OsStr::new(NAME)))?,
+            super::route_target(route, args, Some(OsStr::new(fallback)))?,
             Environment {
                 docker_context: None,
                 docker_host: Some(OsStr::new("unix:///unreachable-fixture.sock")),
@@ -317,7 +322,15 @@ fn mcp_lifecycle_creates_one_kind_and_checks_readiness_without_bootstrapping()
         present: Cell::new(false),
         ..SyntheticKind::default()
     };
-    let args = ["local", "cluster", "create", "--name", NAME, "--json"];
+    let args = [
+        "--diagnostics-format=json",
+        "local",
+        "cluster",
+        "create",
+        "--name",
+        NAME,
+        "--json",
+    ];
     for status in ["created", "already_exists"] {
         let result = run_route(&kind, root.path(), &args)?;
         assert_eq!(result.exit, ExitCode::SUCCESS, "{}", result.stderr);
@@ -334,10 +347,36 @@ fn mcp_lifecycle_creates_one_kind_and_checks_readiness_without_bootstrapping()
     };
     let result = run_route(&unready, root.path(), &args)?;
     assert_ne!(result.exit, ExitCode::SUCCESS);
-    assert!(result.stdout.is_empty());
-    assert!(result.stderr.contains("did not become ready"));
+    let value: serde_json::Value = serde_json::from_str(&result.stdout)?;
+    assert_eq!(value, json!({"cluster": NAME, "status": "present_unready"}));
+    assert!(
+        result
+            .stderr
+            .contains("its API readiness could not be confirmed")
+    );
     assert_eq!(unready.creations.get(), 0);
     assert_eq!(unready.exports.get(), 0);
+
+    let failed_creation = SyntheticKind {
+        present: Cell::new(false),
+        readiness: ApiReadiness::Pending,
+        ..SyntheticKind::default()
+    };
+    let result = run_route(&failed_creation, root.path(), &args)?;
+    assert_ne!(result.exit, ExitCode::SUCCESS);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.contains("did not become ready"));
+    assert_eq!(failed_creation.creations.get(), 1);
+
+    let unverified_context = SyntheticKind {
+        kubeconfig: Kubeconfig::Failed,
+        ..SyntheticKind::default()
+    };
+    let result = run_route(&unverified_context, root.path(), &args)?;
+    assert_ne!(result.exit, ExitCode::SUCCESS);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.contains("cluster_target_unverified"));
+    assert_eq!(unverified_context.creations.get(), 0);
     Ok(())
 }
 

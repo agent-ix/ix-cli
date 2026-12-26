@@ -253,14 +253,24 @@ fn render_creation(
     outcome: CreateOutcome,
 ) -> Result<ExitCode, HostError> {
     if args.get_flag("json") {
-        return crate::lifecycle::write_json(
+        let exit = crate::lifecycle::write_json(
             &serde_json::json!({"cluster": name, "status": outcome}),
             output.stdout,
-        );
+        )?;
+        if outcome != CreateOutcome::PresentUnready {
+            return Ok(exit);
+        }
     }
     let summary = match outcome {
         CreateOutcome::Created => format!("Cluster '{name}' created successfully."),
         CreateOutcome::AlreadyExists => format!("Cluster '{name}' already exists."),
+        CreateOutcome::PresentUnready => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "The selected cluster is present, but its API readiness could not be confirmed.",
+            )
+            .into());
+        }
     };
     render_listing(output, Route::Create, &[], Completion::Success(&summary))
 }

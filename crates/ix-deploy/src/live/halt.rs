@@ -190,21 +190,11 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         let Some(last) = revisions.last() else {
             return Ok(HaltOutcome::Absent);
         };
-        match expected_chart {
-            Some(chart) => {
-                if revision::current(chart, &revisions).err() == Some(ReleaseUnknown::ForeignOwner)
-                {
-                    return Err(refusal(key, ReleaseUnknown::ForeignOwner));
-                }
-            }
-            None => {
-                let chart = last
-                    .record
-                    .chart()
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(|| refusal(key, ReleaseUnknown::ForeignOwner))?;
-                revision::current(chart, &revisions).map_err(|reason| refusal(key, reason))?;
-            }
+        let chart = expected_chart
+            .or_else(|| last.record.chart().filter(|name| !name.is_empty()))
+            .ok_or_else(|| refusal(key, ReleaseUnknown::ForeignOwner))?;
+        if revision::current(chart, &revisions).err() == Some(ReleaseUnknown::ForeignOwner) {
+            return Err(refusal(key, ReleaseUnknown::ForeignOwner));
         }
         self.progress.event(DeployEvent::Halting(key.clone()));
         let scope = recorded(key, last, RenderMode::Uninstall)?;

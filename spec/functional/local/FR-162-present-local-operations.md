@@ -83,12 +83,16 @@ readiness under the cluster lease. It uses the target selected by `--name` or by
 the existing environment and verifies the same instance after the readiness
 check. It installs no default applications, ingress or identity. With `--json`,
 the result names the `cluster` and its `created` or `already_exists` status.
+When the same existing instance is verified but its API readiness cannot be
+confirmed, the command reports `present_unready` and exits with failure.
 
 `ix local release remove RELEASE` selects one Helm release in the given
 `--namespace` (default `default`). It uses the release's recorded revision under
 the cluster guard and removes the release's own objects. It never selects other
 releases from the catalog or performs complete-halt storage cleanup. With
 `--json`, the result has a `removed` or `absent` status and a human message.
+An identified pending revision can be removed through the same guarded recovery
+path as a regular halt.
 
 `ix up`, `ix down` and `ix list` use the same handlers and arguments as
 `ix local up`, `ix local halt` and `ix local list`.
@@ -113,8 +117,8 @@ registry read or a pull Secret.
 | FR-162-AC-8 | `--expose` with source mode or without an admitted connector chart is refused before cluster access. With an admission, each deployed release is exposed once, and a failed deployment exposes none. A failed exposure keeps the deployment and fails the command. | Test |
 | FR-162-AC-10 | `ix local catalog --json` returns selected catalog names, versions, roles and tags. Cache and refresh requests observe the same discovery rules as the text catalog and never query the cluster. An empty selection returns an empty array. | Test |
 | FR-162-AC-11 | `ix local refresh --json` returns the total number of deployables even when only one chart has changed. Its message includes the chart version change shown by the text report. | Test |
-| FR-162-AC-12 | `ix local cluster create --json` creates the exact selected kind cluster and confirms API readiness. Repeating it on the ready cluster reports `already_exists`. An unready existing cluster fails without changing it. No default applications are installed. | Test |
-| FR-162-AC-13 | `ix local release remove RELEASE --namespace NAMESPACE --json` removes only that exact Helm release. Other releases, including children and namesakes in another namespace, are unchanged. A repeated removal reports `absent`. | Test |
+| FR-162-AC-12 | `ix local cluster create --json` creates the exact selected kind cluster and confirms API readiness. Repeating it on the ready cluster reports `already_exists`. An unready existing cluster reports `present_unready` with a failed exit. No default applications are installed. | Test |
+| FR-162-AC-13 | `ix local release remove RELEASE --namespace NAMESPACE --json` removes only that exact Helm release, including a pending revision identified for recovery. Other releases, including catalog children and namesakes in another namespace, are unchanged. A repeated removal reports `absent`. | Test |
 
 ## Dependencies
 

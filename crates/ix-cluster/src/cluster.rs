@@ -432,6 +432,8 @@ pub enum CreateOutcome {
     Created,
     /// The selected cluster was already present and its API is ready.
     AlreadyExists,
+    /// The selected cluster was verified present and API readiness could not be confirmed.
+    PresentUnready,
 }
 
 impl<E: Executor> Cluster<'_, E> {
@@ -1103,16 +1105,34 @@ impl<E: Executor> Cluster<'_, E> {
             }
         };
         let context = self.context()?;
-        if !self.wait_api(&context)? {
-            return Err(Error::new(
-                ErrorCode::Timeout,
-                "The selected Kubernetes API did not become ready.",
-            ));
-        }
+        let ready = match self.wait_api(&context) {
+            Ok(ready) => ready,
+            Err(error)
+                if outcome == CreateOutcome::AlreadyExists
+                    && matches!(
+                        error.code(),
+                        ErrorCode::Timeout
+                            | ErrorCode::ApiDenied
+                            | ErrorCode::ApiAuthUnsupported
+                            | ErrorCode::Provider
+                            | ErrorCode::Unavailable
+                    ) =>
+            {
+                false
+            }
+            Err(error) => return Err(error),
+        };
         if !self.existing()?.same_members(&before) {
             return Err(changed());
         }
-        Ok(outcome)
+        match (outcome, ready) {
+            (_, true) => Ok(outcome),
+            (CreateOutcome::AlreadyExists, false) => Ok(CreateOutcome::PresentUnready),
+            _ => Err(Error::new(
+                ErrorCode::Timeout,
+                "The selected Kubernetes API did not become ready.",
+            )),
+        }
     }
 
     /// Create the selected target with the caller's admitted kind configuration.

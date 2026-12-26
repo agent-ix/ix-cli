@@ -19,7 +19,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{Cluster, Context, DeploymentContext, Environment, KubernetesApi, Target};
-use ix_deploy::synthetic::{Api, Host};
+use ix_deploy::synthetic::{Api, Host, with_state};
 use ix_deploy::{DeployErrorCode, HaltTarget, ReleaseKey};
 use ix_discovery::{
     Chart, ChartArtifact, ChartPin, ChartRepository, ChartSource, ChartTag, DeployableRole,
@@ -769,6 +769,11 @@ fn mcp_lifecycle_removal_leaves_child_and_neighbor_releases_and_reports_absence(
     }
     cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
     assert_eq!(
+        resolved(&fixture, &["suite"])?.0,
+        ["apps/suite", "apps/first", "apps/second"]
+    );
+    let prior_registry_reads = fixture.registry.reads();
+    assert_eq!(
         fixture.up(&["suite", "first", "other"])?.0?,
         ExitCode::SUCCESS
     );
@@ -776,6 +781,13 @@ fn mcp_lifecycle_removal_leaves_child_and_neighbor_releases_and_reports_absence(
         fixture.up(&["suite", "--namespace", "neighbor"])?.0?,
         ExitCode::SUCCESS
     );
+    let secret = "/api/v1/namespaces/apps/secrets/sh.helm.release.v1.suite.v1";
+    {
+        let mut state = fixture.api.state();
+        let deployed = state.get(secret).ok_or("release revision not installed")?;
+        let pending = with_state(deployed, "pending-upgrade")?;
+        state.insert(secret, pending);
+    }
     let args = fixture.parse(&[
         "local", "release", "remove", "suite", "-n", "apps", "--json",
     ])?;
@@ -799,7 +811,7 @@ fn mcp_lifecycle_removal_leaves_child_and_neighbor_releases_and_reports_absence(
     ] {
         assert!(state.get(path).is_some(), "{path}");
     }
-    assert_eq!(fixture.registry.reads(), 0);
+    assert_eq!(fixture.registry.reads(), prior_registry_reads);
     Ok(())
 }
 
