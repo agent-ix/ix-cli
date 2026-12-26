@@ -661,7 +661,7 @@ fn team_tools_require_an_assigned_source_and_forward_native_arguments() {
             text(&refused.stderr).contains("manifest does not admit this artifact"),
             "{refused:?}"
         );
-        assert!(site.receipts().is_empty());
+        assert_eq!(site.receipts(), []);
 
         let linked = Site::new();
         link_recorder(&linked, id, root);
