@@ -3,51 +3,76 @@
 
 //! Tunnel mutations bound to the same deployment guard and request gate as release halt.
 
-use ix_cluster::Executor;
+use ix_cluster::{ClusterIdentity, Executor};
 use ix_trace_rs::implements;
 
 use super::{HaltOutcome, LiveSession};
-use crate::error::invalid;
+use crate::error::{conflict, invalid};
 use crate::revision::{Revision, RevisionState};
-use crate::{DeployError, ReleaseKey, ReleaseName};
+use crate::{DeployError, ObjectVersion, ReleaseKey, ReleaseName};
 
 /// Chart identity and exact revision observed by the tunnel controller.
 pub struct TunnelRevision {
+    cluster: ClusterIdentity,
+    key: ReleaseKey,
     number: u64,
     chart: ReleaseName,
     version: String,
+    object: ObjectVersion,
 }
 
 impl TunnelRevision {
-    /// Construct the expected tunnel revision from validated Helm evidence.
+    pub(super) fn matches(&self, revision: &Revision) -> bool {
+        self.object == revision.version
+            && matches_release(revision, self.number, self.chart.as_str(), &self.version)
+    }
+}
+
+fn matches_release(revision: &Revision, number: u64, chart: &str, version: &str) -> bool {
+    revision.number == number
+        && revision.record.chart() == Some(chart)
+        && revision.record.chart_version() == Some(version)
+        && matches!(
+            revision.state,
+            RevisionState::Deployed | RevisionState::Failed
+        )
+}
+
+impl<E: Executor + Sync> LiveSession<'_, '_, E> {
+    /// Bind an admitted chart and release revision to its guarded Kubernetes Secret.
     ///
     /// # Errors
-    /// Rejects zero revisions and invalid chart names or versions.
-    pub fn try_new(number: u64, chart: &str, version: &str) -> Result<Self, DeployError> {
+    /// Refuses invalid identities and missing, changed or unreadable release revisions.
+    pub fn observe_tunnel_revision(
+        &self,
+        key: &ReleaseKey,
+        number: u64,
+        chart: &str,
+        version: &str,
+    ) -> Result<TunnelRevision, DeployError> {
         if number == 0 || semver::Version::parse(version).is_err() {
             return Err(invalid(
                 "Invalid observed tunnel chart version or revision.",
             ));
         }
-        Ok(Self {
+        let chart = ReleaseName::try_new(chart)?;
+        let revisions = self.revisions(key)?;
+        let revision = revisions
+            .last()
+            .filter(|revision| matches_release(revision, number, chart.as_str(), version))
+            .ok_or_else(|| {
+                conflict("The observed tunnel release revision changed before admission.")
+            })?;
+        Ok(TunnelRevision {
+            cluster: self.guard.deployment().identity().clone(),
+            key: key.clone(),
             number,
-            chart: ReleaseName::try_new(chart)?,
+            chart,
             version: version.to_owned(),
+            object: revision.version.clone(),
         })
     }
 
-    pub(super) fn matches(&self, revision: &Revision) -> bool {
-        revision.number == self.number
-            && revision.record.chart() == Some(self.chart.as_str())
-            && revision.record.chart_version() == Some(self.version.as_str())
-            && matches!(
-                revision.state,
-                RevisionState::Deployed | RevisionState::Failed
-            )
-    }
-}
-
-impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     /// Uninstall only the tunnel release that matches the observed revision under this guard.
     ///
     /// # Errors
@@ -58,6 +83,11 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         key: &ReleaseKey,
         expected: &TunnelRevision,
     ) -> Result<HaltOutcome, DeployError> {
+        if key != &expected.key || self.guard.deployment().identity() != &expected.cluster {
+            return Err(conflict(
+                "The observed tunnel revision belongs to another release or cluster.",
+            ));
+        }
         self.check_helm()?;
         self.check_interrupted()?;
         self.uninstall(

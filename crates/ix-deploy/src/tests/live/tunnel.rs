@@ -50,16 +50,40 @@ fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
         (1, "foreign", "1.2.3"),
         (1, "demo", "1.2.4"),
     ] {
-        let expected = TunnelRevision::try_new(number, name, version)?;
         assert!(
             fixture
-                .session(|session, _, _| session.remove_tunnel_release(&key, &expected))
+                .session(
+                    |session, _, _| session.observe_tunnel_revision(&key, number, name, version)
+                )
                 .is_err()
         );
         assert!(fixture.api.take_writes().is_empty());
     }
-    let expected = TunnelRevision::try_new(1, "demo", "1.2.3")?;
-    let report = fixture.session(|session, _, _| session.remove_tunnel_release(&key, &expected))?;
+    let api = fixture.api.clone();
+    fixture.session(|session, _, _| {
+        let expected = session.observe_tunnel_revision(&key, 1, "demo", "1.2.3")?;
+        api.state().update(&storage, |object| {
+            object["metadata"]["annotations"] = json!({"changed": "same-secret"});
+        });
+        assert!(session.remove_tunnel_release(&key, &expected).is_err());
+        assert!(api.take_writes().is_empty());
+
+        let expected = session.observe_tunnel_revision(&key, 1, "demo", "1.2.3")?;
+        {
+            let mut state = api.state();
+            let original = state
+                .remove(&storage)
+                .ok_or_else(|| crate::error::conflict("missing release"))?;
+            state.insert(&storage, original);
+        }
+        assert!(session.remove_tunnel_release(&key, &expected).is_err());
+        assert!(api.take_writes().is_empty());
+        Ok(())
+    })?;
+    let report = fixture.session(|session, _, _| {
+        let expected = session.observe_tunnel_revision(&key, 1, "demo", "1.2.3")?;
+        session.remove_tunnel_release(&key, &expected)
+    })?;
     assert_eq!(report, HaltOutcome::Removed);
     assert!(fixture.api.state().unguarded.is_empty());
     Ok(())
