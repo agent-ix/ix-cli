@@ -275,7 +275,7 @@ impl LinkCandidate {
 
 /// Pin holding the immutable verified object after an operation starts.
 pub struct ArtifactPin {
-    _guard: File,
+    _guard: super::store::ContentGuard,
     path: PathBuf,
 }
 

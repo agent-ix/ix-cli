@@ -107,6 +107,57 @@ fn a_free_lock_does_not_transfer_ownership_to_an_unrelated_directory() {
 
 #[test]
 #[trace("FR-063-AC-7")]
+fn replacing_the_marker_cannot_release_a_live_capture() {
+    let fixture = Fixture::new();
+    let installer = fixture.installer();
+    let live = installer
+        .capture_link(&fixture.link_dir("live"), &Uninterrupted)
+        .unwrap();
+    let staging = fixture.root.join("module-lifecycle/v1/staging");
+    let stage = fs::read_dir(&staging)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let marker = stage.join("owner.lock");
+    let original = fixture.root.join("displaced-owner");
+    fs::rename(&marker, &original).unwrap();
+    fs::copy(&original, &marker).unwrap();
+    installer.reclaim().unwrap();
+    assert!(stage.join("tree/manifest.json").is_file());
+    drop(live);
+}
+
+#[test]
+#[trace("FR-063-AC-6", "FR-063-AC-11")]
+fn a_substituted_pin_file_cannot_unlock_a_running_tree() {
+    let fixture = Fixture::new();
+    let installer = fixture.installer();
+    let publication = linked(&fixture);
+    let bindings = installer.bindings().unwrap();
+    let (directory, lease) = installer
+        .authorize(&bindings[0])
+        .unwrap()
+        .start(|pin| Ok(pin.content().to_path_buf()))
+        .unwrap();
+    let pin = fixture
+        .root
+        .join("module-lifecycle/v1/pins")
+        .join(directory.file_name().unwrap());
+    let original = fixture.root.join("displaced-pin");
+    fs::rename(&pin, &original).unwrap();
+    fs::copy(&original, &pin).unwrap();
+    fixture::receipt_action(&installer, ReceiptAction::Uninstall, &publication.receipts).unwrap();
+    installer.reclaim().unwrap();
+    assert!(directory.join("manifest.json").is_file());
+    drop(lease);
+    installer.reclaim().unwrap();
+    assert!(!directory.exists());
+}
+
+#[test]
+#[trace("FR-063-AC-7")]
 fn abandon_candidate() {
     fixture::in_child(|root, installer| {
         let candidate = installer

@@ -267,7 +267,7 @@ impl Stage {
             .map_err(storage_failure)?;
         let marker = NamedTempFile::new_in(directory.path()).map_err(storage_failure)?;
         marker.as_file().lock().map_err(storage_failure)?;
-        let stamp = super::store::stage_owner(directory.path())?;
+        let stamp = super::store::stage_owner(directory.path(), marker.as_file())?;
         marker
             .as_file()
             .write_all(&stamp)

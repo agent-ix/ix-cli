@@ -27,7 +27,7 @@ pub(super) fn check_directory(path: &Path) -> Result<()> {
 /// An unlocked file alone says nothing about who created the surrounding directory.
 /// Bind the marker to this stage before making the lock name visible to recovery.
 #[implements("FR-063-AC-7", "FR-063-AC-11")]
-pub(in crate::lifecycle) fn stage_owner(path: &Path) -> Result<[u8; 32]> {
+pub(in crate::lifecycle) fn stage_owner(path: &Path, owner: &File) -> Result<[u8; 32]> {
     let mut identity = path.as_os_str().as_encoded_bytes().to_vec();
     #[cfg(unix)]
     {
@@ -35,6 +35,9 @@ pub(in crate::lifecycle) fn stage_owner(path: &Path) -> Result<[u8; 32]> {
         let metadata = path.symlink_metadata().map_err(|_| storage())?;
         identity.extend_from_slice(&metadata.dev().to_le_bytes());
         identity.extend_from_slice(&metadata.ino().to_le_bytes());
+        let marker = owner.metadata().map_err(|_| storage())?;
+        identity.extend_from_slice(&marker.dev().to_le_bytes());
+        identity.extend_from_slice(&marker.ino().to_le_bytes());
     }
     Ok(super::hash_key(&identity))
 }
@@ -48,7 +51,7 @@ pub(super) fn abandoned(path: &Path) -> Result<()> {
     let Ok(mut owner) = open_read(&marker) else {
         return Ok(());
     };
-    let tag = stage_owner(path)?;
+    let tag = stage_owner(path, &owner)?;
     let mut bytes = [0; 32];
     let bound = private_lock(&owner, path)
         && owner.metadata().is_ok_and(|file| file.len() == 32)
@@ -56,7 +59,7 @@ pub(super) fn abandoned(path: &Path) -> Result<()> {
         && bytes == tag;
     if may_reclaim(bound, false, || owner.try_lock().is_ok())
         && is_current(&owner, &marker)?
-        && stage_owner(path)? == tag
+        && stage_owner(path, &owner)? == tag
     {
         discard(path)?;
     }
@@ -74,10 +77,14 @@ pub(super) fn retired(path: &Path, pin_path: &Path, referenced: bool) -> Result<
     let Ok(pin) = open_read(pin_path) else {
         return Ok(());
     };
+    let Ok(tree) = super::open_tree(path) else {
+        return Ok(());
+    };
     if may_reclaim(private_lock(&pin, path), referenced, || {
-        pin.try_lock().is_ok()
+        pin.try_lock().is_ok() && tree.try_lock().is_ok()
     }) && is_current(&pin, pin_path)?
         && seal_tree(path, ArtifactLimits::default()).is_ok_and(|actual| actual == seal)
+        && is_current(&tree, path)?
     {
         discard(path)?;
     }

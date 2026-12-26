@@ -433,13 +433,16 @@ impl Store {
         match &result {
             Ok(()) => control.record(scope(key, publishing, ScopePhase::Settled(candidate.id))),
             Err(error)
-                if error.code() == LifecycleCode::PublicationUncertain
-                    || error.code() == LifecycleCode::RetirementUnconfirmed
-                        && matches!(self.marker().try_exists(), Ok(true)) =>
+                if error.code() == LifecycleCode::RetirementUnconfirmed
+                    && matches!(self.marker().try_exists(), Ok(false)) =>
             {
-                control.record(scope(key, publishing, ScopePhase::Uncertain));
+                control.record(scope(
+                    key,
+                    publishing,
+                    ScopePhase::RetirementPending(candidate.id),
+                ));
             }
-            Err(_) => {}
+            Err(_) => control.record(scope(key, publishing, ScopePhase::Uncertain)),
         }
         result?;
         Ok(publication)
@@ -543,14 +546,14 @@ impl Store {
         if intent.is_some() {
             self.confirm(control)?;
         }
+        let previous = if intent.is_some() {
+            ScopePhase::Uncertain
+        } else {
+            ScopePhase::RetirementPending(id)
+        };
+        let key = scope_key(&self.scope)?;
         self.retire(control, &committed, intent.is_some())?;
-        if intent.is_some() {
-            control.record(scope(
-                scope_key(&self.scope)?,
-                ScopePhase::Uncertain,
-                ScopePhase::Settled(id),
-            ));
-        }
+        control.record(scope(key, previous, ScopePhase::Settled(id)));
         Ok(Publication {
             phase: CommitPhase::Repaired,
             ..committed
@@ -799,6 +802,11 @@ impl Store {
                 return self.confirm_content(&stage.seal, control);
             }
             pin_guard.try_lock().map_err(|_| mismatch())?;
+            let tree = open_tree(&target)?;
+            tree.try_lock().map_err(|_| mismatch())?;
+            if !is_current(&tree, &target)? {
+                return Err(mismatch());
+            }
             fs::rename(&target, stage.directory.path().join("damaged")).map_err(|_| storage())?;
         }
         if seal_tree(&stage.content(), limits)? != stage.seal {
@@ -832,10 +840,23 @@ impl Store {
         &self,
         seal: &ArtifactDigest,
         limits: ArtifactLimits,
-    ) -> Result<(File, PathBuf)> {
+    ) -> Result<(ContentGuard, PathBuf)> {
         let pin = open_read(&self.pin_path(seal)).map_err(|_| mismatch())?;
         pin.lock_shared().map_err(|_| storage())?;
-        Ok((pin, self.verify(seal, limits)?))
+        let path = self.content(seal);
+        let tree = open_tree(&path).map_err(|_| mismatch())?;
+        tree.lock_shared().map_err(|_| storage())?;
+        self.verify(seal, limits)?;
+        if !is_current(&tree, &path)? || !is_current(&pin, &self.pin_path(seal))? {
+            return Err(mismatch());
+        }
+        Ok((
+            ContentGuard {
+                _pin: pin,
+                _tree: tree,
+            },
+            path,
+        ))
     }
 
     fn pin_path(&self, seal: &ArtifactDigest) -> PathBuf {
@@ -843,6 +864,30 @@ impl Store {
             .join("pins")
             .join(seal.as_str().trim_start_matches("sha256:"))
     }
+}
+
+/// The tree itself remains locked even if the named pin is displaced.
+pub(super) struct ContentGuard {
+    _pin: File,
+    _tree: File,
+}
+
+#[cfg(unix)]
+fn open_tree(path: &Path) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| storage())
+}
+
+#[cfg(not(unix))]
+fn open_tree(_: &Path) -> Result<File> {
+    Err(storage())
 }
 
 /// Whether only the owner may access a record.
