@@ -90,7 +90,9 @@ fn drifted_and_pending_status_is_a_warning_without_success_text() -> TestResult 
     );
     assert!(status.stdout.contains("drifted: missing docs.example.dev"));
     assert!(status.stdout.contains("application exposure pending"));
-    assert!(status.stdout.contains("tunnel_exposure_unproven"));
+    assert!(status
+        .stdout
+        .contains("One or more recorded exposures are not proven."));
     assert!(
         !status
             .stdout
