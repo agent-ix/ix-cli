@@ -14,11 +14,12 @@ use serde_json::value::RawValue;
 
 use super::artifact::{ArtifactLimits, Stage, mismatch, unsafe_artifact};
 use super::authority::ungranted;
+use super::events::{self, ModuleLifecycleEvent, ModulePhase};
 use super::model::{
     Activation, ActivationId, Admission, AdmissionContext, ArtifactAccess, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
-    FailurePoint, GenerationId, LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError,
-    HistoryReason, ModuleListing, Publication, Receipt, ReceiptId, ReceiptState, Result, TrustId,
+    FailurePoint, GenerationId, HistoryReason, LifecycleCause, LifecycleCode, LifecycleControl,
+    LifecycleError, ModuleListing, Publication, Receipt, ReceiptId, ReceiptState, Result, TrustId,
     invalid, storage,
 };
 use super::store::{Snapshot, Store, scope_key};
@@ -646,6 +647,14 @@ impl<'a, A: Admission> Installer<'a, A> {
                 return Ok(result);
             }
         }
+        for request in plan.requests() {
+            control.record(events::module(
+                request.identity,
+                None,
+                ModulePhase::Unseen,
+                ModulePhase::Discovered,
+            ));
+        }
         let prepared = self.prepare(plan, link.as_ref(), link_binding, access, adapter, control)?;
         self.validate_approval(plan)?;
         for request in plan.requests() {
@@ -815,9 +824,11 @@ impl<'a, A: Admission> Installer<'a, A> {
                 if let Some(retained) = self.retained_candidate(request)? {
                     retained
                 } else {
+                    let bytes = self.artifacts.open(request, access)?;
+                    control.record(ModuleLifecycleEvent::Download(node.identity().clone()));
                     Sealed::Package(Stage::package(
                         &self.store.stage_directory()?,
-                        self.artifacts.open(request, access)?,
+                        bytes,
                         &node.identity().digest,
                         self.limits,
                     )?)
@@ -842,6 +853,12 @@ impl<'a, A: Admission> Installer<'a, A> {
             {
                 return Err(admission_mismatch());
             }
+            control.record(events::module(
+                node.identity(),
+                None,
+                ModulePhase::Discovered,
+                ModulePhase::Verified,
+            ));
             prepared.push(Prepared {
                 party: plan.party(node.identity()),
                 assignments: assignments_for(plan, node),
@@ -937,8 +954,28 @@ impl<'a, A: Admission> Installer<'a, A> {
             receipts: ids.clone(),
         };
         let publication = if phase == CommitPhase::Installed {
-            self.store
-                .commit(predecessor, snapshot, publication, control)?
+            let result = self
+                .store
+                .commit(predecessor, snapshot, publication, control);
+            if result.is_ok()
+                || result
+                    .as_ref()
+                    .is_err_and(|error| error.code() == LifecycleCode::RetirementUnconfirmed)
+            {
+                for receipt in snapshot
+                    .receipts
+                    .iter()
+                    .filter(|receipt| receipt.id.generation == snapshot.id)
+                {
+                    control.record(events::module(
+                        &receipt.artifact,
+                        Some(receipt.id),
+                        ModulePhase::Verified,
+                        ModulePhase::Installed,
+                    ));
+                }
+            }
+            result?
         } else {
             publication
         };
@@ -1051,7 +1088,31 @@ impl<'a, A: Admission> Installer<'a, A> {
         }
         cancellation(control)?;
         let id = self.store.allocate(predecessor)?;
+        let mut changes = Vec::new();
         for mut activation in proposed {
+            let displaced = snapshot
+                .active
+                .iter()
+                .find(|item| item.module == activation.module)
+                .map(|item| item.receipt);
+            if displaced != Some(activation.receipt) {
+                if let Some(old) = displaced {
+                    let receipt = snapshot.receipt(old).ok_or_else(invalid)?;
+                    changes.push(events::module(
+                        &receipt.artifact,
+                        Some(old),
+                        ModulePhase::Active,
+                        ModulePhase::Superseded,
+                    ));
+                }
+                let receipt = snapshot.receipt(activation.receipt).ok_or_else(invalid)?;
+                changes.push(events::module(
+                    &receipt.artifact,
+                    Some(receipt.id),
+                    ModulePhase::Unknown,
+                    ModulePhase::Active,
+                ));
+            }
             snapshot
                 .active
                 .retain(|current| current.module != activation.module);
@@ -1068,7 +1129,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         validate_active(&snapshot, scope_key(self.store.scope())?)?;
         self.check_selected_trust(&snapshot, ids, authority)?;
         self.check_registries(&snapshot)?;
-        self.store.commit(
+        let result = self.store.commit(
             predecessor,
             &snapshot,
             Publication {
@@ -1077,7 +1138,9 @@ impl<'a, A: Admission> Installer<'a, A> {
                 receipts: ids.to_owned(),
             },
             control,
-        )
+        );
+        events::committed(control, &result, changes);
+        result
     }
 
     #[implements("FR-062-AC-8", "FR-062-AC-11", "FR-200-AC-6")]
@@ -1243,6 +1306,19 @@ impl<'a, A: Admission> Installer<'a, A> {
             ));
         }
         let predecessor = snapshot.id;
+        let changes = snapshot
+            .receipts
+            .iter()
+            .filter(|receipt| ids.contains(&receipt.id))
+            .map(|receipt| {
+                events::module(
+                    &receipt.artifact,
+                    Some(receipt.id),
+                    events::previous(&snapshot, receipt.id),
+                    ModulePhase::Removed,
+                )
+            })
+            .collect();
         let removed = snapshot
             .receipts
             .iter()
@@ -1257,7 +1333,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             .retain(|activation| !ids.contains(&activation.receipt));
         cancellation(control)?;
         snapshot.id = self.store.allocate(predecessor)?;
-        self.store.commit(
+        let result = self.store.commit(
             predecessor,
             &snapshot,
             Publication {
@@ -1266,7 +1342,9 @@ impl<'a, A: Admission> Installer<'a, A> {
                 receipts: removed,
             },
             control,
-        )
+        );
+        events::committed(control, &result, changes);
+        result
     }
 
     fn selected<'b>(
@@ -1346,7 +1424,10 @@ impl<'a, A: Admission> Installer<'a, A> {
             let (state, reason) = if activation.is_some() {
                 (ReceiptState::Active, None)
             } else {
-                (ReceiptState::Unknown, Some(HistoryReason::HistoryUnrecorded))
+                (
+                    ReceiptState::Unknown,
+                    Some(HistoryReason::HistoryUnrecorded),
+                )
             };
             rows.push(ModuleListing {
                 state,

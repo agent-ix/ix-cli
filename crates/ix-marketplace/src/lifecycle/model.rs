@@ -573,6 +573,9 @@ pub enum FailurePoint {
 
 /// Injectable cancellation and I/O boundary for lifecycle operations.
 pub trait LifecycleControl {
+    /// Records evidence without performing any terminal or provider I/O under the writer lock.
+    fn record(&self, _event: super::ModuleLifecycleEvent) {}
+
     /// Returns whether the caller requested cancellation.
     fn cancelled(&self) -> bool {
         false

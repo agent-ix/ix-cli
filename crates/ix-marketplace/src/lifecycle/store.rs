@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
 use super::artifact::{ArtifactLimits, Stage, hash_key, mismatch, seal_tree, sync_dir};
+use super::events::{ScopePhase, scope};
 use super::model::{
     Activation, CommitPhase, FailurePoint, GenerationId, LifecycleCode, LifecycleControl,
     LifecycleError, Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
@@ -342,6 +343,13 @@ impl Store {
                 .checkpoint(FailurePoint::EnrollmentSync)
                 .map_err(|_| storage())?;
             confirm_path(&self.enrollment)?;
+            if !enrolled {
+                control.record(scope(
+                    scope_key(&self.scope)?,
+                    ScopePhase::NeverEnrolled,
+                    ScopePhase::Settled(snapshot.id),
+                ));
+            }
         }
         Ok(())
     }
@@ -408,17 +416,32 @@ impl Store {
             phase: publication.phase,
             receipts: publication.receipts.clone(),
         };
+        let key = scope_key(&self.scope)?;
         write(&self.marker(), &intent).map_err(|_| uncertain())?;
-        replace(
+        let publishing = ScopePhase::Publishing(candidate.id);
+        control.record(scope(key, ScopePhase::Settled(predecessor), publishing));
+        let result = replace(
             &self.pointer(),
             &Pointer {
                 version: FORMAT,
                 id: candidate.id,
             },
         )
-        .map_err(|_| uncertain())?;
-        self.confirm(control)?;
-        self.retire(control, &publication, true)?;
+        .map_err(|_| uncertain())
+        .and_then(|()| self.confirm(control))
+        .and_then(|()| self.retire(control, &publication, true));
+        match &result {
+            Ok(()) => control.record(scope(key, publishing, ScopePhase::Settled(candidate.id))),
+            Err(error)
+                if error.code() == LifecycleCode::PublicationUncertain
+                    || error.code() == LifecycleCode::RetirementUnconfirmed
+                        && matches!(self.marker().try_exists(), Ok(true)) =>
+            {
+                control.record(scope(key, publishing, ScopePhase::Uncertain));
+            }
+            Err(_) => {}
+        }
+        result?;
         Ok(publication)
     }
 
@@ -521,6 +544,13 @@ impl Store {
             self.confirm(control)?;
         }
         self.retire(control, &committed, intent.is_some())?;
+        if intent.is_some() {
+            control.record(scope(
+                scope_key(&self.scope)?,
+                ScopePhase::Uncertain,
+                ScopePhase::Settled(id),
+            ));
+        }
         Ok(Publication {
             phase: CommitPhase::Repaired,
             ..committed

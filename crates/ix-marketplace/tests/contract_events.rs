@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Publication evidence from real private linked receipts.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+#[path = "lifecycle/fixture.rs"]
+#[allow(dead_code, reason = "only the linked provider is exercised here")]
+mod fixture;
+
+use std::io::{self, Write};
+
+use fixture::{Fixture, Package};
+use ix_marketplace::lifecycle::{
+    ArtifactAccess, CommitPhase, FailurePoint, LifecycleCode, LifecycleControl, LifecycleError,
+    ModuleLifecycleEvent as Event, ModulePhase, ModuleReport, Publication, ScopePhase,
+    Uninterrupted,
+};
+use ix_trace_rs::trace;
+
+fn install(
+    fixture: &Fixture,
+    control: &dyn LifecycleControl,
+    sink: &mut impl FnMut(Event),
+) -> Result<Publication, LifecycleError> {
+    let installer = fixture.installer();
+    let link = installer.capture_link(&fixture.link_dir("credential-canary"), &Uninterrupted)?;
+    let plan = installer.plan(
+        fixture.lock(&[&Package::linked(link.digest())]),
+        true,
+        Some(&link),
+    )?;
+    let approval = plan.authorize(|_| true)?;
+    installer.observed(sink).install(
+        &plan,
+        &approval,
+        Some(link),
+        ArtifactAccess::Offline,
+        control,
+    )
+}
+
+#[test]
+#[trace("FR-207-AC-1", "FR-207-AC-4", "FR-207-AC-5")]
+fn two_commits_have_one_report_and_status_replays_no_effect() {
+    use ModulePhase::{Active, Discovered, Installed, Unseen, Verified};
+    use ScopePhase::{NeverEnrolled, Publishing, Settled};
+    let fixture = Fixture::new();
+    let mut events = Vec::new();
+    let result = install(&fixture, &Uninterrupted, &mut |event| events.push(event)).unwrap();
+    let [
+        Event::Module(discovered),
+        Event::Module(verified),
+        Event::Scope(genesis),
+        Event::Scope(first),
+        Event::Scope(retained),
+        Event::Module(installed),
+        Event::Scope(second),
+        Event::Scope(selected),
+        Event::Module(active),
+        Event::Finished(report),
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!((discovered.from, discovered.to), (Unseen, Discovered));
+    assert_eq!((verified.from, verified.to), (Discovered, Verified));
+    assert_eq!(verified.subject, discovered.subject);
+    assert_eq!(genesis.from, NeverEnrolled);
+    assert_eq!(first.from, genesis.to);
+    let Publishing(receipt_generation) = first.to else {
+        panic!()
+    };
+    assert_eq!(retained.from, first.to);
+    assert_eq!(retained.to, Settled(receipt_generation));
+    assert_eq!((installed.from, installed.to), (Verified, Installed));
+    assert_eq!(installed.subject.artifact, verified.subject.artifact);
+    assert_eq!(installed.subject.receipt, Some(result.receipts[0]));
+    assert_eq!(second.from, retained.to);
+    assert_eq!(second.to, Publishing(result.generation));
+    assert_eq!(selected.from, second.to);
+    assert_eq!(selected.to, Settled(result.generation));
+    assert_eq!(selected.subject, genesis.subject);
+    assert_eq!(active.subject, installed.subject);
+    assert_eq!((active.from, active.to), (Installed, Active));
+    assert_eq!(
+        serde_json::to_value(report).unwrap(),
+        serde_json::to_value(result).unwrap()
+    );
+    assert!(!format!("{events:?}").contains("credential-canary"));
+
+    events.clear();
+    let rows = fixture
+        .installer()
+        .observed(&mut |event| events.push(event))
+        .list()
+        .unwrap();
+    let [Event::Finished(report)] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(
+        serde_json::to_value(report).unwrap(),
+        serde_json::to_value(rows).unwrap()
+    );
+    assert!(!format!("{events:?}").contains("credential-canary"));
+}
+
+struct Interrupt(FailurePoint);
+
+impl LifecycleControl for Interrupt {
+    fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
+        if point == self.0 {
+            return Err(io::Error::other("credential-canary"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[trace("FR-207-AC-2", "FR-207-AC-4", "FR-207-AC-5")]
+fn failed_effects_never_promote_an_unconfirmed_generation() {
+    for point in [
+        FailurePoint::Staged,
+        FailurePoint::DirectorySync,
+        FailurePoint::GenesisReferenceSync,
+        FailurePoint::EnrollmentSync,
+        FailurePoint::ContentSync,
+        FailurePoint::Prepared,
+        FailurePoint::ReferenceSync,
+        FailurePoint::RetireRemove,
+        FailurePoint::RetireSync,
+        FailurePoint::Installed,
+    ] {
+        let fixture = Fixture::new();
+        let mut events = Vec::new();
+        let error =
+            install(&fixture, &Interrupt(point), &mut |event| events.push(event)).unwrap_err();
+        let Some((Event::Finished(ModuleReport::Failed { code, committed }), prior)) =
+            events.split_last()
+        else {
+            panic!("{point:?} {events:?}");
+        };
+        assert_eq!(*code, error.code());
+        assert_eq!(
+            committed.as_ref().map(|p| p.generation),
+            error.committed().map(|p| p.generation)
+        );
+        assert!(!format!("{events:?}").contains("credential-canary"));
+        let durable = matches!(
+            point,
+            FailurePoint::Installed | FailurePoint::RetireRemove | FailurePoint::RetireSync
+        );
+        assert_eq!(prior.iter().any(|event| matches!(event, Event::Module(change) if change.to == ModulePhase::Installed)), durable, "{point:?}");
+        assert!(!prior.iter().any(|event| matches!(
+            event,
+            Event::Finished(_)
+                | Event::Module(ix_lifecycle::Transition {
+                    to: ModulePhase::Active,
+                    ..
+                })
+        )));
+        if point == FailurePoint::ReferenceSync {
+            assert_eq!(*code, LifecycleCode::PublicationUncertain);
+            assert!(
+                matches!(prior.last(), Some(Event::Scope(change)) if change.to == ScopePhase::Uncertain)
+            );
+            events.clear();
+            let repaired = fixture
+                .installer()
+                .observed(&mut |event| events.push(event))
+                .repair(&Uninterrupted)
+                .unwrap();
+            assert!(
+                matches!(events.as_slice(), [Event::Scope(change), Event::Finished(_)] if change.from == ScopePhase::Uncertain && change.to == ScopePhase::Settled(repaired.generation))
+            );
+        }
+    }
+}
+
+#[test]
+#[trace("FR-207-AC-3")]
+fn a_broken_writer_cannot_cancel_activation() {
+    let fixture = Fixture::new();
+    let mut writes = 0;
+    let mut closed = |_: Event| {
+        let mut output = std::io::Cursor::new(&mut [][..]);
+        assert!(output.write_all(b"event").is_err());
+        writes += 1;
+    };
+    let result = install(&fixture, &Uninterrupted, &mut closed).unwrap();
+    assert_eq!(result.phase, CommitPhase::Active);
+    assert_eq!(writes, 10);
+    assert_eq!(
+        fixture.installer().list().unwrap()[0].receipt,
+        result.receipts[0]
+    );
+}
