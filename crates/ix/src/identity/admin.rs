@@ -279,7 +279,7 @@ fn execute(
     })?;
     let failure = remote_failure(&result);
     let named_absent = matches!(
-        (menu, result.code, failure.as_deref()),
+        (&menu, result.code, failure.as_deref()),
         (Menu::Recover, Some(4), Some("no_admin_found"))
     ) && selector.is_some();
     if !named_absent && (result.code == Some(0) || failure.is_some()) {
