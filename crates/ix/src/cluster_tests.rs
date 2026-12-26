@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 use clap::ArgMatches;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{
-    ApiConnection, ApiReadiness, Cluster, CommandRequest, CommandResult, Context, Environment,
-    Error, ErrorCode, Executor, LocalReport, Program, Target,
+    ApiConnection, ApiReadiness, ClusterState, CommandRequest, CommandResult, Context, Environment,
+    Error, ErrorCode, Executor, LocalReport, Program,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
 
-use super::{InvocationOutput, ListingRow, Route, perform, render_power_failure};
+use super::{InvocationOutput, ListingRow, Route, render_power_failure, run_on};
 use crate::diagnostics::HostError;
 use crate::dispatch::{BaseDistribution, BuiltinRoute, Providers};
 use crate::terminal::Terminal;
@@ -31,7 +31,11 @@ const WORKER: &str = "fixture-worker";
 
 /// One synthetic kind cluster with a running control plane and a stopped worker.
 pub(crate) struct SyntheticKind {
+    name: &'static str,
+    host_target: Option<&'static str>,
     present: Cell<bool>,
+    control_running: Cell<bool>,
+    has_worker: bool,
     worker_running: Cell<bool>,
     refuse_worker: bool,
     kubeconfig: Kubeconfig,
@@ -41,6 +45,7 @@ pub(crate) struct SyntheticKind {
     started: Instant,
     paused: Cell<Duration>,
     deletions: Cell<usize>,
+    changes: RefCell<Vec<String>>,
     unexpected: RefCell<Vec<String>>,
 }
 
@@ -75,7 +80,11 @@ impl Observation {
 impl Default for SyntheticKind {
     fn default() -> Self {
         Self {
+            name: NAME,
+            host_target: Some(NAME),
             present: Cell::new(true),
+            control_running: Cell::new(true),
+            has_worker: true,
             worker_running: Cell::new(false),
             refuse_worker: false,
             kubeconfig: Kubeconfig::Available,
@@ -85,6 +94,7 @@ impl Default for SyntheticKind {
             started: Instant::now(),
             paused: Cell::new(Duration::ZERO),
             deletions: Cell::new(0),
+            changes: RefCell::default(),
             unexpected: RefCell::default(),
         }
     }
@@ -99,17 +109,19 @@ impl SyntheticKind {
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
         lock_root: &Path,
     ) -> Result<ExitCode, HostError> {
-        let bound = Cluster::connect(
-            self,
-            Target::try_new(Some(OsStr::new(NAME)))?,
+        run_on(
+            route,
+            args,
+            output,
+            self.host_target.map(OsStr::new),
             Environment {
                 docker_context: None,
                 docker_host: Some(OsStr::new("unix:///unreachable-fixture.sock")),
                 kubeconfig: None,
                 lock_root,
             },
-        )?;
-        perform(route, args, output, &bound, self)
+            self,
+        )
     }
 
     /// Named kind deletions observed by the provider.
@@ -117,22 +129,22 @@ impl SyntheticKind {
         self.deletions.get()
     }
 
-    fn container(name: &str, id: &str, running: bool) -> serde_json::Value {
+    fn container(&self, name: &str, id: &str, running: bool) -> serde_json::Value {
         json!({
             "Id": id.repeat(64),
             "Name": format!("/{name}"),
-            "Config": {"Labels": {"io.x-k8s.kind.cluster": NAME}},
+            "Config": {"Labels": {"io.x-k8s.kind.cluster": self.name}},
             "State": {"Running": running},
         })
     }
 
-    fn client_config() -> serde_json::Value {
+    fn client_config(&self) -> serde_json::Value {
         json!({
             "apiVersion": "v1", "kind": "Config",
-            "clusters": [{"name": NAME, "cluster": {
+            "clusters": [{"name": self.name, "cluster": {
                 "server": "https://127.0.0.1:54321", "certificate-authority-data": "VEFSR0VU",
             }}],
-            "contexts": [{"name": "kind-fixture", "context": {"cluster": NAME, "user": "admin"}}],
+            "contexts": [{"name": format!("kind-{}", self.name), "context": {"cluster": self.name, "user": "admin"}}],
             "users": [{"name": "admin", "user": {"token": "synthetic-token"}}],
             "current-context": "unrelated",
         })
@@ -154,61 +166,82 @@ impl Executor for SyntheticKind {
             .map(|arg| arg.to_string_lossy())
             .collect();
         let args: Vec<_> = args.iter().map(AsRef::as_ref).collect();
-        let worker = "b".repeat(64);
+        let control = format!("{}-control-plane", self.name);
+        let worker = format!("{}-worker", self.name);
+        let control_id = "a".repeat(64);
+        let worker_id = "b".repeat(64);
+        let cluster = self.name;
+        let context = format!("kind-{cluster}");
         Ok(match (request.program, args.as_slice()) {
             (Program::Docker, ["info", ..]) => reply(0, "fixture-daemon"),
-            (Program::Docker, ["inspect", ..]) => reply(
-                0,
-                json!([
-                    Self::container(CONTROL, "a", true),
-                    Self::container(WORKER, "b", self.worker_running.get()),
-                ])
-                .to_string(),
-            ),
-            (Program::Docker, ["start", "--", id]) if *id == worker => {
+            (Program::Docker, ["inspect", "--type=container", "--", node, rest @ ..])
+                if *node == control
+                    && ((!self.has_worker && rest.is_empty())
+                        || (self.has_worker && *rest == [worker.as_str()])) =>
+            {
+                let mut containers =
+                    vec![self.container(&control, "a", self.control_running.get())];
+                if self.has_worker {
+                    containers.push(self.container(&worker, "b", self.worker_running.get()));
+                }
+                reply(0, json!(containers).to_string())
+            }
+            (Program::Docker, [operation @ ("start" | "stop"), "--", id]) if *id == control_id => {
+                self.control_running.set(*operation == "start");
+                self.changes
+                    .borrow_mut()
+                    .push(format!("{operation} {control}"));
+                reply(0, "")
+            }
+            (Program::Docker, ["start", "--", id]) if self.has_worker && *id == worker_id => {
                 self.worker_running.set(!self.refuse_worker);
                 reply(i32::from(self.refuse_worker), "")
             }
             (Program::Kind, ["get", "clusters"]) => reply(
                 0,
                 if self.present.get() {
-                    "fixture\nneighbor\n"
+                    format!("{cluster}\nneighbor\n")
                 } else {
-                    "neighbor\n"
+                    "neighbor\n".into()
                 },
             ),
-            (Program::Kind, ["get", "nodes", "--name", NAME]) => {
-                reply(0, format!("{CONTROL}\n{WORKER}\n"))
+            (Program::Kind, ["get", "nodes", "--name", name]) if *name == cluster => {
+                let nodes = if self.has_worker {
+                    format!("{control}\n{worker}\n")
+                } else {
+                    format!("{control}\n")
+                };
+                reply(0, nodes)
             }
-            (Program::Kind, ["get", "kubeconfig", "--name", NAME]) => match self.kubeconfig {
-                Kubeconfig::Available => reply(0, Self::client_config().to_string()),
-                Kubeconfig::Failed => reply(1, ""),
-                Kubeconfig::TimedOut => {
-                    return Err(Error::new(ErrorCode::Timeout, "Synthetic kind timeout."));
+            (Program::Kind, ["get", "kubeconfig", "--name", name]) if *name == cluster => {
+                match self.kubeconfig {
+                    Kubeconfig::Available => reply(0, self.client_config().to_string()),
+                    Kubeconfig::Failed => reply(1, ""),
+                    Kubeconfig::TimedOut => {
+                        return Err(Error::new(ErrorCode::Timeout, "Synthetic kind timeout."));
+                    }
                 }
-            },
-            (Program::Kubectl, ["config", "view", ..]) => {
-                reply(0, Self::client_config().to_string())
             }
-            (Program::Kubectl, ["--context", "kind-fixture", "get", "nodes", "-o", "json"]) => {
+            (Program::Kubectl, ["config", "view", ..]) => {
+                reply(0, self.client_config().to_string())
+            }
+            (Program::Kubectl, ["--context", name, "get", "nodes", "-o", "json"])
+                if *name == context =>
+            {
                 self.nodes.read()?
             }
-            (
-                Program::Kubectl,
-                [
-                    "--context",
-                    "kind-fixture",
-                    "get",
-                    "pods",
-                    "-A",
-                    "-o",
-                    "json",
-                ],
-            ) => self.pods.read()?,
-            (Program::Kubectl, ["--context", "kind-fixture", "get", _, "-A", "-o", "json"]) => {
+            (Program::Kubectl, ["--context", name, "get", "pods", "-A", "-o", "json"])
+                if *name == context =>
+            {
+                self.pods.read()?
+            }
+            (Program::Kubectl, ["--context", name, "get", _, "-A", "-o", "json"])
+                if *name == context =>
+            {
                 reply(0, json!({"items": []}).to_string())
             }
-            (Program::Kind, ["delete", "cluster", "--name", NAME]) => {
+            (Program::Kind, ["delete", "cluster", "--name", name]) if *name == cluster => {
+                self.changes.borrow_mut().push(format!("delete {cluster}"));
                 self.deletions.set(self.deletions.get() + 1);
                 self.present.set(false);
                 reply(0, "")
@@ -232,7 +265,7 @@ impl Executor for SyntheticKind {
     }
 
     fn api_readiness(&self, context: &Context, _timeout: Duration) -> Result<ApiReadiness, Error> {
-        assert_eq!(context.name(), "kind-fixture");
+        assert_eq!(context.name(), format!("kind-{}", self.name));
         Ok(self.readiness)
     }
 
@@ -264,6 +297,8 @@ impl Providers for SyntheticRoute<'_> {
         let route = match route.0.as_slice() {
             ["local", "status" | "list"] | ["local", "cluster", "status"] => Route::Status,
             ["local", "cluster", "start"] => Route::Start,
+            ["local", "cluster", "stop"] => Route::Stop,
+            ["local", "cluster", "down"] => Route::Down,
             path => return Err(HostError::BuiltinUnavailable(path.join(" "))),
         };
         self.kind.run(route, args, output, self.lock_root)
@@ -339,6 +374,52 @@ fn start(kind: &SyntheticKind, auto_start: bool) -> Result<Outcome, Box<dyn std:
 }
 
 const STATUS_ROUTES: [&[&str]; 2] = [&["local", "status"], &["local", "cluster", "status"]];
+
+#[test]
+#[trace("FR-204-AC-3")]
+fn native_routes_discover_and_operate_on_the_default_npm_cluster()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    // npm leaves a single control plane, with no ix-owned inventory to import.
+    let kind = SyntheticKind {
+        name: "platform",
+        host_target: None,
+        has_worker: false,
+        nodes: Observation::Reply(json!({"items": [{
+            "metadata": {"name": "platform-control-plane", "creationTimestamp": "2026-01-01T00:00:00Z"},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }]}).to_string()),
+        ..SyntheticKind::default()
+    };
+    let run = |args| -> Result<String, Box<dyn std::error::Error>> {
+        let result = run_route(&kind, root.path(), args)?;
+        assert_eq!(result.exit, ExitCode::SUCCESS, "{}", result.stderr);
+        Ok(result.stdout)
+    };
+    let state = || -> Result<ClusterState, Box<dyn std::error::Error>> {
+        let output = run(&["local", "cluster", "status", "--json"])?;
+        let report: LocalReport = serde_json::from_str(&output)?;
+        assert_eq!(report.cluster.name, "platform");
+        Ok(report.cluster.state)
+    };
+    assert_eq!(state()?, ClusterState::Ready);
+    run(&["local", "cluster", "stop"])?;
+    assert_eq!(state()?, ClusterState::Halted);
+    run(&["local", "cluster", "start"])?;
+    assert_eq!(state()?, ClusterState::Ready);
+    let deleted = run(&["local", "cluster", "down", "--yes"])?;
+    assert!(deleted.contains("Cluster platform deleted."), "{deleted}");
+    assert_eq!(state()?, ClusterState::Absent);
+    assert_eq!(
+        *kind.changes.borrow(),
+        [
+            "stop platform-control-plane",
+            "start platform-control-plane",
+            "delete platform"
+        ]
+    );
+    Ok(())
+}
 
 /// A ready control plane and a worker. The creation time lies in the future, which keeps the
 /// rendered age fixed.

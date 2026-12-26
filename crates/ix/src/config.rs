@@ -111,7 +111,8 @@ pub(crate) fn run(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let action = Action::parse(route, args)?;
-    let store = ConfigStore::new(invocation_roots(args)?, &NAMESPACES)?;
+    let store = ConfigStore::new(invocation_roots(args)?, &NAMESPACES)?
+        .with_telemetry_confirmation_check(crate::telemetry::file_opt_in);
     let (title, rows, completion) = match action {
         Action::Get { namespace, key } => {
             let snapshot = store.snapshot(namespace, &process_env, &[])?;
@@ -288,7 +289,10 @@ pub(crate) fn report_unconfirmed(
     let Ok(store) = ConfigStore::new(roots, &NAMESPACES) else {
         return;
     };
-    for setting in store.doubtful_settings() {
+    for setting in store
+        .with_telemetry_confirmation_check(crate::telemetry::file_opt_in)
+        .doubtful_settings()
+    {
         let effect = match setting {
             CoercedSetting::Telemetry => "It does not turn telemetry on until you confirm it.",
             CoercedSetting::UpdateCheck | CoercedSetting::ExternalDomain => {

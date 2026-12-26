@@ -198,7 +198,7 @@ pub(in crate::age_store) fn set(
         digest,
         original,
     };
-    observed.replace(&values, &key, cancelled)
+    observed.commit(&values, &key, cancelled, || rustix::fs::fsync(&blobs))
 }
 
 #[implements("FR-204-AC-1", "FR-204-AC-2")]
@@ -228,14 +228,7 @@ pub(in crate::age_store) fn delete(
         digest,
         original: Some(ciphertext),
     };
-    if values.0.is_empty() {
-        fs::check_cancelled(cancelled)?;
-        observed.require_unchanged()?;
-        fs::remove_file(&blobs, &name)?;
-        fs::sync_after_publish(&blobs)?;
-    } else {
-        observed.replace(&values, &key, cancelled)?;
-    }
+    observed.commit(&values, &key, cancelled, || rustix::fs::fsync(&blobs))?;
     Ok(DeleteStatus::Deleted)
 }
 
@@ -251,12 +244,42 @@ struct Observed<'a> {
 }
 
 impl Observed<'_> {
+    #[implements("FR-204-AC-2")]
     fn require_unchanged(&self) -> Result<(), SecretsError> {
-        if identity(self.store)?.0 != self.digest || stored(self.blobs, self.name)? != self.original
-        {
+        match identity(self.store) {
+            Ok((digest, _)) if digest == self.digest => (),
+            Ok(_) => return Err(Code::AgeBusy.into()),
+            Err(error) => match error.code() {
+                Code::IdentityMissing
+                | Code::IdentityInvalid
+                | Code::AgeLimit
+                | Code::AgeAlias
+                | Code::PermissionsDenied => return Err(Code::AgeBusy.into()),
+                _ => return Err(error),
+            },
+        }
+        if stored(self.blobs, self.name)? != self.original {
             return Err(Code::AgeBusy.into());
         }
         Ok(())
+    }
+
+    #[implements("FR-204-AC-2")]
+    fn commit(
+        &self,
+        values: &Secrets,
+        key: &Identity,
+        cancelled: &dyn Fn() -> bool,
+        confirm: impl FnOnce() -> rustix::io::Result<()>,
+    ) -> Result<(), SecretsError> {
+        if values.0.is_empty() {
+            fs::check_cancelled(cancelled)?;
+            self.require_unchanged()?;
+            fs::remove_file(self.blobs, self.name)?;
+        } else {
+            self.replace(values, key, cancelled)?;
+        }
+        confirm().map_err(|_| Code::AgeCommitUnconfirmed.into())
     }
 
     fn replace(
@@ -276,8 +299,7 @@ impl Observed<'_> {
             // The first failure is the one to report. The next writer also clears the stage.
             drop(fs::remove_file(self.blobs, PENDING_BLOB));
         }
-        published?;
-        fs::sync_after_publish(self.blobs)
+        published
     }
 }
 
@@ -316,4 +338,69 @@ fn stage(directory: &Directory, name: &str, bytes: &[u8]) -> Result<(), SecretsE
         fs::remove_file(directory, name)?;
     }
     fs::write(directory, name, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ix_trace_rs::trace;
+
+    use super::{
+        BLOBS, Code, IDENTITY, Identity, Observed, PENDING_BLOB, Secrets, Zeroizing, format, fs,
+        identity, stored,
+    };
+
+    #[test]
+    #[trace("FR-204-AC-2")]
+    fn sync_failure_reports_a_visible_shared_replacement_or_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()?;
+        let path = temp.path().canonicalize()?;
+        let store = fs::root(&path, false)?.ok_or("fixture root")?;
+        let blobs = fs::ensure_dir(&store, BLOBS)?;
+        fs::write(
+            &store,
+            IDENTITY,
+            &format::identity_bytes(&Identity::generate()),
+        )?;
+        let (digest, key) = identity(&store)?;
+        let name = "core.age";
+        let values = |value: &str| {
+            Secrets([("example".to_owned(), Zeroizing::new(value.to_owned()))].into())
+        };
+        let original = format::encrypt(&values("before"), &key)?;
+        fs::write(&blobs, name, &original)?;
+        for (next, expected) in [(values("after"), Some("after")), (Secrets::default(), None)] {
+            let observed = Observed {
+                store: &store,
+                blobs: &blobs,
+                name,
+                digest,
+                original: stored(&blobs, name)?,
+            };
+            let failure = observed
+                .commit(&next, &key, &|| false, || Err(rustix::io::Errno::IO))
+                .expect_err("publication succeeded but sync failed");
+            assert_eq!(failure.code(), Code::AgeCommitUnconfirmed);
+            let visible = stored(&blobs, name)?;
+            let decrypted = visible
+                .as_ref()
+                .map(|ciphertext| format::decrypt(ciphertext, &key))
+                .transpose()?;
+            let result = decrypted
+                .as_ref()
+                .and_then(|values| values.0.get("example"))
+                .map(|value| value.as_str());
+            assert_eq!(result, expected);
+            assert_eq!(visible.is_some(), expected.is_some());
+            assert!(fs::file(&blobs, PENDING_BLOB, Code::AgeReadFailed)?.is_none());
+        }
+        Ok(())
+    }
 }

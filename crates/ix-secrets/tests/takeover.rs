@@ -14,7 +14,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 
-use age::x25519::Identity;
+use age::{secrecy::ExposeSecret as _, x25519::Identity};
 use ix_secrets::{
     AgeStores, BackendMode, Declaration, DeleteStatus, LegacyId, ModuleAddress, SecretValue,
     SecretsError, SecretsErrorCode as Code, Session, SystemKeyring,
@@ -323,6 +323,65 @@ fn an_interrupted_or_outdated_write_keeps_the_stored_bytes() -> Result {
     replace(&home.session(), NEVER)?;
     assert!(home.plaintext(CORE)?.contains("replaced"));
     assert_eq!(home.store()?.len(), 2);
+
+    let before = home.store()?;
+    let pending = home.root.join("secrets.d/.write");
+    let fail_publish = || {
+        if pending.exists() {
+            fs::remove_file(&pending).expect("remove the staged namespace before rename");
+        }
+        false
+    };
+    assert_eq!(
+        code(replace(&home.session(), &fail_publish)),
+        Some(Code::AgeWriteFailed)
+    );
+    assert_eq!(home.store()?, before);
+    Ok(())
+}
+
+#[trace("FR-204-AC-2")]
+#[test]
+fn a_changed_identity_is_busy_only_after_a_valid_read() -> Result {
+    let replacement = Identity::generate().to_string();
+    for (changed, initial_error) in [
+        (None, Some(Code::IdentityMissing)),
+        (Some("not an age identity"), Some(Code::IdentityInvalid)),
+        (
+            Some(replacement.expose_secret()),
+            Some(Code::CiphertextInvalid),
+        ),
+    ] {
+        let home = Home::npm()?;
+        let before = fs::read(home.root.join(CORE))?;
+        home.stores().take_over(NEVER)?;
+        let pending = home.root.join("secrets.d/.write");
+        let change_identity = || {
+            if pending.exists() {
+                match changed {
+                    Some(content) => home.write("secrets.key", content.as_bytes()),
+                    None => fs::remove_file(home.root.join("secrets.key")),
+                }
+                .expect("identity change before publication");
+            }
+            false
+        };
+        let write = |check: &dyn Fn() -> bool| {
+            home.session()
+                .set(&declaration(GITHUB), &token("after"), check)
+        };
+        assert_eq!(code(write(&change_identity)), Some(Code::AgeBusy));
+        assert_eq!(fs::read(home.root.join(CORE))?, before);
+        assert!(!pending.exists());
+        match changed {
+            Some(content) => {
+                assert_eq!(fs::read(home.root.join("secrets.key"))?, content.as_bytes())
+            }
+            None => assert!(!home.root.join("secrets.key").exists()),
+        }
+        assert_eq!(code(write(NEVER)), initial_error);
+        assert_eq!(fs::read(home.root.join(CORE))?, before);
+    }
     Ok(())
 }
 
@@ -404,7 +463,7 @@ fn only_the_exact_private_record_gives_authority() -> Result {
     Ok(())
 }
 
-#[trace("FR-204-AC-6", "FR-080-AC-5", "FR-182-AC-2")]
+#[trace("FR-080-AC-5", "FR-182-AC-2")]
 #[test]
 fn a_takeover_covers_no_module_secret_and_no_import() -> Result {
     let home = Home::npm()?;

@@ -13,7 +13,7 @@ use ix_trace_rs::implements;
 use serde_json::Value;
 use tempfile::{Builder, NamedTempFile};
 
-use crate::confirmation::{confirmed, encode_record, stored_true};
+use crate::confirmation::{confirmed, encode_record, stamp_revision, stored_true};
 use crate::schema::Document;
 use crate::snapshot::{set_path, unregistered};
 use crate::{
@@ -32,6 +32,7 @@ const MANAGED: &str = "# Managed by ix — `ix config edit` to modify safely.\n"
 pub struct ConfigStore<'a> {
     roots: ConfigRoots,
     namespaces: &'a [Namespace],
+    telemetry_confirmation_check: Option<fn(&Path) -> bool>,
 }
 
 impl<'a> ConfigStore<'a> {
@@ -44,7 +45,18 @@ impl<'a> ConfigStore<'a> {
         if !namespaces.iter().all(|entry| ids.insert(entry.id())) {
             return Err(ConfigError::InvalidDeclaration("duplicate namespace ID"));
         }
-        Ok(Self { roots, namespaces })
+        Ok(Self {
+            roots,
+            namespaces,
+            telemetry_confirmation_check: None,
+        })
+    }
+
+    /// Use the host's protected consent reader when carrying or reporting telemetry confirmation.
+    #[must_use]
+    pub fn with_telemetry_confirmation_check(mut self, check: fn(&Path) -> bool) -> Self {
+        self.telemetry_confirmation_check = Some(check);
+        self
     }
 
     /// Roots shared by commands in this invocation.
@@ -128,9 +140,9 @@ impl<'a> ConfigStore<'a> {
         let value = namespace.parse_edit(&parts, raw)?;
         ensure_parent(&file)?;
         let _lock = WriterLock::acquire(&file)?;
-        let (mut document, modified) = read_stored(&file)?;
+        let (mut document, observed) = read_stored(&file)?;
         namespace.validate(document.clone())?;
-        let mut doubtful = self.doubtful(namespace, &document, modified);
+        let mut doubtful = self.doubtful(namespace, &document, observed.as_ref());
         doubtful.retain(|setting| !setting.stated_by(key, raw));
         set_path(&mut document, &parts, value);
         let validated = namespace.validate(document)?;
@@ -160,7 +172,7 @@ impl<'a> ConfigStore<'a> {
         let file = self.roots.user_file(namespace.id());
         ensure_parent(&file)?;
         let _lock = WriterLock::acquire(&file)?;
-        let (mut document, modified) = read_stored(&file)?;
+        let (mut document, observed) = read_stored(&file)?;
         // Compare the value after schema defaults, the form in which callers observed it.
         let validated = namespace.validate(document.clone())?;
         if entries(&validated, map).and_then(|entries| entries.get(name)) != expected {
@@ -169,7 +181,7 @@ impl<'a> ConfigStore<'a> {
         if expected.is_none() || !remove {
             return Ok(());
         }
-        let doubtful = self.doubtful(namespace, &document, modified);
+        let doubtful = self.doubtful(namespace, &document, observed.as_ref());
         let mut current = Some(&mut document);
         for part in map.split('.') {
             current = current
@@ -234,18 +246,23 @@ impl<'a> ConfigStore<'a> {
         editor(&staged)?;
         let edited = read_bytes(&staged)?.ok_or(ConfigError::EditorFailed)?;
         let _lock = WriterLock::acquire(&file)?;
-        let (current, modified) = match observe(&file)? {
-            Some((bytes, modified)) => (Some(bytes), modified),
-            None => (None, None),
-        };
-        if current != original {
+        let current = observe(&file)?;
+        let current_contents = current.as_ref().map(|(bytes, _)| bytes.as_slice());
+        if current_contents != original.as_deref() {
             return Err(ConfigError::EditConflict(file));
         }
         let document =
             decode(&file, &edited)?.ok_or_else(|| ConfigError::InvalidYaml(file.clone()))?;
         namespace.validate(document.clone())?;
-        let doubtful = match current.map(|bytes| decode(&file, &bytes)).transpose() {
-            Ok(stored) => self.doubtful(namespace, &stored.flatten().unwrap_or_default(), modified),
+        let doubtful = match current_contents
+            .map(|bytes| decode(&file, bytes))
+            .transpose()
+        {
+            Ok(stored) => self.doubtful(
+                namespace,
+                &stored.flatten().unwrap_or_default(),
+                current.as_ref(),
+            ),
             // The earlier values of a file without a readable mapping are unknown.
             Err(_) => stored_true(namespace.id(), &document),
         };
@@ -269,8 +286,8 @@ impl<'a> ConfigStore<'a> {
             })
             .filter_map(|namespace| {
                 let file = self.roots.user_file(namespace.id());
-                let (document, modified) = read_stored(&file).ok()?;
-                Some(self.doubtful(*namespace, &document, modified))
+                let (document, observed) = read_stored(&file).ok()?;
+                Some(self.doubtful(*namespace, &document, observed.as_ref()))
             })
             .flatten()
             .collect()
@@ -285,30 +302,37 @@ impl<'a> ConfigStore<'a> {
     }
 
     /// Unconfirmed `true` settings in the stored document of a namespace.
+    #[implements("FR-204-AC-4", "FR-204-AC-9")]
     fn doubtful(
         &self,
         namespace: Namespace,
         document: &Document,
-        modified: Option<SystemTime>,
+        observed: Option<&Observed>,
     ) -> BTreeSet<CoercedSetting> {
         let mut settings = stored_true(namespace.id(), document);
         // A record that cannot be read confirms nothing.
         if !settings.is_empty()
-            && let Some(modified) = modified
-            && let Ok(Some(record)) = read_bytes(&self.confirmations(namespace))
+            && let Some((contents, Some(modified))) = observed
+            && let Ok(Some((record, _))) =
+                observe_with(&self.confirmations(namespace), private_confirmation)
         {
-            for confirmed in confirmed(&record, modified) {
-                settings.remove(&confirmed);
+            let mut confirmed = confirmed(&record, contents, *modified);
+            if confirmed.contains(&CoercedSetting::Telemetry)
+                && self
+                    .telemetry_confirmation_check
+                    .is_some_and(|check| !check(self.roots.user()))
+            {
+                confirmed.remove(&CoercedSetting::Telemetry);
             }
+            settings.retain(|setting| !confirmed.contains(setting));
         }
         settings
     }
 
     /// Publish a namespace file under its held lock, and confirm its other `true` settings.
     ///
-    /// The record is published first and names the staged file's modification time, which the
-    /// replacement keeps. If the replacement does not follow, the record fits no file and the
-    /// earlier settings need a new confirmation.
+    /// The record is published first and names the staged file's fresh revision. If replacement
+    /// does not follow, this record cannot confirm the earlier file.
     #[implements("FR-204-AC-8", "FR-204-AC-9")]
     fn commit(
         &self,
@@ -318,19 +342,25 @@ impl<'a> ConfigStore<'a> {
         doubtful: &BTreeSet<CoercedSetting>,
     ) -> Result<(), ConfigError> {
         let file = self.roots.user_file(namespace.id());
-        let staged = stage(&file, contents)?;
         let mut confirmed = stored_true(namespace.id(), document);
         confirmed.retain(|setting| !doubtful.contains(setting));
         let record = self.confirmations(namespace);
-        if !confirmed.is_empty() || record.symlink_metadata().is_ok() {
+        let staged = if !confirmed.is_empty() || record.symlink_metadata().is_ok() {
+            let contents = stamp_revision(contents)
+                .map_err(|error| ConfigError::io("choose a revision for", &file, error))?;
+            check_size(&file, &contents)?;
+            let staged = stage(&file, &contents)?;
             let modified = staged
                 .as_file()
                 .metadata()
                 .and_then(|metadata| metadata.modified())
                 .map_err(|error| ConfigError::io("inspect", &file, error))?;
             ensure_parent(&record)?;
-            publish(&record, &encode_record(modified, confirmed)?)?;
-        }
+            publish(&record, &encode_record(&contents, modified, confirmed)?)?;
+            staged
+        } else {
+            stage(&file, contents)?
+        };
         replace(staged, &file).map_err(|error| ConfigError::io("replace", &file, error))
     }
 }
@@ -409,12 +439,15 @@ pub(crate) fn read_document(path: &Path) -> Result<ConfigFile, ConfigError> {
     })
 }
 
-/// Read a document for an update, with the modification time of the same open file.
-fn read_stored(path: &Path) -> Result<(Document, Option<SystemTime>), ConfigError> {
-    let Some((bytes, modified)) = observe(path)? else {
+/// Read a document for an update, with the bytes and modification time of the open file.
+fn read_stored(path: &Path) -> Result<(Document, Option<Observed>), ConfigError> {
+    let Some(observed) = observe(path)? else {
         return Ok((Document::new(), None));
     };
-    Ok((decode(path, &bytes)?.unwrap_or_default(), modified))
+    Ok((
+        decode(path, &observed.0)?.unwrap_or_default(),
+        Some(observed),
+    ))
 }
 
 fn entries<'a>(document: &'a Document, map: &str) -> Option<&'a Document> {
@@ -436,10 +469,15 @@ fn encode(path: &Path, document: &Document) -> Result<Vec<u8>, ConfigError> {
     let yaml = yaml_serde::to_string(document)
         .map_err(|_| ConfigError::InvalidDeclaration("YAML serialization"))?;
     let contents = format!("{MANAGED}{yaml}").into_bytes();
+    check_size(path, &contents)?;
+    Ok(contents)
+}
+
+fn check_size(path: &Path, contents: &[u8]) -> Result<(), ConfigError> {
     if u64::try_from(contents.len()).map_or(true, |length| length > MAX_CONFIG_FILE_BYTES) {
         return Err(ConfigError::FileTooLarge(path.into()));
     }
-    Ok(contents)
+    Ok(())
 }
 
 fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
@@ -451,6 +489,13 @@ type Observed = (Vec<u8>, Option<SystemTime>);
 
 /// Read a file and the modification time of the same open file.
 fn observe(path: &Path) -> Result<Option<Observed>, ConfigError> {
+    observe_with(path, |_| true)
+}
+
+fn observe_with(
+    path: &Path,
+    verify: impl FnOnce(&fs::Metadata) -> bool,
+) -> Result<Option<Observed>, ConfigError> {
     let Some(file) = open_regular(path)? else {
         return Ok(None);
     };
@@ -467,14 +512,29 @@ fn observe(path: &Path) -> Result<Option<Observed>, ConfigError> {
             return Err(ConfigError::UnsafePermissions(path.into()));
         }
     }
+    if !verify(&metadata) {
+        return Err(ConfigError::UnsafePermissions(path.into()));
+    }
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| ConfigError::io("read", path, error))?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_CONFIG_FILE_BYTES) {
-        return Err(ConfigError::FileTooLarge(path.into()));
-    }
+    check_size(path, &bytes)?;
     Ok(Some((bytes, metadata.modified().ok())))
+}
+
+#[cfg(unix)]
+fn private_confirmation(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.nlink() == 1
+        && metadata.mode() & 0o7777 == 0o600
+}
+
+#[cfg(not(unix))]
+const fn private_confirmation(_: &fs::Metadata) -> bool {
+    true
 }
 
 #[cfg(unix)]

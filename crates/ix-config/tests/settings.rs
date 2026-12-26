@@ -707,7 +707,7 @@ fn other_program_writes(path: &Path, yaml: &str) -> std::io::Result<()> {
     write_private(path, yaml)?;
     let file = File::options().write(true).open(path)?;
     match earlier {
-        Some(earlier) => file.set_modified(earlier + Duration::from_millis(5)),
+        Some(earlier) => file.set_modified(earlier + Duration::from_secs(2)),
         None => Ok(()),
     }
 }
@@ -759,9 +759,19 @@ fn a_stored_true_is_doubtful_until_a_rust_edit_states_it() -> Result<(), Box<dyn
     })?;
     assert_eq!(store.doubtful_settings(), []);
 
-    // Another program that keeps the stored values makes them doubtful again.
-    let confirmed = fs::read_to_string(&core)?;
-    other_program_writes(&core, &confirmed)?;
+    // The npm serializer keeps settings but drops the Rust comment on replacement.
+    let modified = core.metadata()?.modified()?;
+    let replacement = fixture.yaml(
+        "user/config.yaml.tmp",
+        "# Managed by ix — `ix config edit` to modify safely.\n\
+         theme: light\ntelemetry:\n  enabled: true\nupdateCheck:\n  enabled: false\n",
+    )?;
+    File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(modified)?;
+    fs::rename(replacement, &core)?;
+    assert_eq!(core.metadata()?.modified()?, modified);
     assert_eq!(store.doubtful_settings(), [Telemetry]);
     store.set("core", "theme", "dark")?;
     assert_eq!(store.doubtful_settings(), [Telemetry]);
@@ -815,7 +825,7 @@ fn removing_a_map_entry_keeps_and_adds_no_confirmation() -> Result<(), Box<dyn E
     Ok(())
 }
 
-#[trace("FR-204-AC-9", "FR-076-AC-2")]
+#[trace("FR-076-AC-2")]
 #[test]
 fn an_unwritable_confirmation_record_keeps_the_earlier_file() -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new()?;

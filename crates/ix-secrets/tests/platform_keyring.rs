@@ -71,7 +71,7 @@ fn read(address: &CredentialAddress) -> Option<String> {
 
 #[test]
 #[ignore = "writes to a provisioned operating-system keyring"]
-#[trace("FR-079-AC-1")]
+#[trace("FR-079-AC-1", "FR-047-AC-4")]
 fn npm_and_rust_operate_on_one_item() {
     require_disposable_store();
     let (account, item) = address("primary");
@@ -93,6 +93,52 @@ fn npm_and_rust_operate_on_one_item() {
     assert_eq!(read(&item), None);
     assert_eq!(read(&other).as_deref(), Some("retained"));
     npm(&other_account, &["delete"]);
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
+#[test]
+#[ignore = "requires a provisioned disposable keyring and an admitted filesystem"]
+#[trace("FR-204-AC-1")]
+fn an_npm_keyring_credential_survives_taking_over_and_returning_age()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ix_secrets::{AgeStores, Backend, BackendMode, CredentialSource, Declaration, Session};
+    use std::ffi::OsString;
+
+    require_disposable_store();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join("fixture-root");
+    let stores = || AgeStores::new(root.clone(), None, None);
+    let (account, _) = address("takeover");
+    let declaration = Declaration::legacy(LegacyId::try_new(&account)?, None)?;
+    let session = || {
+        Session::new(BackendMode::Keyring, SystemKeyring, stores(), |_: &str| {
+            None::<OsString>
+        })
+    };
+    npm(&account, &["set", "from-npm"]);
+    let read = || {
+        let resolved = session()
+            .resolve(&declaration, None)?
+            .ok_or("npm keyring value is missing")?;
+        assert_eq!(resolved.source, CredentialSource::Stored(Backend::Keyring));
+        assert_eq!(resolved.value.expose_secret(), "from-npm");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    read()?;
+    let cancelled = || false;
+    assert!(stores().take_over(&cancelled)?);
+    read()?;
+    assert!(stores().undo_takeover(&cancelled)?);
+    read()?;
+    assert_eq!(npm(&account, &["get"]), "from-npm");
+    session().set(&declaration, &SecretValue::new("from-rust"), &cancelled)?;
+    assert_eq!(npm(&account, &["get"]), "from-rust");
+    assert_eq!(
+        session().delete(&declaration, &cancelled)?,
+        DeleteStatus::Deleted
+    );
+    assert_eq!(npm(&account, &["get"]), "");
+    Ok(())
 }
 
 #[test]

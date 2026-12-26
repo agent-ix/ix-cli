@@ -108,12 +108,32 @@ pub(crate) fn run(
         )
         .into());
     }
-    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+    let name = env::var_os("IX_KIND_CLUSTER_NAME");
     let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
+    run_on(
+        route,
+        args,
+        output,
+        name.as_deref(),
+        ambient.environment(),
+        &executor,
+    )
+}
+
+#[implements("FR-204-AC-3")]
+fn run_on<E: Executor>(
+    route: Route,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    name: Option<&std::ffi::OsStr>,
+    environment: Environment<'_>,
+    executor: &E,
+) -> Result<ExitCode, HostError> {
+    let target = Target::try_new(name)?;
     let name = target.name().to_owned();
-    match Cluster::connect(&executor, target, ambient.environment()) {
-        Ok(bound) => perform(route, args, output, &bound, &executor),
+    match Cluster::connect(executor, target, environment) {
+        Ok(bound) => perform(route, args, output, &bound, executor),
         Err(error) if matches!(route, Route::Status) && error.code() != ErrorCode::Interrupted => {
             write_status(args, output, &LocalReport::unverified(name, error.code()))
         }

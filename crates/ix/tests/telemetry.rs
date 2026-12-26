@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ix_cli_kit::Outcome;
-use ix_config::{CORE, ConfigRoots, ConfigStore};
+use ix_config::{CORE, ConfigError, ConfigRoots, ConfigStore};
 use ix_trace_rs::trace;
 use serde_json::Value;
 
@@ -86,7 +86,7 @@ fn private_file(path: &Path, contents: &str) -> io::Result<()> {
         .write_all(contents.as_bytes())
 }
 
-/// Stores `settings` as if `ix config set` had written them with confirmed telemetry.
+/// Publishes a complete settings fixture through a Rust config transaction.
 fn confirmed(path: &Path, settings: &str) -> io::Result<()> {
     if path.exists() {
         fs::remove_file(path)?;
@@ -97,14 +97,17 @@ fn confirmed(path: &Path, settings: &str) -> io::Result<()> {
     })
     .map_err(io::Error::other)?;
     ConfigStore::new(roots, &[CORE])
-        .and_then(|store| store.set("core", "telemetry.enabled", "true"))
-        .map_err(io::Error::other)?;
-    let modified = fs::metadata(path)?.modified()?;
-    private_file(path, settings)?;
-    File::options()
-        .write(true)
-        .open(path)?
-        .set_modified(modified)
+        .and_then(|store| {
+            store.edit("core", |staged| {
+                private_file(staged, settings).map_err(|source| ConfigError::Io {
+                    operation: "write",
+                    path: staged.to_owned(),
+                    source,
+                })
+            })
+        })
+        .map(drop)
+        .map_err(io::Error::other)
 }
 
 fn same_output(actual: &Output, expected: &Output) {
@@ -167,7 +170,7 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
         "telemetry: {enabled: true, enabled: true}",
         "telemetry: {enabled: true}\ntelemetry: {enabled: true}",
     ] {
-        confirmed(&fixture.consent(), malformed)?;
+        private_file(&fixture.consent(), malformed)?;
         same_output(&fixture.command(&route).output()?, &baseline);
         assert!(!fixture.record().exists(), "{malformed}");
     }
@@ -288,19 +291,67 @@ fn a_stored_true_records_nothing_until_the_operator_confirms_it() -> io::Result<
     run(&cleanup)?;
     let _ = event(&fixture.record(), "local_ephemeral", "ok")?;
     fs::remove_file(fixture.record())?;
-    // That edit is itself recorded, unless a busy host ends the delivery early.
     run(&["config", "set", "theme", "light"])?;
-    if fixture.record().exists() {
-        fs::remove_file(fixture.record())?;
-    }
+    run(&read)?;
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
 
-    let stored = fs::read_to_string(fixture.consent())?;
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    private_file(&fixture.consent(), &stored)?;
+    let modified = fixture.consent().metadata()?.modified()?;
+    let replacement = fixture.xdg.join("ix/config.yaml.tmp");
+    private_file(
+        &replacement,
+        &format!("# Managed by ix — `ix config edit` to modify safely.\n{YES}theme: light\n"),
+    )?;
+    File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(modified)?;
+    fs::rename(replacement, fixture.consent())?;
+    assert_eq!(fixture.consent().metadata()?.modified()?, modified);
     run(&read)?;
     assert!(!fixture.record().exists(), "another program wrote the file");
+    run(&cleanup)?;
+    assert!(
+        !fixture.record().exists(),
+        "ephemeral cleanup also lacks consent"
+    );
     run(&["config", "set", "telemetry.enabled", "false"])?;
     run(&read)?;
+    assert!(!fixture.record().exists());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-204-AC-4", "FR-204-AC-9", "FR-087-AC-4")]
+fn doctors_and_delivery_reject_an_owner_read_only_confirmation() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let run = |route: &[&str]| {
+        fixture
+            .command(route)
+            .env_remove("IX_CONFIG_ROOT")
+            .env("PATH", &fixture.command_root)
+            .output()
+    };
+    confirmed(&fixture.consent(), YES)?;
+    let read = ["config", "get", "theme"];
+    assert!(run(&read)?.status.success());
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+
+    let confirmation = fixture.xdg.join("ix/rust-state/confirmed-core.json");
+    fs::set_permissions(&confirmation, fs::Permissions::from_mode(0o400))?;
+    for route in [&["doctor"][..], &["config", "doctor"]] {
+        let output = run(route)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("core.telemetry.enabled"), "{stderr}");
+        assert!(
+            stderr.contains("ix config set telemetry.enabled true"),
+            "{stderr}"
+        );
+        assert!(!fixture.record().exists());
+    }
+    assert!(run(&["config", "set", "theme", "dark"])?.status.success());
+    assert!(run(&read)?.status.success());
     assert!(!fixture.record().exists());
     Ok(())
 }

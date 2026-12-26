@@ -1685,6 +1685,8 @@ dependencies = [
 name = "ix-config"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
+ "hex",
  "home",
  "ix-cli-kit",
  "ix-trace-rs 0.1.2",
@@ -1692,6 +1694,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
  "url",

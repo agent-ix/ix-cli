@@ -9,6 +9,7 @@ mod local;
 mod tests;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported;
+pub(crate) use local::file_opt_in;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use unsupported as local;
 

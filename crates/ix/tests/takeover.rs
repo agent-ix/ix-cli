@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! The switch from the npm `ix` on disposable homes (FR-204). Every command pins the age
-//! backend, so none of them opens an operating-system keyring.
+//! The switch from the npm `ix` on disposable homes (FR-204). Credential operations
+//! pin the age backend. Diagnostic-only config commands also exercise keyring selection.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -110,6 +110,12 @@ impl Home {
         self.command(args).output()
     }
 
+    fn keyring_config(&self, args: &[&str]) -> Command {
+        let mut command = self.command(args);
+        command.env("IX_SECRETS_BACKEND", "keyring");
+        command
+    }
+
     /// The diagnostic records of a command without a terminal.
     fn records(&self, args: &[&str]) -> Result<(Output, Vec<Value>)> {
         let output = self
@@ -168,18 +174,30 @@ impl Home {
         self.link(&script)
     }
 
-    fn set_secret(&self, id: &str, value: &str) -> Result {
+    fn credentials(&self) -> Session<SystemKeyring, impl Fn(&str) -> Option<OsString>> {
         let stores = AgeStores::new(
             self.root.clone(),
             None,
             Some(self.base.join("programs").into()),
         );
-        let session = Session::new(BackendMode::AgeFile, SystemKeyring, stores, |_: &str| {
+        Session::new(BackendMode::AgeFile, SystemKeyring, stores, |_: &str| {
             None::<OsString>
-        });
+        })
+    }
+
+    fn set_secret(&self, id: &str, value: &str) -> Result {
         let declaration = Declaration::legacy(LegacyId::try_new(id)?, None)?;
-        session.set(&declaration, &SecretValue::new(value), &|| false)?;
+        self.credentials()
+            .set(&declaration, &SecretValue::new(value), &|| false)?;
         Ok(())
+    }
+
+    fn secret(&self, id: &str) -> Result<Option<SecretValue>> {
+        let declaration = Declaration::legacy(LegacyId::try_new(id)?, None)?;
+        Ok(self
+            .credentials()
+            .resolve(&declaration, None)?
+            .map(|entry| entry.value))
     }
 }
 
@@ -218,6 +236,22 @@ fn notices(output: &Output) -> usize {
     String::from_utf8_lossy(&output.stderr)
         .matches("is stored as true")
         .count()
+}
+
+fn exact_notices(output: &Output) {
+    assert_eq!(notices(output), SETTINGS.len(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (subject, arguments) in SETTINGS {
+        assert!(
+            stderr.contains(&format!("{subject} is stored as true")),
+            "{stderr}"
+        );
+        for value in ["true", "false"] {
+            let remedy = format!("`ix config set {} {value}`", arguments.join(" "));
+            assert!(stderr.contains(&remedy), "{stderr}");
+        }
+    }
 }
 
 fn confirm(home: &Home, setting: &[&str], value: &str) -> Output {
@@ -311,6 +345,11 @@ fn settings_that_npm_may_have_changed_are_named_until_they_are_confirmed() -> Re
     const DOCTORS: [&[&str]; 2] = [&["doctor"], &["config", "doctor"]];
     let home = Home::npm()?;
     home.doubtful()?;
+    let show = |args: &[&str]| approval::watch(home.keyring_config(args));
+    let shown = show(&GET);
+    let before = DOCTORS.map(show);
+    exact_notices(&shown);
+
     // A store that others can read is not taken over, and the notice does not depend on it.
     let blob = home.root.join("secrets.d/core.age");
     fs::set_permissions(&blob, Permissions::from_mode(0o644))?;
@@ -321,13 +360,22 @@ fn settings_that_npm_may_have_changed_are_named_until_they_are_confirmed() -> Re
     )?;
     assert_eq!(Some(field(&record, "path")), blob.to_str());
     assert!(field(&record, "remedy").contains("access control list"));
-    fs::set_permissions(&blob, Permissions::from_mode(0o600))?;
-
-    let shown = approval::watch(home.command(&GET));
-    assert_eq!(notices(&shown), 3, "{shown:?}");
     let (piped, records) = home.records(&GET)?;
     assert_eq!(records, Vec::<Value>::new());
     assert_eq!((shown.status, &shown.stdout), (piped.status, &piped.stdout));
+    let after = show(&GET);
+    exact_notices(&after);
+    assert_eq!((after.status, after.stdout), (shown.status, shown.stdout));
+    for (doctor, before) in DOCTORS.into_iter().zip(before) {
+        exact_notices(&before);
+        let after = show(doctor);
+        exact_notices(&after);
+        let (piped, records) = home.records(doctor)?;
+        assert_eq!(unconfirmed(&records), SETTINGS.map(|(subject, _)| subject));
+        assert_eq!((after.status, &after.stdout), (piped.status, &piped.stdout));
+        assert_eq!((after.status, after.stdout), (before.status, before.stdout));
+    }
+    fs::set_permissions(&blob, Permissions::from_mode(0o600))?;
     for silent in [&["version"][..], &["--help"], &["completion", "bash"]] {
         assert_eq!(notices(&approval::watch(home.command(silent))), 0);
     }
@@ -383,19 +431,39 @@ fn settings_that_npm_may_have_changed_are_named_until_they_are_confirmed() -> Re
     Ok(())
 }
 
-/// The refusal on a filesystem that the age store does not admit. `TMPDIR` selects it.
-#[ignore = "requires a disposable TMPDIR on XFS, OverlayFS or an unadmitted macOS volume"]
-#[trace("FR-204-AC-4", "FR-204-AC-7")]
+/// `TMPDIR` points to the disposable volume named by `IX_TEST_AGE_FILESYSTEM`.
+#[ignore = "requires the pinned npm launcher and a disposable TMPDIR on XFS, OverlayFS or exFAT"]
+#[trace("FR-204-AC-7", "FR-047-AC-4")]
 #[test]
 fn an_unadmitted_filesystem_is_refused_with_the_choices() -> Result {
+    let launcher = baseline()?;
+    let filesystem = std::env::var("IX_TEST_AGE_FILESYSTEM")?;
     let home = Home::npm()?;
-    home.doubtful()?;
+    assert!(npm_reads(&home, &launcher, "core.github-token")?);
     let record = home.refused(
         &["config", "takeover", "--yes"],
         Outcome::Refused,
         "secret_age_unavailable",
     )?;
-    assert!(home.root.starts_with(field(&record, "path")));
+    let path = field(&record, "path");
+    assert!(!path.is_empty() && home.root.starts_with(path), "{record}");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(matches!(filesystem.as_str(), "xfs" | "overlayfs"));
+        assert_eq!(field(&record, "reason"), filesystem);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(filesystem, "exfat");
+        let volume = rustix::fs::fstatfs(fs::File::open(&home.root)?)?;
+        let kind: Vec<u8> = volume
+            .f_fstypename
+            .iter()
+            .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))
+            .take_while(|byte| *byte != 0)
+            .collect();
+        assert_eq!(kind, filesystem.as_bytes());
+    }
     for choice in [
         "ix secrets set",
         "environment variable",
@@ -405,12 +473,16 @@ fn an_unadmitted_filesystem_is_refused_with_the_choices() -> Result {
         assert!(field(&record, "remedy").contains(choice), "{record}");
     }
     assert!(!home.root.join("rust-state").exists());
-    let (_, records) = home.records(&["config", "doctor"])?;
-    assert_eq!(unconfirmed(&records).len(), 3);
-    if let Some(launcher) = std::env::var_os("IX_BASELINE_LAUNCHER") {
-        assert!(npm_reads(&home, &launcher, "core.github-token")?);
-    }
+    assert!(npm_reads(&home, &launcher, "core.github-token")?);
     Ok(())
+}
+
+fn baseline() -> Result<OsString> {
+    std::env::var_os("IX_BASELINE_LAUNCHER")
+        .filter(|path| Path::new(path).is_absolute())
+        .ok_or_else(|| {
+            "IX_BASELINE_LAUNCHER must name the pinned npm launcher by absolute path".into()
+        })
 }
 
 fn npm(home: &Home, launcher: &OsStr, args: &[&str]) -> io::Result<Output> {
@@ -425,14 +497,13 @@ fn npm_reads(home: &Home, launcher: &OsStr, id: &str) -> io::Result<bool> {
         .map(|output| success(&output).contains("age-file"))
 }
 
-#[trace("FR-204-AC-1", "FR-204-AC-4", "FR-204-AC-6", "FR-204-AC-9")]
+#[trace("FR-204-AC-1", "FR-204-AC-6", "FR-204-AC-9")]
 #[test]
 #[ignore = "requires the pinned npm launcher from the compatibility replay instructions"]
 fn the_npm_binary_and_the_host_share_one_home_across_the_switch() -> Result {
     const GITHUB: &str = "core.github-token";
     const GHCR: &str = "local.ghcr-token";
-    let launcher =
-        std::env::var_os("IX_BASELINE_LAUNCHER").ok_or("pinned npm launcher required")?;
+    let launcher = baseline()?;
     let home = Home::npm()?;
     let run = |args: &[&str]| npm(&home, &launcher, args).map(|output| success(&output));
     run(&["config", "set", "theme", "dark"])?;
@@ -440,15 +511,42 @@ fn the_npm_binary_and_the_host_share_one_home_across_the_switch() -> Result {
         run(&[&["config", "set"][..], setting, &["false"]].concat())?;
     }
     assert!(success(&home.ix(&["config", "get", "theme"])?).contains("dark"));
+    for (subject, setting) in SETTINGS {
+        let host = home
+            .command(&[&["config", "get"][..], setting].concat())
+            .env_remove("IX_UPDATE_CHECK")
+            .output()?;
+        let observed = success(&host);
+        for expected in [subject, "true", "user"] {
+            assert!(observed.contains(expected), "{observed}");
+        }
+    }
     let (_, records) = home.records(&["config", "doctor"])?;
     assert_eq!(unconfirmed(&records), SETTINGS.map(|(subject, _)| subject));
+    let legacy = home
+        .secret(GITHUB)?
+        .ok_or("legacy fixture credential missing")?;
+    assert!(!legacy.expose_secret().is_empty());
 
     success(&home.ix(&["config", "takeover", "--yes"])?);
     assert_eq!(success(&home.ix(&WHICH)?), "age-file");
     home.set_secret(GHCR, "synthetic-token")?;
+    assert_eq!(
+        home.secret(GHCR)?
+            .as_ref()
+            .map(|value| value.expose_secret()),
+        Some("synthetic-token")
+    );
+    assert_eq!(
+        home.secret(GITHUB)?
+            .as_ref()
+            .map(|value| value.expose_secret()),
+        Some(legacy.expose_secret())
+    );
     assert!(npm_reads(&home, &launcher, GITHUB)? && npm_reads(&home, &launcher, GHCR)?);
     success(&home.ix(&REMOVE)?);
     assert!(!npm_reads(&home, &launcher, GITHUB)?);
+    assert!(home.secret(GITHUB)?.is_none());
 
     let program = home.link(Path::new(&launcher))?;
     let remove = ["secrets", "rm", GHCR];

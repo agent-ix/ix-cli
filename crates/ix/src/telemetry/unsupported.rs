@@ -11,7 +11,7 @@ use ix_trace_rs::implements;
 use super::Window;
 
 #[implements("FR-087-AC-4")]
-pub(super) fn file_opt_in(_: &Path) -> bool {
+pub(crate) fn file_opt_in(_: &Path) -> bool {
     false
 }
 

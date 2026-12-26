@@ -228,10 +228,8 @@ fn delete_interrupted_after_its_effect_is_observed_as_absent_on_retry()
 /// The npm `ix` creates one control-plane node from a kind configuration that binds host paths.
 /// It stores nothing about the cluster, so the kind and Docker state is all that carries over.
 #[test]
-#[trace("FR-204-AC-3")]
-fn a_cluster_from_the_npm_ix_reports_stops_starts_and_is_deleted()
+fn a_single_control_plane_with_a_host_mount_can_restart_and_be_deleted()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(Target::try_new(None)?.name(), "platform");
     let tmp = TempDir::new()?;
     let fixture = Fixture::new();
     {

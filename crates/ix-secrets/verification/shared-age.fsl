@@ -6,18 +6,24 @@ language "ix:native" edition "1-draft";
 profile values = "filament.value.complete/v1";
 
 union Selection { Shared, Isolated }
+union SharedWriter { Npm, Rust }
 union Mutation { Entry, Import }
 union Decision { Permit, ReadOnly, IsolatedRequired }
 
-function decide using values(selection: Selection, mutation: Mutation): Decision pure {
+function decide using values(selection: Selection, writer: SharedWriter, mutation: Mutation): Decision pure {
   if selection = Selection::Isolated then Decision::Permit
-  else if mutation = Mutation::Entry then Decision::ReadOnly
-  else Decision::IsolatedRequired
+  else if mutation = Mutation::Import then Decision::IsolatedRequired
+  else if writer = SharedWriter::Rust then Decision::Permit
+  else Decision::ReadOnly
 }
 
 function checkAllCases using values(): Boolean pure {
-  decide(Selection::Shared, Mutation::Entry) = Decision::ReadOnly and
-  decide(Selection::Shared, Mutation::Import) = Decision::IsolatedRequired and
-  decide(Selection::Isolated, Mutation::Entry) = Decision::Permit and
-  decide(Selection::Isolated, Mutation::Import) = Decision::Permit
+  decide(Selection::Shared, SharedWriter::Npm, Mutation::Entry) = Decision::ReadOnly and
+  decide(Selection::Shared, SharedWriter::Npm, Mutation::Import) = Decision::IsolatedRequired and
+  decide(Selection::Shared, SharedWriter::Rust, Mutation::Entry) = Decision::Permit and
+  decide(Selection::Shared, SharedWriter::Rust, Mutation::Import) = Decision::IsolatedRequired and
+  decide(Selection::Isolated, SharedWriter::Npm, Mutation::Entry) = Decision::Permit and
+  decide(Selection::Isolated, SharedWriter::Npm, Mutation::Import) = Decision::Permit and
+  decide(Selection::Isolated, SharedWriter::Rust, Mutation::Entry) = Decision::Permit and
+  decide(Selection::Isolated, SharedWriter::Rust, Mutation::Import) = Decision::Permit
 }
