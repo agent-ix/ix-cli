@@ -6,12 +6,14 @@
 use std::ffi::OsString;
 use std::sync::OnceLock;
 
+use ix_lifecycle::EventSink;
 use ix_trace_rs::implements;
 
+use crate::events::Observation;
 use crate::policy::{BackendPlan, select_backend};
 use crate::{
-    AgeStores, BackendMode, CredentialAddress, Declaration, DeleteStatus, Keyring, Presence,
-    SecretValue, SecretsError, SecretsErrorCode,
+    AgeStores, BackendMode, CredentialAddress, Declaration, DeleteStatus, EntryChange, Keyring,
+    Presence, SecretEvent, SecretReport, SecretValue, SecretsError, SecretsErrorCode,
 };
 
 impl TryFrom<&str> for BackendMode {
@@ -212,6 +214,25 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         })
     }
 
+    /// Reports the resolution source and emits only its redacted completion.
+    ///
+    /// # Errors
+    /// Returns the same validation and backend failures as the unobserved status read.
+    #[implements("FR-207-AC-4", "FR-207-AC-5")]
+    pub fn which_observed(
+        &self,
+        declaration: &Declaration,
+        sink: &mut dyn EventSink<SecretEvent>,
+    ) -> Result<CredentialSource, SecretsError> {
+        let result = self.which(declaration);
+        sink.emit(SecretEvent::Finished(SecretReport {
+            source: result.as_ref().ok().copied(),
+            error: result.as_ref().err().map(SecretsError::code),
+            ..SecretReport::default()
+        }));
+        result
+    }
+
     /// Checks an environment override and storage write authority before prompting.
     ///
     /// # Errors
@@ -255,10 +276,29 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         value: &SecretValue,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), SecretsError> {
-        if self.environment_overrides(declaration)? {
-            return Err(SecretsErrorCode::EnvironmentOverride.into());
-        }
-        self.replace(declaration, value, cancelled)
+        self.set_observed(declaration, value, cancelled, &mut |_| {})
+    }
+
+    /// Stores an entry and sends redacted lifecycle events to the supplied sink.
+    ///
+    /// # Errors
+    /// Returns the validation, policy, interruption or backend failure from a set.
+    pub fn set_observed(
+        &self,
+        declaration: &Declaration,
+        value: &SecretValue,
+        cancelled: &dyn Fn() -> bool,
+        sink: &mut dyn EventSink<SecretEvent>,
+    ) -> Result<(), SecretsError> {
+        let mut observation = Observation::new(sink);
+        let result = (|| {
+            if self.environment_overrides(declaration)? {
+                return Err(SecretsErrorCode::EnvironmentOverride.into());
+            }
+            self.write_entry(declaration, value, cancelled, &mut observation)
+        })();
+        observation.finish(&result);
+        result
     }
 
     /// Stores a value even while an environment override is set.
@@ -274,16 +314,50 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         value: &SecretValue,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), SecretsError> {
+        self.replace_observed(declaration, value, cancelled, &mut |_| {})
+    }
+
+    /// Replaces stored data and emits the same lifecycle events as a set.
+    ///
+    /// # Errors
+    /// Returns the validation, policy, interruption or backend failure of the replacement.
+    pub fn replace_observed(
+        &self,
+        declaration: &Declaration,
+        value: &SecretValue,
+        cancelled: &dyn Fn() -> bool,
+        sink: &mut dyn EventSink<SecretEvent>,
+    ) -> Result<(), SecretsError> {
+        let mut observation = Observation::new(sink);
+        let result = self.write_entry(declaration, value, cancelled, &mut observation);
+        observation.finish(&result);
+        result
+    }
+
+    #[implements("FR-207-AC-2", "FR-207-AC-4")]
+    fn write_entry(
+        &self,
+        declaration: &Declaration,
+        value: &SecretValue,
+        cancelled: &dyn Fn() -> bool,
+        observation: &mut Observation<'_>,
+    ) -> Result<(), SecretsError> {
         if value.expose_secret().is_empty() {
             return Err(SecretsErrorCode::EmptyValue.into());
         }
-        self.preflight_write(declaration)?;
         let address = declaration.address();
-        match self.selected_backend()?.backend() {
+        let selected = self.selected_backend();
+        observation.backend(&selected);
+        match selected?.backend() {
             Backend::Keyring if cancelled() => Err(SecretsErrorCode::Interrupted.into()),
             Backend::Keyring => self.keyring.set(address, value),
-            Backend::AgeFile => self.age.set(address, value, cancelled),
-        }
+            Backend::AgeFile => {
+                self.age.preflight(address)?;
+                self.age.set(address, value, cancelled, observation)
+            }
+        }?;
+        observation.entry(address, EntryChange::Stored);
+        Ok(())
     }
 
     /// Removes a stored value independently of any resolution override.
@@ -296,12 +370,36 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
         declaration: &Declaration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DeleteStatus, SecretsError> {
-        let address = declaration.address();
-        match self.selected_backend()?.backend() {
-            Backend::Keyring if cancelled() => Err(SecretsErrorCode::Interrupted.into()),
-            Backend::Keyring => self.keyring.delete(address),
-            Backend::AgeFile => self.age.delete(address, cancelled),
-        }
+        self.delete_observed(declaration, cancelled, &mut |_| {})
+    }
+
+    /// Removes an entry and sends redacted lifecycle events to the supplied sink.
+    ///
+    /// # Errors
+    /// Returns the policy, interruption or backend failure from a deletion.
+    pub fn delete_observed(
+        &self,
+        declaration: &Declaration,
+        cancelled: &dyn Fn() -> bool,
+        sink: &mut dyn EventSink<SecretEvent>,
+    ) -> Result<DeleteStatus, SecretsError> {
+        let mut observation = Observation::new(sink);
+        let result = (|| {
+            let address = declaration.address();
+            let selected = self.selected_backend();
+            observation.backend(&selected);
+            let deleted = match selected?.backend() {
+                Backend::Keyring if cancelled() => Err(SecretsErrorCode::Interrupted.into()),
+                Backend::Keyring => self.keyring.delete(address),
+                Backend::AgeFile => self.age.delete(address, cancelled, &mut observation),
+            }?;
+            if deleted == DeleteStatus::Deleted {
+                observation.entry(address, EntryChange::Deleted);
+            }
+            Ok(deleted)
+        })();
+        observation.finish(&result);
+        result
     }
 
     /// Imports the legacy age store without probing or selecting a general backend.
@@ -310,7 +408,22 @@ impl<K: Keyring, E: Fn(&str) -> Option<OsString>> Session<K, E> {
     /// Returns an age selection or import failure.
     #[implements("FR-082-AC-4")]
     pub fn import_age(&self, cancelled: &dyn Fn() -> bool) -> Result<(), SecretsError> {
-        self.age.import(cancelled)
+        self.import_age_observed(cancelled, &mut |_| {})
+    }
+
+    /// Imports age storage and reports the evidenced publication to the supplied sink.
+    ///
+    /// # Errors
+    /// Returns the age selection or import failure.
+    pub fn import_age_observed(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        sink: &mut dyn EventSink<SecretEvent>,
+    ) -> Result<(), SecretsError> {
+        let mut observation = Observation::new(sink);
+        let result = self.age.import(cancelled, &mut observation);
+        observation.finish(&result);
+        result
     }
 
     fn environment_value(
