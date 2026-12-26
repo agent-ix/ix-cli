@@ -297,6 +297,17 @@ impl Lab {
         assert!(status.success(), "restore into {target}: {status}");
         Ok(())
     }
+    fn key_modes(&self) -> Test<Vec<u8>> {
+        run(&mut self.custody(&[
+            "stat",
+            "-c",
+            "%a",
+            "/keys/signing.key",
+            "/keys/signing.pub",
+            "/keys/anchor.json",
+        ]))
+    }
+
     fn restore_package(&self, package: &[u8]) -> Test {
         run(&mut self.custody(&["mkdir", "/tmp/package"]))?;
         self.load("/tmp/package", package)
@@ -627,7 +638,20 @@ impl Lab {
         let report = run(&mut self.custody(&["wind-lab", "custody", "report"]))?;
         assert!(!package.is_empty() && !report.is_empty());
         let keys = if corrected {
-            let copy = run(&mut self.custody(&["tar", "-C", "/keys", "-cf", "-", "."]))?;
+            // Archive only the control program's files. Including "." makes tar
+            // chmod the existing, kubelet-owned volume root on extraction.
+            let modes = self.key_modes()?;
+            let copy = run(&mut self.custody(&[
+                "tar",
+                "-C",
+                "/keys",
+                "-cf",
+                "-",
+                "--",
+                "signing.key",
+                "signing.pub",
+                "anchor.json",
+            ]))?;
             run(&mut self.custody(&["mkdir", "-m", "700", "/tmp/key-copy"]))?;
             self.load("/tmp/key-copy", &copy)?;
             self.restore_package(&package)?;
@@ -637,7 +661,7 @@ impl Lab {
                 "copied key: {}",
                 String::from_utf8_lossy(&check.stderr)
             );
-            Some(copy)
+            Some((copy, modes))
         } else {
             None
         };
@@ -661,8 +685,19 @@ impl Lab {
         self.up(true)?;
         let cluster = records::utc()?;
         let mut finished = vec![Some(cluster)];
-        if let Some(archive) = keys {
+        if let Some((archive, modes)) = keys {
+            let root = ["stat", "-c", "%u:%g:%a", "/keys"];
+            let before = run(&mut self.custody(&root))?;
             self.load("/keys", &archive)?;
+            assert_eq!(
+                run(&mut self.custody(&root))?,
+                before,
+                "key volume ownership or permissions changed"
+            );
+            assert_eq!(self.key_modes()?, modes, "key file permissions changed");
+            eprintln!(
+                "Restored signing files with their original modes under the unchanged PVC root"
+            );
             finished.push(Some(records::utc()?));
         } else {
             // A corrupt key can give the same diagnostic as an absent one.
@@ -687,6 +722,7 @@ impl Lab {
                 report
             );
             finished.push(Some(records::utc()?));
+            eprintln!("Restored custody report is byte-identical to the saved report");
             self.up(false)?;
             finished.push(Some(records::utc()?));
             self.turbines()?;
