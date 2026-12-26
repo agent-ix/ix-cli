@@ -28,7 +28,7 @@ fn age_operations_refuse_unverified_platforms_before_creating_state()
         let session = Session::new(
             BackendMode::AgeFile,
             SystemKeyring,
-            AgeStores::new(root.clone(), selector, None),
+            AgeStores::new(root.clone(), selector),
             |_: &str| None,
         );
         assert_eq!(
@@ -63,7 +63,7 @@ fn age_operations_refuse_unverified_platforms_before_creating_state()
             );
         }
     }
-    let stores = AgeStores::new(root, None, None);
+    let stores = AgeStores::new(root, None);
     for refused in [
         stores.check_takeover(&|| false),
         stores.take_over(&|| false).map(drop),

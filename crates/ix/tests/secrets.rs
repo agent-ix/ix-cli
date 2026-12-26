@@ -487,7 +487,7 @@ fn masked_set_keeps_input_off_the_terminal_and_rejects_invalid_mutations() -> io
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        AgeStores::new(fixture.root.clone(), Some("isolated".into()), None),
+        AgeStores::new(fixture.root.clone(), Some("isolated".into())),
         |_: &str| None,
     );
     let declaration = Declaration::legacy(

@@ -103,7 +103,7 @@ fn a_replacement_is_stored_under_an_override_that_still_ranks_first() {
     let session = Session::new(
         BackendMode::Keyring,
         keyring.clone(),
-        AgeStores::new(tmp.path().join("absent"), None, None),
+        AgeStores::new(tmp.path().join("absent"), None),
         |_: &str| Some("fixture-environment-sentinel".into()),
     );
     let value = SecretValue::new("fixture-replacement-sentinel");
@@ -144,7 +144,7 @@ fn a_replacement_is_stored_under_an_override_that_still_ranks_first() {
 fn overrides_resolve_without_a_backend_call() {
     let tmp = tempfile::tempdir().expect("isolated directory");
     let keyring = FakeKeyring::default();
-    let age = AgeStores::new(tmp.path().join("absent"), Some("invalid".into()), None);
+    let age = AgeStores::new(tmp.path().join("absent"), Some("invalid".into()));
     let read_count = Cell::new(0);
     let session = Session::new(BackendMode::Auto, keyring.clone(), age, |name: &str| {
         assert_eq!(name, "IX_FIXTURE");
@@ -186,7 +186,7 @@ fn overrides_resolve_without_a_backend_call() {
 fn locked_selected_keyring_stays_selected_and_recovers_in_a_new_session() {
     let tmp = tempfile::tempdir().expect("isolated directory");
     let keyring = FakeKeyring::default();
-    let age = || AgeStores::new(tmp.path().join("absent"), Some("isolated".into()), None);
+    let age = || AgeStores::new(tmp.path().join("absent"), Some("isolated".into()));
     let session = Session::new(BackendMode::Auto, keyring.clone(), age(), |_: &str| {
         Some(" \t ".into())
     });
@@ -253,7 +253,7 @@ fn initial_probe_fallback_preserves_the_reason_and_shared_authority() {
     let tmp = tempfile::tempdir().expect("isolated directory");
     let keyring = FakeKeyring::default();
     keyring.0.probe_failure.set(Some(Code::KeyringUnavailable));
-    let age = || AgeStores::new(tmp.path().join("absent"), None, None);
+    let age = || AgeStores::new(tmp.path().join("absent"), None);
     let fallback = Session::new(BackendMode::Auto, keyring.clone(), age(), |_: &str| None);
     let selected = fallback.selected_backend().expect("age fallback");
     assert_eq!(selected.backend(), Backend::AgeFile);
@@ -284,7 +284,7 @@ fn initial_probe_fallback_preserves_the_reason_and_shared_authority() {
     assert_eq!(keyring.0.probes.get(), 2);
     assert_eq!(keyring.0.operations.get(), 0);
     assert!(!tmp.path().join("absent").exists());
-    let invalid = AgeStores::new(tmp.path().join("absent"), Some("invalid".into()), None);
+    let invalid = AgeStores::new(tmp.path().join("absent"), Some("invalid".into()));
     assert_eq!(
         invalid.selection().expect_err("invalid selector").code(),
         Code::AgeSelectionInvalid
@@ -303,7 +303,7 @@ fn a_failed_initial_selection_is_reused_after_keyring_recovery() {
         (BackendMode::Keyring, Code::KeyringLocked),
     ] {
         let keyring = FakeKeyring::default();
-        let age = || AgeStores::new(root.clone(), Some("invalid".into()), None);
+        let age = || AgeStores::new(root.clone(), Some("invalid".into()));
         keyring.0.probe_failure.set(Some(Code::KeyringLocked));
         let session = Session::new(mode, keyring.clone(), age(), |_: &str| None);
 
@@ -361,7 +361,7 @@ fn shared_age_refuses_all_mutations_before_consulting_the_operation() {
         for (mode, probes) in [(BackendMode::AgeFile, 0), (BackendMode::Auto, 1)] {
             let keyring = FakeKeyring::default();
             keyring.0.probe_failure.set(Some(Code::KeyringUnavailable));
-            let age = AgeStores::new(root.clone(), selector.clone(), None);
+            let age = AgeStores::new(root.clone(), selector.clone());
             let session = Session::new(mode, keyring.clone(), age, |_: &str| None);
             let cancellation_checks = Cell::new(0);
             let cancelled = || {
@@ -406,7 +406,7 @@ fn invalid_environment_encoding_is_a_redacted_error_before_backend_access() {
 
     let tmp = tempfile::tempdir().expect("isolated directory");
     let keyring = FakeKeyring::default();
-    let age = AgeStores::new(tmp.path().join("absent"), None, None);
+    let age = AgeStores::new(tmp.path().join("absent"), None);
     let session = Session::new(BackendMode::Auto, keyring.clone(), age, |_: &str| {
         let mut value = b"fixture-invalid-sentinel".to_vec();
         value.push(0xff);
@@ -426,7 +426,7 @@ fn invalid_environment_encoding_is_a_redacted_error_before_backend_access() {
 fn storage_address_uses_every_registered_source_component() {
     let tmp = tempfile::tempdir().expect("isolated directory");
     let keyring = FakeKeyring::default();
-    let age = AgeStores::new(tmp.path().join("absent"), None, None);
+    let age = AgeStores::new(tmp.path().join("absent"), None);
     let session = Session::new(BackendMode::Keyring, keyring, age, |_: &str| {
         Some("fixture-env".into())
     });

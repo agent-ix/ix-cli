@@ -390,7 +390,7 @@ fn store_session(site: &Site) -> Test {
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        AgeStores::new(admitted_root(&site.user()), Some("isolated".into()), None),
+        AgeStores::new(admitted_root(&site.user()), Some("isolated".into())),
         (|_| None) as fn(&str) -> Option<OsString>,
     );
     for kind in ["access", "refresh"] {

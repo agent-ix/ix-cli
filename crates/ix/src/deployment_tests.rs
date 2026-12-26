@@ -979,7 +979,7 @@ fn the_registry_token_comes_from_the_first_set_source() -> Test {
         let session = Session::new(
             BackendMode::Keyring,
             &vault,
-            AgeStores::new(root.path().to_owned(), None, None),
+            AgeStores::new(root.path().to_owned(), None),
             |name: &str| (name == "IX_GHCR_TOKEN").then_some(own?.into()),
         );
         let tokens = RegistryTokens::new(&session, compatible);

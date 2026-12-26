@@ -69,7 +69,7 @@ const NPM_SCALARS: &[(&str, &str)] = &[
 const ISOLATED: &str = "rust-state/age/legacy";
 
 fn age(root: &Path, isolated: bool) -> Session<SystemKeyring, fn(&str) -> Option<OsString>> {
-    let store = AgeStores::new(root.to_owned(), isolated.then(|| "isolated".into()), None);
+    let store = AgeStores::new(root.to_owned(), isolated.then(|| "isolated".into()));
     Session::new(BackendMode::AgeFile, SystemKeyring, store, |_| None)
 }
 

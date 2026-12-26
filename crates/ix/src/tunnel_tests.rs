@@ -176,7 +176,7 @@ impl Setup {
         let session = Session::new(
             BackendMode::Keyring,
             &self.keyring,
-            AgeStores::new(self.root.path().join("ix"), None, None),
+            AgeStores::new(self.root.path().join("ix"), None),
             env,
         );
         let vault = Vault {
@@ -255,7 +255,7 @@ fn an_unwritable_backend_or_refused_input_changes_nothing() -> TestResult {
     let session = Session::new(
         BackendMode::AgeFile,
         SystemKeyring,
-        AgeStores::new(user.clone(), None, None),
+        AgeStores::new(user.clone(), None),
         |_: &str| None,
     );
     let vault = Vault {

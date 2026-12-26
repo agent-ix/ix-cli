@@ -107,7 +107,7 @@ fn an_npm_keyring_credential_survives_taking_over_and_returning_age()
     require_disposable_store();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?.join("fixture-root");
-    let stores = || AgeStores::new(root.clone(), None, None);
+    let stores = || AgeStores::new(root.clone(), None);
     let (account, _) = address("takeover");
     let declaration = Declaration::legacy(LegacyId::try_new(&account)?, None)?;
     let session = || {

@@ -71,7 +71,7 @@ impl Home {
     }
 
     fn stores(&self) -> AgeStores {
-        AgeStores::new(self.root.clone(), None, Some(self.programs.clone()))
+        AgeStores::new(self.root.clone(), None).with_program_path(Some(self.programs.clone()))
     }
 
     fn session(&self) -> Credentials {

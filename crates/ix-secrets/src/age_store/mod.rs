@@ -56,20 +56,24 @@ pub fn admitted_root(user: &Path) -> PathBuf {
 impl AgeStores {
     /// Records the admitted absolute user root and operator-only `IX_AGE_STORE` value.
     ///
-    /// `program_path` is the operator's `PATH`, in which a write to the shared store looks
-    /// for a TypeScript `ix`. Construction has no I/O and does not apply the selector to
-    /// other backends.
+    /// Construction has no I/O and does not apply the selector to other backends.
     #[must_use]
     pub const fn new(
         user_root: PathBuf,
         selector: Option<OsString>,
-        program_path: Option<OsString>,
     ) -> Self {
         Self {
             user_root,
             selector,
-            program_path,
+            program_path: None,
         }
+    }
+
+    /// Sets the operator's `PATH`, used to locate a TypeScript `ix` for shared-store writes.
+    #[must_use]
+    pub fn with_program_path(mut self, program_path: Option<OsString>) -> Self {
+        self.program_path = program_path;
+        self
     }
 
     /// Returns the user root so the host can identify the relevant store in a report.

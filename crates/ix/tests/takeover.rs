@@ -175,11 +175,8 @@ impl Home {
     }
 
     fn credentials(&self) -> Session<SystemKeyring, impl Fn(&str) -> Option<OsString>> {
-        let stores = AgeStores::new(
-            self.root.clone(),
-            None,
-            Some(self.base.join("programs").into()),
-        );
+        let stores = AgeStores::new(self.root.clone(), None)
+            .with_program_path(Some(self.base.join("programs").into()));
         Session::new(BackendMode::AgeFile, SystemKeyring, stores, |_: &str| {
             None::<OsString>
         })

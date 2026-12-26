@@ -211,7 +211,7 @@ fn session_with_age<K: Keyring>(
 }
 
 pub(crate) fn age_stores(root: PathBuf) -> AgeStores {
-    AgeStores::new(root, process_env("IX_AGE_STORE"), process_env("PATH"))
+    AgeStores::new(root, process_env("IX_AGE_STORE")).with_program_path(process_env("PATH"))
 }
 
 enum Reference {

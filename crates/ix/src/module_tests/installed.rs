@@ -851,7 +851,7 @@ fn a_stored_module_secret_admits_the_route_of_its_scope_only() -> Result {
         let session = Session::new(
             BackendMode::AgeFile,
             SystemKeyring,
-            AgeStores::new(root, selector.clone(), None),
+            AgeStores::new(root, selector.clone()),
             |_: &str| None,
         );
         session.set(

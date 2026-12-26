@@ -50,7 +50,7 @@ impl<K: Keyring + Clone> ModuleSecrets for ScopedModuleSecrets<K> {
         let (declaration, root) =
             declaration(scope, &id).map_err(|_| BrokerFailure::StateInvalid)?;
         // This session only reads, so it needs no search for a TypeScript `ix`.
-        let age = AgeStores::new(root, self.age_selector.clone(), None);
+        let age = AgeStores::new(root, self.age_selector.clone());
         let session = session_with_age(&self.roots, self.keyring.clone(), age)
             .map_err(|_| BrokerFailure::StateInvalid)?;
         let source = session
