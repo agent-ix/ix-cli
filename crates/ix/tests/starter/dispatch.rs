@@ -163,7 +163,7 @@ fn removal_ends_new_dispatch_but_the_started_reader_keeps_its_files() -> Test {
 }
 
 #[test]
-#[trace("FR-060-AC-7", "FR-187-AC-1")]
+#[trace("FR-060-AC-7")]
 fn pinned_host_refuses_catalog_setup_before_creating_state() -> Test {
     let site = Distribution::new(None)?;
     let state = site.root.path().join("state");
