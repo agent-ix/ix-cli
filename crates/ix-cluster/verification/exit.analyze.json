@@ -38,7 +38,7 @@
         "claim": "ExitOneNeedsFailedRead"
       },
       {
-        "claim": "ReadyAndDegradedExitZero"
+        "claim": "ReadyExitsZero"
       }
     ]
   }

@@ -31,7 +31,7 @@ invariant ExitOneNeedsFailedRead using v on C::Cluster at current {
   self.exit = 1 implies (self.reported = C::State::UnknownMembers or self.reported = C::State::UnknownApi
     or self.appFailed)
 }
-// Expected to be refuted: FR-209 exits 1 when an app read fails in a ready or degraded cluster.
-invariant ReadyAndDegradedExitZero using v on C::Cluster at current {
-  (self.reported = C::State::Ready or self.reported = C::State::Degraded) implies self.exit = 0
+// Expected to be refuted: FR-209 exits 1 when an app read fails in a ready cluster.
+invariant ReadyExitsZero using v on C::Cluster at current {
+  self.reported = C::State::Ready implies self.exit = 0
 }
