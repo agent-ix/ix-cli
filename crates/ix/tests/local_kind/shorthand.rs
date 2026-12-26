@@ -4,7 +4,11 @@
 //! Public up and down commands against an isolated target and an unrelated context.
 
 use ix_cluster::ClusterState;
+use ix_discovery::{
+    Chart, ChartCache, ChartSource, DiscoveryError, DiscoveryMode, GhcrOrganization,
+};
 use ix_trace_rs::trace;
+use serde_json::json;
 
 use super::{Lab, Test, host_turn, text};
 
@@ -30,11 +34,14 @@ fn shorthand_down_halts_releases_without_deleting_the_cluster() -> Test {
         "deployment.apps/api"
     );
 
-    let unconfirmed = lab.ix_with(&lab.kubeconfig(), &["down"])?;
-    assert!(unconfirmed.status.success(), "{}", text(&unconfirmed));
-    assert!(text(&unconfirmed).contains("Cancelled. No releases uninstalled."));
+    let unconfirmed = lab.ix_with(&lab.kubeconfig(), &["--diagnostics-format=json", "down"])?;
+    assert_eq!(unconfirmed.status.code(), Some(1), "{}", text(&unconfirmed));
+    assert!(unconfirmed.stdout.is_empty());
+    let diagnostic: serde_json::Value = serde_json::from_slice(&unconfirmed.stderr)?;
+    assert_eq!(diagnostic["kind"], "deploy_unavailable");
     assert_eq!(lab.revisions("apps")?, 1);
 
+    record_api_chart(&lab)?;
     lab.ix(&["down", "--yes"])?;
     assert_eq!(lab.revisions("apps")?, 0);
     assert_eq!(lab.names("apps", "deployments")?, "");
@@ -47,5 +54,45 @@ fn shorthand_down_halts_releases_without_deleting_the_cluster() -> Test {
         lab.kubectl(&lab.sentinel, &["get", "namespaces", "-o", "name"])?,
         sentinel
     );
+    Ok(())
+}
+
+struct SingleChart(Chart);
+
+impl ChartSource for SingleChart {
+    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
+        Ok(vec![self.0.clone()])
+    }
+}
+
+fn record_api_chart(lab: &Lab) -> Test {
+    let organization = GhcrOrganization::try_new(
+        &std::env::var("IX_ORG").unwrap_or_else(|_| "agent-ix".to_owned()),
+    )?;
+    // Complete halt resolves recorded service metadata. The service has no child package
+    // to fetch, and the exact source chart is already installed in the fixture cluster.
+    let chart = serde_json::from_value(json!({
+        "pin": {
+            "organization": organization,
+            "repository": "api",
+            "version": "1.0.0",
+            "digest": format!("sha256:{}", "a".repeat(64)),
+        },
+        "metadata": {
+            "role": "service",
+            "namespace": "apps",
+            "title": null,
+            "category": null,
+            "tags": [],
+            "source": null,
+            "entry": null,
+        }
+    }))?;
+    ChartCache::new(lab.path("cache/ix/deployments/metadata")).load(
+        &SingleChart(chart),
+        &organization,
+        DiscoveryMode::CacheFirst,
+        0,
+    )?;
     Ok(())
 }
