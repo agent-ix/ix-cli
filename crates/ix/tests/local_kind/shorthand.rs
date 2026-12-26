@@ -74,7 +74,7 @@ fn record_api_chart(lab: &Lab) -> Test {
     let chart = serde_json::from_value(json!({
         "pin": {
             "organization": organization,
-            "repository": "api",
+            "repository": "charts/api",
             "version": "1.0.0",
             "digest": format!("sha256:{}", "a".repeat(64)),
         },
