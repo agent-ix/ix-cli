@@ -905,6 +905,42 @@ fn a_list_groups_filters_and_warns_when_nothing_matches() -> Test {
 }
 
 #[test]
+#[trace("FR-162-AC-10")]
+fn the_json_catalog_reports_selected_deployables_without_reading_the_cluster() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(
+        &mut fixture,
+        &["service/zebra@2.0.0#apps", "app/suite@3.0.0#apps"],
+    )?;
+    let read = |options: &[&str]| -> Result<Value, Box<dyn Error>> {
+        let args = fixture.parse(&[&["local", "catalog", "--json"], options].concat())?;
+        let (exit, stdout, stderr) =
+            Streams::capture(|output| catalog::list(&fixture, &args, output));
+        assert_eq!(exit?, ExitCode::SUCCESS);
+        assert!(stderr.is_empty(), "{stderr}");
+        Ok(serde_json::from_str(&stdout)?)
+    };
+
+    assert_eq!(
+        read(&["--role", "app"])?,
+        json!({"deployables": [
+            {"name": "suite", "version": "3.0.0", "role": "app", "tags": ["core"]}
+        ]}),
+    );
+    assert_eq!(read(&["--tag", "absent"])?, json!({"deployables": []}));
+    assert_eq!(fixture.registry.reads(), 1);
+    assert_eq!(
+        read(&["--role", "service", "--refresh"])?,
+        json!({"deployables": [
+            {"name": "zebra", "version": "2.0.0", "role": "service", "tags": ["core"]}
+        ]}),
+    );
+    assert_eq!(fixture.registry.reads(), 2);
+    assert_eq!(fixture.reached.load(Ordering::Relaxed), 3);
+    Ok(())
+}
+
+#[test]
 #[trace("FR-162-AC-5", "FR-054-AC-4")]
 fn a_refresh_shows_changed_versions_and_keeps_the_former_catalog_on_failure() -> Test {
     let mut fixture = Fixture::new()?;

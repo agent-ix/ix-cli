@@ -66,6 +66,12 @@ role, version, title and tags. It also shows the age of the catalog. The role,
 category and tag filters combine. An empty selection is a warning and not a
 failure.
 
+`ix local catalog` uses the same discovery, selection and refresh options.
+With `--json`, it writes a `deployables` array whose rows contain `name`,
+`version`, `role` and `tags`. It uses the cached catalog by default and
+refreshes it when asked. An empty selection writes an empty array. The
+response contains neither registry credentials nor cluster inventory.
+
 `ix local refresh` reads the registry again and shows the catalog changes. A new
 deployable shows its version. A changed deployable shows its former and its
 present version. Without a change, show the number of known deployables. A failed
@@ -92,6 +98,7 @@ registry read or a pull Secret.
 | FR-162-AC-7 | The registry token comes from the first declared source that is set. A list from the cache and an offline preview look up no token. No output contains the token. | Test |
 | FR-162-AC-9 | On a cluster that publishes other host ports than 80 and 443, each printed address names the port of its scheme. The text result names the cluster. | Test |
 | FR-162-AC-8 | `--expose` with source mode or without an admitted connector chart is refused before cluster access. With an admission, each deployed release is exposed once, and a failed deployment exposes none. A failed exposure keeps the deployment and fails the command. | Test |
+| FR-162-AC-10 | `ix local catalog --json` returns selected catalog names, versions, roles and tags. Cache and refresh requests observe the same discovery rules as the text catalog and never query the cluster. An empty selection returns an empty array. | Test |
 
 ## Dependencies
 

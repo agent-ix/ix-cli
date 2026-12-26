@@ -22,6 +22,7 @@ use ix_discovery::{
 use ix_secrets::{Keyring, SecretValue, SecretsError, Session};
 use ix_trace_rs::implements;
 use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Table};
+use serde::Serialize;
 
 use super::{Systems, invalid, unavailable};
 use crate::diagnostics::HostError;
@@ -190,7 +191,7 @@ pub(super) const fn role(role: DeployableRole) -> &'static str {
     }
 }
 
-#[implements("FR-162-AC-4", "FR-162-AC-6")]
+#[implements("FR-162-AC-4", "FR-162-AC-6", "FR-162-AC-10")]
 pub(crate) fn list(
     systems: &impl Systems,
     args: &ArgMatches,
@@ -211,7 +212,34 @@ pub(crate) fn list(
         DiscoveryMode::CacheFirst
     };
     let found = discover(systems, args, mode)?;
+    if args.get_flag("json") {
+        let deployables = found
+            .charts
+            .iter()
+            .filter(|chart| filters.admits(chart))
+            .map(|chart| Deployable {
+                name: chart.pin.repository.name(),
+                version: chart.pin.version.as_str(),
+                role: role(chart.metadata.role),
+                tags: &chart.metadata.tags,
+            })
+            .collect();
+        return crate::lifecycle::write_json(&CatalogReport { deployables }, output.stdout);
+    }
     show(&found, &filters, output)
+}
+
+#[derive(Serialize)]
+struct CatalogReport<'a> {
+    deployables: Vec<Deployable<'a>>,
+}
+
+#[derive(Serialize)]
+struct Deployable<'a> {
+    name: &'a str,
+    version: &'a str,
+    role: &'static str,
+    tags: &'a [String],
 }
 
 #[implements("FR-162-AC-5")]
