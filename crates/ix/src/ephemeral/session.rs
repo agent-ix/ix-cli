@@ -125,6 +125,11 @@ impl Report {
             None => u8::from(self.end == State::Leftover),
         }
     }
+
+    /// Whether the exit status is that of the command, which started and failed.
+    pub(super) const fn command_failed(self) -> bool {
+        matches!(self.failure, Some((State::Running, Failure::Exited(_))))
+    }
 }
 
 /// Owner of one reserved environment. Dropping an unfinished session tears it down.

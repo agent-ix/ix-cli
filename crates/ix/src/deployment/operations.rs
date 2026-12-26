@@ -221,6 +221,7 @@ fn perform<S: Systems>(
         stdout: &mut stdout,
         renderer: terminal.stdout,
         terminal: &mut session,
+        command_failed: false,
     };
     Ok(match kind {
         Kind::List => {

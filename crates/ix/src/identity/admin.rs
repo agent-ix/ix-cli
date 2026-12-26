@@ -1038,6 +1038,7 @@ mod tests {
             stdout: &mut stdout,
             renderer: terminal.stdout,
             terminal: &mut session,
+            command_failed: false,
         };
         super::super::render_bootstrap(Some(report), &[], &mut output)?;
         let stdout = String::from_utf8(stdout)?;

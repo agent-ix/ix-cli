@@ -159,6 +159,7 @@ fn execute_with_telemetry(
         stdout,
         renderer: terminal.stdout,
         terminal: &mut diagnostics,
+        command_failed: false,
     };
     let result = match plan {
         Plan::Dispatch(selected) => {
@@ -179,6 +180,7 @@ fn execute_with_telemetry(
             kind => Err(HostError::invalid_invocation(kind)),
         },
     };
+    let command_failed = output.command_failed;
     let exit = match result {
         Ok(exit) => exit,
         Err(error) => {
@@ -189,7 +191,7 @@ fn execute_with_telemetry(
             }
         }
     };
-    if let Some(observation) = observation {
+    if let Some(observation) = observation.filter(|_| !command_failed) {
         observation.finish(exit);
     }
     exit

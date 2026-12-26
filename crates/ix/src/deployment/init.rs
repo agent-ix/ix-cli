@@ -422,6 +422,7 @@ where
                 stdout: &mut Vec::<u8>::new(),
                 renderer: self.renderer,
                 terminal: &mut terminal,
+                command_failed: false,
             },
         )?;
         self.observed.borrow_mut().releases.push_str(&report(

@@ -36,6 +36,8 @@ pub(crate) struct InvocationOutput<'a, 'writer, W: Write, E: Write> {
     pub(crate) stdout: &'a mut W,
     pub(crate) renderer: Renderer,
     pub(crate) terminal: &'a mut TerminalSession<'writer, E>,
+    /// The exit status is the failure of a command that the operator gave, not of `ix`.
+    pub(crate) command_failed: bool,
 }
 
 pub(crate) trait Providers {
@@ -141,7 +143,7 @@ impl Providers for BaseDistribution<'_> {
             }
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
-            ["local", "ephemeral", "run"] => crate::ephemeral::run(args),
+            ["local", "ephemeral", "run"] => crate::ephemeral::run(args, output),
             ["local", "ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
             ["local", "init"] => crate::deployment::init(&Process, args, output),
             ["local", "up"] => crate::deployment::run(&Process, args, output),

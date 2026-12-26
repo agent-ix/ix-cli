@@ -80,6 +80,7 @@ impl Streams {
             stdout: &mut streams.stdout,
             renderer: terminal.stdout,
             terminal: &mut session,
+            command_failed: false,
         });
         (
             result,

@@ -95,8 +95,11 @@ fn report(name: &str, event: Event) {
 }
 
 /// Create, deploy, run and delete.
-#[implements("FR-185-AC-1")]
-pub(crate) fn run(args: &ArgMatches) -> Result<ExitCode, HostError> {
+#[implements("FR-185-AC-1", "FR-088-AC-5")]
+pub(crate) fn run(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
     let profile = args
         .get_one::<String>("profile")
         .cloned()
@@ -162,6 +165,7 @@ pub(crate) fn run(args: &ArgMatches) -> Result<ExitCode, HostError> {
         report(&name, event);
     })
     .drive();
+    output.command_failed = outcome.command_failed();
     Ok(ExitCode::from(outcome.exit_code()))
 }
 
