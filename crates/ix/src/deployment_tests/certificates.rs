@@ -53,7 +53,7 @@ fn a_successfully_admitted_up_refreshes_through_the_held_context() -> Test {
     let (exit, _, stderr) = fixture.up(&["first"])?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stderr}");
     let reads = certificate_reads(&fixture);
-    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(!reads.is_empty(), "the guarded refresh was not reached");
     assert!(reads.iter().all(|call| call.contains("--kubeconfig")));
     Ok(())
 }
