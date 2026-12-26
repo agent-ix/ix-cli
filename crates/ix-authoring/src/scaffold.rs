@@ -63,7 +63,12 @@ pub fn create_module(
     let module = staging.path().join(&name);
     write(&module, &Template::new(&id, kind, &host.version))?;
     InspectedModule::open(&module, platform, host)?.fixtures()?;
-    match fs::rename(&module, &destination) {
+    publish(&module, destination)
+}
+
+#[implements("FR-135-AC-2")]
+fn publish(module: &Path, destination: PathBuf) -> Result<PathBuf, AuthoringError> {
+    match rename_exclusive(module, &destination) {
         Ok(()) => Ok(destination),
         Err(error)
             if matches!(
@@ -71,11 +76,46 @@ pub fn create_module(
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty | ErrorKind::NotADirectory
             ) =>
         {
-            Err(occupied())
+            Err(AuthoringError::DestinationExists(
+                destination.display().to_string(),
+            ))
         }
         Err(error) => Err(error.into()),
     }
 }
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
+fn rename_exclusive(module: &Path, destination: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, module, CWD, destination, RenameFlags::NOREPLACE)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn rename_exclusive(module: &Path, destination: &Path) -> io::Result<()> {
+    // Windows refuses to replace a directory even when it is empty.
+    fs::rename(module, destination)
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+fn rename_exclusive(_: &Path, _: &Path) -> io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod publication;
 
 impl Template {
     fn new(id: &ModuleId, kind: ModuleKind, host: &Version) -> Self {
