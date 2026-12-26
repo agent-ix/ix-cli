@@ -109,6 +109,22 @@ impl ConfigSnapshot {
         Some(value)
     }
 
+    /// Read one top-level value whose name is not a path.
+    pub(crate) fn value(&self, name: &str) -> Option<&Value> {
+        self.values.get(name)
+    }
+
+    /// The first failure of a file or of the merged values.
+    pub(crate) fn into_error(self) -> Option<ConfigError> {
+        self.files
+            .into_iter()
+            .find_map(|file| match file.state {
+                FileState::Invalid(error) => Some(error),
+                FileState::Absent | FileState::Valid => None,
+            })
+            .or_else(|| self.incident.map(|incident| incident.error))
+    }
+
     /// Winning layers for a scalar or the contained leaves of a composite value.
     #[must_use]
     pub fn origins(&self, key: &str) -> BTreeSet<Origin> {

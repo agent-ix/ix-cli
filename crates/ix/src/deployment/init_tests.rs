@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -26,6 +27,7 @@ use ix_secrets::{
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 use super::super::HostMount;
@@ -106,7 +108,7 @@ impl Machine {
         let args = self
             .fixture
             .parse(&[&["local", "init"], options].concat())?;
-        let (ports, _) = host_ports(&args, &|_| None)?;
+        let (ports, _) = host_ports(&args, &|_| None, ClusterPorts::default())?;
         let mut settings = Settings::read(&args, ports, DataOwner::Recorded)?;
         let hosts = vec!["dev.ix".to_owned(), "luna.ix".to_owned()];
         let home = self.fixture.root.path();
@@ -655,7 +657,7 @@ fn a_port_flag_precedes_its_variable_and_an_empty_variable_is_unset() -> Test {
             "IX_CLUSTER_HTTPS_PORT" => Some(OsString::from(https)),
             _ => None,
         };
-        let (ports, chosen) = host_ports(&args, &environment)?;
+        let (ports, chosen) = host_ports(&args, &environment, ClusterPorts::default())?;
         Ok::<_, Box<dyn StdError>>((ports.http(), ports.https(), chosen))
     };
     assert_eq!(read(&[], "", "")?, (80, 443, false));
@@ -666,6 +668,58 @@ fn a_port_flag_precedes_its_variable_and_an_empty_variable_is_unset() -> Test {
     assert_eq!(read(&flag, "", "")?, (9080, 443, true));
     for refused in ["0", "http", "65536", "443"] {
         assert!(read(&[], refused, "").is_err(), "{refused}");
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-184-AC-1", "FR-184-AC-2", "FR-184-AC-4")]
+fn a_configured_port_applies_to_its_own_cluster_below_a_flag_and_a_variable() -> Test {
+    let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
+    let root = TempDir::new()?;
+    let file = root.path().join("config.d/clusters.yaml");
+    std::fs::create_dir(root.path().join("config.d"))?;
+    let read = |text: &str, cluster: &str, options: &[&str], variable: &'static str| {
+        std::fs::write(&file, text)?;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        let roots = ix_config::ConfigRoots::resolve(
+            root.path(),
+            Some(root.path().as_os_str()),
+            true,
+            &|_: &str| None,
+        )?;
+        let snapshot =
+            ConfigStore::new(roots, &[CLUSTERS])?.snapshot("clusters", &|_: &str| None, &[])?;
+        let configured = ClusterPorts::resolve(snapshot, cluster)?;
+        let args = machine
+            .fixture
+            .parse(&[&["local", "init"], options].concat())?;
+        let environment =
+            move |name: &str| (name == "IX_CLUSTER_HTTP_PORT").then(|| OsString::from(variable));
+        let (ports, chosen) = host_ports(&args, &environment, configured)?;
+        Ok::<_, Box<dyn StdError>>((ports.http(), ports.https(), chosen))
+    };
+    let two = "trial.one:\n  httpPort: 8080\n  httpsPort: 8443\nother:\n  httpPort: 7080\n";
+    assert_eq!(read(two, "trial.one", &[], "")?, (8080, 8443, true));
+    assert_eq!(read(two, "trial.one", &[], "9080")?, (9080, 8443, true));
+    let flag = ["--http-port", "9081"];
+    assert_eq!(read(two, "trial.one", &flag, "9080")?, (9081, 8443, true));
+    assert_eq!(read(two, "other", &[], "")?, (7080, 443, true));
+    // The everyday cluster has no entry, so nothing about it changes.
+    assert_eq!(read(two, "platform", &[], "")?, (80, 443, false));
+    let (http, https, chosen) = read("t: {httpPort: auto}\n", "t", &[], "")?;
+    assert!(http > 0 && https == 443 && chosen);
+    for refused in [
+        "t: {httpPort: 0}\n",
+        "t: {httpPort: http}\n",
+        "t: {httpPort: 65536}\n",
+        "t: {httpPort: true}\n",
+        "t: {httpPort: 443}\n",
+        "t: {httpPort: 8443, httpsPort: 8443}\n",
+        "t: {port: 8080}\n",
+        "t: [\n",
+    ] {
+        assert!(read(refused, "t", &[], "").is_err(), "{refused}");
     }
     Ok(())
 }

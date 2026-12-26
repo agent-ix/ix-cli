@@ -23,7 +23,7 @@ use ix_cluster::{
     Cluster, Context, CredentialBroker, DeploymentGuard, Error, ErrorCode, Executor, HostPorts,
     InitProgress, InitReport, ManifestSource, Mount, Target,
 };
-use ix_config::ConfigSnapshot;
+use ix_config::{CLUSTERS, ClusterPorts, ConfigSnapshot, ConfigStore};
 use ix_deploy::{DeployError, DeployErrorCode, Helm, Plan, RenderMode, RenderScope};
 use ix_discovery::{Chart, ChartSource, DeployableRole, DiscoveryMode, PublicChartSource};
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode};
@@ -110,25 +110,37 @@ impl Settings {
     }
 }
 
-/// Host ports of this cluster: the flag, then the variable, then 80 and 443.
+/// Host ports of this cluster: the flag, the variable, its configuration entry, then 80 and 443.
 ///
 /// Also returns whether the operator chose one of them.
 #[implements("FR-184-AC-1")]
 fn host_ports(
     args: &ArgMatches,
     environment: &dyn Fn(&str) -> Option<OsString>,
+    configured: ClusterPorts,
 ) -> Result<(HostPorts, bool), Error> {
-    let selected = |flag, variable| {
-        args.get_one::<String>(flag).cloned().or_else(|| {
-            environment(variable)
-                .filter(|value| !value.is_empty())
-                .map(|value| value.to_string_lossy().into_owned())
-        })
+    let selected = |flag, variable, entry| {
+        args.get_one::<String>(flag)
+            .cloned()
+            .or_else(|| {
+                environment(variable)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| value.to_string_lossy().into_owned())
+            })
+            .or(entry)
     };
-    let http = selected("http-port", "IX_CLUSTER_HTTP_PORT");
-    let https = selected("https-port", "IX_CLUSTER_HTTPS_PORT");
+    let http = selected("http-port", "IX_CLUSTER_HTTP_PORT", configured.http);
+    let https = selected("https-port", "IX_CLUSTER_HTTPS_PORT", configured.https);
     let ports = HostPorts::resolve(http.as_deref(), https.as_deref())?;
     Ok((ports, http.is_some() || https.is_some()))
+}
+
+/// The configured ports of the cluster that this invocation selects.
+fn configured_ports(args: &ArgMatches) -> Result<ClusterPorts, HostError> {
+    let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+    let store = ConfigStore::new(crate::config::invocation_roots(args)?, &[CLUSTERS])?;
+    let snapshot = store.snapshot(CLUSTERS.id().as_str(), &process_env, &[])?;
+    Ok(ClusterPorts::resolve(snapshot, target.name())?)
 }
 
 /// Whether this init creates a cluster with its own host data.
@@ -507,7 +519,7 @@ pub(crate) fn run(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     crate::secrets::preflight_cluster_init(args)?;
-    let (ports, chosen) = host_ports(args, &process_env)?;
+    let (ports, chosen) = host_ports(args, &process_env, configured_ports(args)?)?;
     let settings = Settings::read(args, ports, data_owner(systems, chosen)?)?;
     let session = invocation_session(args)?;
     let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
