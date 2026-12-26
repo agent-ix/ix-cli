@@ -58,6 +58,7 @@ enum Command {
     EmailEnable(Smtp),
     EmailDisable,
     EmailShow,
+    EmailTest(String),
     ModeSet(Setting, &'static str),
     ModeShow(Setting),
     SocialAdd(Box<Provider>, bool),
@@ -237,6 +238,7 @@ impl Request {
             }),
             ["email", "disable"] => Command::EmailDisable,
             ["email", "show"] => Command::EmailShow,
+            ["email", "test"] => Command::EmailTest(accounts::email(required(args, "to")?)?),
             ["registration", "show"] => Command::ModeShow(REGISTRATION),
             ["password-reset", "show"] => Command::ModeShow(RESET),
             ["registration", "set"] => Command::ModeSet(
@@ -281,6 +283,7 @@ impl Request {
         !matches!(
             self.command,
             Command::EmailShow
+                | Command::EmailTest(_)
                 | Command::ModeShow(_)
                 | Command::SocialShow(_)
                 | Command::SocialList
@@ -646,7 +649,54 @@ pub(super) fn run(
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
 ) -> Result<Report, Failure> {
     store.require_elevated()?;
+    if let Command::EmailTest(to) = &request.command {
+        return email_test(store, to);
+    }
     run_with(request, store, read)
+}
+
+#[implements("FR-103-AC-1")]
+fn email_test(client: &Client<'_, impl Executor>, to: &str) -> Result<Report, Failure> {
+    client.allow("get", "deployments/identity", AUTH)?;
+    let deployment = deployment(client)?;
+    require_settings_bindings(&deployment)?;
+    let container = identity_container(&deployment)
+        .map(|(name, _)| name)
+        .ok_or_else(|| {
+            Failure::new(
+                Code::Unavailable,
+                "The identity settings container is unavailable.",
+            )
+        })?;
+    client.allow_exec()?;
+    let body = Zeroizing::new(
+        serde_json::to_vec(&serde_json::json!({"to": to})).map_err(|_| Failure::protocol())?,
+    );
+    let result = client.exec_with_input(
+        &[
+            "exec",
+            "-n",
+            AUTH,
+            DEPLOYMENT,
+            "--container",
+            container,
+            "--",
+            "python",
+            "-c",
+            "import json,requests,sys; r=requests.post('http://localhost:8000/internal/email/test',json=json.loads(sys.stdin.read())); r.raise_for_status()",
+        ],
+        &body,
+        LIMIT,
+    )?;
+    if result.code != Some(0) {
+        return Err(Failure::new(
+            Code::Failed,
+            "Identity could not send the test email.",
+        ));
+    }
+    let mut report = Report::new("Test email sent.");
+    report.field("Recipient", to);
+    Ok(report)
 }
 
 #[implements(
@@ -691,6 +741,7 @@ fn run_with(
     let mut reference = None;
     let report = match request.command {
         Command::EmailShow => email_report(&settings),
+        Command::EmailTest(_) => return Err(Failure::protocol()),
         Command::ModeShow(setting) => {
             let mut report = Report::new("Identity policy observed.");
             report.field("Mode", setting.read(&settings).unwrap_or("(not set)"));
@@ -1219,6 +1270,102 @@ mod tests {
             command,
             timeout: Duration::from_secs(120),
         }
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_exec_uses_the_elevated_settings_container() -> Result<(), Failure> {
+        use crate::identity::fixture::{Fake, Host};
+
+        let host = Host::new();
+        let directory = tempfile::tempdir().map_err(|_| Failure::protocol())?;
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let principal = Fake::elevated();
+        let client = Client::with_principals(&host, &context, &principal);
+        let recipient = "person@example.test";
+        let report = run(
+            request(Command::EmailTest(recipient.into())),
+            &client,
+            || Err(Failure::protocol()),
+        )?;
+        assert_eq!(report.summary, "Test email sent.");
+        assert_eq!(report.fields, vec![("Recipient", recipient.to_owned())]);
+        let calls = host
+            .protected_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.len(), 1);
+        let (args, input) = &calls[0];
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--container", "fastapi"])
+        );
+        assert!(args.iter().any(|arg| arg.contains("/internal/email/test")));
+        assert!(!args.iter().any(|arg| arg.contains(recipient)));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(input).map_err(|_| Failure::protocol())?,
+            serde_json::json!({"to": recipient})
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_rejects_the_operator_principal_before_exec() -> Result<(), Failure> {
+        use crate::identity::fixture::{Fake, Host};
+
+        let host = Host::new();
+        let directory = tempfile::tempdir().map_err(|_| Failure::protocol())?;
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let principal = Fake::operator();
+        let client = Client::with_principals(&host, &context, &principal);
+        let result = run(
+            request(Command::EmailTest("person@example.test".into())),
+            &client,
+            || Err(Failure::protocol()),
+        );
+        assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
+        assert!(
+            host.protected_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        assert!(
+            !host
+                .log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|line| line.contains("get deployment/identity"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-103-AC-1")]
+    fn email_test_suppresses_identity_exec_error_text() -> Result<(), Failure> {
+        use crate::identity::fixture::{Fake, Host};
+
+        let host = Host::new();
+        *host
+            .protected_code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(1);
+        let directory = tempfile::tempdir().map_err(|_| Failure::protocol())?;
+        let context = host.context(directory.path()).map_err(Failure::from)?;
+        let principal = Fake::elevated();
+        let client = Client::with_principals(&host, &context, &principal);
+        let error = run(
+            request(Command::EmailTest("person@example.test".into())),
+            &client,
+            || Err(Failure::protocol()),
+        )
+        .err()
+        .ok_or_else(Failure::protocol)?;
+        assert_eq!(error.code, Code::Failed);
+        assert_eq!(error.to_string(), "Identity could not send the test email.");
+        Ok(())
     }
 
     #[test]

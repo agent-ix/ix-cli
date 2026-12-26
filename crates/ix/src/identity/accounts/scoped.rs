@@ -943,9 +943,6 @@ impl<E: Executor> Transport for Scoped<'_, E> {
 
     #[implements("FR-150-AC-5", "FR-152-AC-3", "FR-095-AC-3")]
     fn admit(&mut self, request: &Command) -> Result<Authority, Failure> {
-        if matches!(request, Command::TestEmail) {
-            return Err(Failure::missing_provider());
-        }
         let api = self.client.principals().selected()?;
         let subject = principal::require_operator(api.as_ref())?;
         self.api = Some(api);

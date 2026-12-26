@@ -105,7 +105,16 @@ impl<'a, E: Executor> Client<'a, E> {
     }
 
     pub(super) fn exec(&self, args: &[&str]) -> Result<ProtectedCommandResult, Failure> {
-        self.command(args, &[], DEADLINE, |executor, request| {
+        self.exec_with_input(args, &[], DEADLINE)
+    }
+
+    pub(super) fn exec_with_input(
+        &self,
+        args: &[&str],
+        input: &[u8],
+        timeout: Duration,
+    ) -> Result<ProtectedCommandResult, Failure> {
+        self.command(args, input, timeout, |executor, request| {
             executor.execute_protected(request).map_err(Failure::from)
         })
     }

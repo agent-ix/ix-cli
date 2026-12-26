@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use ix_cluster::{
     ApiConnection, ApiMethod, ApiReadiness, ApiReply, ApiRequest, Cluster, CommandRequest,
     CommandResult, Context, Environment, Error, ErrorCode, Executor, KubernetesApi, Program,
-    Target,
+    ProtectedCommandResult, Target,
 };
+use zeroize::Zeroizing;
 
 use super::Failure;
 use super::principal::{OPERATOR, Principals};
@@ -145,6 +146,8 @@ const KUBECONFIG: &[u8] = br#"{
 /// Local commands of one verified cluster, with a clock that tests can advance.
 pub(super) struct Host {
     pub(super) log: Mutex<Vec<String>>,
+    pub(super) protected_log: Mutex<Vec<(Vec<String>, Vec<u8>)>>,
+    pub(super) protected_code: Mutex<Option<i32>>,
     /// The `get namespaces` reply, or `None` when the list is denied.
     pub(super) namespaces: Option<Vec<&'static str>>,
     start: Instant,
@@ -155,6 +158,8 @@ impl Host {
     pub(super) fn new() -> Self {
         Self {
             log: Mutex::default(),
+            protected_log: Mutex::default(),
+            protected_code: Mutex::new(Some(0)),
             namespaces: Some(vec!["auth", "platform", "system", "unrelated"]),
             start: Instant::now(),
             elapsed: Arc::default(),
@@ -199,6 +204,29 @@ impl Executor for Host {
             (Program::Kind, ["get", "kubeconfig", ..])
             | (Program::Kubectl, ["config", "view", ..]) => reply(KUBECONFIG.to_vec()),
             (Program::Kubectl, [_, _, "auth", "can-i", ..]) => reply(b"yes".to_vec()),
+            (
+                Program::Kubectl,
+                [
+                    "--context",
+                    "kind-platform",
+                    "get",
+                    "deployment/identity",
+                    ..,
+                ],
+            ) => reply(
+                serde_json::json!({
+                    "metadata":{"name":"identity","namespace":"auth"},
+                    "spec":{"template":{"spec":{"containers":[
+                        {"name":"sidecar"},
+                        {"name":"fastapi","envFrom":[
+                            {"configMapRef":{"name":"identity-config"}},
+                            {"secretRef":{"name":"identity-secrets"}}
+                        ]}
+                    ]}}}
+                })
+                .to_string()
+                .into_bytes(),
+            ),
             (Program::Kubectl, [_, _, "get", "namespaces", ..]) => {
                 let names = self
                     .namespaces
@@ -227,6 +255,30 @@ impl Executor for Host {
             (Program::Browser, _) => reply(Vec::new()),
             _ => Err(Error::new(ErrorCode::Failed, "Unexpected fixture command.")),
         }
+    }
+
+    fn execute_protected(
+        &self,
+        request: CommandRequest<'_>,
+    ) -> Result<ProtectedCommandResult, Error> {
+        let args = request
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        self.protected_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((args, request.input.to_vec()));
+        let code = *self
+            .protected_code
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(ProtectedCommandResult {
+            code,
+            stdout: Zeroizing::new(Vec::new()),
+            stderr: Zeroizing::new(Vec::new()),
+        })
     }
 
     fn connect_api(&self, _: SocketAddr, _: Duration) -> Result<ApiConnection, Error> {
