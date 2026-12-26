@@ -6,9 +6,34 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ix_cluster::{CommandResult, Error, ErrorCode};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
+
+use super::{APP_SENTINEL, REGISTRY_SENTINEL, ROTATED_TOKEN_SENTINEL, TOKEN_SENTINEL};
+
+pub(crate) fn contains_fixture_credential(text: &str) -> bool {
+    [
+        APP_SENTINEL,
+        REGISTRY_SENTINEL,
+        ROTATED_TOKEN_SENTINEL,
+        TOKEN_SENTINEL,
+    ]
+    .into_iter()
+    .any(|token| text.contains(token) || text.contains(&STANDARD.encode(token)))
+}
+
+/// Report a custody failure even when the production provider replaces the error message.
+pub(crate) fn reject_fixture_credential(text: &str, surface: &str) -> Result<(), Error> {
+    if contains_fixture_credential(text) {
+        let message = format!("A fixture credential reached {surface}; contents withheld.");
+        eprintln!("{message}");
+        return Err(Error::new(ErrorCode::Failed, message));
+    }
+    Ok(())
+}
 
 pub(crate) struct LocalHelm {
     pub(crate) binary: PathBuf,
@@ -80,11 +105,10 @@ impl LocalHelm {
                 format!("Cannot run local Helm: {error}"),
             )
         })?;
+        reject_fixture_credential(&String::from_utf8_lossy(&output.stdout), "Helm stdout")?;
+        reject_fixture_credential(&String::from_utf8_lossy(&output.stderr), "Helm stderr")?;
         if !output.status.success() {
-            eprintln!(
-                "Local Helm connector render failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            eprintln!("Local Helm connector render failed ({}).", output.status);
         }
         Ok(CommandResult {
             code: output.status.code(),

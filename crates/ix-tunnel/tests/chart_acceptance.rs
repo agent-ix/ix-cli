@@ -30,7 +30,7 @@ use ix_tunnel::{
 };
 use serde_json::{Value, json};
 use support::helm::{self, LocalHelm};
-use support::{APP_SENTINEL, Fixture, Release, TOKEN_SENTINEL, TestResult};
+use support::{Fixture, ROTATED_TOKEN_SENTINEL, Release, TOKEN_SENTINEL, TestResult};
 use world::{World, credentials, in_namespace};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -42,7 +42,6 @@ const BLOG: &str = "blog.example.test dev apps blog";
 const OTHER: &str = "shop.example.test other apps shop";
 const LAN_ALIAS: &str = "docs.lan.example.test";
 const SECRET: &str = "ix-cloudflared-token";
-const ROTATED: &str = "rotated-tunnel-token-sentinel";
 
 struct Site {
     world: World,
@@ -65,6 +64,8 @@ impl Site {
                 .env("HOME", &home)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_NO_REPLACE_OBJECTS", "1")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "")
                 .arg("-C")
                 .arg(checkout)
                 .args([
@@ -74,7 +75,9 @@ impl Site {
                     "charts/cloudflared",
                 ]),
             "archive the reviewed chart commit",
-        )?;
+        ).map_err(|error| format!(
+            "{error} Set IX_TUNNEL_CHARTS_CHECKOUT to a complete local checkout containing {CHART_COMMIT}."
+        ))?;
         tar::Archive::new(archive.as_slice()).unpack(&home)?;
         checked(
             helm::command(&binary, &home)
@@ -121,11 +124,18 @@ impl Site {
         &self,
         operation: impl FnOnce(&Tunnel<'_, Fixture, ProfileAuthority>) -> std::result::Result<T, Error>,
     ) -> Result<T> {
-        Ok(self
+        let result = self
             .world
             .run_as(&self.world.cluster, &self.authority, |tunnel, _| {
                 operation(tunnel)
-            })??)
+            })?;
+        result.map_err(|error| {
+            if helm::contains_fixture_credential(&format!("{error:?} {error}")) {
+                "A tunnel diagnostic contained a fixture credential; diagnostic withheld.".into()
+            } else {
+                error.into()
+            }
+        })
     }
 }
 
@@ -137,13 +147,11 @@ fn input_path(name: &str) -> Result<PathBuf> {
 }
 
 fn checked(command: &mut Command, purpose: &str) -> Result<Vec<u8>> {
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = command.output()?;
+    let Output { status, stdout, .. } = command
+        .output()
+        .map_err(|error| format!("Could not {purpose}: {error}"))?;
     if !status.success() {
-        return Err(format!("Could not {purpose}: {}", String::from_utf8_lossy(&stderr)).into());
+        return Err(format!("Could not {purpose} ({status}); subprocess output withheld.").into());
     }
     Ok(stdout)
 }
@@ -157,7 +165,8 @@ fn assert_rendered_connector(cluster: &Fixture, hosts: &[&str]) -> TestResult {
         .pointer("/data/config.yaml")
         .and_then(Value::as_str)
         .ok_or("the ConfigMap did not contain cloudflared configuration")?;
-    let actual: Value = yaml_serde::from_str(text)?;
+    let actual: Value =
+        yaml_serde::from_str(text).map_err(|_| "Invalid cloudflared configuration YAML.")?;
     let expected: Vec<_> = hosts
         .iter()
         .map(|host| {
@@ -169,7 +178,10 @@ fn assert_rendered_connector(cluster: &Fixture, hosts: &[&str]) -> TestResult {
         })
         .chain([json!({"service": "http_status:404"})])
         .collect();
-    assert_eq!(actual, json!({"ingress": expected}));
+    assert!(
+        actual == json!({"ingress": expected}),
+        "cloudflared rules differ from the approved hosts and 404 fallback"
+    );
 
     let deployment = cluster.connector.borrow();
     let deployment = deployment
@@ -178,11 +190,12 @@ fn assert_rendered_connector(cluster: &Fixture, hosts: &[&str]) -> TestResult {
     let pod = deployment
         .pointer("/spec/template/spec")
         .ok_or("the Deployment has no pod spec")?;
-    assert_eq!(
-        pod.pointer("/containers/0/env"),
-        Some(&json!([{"name": "TUNNEL_TOKEN", "valueFrom": {
-            "secretKeyRef": {"name": SECRET, "key": "token"},
-        }}])),
+    assert!(
+        pod.pointer("/containers/0/env")
+            == Some(&json!([{"name": "TUNNEL_TOKEN", "valueFrom": {
+                "secretKeyRef": {"name": SECRET, "key": "token"},
+            }}])),
+        "cloudflared must receive only the native credential reference"
     );
     let arguments = pod
         .pointer("/containers/0/args")
@@ -193,14 +206,18 @@ fn assert_rendered_connector(cluster: &Fixture, hosts: &[&str]) -> TestResult {
             .windows(2)
             .any(|pair| pair == ["--config", "/etc/cloudflared/config.yaml"])
     );
-    assert_eq!(
-        pod.pointer("/containers/0/volumeMounts/0"),
-        Some(&json!({"name": "config", "mountPath": "/etc/cloudflared", "readOnly": true})),
+    assert!(
+        pod.pointer("/containers/0/volumeMounts/0")
+            == Some(&json!({"name": "config", "mountPath": "/etc/cloudflared", "readOnly": true})),
+        "cloudflared must mount its configuration read-only"
     );
-    assert_eq!(pod.pointer("/volumes/0/name"), Some(&json!("config")));
-    assert_eq!(
-        pod.pointer("/volumes/0/configMap/name"),
-        config.pointer("/metadata/name")
+    assert!(
+        pod.pointer("/volumes/0/name") == Some(&json!("config")),
+        "missing cloudflared configuration volume"
+    );
+    assert!(
+        pod.pointer("/volumes/0/configMap/name") == config.pointer("/metadata/name"),
+        "the cloudflared volume must use the rendered ConfigMap"
     );
     Ok(())
 }
@@ -217,21 +234,26 @@ fn assert_credential_custody(site: &Site, reports: &str, verb: &str, token: &str
             observed.push_str(&values.to_string());
         }
         if call.program == Program::Kubectl && call.line() == publication {
-            let input: Value = serde_json::from_str(&call.input)?;
-            assert_eq!(input.pointer("/data/token"), Some(&json!(encoded)));
+            let input: Value = serde_json::from_str(&call.input)
+                .map_err(|_| "Malformed credential Secret publication.")?;
+            assert!(
+                input.pointer("/data/token").and_then(Value::as_str) == Some(encoded.as_str()),
+                "the protected publication must contain the expected token"
+            );
             publications += 1;
         } else {
             observed.push_str(&call.input);
         }
     }
     assert_eq!(publications, 1);
-    assert_eq!(
+    assert!(
         cluster
             .secrets
             .borrow()
             .get(SECRET)
-            .map(|secret| &secret.token),
-        Some(&encoded)
+            .map(|secret| &secret.token)
+            == Some(&encoded),
+        "the fixture Secret must contain the published token"
     );
     for object in [&cluster.connector, &cluster.connector_config] {
         if let Some(object) = object.borrow().as_ref() {
@@ -240,18 +262,10 @@ fn assert_credential_custody(site: &Site, reports: &str, verb: &str, token: &str
     }
     observed.push_str(&fs::read_to_string(site.world.state_file())?);
     observed.push_str(&fs::read_to_string(site.world.config_file())?);
-    for sentinel in [
-        TOKEN_SENTINEL,
-        ROTATED,
-        APP_SENTINEL,
-        &STANDARD.encode(TOKEN_SENTINEL),
-        &STANDARD.encode(ROTATED),
-    ] {
-        assert!(
-            !observed.contains(sentinel),
-            "a fixture credential left its protected channel"
-        );
-    }
+    assert!(
+        !helm::contains_fixture_credential(&observed),
+        "a fixture credential left its protected channel"
+    );
     Ok(())
 }
 
@@ -269,7 +283,10 @@ fn expose_routes(site: &Site) -> Result<PathBuf> {
     let host = Hostname::try_new("docs.example.test")?;
     let exposed = site.run(|tunnel| tunnel.expose(&docs, Some(host.clone())))?;
     assert_eq!(exposed.outcome, ExposeOutcome::Applied);
-    assert_eq!(exposed.host, host);
+    assert!(
+        exposed.host == host,
+        "expose must return the approved hostname"
+    );
 
     let state = site.world.exposure()?;
     let writes = cluster.writes().len();
@@ -286,7 +303,10 @@ fn expose_routes(site: &Site) -> Result<PathBuf> {
         writes,
         "a LAN alias must not become a public route"
     );
-    assert_eq!(site.world.exposure()?, state);
+    assert!(
+        site.world.exposure()? == state,
+        "refusing the alias must preserve exposure state"
+    );
 
     let first = site.run(|tunnel| tunnel.up(&credentials()))?;
     assert_eq!(first.connector, ConnectorOutcome::Reconciled);
@@ -310,20 +330,21 @@ fn expose_routes(site: &Site) -> Result<PathBuf> {
     let status = site.run(|tunnel| tunnel.status())?;
     assert!(status.installed);
     assert_eq!(status.workload, Workload::Ready);
-    assert_eq!(
-        status.hosts,
-        [
-            ObservedHost {
-                host: "blog.example.test".into(),
-                release: "apps/blog".into(),
-                managed: true
-            },
-            ObservedHost {
-                host: "docs.example.test".into(),
-                release: "apps/docs".into(),
-                managed: true
-            },
-        ]
+    assert!(
+        status.hosts
+            == [
+                ObservedHost {
+                    host: "blog.example.test".into(),
+                    release: "apps/blog".into(),
+                    managed: true
+                },
+                ObservedHost {
+                    host: "docs.example.test".into(),
+                    release: "apps/docs".into(),
+                    managed: true
+                },
+            ],
+        "status must list only the two approved application routes"
     );
     assert_credential_custody(
         site,
@@ -337,7 +358,7 @@ fn expose_routes(site: &Site) -> Result<PathBuf> {
 fn restart_connector(site: &Site) -> TestResult {
     let cluster = &site.world.cluster;
     let credentials = Credentials {
-        token: SecretValue::new(ROTATED),
+        token: SecretValue::new(ROTATED_TOKEN_SENTINEL),
         registry: None,
     };
     let version = cluster
@@ -353,7 +374,7 @@ fn restart_connector(site: &Site) -> TestResult {
     let lines = cluster.write_lines();
     assert!(
         matches!(lines.as_slice(), [replace, restart] if replace == "replace --filename -" && restart.starts_with("patch deployments.apps cloudflared")),
-        "unexpected rotation writes: {lines:?}"
+        "rotation must replace the native Secret and patch the connector Deployment once"
     );
     assert_ne!(
         cluster
@@ -363,28 +384,28 @@ fn restart_connector(site: &Site) -> TestResult {
             .map(|secret| secret.version),
         Some(version)
     );
-    assert_eq!(
+    assert!(
         cluster
             .connector
             .borrow()
             .as_ref()
             .and_then(|deployment| deployment
-                .pointer("/spec/template/metadata/annotations/org.agent-ix.tunnel.rotation")),
-        Some(&json!(version.to_string()))
+                .pointer("/spec/template/metadata/annotations/org.agent-ix.tunnel.rotation"))
+            == Some(&json!(version.to_string())),
+        "the Deployment restart annotation must identify the credential rotation"
     );
     let retained = site.run(|tunnel| tunnel.up(&credentials))?;
     assert_eq!(retained.connector, ConnectorOutcome::Retained);
     assert!(!retained.is_incomplete());
-    assert_eq!(
-        cluster.write_lines(),
-        lines,
+    assert!(
+        cluster.write_lines() == lines,
         "a fresh invocation must not repeat a rotation or route write"
     );
     assert_credential_custody(
         site,
         &format!("{rotated:?} {retained:?}"),
         "replace",
-        ROTATED,
+        ROTATED_TOKEN_SENTINEL,
     )
 }
 
@@ -408,14 +429,18 @@ fn clean_up(site: &Site, profile: &Path) -> TestResult {
     assert!(down.deferred_credential);
     assert_eq!(down.workload, Workload::Absent);
     let state = site.world.state()?;
-    assert_eq!(state.get("exposures"), active.get("exposures"));
-    assert_eq!(
-        state.pointer("/cleanups/0/secret"),
-        Some(&serde_json::to_value(SecretIdentity {
-            name: SECRET.to_owned(),
-            uid: secret.uid,
-            resource_version: secret.version.to_string(),
-        })?)
+    assert!(
+        state.get("exposures") == active.get("exposures"),
+        "down must preserve application exposure state"
+    );
+    assert!(
+        state.pointer("/cleanups/0/secret")
+            == Some(&serde_json::to_value(SecretIdentity {
+                name: SECRET.to_owned(),
+                uid: secret.uid,
+                resource_version: secret.version.to_string(),
+            })?),
+        "the cleanup marker must identify the exact native Secret version"
     );
     assert_eq!(down.hosts.len(), 2, "down must keep application routes");
 
@@ -429,16 +454,22 @@ fn clean_up(site: &Site, profile: &Path) -> TestResult {
     fs::remove_file(profile)?;
     let docs = in_namespace("docs", "apps");
     let route = site.run(|tunnel| tunnel.unexpose(&docs))?;
-    assert_eq!(route.hosts, [Hostname::try_new("docs.example.test")?]);
-    assert_eq!(
-        cluster.hosts("apps", "docs", "docs"),
-        ["docs.dev.ix", LAN_ALIAS]
+    assert!(
+        route.hosts == [Hostname::try_new("docs.example.test")?],
+        "unexpose must withdraw the owned route"
     );
-    assert_eq!(
-        cluster.hosts("apps", "blog", "blog"),
-        ["blog.dev.ix", "blog.example.test"]
+    assert!(
+        cluster.hosts("apps", "docs", "docs") == ["docs.dev.ix", LAN_ALIAS],
+        "unexpose must preserve the application's LAN routes"
     );
-    assert_eq!(cluster.hosts("other", "docs", "docs"), ["docs.dev.ix"]);
+    assert!(
+        cluster.hosts("apps", "blog", "blog") == ["blog.dev.ix", "blog.example.test"],
+        "unexpose must preserve routes owned by another release"
+    );
+    assert!(
+        cluster.hosts("other", "docs", "docs") == ["docs.dev.ix"],
+        "unexpose must preserve routes in the other namespace"
+    );
     Ok(())
 }
 

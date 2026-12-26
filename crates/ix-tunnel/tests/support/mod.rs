@@ -35,6 +35,8 @@ pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;
 pub(crate) const APP_SENTINEL: &str = "app-credential-sentinel";
 /// Tunnel token used by the connector tests.
 pub(crate) const TOKEN_SENTINEL: &str = "tunnel-token-sentinel";
+/// Replacement tunnel token used by the reviewed-chart check.
+pub(crate) const ROTATED_TOKEN_SENTINEL: &str = "rotated-tunnel-token-sentinel";
 /// Registry credential used by the connector tests.
 pub(crate) const REGISTRY_SENTINEL: &str = "registry-credential-sentinel";
 /// Installed chart of every application release.
@@ -1115,6 +1117,11 @@ impl Executor for Fixture {
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        if self.connector_helm.is_some() {
+            for arg in &args {
+                helm::reject_fixture_credential(arg, "provider arguments")?;
+            }
+        }
         if let Some(at) = args
             .iter()
             .position(|arg| arg == "--context" || arg == "--kube-context")
@@ -1127,10 +1134,16 @@ impl Executor for Fixture {
             .position(|arg| arg == "--values")
             .and_then(|at| args.get(at + 1))
             .map(|path| {
-                let text = std::fs::read_to_string(path)
-                    .unwrap_or_else(|error| panic!("values file: {error}"));
-                serde_json::from_str(&text).unwrap_or_else(|error| panic!("values: {error}"))
-            });
+                let text = std::fs::read_to_string(path).map_err(|_| {
+                    Error::new(ErrorCode::Provider, "Cannot read the Helm values file.")
+                })?;
+                if self.connector_helm.is_some() {
+                    helm::reject_fixture_credential(&text, "the Helm values file")?;
+                }
+                serde_json::from_str(&text)
+                    .map_err(|_| Error::new(ErrorCode::Provider, "Helm values must be valid JSON."))
+            })
+            .transpose()?;
         let input = String::from_utf8_lossy(request.input).into_owned();
         self.calls.borrow_mut().push(Call {
             program: request.program,
