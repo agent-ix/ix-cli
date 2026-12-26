@@ -17,9 +17,9 @@ use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
 use ix_trace_rs::implements;
 use ix_tunnel::{
     Authority, ChartOrigin, Classification, ConnectorChart, ConnectorOutcome, Credentials,
-    DeferredCleanup, Error, ErrorCode, ExposeOutcome, Hostname, LegacyScope, PendingKind,
-    ProfileAuthority, ReconcileRow, RowOutcome, Selector, Settings, StartReport, StateStore,
-    StatusReport, Tunnel, TunnelDomain, Workload,
+    DeferredCleanup, Error, ErrorCode, ExposeOutcome, ExposureState, ExposureUnknownReason,
+    Hostname, LegacyScope, PendingKind, ProfileAuthority, ReconcileRow, RowOutcome, Selector,
+    Settings, StartReport, StateStore, StatusReport, StatusSummary, Tunnel, TunnelDomain, Workload,
 };
 use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
@@ -406,7 +406,7 @@ fn perform<E: Executor>(
             }
             Ok(code)
         }
-        Request::Status => render_status(output, &tunnel.status()?),
+        Request::Status => render_status(output, &tunnel.status()?, args.get_flag("json")),
         Request::Expose(selector, hostname) => {
             let exposed = tunnel.expose(selector, hostname.clone())?;
             let summary = match exposed.outcome {
@@ -542,11 +542,33 @@ fn render_start(
     render(output, "ix tunnel up", &rows, completion)
 }
 
-#[implements("FR-125-AC-1", "FR-125-AC-2")]
+#[implements(
+    "FR-125-AC-1",
+    "FR-125-AC-2",
+    "FR-212-AC-1",
+    "FR-212-AC-2",
+    "FR-212-AC-3",
+    "FR-212-AC-4"
+)]
 fn render_status(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     report: &StatusReport,
+    json: bool,
 ) -> Result<ExitCode, HostError> {
+    if json {
+        let encoded =
+            ix_cli_kit::json::encode_canonical(report, false).map_err(HostError::OutputEncoding)?;
+        output
+            .stdout
+            .write_all(&encoded)
+            .and_then(|()| output.stdout.write_all(b"\n"))
+            .map_err(HostError::OutputWrite)?;
+        return Ok(if matches!(report.summary, StatusSummary::Error { .. }) {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
     let workload = match report.workload {
         Workload::Absent => "no workload",
         Workload::Progressing => "not ready",
@@ -577,6 +599,38 @@ fn render_status(
         };
         (pending.release.clone(), kind.to_owned())
     }));
+    rows.extend(report.exposures.iter().map(|exposure| {
+        let detail = match &exposure.exposure {
+            ExposureState::Proven => "active and proven".to_owned(),
+            ExposureState::Drifted {
+                missing_hosts,
+                values_match,
+            } => {
+                let hosts = if missing_hosts.is_empty() {
+                    "no missing host".to_owned()
+                } else {
+                    format!("missing {}", missing_hosts.join(", "))
+                };
+                format!(
+                    "drifted: {hosts}; release values {}",
+                    if *values_match { "match" } else { "differ" }
+                )
+            }
+            ExposureState::Pending { kind } => match kind {
+                PendingKind::Application => "application exposure pending".to_owned(),
+                PendingKind::Removal => "exposure removal pending".to_owned(),
+            },
+            ExposureState::Unknown { reason } => match reason {
+                ExposureUnknownReason::ReleaseValues => {
+                    "unknown: release values could not be read or decoded".to_owned()
+                }
+                ExposureUnknownReason::Ingress => {
+                    "unknown: Ingress could not be read or decoded".to_owned()
+                }
+            },
+        };
+        (exposure.release.clone(), detail)
+    }));
     rows.extend(report.unresolved_legacy.iter().map(|name| {
         (
             name.clone(),
@@ -589,13 +643,31 @@ fn render_status(
             "cleanup pending".to_owned(),
         ));
     }
-    let completion = if report.installed && report.workload == Workload::Ready {
-        Completion::Success("The connector workload is ready.")
-    } else {
-        Completion::Diagnostic(Record::warning(
+    if report.replaced_instance_records > 0 {
+        rows.push((
+            "replaced cluster instance".to_owned(),
+            format!(
+                "{} exposure record(s) retained",
+                report.replaced_instance_records
+            ),
+        ));
+    }
+    let completion = match &report.summary {
+        StatusSummary::Success => Completion::Success("The connector and exposures are ready."),
+        StatusSummary::Warning { code } if code == "tunnel_exposure_unproven" => {
+            Completion::Diagnostic(Record::warning(
+                "tunnel_exposure_unproven",
+                "One or more recorded exposures are not proven.",
+            ))
+        }
+        StatusSummary::Warning { .. } => Completion::Diagnostic(Record::warning(
             "tunnel_not_ready",
             "The connector workload is not ready.",
-        ))
+        )),
+        StatusSummary::Error { .. } => Completion::Diagnostic(Record::error(
+            "tunnel_exposure_unknown",
+            "One or more recorded exposures could not be read or decoded.",
+        )),
     };
     render(output, "ix tunnel status", &rows, completion)
 }

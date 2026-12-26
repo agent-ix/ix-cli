@@ -33,6 +33,9 @@ mod support;
 
 use support::{Fixture, Profile, REGISTRY_SENTINEL, Release, RolloutState, TOKEN_SENTINEL};
 
+#[path = "tunnel_fr212_tests.rs"]
+mod fr212;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// Token and registry credential of a start.
 type Found = (String, Option<String>);
