@@ -65,7 +65,7 @@ error_codes! {
     /// A shared age store can be read during coexistence.
     SharedAgeReadOnly => ("secret_shared_age_read_only", "Edit shared age with the npm entrypoint or select isolated age"),
     /// Credential Manager, Keychain or Secret Service denied access.
-    KeyringLocked => ("secret_keyring_locked", "Unlock the operating-system keyring and retry"),
+    KeyringLocked => ("secret_keyring_locked", "Unlock the operating-system keyring, allow access if it asks, and retry. Over SSH, macOS cannot ask"),
     /// No compatible OS credential store is reachable.
     KeyringUnavailable => ("secret_keyring_unavailable", "The operating-system keyring is unavailable"),
     /// An OS store operation failed for another reason.

@@ -28,6 +28,7 @@ The Rust keyring provider shall operate on the npm entrypoint's existing `ix-cli
 | FR-079-AC-1 | On Linux Secret Service, macOS Keychain and Windows Credential Manager, a provisioned test store accepts a synthetic item from the pinned npm binding. Rust reads and updates that same item, npm observes the update, and deletion through each implementation is observed by the other. A second item retains its original value. | Test |
 | FR-079-AC-2 | A locked or unavailable isolated keyring returns the matching code, including after a successful probe followed by failure. The fixture shows no alternate entry, stored-value overwrite or backend switch. After unlock, a new invocation reads the original synthetic value. | Test |
 | FR-079-AC-3 | A functioning store with a missing key reports absent and already absent for status and deletion respectively. An unsupported target produces the unavailable error. | Test |
+| FR-079-AC-4 | When macOS refuses an existing Keychain item because the user denied it, authentication failed or the session cannot ask, the provider returns `secret_keyring_locked`. A missing default keychain returns `secret_keyring_unavailable`. | Test |
 
 ## Dependencies
 

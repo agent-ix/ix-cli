@@ -3,9 +3,9 @@
 
 //! Native keyring selection and the legacy service/account projection (FR-079).
 
-use ix_cli_kit::secrets::{
-    AppScope, CredentialBackend, OsCredentialBackend, SecretError, SecretKey,
-};
+#[cfg(not(target_os = "macos"))]
+use ix_cli_kit::secrets::OsCredentialBackend;
+use ix_cli_kit::secrets::{AppScope, CredentialBackend, SecretError, SecretKey};
 use ix_trace_rs::implements;
 
 use crate::{
@@ -88,11 +88,21 @@ fn kit_address(address: &CredentialAddress) -> Result<(AppScope, SecretKey), Sec
     ))
 }
 
-fn adapter(_address: &CredentialAddress) -> &'static dyn CredentialBackend {
-    #[cfg(target_os = "windows")]
-    if matches!(_address, CredentialAddress::Legacy(_)) {
-        return &windows::Legacy;
+#[cfg(target_os = "macos")]
+fn adapter(_: &CredentialAddress) -> &'static dyn CredentialBackend {
+    &native::Native
+}
+
+#[cfg(target_os = "windows")]
+fn adapter(address: &CredentialAddress) -> &'static dyn CredentialBackend {
+    match address {
+        CredentialAddress::Legacy(_) => &native::Native,
+        _ => &OsCredentialBackend,
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn adapter(_: &CredentialAddress) -> &'static dyn CredentialBackend {
     &OsCredentialBackend
 }
 
@@ -149,9 +159,7 @@ fn probe_macos() -> Result<(), SecretsError> {
         .map_err(|_| SecretsErrorCode::KeyringUnavailable)?;
     let scope = AppScope::try_from("ix-cli.probe").map_err(map_error)?;
     let key = SecretKey::try_from("capability").map_err(map_error)?;
-    OsCredentialBackend
-        .status(&scope, &key)
-        .map_err(map_error)?;
+    native::Native.status(&scope, &key).map_err(map_error)?;
     Ok(())
 }
 
@@ -159,19 +167,23 @@ fn probe_macos() -> Result<(), SecretsError> {
 fn probe_windows() -> Result<(), SecretsError> {
     let scope = AppScope::try_from("ix-cli.probe").map_err(map_error)?;
     let key = SecretKey::try_from("capability").map_err(map_error)?;
-    windows::Legacy.status(&scope, &key).map_err(map_error)?;
+    native::Native.status(&scope, &key).map_err(map_error)?;
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-mod windows {
+/// The npm binding's own service and account names, without the kit's Windows target.
+///
+/// On macOS the item is the kit's. The adapter exists there because the kit reports a
+/// refused Keychain item as an unavailable store.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod native {
     use super::{
         AppScope, CredentialBackend, DeleteStatus, Presence, SecretError, SecretKey, SecretValue,
     };
 
-    pub(super) struct Legacy;
+    pub(super) struct Native;
 
-    impl CredentialBackend for Legacy {
+    impl CredentialBackend for Native {
         fn get(
             &self,
             scope: &AppScope,
@@ -216,11 +228,49 @@ mod windows {
         keyring::Entry::new(scope.as_str(), key.as_str()).map_err(|error| map(&error))
     }
 
-    fn map(error: &keyring::Error) -> SecretError {
+    pub(super) fn map(error: &keyring::Error) -> SecretError {
         match error {
             keyring::Error::NoStorageAccess(_) => SecretError::Locked,
+            #[cfg(target_os = "macos")]
+            keyring::Error::PlatformFailure(cause) if is_refusal(&**cause) => SecretError::Locked,
             keyring::Error::PlatformFailure(_) => SecretError::Unavailable,
             _ => SecretError::BackendFailure,
+        }
+    }
+
+    /// Whether macOS found the item and refused this program or session.
+    #[cfg(target_os = "macos")]
+    #[ix_trace_rs::implements("FR-079-AC-4")]
+    fn is_refusal(cause: &(dyn std::error::Error + 'static)) -> bool {
+        // `errSecUserCanceled`, `errSecAuthFailed`, `errSecInteractionNotAllowed` and
+        // `errSecInteractionRequired` of `SecBase.h`.
+        const REFUSALS: [i32; 4] = [-128, -25293, -25308, -25315];
+        cause
+            .downcast_ref::<security_framework::base::Error>()
+            .is_some_and(|error| REFUSALS.contains(&error.code()))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use ix_trace_rs::trace;
+    use security_framework::base::Error;
+
+    use super::native::map;
+    use super::{SecretsErrorCode as Code, map_error};
+
+    #[test]
+    #[trace("FR-079-AC-4")]
+    fn a_refused_item_is_distinct_from_an_unavailable_store() {
+        for (status, expected) in [
+            (-128, Code::KeyringLocked),
+            (-25293, Code::KeyringLocked),
+            (-25308, Code::KeyringLocked),
+            (-25315, Code::KeyringLocked),
+            (-25307, Code::KeyringUnavailable),
+        ] {
+            let error = keyring::Error::PlatformFailure(Box::new(Error::from_code(status)));
+            assert_eq!(map_error(map(&error)).code(), expected, "{status}");
         }
     }
 }
