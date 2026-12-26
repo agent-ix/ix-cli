@@ -325,6 +325,10 @@ struct Host {
 impl Host {
     fn new(manifest: &str, id: &str) -> Result<Self> {
         let artifact = Artifact::new(manifest)?;
+        Self::with_artifact(artifact, id)
+    }
+
+    fn with_artifact(artifact: Artifact, id: &str) -> Result<Self> {
         let module = artifact.admit(id)??;
         Ok(Self {
             authority: Authority {

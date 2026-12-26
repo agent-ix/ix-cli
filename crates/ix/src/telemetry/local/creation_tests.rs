@@ -18,9 +18,11 @@ const TEST: &str =
 #[test]
 #[trace("FR-089-AC-3")]
 fn restrictive_umask_keeps_new_telemetry_files_usable() -> std::io::Result<()> {
-    if let Some(root) = std::env::var_os(DRIVER) {
+    if let Some(path) = std::env::var_os(DRIVER) {
+        let directory = root(Path::new(&path), false)?;
+        open_directory(&directory, "telemetry".as_ref(), false)?;
         let sink = LocalExporter::new(
-            root.into(),
+            path.into(),
             Window::until(Instant::now() + Duration::from_secs(5)),
         );
         rustix::process::umask(Mode::from_bits_truncate(0o277));
@@ -31,7 +33,9 @@ fn restrictive_umask_keeps_new_telemetry_files_usable() -> std::io::Result<()> {
         return Ok(());
     }
 
-    let temporary = tempfile::tempdir_in("/tmp")?;
+    let temporary = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
     let root = temporary.path().canonicalize()?;
     std::fs::create_dir(root.join("telemetry"))?;
     std::fs::set_permissions(
@@ -44,8 +48,9 @@ fn restrictive_umask_keeps_new_telemetry_files_usable() -> std::io::Result<()> {
         .output()?;
     assert!(
         child.status.success(),
-        "{}",
-        String::from_utf8_lossy(&child.stdout)
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
     );
     for file in [LOCK, PUBLISHED] {
         let metadata = std::fs::metadata(root.join("telemetry").join(file))?;
