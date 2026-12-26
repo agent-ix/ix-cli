@@ -138,7 +138,8 @@ fn host_ports(
 /// The configured ports of the cluster that this invocation selects.
 fn configured_ports(args: &ArgMatches) -> Result<ClusterPorts, HostError> {
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-    let store = ConfigStore::new(crate::config::invocation_roots(args)?, &[CLUSTERS])?;
+    let namespaces = [CLUSTERS];
+    let store = ConfigStore::new(crate::config::invocation_roots(args)?, &namespaces)?;
     let snapshot = store.snapshot(CLUSTERS.id().as_str(), &process_env, &[])?;
     Ok(ClusterPorts::resolve(snapshot, target.name())?)
 }
