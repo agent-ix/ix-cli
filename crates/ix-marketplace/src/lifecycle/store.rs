@@ -354,6 +354,11 @@ impl Store {
     }
 
     fn write_generation(&self, snapshot: &Snapshot) -> Result<()> {
+        if snapshot.receipts.iter().any(|receipt| receipt.enriched || receipt.registration.is_some()
+            || receipt.review.is_some() || !receipt.assignments.is_empty())
+        {
+            return Err(super::window::refusal());
+        }
         let path = self.generation_path(snapshot.id);
         if path.try_exists().map_err(|_| storage())? {
             return Err(invalid());
@@ -443,6 +448,7 @@ impl Store {
         control: &dyn LifecycleControl,
         validate: impl FnOnce(&Snapshot) -> Result<()>,
     ) -> Result<Publication> {
+        let _window = super::window::before_write(self.scope.state_root())?;
         let empty = Publication {
             generation: GenerationId(0),
             phase: CommitPhase::Unchanged,
@@ -558,6 +564,54 @@ impl Store {
         Ok(scopes)
     }
 
+    /// Inspect every retained generation without repairing, pinning or publishing it.
+    #[implements("FR-060-AC-4", "FR-060-AC-7", "FR-060-AC-8", "FR-214-AC-11")]
+    pub(super) fn window(&self) -> Result<Vec<(PathBuf, u64, u64)>> {
+        self.checked_root()?;
+        let mut evidence = Vec::new();
+        let mut incompatible = false;
+        for store in self.enrolled()? {
+            if store.marker().try_exists().map_err(|_| storage())? {
+                return Err(uncertain());
+            }
+            let current = store.authoritative()?.ok_or_else(invalid)?;
+            let serial = read::<Pointer>(&store.serial())?.unwrap_or(Pointer {
+                version: FORMAT,
+                id: GenerationId(0),
+            });
+            if serial.version != FORMAT || serial.id < current {
+                return Err(invalid());
+            }
+            let mut found = false;
+            for path in children(&store.directory.join("generations"))? {
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let snapshot: Snapshot = read(&path)?.ok_or_else(invalid)?;
+                if snapshot.scope != ScopeRecord::from(&store.scope)
+                    || snapshot.version != FORMAT
+                    || path != store.generation_path(snapshot.id)
+                    || snapshot.id > serial.id
+                    || (snapshot.id.0 == 0 && (!snapshot.receipts.is_empty() || !snapshot.active.is_empty()))
+                {
+                    return Err(invalid());
+                }
+                super::engine::validate_snapshot(&snapshot, &store.scope)?;
+                found |= snapshot.id == current;
+                incompatible |= snapshot.receipts.iter().any(|receipt| receipt.enriched);
+                evidence.push((path, current.0, serial.id.0));
+            }
+            if !found {
+                return Err(invalid());
+            }
+        }
+        if incompatible {
+            return Err(super::window::refusal());
+        }
+        evidence.sort_unstable();
+        Ok(evidence)
+    }
+
     fn checked_root(&self) -> Result<()> {
         let mut path = self.root.as_path();
         while path != self.scope.state_root() {
@@ -577,6 +631,7 @@ impl Store {
         &self,
         validate: impl Fn(&Snapshot, &InstallScope) -> Result<()>,
     ) -> Result<()> {
+        let _window = super::window::before_write(self.scope.state_root())?;
         self.checked_root()?;
         if !self.root.try_exists().map_err(|_| storage())? {
             return Ok(());

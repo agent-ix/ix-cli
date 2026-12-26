@@ -13,7 +13,11 @@ mod engine;
 mod inputs;
 mod installed;
 mod model;
+mod receipt;
 mod store;
+mod window;
+
+pub use window::{RollbackGuard, rollback_guard};
 mod update;
 
 pub(crate) use authority::FORMAT as AUTHORITY_FORMAT;

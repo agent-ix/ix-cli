@@ -67,6 +67,8 @@ error_catalog! {
     CacheInvalid => "cache_invalid",
     /// The persisted source registry cannot be read or validated.
     RegistryInvalid => "catalog_registry_invalid",
+    /// The rollback reader cannot enforce this catalog decision.
+    RollbackIncompatible => "rollback_incompatible",
     /// The catalog snapshot or generated index could not be published.
     WriteFailed => "catalog_write_failed",
     /// An exact selection names multiple publishers.

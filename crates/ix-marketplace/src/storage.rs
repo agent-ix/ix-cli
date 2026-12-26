@@ -143,6 +143,9 @@ impl CatalogCache {
         index: &mut CatalogIndex,
         publish: impl FnOnce() -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
+        if !index.withdrawals().is_empty() {
+            return Err(crate::withdrawal::rollback_refusal());
+        }
         let binding = source.registration()?;
         let registry = crate::CatalogSources::new(&self.registry);
         if !self.registry.try_exists().map_err(|e| write_failed(&e))?
@@ -235,8 +238,8 @@ impl CatalogCache {
     #[implements("FR-073-AC-2", "FR-073-AC-4")]
     pub(crate) fn publish(&self, snapshot: &mut Snapshot) -> Result<(), CatalogError> {
         let bytes = encode(snapshot, MAX_SNAPSHOT_BYTES)?;
-        create_private_dir(&self.path)?;
         self.merge_decisions(&snapshot.source, &mut snapshot.index, || {
+            create_private_dir(&self.path)?;
             publish_bytes(&self.path, &self.path(snapshot.source.id()), &bytes)
         })
     }

@@ -383,6 +383,7 @@ pub(crate) fn confirm_install(
     heading: &str,
     preapproved: Option<&ApprovedRelease>,
 ) -> Result<InstallApproval, HostError> {
+    plan.check_rollback()?;
     let mut untrusted = Vec::new();
     let mut report = format!(
         "{heading}Install in {} at generation {}{}.",

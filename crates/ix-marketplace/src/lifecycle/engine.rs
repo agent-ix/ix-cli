@@ -132,6 +132,23 @@ pub struct InstallPlan {
 }
 
 impl InstallPlan {
+    /// Refuse unrepresentable approvals before durable trust or staging changes.
+    ///
+    /// # Errors
+    /// Returns `rollback_incompatible` if the selected reader cannot enforce the plan.
+    #[implements("FR-060-AC-7")]
+    pub fn check_rollback(&self) -> Result<()> {
+        super::window::check(self.scope.scope.state_root())?;
+        if !self.assignments.is_empty() || !self.reviews.is_empty()
+            || !self.registrations.is_empty()
+            || self.requests().any(|request| matches!(request.origin, ArtifactOrigin::Catalog)
+                || self.party(request.identity) != crate::ModuleOrigin::Linked)
+        {
+            return Err(super::window::refusal());
+        }
+        Ok(())
+    }
+
     /// Scope and predecessor covered by approval.
     #[must_use]
     pub fn scope(&self) -> &ScopePlan {
@@ -404,6 +421,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         directory: &Path,
         control: &dyn LifecycleControl,
     ) -> Result<LinkCandidate> {
+        let _window = super::window::before_write(self.store.scope().state_root())?;
         self.require_admission()?;
         cancellation(control)?;
         let directory = directory.canonicalize().map_err(|_| unsafe_artifact())?;
@@ -535,6 +553,7 @@ impl<'a, A: Admission> Installer<'a, A> {
 
     #[implements("FR-202-AC-1", "FR-203-AC-6", "FR-203-AC-8")]
     fn validate_approval(&self, plan: &InstallPlan) -> Result<()> {
+        plan.check_rollback()?;
         if self.selected_assignments(&plan.lock)? != plan.assignments {
             return Err(approval_required());
         }
@@ -579,6 +598,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         access: ArtifactAccess,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
+        let _window = super::window::before_write(self.store.scope().state_root())?;
         if &approval.0 != plan || plan.scope.scope != *self.store.scope() {
             return Err(approval_required());
         }
@@ -949,6 +969,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             index: index(snapshot.receipts.len())?,
         };
         snapshot.receipts.push(Receipt {
+            enriched: false,
             party: item.party,
             assignments: item.assignments.clone(),
             review: item.review.cloned(),
@@ -1077,6 +1098,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
+        let _window = super::window::before_write(self.store.scope().state_root())?;
         let ids = self.selected(plan, approval, ReceiptAction::Rollback)?;
         let adapter = self.require_admission()?;
         let trust = self.authority.read()?;
@@ -1166,6 +1188,7 @@ impl<'a, A: Admission> Installer<'a, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
+        let _window = super::window::before_write(self.store.scope().state_root())?;
         let ids = self.selected(plan, approval, ReceiptAction::Uninstall)?;
         let visible = {
             let gate = self.store.read_guard()?;
@@ -1248,6 +1271,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// Returns a typed reference, retirement or storage failure.
     #[implements("FR-063-AC-8")]
     pub fn repair(&self, control: &dyn LifecycleControl) -> Result<Publication> {
+        let _window = super::window::before_write(self.store.scope().state_root())?;
         self.store.repair(control, |snapshot: &Snapshot| {
             validate_snapshot(snapshot, self.store.scope())
         })
@@ -1258,6 +1282,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// # Errors
     /// Refuses to reclaim shared content if any enrolled scope cannot be read safely.
     pub fn reclaim(&self) -> Result<()> {
+        let _window = super::window::before_write(self.store.scope().state_root())?;
         self.store.reclaim(validate_snapshot)
     }
 
@@ -1579,6 +1604,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             .iter()
             .map(|id| {
                 let receipt = snapshot.receipt(*id).ok_or_else(invalid)?;
+                receipt.require_evidence()?;
                 Ok((
                     *id,
                     authority.authorization(self.request(&receipt.artifact, &receipt.origin))?,
@@ -2034,17 +2060,15 @@ fn validate_active(snapshot: &Snapshot, key: [u8; 32]) -> Result<()> {
     Ok(())
 }
 
-fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Result<()> {
+pub(super) fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Result<()> {
     let key = scope_key(scope)?;
     let mut ids = BTreeSet::new();
     for receipt in &snapshot.receipts {
-        match (&receipt.origin, receipt.registration) {
-            (ArtifactOrigin::Catalog, Some(_))
-                if receipt.artifact.source.as_str() != crate::official::LINK_SOURCE_ID => {}
-            (ArtifactOrigin::Link { .. }, None)
-                if receipt.artifact.source.as_str() == crate::official::LINK_SOURCE_ID
-                    && receipt.review.is_none() => {}
-            _ => return Err(invalid()),
+        let linked = matches!(receipt.origin, ArtifactOrigin::Link { .. });
+        if linked != (receipt.artifact.source.as_str() == crate::official::LINK_SOURCE_ID)
+            || matches!(&receipt.origin, ArtifactOrigin::Link { directory } if !directory.is_absolute())
+        {
+            return Err(invalid());
         }
         if receipt.id.scope != key
             || receipt.id.generation.0 == 0
@@ -2055,6 +2079,7 @@ fn validate_snapshot(snapshot: &Snapshot, scope: &InstallScope) -> Result<()> {
         }
         let lock =
             ResolutionLock::decode(receipt.lock.get().as_bytes(), scope).map_err(|_| invalid())?;
+        super::receipt::check_assignments(receipt, &lock)?;
         for id in receipt_closure(snapshot, receipt.id).map_err(|_| invalid())? {
             let descendant = snapshot.receipt(id).ok_or_else(invalid)?;
             let node = lock

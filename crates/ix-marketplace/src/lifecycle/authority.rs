@@ -229,6 +229,14 @@ impl AuthorityStore {
         self.directory.join("authority.lock")
     }
 
+    pub(super) fn window(&self) -> Result<Option<u64>> {
+        if !exists(&self.record())? {
+            return Ok(None);
+        }
+        let _guard = self.open_lock()?;
+        Ok(Some(self.load()?.serial))
+    }
+
     fn load(&self) -> Result<AuthorityRecord> {
         let path = self.record();
         let Some(record) = read::<AuthorityRecord>(&path)? else {
@@ -293,6 +301,7 @@ impl AuthorityStore {
         "FR-130-AC-9"
     )]
     fn change<T>(&self, edit: impl FnOnce(&mut AuthorityRecord) -> Result<T>) -> Result<T> {
+        let _window = super::window::before_write(&self.root)?;
         ensure_dir(&self.directory)?;
         if !exists(&self.record())? && !exists(&self.lock())? {
             self.create_lock()?;
@@ -326,6 +335,7 @@ impl AuthorityStore {
     /// or if the record or an existing lock cannot be read.
     #[implements("FR-130-AC-7", "FR-130-AC-8")]
     pub fn repair(&self) -> Result<bool> {
+        let _window = super::window::before_write(&self.root)?;
         if !exists(&self.record())? {
             return Ok(false);
         }

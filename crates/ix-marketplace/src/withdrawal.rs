@@ -23,6 +23,39 @@ fn path(directory: &Path, registration: &[u8; 32]) -> PathBuf {
     directory.join(format!("withdrawals-{}.json", hex::encode(registration)))
 }
 
+#[implements("FR-060-AC-6", "FR-214-AC-5")]
+pub(crate) fn has_decisions(directory: &Path) -> Result<bool, CatalogError> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(items) => items,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(crate::storage::write_failed(&error)),
+    };
+    let mut present = false;
+    for item in entries {
+        let entry = item.map_err(|error| crate::storage::write_failed(&error))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_prefix("withdrawals-")) else {
+            continue;
+        };
+        let key = name.strip_suffix(".json").ok_or_else(invalid_ledger)?;
+        let mut binding = [0; 32];
+        hex::decode_to_slice(key, &mut binding).map_err(|_| invalid_ledger())?;
+        if path(directory, &binding) != entry.path() {
+            return Err(invalid_ledger());
+        }
+        let records = read(directory, &binding)?;
+        if merge(Vec::new(), records.clone())? != records {
+            return Err(invalid_ledger());
+        }
+        present |= !records.is_empty();
+    }
+    Ok(present)
+}
+
+fn invalid_ledger() -> CatalogError {
+    CatalogError::new(CatalogErrorCode::CacheInvalid, "Malformed withdrawal decisions.")
+}
+
 fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, CatalogError> {
     let invalid = || {
         CatalogError::new(
@@ -49,13 +82,16 @@ pub(crate) fn record(
     let prior = read(directory, registration)?;
     let next = merge(prior.clone(), index.declarations().withdrawals)?;
     if next != prior {
-        let bytes = encode(&next, MAX_DECISIONS)?;
-        publish_bytes(directory, &path(directory, registration), &bytes)?;
+        return Err(rollback_refusal());
     }
     Ok(next)
 }
 
 #[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
+pub(crate) fn rollback_refusal() -> CatalogError {
+    CatalogError::new(CatalogErrorCode::RollbackIncompatible, "The rollback reader rust-v0.1.0 cannot enforce catalog withdrawals.")
+}
+
 fn merge(
     previous: Vec<Withdrawal>,
     incoming: Vec<Withdrawal>,
