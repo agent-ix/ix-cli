@@ -440,7 +440,7 @@ impl Fixture {
                 rollout: Duration::from_secs(5),
             },
             continue_on_error: args.get_flag("continue-on-error"),
-            json: args.get_flag("json"),
+            presentation: live::Presentation::up(&args),
         };
         Ok(Streams::capture(|output| {
             self.connect(|executor, cluster| {
@@ -505,6 +505,97 @@ impl Fixture {
 pub(super) fn place(text: &str, needle: &str) -> Result<usize, Box<dyn Error>> {
     text.find(needle)
         .ok_or_else(|| format!("{needle} is missing in:\n{text}").into())
+}
+
+#[test]
+#[trace("FR-046-AC-7")]
+fn a_live_apply_names_each_confirmed_site_file_once() -> Test {
+    let fixture = Fixture::new()?;
+    let site = fixture.root.path().join("config/values.d");
+    fs::create_dir_all(&site)?;
+    let first = site.join("first.yaml");
+    fixture.checkout("first", &[CONFIG])?;
+    let (exit, stdout, stderr) = fixture.up(&["first"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    assert!(!stdout.contains("Site values:") && !stderr.contains("Site values:"));
+
+    fs::write(&first, "value: overlay-only\n")?;
+    let (exit, stdout, stderr) = fixture.up(&["first"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    let lines = stdout
+        .lines()
+        .filter(|line| line.starts_with("Site values:"))
+        .collect::<Vec<_>>();
+    assert_eq!(lines, [format!("Site values: {}", first.display())]);
+    assert!(!stderr.contains("Site values:"));
+    assert!(!stdout.contains("overlay-only") && !stderr.contains("overlay-only"));
+
+    let (exit, stdout, stderr) = fixture.up(&["first", "--json"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stderr}");
+    let _: Value = serde_json::from_str(&stdout)?;
+    assert!(!stdout.contains("Site values:") && !stderr.contains("Site values:"));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-046-AC-7")]
+fn source_children_share_one_site_line_only_when_an_overlay_is_used() -> Test {
+    let fixture = Fixture::new()?;
+    for name in ["first", "second"] {
+        fixture.checkout(name, &[CONFIG])?;
+    }
+    let umbrella = fixture.root.path().join("dev/suite/helm/suite");
+    fs::create_dir_all(&umbrella)?;
+    fs::write(
+        umbrella.join("Chart.yaml"),
+        "apiVersion: v2\nname: suite\nversion: 1.0.0\ndependencies:\n  - name: first\n    version: 1.0.0\n  - name: second\n    version: 1.0.0\n",
+    )?;
+    fs::write(umbrella.join("values.yaml"), "{}\n")?;
+    let directory = fixture.root.path().join("config/values.d");
+    fs::create_dir_all(&directory)?;
+    let site = directory.join("suite.yaml");
+    fs::write(&site, "unselected:\n  value: unused\n")?;
+    let (exit, stdout, stderr) = fixture.up(&["suite"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    assert!(!stdout.contains("Site values:") && !stderr.contains("Site values:"));
+    fs::write(&site, "global:\n  value: common\n")?;
+    let (exit, stdout, stderr) = fixture.up(&["suite"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    let paths = stdout
+        .lines()
+        .filter(|line| line.starts_with("Site values:"))
+        .collect::<Vec<_>>();
+    assert_eq!(paths, [format!("Site values: {}", site.display())]);
+    assert!(!stderr.contains("Site values:"));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-046-AC-7")]
+fn failed_and_unstarted_releases_do_not_claim_site_values() -> Test {
+    const HOOK: &str = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: NAME\n  annotations:\n    helm.sh/hook: pre-install\n";
+    let fixture = Fixture::new()?;
+    fixture.checkout("first", &[CONFIG, HOOK])?;
+    fixture.checkout("second", &[CONFIG])?;
+    let site = fixture.root.path().join("config/values.d");
+    fs::create_dir_all(&site)?;
+    for name in ["first", "second"] {
+        fs::write(site.join(format!("{name}.yaml")), "value: overlay\n")?;
+    }
+    fixture
+        .api
+        .state()
+        .jobs
+        .insert("first".to_owned(), "Failed");
+    let (exit, stdout, stderr) = fixture.up(&["first", "second"])?;
+    assert_eq!(exit?, ExitCode::from(1), "{stdout}{stderr}");
+    place(&stdout, "apps/second: unstarted")?;
+    place(&stderr, "first: install failed")?;
+    assert!(
+        !stdout.contains("Site values:") && !stderr.contains("Site values:"),
+        "{stdout}{stderr}"
+    );
+    Ok(())
 }
 
 #[test]
