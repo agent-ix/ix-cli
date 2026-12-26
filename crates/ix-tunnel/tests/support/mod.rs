@@ -27,6 +27,8 @@ use ix_tunnel::{
 };
 use serde_json::{Value, json};
 
+pub(crate) mod helm;
+
 pub(crate) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// A value inside every application release that must never leave the cluster fixture.
@@ -160,6 +162,8 @@ pub(crate) struct Fixture {
     pub(crate) secrets: RefCell<BTreeMap<String, Secret>>,
     pub(crate) namespaces: RefCell<BTreeSet<String>>,
     pub(crate) connector: RefCell<Option<Value>>,
+    pub(crate) connector_config: RefCell<Option<Value>>,
+    pub(crate) connector_helm: Option<helm::LocalHelm>,
     pub(crate) workloads: RefCell<Vec<Value>>,
     pub(crate) render: Cell<ChartRender>,
     pub(crate) rollout: Cell<RolloutState>,
@@ -381,6 +385,8 @@ impl Fixture {
             secrets: RefCell::default(),
             namespaces: RefCell::default(),
             connector: RefCell::default(),
+            connector_config: RefCell::default(),
+            connector_helm: None,
             workloads: RefCell::default(),
             render: Cell::default(),
             rollout: Cell::default(),
@@ -626,8 +632,11 @@ impl Fixture {
                 assert!(Path::new(chart).is_absolute(), "unverified chart {chart}");
                 reply(0, json!({ "manifest": manifest(false) }).to_string())
             }
-            ["template", "cloudflared", ..] => self.render_connector(values),
-            ["upgrade", "--install", "cloudflared", ..] => self.install_connector(values),
+            ["template", "cloudflared", ..] => match &self.connector_helm {
+                Some(helm) => helm.template(args)?,
+                None => self.render_connector(values),
+            },
+            ["upgrade", "--install", "cloudflared", ..] => self.install_connector(args, values)?,
             [
                 "upgrade",
                 name,
@@ -643,6 +652,7 @@ impl Fixture {
             ["uninstall", "cloudflared", "--namespace", "platform", ..] => {
                 self.uninstall("platform", "cloudflared");
                 *self.connector.borrow_mut() = None;
+                *self.connector_config.borrow_mut() = None;
                 if self.helm_fault.replace(HelmFault::None) == HelmFault::Interrupted {
                     self.interrupted.set(true);
                 }
@@ -652,15 +662,50 @@ impl Fixture {
         }))
     }
 
-    fn install_connector(&self, values: Option<&Value>) -> CommandResult {
+    fn install_connector(
+        &self,
+        args: &[&str],
+        values: Option<&Value>,
+    ) -> Result<CommandResult, Error> {
         let revision = self
             .release("platform", "cloudflared")
             .map_or(1, |release| release.revision + 1);
+        let mut deployment = if let Some(helm) = &self.connector_helm {
+            let [
+                "upgrade",
+                "--install",
+                "cloudflared",
+                chart,
+                "--namespace",
+                "platform",
+                "--reset-values",
+                "--values",
+                values_file,
+            ] = args
+            else {
+                return Err(Error::new(
+                    ErrorCode::Provider,
+                    "Unexpected connector install.",
+                ));
+            };
+            let rendered = helm.render(chart, values_file, revision > 1)?;
+            if rendered.code != Some(0) {
+                return Ok(rendered);
+            }
+            let (deployment, config) = helm::connector_objects(&rendered.stdout)?;
+            *self.connector_config.borrow_mut() = Some(config);
+            deployment
+        } else {
+            connector_deployment(values)
+        };
         self.install(
             "platform",
             "cloudflared",
             Release {
-                chart: CONNECTOR_CHART.to_owned(),
+                chart: self
+                    .connector_helm
+                    .as_ref()
+                    .map_or_else(|| CONNECTOR_CHART.to_owned(), |helm| helm.label.clone()),
                 status: "deployed".to_owned(),
                 revision,
                 values: values.cloned().unwrap_or_default(),
@@ -668,19 +713,24 @@ impl Fixture {
                 applied: true,
             },
         );
-        let annotations = self
+        let rotation = self
             .connector
             .borrow()
             .as_ref()
-            .and_then(|found| found.pointer("/spec/template/metadata/annotations"))
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let mut deployment = connector_deployment(values);
-        if let Some(slot) = deployment.pointer_mut("/spec/template/metadata") {
-            *slot = json!({ "annotations": annotations });
+            .and_then(|found| {
+                found.pointer("/spec/template/metadata/annotations/org.agent-ix.tunnel.rotation")
+            })
+            .cloned();
+        if let Some(rotation) = rotation {
+            merge(
+                &mut deployment,
+                &json!({"spec": {"template": {"metadata": {
+                    "annotations": {"org.agent-ix.tunnel.rotation": rotation},
+                }}}}),
+            );
         }
         *self.connector.borrow_mut() = Some(deployment);
-        reply(0, "")
+        Ok(reply(0, ""))
     }
 
     fn history(&self, namespace: &str, name: &str) -> CommandResult {
