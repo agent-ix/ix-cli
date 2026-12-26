@@ -38,6 +38,20 @@ The notice for `@agent-ix/ix` says that unsupported platforms stay on the last
 TypeScript version. A notice is a warning, so rollback by exact version still
 works.
 
+### Retire the host workspace
+
+The maintained host shall build from the Cargo workspace. It shall not require
+the TypeScript app, local or elements packages, pnpm manifests or scripts from
+the old workspace. The Rust distribution keeps its npm launcher and platform
+packages. The reader for the previous revision, the npm state readers and the
+compatibility fixtures stay available for rollback.
+
+A review may prepare a draft before the switch. The maintainer shall keep it
+unmerged until the owner records the switch, the end of the agreed rollback
+window and approval of this removal. The [slice D record](../../../plan/age-2382-retire-typescript.md)
+names the consumers, replacements, notice boundaries and checks. No registry
+operation follows from deleting a source directory.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
