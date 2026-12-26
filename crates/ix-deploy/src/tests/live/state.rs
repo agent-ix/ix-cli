@@ -181,13 +181,8 @@ fn an_unknown_state_stops_the_plan_before_a_credential_lookup() -> Test {
         assert_eq!(unknown.diagnostic, Some(code.as_str()));
         assert!(unknown.to_string().contains(message), "{unknown}");
         assert_eq!(unknown.stage, Stage::Preflight);
-        assert!(
-            matches!(
-                sibling.state,
-                ReleaseState::Ready {} | ReleaseState::Degraded { .. }
-            ),
-            "{sibling:?}"
-        );
+        // Its new credential contract is not part of the recorded intent.
+        assert_eq!(sibling.state, degraded(ReleaseDegraded::IntentDiffers));
         assert_eq!(fixture.sources.lookups, [] as [String; 0]);
         assert_eq!(upgrades(&fixture), before);
         assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
@@ -214,9 +209,11 @@ fn a_failed_halt_reports_the_state_that_remains() -> Test {
     fixture.api.state().interference = None;
     let row = report.releases.first().ok_or("no row")?;
     assert_eq!(row.outcome, HaltOutcome::Failed);
-    assert!(
-        !matches!(row.state, ReleaseState::Halted {} | ReleaseState::Absent {}),
-        "{row:?}"
+    assert_eq!(
+        row.state,
+        ReleaseState::Unknown {
+            reason: ReleaseUnknown::OperationPending
+        }
     );
 
     fixture

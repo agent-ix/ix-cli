@@ -378,6 +378,7 @@ pub(super) fn halt<E: Executor + Sync>(
 }
 
 #[implements("FR-161-AC-1", "FR-161-AC-4")]
+#[implements("FR-210-AC-3")]
 fn show(
     selection: &Selection,
     report: &HaltReport,
@@ -386,15 +387,17 @@ fn show(
     let mut lines = Vec::new();
     let mut notes = Vec::new();
     for row in &report.releases {
-        let state = match row.outcome {
-            HaltOutcome::Removed => "removed".to_owned(),
-            HaltOutcome::Absent => "absent".to_owned(),
+        let result = match row.outcome {
+            HaltOutcome::Removed => format!("removed, release {}", row.state),
+            // The outcome of a release that was not there is its state.
+            HaltOutcome::Absent => row.state.to_string(),
             HaltOutcome::Failed => format!(
-                "failed: {}",
-                row.message.as_deref().unwrap_or("the state is not known")
+                "failed, release {}: {}",
+                row.state,
+                row.message.as_deref().unwrap_or("no cause was reported")
             ),
         };
-        lines.push((line(&row.key), state));
+        lines.push((line(&row.key), result));
         notes.extend(row.kept.iter().map(|object| {
             format!(
                 "Kept {} {}/{}. It has another owner or the policy keep.",
@@ -418,7 +421,7 @@ fn show(
     }
     let rows = lines
         .iter()
-        .map(|(name, state)| ListingRow::Item(name, Some(state)))
+        .map(|(name, result)| ListingRow::Item(name, Some(result)))
         .chain(notes.iter().map(|note| ListingRow::Note(note)))
         .collect::<Vec<_>>();
     let failed = report
