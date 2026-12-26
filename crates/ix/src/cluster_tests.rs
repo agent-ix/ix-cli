@@ -16,7 +16,7 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{
     ApiConnection, ApiReadiness, CertificateReport, Cluster, CommandRequest, CommandResult,
-    Context, Environment, Error, ErrorCode, Executor, LocalReport, Program, Target,
+    Context, Environment, Error, ErrorCode, Executor, LocalReport, Program,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
