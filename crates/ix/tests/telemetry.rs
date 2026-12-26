@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)]
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ix_cli_kit::Outcome;
+use ix_config::{CORE, ConfigError, ConfigRoots, ConfigStore};
 use ix_trace_rs::trace;
 use serde_json::Value;
 
@@ -84,6 +86,30 @@ fn private_file(path: &Path, contents: &str) -> io::Result<()> {
         .write_all(contents.as_bytes())
 }
 
+/// Publishes a complete settings fixture through a Rust config transaction.
+fn confirmed(path: &Path, settings: &str) -> io::Result<()> {
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    let root = path.parent().expect("config root");
+    let roots = ConfigRoots::resolve(root, Some(root.as_os_str()), true, &|_: &str| {
+        None::<OsString>
+    })
+    .map_err(io::Error::other)?;
+    ConfigStore::new(roots, &[CORE])
+        .and_then(|store| {
+            store.edit("core", |staged| {
+                private_file(staged, settings).map_err(|source| ConfigError::Io {
+                    operation: "write",
+                    path: staged.to_owned(),
+                    source,
+                })
+            })
+        })
+        .map(drop)
+        .map_err(io::Error::other)
+}
+
 fn same_output(actual: &Output, expected: &Output) {
     assert_eq!(actual.status, expected.status);
     assert_eq!(actual.stdout, expected.stdout);
@@ -122,8 +148,8 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
     let baseline = fixture.command(&route).output()?;
     assert!(baseline.status.success());
     assert!(!fixture.record().exists());
-    private_file(&fixture.project.join(".ix/config.yaml"), YES)?;
-    private_file(&fixture.command_root.join("config.yaml"), YES)?;
+    confirmed(&fixture.project.join(".ix/config.yaml"), YES)?;
+    confirmed(&fixture.command_root.join("config.yaml"), YES)?;
     same_output(&fixture.command(&route).output()?, &baseline);
     same_output(
         &fixture
@@ -148,14 +174,14 @@ fn actual_binary_requires_consent_independent_of_invocation_configuration() -> i
         same_output(&fixture.command(&route).output()?, &baseline);
         assert!(!fixture.record().exists(), "{malformed}");
     }
-    private_file(&fixture.consent(), YES)?;
-    OpenOptions::new()
-        .write(true)
-        .open(fixture.consent())?
-        .set_len(1024 * 1024 + 1)?;
+    confirmed(&fixture.consent(), YES)?;
+    let oversized = OpenOptions::new().write(true).open(fixture.consent())?;
+    let modified = oversized.metadata()?.modified()?;
+    oversized.set_len(1024 * 1024 + 1)?;
+    oversized.set_modified(modified)?;
     same_output(&fixture.command(&route).output()?, &baseline);
     assert!(!fixture.record().exists());
-    private_file(&fixture.consent(), YES)?;
+    confirmed(&fixture.consent(), YES)?;
     for value in ["false", "", "TRUE", " true", "true "] {
         same_output(
             &fixture
@@ -233,6 +259,103 @@ fn actual_binary_turns_recording_off_with_the_documented_setting() -> io::Result
     Ok(())
 }
 
+#[test]
+#[trace("FR-204-AC-8", "FR-204-AC-9", "FR-087-AC-2")]
+fn a_stored_true_records_nothing_until_the_operator_confirms_it() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let run = |route: &[&str]| -> io::Result<()> {
+        let output = fixture
+            .command(route)
+            .env_remove("IX_CONFIG_ROOT")
+            .env("PATH", &fixture.command_root)
+            .env("DOCKER_HOST", "unix:///fixture/docker.sock")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stderr, b"");
+        Ok(())
+    };
+    let read = ["config", "get", "theme"];
+    let cleanup = ["local", "ephemeral", "cleanup"];
+    // The npm `ix` stores this for `config set telemetry.enabled false`.
+    private_file(&fixture.consent(), YES)?;
+    run(&read)?;
+    run(&cleanup)?;
+    run(&["config", "set", "theme", "dark"])?;
+    run(&read)?;
+    assert!(!fixture.record().exists());
+
+    run(&["config", "set", "telemetry.enabled", "true"])?;
+    run(&read)?;
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+    run(&cleanup)?;
+    let _ = event(&fixture.record(), "local_ephemeral", "ok")?;
+    fs::remove_file(fixture.record())?;
+    run(&["config", "set", "theme", "light"])?;
+    run(&read)?;
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+
+    let modified = fixture.consent().metadata()?.modified()?;
+    let replacement = fixture.xdg.join("ix/config.yaml.tmp");
+    private_file(
+        &replacement,
+        &format!("# Managed by ix — `ix config edit` to modify safely.\n{YES}theme: light\n"),
+    )?;
+    File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(modified)?;
+    fs::rename(replacement, fixture.consent())?;
+    assert_eq!(fixture.consent().metadata()?.modified()?, modified);
+    run(&read)?;
+    assert!(!fixture.record().exists(), "another program wrote the file");
+    run(&cleanup)?;
+    assert!(
+        !fixture.record().exists(),
+        "ephemeral cleanup also lacks consent"
+    );
+    run(&["config", "set", "telemetry.enabled", "false"])?;
+    run(&read)?;
+    assert!(!fixture.record().exists());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-204-AC-4", "FR-204-AC-9", "FR-087-AC-4")]
+fn doctors_and_delivery_reject_an_owner_read_only_confirmation() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let run = |route: &[&str]| {
+        fixture
+            .command(route)
+            .env_remove("IX_CONFIG_ROOT")
+            .env("PATH", &fixture.command_root)
+            .output()
+    };
+    confirmed(&fixture.consent(), YES)?;
+    let read = ["config", "get", "theme"];
+    assert!(run(&read)?.status.success());
+    let _ = event(&fixture.record(), "config", "ok")?;
+    fs::remove_file(fixture.record())?;
+
+    let confirmation = fixture.xdg.join("ix/rust-state/confirmed-core.json");
+    fs::set_permissions(&confirmation, fs::Permissions::from_mode(0o400))?;
+    for route in [&["doctor"][..], &["config", "doctor"]] {
+        let output = run(route)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("core.telemetry.enabled"), "{stderr}");
+        assert!(
+            stderr.contains("ix config set telemetry.enabled true"),
+            "{stderr}"
+        );
+        assert!(!fixture.record().exists());
+    }
+    assert!(run(&["config", "set", "theme", "dark"])?.status.success());
+    assert!(run(&read)?.status.success());
+    assert!(!fixture.record().exists());
+    Ok(())
+}
+
 fn check_default_root_precedence(
     fixture: &Fixture,
     route: &[&str],
@@ -244,7 +367,7 @@ fn check_default_root_precedence(
     );
     let _ = event(&fixture.record(), "config", "ok")?;
     fs::remove_file(fixture.record())?;
-    private_file(&fixture.home.join(".config/ix/config.yaml"), YES)?;
+    confirmed(&fixture.home.join(".config/ix/config.yaml"), YES)?;
     same_output(
         &fixture.command(route).env("XDG_CONFIG_HOME", "").output()?,
         baseline,
@@ -289,7 +412,7 @@ fn check_relative_roots(fixture: &Fixture, route: &[&str], baseline: &Output) ->
     directories.recursive(true).mode(0o700);
     for candidate in [&cwd_as_xdg, &cwd_as_home] {
         directories.create(candidate)?;
-        private_file(&candidate.join("config.yaml"), YES)?;
+        confirmed(&candidate.join("config.yaml"), YES)?;
     }
 
     same_output(
@@ -323,7 +446,7 @@ fn actual_binary_ignores_populated_account_home_without_inherited_authority() ->
     let sandbox_root = directory.join("sandbox-root");
     fs::DirBuilder::new().mode(0o700).create(&sandbox_root)?;
     let account = fixture.home.join(".config/ix");
-    private_file(&account.join("config.yaml"), &format!("{YES}theme: dark\n"))?;
+    confirmed(&account.join("config.yaml"), &format!("{YES}theme: dark\n"))?;
     let passwd = directory.join("passwd");
     fs::write(
         &passwd,
@@ -398,7 +521,9 @@ fn protected_roots_refuse_unsafe_consent_and_publication_paths() -> io::Result<(
     let fixture = Fixture::new()?;
     let route = ["config", "get", "theme"];
     let target = fixture.home.join("consent-sentinel");
-    private_file(&target, YES)?;
+    confirmed(&fixture.consent(), YES)?;
+    fs::rename(fixture.consent(), &target)?;
+    let original = fs::read(&target)?;
     symlink(&target, fixture.consent())?;
     assert!(fixture.command(&route).status()?.success());
     assert!(!fixture.record().exists());
@@ -411,11 +536,16 @@ fn protected_roots_refuse_unsafe_consent_and_publication_paths() -> io::Result<(
     assert!(fixture.command(&route).status()?.success());
     assert!(!fixture.record().exists());
     fs::remove_file(fixture.consent())?;
-    private_file(&fixture.consent(), YES)?;
+    confirmed(&fixture.consent(), YES)?;
     fs::set_permissions(fixture.consent(), fs::Permissions::from_mode(0o644))?;
     assert!(fixture.command(&route).status()?.success());
     assert!(!fixture.record().exists());
     fs::set_permissions(fixture.consent(), fs::Permissions::from_mode(0o600))?;
+    let confirmation = fixture.xdg.join("ix/rust-state/confirmed-core.json");
+    fs::set_permissions(&confirmation, fs::Permissions::from_mode(0o644))?;
+    assert!(fixture.command(&route).status()?.success());
+    assert!(!fixture.record().exists());
+    fs::set_permissions(&confirmation, fs::Permissions::from_mode(0o600))?;
     let alternate = fixture.home.join("xdg-alias");
     symlink(&fixture.xdg, &alternate)?;
     assert!(
@@ -436,7 +566,7 @@ fn protected_roots_refuse_unsafe_consent_and_publication_paths() -> io::Result<(
     fs::set_permissions(&telemetry, fs::Permissions::from_mode(0o700))?;
     symlink(&target, fixture.record())?;
     assert!(fixture.command(&route).status()?.success());
-    assert_eq!(fs::read_to_string(&target)?, YES);
+    assert_eq!(fs::read(&target)?, original);
     assert!(fs::symlink_metadata(fixture.record())?.is_symlink());
     fs::remove_file(fixture.record())?;
     File::create(fixture.record())?;

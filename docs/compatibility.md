@@ -101,26 +101,17 @@ The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-
 ## Settings the npm `ix` stored as true
 
 The baseline reads any nonempty text as true for three settings. A user who
-typed `false` there has `true` in the file. Rust IX reads the same files and
-honours that value, because nothing records what was typed.
+typed `false` there has `true` in the file, and nothing records what was typed.
+Rust IX names each such value until the operator sets it again, under
+[FR-204](../spec/functional/host/FR-204-take-over-shared-state.md).
 
-| Setting | Effect of a stored `true` |
+| Setting | Effect of an unconfirmed `true` |
 | --- | --- |
-| `telemetry.enabled` | Rust IX records the last operation in a [local file](./telemetry.md). |
+| `telemetry.enabled` | None. [Telemetry](./telemetry.md) stays off. |
 | `updateCheck.enabled` | Rust IX looks for a newer version. |
 | `local domain.enableExternal` | Deployments add the external hostname. Without `domain.external`, they are refused. |
 
-After you move from the npm `ix`, set each one you want off again. Rust IX stores
-`false`, under [FR-075](../spec/functional/host/FR-075-config-snapshot.md):
-
-```sh
-ix config set telemetry.enabled false
-ix config set updateCheck.enabled false
-ix config set local domain.enableExternal false
-```
-
-The npm `ix` stores `true` for each of these again if you repeat the command
-there.
+[Confirm three settings](./switch-from-npm.md#confirm-three-settings) lists the commands.
 
 ## Elements migration
 
@@ -159,7 +150,7 @@ The default config root is `$XDG_CONFIG_HOME/ix` or `$HOME/.config/ix`. `IX_CONF
 
 - Core uses `config.yaml`. Local uses `config.d/local.yaml`. Config bindings override YAML. Service-auth metadata lives under `auth.hosts`. The config and tunnel replays cover both files, and `init-hook.test.ts` covers schema and backend initialization. [FR-020](../spec/functional/core/FR-020-core-plugin-schema.md)
 - Site values live at `values.d/<app>.yaml` alongside `config.d`. Image installs pass `-f` before explicit `--set` flags. Source mode applies `global` and each child's key after the child's repo overlay. `site-values.test.ts` and `site-values-output.test.ts` cover path, precedence, validation and output. [FR-046-AC-1–7](../spec/functional/local/FR-046-site-values-per-app.md#acceptance-criteria)
-- The keyring service is `ix-cli`, with account `<plugin>.<name>`. Age uses identity `secrets.key` and plugin file `secrets.d/<plugin>.age`. The env binding wins when populated. The secret replay verifies source precedence, redaction and removal against a legacy blob. Rust reads this age store on Linux ext, Btrfs and tmpfs and on local macOS APFS and HFS+ volumes, and refuses XFS, OverlayFS, Windows and other macOS volumes with `secret_age_unavailable`. Use the keyring, the env binding or the npm entrypoint there. On macOS it also refuses a store with an access control list entry that allows access. On Linux without a usable Secret Service, the npm keyring binding can store a credential in the kernel keyring. Rust uses only Secret Service and does not read the kernel keyring, so it reports such a credential as unset or the keyring as unavailable. Enter the credential again with `ix secrets set`. On macOS a Keychain item admits only the program that stored it, so Rust needs your approval to read an item that npm stored. Without a desktop session, such as over SSH, macOS refuses the read and Rust reports `secret_keyring_locked`. Rust writes age only with `IX_AGE_STORE=isolated`, and `ix secrets age import` copies the legacy store into it. [FR-080](../spec/functional/secrets/FR-080-shared-age-store.md), [FR-081](../spec/functional/secrets/FR-081-isolated-age-store.md) [Credential identity](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-014-os-credential-store.md), [secret precedence](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-015-secret-source-precedence.md)
+- The keyring service is `ix-cli`, with account `<plugin>.<name>`. Age uses identity `secrets.key` and plugin file `secrets.d/<plugin>.age`. The env binding wins when populated. The secret replay verifies source precedence, redaction and removal against a legacy blob. Rust reads this age store on Linux ext, Btrfs and tmpfs and on local macOS APFS and HFS+ volumes, and refuses XFS, OverlayFS, Windows and other macOS volumes with `secret_age_unavailable`. Use the keyring, the env binding or the npm entrypoint there. On macOS it also refuses a store with an access control list entry that allows access. On Linux without a usable Secret Service, the npm keyring binding can store a credential in the kernel keyring. Rust uses only Secret Service and does not read the kernel keyring, so it reports such a credential as unset or the keyring as unavailable. Enter the credential again with `ix secrets set`. On macOS a Keychain item admits only the program that stored it, so Rust needs your approval to read an item that npm stored. Without a desktop session, such as over SSH, macOS refuses the read and Rust reports `secret_keyring_locked`. Rust writes this store only after `ix config takeover`, and refuses each write while a TypeScript `ix` is on `PATH`. `IX_AGE_STORE=isolated` selects a separate store, and `ix secrets age import` copies the legacy store into it. [Switch](./switch-from-npm.md), [FR-204](../spec/functional/host/FR-204-take-over-shared-state.md), [FR-080](../spec/functional/secrets/FR-080-shared-age-store.md), [FR-081](../spec/functional/secrets/FR-081-isolated-age-store.md) [Credential identity](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-014-os-credential-store.md), [secret precedence](https://github.com/agent-ix/ix-cli-kit/blob/122327973e992944aa484f878dbbf13b82d1f587/spec/functional/FR-015-secret-source-precedence.md)
 - Taps use `elements-taps.yaml`. Discovery and template checkouts use `$XDG_CACHE_HOME/ix/elements` or `$HOME/.cache/ix/elements`. The tap replay, `tap-config.test.ts`, `tap-list.test.ts` and `scaffold.test.ts` cover persisted sources, cache invalidation and scaffolding. [FR-010–FR-013](../spec/functional/elements/index.md)
 - The local chart catalog uses `$XDG_CACHE_HOME/ix-local/registry.json` or `$HOME/.cache/ix-local/registry.json`. `refresh-diff.test.ts` and `halt-resolve.test.ts` cover cache identity, chart diffs and release selection. [FR-034](../spec/functional/local/FR-034-refresh-changed-output.md), [FR-035](../spec/functional/local/FR-035-halt-all-image-mode.md)
 - Cluster lifecycle operations track configured kind nodes, volumes and managed TLS. Tunnel exposure intent lives in `tunnel.exposed` in local YAML. The focused cluster and tunnel controller tests cover confirmation, pause and resume, and ingress overlays. [FR-006](../spec/functional/local/FR-006-cluster-down.md), [FR-036](../spec/functional/local/FR-036-cluster-stop-start.md), [FR-038](../spec/functional/local/FR-038-cloudflare-tunnel-exposure.md)

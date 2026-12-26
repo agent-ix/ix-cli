@@ -8,7 +8,7 @@
         "authority": "agent-ix",
         "identity": "ix-cli/secrets/shared-age",
         "document": "shared-age",
-        "formal_revision": 1
+        "formal_revision": 2
       }
     },
     "call": {

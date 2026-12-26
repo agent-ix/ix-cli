@@ -30,4 +30,6 @@ On a platform without a binary, use the last TypeScript version:
 npm install -g @agent-ix/ix@0.10.3
 ```
 
-The same command returns to the TypeScript version on any platform.
+The same command returns to the TypeScript version on any platform. [Switch from the npm
+`ix`, and back](https://github.com/agent-ix/ix-cli/blob/main/docs/switch-from-npm.md)
+covers credentials and settings.

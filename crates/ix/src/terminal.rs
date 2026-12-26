@@ -17,6 +17,8 @@ pub(crate) struct Terminal {
     pub(crate) stdout: Renderer,
     stderr: Renderer,
     stdin_is_tty: bool,
+    /// Whether a person sees diagnostics, also those next to a machine result.
+    pub(crate) stderr_is_tty: bool,
 }
 
 impl Terminal {
@@ -26,6 +28,7 @@ impl Terminal {
             stdout: Renderer::process_stdout(stdout),
             stderr: Renderer::process_stderr(stderr),
             stdin_is_tty: io::stdin().is_terminal(),
+            stderr_is_tty: stderr.is_terminal(),
         }
     }
 
@@ -49,6 +52,7 @@ impl Terminal {
             stdout: renderer,
             stderr: renderer,
             stdin_is_tty: false,
+            stderr_is_tty: false,
         }
     }
 }

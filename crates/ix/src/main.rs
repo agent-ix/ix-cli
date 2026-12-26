@@ -28,6 +28,7 @@ mod optional;
 mod probe;
 mod routes;
 mod secrets;
+mod takeover;
 mod telemetry;
 mod terminal;
 mod tunnel;
@@ -100,7 +101,8 @@ fn execute(
     "FR-048-AC-12",
     "FR-049-AC-1",
     "FR-049-AC-2",
-    "FR-049-AC-6"
+    "FR-049-AC-6",
+    "FR-204-AC-4"
 )]
 fn execute_with_telemetry(
     args: &[OsString],
@@ -144,6 +146,10 @@ fn execute_with_telemetry(
         Plan::Dispatch(selected) => selected.machine_result(),
         Plan::Parser(_) => dispatch::machine_result_on_parse_error(args),
         Plan::Rejected(_) => false,
+    };
+    let settings = match &plan {
+        Plan::Dispatch(selected) => selected.settings_report(terminal.stderr_is_tty),
+        _ => None,
     };
     let observation = match &plan {
         Plan::Dispatch(selected) => selected
@@ -191,6 +197,9 @@ fn execute_with_telemetry(
             }
         }
     };
+    if let Some(args) = settings {
+        providers.unconfirmed_settings(args, &mut output);
+    }
     if let Some(observation) = observation.filter(|_| !command_failed) {
         observation.finish(exit);
     }

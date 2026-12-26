@@ -177,7 +177,11 @@ fn native_credential_failure_redacts_before_reporting_and_export()
         let mut baseline = None;
         for mode in ["disabled", "recorded", "revoked", "failed", "local"] {
             revoke.set(mode == "revoked");
-            seed(&consent, if mode == "disabled" { NO } else { YES })?;
+            if mode == "disabled" {
+                seed(&consent, NO)?;
+            } else {
+                confirm(&root.join("ix"))?;
+            }
             calls.set(0);
             let child = Command::new(std::env::current_exe()?)
                 .env_clear()

@@ -11,7 +11,7 @@ relationships:
 
 ## Description
 
-The Rust age provider shall open the selected legacy age store with read-only authority while npm owns shared writes.
+The Rust age provider shall open the selected legacy age store with read-only authority while npm owns shared writes. npm owns them until a [takeover](../host/FR-204-take-over-shared-state.md).
 
 ## Behavior
 
@@ -27,7 +27,8 @@ The Rust age provider shall open the selected legacy age store with read-only au
 - A target without a verified access adapter returns `secret_age_unavailable` before opening credentials.
 - The `macos-age` feature of `ix-secrets` builds the macOS access adapter, and the `ix` and `ix-auth` executables enable it. On macOS the provider shall admit only a local APFS or HFS+ volume that honors ownership, and shall refuse any directory or file whose extended ACL has an allow entry. Deny entries grant nothing and are accepted. It applies the same owner and mode checks as Linux. Every ancestor of the root must be listable. A case-insensitive volume is admitted: credential names are fixed lowercase names, and the reserved `rust-state/age` root is refused in any case spelling.
 - Windows has no access adapter.
-- When any caller requests set or delete on shared age, the age provider shall return `secret_shared_age_read_only` before mutation, even for a missing entry or a store selected through `auto` or an overridden config root. The host shall surface the selected store and the choices of editing with npm or explicitly selecting isolated Rust age. Any domain action that requires a credential write shall check this authority before its own side effects. [Local bootstrap](../local/FR-053-cluster-lifecycle.md) owns that obligation for `ix local init`.
+- A [takeover](../host/FR-204-take-over-shared-state.md) by the operator transfers the shared writes of one user config root to Rust. The next rule applies to every root without one.
+- When any caller requests set or delete on shared age, the age provider shall return `secret_shared_age_read_only` before mutation, even for a missing entry or a store selected through `auto` or an overridden config root. The host shall surface the selected store and the choices of editing with npm, running `ix config takeover` or explicitly selecting isolated Rust age. Any domain action that requires a credential write shall check this authority before its own side effects. [Local bootstrap](../local/FR-053-cluster-lifecycle.md) owns that obligation for `ix local init`.
 
 ## Acceptance Criteria
 
@@ -35,8 +36,8 @@ The Rust age provider shall open the selected legacy age store with read-only au
 |---|---|---|
 | FR-080-AC-1 | Rust reads the synthetic pinned npm age fixture in two selected roots and reports the expected presence and source. A missing entry and a completely absent store return `unset` and create no files. | Test |
 | FR-080-AC-2 | Missing, unreadable, invalid or over-permissioned identities, corrupt binary ciphertext, invalid decrypted YAML, and linked or non-regular objects produce the applicable typed failures. Fixture bytes and permissions are unchanged after the failures. | Test |
-| FR-080-AC-3 | Pinned and fallback shared age reject credential mutation at the backend boundary, including a write preflight for an absent entry. The captured bytes, directory entries and backend selection are unchanged. | Test |
-| FR-080-AC-5 | For each age mutation, only isolated authority permits the operation to proceed. Shared entry mutations report a read-only store and shared import reports that explicit isolated selection is required. | Test |
+| FR-080-AC-3 | Without a takeover, pinned and fallback shared age reject credential mutation at the backend boundary, including a write preflight for an absent entry. The captured bytes, directory entries and backend selection are unchanged. | Test |
+| FR-080-AC-5 | For each age mutation, only isolated authority permits the operation to proceed while npm writes the shared store. Shared entry mutations then report a read-only store. After a takeover they proceed. Shared import always reports that explicit isolated selection is required. | Test |
 | FR-080-AC-6 | Synthetic Linux fixtures distinguish a masked POSIX ACL from an effective grant and refuse case variants of a selected root inside `rust-state/age` before creating credentials. | Test |
 | FR-080-AC-7 | The Linux directory admission check rejects XFS with `secret_age_unavailable` when the casefold inode flag is clear or cannot be obtained. It refuses before traversing children or opening credential files, and the error names the filesystem and the path. | Test |
 | FR-080-AC-8 | On a Linux filesystem with directory case folding enabled, selecting a root through a case-folded directory refuses reads and writes with `secret_age_alias` before creating credentials. The refusal is the same when that directory permits search but not listing. | Test |

@@ -210,8 +210,8 @@ fn session_with_age<K: Keyring>(
     ))
 }
 
-fn age_stores(root: PathBuf) -> AgeStores {
-    AgeStores::new(root, process_env("IX_AGE_STORE"))
+pub(crate) fn age_stores(root: PathBuf) -> AgeStores {
+    AgeStores::new(root, process_env("IX_AGE_STORE")).with_program_path(process_env("PATH"))
 }
 
 enum Reference {
@@ -414,8 +414,16 @@ pub(crate) fn prompt_error(kind: io::ErrorKind) -> SecretsError {
 }
 
 fn in_store(error: SecretsError, root: &Path) -> HostError {
-    let store = (error.code() == SecretsErrorCode::SharedAgeReadOnly).then(|| root.to_owned());
-    HostError::Secrets { error, store }
+    let store = matches!(
+        error.code(),
+        SecretsErrorCode::SharedAgeReadOnly | SecretsErrorCode::TypeScriptIxPresent
+    )
+    .then(|| root.to_owned());
+    HostError::Secrets {
+        error,
+        store,
+        remedy: None,
+    }
 }
 
 #[implements("FR-082-AC-4")]

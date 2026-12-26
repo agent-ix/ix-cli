@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
+use ix_config::{CORE, ConfigRoots, ConfigStore};
 use ix_telemetry::{ExportError, Exporter, Operation, OperationEvent};
 use ix_trace_rs::trace;
 use serde_json::Value;
@@ -47,6 +48,18 @@ fn seed(path: &Path, value: &str) -> io::Result<()> {
         .mode(0o600)
         .open(path)?
         .write_all(value.as_bytes())
+}
+
+/// Stores consent in `root` as `ix config set` does.
+fn confirm(root: &Path) -> io::Result<()> {
+    let roots = ConfigRoots::resolve(root, Some(root.as_os_str()), true, &|_: &str| {
+        None::<OsString>
+    })
+    .map_err(io::Error::other)?;
+    ConfigStore::new(roots, &[CORE])
+        .and_then(|store| store.set("core", "telemetry.enabled", "true"))
+        .map(drop)
+        .map_err(io::Error::other)
 }
 
 struct Record(Arc<Mutex<Vec<Value>>>, Result<(), ExportError>);
@@ -88,7 +101,7 @@ fn native(
 }
 
 #[test]
-#[trace("FR-087-AC-1", "FR-087-AC-5", "FR-089-AC-1")]
+#[trace("FR-087-AC-1", "FR-087-AC-5", "FR-089-AC-1", "FR-204-AC-8")]
 fn withdrawal_before_admission_discards_the_event() -> io::Result<()> {
     let temporary = protected_tempdir()?;
     let xdg = temporary.path().canonicalize()?;
@@ -105,16 +118,24 @@ fn withdrawal_before_admission_discards_the_event() -> io::Result<()> {
         })),
     };
     assert!(before.start(Operation::Config).is_none());
-    for replacement in [None, Some(NO), Some(YES)] {
-        seed(&file, YES)?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    seed(&file, YES)?;
+    assert!(
+        before.start(Operation::Config).is_none(),
+        "an unconfirmed value"
+    );
+    for (replacement, mode) in [
+        (None, 0o600),
+        (Some(NO), 0o600),
+        (Some(YES), 0o600),
+        (None, 0o644),
+    ] {
+        confirm(&xdg.join("ix"))?;
         let operation = before.start(Operation::Config).expect("authorized");
         match replacement {
+            // A readable file that others can open, or no file at all.
+            None if mode == 0o644 => fs::set_permissions(&file, fs::Permissions::from_mode(mode))?,
             None => fs::remove_file(&file)?,
             Some(value) => seed(&file, value)?,
-        }
-        if replacement == Some(YES) {
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
         }
         operation.finish(ExitCode::SUCCESS);
         assert!(recorded.lock().expect("record lock").is_empty());

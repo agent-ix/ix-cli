@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Read-only legacy access and serialized publication of isolated age state.
+//! Legacy access and serialized publication of isolated age state.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,6 +17,8 @@ use crate::{DeleteStatus, Presence, SecretValue, SecretsError, SecretsErrorCode 
 use super::format::{self, MAX_BLOB, MAX_IDENTITY, Secrets};
 use super::fs::{self, Directory};
 use super::{SecretFile, Store};
+
+pub(super) mod shared;
 
 const IDENTITY: &str = "secrets.key";
 const BLOBS: &str = "secrets.d";
