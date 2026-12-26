@@ -109,6 +109,11 @@ The optional ones come from modules that you install:
 |---|---|
 | `agent-ix/auth` | `login`, `logout`, `whoami` |
 | `agent-ix/flow` | `flow` |
+| `agent-ix/board` | `board` |
+| `agent-ix/relay` | `relay` |
+
+The archive tool includes `board` and `relay` only when the archived binary
+names their providers in a clean environment.
 
 See [Optional modules](./optional-modules.md).
 
