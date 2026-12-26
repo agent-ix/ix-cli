@@ -1643,6 +1643,7 @@ dependencies = [
  "ix-marketplace",
  "ix-module",
  "ix-trace-rs 0.1.2",
+ "rustix",
  "semver",
  "serde",
  "tempfile",
@@ -1778,6 +1779,7 @@ dependencies = [
  "ix-marketplace",
  "ix-module",
  "ix-trace-rs 0.1.2",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
@@ -1808,6 +1810,7 @@ name = "ix-marketplace"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "ix-lifecycle",
  "ix-module",
  "ix-trace-rs 0.1.2",
  "jiff",
