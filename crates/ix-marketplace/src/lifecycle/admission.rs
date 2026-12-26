@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use ix_module::manifest::{
-    self, AdmittedModule, MANIFEST_FILE, MAX_MANIFEST_BYTES, ManifestErrorCode, ModuleId,
-    ModuleManifest,
+    self, AdmittedModule, DispatchMode, MANIFEST_FILE, MAX_MANIFEST_BYTES, ManifestErrorCode,
+    ModuleId, ModuleManifest,
 };
 use ix_module::protocol::PROTOCOL_VERSION;
 use ix_trace_rs::implements;
@@ -23,7 +23,7 @@ use crate::official::LINK_SOURCE_ID;
 use crate::storage::{open_regular, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogSourceId, ContributionDeclaration, InstallScope, LockedArtifact,
-    ResolutionLock, TargetPlatform, manifest_contributions,
+    ModuleOrigin, ResolutionLock, TargetPlatform, manifest_contributions,
 };
 
 /// Canonical admission for one running host.
@@ -33,6 +33,7 @@ pub struct CanonicalAdmission {
     platform: TargetPlatform,
     reserved_storage: BTreeSet<String>,
     reserved_routes: BTreeMap<Vec<String>, ModuleId>,
+    tool_roots: BTreeSet<String>,
 }
 
 impl CanonicalAdmission {
@@ -48,6 +49,7 @@ impl CanonicalAdmission {
             platform,
             reserved_storage,
             reserved_routes: BTreeMap::new(),
+            tool_roots: BTreeSet::new(),
         }
     }
 
@@ -55,6 +57,13 @@ impl CanonicalAdmission {
     #[must_use]
     pub fn with_reserved_routes(mut self, routes: BTreeMap<Vec<String>, ModuleId>) -> Self {
         self.reserved_routes = routes;
+        self
+    }
+
+    /// Restrict these reserved roots to native commands from first-party or linked modules.
+    #[must_use]
+    pub fn with_tool_roots(mut self, roots: BTreeSet<String>) -> Self {
+        self.tool_roots = roots;
         self
     }
 
@@ -74,7 +83,7 @@ impl CanonicalAdmission {
     ///
     /// # Errors
     /// Returns `admission_rejected` with the contract's typed cause.
-    #[implements("FR-061-AC-5")]
+    #[implements("FR-061-AC-5", "FR-200-AC-1", "FR-200-AC-3", "FR-200-AC-8")]
     pub fn module(
         &self,
         reserved_roots: &BTreeSet<String>,
@@ -99,6 +108,19 @@ impl CanonicalAdmission {
         .map_err(|error| rejected(LifecycleCause::Manifest(error.code())))?;
         if admitted.manifest().version != identity.version {
             return Err(rejected(LifecycleCause::VersionMismatch));
+        }
+        for command in &admitted.manifest().commands {
+            if self.tool_roots.contains(&command.root)
+                && (identity.origin() == ModuleOrigin::Community
+                    || command
+                        .routes
+                        .iter()
+                        .any(|route| route.executable.mode != DispatchMode::Passthrough))
+            {
+                return Err(rejected(LifecycleCause::Manifest(
+                    ManifestErrorCode::ReservedRoute,
+                )));
+            }
         }
         Ok(admitted)
     }
