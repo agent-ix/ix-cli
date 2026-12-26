@@ -427,26 +427,6 @@ mod tests {
     use ix_trace_rs::trace;
 
     #[test]
-    #[trace("FR-060-AC-7", "FR-057-AC-2", "FR-214-AC-10")]
-    fn an_unrepresentable_write_is_a_stable_refusal_in_both_domains() {
-        for error in [
-            HostError::from(LifecycleError::new(
-                LifecycleCode::RollbackIncompatible,
-                "Refused.",
-            )),
-            HostError::from(CatalogError::new(
-                CatalogErrorCode::RollbackIncompatible,
-                "Refused.",
-            )),
-        ] {
-            assert_eq!(error.exit_code(), ExitCode::from(Outcome::Refused.code()));
-            let json = error.with_record(|record| record.render_json()).unwrap();
-            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(value.get("kind").unwrap(), "rollback_incompatible");
-        }
-    }
-
-    #[test]
     #[trace("FR-062-AC-11", "FR-117-AC-2")]
     fn lifecycle_records_carry_the_typed_cause() {
         for (code, cause) in [

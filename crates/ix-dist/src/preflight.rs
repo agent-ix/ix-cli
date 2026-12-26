@@ -38,18 +38,27 @@ pub(crate) const READER: &str = "c012d02de7b8696d8886e9439b9b6e83f3d8943f";
 /// The release owner builds the staging tool from the candidate's clean source.
 #[implements("FR-214-AC-11", "FR-057-AC-2")]
 fn supported(record: &Record) -> Result<BTreeMap<String, u8>> {
-    let expected = ix_marketplace::STATE_FORMATS
+    let writer = ix_marketplace::STATE_FORMATS
         .into_iter()
         .chain([("tunnel-exposures", ix_tunnel::STATE_VERSION)])
         .map(|(key, value)| (key.to_owned(), value))
         .collect::<BTreeMap<_, _>>();
+    // The v0 reader did not issue a map. Its audited ceiling must not grow
+    // automatically when any writer in this workspace advances its format.
+    let expected = BTreeMap::from([
+        ("catalog-sources".to_owned(), 1),
+        ("module-generations".to_owned(), 1),
+        ("module-authority".to_owned(), 1),
+        ("tunnel-exposures".to_owned(), 1),
+    ]);
     if record.revision == READER && record.version == "0.1.0" && record.state_formats.is_empty() {
         return Ok(expected);
     }
     if env!("IX_DIST_SOURCE_STATE") == "clean"
         && record.revision == env!("IX_DIST_SOURCE_REVISION")
         && record.version == env!("IX_DIST_HOST_VERSION")
-        && record.state_formats == expected
+        && record.state_formats == writer
+        && writer == expected
     {
         return Ok(expected);
     }
