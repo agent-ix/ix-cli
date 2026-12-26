@@ -560,7 +560,7 @@ fn render_status(
             ix_cli_kit::json::encode_canonical(report, false).map_err(HostError::OutputEncoding)?;
         output
             .stdout
-            .write_all(&encoded)
+            .write_all(encoded.as_bytes())
             .and_then(|()| output.stdout.write_all(b"\n"))
             .map_err(HostError::OutputWrite)?;
         return Ok(if matches!(report.summary, StatusSummary::Error { .. }) {
