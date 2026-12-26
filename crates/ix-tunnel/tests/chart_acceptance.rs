@@ -269,6 +269,10 @@ fn assert_credential_custody(site: &Site, reports: &str, verb: &str, token: &str
     Ok(())
 }
 
+#[expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "The closure satisfies Site::run's higher-ranked Tunnel lifetime bound."
+)]
 fn expose_routes(site: &Site) -> Result<PathBuf> {
     let cluster = &site.world.cluster;
     cluster.install("apps", "blog", Release::service());
@@ -327,7 +331,7 @@ fn expose_routes(site: &Site) -> Result<PathBuf> {
         matches!(lines.get(writes..), Some([helm]) if helm.starts_with("upgrade --install cloudflared "))
     );
     assert_rendered_connector(cluster, &["blog.example.test", "docs.example.test"])?;
-    let status = site.run(Tunnel::status)?;
+    let status = site.run(|tunnel| tunnel.status())?;
     assert!(status.installed);
     assert_eq!(status.workload, Workload::Ready);
     assert!(
@@ -409,6 +413,10 @@ fn restart_connector(site: &Site) -> TestResult {
     )
 }
 
+#[expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "The closures satisfy Site::run's higher-ranked Tunnel lifetime bound."
+)]
 fn clean_up(site: &Site, profile: &Path) -> TestResult {
     let cluster = &site.world.cluster;
     cluster.reset_calls();
@@ -419,13 +427,13 @@ fn clean_up(site: &Site, profile: &Path) -> TestResult {
         .get(SECRET)
         .cloned()
         .ok_or("credential Secret missing")?;
-    let removed = site.run(Tunnel::down)?;
+    let removed = site.run(|tunnel| tunnel.down())?;
     assert!(removed.removed);
     assert_eq!(removed.deferred, Some(DeferredCleanup::Unfenced));
     assert!(cluster.connector.borrow().is_none());
     assert!(cluster.connector_config.borrow().is_none());
     assert!(cluster.release("platform", "cloudflared").is_none());
-    let down = site.run(Tunnel::status)?;
+    let down = site.run(|tunnel| tunnel.status())?;
     assert!(down.deferred_credential);
     assert_eq!(down.workload, Workload::Absent);
     let state = site.world.state()?;
@@ -445,7 +453,7 @@ fn clean_up(site: &Site, profile: &Path) -> TestResult {
     assert_eq!(down.hosts.len(), 2, "down must keep application routes");
 
     cluster.reset_calls();
-    let retried = site.run(Tunnel::down)?;
+    let retried = site.run(|tunnel| tunnel.down())?;
     assert!(!retried.removed);
     assert_eq!(retried.deferred, Some(DeferredCleanup::Unfenced));
     assert!(cluster.writes().is_empty());
