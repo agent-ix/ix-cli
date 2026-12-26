@@ -83,7 +83,14 @@ impl CanonicalAdmission {
     ///
     /// # Errors
     /// Returns `admission_rejected` with the contract's typed cause.
-    #[implements("FR-061-AC-5", "FR-200-AC-1", "FR-200-AC-3", "FR-200-AC-8", "FR-202-AC-3", "FR-202-AC-4")]
+    #[implements(
+        "FR-061-AC-5",
+        "FR-200-AC-1",
+        "FR-200-AC-3",
+        "FR-200-AC-8",
+        "FR-202-AC-3",
+        "FR-202-AC-4"
+    )]
     pub fn module(
         &self,
         reserved_roots: &BTreeSet<String>,
@@ -111,15 +118,20 @@ impl CanonicalAdmission {
         }
         for command in &admitted.manifest().commands {
             if identity.origin() == ModuleOrigin::Community
-                && self.reserved_routes.keys().any(|route| route.first() == Some(&command.root))
+                && self
+                    .reserved_routes
+                    .keys()
+                    .any(|route| route.first() == Some(&command.root))
             {
-                return Err(rejected(LifecycleCause::Manifest(ManifestErrorCode::ReservedRoute)));
+                return Err(rejected(LifecycleCause::Manifest(
+                    ManifestErrorCode::ReservedRoute,
+                )));
             }
             if self.tool_roots.contains(&command.root)
                 && (command
-                        .routes
-                        .iter()
-                        .any(|route| route.executable.mode != DispatchMode::Passthrough))
+                    .routes
+                    .iter()
+                    .any(|route| route.executable.mode != DispatchMode::Passthrough))
             {
                 return Err(rejected(LifecycleCause::Manifest(
                     ManifestErrorCode::ReservedRoute,

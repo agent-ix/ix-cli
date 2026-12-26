@@ -290,7 +290,7 @@ impl<F: CatalogFetcher> Marketplace<F> {
                 }
                 rows.push(CatalogRow {
                     source: source.id().clone(),
-                    party: crate::ModuleOrigin::classify(source.id(), publisher.as_str()),
+                    party: source.module_origin(publisher.as_str(), &[]),
                     review: entry.review().cloned(),
                     publisher: publisher.clone(),
                     name: entry.name().clone(),

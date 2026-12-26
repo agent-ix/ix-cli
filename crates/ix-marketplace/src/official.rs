@@ -72,6 +72,32 @@ impl ArtifactIdentity {
 }
 
 impl CatalogSource {
+    /// Classify a listed publisher using the distribution's exact private endpoint set.
+    /// The public distribution supplies an empty set.
+    #[must_use]
+    #[implements("FR-202-AC-3", "FR-202-AC-4", "FR-202-AC-5")]
+    pub fn module_origin(
+        &self,
+        publisher: &str,
+        private_endpoints: &[HttpsEndpoint],
+    ) -> ModuleOrigin {
+        if publisher != OFFICIAL_PUBLISHER || self.publisher().as_str() != OFFICIAL_PUBLISHER {
+            return ModuleOrigin::Community;
+        }
+        match self.location() {
+            SourceLocation::Official { endpoint }
+                if self.id().as_str() == OFFICIAL_SOURCE_ID
+                    && endpoint.as_str() == OFFICIAL_INDEX_URL =>
+            {
+                ModuleOrigin::FirstParty
+            }
+            SourceLocation::Private { endpoint, .. } if private_endpoints.contains(endpoint) => {
+                ModuleOrigin::FirstParty
+            }
+            _ => ModuleOrigin::Community,
+        }
+    }
+
     /// Returns the registration the IX distribution supplies to discovery.
     ///
     /// # Errors

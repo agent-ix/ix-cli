@@ -1053,7 +1053,38 @@ fn a_source_list_carries_publishers_reviews_and_withdrawals_into_the_index() {
     }
 }
 
-#[trace("FR-201-AC-2", "FR-186-AC-1")]
+#[trace("FR-202-AC-5")]
+#[test]
+fn a_private_registration_requires_an_exact_distribution_endpoint() {
+    let endpoint = endpoint("https://trusted.example.test/index.json");
+    let source = CatalogSource::new(
+        id("operator"),
+        publisher("agent-ix"),
+        SourceLocation::Private {
+            endpoint: endpoint.clone(),
+            credential: None,
+        },
+    );
+    let other = HttpsEndpoint::try_new("https://trusted.example.test/other.json").unwrap();
+    assert_eq!(
+        source.module_origin("agent-ix", &[]),
+        ModuleOrigin::Community
+    );
+    assert_eq!(
+        source.module_origin("agent-ix", &[other]),
+        ModuleOrigin::Community
+    );
+    assert_eq!(
+        source.module_origin("agent-ix", std::slice::from_ref(&endpoint)),
+        ModuleOrigin::FirstParty
+    );
+    assert_eq!(
+        source.module_origin("copper", &[endpoint]),
+        ModuleOrigin::Community
+    );
+}
+
+#[trace("FR-201-AC-2", "FR-186-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
 #[test]
 fn only_the_distribution_supplies_a_first_party_module() {
     let origin = |source: &str, module_publisher: &str| {
