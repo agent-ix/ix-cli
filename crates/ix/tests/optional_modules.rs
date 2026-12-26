@@ -359,11 +359,13 @@ fn the_base_distribution_offers_no_optional_command() {
 }
 
 #[test]
-#[trace("FR-170-AC-2")]
+#[trace("FR-170-AC-2", "FR-200-AC-1")]
 fn only_the_assigned_module_may_declare_an_optional_root() {
     let site = Site::new();
     for (name, id, root, path) in [
         ("other", "agent-ix/other", "login", "[]"),
+        ("wrong-board", "agent-ix/wrong-board", "board", "[]"),
+        ("wrong-relay", "agent-ix/wrong-relay", "relay", "[]"),
         ("foreign", "agent-ix/flow", "whoami", "[]"),
         ("nested", "agent-ix/auth", "login", "[\"device\"]"),
     ] {
@@ -400,7 +402,13 @@ fn only_the_assigned_module_may_declare_an_optional_root() {
         published.unwrap();
     }
     site.register_catalog();
-    for id in ["agent-ix/other", FLOW, AUTH] {
+    for id in [
+        "agent-ix/other",
+        FLOW,
+        AUTH,
+        "agent-ix/wrong-board",
+        "agent-ix/wrong-relay",
+    ] {
         let output = answer(site.command(&["install", id]), "y");
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert!(
@@ -620,6 +628,116 @@ fn only_login_routes_receive_the_login_settings() {
     }
 }
 
+fn link_recorder(site: &Site, id: &str, root: &str) {
+    let directory = site.build.path().join(id.replace('/', "-"));
+    fs::create_dir_all(directory.join("bin")).unwrap();
+    fs::copy(example("module-fixture"), directory.join("bin/demo")).unwrap();
+    fs::write(directory.join("ix-module.toml"), recorder(id, &[root])).unwrap();
+    success(&answer(
+        site.command(&["link", directory.to_str().unwrap()]),
+        "y",
+    ));
+}
+
+const TEAM_TOOLS: [(&str, &str); 2] = [("agent-ix/board", "board"), ("agent-ix/relay", "relay")];
+
+#[test]
+#[trace("FR-200-AC-2", "FR-200-AC-3", "FR-200-AC-8", "FR-201-AC-2")]
+fn team_tools_require_an_assigned_source_and_forward_native_arguments() {
+    let site = Site::new();
+    site.register_catalog_with(&TEAM_TOOLS);
+    for (id, root) in TEAM_TOOLS {
+        unavailable(&site, root, id);
+        let help = site.run(&["--help"]);
+        success(&help);
+        assert!(
+            !text(&help.stdout)
+                .split_whitespace()
+                .any(|word| word == root)
+        );
+        let refused = answer(site.command(&["install", id]), "y");
+        assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+        assert!(
+            text(&refused.stderr).contains("manifest does not admit this artifact"),
+            "{refused:?}"
+        );
+        assert_eq!(site.receipts(), []);
+
+        let linked = Site::new();
+        link_recorder(&linked, id, root);
+        let record = linked.path("args");
+        let mut command = linked.command(&[root, "record", record.to_str().unwrap()]);
+        let bytes = b"\xffnative";
+        command.args([
+            OsString::from("--"),
+            OsString::new(),
+            OsString::from_vec(bytes.to_vec()),
+        ]);
+        success(&command.output().unwrap());
+        assert!(
+            fs::read(record)
+                .unwrap()
+                .starts_with(b"--\0\0\xffnative\0\n")
+        );
+        assert_eq!(linked.run(&[root, "exit", "7"]).status.code(), Some(7));
+    }
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn board_and_relay_forward_only_their_own_settings() {
+    let relay = [
+        "HERDR_ENV",
+        "HERDR_PANE_ID",
+        "HERDR_SERVER",
+        "HERDR_SOCKET_PATH",
+        "IX_RELAY_URL",
+        "AGENT_MSG_ROLE",
+        "CODEX_HOME",
+        "CODEX_THREAD_ID",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "LINEAR_API_KEY",
+        "IX_BOARD_CACHE_PATH",
+        "SSH_AUTH_SOCK",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+    let board = [
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "HOSTNAME",
+        "IX_PROMETHEUS_URL",
+        "IX_BUILD_METRICS_URL",
+        "TEAM_RETRO_HOME",
+    ];
+    let withheld = ["IX_GHCR_TOKEN", "LINEAR_UNLISTED", "CARGO_REGISTRY_TOKEN"];
+    let set = [&relay[..], &board, &withheld].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/board", "other");
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    for (id, root) in TEAM_TOOLS {
+        link_recorder(&site, id, root);
+        let received = site.received(root, &set);
+        let mut expected = relay.to_vec();
+        if root == "board" {
+            expected.extend(board);
+        }
+        expected.sort_unstable();
+        let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();
+        assert_eq!(additional, expected, "{root}");
+    }
+}
+
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
@@ -656,18 +774,8 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
     let site = Site::new();
     let set = [&SHARED[..], &WITHHELD, &[QUIRE_ONLY]].concat();
     // The programs are the same in the operator's catalog and in the linked directory.
-    let link = |site: &Site, id: &str, root: &str| {
-        let directory = site.build.path().join(id.replace('/', "-"));
-        fs::create_dir_all(directory.join("bin")).unwrap();
-        fs::copy(example("module-fixture"), directory.join("bin/demo")).unwrap();
-        fs::write(directory.join("ix-module.toml"), recorder(id, &[root])).unwrap();
-        success(&answer(
-            site.command(&["link", directory.to_str().unwrap()]),
-            "y",
-        ));
-    };
     site.register_catalog_with(&[("agent-ix/quire", "quire"), ("agent-ix/quoin", "quoin")]);
-    link(&site, "agent-ix/other", "other");
+    link_recorder(&site, "agent-ix/other", "other");
     let common = site.received("other", &set);
     for name in &set {
         assert!(!common.contains(*name), "{name}");
@@ -678,7 +786,7 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         let id = format!("agent-ix/{root}");
         success(&answer(site.command(&["install", &id]), "y"));
         assert_eq!(site.received(root, &set), common, "{root}");
-        link(&site, &id, root);
+        link_recorder(&site, &id, root);
         let received = site.received(root, &set);
         let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();
         let mut expected = SHARED.to_vec();
@@ -691,7 +799,7 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
 
     // Another publisher cannot reach the settings through the root or the name.
     let other = Site::new();
-    link(&other, "acme/quire", "quire");
+    link_recorder(&other, "acme/quire", "quire");
     let received = other.received("quire", &set);
     for name in &set {
         assert!(!received.contains(*name), "{name}");
