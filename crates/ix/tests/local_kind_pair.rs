@@ -346,6 +346,7 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     let [one, two] = pair.both([init, init])?;
     let (port, other) = (https_port(&one)?, https_port(&two)?);
     assert_ne!(port, other);
+    let (baseline, other_baseline) = (pair.apps(first)?, pair.apps(second)?);
 
     let [one, two] = pair.both([
         &["local", "up", "web", "extra", "--from-source"],
@@ -356,6 +357,20 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
         assert!(output.contains(&address), "{output}");
         assert!(output.contains(&format!("Cluster: {name}")), "{output}");
     }
+    let mut expected_first = baseline.clone();
+    expected_first.extend([
+        ("apps".to_owned(), "extra".to_owned()),
+        ("apps".to_owned(), "web".to_owned()),
+    ]);
+    expected_first.sort();
+    let mut expected_second = other_baseline.clone();
+    expected_second.push(("apps".to_owned(), "web".to_owned()));
+    expected_second.sort();
+    assert_eq!(
+        pair.apps(second)?,
+        expected_second,
+        "full inventory for {second}"
+    );
     let served = page("web", &port)?;
     assert!(served.starts_with(first.as_str()), "{served}");
     assert!(page("web", &other)?.starts_with(second.as_str()));
@@ -371,22 +386,29 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     assert_eq!(fs::read_to_string(data.join("marker"))?, "kept");
     assert_eq!(pair.entry(first)?, entry);
     assert_eq!(pair.settings()?, settings);
+    assert_eq!(
+        pair.apps(first)?,
+        expected_first,
+        "full inventory for surviving cluster {first}"
+    );
 
     // Delete the first cluster and restore only one of its two apps.
-    let all = vec![
-        ("apps".to_owned(), "extra".to_owned()),
-        ("apps".to_owned(), "web".to_owned()),
-    ];
-    let restored = pair.apps(first)?;
-    assert_eq!(restored.len(), 2);
-    assert_eq!(restored, all);
     pair.ix(first, &["local", "cluster", "down", "--yes"])?;
     pair.ix(first, init)?;
-    assert_eq!(pair.apps(first)?, Vec::new());
+    let recreated_baseline = pair.apps(first)?;
+    assert_eq!(
+        recreated_baseline, baseline,
+        "baseline after recreating {first}"
+    );
     pair.ix(first, &["local", "up", "web", "--from-source"])?;
-    let restored = pair.apps(first)?;
-    assert_eq!(restored.len(), 1);
-    assert_eq!(restored, vec![("apps".to_owned(), "web".to_owned())]);
+    let mut restored = recreated_baseline;
+    restored.push(("apps".to_owned(), "web".to_owned()));
+    restored.sort();
+    assert_eq!(
+        pair.apps(first)?,
+        restored,
+        "partial restore inventory for {first}"
+    );
     Ok(())
 }
 
