@@ -297,6 +297,130 @@ fn token(kind: &str, slug: &str) -> Declaration {
     Declaration::legacy(id, None).unwrap()
 }
 
+#[test]
+#[trace(
+    "FR-203-AC-1",
+    "FR-203-AC-2",
+    "FR-203-AC-3",
+    "FR-203-AC-4",
+    "FR-203-AC-5",
+    "FR-203-AC-6",
+    "FR-203-AC-8"
+)]
+fn withdrawal_changes_command_admission_without_replacing_the_installed_binary() {
+    let site = Site::new();
+    let manifest = recorder("agent-ix/probe", &["probe"]);
+    let package =
+        package::publish(&site.catalog(), &example("module-fixture"), &manifest, &[]).unwrap();
+    site.register_catalog();
+    success(&answer(site.command(&["install", "agent-ix/probe"]), "y"));
+    let index = site.catalog().join("ix-index.json");
+    let catalog: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let refresh = |decisions: Value| {
+        let mut document = catalog.clone();
+        document["withdrawals"] = decisions;
+        fs::write(&index, document.to_string()).unwrap();
+        let output = site.run(&["search", "probe", "--refresh", "--json"]);
+        success(&output);
+        serde_json::from_slice::<Vec<Value>>(&output.stdout).unwrap()
+    };
+    let mut decision = json!({
+        "module":"agent-ix/probe", "version":"1.0.0", "digests":[package.digest],
+        "status":"advisory", "revision":1, "reason":"Incorrect totals", "replacement":"1.1.0"
+    });
+    // Another catalog cannot withdraw the installed copy, even with identical bytes.
+    let second = site.build.path().join("other-source");
+    fs::create_dir(&second).unwrap();
+    let mut foreign = catalog.clone();
+    let mut foreign_block = decision.clone();
+    foreign_block["status"] = json!("blocked");
+    foreign["withdrawals"] = json!([foreign_block]);
+    let other_index = second.join("ix-index.json");
+    fs::write(&other_index, foreign.to_string()).unwrap();
+    success(&site.run(&[
+        "marketplace",
+        "add",
+        "alternate",
+        "--kind",
+        "local",
+        "--location",
+        other_index.to_str().unwrap(),
+        "--publisher",
+        "agent-ix",
+    ]));
+    success(&site.run(&["marketplace", "refresh", "--source", "alternate"]));
+    let unchanged = site.run(&["probe", "exit", "7"]);
+    assert_eq!(unchanged.status.code(), Some(7), "{unchanged:?}");
+    assert!(unchanged.stderr.is_empty(), "{unchanged:?}");
+    success(&site.run(&["marketplace", "remove", "alternate"]));
+    assert!(refresh(json!([decision])).is_empty());
+    let advisory = site.run(&["probe", "exit", "7"]);
+    assert_eq!(advisory.status.code(), Some(7), "{advisory:?}");
+    assert!(advisory.stdout.is_empty());
+    let notice = text(&advisory.stderr);
+    assert!(
+        notice.contains("Incorrect totals") && notice.contains("1.1.0"),
+        "{notice}"
+    );
+
+    let marker = site.path("work/started");
+    let run = || site.run(&["probe", "record", marker.to_str().unwrap()]);
+    decision["status"] = json!("blocked");
+    decision["revision"] = json!(2);
+    let unsafe_fix = json!({
+        "module":"agent-ix/probe", "version":"1.1.0", "digests":[format!("sha256:{}", "a".repeat(64))],
+        "status":"blocked", "revision":1, "reason":"Incorrect totals"
+    });
+    assert!(refresh(json!([decision, unsafe_fix])).is_empty());
+    assert!(refresh(json!([])).is_empty());
+    let cached = site.run(&["search", "probe", "--offline", "--json"]);
+    success(&cached);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cached.stdout).unwrap(),
+        json!([])
+    );
+    let blocked = run();
+    assert_eq!(
+        blocked.status.code(),
+        Some(i32::from(ix_cli_kit::Outcome::Refused.code())),
+        "{blocked:?}"
+    );
+    assert!(!marker.exists(), "the blocked program ran");
+    assert!(blocked.stdout.is_empty());
+    let denial = text(&blocked.stderr);
+    assert!(
+        denial.contains("Incorrect totals") && denial.contains("No fixed version is available"),
+        "{denial}"
+    );
+    assert!(!denial.contains("1.1.0"), "{denial}");
+
+    decision["status"] = json!("lifted");
+    decision["revision"] = json!(3);
+    assert_eq!(refresh(json!([decision])).len(), 1);
+    let restored = run();
+    success(&restored);
+    assert!(marker.is_file());
+    assert!(!text(&restored.stderr).contains("Incorrect totals"));
+
+    decision["revision"] = json!(4);
+    decision["status"] = json!("blocked");
+    assert!(refresh(json!([decision])).is_empty());
+    success(&site.run(&["marketplace", "remove", "fixture"]));
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(index).unwrap();
+    let offline = run();
+    assert_eq!(
+        offline.status.code(),
+        Some(i32::from(ix_cli_kit::Outcome::Refused.code())),
+        "{offline:?}"
+    );
+    assert!(
+        text(&offline.stderr).contains("Incorrect totals"),
+        "{offline:?}"
+    );
+    assert!(!marker.exists(), "a removed source cleared the block");
+}
+
 fn example(name: &str) -> PathBuf {
     let example = Path::new(IX).with_file_name("examples").join(name);
     assert!(
