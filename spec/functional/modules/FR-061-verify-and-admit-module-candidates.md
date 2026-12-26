@@ -49,8 +49,10 @@ The marketplace shall reject unsafe archive entries and symlinks before
 writing their target. This includes escaping or absolute paths, paths whose
 normalized forms collide on the target filesystem, link entries, special
 files and any member that escapes the owned staging root. Extraction enforces
-declared entry and expanded-size limits and returns
-`artifact_limit_exceeded` on overflow of either budget.
+the package, entry and expanded-size limits and returns
+`artifact_limit_exceeded` on overflow of any of them. The limits of one artifact
+are 128 MiB for the package, 256 MiB for its expanded files and 16384 entries.
+Packaging and linking apply the same limits.
 
 If materialization fails a path or file-kind check, then the marketplace shall return `unsafe_artifact`.
 
@@ -79,7 +81,7 @@ the same guards.
 | FR-061-AC-1 | Reordering the same catalog results produces equal locks. Ambiguous publishers, conflicting pins, a dependency cycle and an unsupported platform each return their documented code with zero receipt writes and child starts. | Test |
 | FR-061-AC-2 | Offline discovery identifies cached metadata and makes zero remote calls. Installation with one missing pinned dependency reports `offline_artifact_missing` and publishes no receipt even when catalog metadata is complete. | Test |
 | FR-061-AC-3 | A fixture using a different source or publisher for valid bytes returns `trust_denied`. A trusted fixture with changed bytes returns `artifact_mismatch`. Both preserve the prior generation and record zero child starts. | Test |
-| FR-061-AC-4 | Traversal, absolute, link, special-file and colliding paths fail with `unsafe_artifact`. Oversized fixtures fail with `artifact_limit_exceeded`. Each preserves sentinels outside staging and publishes no receipt. | Test |
+| FR-061-AC-4 | Traversal, absolute, link, special-file and colliding paths fail with `unsafe_artifact`. Oversized fixtures fail with `artifact_limit_exceeded`, and a package of exactly 128 MiB installs. Each preserves sentinels outside staging and publishes no receipt. | Test |
 | FR-061-AC-5 | An ID or version that differs from the resolved identity, unsupported manifest or protocol versions, unsafe entrypoints, reserved routes, duplicate contributions and namespace conflicts fail static admission with typed causes. No manifest code runs in any case. | Test |
 | FR-061-AC-6 | Link an approved fixture, edit the source and select the linked contribution. The selected bytes still match the approved snapshot. A second link changes the selected bytes only after verification, approval and activation. | Test |
 | FR-061-AC-7 | A member write that fails for a full disk, a used-up quota or a read-only filesystem returns `storage_unavailable` with that condition. A second member of one path returns `unsafe_artifact`. | Test |

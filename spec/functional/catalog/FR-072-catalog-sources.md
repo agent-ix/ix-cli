@@ -32,7 +32,8 @@ HTTPS transport uses only explicit source-bound authorization supplied by its
 caller. It ignores ambient authentication and proxy settings. A Git read uses
 an isolated temporary repository and prohibits ambient credentials, repository
 checkout and execution of publisher content. The Git adapter stops acquisition
-if the staging pack grows past 64 MiB.
+if the staging pack grows more than 64 MiB past the size limit of the file it
+reads, which is 1 MiB for the index and 128 MiB for a package.
 Git acquisition requires Git 2.38 or newer with HTTPS and the selected object
 format available. A missing or unrecognized executable, older version, or
 unsupported repository object format returns `catalog_git_unavailable`. A
@@ -107,7 +108,7 @@ ineligible for search under the remaining configuration.
 |---|---|---|
 | FR-072-AC-1 | Official, private, Git, local and HTTPS fixture registrations yield distinct source identities and the matching registered publisher. Duplicate source IDs, malformed locators and a mismatched catalog publisher return typed failures. | Test |
 | FR-072-AC-2 | Unknown fields or contribution kinds, unsupported versions, malformed identities or SemVer, duplicate entries or contribution kinds, empty contribution lists and oversized inputs are refused before they produce discovery records. | Test |
-| FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure and an unavailable Git prerequisite supply distinct typed errors. | Test |
+| FR-072-AC-3 | Transport follows the registered locator, refuses redirects, and uses neither ambient credentials nor a checkout. A local file and a pinned Git object can return an index using the same strict decoder. Transport failure and an unavailable Git prerequisite supply distinct typed errors. A pack over its staging limit is refused. | Test |
 | FR-072-AC-4 | The native add, list and remove routes persist the expected source ID, publisher and locator across invocations. Repository shorthand and explicit local registration are accepted. Duplicate, malformed, and operator-supplied official inputs preserve the registry and a separate selected user root sees none of the registrations. | Test |
 | FR-072-AC-5 | A private registration persists its credential reference. Lookup receives the exact private source binding, and a missing lookup refuses before sending a request. Listing, cached offline search and non-private sources make no credential lookup. | Test |
 | FR-072-AC-6 | Under umask `0002`, `ix marketplace add` on an absent root creates the root and registry directory with mode `0700`, and an age credential operation then succeeds in that root. The same command on an existing `0775` root succeeds and leaves its mode unchanged. | Test |
