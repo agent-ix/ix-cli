@@ -661,8 +661,7 @@ impl Plan {
         provider: &mut impl ApplySession,
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
-        #[cfg(not(unix))]
-        if let Err(error) = crate::gate::require_supported_platform() {
+        if let Err(error) = provider.apply_available() {
             return Ok(self
                 .releases
                 .iter()
@@ -1048,6 +1047,14 @@ pub struct PreparedImage {
 pub trait ApplySession {
     /// Name of the only context in the provider's guarded client configuration.
     fn context(&self) -> &str;
+
+    /// Check whether this provider can safely start guarded apply operations.
+    ///
+    /// Portable providers may keep the default. The live Kubernetes provider uses this
+    /// boundary to refuse before preflight or any mutation when guarded Helm is unavailable.
+    fn apply_available(&self) -> Result<(), DeployError> {
+        Ok(())
+    }
 
     /// Reobserve the bound target, reauthorize each handoff and verify all admitted effects.
     ///

@@ -620,6 +620,10 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         self.guard.context().name()
     }
 
+    fn apply_available(&self) -> Result<(), DeployError> {
+        gate::require_supported_platform()
+    }
+
     #[implements(
         "FR-109-AC-2",
         "FR-110-AC-2",

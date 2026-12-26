@@ -838,7 +838,32 @@ fn real_helm_passes_every_live_scenario() -> Test {
 fn guarded_apply_and_halt_refuse_before_cluster_writes() -> Test {
     let mut apply = Fixture::new(None)?;
     apply.chart("demo", &[("config", CONFIG)])?;
-    let refused = apply.apply(&["demo"])?;
+    let root = apply.root.path().to_owned();
+    let api = apply.api.clone();
+    let (refused, requests_after_boundary, helm_calls_before, helm_calls_after) =
+        apply.session(|session, host, cluster| {
+            let plan = planned_for(cluster, &root, &["demo"], |_| {})?;
+            let plan = Helm::new(host).prepare_apply(&api, plan)?;
+            api.take_requests();
+            let helm_calls_before = host
+                .calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            let refused = plan.apply(session, true)?;
+            let requests_after_boundary = api.take_requests();
+            let helm_calls_after = host
+                .calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            Ok((
+                refused,
+                requests_after_boundary,
+                helm_calls_before,
+                helm_calls_after,
+            ))
+        })?;
     assert_eq!(outcomes(&refused), [Outcome::Failed]);
     assert_eq!(refused[0].diagnostic, Some("deploy_unavailable"));
     assert!(!refused[0].helm_started);
@@ -847,8 +872,8 @@ fn guarded_apply_and_halt_refuse_before_cluster_writes() -> Test {
             .to_string()
             .contains("private temporary configuration")
     );
-    assert!(apply.api.take_requests().is_empty());
-    assert!(apply.calls("Helm").is_empty());
+    assert!(requests_after_boundary.is_empty());
+    assert_eq!(helm_calls_before, helm_calls_after);
 
     let mut halt = Fixture::new(None)?;
     halt.api.state().insert(
