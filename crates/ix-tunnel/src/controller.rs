@@ -375,7 +375,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         self.verify_binding(&key, legacy.as_ref(), &state)?;
         let from = state
             .record(&key)
-            .map_or(ExposureLifecycleState::Drifted, |record| {
+            .map_or(ExposureLifecycleState::Unexposed, |record| {
                 events
                     .exposure_state()
                     .unwrap_or_else(|| match record.exposure {
