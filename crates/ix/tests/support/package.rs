@@ -25,6 +25,10 @@ pub(crate) struct Published {
 }
 
 /// The catalog source that lists every package published in `directory`.
+#[allow(
+    dead_code,
+    reason = "the official source needs no registration in its test"
+)]
 pub(crate) fn source(directory: &Path) -> Result<CatalogSource, serde_json::Error> {
     serde_json::from_value(json!({
         "id": "fixture", "publisher": "agent-ix",
@@ -58,6 +62,8 @@ pub(crate) fn publish(
 }
 
 /// Package `files` with their modes next to the manifest and release them.
+///
+/// A dependency is `publisher/name`, or `publisher/name@requirement`.
 pub(crate) fn publish_files(
     directory: &Path,
     manifest: &str,
@@ -85,10 +91,15 @@ pub(crate) fn publish_files(
     fs::write(&file, bytes)?;
 
     let platform = format!("{OS}/{ARCH}");
+    let dependencies: Vec<_> = dependencies
+        .iter()
+        .map(|value| value.split_once('@').unwrap_or((value, "*")))
+        .collect();
     let requirements: Vec<_> = dependencies
         .iter()
-        .map(|id| json!({"module": id, "version": "*"}))
+        .map(|(id, version)| json!({"module": id, "version": version}))
         .collect();
+    let dependencies: Vec<_> = dependencies.iter().map(|(id, _)| id).collect();
     let index = directory.join("ix-index.json");
     let mut catalog: Value = if index.exists() {
         serde_json::from_slice(&fs::read(&index)?)?

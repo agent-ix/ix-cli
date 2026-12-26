@@ -546,6 +546,7 @@ fn assembled_command(root: &Path, action: &str, id: &CatalogSourceId) -> io::Res
         .env_clear()
         .env(DRIVER, action)
         .env("IX_CONFIG_ROOT", root)
+        .env("IX_OFFICIAL_CATALOG", "off")
         .env("IX_SECRETS_BACKEND", "age-file")
         .env("IX_AGE_STORE", "isolated")
         .env("IX_CATALOG_TEST_SOURCE", id.as_str())
@@ -683,7 +684,7 @@ fn assembled_authenticated_refusal_redacts_and_preserves_the_source_snapshot() -
         if mode == "refresh" {
             assert!(stderr.contains("catalog_fetch_failed"), "{stderr}");
         } else {
-            assert!(stderr.contains("could not read HTTPS catalog"), "{stderr}");
+            assert!(stderr.contains("non-success status"), "{stderr}");
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let raw_event = std::fs::read_to_string(&record)?;

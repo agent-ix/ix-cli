@@ -25,7 +25,7 @@ The controller shall report `absent` only when kind answered without the target.
 
 The controller shall report `ready` only when every member runs, the API is ready, every node is ready and no pod is unhealthy. Otherwise an observed cluster is `degraded` with a reason for each part that is not ready.
 
-A pod is unhealthy when its phase is neither `Running` nor `Succeeded`, or when it is `Running` and its `Ready` condition is not true. A pod that is being deleted has the reason `terminating`. A missing condition has the reason `unreported`.
+A pod is unhealthy when its phase is neither `Running` nor `Succeeded`, or when it is `Running` and its `Ready` condition is not true. A pod that is being deleted has the reason `terminating`. A missing condition has the reason `unreported`. A member without a node of its name counts as a node that is not ready.
 
 If a cluster observation fails, is denied or is malformed, then the controller shall report `unknown` with its reason and stable code and keep the parts that it proved. If a later read of an app part fails, then the controller shall mark only this part `unreadable`.
 

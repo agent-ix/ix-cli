@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Updates of installed modules through the built host (FR-188).
+#![cfg(unix)]
+#![allow(clippy::panic, clippy::unwrap_used)]
+
+#[path = "support/approval.rs"]
+mod approval;
+#[path = "support/package.rs"]
+mod package;
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use ix_cli_kit::Outcome;
+use ix_marketplace::CatalogSources;
+use ix_marketplace::lifecycle::ReceiptId;
+use ix_module::manifest::MANIFEST_FILE;
+use ix_trace_rs::trace;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use approval::{answer, watch};
+
+type Test = Result<(), Box<dyn Error>>;
+
+const IX: &str = env!("CARGO_BIN_EXE_ix");
+
+/// A state root and a local catalog.
+struct Site(TempDir);
+
+impl Site {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        let host = Path::new(IX).parent().ok_or("the host has no directory")?;
+        let site = Self(tempfile::tempdir_in(host)?);
+        for directory in ["state", "project"] {
+            fs::create_dir(site.0.path().join(directory))?;
+        }
+        CatalogSources::new(site.0.path().join("state/marketplace"))
+            .add(package::source(site.0.path())?)?;
+        Ok(site)
+    }
+
+    /// List one version of `agent-ix/<name>` that admits the hosts in `host`.
+    fn publish(&self, name: &str, version: &str, host: &str, needs: &[&str]) -> Test {
+        let manifest = manifest(name, version, host);
+        let program: (&str, &[u8], u32) = ("bin/run", b"#!/bin/sh\n", 0o500);
+        package::publish_files(self.0.path(), &manifest, &[program], needs)?;
+        Ok(())
+    }
+
+    /// Take one version of `agent-ix/<name>` out of the catalog.
+    fn withdraw(&self, name: &str, version: &str) -> Test {
+        let path = self.0.path().join("ix-index.json");
+        let mut index: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let entries = index
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .ok_or("no entries")?;
+        let count = entries.len();
+        entries.retain(|entry| {
+            entry.get("name") != Some(&json!(name)) || entry.get("version") != Some(&json!(version))
+        });
+        assert_eq!(entries.len() + 1, count);
+        fs::write(path, serde_json::to_vec(&index)?)?;
+        Ok(())
+    }
+
+    /// List a bundle of `alpha` and `beta`, all at one version.
+    fn publish_set(&self, version: &str) -> Test {
+        for name in ["alpha", "beta"] {
+            self.publish(name, version, "*", &[])?;
+        }
+        let member = |name| {
+            format!("{{ module = \"agent-ix/{name}\", kind = \"command\", name = \"{name}\" }}")
+        };
+        let manifest = format!(
+            "manifest_version = 1\nid = \"agent-ix/starter\"\nversion = \"{version}\"\n\
+             [compatibility]\nhost = \"*\"\n\
+             [[bundles]]\nname = \"starter\"\nmembers = [{}, {}]\n",
+            member("alpha"),
+            member("beta"),
+        );
+        let exact = |name| format!("agent-ix/{name}@={version}");
+        package::publish_files(
+            self.0.path(),
+            &manifest,
+            &[],
+            &[&exact("alpha"), &exact("beta")],
+        )?;
+        Ok(())
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(IX);
+        command
+            .current_dir(self.0.path().join("project"))
+            .env_remove("IX_CONFIG_ROOT")
+            .env_remove("IX_APPROVED_RELEASE")
+            .env_remove("IX_UPDATE_CHECK")
+            .env_remove("CI")
+            .env("IX_OFFICIAL_CATALOG", "off")
+            .arg("--config-root")
+            .arg(self.0.path().join("state"))
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+        Ok(self.command(args).stdin(Stdio::null()).output()?)
+    }
+
+    fn approve(&self, args: &[&str]) -> Output {
+        let output = answer(self.command(args), "y");
+        assert!(output.status.success(), "{output:?}");
+        output
+    }
+
+    /// The active modules in a scope, which `scope` selects with `--project`.
+    fn rows(&self, scope: &[&str]) -> Result<Vec<Value>, Box<dyn Error>> {
+        let output = self.run(&[&["modules", "--json"], scope].concat())?;
+        assert!(output.status.success(), "{output:?}");
+        let mut rows: Vec<Value> = serde_json::from_slice(&output.stdout)?;
+        rows.retain(|row| row.get("activation").is_some_and(|id| !id.is_null()));
+        Ok(rows)
+    }
+
+    /// The version of each active module.
+    fn active(&self) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+        self.active_in(&[])
+    }
+
+    fn active_in(&self, scope: &[&str]) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+        let rows = self.rows(scope)?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let text = |pointer| row.pointer(pointer).and_then(Value::as_str);
+                let name = text("/artifact/module")?.strip_prefix("agent-ix/")?;
+                Some((name.to_owned(), text("/artifact/version")?.to_owned()))
+            })
+            .collect())
+    }
+
+    /// The receipt of an active module, as an operator types it.
+    fn receipt(&self, name: &str) -> Result<String, Box<dyn Error>> {
+        let id = json!(format!("agent-ix/{name}"));
+        let rows = self.rows(&[])?;
+        let row = rows
+            .iter()
+            .find(|row| row.pointer("/artifact/module") == Some(&id))
+            .ok_or("the module is not active")?;
+        let receipt = row.get("receipt").ok_or("no receipt")?.clone();
+        Ok(serde_json::from_value::<ReceiptId>(receipt)?.to_string())
+    }
+}
+
+/// A manifest of `agent-ix/<name>` with one command of the same name.
+fn manifest(name: &str, version: &str, host: &str) -> String {
+    format!(
+        r#"
+        manifest_version = 1
+        id = "agent-ix/{name}"
+        version = "{version}"
+        [compatibility]
+        host = "{host}"
+        [[commands]]
+        root = "{name}"
+        routes = [
+          {{ path = [], help = "Run", executable = {{ entrypoint = "bin/run", mode = "passthrough" }} }},
+        ]
+        "#
+    )
+}
+
+/// Terminal text with wrapped lines joined.
+fn words(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn versions(rows: &[(&str, &str)]) -> BTreeMap<String, String> {
+    rows.iter()
+        .map(|(name, version)| ((*name).to_owned(), (*version).to_owned()))
+        .collect()
+}
+
+#[trace("FR-188-AC-5")]
+#[test]
+fn a_module_that_needs_a_newer_host_does_not_hold_back_the_others() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    site.publish("beta", "1.0.0", "*", &[])?;
+    site.approve(&["install", "agent-ix/alpha"]);
+    site.approve(&["install", "agent-ix/beta"]);
+    site.publish("alpha", "1.1.0", "*", &[])?;
+    site.publish("beta", "1.1.0", ">=99.0.0", &[])?;
+
+    // The named module is refused, although its installation was approved.
+    let named = answer(site.command(&["update", "agent-ix/beta"]), "y");
+    assert!(!named.status.success(), "{named:?}");
+    assert!(String::from_utf8_lossy(&named.stderr).contains("ix update"));
+    let before = versions(&[("alpha", "1.0.0"), ("beta", "1.0.0")]);
+    assert_eq!(site.active()?, before);
+
+    // One answer is enough, because the second plan has no new artifact.
+    let updated = site.approve(&["update", "--modules"]);
+    let report = String::from_utf8_lossy(&updated.stderr);
+    for part in ["agent-ix/beta 1.1.0 needs a newer ix", "ix update"] {
+        assert!(report.contains(part), "{report}");
+    }
+    assert_eq!(
+        site.active()?,
+        versions(&[("alpha", "1.1.0"), ("beta", "1.0.0")])
+    );
+
+    // Only the held module is left, so nothing changes.
+    let held = site.approve(&["update", "--modules"]);
+    assert!(String::from_utf8_lossy(&held.stdout).contains("No module was updated."));
+    assert_eq!(
+        site.active()?,
+        versions(&[("alpha", "1.1.0"), ("beta", "1.0.0")])
+    );
+    Ok(())
+}
+
+#[trace("FR-188-AC-5")]
+#[test]
+fn a_new_dependency_that_needs_a_newer_host_holds_the_module_that_needs_it() -> Test {
+    let site = Site::new()?;
+    for name in ["alpha", "beta"] {
+        site.publish(name, "1.0.0", "*", &[])?;
+        site.approve(&["install", &format!("agent-ix/{name}")]);
+    }
+    site.publish("alpha", "1.1.0", "*", &[])?;
+    site.publish("beta", "1.1.0", "*", &["agent-ix/extra"])?;
+    site.publish("extra", "1.0.0", ">=99.0.0", &[])?;
+    let updated = site.approve(&["update", "--modules"]);
+    let report = String::from_utf8_lossy(&updated.stderr);
+    assert!(
+        report.contains("agent-ix/beta 1.1.0 needs a newer ix"),
+        "{report}"
+    );
+    assert_eq!(
+        site.active()?,
+        versions(&[("alpha", "1.1.0"), ("beta", "1.0.0")])
+    );
+    Ok(())
+}
+
+#[trace("FR-188-AC-1", "FR-188-AC-3", "FR-188-AC-4")]
+#[test]
+fn outdated_modules_are_listed_and_change_only_with_approval() -> Test {
+    let site = Site::new()?;
+    for name in ["alpha", "beta"] {
+        site.publish(name, "1.0.0", "*", &[])?;
+        site.approve(&["install", &format!("agent-ix/{name}")]);
+        site.publish(name, "1.1.0", "*", &[])?;
+    }
+    let pinned = site.run(&["modules", "pin", "agent-ix/beta"])?;
+    assert!(pinned.status.success(), "{pinned:?}");
+    let listed = site.run(&["modules", "--outdated", "--json"])?;
+    assert!(listed.status.success(), "{listed:?}");
+    let rows: Vec<Value> = serde_json::from_slice(&listed.stdout)?;
+    let standings: Vec<_> = rows.iter().filter_map(|row| row.get("standing")).collect();
+    assert_eq!(standings, [&json!("behind"), &json!("pinned")]);
+
+    let before = versions(&[("alpha", "1.0.0"), ("beta", "1.0.0")]);
+    let declined = answer(site.command(&["update", "--modules"]), "n");
+    assert!(!declined.status.success(), "{declined:?}");
+    assert_eq!(site.active()?, before);
+    site.approve(&["update", "--modules"]);
+    assert_eq!(
+        site.active()?,
+        versions(&[("alpha", "1.1.0"), ("beta", "1.0.0")])
+    );
+    Ok(())
+}
+
+#[trace("FR-188-AC-4")]
+#[test]
+fn modules_that_need_a_pinned_withdrawn_version_stay_and_the_others_update() -> Test {
+    let site = Site::new()?;
+    for version in ["1.0.0", "1.1.0"] {
+        site.publish("base", version, "*", &[])?;
+        site.publish("lib", version, "*", &[])?;
+        site.publish("solo", version, "*", &[])?;
+        site.publish("user", version, "*", &["agent-ix/lib", "agent-ix/base"])?;
+        if version == "1.0.0" {
+            site.approve(&["install", "agent-ix/user"]);
+            site.approve(&["install", "agent-ix/solo"]);
+        }
+    }
+    let pinned = site.run(&["modules", "pin", "agent-ix/lib"])?;
+    assert!(pinned.status.success(), "{pinned:?}");
+    site.withdraw("lib", "1.0.0")?;
+    let kept = ["base", "lib", "user"];
+    let receipts = || {
+        kept.iter()
+            .map(|name| site.receipt(name))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let before = receipts()?;
+
+    let listed = site.run(&["modules", "--outdated"])?;
+    assert_eq!(
+        String::from_utf8(listed.stdout)?,
+        "agent-ix/lib 1.0.0 pinned
+agent-ix/solo 1.0.0 -> 1.1.0
+"
+    );
+    let with_solo = |version| {
+        versions(&[
+            ("base", "1.0.0"),
+            ("lib", "1.0.0"),
+            ("solo", version),
+            ("user", "1.0.0"),
+        ])
+    };
+    site.approve(&["update", "agent-ix/solo"]);
+    assert_eq!(site.active()?, with_solo("1.1.0"));
+    site.publish("solo", "1.2.0", "*", &[])?;
+    site.approve(&["update", "--modules"]);
+    assert_eq!(site.active()?, with_solo("1.2.0"));
+    assert_eq!(receipts()?, before);
+    Ok(())
+}
+
+#[trace("FR-188-AC-2", "FR-187-AC-3")]
+#[test]
+fn one_approval_moves_the_set_and_the_printed_rollback_restores_it() -> Test {
+    for scope in [&[][..], &["--project"]] {
+        let site = Site::new()?;
+        site.publish_set("1.0.0")?;
+        site.approve(&[&["install", "agent-ix/starter"], scope].concat());
+        let first = versions(&[("alpha", "1.0.0"), ("beta", "1.0.0"), ("starter", "1.0.0")]);
+        assert_eq!(site.active_in(scope)?, first);
+
+        site.publish_set("2.0.0")?;
+        let updated = site.approve(&[&["update", "--modules"], scope].concat());
+        assert_eq!(
+            site.active_in(scope)?,
+            versions(&[("alpha", "2.0.0"), ("beta", "2.0.0"), ("starter", "2.0.0")])
+        );
+        let rows = site.rows(scope)?;
+        let mut generations: Vec<_> = rows
+            .iter()
+            .filter_map(|row| row.pointer("/activation/generation"))
+            .collect();
+        assert_eq!(generations.len(), 3, "{rows:?}");
+        generations.dedup();
+        assert_eq!(generations.len(), 1, "{rows:?}");
+
+        // The other scope has no module, so the printed command must select this one.
+        let report = String::from_utf8(updated.stdout)?;
+        let printed = report
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("ix "))
+            .ok_or("no rollback command")?;
+        let command: Vec<_> = printed.split_whitespace().collect();
+        assert_eq!(command.first(), Some(&"rollback"));
+        site.approve(&command);
+        assert_eq!(site.active_in(scope)?, first);
+    }
+    Ok(())
+}
+
+#[trace("FR-187-AC-3")]
+#[test]
+fn one_uninstall_removes_a_member_with_its_bundle() -> Test {
+    let site = Site::new()?;
+    site.publish_set("1.0.0")?;
+    site.approve(&["install", "agent-ix/starter"]);
+    let member = site.receipt("alpha")?;
+    let removed = site.approve(&["uninstall", &member]);
+    let plan = words(&removed.stderr);
+    for name in ["agent-ix/alpha", "agent-ix/starter"] {
+        assert!(plan.contains(name), "{plan}");
+    }
+    assert!(!plan.contains("agent-ix/beta"), "{plan}");
+    assert_eq!(site.active()?, versions(&[("beta", "1.0.0")]));
+
+    site.publish_set("2.0.0")?;
+    site.approve(&["update", "--modules"]);
+    assert_eq!(site.active()?, versions(&[("beta", "2.0.0")]));
+    Ok(())
+}
+
+#[trace("FR-187-AC-3")]
+#[test]
+fn a_module_with_its_own_commands_still_keeps_what_it_needs() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    site.publish("gamma", "1.0.0", "*", &["agent-ix/alpha"])?;
+    site.approve(&["install", "agent-ix/gamma"]);
+    let before = site.active()?;
+    let refused = answer(site.command(&["uninstall", &site.receipt("alpha")?]), "y");
+    assert_eq!(
+        refused.status.code(),
+        Some(i32::from(Outcome::Refused.code())),
+        "{refused:?}"
+    );
+    assert_eq!(site.active()?, before);
+    assert_eq!(before.len(), 2);
+    Ok(())
+}
+
+#[trace("FR-187-AC-2")]
+#[test]
+fn an_approval_in_advance_covers_one_catalog_release_and_no_directory() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    let directory = site.0.path().join("linked");
+    fs::create_dir_all(directory.join("bin"))?;
+    fs::write(
+        directory.join(MANIFEST_FILE),
+        manifest("alpha", "1.0.0", "*"),
+    )?;
+    fs::write(directory.join("bin/run"), "#!/bin/sh\n")?;
+    let directory = directory.to_str().ok_or("path")?;
+    let unattended = |args: &[&str], release: &str| {
+        site.command(args)
+            .env("IX_APPROVED_RELEASE", release)
+            .stdin(Stdio::null())
+            .output()
+    };
+    let install = ["install", "agent-ix/alpha"];
+    for (args, release) in [
+        (&install[..], "agent-ix/alpha@1.0.1"),
+        (&install, "agent-ix/beta@1.0.0"),
+        (&install, "agent-ix/alpha"),
+        (&["link", directory], "agent-ix/alpha@1.0.0"),
+    ] {
+        let refused = unattended(args, release)?;
+        assert!(!refused.status.success(), "{args:?} {release}: {refused:?}");
+        assert_eq!(site.active()?, BTreeMap::new(), "{args:?} {release}");
+    }
+    let installed = unattended(&install, "agent-ix/alpha@1.0.0")?;
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(site.active()?, versions(&[("alpha", "1.0.0")]));
+
+    // The directory is refused for its missing approval, not for its content.
+    let linked = Site::new()?;
+    linked.approve(&["link", directory]);
+    assert_eq!(linked.active()?, versions(&[("alpha", "1.0.0")]));
+    Ok(())
+}
+
+#[trace("FR-187-AC-4")]
+#[test]
+fn a_standalone_program_is_reported_and_left_unchanged() -> Test {
+    let site = Site::new()?;
+    let tools: PathBuf = site.0.path().join("tools");
+    fs::create_dir(&tools)?;
+    let program = tools.join("quoin");
+    fs::write(&program, "standalone\n")?;
+    let found = format!(
+        "quoin is already installed at {} and is left unchanged.",
+        program.display()
+    );
+    for (name, reported) in [("quoin", true), ("quire", false)] {
+        site.publish(name, "1.0.0", "*", &[])?;
+        let mut command = site.command(&["install", &format!("agent-ix/{name}")]);
+        command.env("PATH", &tools);
+        let output = answer(command, "y");
+        assert!(output.status.success(), "{output:?}");
+        let plan = words(&output.stderr);
+        assert_eq!(plan.contains(&found), reported, "{plan}");
+        assert_eq!(plan.contains("is already installed at"), reported, "{plan}");
+    }
+    assert_eq!(fs::read(&program)?, b"standalone\n");
+    assert_eq!(fs::read_dir(&tools)?.count(), 1);
+    Ok(())
+}
+
+#[trace("FR-188-AC-6")]
+#[test]
+fn the_notice_uses_the_cached_catalog_and_only_an_interactive_terminal() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    site.approve(&["install", "agent-ix/alpha"]);
+    site.publish("alpha", "1.1.0", "*", &[])?;
+    let refreshed = site.run(&["marketplace", "refresh"])?;
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    // A read of the source would now fail, and the notice would not appear.
+    fs::remove_file(site.0.path().join("ix-index.json"))?;
+
+    let list = ["marketplace", "list"];
+    let text = "Installed modules with a newer version: 1.";
+    let shown = watch(site.command(&list));
+    assert!(shown.status.success(), "{shown:?}");
+    let notice = words(&shown.stderr);
+    assert!(notice.contains(text), "{notice}");
+    assert!(notice.contains("ix update --modules"), "{notice}");
+
+    for (name, value) in [("CI", "1"), ("IX_UPDATE_CHECK", "false")] {
+        let mut command = site.command(&list);
+        command.env(name, value);
+        let quiet = watch(command);
+        assert!(quiet.status.success(), "{quiet:?}");
+        assert!(!words(&quiet.stderr).contains(text), "{name}: {quiet:?}");
+    }
+    let piped = site.run(&list)?;
+    assert!(piped.status.success(), "{piped:?}");
+    assert!(!words(&piped.stderr).contains(text), "{piped:?}");
+    Ok(())
+}

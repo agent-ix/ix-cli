@@ -24,7 +24,7 @@ use serde::Serialize;
 use crate::config::invocation_roots;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::secrets::catalog::{CatalogCredentials, registry};
+use crate::secrets::catalog::{CatalogCredentials, configured_sources, registry};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Route {
@@ -158,7 +158,14 @@ impl<'a> Invocation<'a> {
     ) -> Result<ExitCode, HostError> {
         match self.action {
             Action::Index { input, directory } => {
-                let index = CatalogIndex::read_file(input)?;
+                let index = if self.args.get_flag("from-source-list") {
+                    CatalogIndex::read_source_list(
+                        CatalogSource::official()?.publisher().clone(),
+                        input,
+                    )?
+                } else {
+                    CatalogIndex::read_file(input)?
+                };
                 write_index(directory, &index)?;
                 line(output.stdout, &format!("Generated {INDEX_FILENAME}"))
             }
@@ -183,7 +190,7 @@ impl RegistryAction<'_> {
                 line(output.stdout, &message)
             }
             Self::List { json } => {
-                let sources = registry.list()?;
+                let sources = configured_sources(roots.user())?;
                 if json {
                     return machine(output.stdout, &sources);
                 }
@@ -208,7 +215,7 @@ impl RegistryAction<'_> {
                 let cache = CatalogCache::new(roots.cache().join("marketplace"));
                 let credentials = CatalogCredentials::new(&roots);
                 let marketplace = Marketplace::try_new(
-                    registry.list()?,
+                    configured_sources(roots.user())?,
                     cache,
                     fetcher().with_credentials(&credentials),
                 )?;
@@ -221,6 +228,7 @@ impl RegistryAction<'_> {
                     mode,
                     now,
                 })?;
+                note_skipped(output, &result.skipped)?;
                 let has_results = !result.rows.is_empty();
                 if has_results || result.failures.is_empty() {
                     if json {
@@ -244,6 +252,30 @@ impl RegistryAction<'_> {
             }
         }
     }
+}
+
+/// Tell the operator which sources have no published index. This is not a failure.
+#[implements("FR-186-AC-3")]
+pub(crate) fn note_skipped(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    skipped: &[CatalogSourceId],
+) -> Result<(), HostError> {
+    for source in skipped {
+        output
+            .terminal
+            .diagnostic(
+                Record::warning(
+                    "catalog_source_skipped",
+                    "The catalog has no published index here yet. It was skipped.",
+                )
+                .with_fields(DiagnosticFields {
+                    subject: Some(source.as_str()),
+                    ..DiagnosticFields::default()
+                }),
+            )
+            .map_err(HostError::OutputWrite)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn outcome(code: CatalogErrorCode) -> Outcome {

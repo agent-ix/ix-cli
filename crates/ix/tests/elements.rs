@@ -55,6 +55,7 @@ impl Host {
     fn command(&self, root: &Path, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
         command
+            .env("IX_OFFICIAL_CATALOG", "off")
             .arg("--config-root")
             .arg(root)
             .args(arguments)

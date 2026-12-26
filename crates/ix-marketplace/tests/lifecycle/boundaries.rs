@@ -157,7 +157,7 @@ fn offline_discovery_uses_cached_metadata_and_cannot_replace_a_missing_dependenc
     )
     .unwrap();
     let origins = |mode, now| {
-        let SearchReport { rows, failures } = marketplace
+        let SearchReport { rows, failures, .. } = marketplace
             .search(SearchRequest {
                 query: None,
                 source: None,

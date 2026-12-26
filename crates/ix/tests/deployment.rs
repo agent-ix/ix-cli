@@ -151,6 +151,7 @@ impl Host {
             )
             .env("HOME", self.path("home"))
             .env("IX_CONFIG_ROOT", self.path("config"))
+            .env("IX_OFFICIAL_CATALOG", "off")
             .env("IX_DEV_DIR", self.path("dev"))
             .env("IX_KIND_CLUSTER_NAME", "example")
             .env("DOCKER_HOST", "unix:///synthetic/docker.sock");

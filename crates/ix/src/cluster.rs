@@ -6,21 +6,24 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::ArgMatches;
+use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticsFormat, Record};
 use ix_cluster::{
-    Cluster, DownReport, Environment, Error, ErrorCode, Executor, Health, Power, PowerFailure,
-    PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
+    Cluster, ClusterReason, ClusterState, ClusterStatus, DownReport, Environment, Error, ErrorCode,
+    Executor, Holder, LocalReport, NodeStatus, Observed, Power, PowerFailure, PowerReport,
+    PromptReply, Question, RefreshMode, SystemExecutor, Target, UnhealthyPod,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
 use ix_trace_rs::implements;
 use ix_ui::{
     Alignment, Column, Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind, Table,
 };
+use jiff::Timestamp;
 
 #[cfg(test)]
 #[path = "cluster_tests.rs"]
@@ -77,6 +80,11 @@ impl Ambient {
         })
     }
 
+    /// Directory of the locks of cluster changes.
+    pub(crate) fn locks(&self) -> &Path {
+        &self.lock_root
+    }
+
     pub(crate) fn environment(&self) -> Environment<'_> {
         Environment {
             docker_context: self.docker_context.as_deref(),
@@ -103,8 +111,38 @@ pub(crate) fn run(
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
     let ambient = Ambient::capture()?;
     let executor = SystemExecutor::process()?;
-    let bound = Cluster::connect(&executor, target, ambient.environment())?;
-    perform(route, args, output, &bound, &executor)
+    let name = target.name().to_owned();
+    match Cluster::connect(&executor, target, ambient.environment()) {
+        Ok(bound) => perform(route, args, output, &bound, &executor),
+        Err(error) if matches!(route, Route::Status) && error.code() != ErrorCode::Interrupted => {
+            write_status(args, output, &LocalReport::unverified(name, error.code()))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Write one report in the selected form.
+#[implements("FR-190-AC-1", "FR-209-AC-5")]
+fn write_status(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    report: &LocalReport,
+) -> Result<ExitCode, HostError> {
+    if !args.get_flag("json") {
+        return render_status(output, &report.cluster);
+    }
+    let written = crate::lifecycle::write_json(report, output.stdout)?;
+    Ok(status_exit(report.complete(), written))
+}
+
+/// Every status is written. Only a failed read makes the exit partial.
+#[implements("FR-209-AC-2", "FR-209-AC-3")]
+fn status_exit(complete: bool, written: ExitCode) -> ExitCode {
+    if complete {
+        written
+    } else {
+        Outcome::Partial.into()
+    }
 }
 
 /// Run one lifecycle route against an already bound cluster.
@@ -117,7 +155,9 @@ fn perform<E: Executor>(
     executor: &E,
 ) -> Result<ExitCode, HostError> {
     match route {
-        Route::Status => render_health(output, &bound.health()?),
+        Route::Status if args.get_flag("json") => write_status(args, output, &bound.inventory()?),
+        // The text shows no app, so it needs no read of them.
+        Route::Status => render_status(output, &bound.status()?),
         Route::Start => {
             let local = snapshot(args)?;
             let auto_start = local
@@ -318,69 +358,169 @@ fn render_power_failure(
     Err(error.into())
 }
 
-fn render_health(
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-    health: &Health,
-) -> Result<ExitCode, HostError> {
-    let nodes: Vec<_> = health
-        .nodes
-        .iter()
-        .map(|node| {
-            [
-                node.name.as_str(),
-                if node.control_plane {
-                    "control-plane"
-                } else {
-                    "worker"
-                },
-                if node.ready { "Ready" } else { "NotReady" },
-                node.age.as_str(),
-            ]
-        })
-        .collect();
-    let restarts: Vec<_> = health
-        .unhealthy_pods
-        .iter()
-        .map(|pod| pod.restarts.to_string())
-        .collect();
-    let pods: Vec<_> = health
-        .unhealthy_pods
-        .iter()
-        .zip(&restarts)
-        .map(|(pod, count)| {
-            [
-                pod.namespace.as_str(),
-                pod.name.as_str(),
-                pod.phase.as_str(),
-                count.as_str(),
-            ]
-        })
-        .collect();
-    let node_rows: Vec<_> = nodes.iter().map(<[_; 4]>::as_slice).collect();
-    let pod_rows: Vec<_> = pods.iter().map(<[_; 4]>::as_slice).collect();
-    let node_columns = columns(["NAME", "ROLE", "STATUS", "AGE"]);
-    let pod_columns = columns(["NAMESPACE", "NAME", "PHASE", "RESTARTS"]);
-    let mut tables = vec![Table {
-        columns: &node_columns,
-        rows: &node_rows,
-    }];
-    let summary = format!("{} unhealthy pod(s).", pods.len());
-    let tail = if pods.is_empty() {
-        Completion::Success("All pods healthy.")
+/// Hours or days since `created_at`.
+fn age(created_at: Timestamp, now: Timestamp) -> String {
+    let elapsed = now.duration_since(created_at).as_secs().max(0);
+    if elapsed >= 86_400 {
+        format!("{}d", elapsed / 86_400)
     } else {
+        format!("{}h", elapsed / 3_600)
+    }
+}
+
+fn node_cells(node: &NodeStatus, now: Timestamp) -> [String; 4] {
+    [
+        node.name.clone(),
+        if node.control_plane {
+            "control-plane"
+        } else {
+            "worker"
+        }
+        .to_owned(),
+        if node.ready { "Ready" } else { "NotReady" }.to_owned(),
+        age(node.created_at, now),
+    ]
+}
+
+fn pod_cells(pod: &UnhealthyPod) -> [String; 5] {
+    [
+        pod.namespace.clone(),
+        pod.name.clone(),
+        pod.phase.as_str().to_owned(),
+        pod.reason.as_str().to_owned(),
+        pod.restarts.to_string(),
+    ]
+}
+
+/// The rows of one part that was read. A part without rows has no table.
+fn cells<T, const N: usize>(
+    part: &Observed<Vec<T>>,
+    cells: impl Fn(&T) -> [String; N],
+) -> Vec<[String; N]> {
+    match part {
+        Observed::Read { value } => value.iter().map(cells).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// What the operator learns from a complete status that is not ready.
+fn degraded_summary(status: &ClusterStatus) -> String {
+    let mut sentences = Vec::new();
+    for reason in &status.reasons {
+        sentences.push(match reason {
+            ClusterReason::ApiNotReady {} => "The Kubernetes API is not ready.".to_owned(),
+            ClusterReason::MemberStopped { node } => format!("Node {node} is stopped."),
+            ClusterReason::NodeNotReady { node } => format!("Node {node} is not ready."),
+            ClusterReason::PodsUnhealthy {} => {
+                let count = cells(&status.unhealthy_pods, pod_cells).len();
+                format!("{count} unhealthy pod(s).")
+            }
+            ClusterReason::MembershipUnreadable { .. } | ClusterReason::ApiUnreadable { .. } => {
+                continue;
+            }
+        });
+    }
+    sentences.join(" ")
+}
+
+#[implements("FR-071-AC-1", "FR-071-AC-2", "FR-209-AC-1", "FR-209-AC-3")]
+fn render_status(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    status: &ClusterStatus,
+) -> Result<ExitCode, HostError> {
+    let now = Timestamp::now();
+    let nodes = cells(&status.nodes, |node| node_cells(node, now));
+    let pods = cells(&status.unhealthy_pods, pod_cells);
+    let node_rows: Vec<Vec<&str>> = nodes
+        .iter()
+        .map(|row| row.iter().map(String::as_str).collect())
+        .collect();
+    let pod_rows: Vec<Vec<&str>> = pods
+        .iter()
+        .map(|row| row.iter().map(String::as_str).collect())
+        .collect();
+    let node_rows: Vec<_> = node_rows.iter().map(Vec::as_slice).collect();
+    let pod_rows: Vec<_> = pod_rows.iter().map(Vec::as_slice).collect();
+    let node_columns = columns(["NAME", "ROLE", "STATUS", "AGE"]);
+    let pod_columns = columns(["NAMESPACE", "NAME", "PHASE", "REASON", "RESTARTS"]);
+    let mut tables = Vec::new();
+    if matches!(status.nodes, Observed::Read { .. }) {
+        tables.push(Table {
+            columns: &node_columns,
+            rows: &node_rows,
+        });
+    }
+    if !pod_rows.is_empty() {
         tables.push(Table {
             columns: &pod_columns,
             rows: &pod_rows,
         });
-        Completion::Diagnostic(Record::warning("cluster_unhealthy_pods", &summary))
+    }
+    let name = &status.name;
+    let summary = match status.state {
+        ClusterState::Ready => "All pods healthy.".to_owned(),
+        ClusterState::Degraded => degraded_summary(status),
+        ClusterState::Absent => {
+            format!("Cluster '{name}' does not exist. Run `ix local init` to create it.")
+        }
+        ClusterState::Halted => {
+            format!("Cluster '{name}' is stopped. Run `ix local cluster start` to start it.")
+        }
+        ClusterState::Unknown => format!("The state of cluster '{name}' is not known."),
+    };
+    let tail = match status.state {
+        ClusterState::Ready => Completion::Success(&summary),
+        ClusterState::Degraded => {
+            Completion::Diagnostic(Record::warning("cluster_degraded", &summary))
+        }
+        ClusterState::Absent => Completion::Diagnostic(Record::warning("cluster_absent", &summary)),
+        ClusterState::Halted => Completion::Diagnostic(Record::warning("cluster_halted", &summary)),
+        ClusterState::Unknown => Completion::Diagnostic(Record::error("cluster_unknown", &summary)),
     };
     let text = output
         .renderer
         .table_report(Route::Status.title(), &tables, Some(tail));
-    write_output(output.stdout, text.as_bytes())
+    let written = write_output(output.stdout, text.as_bytes())?;
+    render_status_diagnostics(output, status)?;
+    Ok(status_exit(status.complete(), written))
 }
 
-fn columns(names: [&str; 4]) -> [Column<'_>; 4] {
+/// Report each failed read with its code, and another process that changes the cluster.
+#[implements("FR-209-AC-3", "FR-209-AC-4")]
+fn render_status_diagnostics(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    status: &ClusterStatus,
+) -> Result<(), HostError> {
+    for reason in &status.reasons {
+        let (code, subject) = match reason {
+            ClusterReason::MembershipUnreadable { code } => (code, "members"),
+            ClusterReason::ApiUnreadable { code } => (code, "Kubernetes API"),
+            _ => continue,
+        };
+        let code = code.as_str();
+        let message = format!("Could not read the {subject} of the cluster ({code}).");
+        output
+            .terminal
+            .diagnostic(Record::error(code, &message))
+            .map_err(HostError::OutputWrite)?;
+    }
+    let holder = match status.holder {
+        Holder::Held => {
+            Record::warning("cluster_held", "Another process is changing this cluster.")
+        }
+        Holder::Unknown if status.state != ClusterState::Unknown => Record::error(
+            "cluster_holder_unknown",
+            "Could not check whether another process is changing this cluster.",
+        ),
+        Holder::Idle | Holder::Unknown => return Ok(()),
+    };
+    output
+        .terminal
+        .diagnostic(holder)
+        .map_err(HostError::OutputWrite)
+}
+
+fn columns<const N: usize>(names: [&str; N]) -> [Column<'_>; N] {
     names.map(|name| Column {
         name,
         alignment: Alignment::Left,

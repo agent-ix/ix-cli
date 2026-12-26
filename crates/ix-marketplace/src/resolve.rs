@@ -60,13 +60,22 @@ impl ResolutionRequest<'_> {
 
 /// A successful catalog resolution, ready to record as installation intent.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Resolution(ResolutionLock);
+pub struct Resolution {
+    lock: ResolutionLock,
+    pub(crate) skipped: Vec<CatalogSourceId>,
+}
 
 impl Resolution {
     /// Returns the exact selected closure as a lock.
     #[must_use]
     pub fn into_lock(self) -> ResolutionLock {
-        self.0
+        self.lock
+    }
+
+    /// Returns the sources without a published index, which took no part in the selection.
+    #[must_use]
+    pub fn skipped(&self) -> &[CatalogSourceId] {
+        &self.skipped
     }
 }
 
@@ -383,14 +392,17 @@ impl<'a> Resolver<'a> {
             self.roots.keys().cloned().collect(),
             artifacts,
         )
-        .map(Resolution)
+        .map(|lock| Resolution {
+            lock,
+            skipped: Vec::new(),
+        })
     }
 }
 
 fn collect_candidates(snapshots: &[Snapshot]) -> BTreeMap<ModuleId, Vec<Candidate<'_>>> {
     let mut catalog = BTreeMap::<_, Vec<_>>::new();
     for snapshot in snapshots {
-        for entry in snapshot.index.entries() {
+        for entry in snapshot.index.own_entries() {
             // An index rejects a release whose identity the module contract refuses.
             let Ok(module) =
                 ModuleId::try_new(snapshot.index.publisher().as_str(), entry.name().as_str())

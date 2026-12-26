@@ -14,7 +14,7 @@ use std::time::Duration;
 use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_config::ConfigRoots;
-use ix_marketplace::GitRevision;
+use ix_marketplace::{GitRevision, NativeFetcher};
 use ix_trace_rs::implements;
 use ix_ui::{DiagnosticFields, FrameStatus, Record, Severity};
 
@@ -196,6 +196,7 @@ fn live_check(
 )]
 pub(crate) fn automatic(
     args: &ArgMatches,
+    fetcher: fn() -> NativeFetcher<'static>,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) {
     if !output.terminal.interactive() {
@@ -208,6 +209,16 @@ pub(crate) fn automatic(
         return;
     };
     let Ok(interval) = policy.checks else { return };
+    if let Some(count) = crate::module_updates::cached_behind(&roots, fetcher) {
+        let message = format!("Installed modules with a newer version: {count}.");
+        let _ = output.terminal.diagnostic(
+            Record::warning("module_update_available", &message).with_fields(DiagnosticFields {
+                subject: Some("update"),
+                remedy: Some("ix update --modules"),
+                ..DiagnosticFields::default()
+            }),
+        );
+    }
     let Owner::Cargo(install) = owner::current() else {
         return;
     };

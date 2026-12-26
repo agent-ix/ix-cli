@@ -18,6 +18,7 @@ mod package;
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::{self, Permissions};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStringExt as _;
@@ -126,6 +127,15 @@ impl Site {
         module
     }
 
+    /// Registers a catalog of modules that record their environment.
+    fn register_catalog_with(&self, modules: &[(&str, &str)]) {
+        for (id, root) in modules {
+            let manifest = recorder(id, &[root]);
+            package::publish(&self.catalog(), &example("module-fixture"), &manifest, &[]).unwrap();
+        }
+        self.register_catalog();
+    }
+
     fn register_catalog(&self) {
         let catalog = self.catalog().canonicalize().unwrap();
         CatalogSources::new(self.path("state/marketplace"))
@@ -155,6 +165,7 @@ impl Site {
             .env("NO_COLOR", "1")
             .env("IX_SECRETS_BACKEND", "age-file")
             .env("IX_AGE_STORE", "isolated")
+            .env("IX_OFFICIAL_CATALOG", "off")
             .current_dir(self.path("work"))
             .stdin(Stdio::null())
             .arg("--config-root")
@@ -185,6 +196,21 @@ impl Site {
                     serde_json::from_value(receipt).unwrap(),
                 )
             })
+            .collect()
+    }
+
+    /// The names of the variables that the fixture program at `root` receives.
+    fn received(&self, root: &str, set: &[&str]) -> BTreeSet<String> {
+        let record = self.path(root);
+        let mut command = self.command(&[root, "record", record.to_str().unwrap()]);
+        for name in set {
+            command.env(name, "synthetic");
+        }
+        success(&command.output().unwrap());
+        let bytes = fs::read(record).unwrap();
+        text(bytes.strip_prefix(b"\n").unwrap())
+            .split_terminator('\0')
+            .map(str::to_owned)
             .collect()
     }
 
@@ -236,6 +262,34 @@ impl Site {
     fn config(&self) -> PathBuf {
         self.path("state/config.yaml")
     }
+}
+
+/// A manifest whose fixture program records its environment at each root.
+fn recorder(id: &str, roots: &[&str]) -> String {
+    let mut manifest = format!(
+        r#"
+        manifest_version = 1
+        id = "{id}"
+        version = "1.0.0"
+        [compatibility]
+        host = "*"
+        "#
+    );
+    for root in roots {
+        write!(
+            manifest,
+            r#"
+            [[commands]]
+            root = "{root}"
+            [[commands.routes]]
+            path = []
+            help = "Record the environment"
+            executable = {{ entrypoint = "bin/demo", mode = "passthrough" }}
+            "#
+        )
+        .unwrap();
+    }
+    manifest
 }
 
 fn token(kind: &str, slug: &str) -> Declaration {
@@ -520,7 +574,7 @@ fn failure_after_page(output: &Output, code: &str) {
 #[test]
 #[trace("FR-170-AC-3")]
 fn only_login_routes_receive_the_login_settings() {
-    const LISTED: [&str; 11] = [
+    const SET: [&str; 12] = [
         "BROWSER",
         "DBUS_SESSION_BUS_ADDRESS",
         "DISPLAY",
@@ -532,74 +586,115 @@ fn only_login_routes_receive_the_login_settings() {
         "XAUTHORITY",
         "XDG_CURRENT_DESKTOP",
         "XDG_DATA_DIRS",
+        "UNLISTED",
     ];
     let site = Site::new();
-    let routes = [
-        ("login", "auth"),
-        ("logout", "auth"),
-        ("whoami", "auth"),
-        ("flow", "flow"),
-        ("other", "other"),
+    let modules = [
+        ("auth", &["login", "logout", "whoami"][..]),
+        ("flow", &["flow"]),
+        ("other", &["other"]),
     ];
-    for name in ["auth", "flow", "other"] {
-        let commands: Vec<_> = routes
-            .iter()
-            .filter(|(_, module)| *module == name)
-            .map(|(root, _)| {
-                format!(
-                    r#"
-                    [[commands]]
-                    root = "{root}"
-                    [[commands.routes]]
-                    path = []
-                    help = "Record the environment"
-                    executable = {{ entrypoint = "bin/demo", mode = "passthrough" }}
-                    "#
-                )
-            })
-            .collect();
-        let commands = commands.concat();
-        let manifest = format!(
-            r#"
-            manifest_version = 1
-            id = "agent-ix/{name}"
-            version = "1.0.0"
-            [compatibility]
-            host = "*"
-            {commands}
-            "#
-        );
+    for (name, roots) in modules {
+        let manifest = recorder(&format!("agent-ix/{name}"), roots);
         package::publish(&site.catalog(), &example("module-fixture"), &manifest, &[]).unwrap();
     }
     site.register_catalog();
-    for name in ["auth", "flow", "other"] {
+    for (name, _) in modules {
         let id = format!("agent-ix/{name}");
         success(&answer(site.command(&["install", &id]), "y"));
     }
-    let received = |root: &str| -> BTreeSet<String> {
-        let record = site.path(root);
-        let mut command = site.command(&[root, "record", record.to_str().unwrap()]);
-        for name in LISTED.into_iter().chain(["UNLISTED"]) {
-            command.env(name, "synthetic");
-        }
-        success(&command.output().unwrap());
-        let record = fs::read(record).unwrap();
-        text(record.strip_prefix(b"\n").unwrap())
-            .split_terminator('\0')
-            .map(str::to_owned)
-            .collect()
-    };
+    let (unlisted, listed) = SET.split_last().unwrap();
+    let received = |root: &str| site.received(root, &SET);
     let common = received("other");
     assert!(common.contains("PATH"), "{common:?}");
     assert_eq!(received("flow"), common);
-    for name in LISTED.into_iter().chain(["UNLISTED"]) {
+    for name in SET {
         assert!(!common.contains(name), "{name}");
     }
     for root in ["login", "logout", "whoami"] {
         let received = received(root);
         let additional: Vec<_> = received.difference(&common).collect();
-        assert_eq!(additional, LISTED, "{root}");
+        assert_eq!(additional, listed, "{root}");
+        assert!(!received.contains(*unlisted), "{root}");
         assert!(received.is_superset(&common), "{root}");
+    }
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
+    /// Settings of both tools: every program, and one name for each other kind and prefix.
+    const SHARED: [&str; 19] = [
+        "CARGO_TARGET_DIR",
+        "CI",
+        "CVC5_BIN",
+        "EDITOR",
+        "FILAMENT_ANALYZE_BIN",
+        "FSL_DRIVER_BIN",
+        "GITHUB_JOB",
+        "GIT_SSH_COMMAND",
+        "HTTPS_PROXY",
+        "IX_FILAMENT_MODULES_PATH",
+        "IX_HOME",
+        "IX_SCHEMA_PATH",
+        "QUOIN_MODULE_PATHS",
+        "QUIRE_DRIVER_BIN",
+        "QUOIN_ORG",
+        "QUOIN_SEMANTIC_ROOT",
+        "SSH_AUTH_SOCK",
+        "Z3_BIN",
+        "no_proxy",
+    ];
+    const WITHHELD: [&str; 5] = [
+        "CARGO_REGISTRY_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "IX_GHCR_TOKEN",
+        "QUOIN_UNLISTED",
+    ];
+    const QUIRE_ONLY: &str = "QUIRE_SELFTEST_CACHE_DIR";
+    let site = Site::new();
+    let set = [&SHARED[..], &WITHHELD, &[QUIRE_ONLY]].concat();
+    // The programs are the same in the operator's catalog and in the linked directory.
+    let link = |site: &Site, id: &str, root: &str| {
+        let directory = site.build.path().join(id.replace('/', "-"));
+        fs::create_dir_all(directory.join("bin")).unwrap();
+        fs::copy(example("module-fixture"), directory.join("bin/demo")).unwrap();
+        fs::write(directory.join("ix-module.toml"), recorder(id, &[root])).unwrap();
+        success(&answer(
+            site.command(&["link", directory.to_str().unwrap()]),
+            "y",
+        ));
+    };
+    site.register_catalog_with(&[("agent-ix/quire", "quire"), ("agent-ix/quoin", "quoin")]);
+    link(&site, "agent-ix/other", "other");
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+
+    // An operator can register any source as `agent-ix`.
+    for root in ["quire", "quoin"] {
+        let id = format!("agent-ix/{root}");
+        success(&answer(site.command(&["install", &id]), "y"));
+        assert_eq!(site.received(root, &set), common, "{root}");
+        link(&site, &id, root);
+        let received = site.received(root, &set);
+        let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();
+        let mut expected = SHARED.to_vec();
+        if root == "quire" {
+            expected.push(QUIRE_ONLY);
+        }
+        expected.sort_unstable();
+        assert_eq!(additional, expected, "{root}");
+    }
+
+    // Another publisher cannot reach the settings through the root or the name.
+    let other = Site::new();
+    link(&other, "acme/quire", "quire");
+    let received = other.received("quire", &set);
+    for name in &set {
+        assert!(!received.contains(*name), "{name}");
     }
 }
 

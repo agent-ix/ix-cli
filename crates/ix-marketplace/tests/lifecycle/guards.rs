@@ -179,6 +179,33 @@ fn unsafe_archives_preserve_everything_outside_staging() {
 
 #[test]
 #[trace("FR-061-AC-4")]
+fn a_package_of_128_mib_installs_with_the_default_limits_and_a_larger_one_does_not() {
+    const LIMIT: usize = 128 * 1024 * 1024;
+    const BLOCK: usize = 512;
+    let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
+    let overhead = raw_archive(&[file("manifest.json", &manifest), file("payload", b"")]).len();
+    let mut payload = vec![0; LIMIT - overhead];
+    for (size, expected) in [
+        (LIMIT, Ok(CommitPhase::Active)),
+        (LIMIT + BLOCK, Err(LifecycleCode::ArtifactLimitExceeded)),
+    ] {
+        payload.resize(size - overhead, 0);
+        let bytes = raw_archive(&[file("manifest.json", &manifest), file("payload", &payload)]);
+        assert_eq!(bytes.len(), size);
+        let fixture = Fixture::new();
+        let package = fixture
+            .publish("tool", "1.0.0", Manifest::command("tool"))
+            .with_archive(&bytes);
+        assert_eq!(
+            install_bounded(&fixture, &package, ArtifactLimits::default()),
+            expected,
+            "{size}"
+        );
+    }
+}
+
+#[test]
+#[trace("FR-061-AC-4")]
 fn archives_over_any_limit_are_refused_and_exact_limits_are_accepted() {
     let (fixture, tool) = installed_prior();
     let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();

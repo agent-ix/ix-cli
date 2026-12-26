@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+use std::cell::{Cell, RefCell};
+use std::ffi::{OsStr, OsString};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ix_cluster::{Cancellation, HostPorts, SystemExecutor};
+use ix_config::ConfigRoots;
+use ix_trace_rs::trace;
+
+use super::record::{Record, orphans, reserve};
+use super::redact::Redactor;
+use super::selection;
+use super::session::{Environment, Event, Failure, Remaining, Report, Session, State};
+use super::system::{System, supervise};
+use super::teardown::Places;
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+
+#[derive(Default)]
+struct Fake<'a> {
+    calls: Option<&'a RefCell<Vec<&'static str>>>,
+    fail: Option<(&'static str, Failure)>,
+    panic: Option<&'static str>,
+}
+
+impl Fake<'_> {
+    fn call(&mut self, name: &'static str) -> Result<(), Failure> {
+        if let Some(calls) = self.calls {
+            calls.borrow_mut().push(name);
+        }
+        assert!(self.panic != Some(name), "injected panic");
+        match self.fail {
+            Some((stage, failure)) if stage == name => Err(failure),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Environment for Fake<'_> {
+    fn create(&mut self) -> Result<(), Failure> {
+        self.call("create")
+    }
+    fn deploy(&mut self) -> Result<(), Failure> {
+        self.call("deploy")
+    }
+    fn run(&mut self) -> Result<(), Failure> {
+        self.call("run")
+    }
+    fn collect(&mut self) -> Result<(), Failure> {
+        self.call("collect")
+    }
+    fn delete(&mut self) -> Result<(), Remaining> {
+        self.call("delete")
+            .map_err(|_| Remaining::HostData(PathBuf::from("/data")))
+    }
+}
+
+#[trace("FR-185-AC-1")]
+#[test]
+fn success_passes_the_states_and_deletes_once() {
+    let calls = RefCell::new(Vec::new());
+    let mut states = Vec::new();
+    let fake = Fake {
+        calls: Some(&calls),
+        ..Fake::default()
+    };
+    let report = Session::new(fake, false, |event| {
+        if let Event::Entered(state) = event {
+            states.push(state);
+        }
+    })
+    .drive();
+    assert_eq!(report.failure, None);
+    assert_eq!(*calls.borrow(), ["create", "deploy", "run", "delete"]);
+    assert_eq!(
+        states,
+        [
+            State::Reserved,
+            State::Creating,
+            State::Deploying,
+            State::Running,
+            State::Deleting,
+            State::Deleted
+        ]
+    );
+}
+
+#[trace("FR-185-AC-2")]
+#[test]
+fn every_failure_collects_and_deletes_once() {
+    for stage in ["create", "deploy", "run"] {
+        for failure in [Failure::Exited(7), Failure::TimedOut, Failure::Interrupted] {
+            let calls = RefCell::new(Vec::new());
+            let fake = Fake {
+                calls: Some(&calls),
+                fail: Some((stage, failure)),
+                panic: None,
+            };
+            let report = Session::new(fake, false, |_| {}).drive();
+            assert_eq!(report.end, State::Deleted);
+            assert_eq!(report.failure.map(|(_, failure)| failure), Some(failure));
+            assert_eq!(calls.borrow().iter().filter(|c| **c == "delete").count(), 1);
+            assert!(calls.borrow().contains(&"collect"));
+        }
+    }
+}
+
+#[trace("FR-185-AC-2")]
+#[test]
+fn a_panic_in_a_stage_still_deletes() {
+    let calls = RefCell::new(Vec::new());
+    let fake = Fake {
+        calls: Some(&calls),
+        fail: None,
+        panic: Some("deploy"),
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        Session::new(fake, false, |_| {}).drive()
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(*calls.borrow(), ["create", "deploy", "delete"]);
+}
+
+#[trace("FR-185-AC-3")]
+#[test]
+fn keep_retains_and_a_failed_deletion_is_a_leftover() {
+    let calls = RefCell::new(Vec::new());
+    let fake = Fake {
+        calls: Some(&calls),
+        ..Fake::default()
+    };
+    let report = Session::new(fake, true, |_| {}).drive();
+    assert_eq!(report.end, State::Retained);
+    assert!(!calls.borrow().contains(&"delete"));
+
+    let fake = Fake {
+        fail: Some(("delete", Failure::Unavailable)),
+        ..Fake::default()
+    };
+    let mut remaining = Vec::new();
+    let report = Session::new(fake, false, |event| {
+        if let Event::Remaining(reason) = event {
+            remaining.push(reason.to_string());
+        }
+    })
+    .drive();
+    assert_eq!(report.end, State::Leftover);
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(remaining, ["host data remains in /data"]);
+}
+
+#[trace("FR-185-AC-2")]
+#[test]
+fn the_run_exits_with_the_status_of_its_failure() {
+    for (failure, code) in [
+        (None, 0),
+        (Some(Failure::Exited(7)), 7),
+        (Some(Failure::TimedOut), 124),
+        (Some(Failure::Interrupted), 130),
+    ] {
+        let report = Report {
+            end: State::Deleted,
+            failure: failure.map(|failure| (State::Running, failure)),
+        };
+        assert_eq!(report.exit_code(), code);
+    }
+}
+
+fn shell(script: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]);
+    command
+}
+
+#[cfg(unix)]
+#[trace("FR-185-AC-2")]
+#[test]
+fn a_child_returns_its_status_and_gets_no_input() {
+    assert_eq!(supervise(shell("exit 0"), None, &|| false), Ok(()));
+    assert_eq!(
+        supervise(shell("exit 7"), None, &|| false),
+        Err(Failure::Exited(7))
+    );
+    assert_eq!(supervise(shell("! read line"), None, &|| false), Ok(()));
+    assert_eq!(
+        supervise(Command::new("/nonexistent/program"), None, &|| false),
+        Err(Failure::Unavailable)
+    );
+}
+
+/// A descendant that ignores the first signal must also end.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[trace("FR-185-AC-2")]
+#[test]
+fn a_time_limit_and_an_interrupt_end_every_descendant() -> Test {
+    let root = tempfile::tempdir()?;
+    for expected in [Failure::TimedOut, Failure::Interrupted] {
+        let beat = root.path().join(format!("{expected:?}"));
+        let beats = || std::fs::metadata(&beat).map_or(0, |file| file.len());
+        let mut command =
+            shell("(trap '' TERM; while :; do echo x >> \"$BEAT\"; sleep 0.05; done) & wait");
+        command.env("BEAT", &beat);
+        let polls = Cell::new(0);
+        let interrupted = || {
+            polls.set(polls.get() + 1);
+            expected == Failure::Interrupted && beats() > 0
+        };
+        let deadline = (expected == Failure::TimedOut)
+            .then(|| Instant::now().checked_add(Duration::from_secs(1)))
+            .flatten();
+        assert_eq!(supervise(command, deadline, &interrupted), Err(expected));
+        assert!(polls.get() > 1);
+        let stopped = beats();
+        assert!(stopped > 0, "the descendant did not start");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(beats(), stopped, "a descendant still runs");
+    }
+    Ok(())
+}
+
+#[trace("FR-185-AC-8")]
+#[test]
+fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
+    let root = tempfile::tempdir()?;
+    let claim = reserve(root.path(), record("ix-e2e-child"))?;
+    let kubeconfig = claim.kubeconfig().into_os_string();
+    let selected = root.path().join("selected");
+    let interrupts = SystemExecutor::new(Cancellation::default());
+    let roots = |flag: Option<&OsStr>| {
+        ConfigRoots::resolve(root.path(), flag, true, &|name: &str| {
+            (name == "HOME").then(|| OsString::from("/home/operator"))
+        })
+    };
+    let ports = HostPorts::resolve(Some("8080"), Some("8443"))?;
+    let by_default = selection(&claim, &roots(None)?, ports);
+    assert!(by_default.iter().all(|(name, _)| *name != "IX_CONFIG_ROOT"));
+    let system = System {
+        variables: selection(&claim, &roots(Some(selected.as_os_str()))?, ports),
+        claim,
+        places: Places {
+            locks: root.path(),
+            data: root.path(),
+        },
+        ix: PathBuf::from("/bin/ix"),
+        options: vec!["--no-project-config"],
+        skip_auth: true,
+        profile: "agent-ix/stack:development".to_owned(),
+        command: Vec::new(),
+        deadline: None,
+        interrupts: &interrupts,
+        logs: root.path().to_owned(),
+    };
+    let stage = system.init();
+    let arguments: Vec<_> = stage.get_args().collect();
+    assert_eq!(
+        arguments,
+        ["--no-project-config", "local", "init", "--skip-auth"]
+    );
+    for command in [stage, system.child(OsStr::new("true"))] {
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.map(OsStr::to_owned))
+        };
+        for (name, expected) in [
+            ("IX_CONFIG_ROOT", selected.as_os_str()),
+            ("KUBECONFIG", &kubeconfig),
+            ("DOCKER_HOST", OsStr::new("unix:///run/docker.sock")),
+            ("IX_KIND_CLUSTER_NAME", OsStr::new("ix-e2e-child")),
+            ("IX_KUBE_CONTEXT", OsStr::new("kind-ix-e2e-child")),
+            ("IX_CLUSTER_HTTP_URL", OsStr::new("http://127.0.0.1:8080")),
+            ("IX_CLUSTER_HTTPS_URL", OsStr::new("https://127.0.0.1:8443")),
+        ] {
+            assert_eq!(value(name), Some(Some(expected.to_owned())), "{name}");
+        }
+        for name in [
+            "IX_VAULT_KEYS_DIR",
+            "IX_PAPERCLIP_DATA_DIR",
+            "IX_PAPERCLIP_DB_DIR",
+            "IX_AGE_VAULT_DATA_DIR",
+            "DOCKER_CONTEXT",
+        ] {
+            assert_eq!(value(name), Some(None), "{name}");
+        }
+    }
+    Ok(())
+}
+
+fn record(name: &str) -> Record {
+    Record {
+        name: name.to_owned(),
+        endpoint: "unix:///run/docker.sock".to_owned(),
+        daemon: "daemon".to_owned(),
+        node_image: None,
+    }
+}
+
+#[trace("FR-185-AC-4")]
+#[test]
+fn cleanup_selects_only_free_records_of_this_command() -> std::io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let held = reserve(root.path(), record("ix-e2e-held"))?;
+    drop(reserve(root.path(), record("ix-e2e-dead"))?);
+    drop(reserve(root.path(), record("platform"))?);
+    let names: Vec<_> = orphans(root.path())?
+        .into_iter()
+        .map(|claim| claim.record.name)
+        .collect();
+    assert_eq!(names, ["ix-e2e-dead"]);
+    drop(held);
+    Ok(())
+}
+
+#[trace("FR-185-AC-5")]
+#[test]
+fn saved_text_holds_no_secret() -> Result<(), Box<dyn std::error::Error>> {
+    // "aHVudGVyMjI=" is the base64 form of "hunter22".
+    let listing = br#"{"items":[{"data":{"k":"aHVudGVyMjI="}}]}"#;
+    let redactor = Redactor::from_secrets(listing).ok_or("a valid listing")?;
+    let clean =
+        redactor.clean("got hunter22 aHVudGVyMjI=\nPASSWORD=abc\nAuthorization: Bearer xyz");
+    for secret in ["hunter22", "aHVudGVyMjI=", "abc", "xyz"] {
+        assert!(!clean.contains(secret), "{secret} remains");
+    }
+    Ok(())
+}

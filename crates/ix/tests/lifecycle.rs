@@ -12,6 +12,7 @@ fn command(root: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
     command
         .env_remove("IX_CONFIG_ROOT")
+        .env("IX_OFFICIAL_CATALOG", "off")
         .arg("--config-root")
         .arg(root);
     command
@@ -59,6 +60,18 @@ fn base_distribution_reserves_routes_and_reads_without_creating_state() {
     let help = String::from_utf8(help.stdout).unwrap();
     for command in ["modules", "install", "link", "rollback", "uninstall"] {
         assert!(help.contains(command), "{help}");
+    }
+}
+
+#[test]
+#[trace("FR-115-AC-6")]
+fn the_help_of_modules_points_to_the_specification_modules_of_quoin() {
+    let temporary = tempfile::tempdir().unwrap();
+    for args in [&["modules", "--help"][..], &["modules", "-h"]] {
+        let help = ix(temporary.path(), args);
+        assert!(help.status.success(), "{help:?}");
+        let help = String::from_utf8(help.stdout).unwrap();
+        assert!(help.contains("`quoin module`"), "{help}");
     }
 }
 

@@ -137,14 +137,18 @@ fn release(
     kinds.dedup();
     let previous = entries
         .iter()
-        .position(|entry| *entry.name() == name && *entry.version() == manifest.version)
+        .position(|entry| {
+            entry.publisher().is_none()
+                && *entry.name() == name
+                && *entry.version() == manifest.version
+        })
         .map(|position| entries.remove(position));
     let mut release = CatalogRelease {
         artifacts: Vec::new(),
         dependencies: Vec::new(),
         contributions: module.contributions().to_vec(),
     };
-    if let Some(entry) = previous {
+    if let Some(entry) = &previous {
         if entry.contributions() != kinds {
             return Err(conflict());
         }
@@ -164,8 +168,18 @@ fn release(
         Some(_) => {}
         None => release.artifacts.push(artifact),
     }
-    entries.push(CatalogEntry::new(name, manifest.version.clone(), kinds).with_release(release));
-    Ok(CatalogIndex::try_new(publisher, entries)?)
+    entries.push(match previous {
+        Some(entry) if entry.release() == Some(&release) => entry,
+        // A review covers only the artifacts that it saw.
+        Some(entry) => entry.without_review().with_release(release),
+        None => CatalogEntry::new(name, manifest.version.clone(), kinds).with_release(release),
+    });
+    let declarations = current.map(CatalogIndex::declarations).unwrap_or_default();
+    Ok(CatalogIndex::try_with_declarations(
+        publisher,
+        entries,
+        declarations,
+    )?)
 }
 
 /// Reports whether two artifacts name one file, also on a case-insensitive disk.

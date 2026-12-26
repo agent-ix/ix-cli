@@ -17,6 +17,7 @@ use super::authority::{self, RouteAuthority};
 use super::broker::OperationProvider;
 use super::error::ExecutionError;
 use super::supervise::Supervised;
+use crate::ModuleOrigin;
 
 /// Active command roots, roots that cannot run, and mediated operations.
 ///
@@ -158,6 +159,12 @@ impl<'a> ModuleCommand<'a> {
         &self.module.manifest().id
     }
 
+    /// Return who vouches for the module that owns the root.
+    #[must_use]
+    pub fn origin(&self) -> ModuleOrigin {
+        self.authority.origin()
+    }
+
     /// Return the admitted root and route declarations.
     #[must_use]
     pub fn contribution(&self) -> &'a CommandContribution {
@@ -197,6 +204,12 @@ pub struct ModuleRoute<'a> {
 }
 
 impl<'a> ModuleRoute<'a> {
+    /// Return the command that declares the route.
+    #[must_use]
+    pub fn command(&self) -> ModuleCommand<'a> {
+        self.command
+    }
+
     /// Return the route's admitted help and argument metadata.
     #[must_use]
     pub fn metadata(&self) -> &'a CommandRoute {

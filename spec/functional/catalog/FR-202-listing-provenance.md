@@ -33,7 +33,9 @@ and it comes from one of these sources:
 
 Every other catalog module is community, including one that an operator source
 publishes as `agent-ix`. The install plan for such a module says that the source
-is not an Agent IX source. A linked directory is shown as linked.
+is not an Agent IX source. A linked directory is shown as linked. Receipts record
+linked content under the source ID `local-link`, so an operator cannot register
+that ID or `official`.
 
 ### Publishers in one catalog
 

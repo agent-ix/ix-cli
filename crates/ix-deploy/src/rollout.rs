@@ -3,6 +3,7 @@
 
 //! Derive rollout state from observed controllers and pods (FR-111 and FR-162).
 
+use ix_cluster::workload::{Progress, progress, terminal_reason};
 use ix_trace_rs::implements;
 use serde_json::Value;
 
@@ -11,17 +12,6 @@ use crate::kube::fields;
 
 /// Pod template annotation that records a completed restart.
 pub(crate) const RESTART: &str = "ix.agent-ix.org/restarted";
-/// Waiting reasons from which a container does not recover without a change.
-const TERMINAL: [&str; 7] = [
-    "CrashLoopBackOff",
-    "ImagePullBackOff",
-    "ErrImagePull",
-    "CreateContainerConfigError",
-    "InvalidImageName",
-    "RunContainerError",
-    "OOMKilled",
-];
-const DEADLINE: &str = "ProgressDeadlineExceeded";
 
 /// What an unfinished or finished rollout waits for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,67 +41,26 @@ pub struct Rollout {
     pub detail: RolloutDetail,
 }
 
-/// Whether the controller already read the present specification.
-fn is_observed(workload: &Value) -> bool {
-    number(workload, "/status/observedGeneration") >= number(workload, "/metadata/generation")
-}
-
-fn number(object: &Value, pointer: &str) -> u64 {
-    object
-        .pointer(pointer)
-        .and_then(Value::as_u64)
-        .unwrap_or_default()
-}
-
 fn text<'v>(object: &'v Value, pointer: &str) -> Option<&'v str> {
     object.pointer(pointer).and_then(Value::as_str)
 }
 
-/// Read the pod counts of a controller and whether it confirmed its rollout.
-fn controller(workload: &Value) -> (u64, u64, bool) {
-    let status = |name: &str| number(workload, &format!("/status/{name}"));
-    let (ready, total, finished) = match text(workload, "/kind") {
-        Some("DaemonSet") => {
-            let total = status("desiredNumberScheduled");
-            (
-                status("numberReady"),
-                total,
-                status("updatedNumberScheduled") >= total && status("numberAvailable") >= total,
-            )
-        }
-        kind => {
-            let total = workload
-                .pointer("/spec/replicas")
-                .and_then(Value::as_u64)
-                .unwrap_or(1);
-            let ready = status("readyReplicas");
-            let finished = if kind == Some("StatefulSet") {
-                ready >= total
-                    && text(workload, "/status/currentRevision")
-                        == text(workload, "/status/updateRevision")
-            } else {
-                status("updatedReplicas") >= total
-                    && status("availableReplicas") >= total
-                    && status("replicas") <= status("updatedReplicas")
-            };
-            (ready, total, finished)
-        }
-    };
-    (ready, total, is_observed(workload) && finished)
-}
-
 /// Whether the controller alone decides the state, so no pod must be read.
 pub(crate) fn is_finished(workload: &Value) -> bool {
-    controller(workload).2
+    progress(workload).finished
 }
 
 /// Derive one state from a controller and the pods of its current revision.
 #[implements("FR-162-AC-2")]
 pub(crate) fn rollout(workload: &Value, pods: &[&Value]) -> Rollout {
-    let (ready, total, finished) = controller(workload);
+    let Progress {
+        ready,
+        total,
+        finished,
+    } = progress(workload);
     let detail = if finished {
         RolloutDetail::Ready
-    } else if let Some(reason) = terminal(workload, pods) {
+    } else if let Some(reason) = terminal_reason(workload, pods) {
         RolloutDetail::Failed(reason)
     } else if pods.is_empty() || pods.iter().any(|pod| text(pod, "/spec/nodeName").is_none()) {
         RolloutDetail::Scheduling
@@ -151,25 +100,6 @@ fn is_ready(pod: &Value) -> bool {
     }) && any
 }
 
-fn terminal(workload: &Value, pods: &[&Value]) -> Option<&'static str> {
-    pods.iter()
-        .flat_map(|pod| {
-            containers(pod, "initContainerStatuses").chain(containers(pod, "containerStatuses"))
-        })
-        .filter_map(|container| text(container, "/state/waiting/reason"))
-        .find_map(|reason| TERMINAL.into_iter().find(|terminal| *terminal == reason))
-        .or_else(|| {
-            workload
-                .get("status")
-                .into_iter()
-                .flat_map(|status| fields(status, "conditions"))
-                .any(|condition| {
-                    is_observed(workload) && text(condition, "/reason") == Some(DEADLINE)
-                })
-                .then_some(DEADLINE)
-        })
-}
-
 /// Label selector of the pods that a controller manages.
 pub(crate) fn selector(workload: &Value) -> Option<String> {
     let labels = workload
@@ -180,37 +110,6 @@ pub(crate) fn selector(workload: &Value) -> Option<String> {
         .map(|(key, value)| Some(format!("{key}={}", value.as_str()?)))
         .collect::<Option<Vec<_>>>()?;
     (!terms.is_empty()).then(|| terms.join(","))
-}
-
-/// Pods of the controller's current revision, without pods that are going away.
-///
-/// `replica_sets` is the list that the same selector gives for a Deployment.
-pub(crate) fn current_pods<'v>(
-    workload: &Value,
-    replica_sets: &[Value],
-    pods: &'v [Value],
-) -> Vec<&'v Value> {
-    const HASH: &str = "/metadata/labels/pod-template-hash";
-    const REVISION: &str = "/metadata/annotations/deployment.kubernetes.io~1revision";
-    if !is_observed(workload) {
-        // These pods belong to the former specification.
-        return Vec::new();
-    }
-    let wanted = match text(workload, "/kind") {
-        Some("Deployment") => replica_sets
-            .iter()
-            .find(|set| {
-                text(set, REVISION).is_some() && text(set, REVISION) == text(workload, REVISION)
-            })
-            .and_then(|set| Some((HASH, text(set, HASH)?))),
-        Some("StatefulSet") => text(workload, "/status/updateRevision")
-            .map(|revision| ("/metadata/labels/controller-revision-hash", revision)),
-        _ => None,
-    };
-    pods.iter()
-        .filter(|pod| pod.pointer("/metadata/deletionTimestamp").is_none())
-        .filter(|pod| wanted.is_none_or(|(label, value)| text(pod, label) == Some(value)))
-        .collect()
 }
 
 /// Exact value of the restart annotation for one revision and image identity.

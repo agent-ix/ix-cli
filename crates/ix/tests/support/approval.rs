@@ -13,7 +13,17 @@ use std::time::Duration;
 use nix::pty::{Winsize, openpty};
 
 /// Answer the first confirmation of an interactive command.
-pub(crate) fn answer(mut command: Command, key: &str) -> Output {
+pub(crate) fn answer(command: Command, key: &str) -> Output {
+    interact(command, Some(key))
+}
+
+/// Run a command that asks nothing, with its diagnostics on a terminal.
+#[allow(dead_code, reason = "most commands under test ask for an approval")]
+pub(crate) fn watch(command: Command) -> Output {
+    interact(command, None)
+}
+
+fn interact(mut command: Command, key: Option<&str>) -> Output {
     let size = Winsize {
         ws_row: 50,
         ws_col: 1_000,
@@ -43,13 +53,15 @@ pub(crate) fn answer(mut command: Command, key: &str) -> Output {
         }
     });
     let mut transcript = Vec::new();
-    while !String::from_utf8_lossy(&transcript).contains('?') {
-        match shown.recv_timeout(Duration::from_secs(20)) {
-            Ok(bytes) => transcript.extend(bytes),
-            Err(error) => panic!("{error}: {}", String::from_utf8_lossy(&transcript)),
+    if let Some(key) = key {
+        while !String::from_utf8_lossy(&transcript).contains('?') {
+            match shown.recv_timeout(Duration::from_secs(20)) {
+                Ok(bytes) => transcript.extend(bytes),
+                Err(error) => panic!("{error}: {}", String::from_utf8_lossy(&transcript)),
+            }
         }
+        master.write_all(key.as_bytes()).unwrap();
     }
-    master.write_all(key.as_bytes()).unwrap();
     let mut output = child.wait_with_output().unwrap();
     drop(terminal);
     reader.join().unwrap();

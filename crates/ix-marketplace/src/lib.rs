@@ -6,22 +6,32 @@
 
 #![forbid(unsafe_code)]
 
+mod approval;
+mod declarations;
 mod error;
 pub mod execution;
 mod fetch;
 mod index;
 pub mod lifecycle;
 mod lock;
+mod official;
 mod projection;
 mod registry;
 mod release;
 mod resolve;
 mod search;
 mod source;
+mod source_list;
 mod storage;
 
 pub use ix_module::manifest::{ContributionRef, ModuleId};
 
+pub use approval::ApprovedRelease;
+
+pub use declarations::{
+    CatalogDeclarations, CatalogPublisher, ReviewRecord, RootAssignment, VariablePattern,
+    Withdrawal, WithdrawalStatus,
+};
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
     CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MINIMUM_GIT, NativeFetcher,
@@ -29,6 +39,7 @@ pub use fetch::{
 };
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
+pub use official::{ModuleOrigin, OFFICIAL_INDEX_URL, OFFICIAL_PUBLISHER, OFFICIAL_SOURCE_ID};
 pub use projection::manifest_contributions;
 pub use registry::CatalogSources;
 pub use release::{
@@ -42,6 +53,6 @@ pub use search::{
 };
 pub use source::{
     CatalogCredentialRef, CatalogSource, CatalogSourceId, ContributionName, GitRevision,
-    HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, SourceLocation,
+    HttpsEndpoint, LocalCatalogPath, ModuleName, PublisherId, RootName, SourceLocation,
 };
 pub use storage::{CatalogCache, StagedIndex, write_index};

@@ -33,8 +33,8 @@ use ix_marketplace::lifecycle::{
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogCache, CatalogSource, CatalogSources, ContributionKind, InstallScope,
-    Marketplace, ModuleName, ModuleRequest, NativeFetcher, ResolutionLock, ResolutionRequest,
-    SearchMode, TargetPlatform, manifest_contributions,
+    Marketplace, ModuleName, ModuleOrigin, ModuleRequest, NativeFetcher, ResolutionLock,
+    ResolutionRequest, SearchMode, TargetPlatform, manifest_contributions,
 };
 use ix_module::manifest::{self, AdmittedModule, CommandRoute, ModuleManifest, admit_artifact};
 use ix_module::protocol::{BrokerFailure, Operation, PROTOCOL_VERSION, TerminalReport};
@@ -129,6 +129,10 @@ struct Installed<'a> {
 }
 
 impl RouteAuthority for Installed<'_> {
+    fn origin(&self) -> ModuleOrigin {
+        ModuleOrigin::Community
+    }
+
     fn launch(
         &self,
         _route: &CommandRoute,

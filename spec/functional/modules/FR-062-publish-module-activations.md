@@ -58,7 +58,9 @@ A `Superseded` receipt is retained like an `Installed` one and was active before
 If the requested scope or approval is absent or mismatched, then the
 marketplace shall return `approval_required`; a project lock alone is
 insufficient. If any retained receipt would lose an exact required
-dependency, then the marketplace shall return `dependency_in_use`. An
+dependency, then the marketplace shall return `dependency_in_use`. The host adds
+the bundles of a removed member to the selection first, as
+[FR-187](../catalog/FR-187-starter-bundle.md) states. An
 uninstall retry for an already removed receipt reports absence with zero
 writes. If the resulting registry or dependency closure fails validation,
 then the marketplace shall return `activation_rejected` with its typed

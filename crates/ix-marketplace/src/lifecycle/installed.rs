@@ -20,7 +20,7 @@ use super::model::{ContributionBinding, LifecycleCode, LifecycleError, Result};
 use crate::execution::{
     ExecutionError, ModuleRegistry, OperationGrant, RetainedArtifact, RouteAuthority,
 };
-use crate::{ContributionKind, InstallScope};
+use crate::{ContributionKind, InstallScope, ModuleOrigin};
 
 const NO_ARTIFACTS: LocalArtifacts<'static> = LocalArtifacts::new(&[]);
 
@@ -116,6 +116,7 @@ impl InstalledModules {
                     .map(|key| InstalledRoute {
                         host: Rc::clone(host),
                         manifest: Rc::clone(&manifest),
+                        origin: module.artifact.origin(),
                         binding: ContributionBinding {
                             scope: scope.clone(),
                             module: module.artifact.module.clone(),
@@ -181,10 +182,15 @@ impl InstalledModules {
 struct InstalledRoute {
     host: Rc<ModuleHost>,
     manifest: Rc<ModuleManifest>,
+    origin: ModuleOrigin,
     binding: ContributionBinding,
 }
 
 impl RouteAuthority for InstalledRoute {
+    fn origin(&self) -> ModuleOrigin {
+        self.origin
+    }
+
     #[implements("FR-064-AC-5", "FR-131-AC-1", "FR-132-AC-1", "FR-132-AC-2")]
     fn launch(
         &self,

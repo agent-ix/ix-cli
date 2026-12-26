@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ix_cli_kit::Outcome;
+use ix_marketplace::ModuleOrigin;
 use ix_marketplace::execution::{
     ChildScope, ExecutionErrorCode, Interrupts, ModuleRegistry, OperationCompletion,
     OperationGrant, OperationProvider, PreparedOperation, RetainedArtifact, RouteAuthority,
@@ -188,6 +189,10 @@ impl Drop for Pin {
 }
 
 impl RouteAuthority for Authority {
+    fn origin(&self) -> ModuleOrigin {
+        ModuleOrigin::Community
+    }
+
     fn launch(
         &self,
         _route: &CommandRoute,

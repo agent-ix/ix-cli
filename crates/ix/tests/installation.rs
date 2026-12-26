@@ -154,6 +154,7 @@ impl Fixture {
         let mut command = Command::new(self.installed());
         command
             .env_clear()
+            .env("IX_OFFICIAL_CATALOG", "off")
             .current_dir(self.path("work"))
             .env(
                 "PATH",
