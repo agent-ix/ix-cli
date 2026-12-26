@@ -74,7 +74,14 @@ impl Workloads {
         self.states
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(name.to_owned(), WorkloadObservation { restart, readiness });
+            .insert(
+                name.to_owned(),
+                WorkloadObservation {
+                    restart,
+                    readiness,
+                    object_uid: Some("fixture-uid".to_owned()),
+                },
+            );
     }
 }
 
@@ -85,14 +92,15 @@ impl WorkloadRuntime for Workloads {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(workload.name())
-            .copied()
+            .cloned()
             .unwrap_or(WorkloadObservation {
                 restart: RestartEvidence::Missing,
                 readiness: Readiness::Ready,
+                object_uid: Some("fixture-uid".to_owned()),
             }))
     }
 
-    fn restart(&self, workload: &ObjectKey) -> Result<(), DeployError> {
+    fn restart(&self, workload: &ObjectKey, _: Option<&str>) -> Result<(), DeployError> {
         record(&self.log, format!("restart {}", workload.name()));
         self.set(workload.name(), RestartEvidence::Complete, Readiness::Ready);
         Err(failure(DeployErrorCode::Indeterminate))
@@ -869,10 +877,11 @@ impl WorkloadRuntime for Rollouts {
             } else {
                 Readiness::Ready
             },
+            object_uid: Some("fixture-uid".to_owned()),
         })
     }
 
-    fn restart(&self, _: &ObjectKey) -> Result<(), DeployError> {
+    fn restart(&self, _: &ObjectKey, _: Option<&str>) -> Result<(), DeployError> {
         Err(failure(DeployErrorCode::Invalid))
     }
 }

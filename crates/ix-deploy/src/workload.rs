@@ -36,12 +36,14 @@ pub enum Readiness {
 }
 
 /// One read of a workload's restart and rollout state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct WorkloadObservation {
     /// Restart evidence for the selected revision and image.
     pub restart: RestartEvidence,
     /// Rollout state.
     pub readiness: Readiness,
+    /// Server UID that belonged to this exact workload observation.
+    pub object_uid: Option<String>,
 }
 
 /// Exact target-bound workload operations for one committed revision.
@@ -58,7 +60,7 @@ pub trait WorkloadRuntime: Sync {
     ///
     /// # Errors
     /// Fails when the workload changed or completion was not confirmed.
-    fn restart(&self, workload: &ObjectKey) -> Result<(), DeployError>;
+    fn restart(&self, workload: &ObjectKey, observed_uid: Option<&str>) -> Result<(), DeployError>;
 }
 
 /// Final state of one workload under a committed release.
@@ -147,7 +149,7 @@ fn reconcile(
     let mut observed = runtime.observe(workload)?;
     if restart && observed.restart == RestartEvidence::Missing {
         // The next observation decides the result, including after a lost reply.
-        let sent = runtime.restart(workload);
+        let sent = runtime.restart(workload, observed.object_uid.as_deref());
         observed = runtime.observe(workload)?;
         if observed.restart == RestartEvidence::Missing {
             return Ok(match sent {

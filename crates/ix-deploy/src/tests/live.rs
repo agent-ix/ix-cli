@@ -10,6 +10,7 @@
 mod halt;
 mod inputs;
 mod preflight;
+mod restart_identity;
 mod state;
 
 use std::collections::BTreeMap;

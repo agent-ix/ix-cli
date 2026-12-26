@@ -12,7 +12,7 @@ use ix_cluster::{Executor, ReleaseDegraded, ReleaseState};
 use ix_trace_rs::implements;
 use serde_json::{Value, json};
 
-use super::DeployEvent;
+use super::{DeployEvent, is_owned};
 use crate::error::{conflict, unavailable};
 use crate::kube::{Kube, object_version};
 use crate::rollout::{self, RESTART, RolloutDetail};
@@ -101,11 +101,21 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
                 )
             })?;
             let live = self.read(workload)?;
+            if !is_owned(self.release, &live) {
+                return Err(conflict(
+                    "A rendered workload is no longer owned by its release.",
+                ));
+            }
+            let uid = object_version(&live)
+                .ok_or_else(|| unavailable("A workload has no version."))?
+                .uid()
+                .to_owned();
             let restart = self.evidence(&live);
             if restart != RestartEvidence::Complete {
                 return Ok(WorkloadObservation {
                     restart,
                     readiness: Readiness::Pending,
+                    object_uid: Some(uid),
                 });
             }
             let rollout = rollout::observe(self.kube, workload, &live)?;
@@ -119,29 +129,36 @@ impl<E: Executor + Sync> WorkloadRuntime for Watcher<'_, E> {
                 _ => Readiness::Pending,
             };
             if rollout.detail.is_final() || self.executor.now() >= deadline {
-                return Ok(WorkloadObservation { restart, readiness });
+                return Ok(WorkloadObservation {
+                    restart,
+                    readiness,
+                    object_uid: Some(uid),
+                });
             }
             self.executor.pause(INTERVAL);
         }
     }
 
     #[implements("FR-110-AC-3", "FR-110-AC-5")]
-    fn restart(&self, workload: &ObjectKey) -> Result<(), DeployError> {
+    fn restart(&self, workload: &ObjectKey, observed_uid: Option<&str>) -> Result<(), DeployError> {
         let image = self
             .image
             .ok_or_else(|| conflict("No loaded image requires a restart."))?;
+        let observed_uid = observed_uid
+            .filter(|uid| !uid.is_empty())
+            .ok_or_else(|| conflict("A workload identity was not observed before its restart."))?;
         let patch = json!({"spec": {"template": {"metadata": {"annotations": {
             RESTART: rollout::restart_value(self.revision, image),
         }}}}});
-        let mut identity = None;
         let mut result = Err(conflict("A workload changed before its restart."));
         for _ in 0..ATTEMPTS {
             let live = self.read(workload)?;
             let version =
                 object_version(&live).ok_or_else(|| unavailable("A workload has no version."))?;
-            // Only the same object with the same missing restart is tried again.
-            if self.evidence(&live) != RestartEvidence::Missing
-                || *identity.get_or_insert_with(|| version.uid().to_owned()) != version.uid()
+            // Only the exact object from the missing-restart observation is eligible.
+            if !is_owned(self.release, &live)
+                || version.uid() != observed_uid
+                || self.evidence(&live) != RestartEvidence::Missing
             {
                 return result;
             }

@@ -523,7 +523,7 @@ fn metadata<'v>(object: &'v Value, group: &str, name: &str) -> Option<&'v str> {
 }
 
 /// Whether an object carries the marks that Helm gives the objects of this release.
-fn is_owned(release: &ReleaseKey, object: &Value) -> bool {
+pub(super) fn is_owned(release: &ReleaseKey, object: &Value) -> bool {
     metadata(object, "labels", "app.kubernetes.io/managed-by") == Some("Helm")
         && metadata(object, "annotations", "meta.helm.sh/release-name")
             == Some(release.name().as_str())
