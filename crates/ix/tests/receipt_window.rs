@@ -58,6 +58,20 @@ name = "service-token"
 description = "Service credential"
 "#;
 
+const GRANT: &[&str] = &[
+    "modules",
+    "grant",
+    DEMO,
+    "demo",
+    "inspect",
+    "--operation",
+    "fixture.lookup@1",
+    "--audience",
+    "https://catalog.example",
+    "--secret",
+    "service-token",
+];
+
 type Test = Result<(), Box<dyn Error>>;
 type Files = BTreeMap<PathBuf, Vec<u8>>;
 
@@ -69,7 +83,7 @@ fn capture(directory: &Path) -> Result<Files, std::io::Error> {
         let path = entry?.path();
         if path.is_dir() {
             files.extend(capture(&path)?);
-        } else if !path.extension().is_some_and(|ext| ext == "lock") {
+        } else if path.extension().is_none_or(|ext| ext != "lock") {
             files.insert(path.clone(), fs::read(path)?);
         }
     }
@@ -120,7 +134,13 @@ impl Site {
     }
 
     fn refuse(&self, args: &[&str], kind: &str) -> Test {
-        let before = capture(&self.state)?;
+        let persisted = || {
+            self.state
+                .try_exists()?
+                .then(|| capture(&self.state))
+                .transpose()
+        };
+        let before = persisted()?;
         let output = self.run(&[&["--diagnostics-format=json"], args].concat())?;
         assert!(!output.status.success(), "{output:?}");
         let records = String::from_utf8(output.stderr)?;
@@ -142,7 +162,7 @@ impl Site {
             assert_eq!(diagnostics.len(), 1, "approval before refusal: {records}");
             assert!(records.contains("rust-v0.1.0"), "{records}");
         }
-        assert_eq!(before, capture(&self.state)?, "a refusal changed state");
+        assert_eq!(before, persisted()?, "a refusal changed state");
         Ok(())
     }
 
@@ -196,20 +216,7 @@ fn ordinary_links_reopen_without_migrating_or_reviving_authority() -> Test {
         let inventory = [&["modules", "--json"][..], scope].concat();
         let listing = site.run(&inventory)?;
         assert!(listing.status.success(), "{listing:?}");
-        let grant = [
-            "modules",
-            "grant",
-            DEMO,
-            "demo",
-            "inspect",
-            "--operation",
-            "fixture.lookup@1",
-            "--audience",
-            "https://catalog.example",
-            "--secret",
-            "service-token",
-        ];
-        site.approve(&[grant.as_slice(), scope].concat());
+        site.approve(&[GRANT, scope].concat());
         let authority = site.run(&["modules", "authority", "--json"])?;
         assert!(authority.status.success(), "{authority:?}");
 
@@ -313,4 +320,67 @@ fn catalog_install_and_durable_withdrawal_refuse_before_approval_or_publication(
     );
     fs::write(path, index.to_string())?;
     site.refuse(&refresh, "rollback_incompatible")
+}
+
+#[test]
+#[trace("FR-060-AC-7", "FR-057-AC-2")]
+fn missing_root_is_not_created_when_catalog_selection_is_incompatible() -> Test {
+    let mut site = Site::new()?;
+    let parent = site.root.path().join("missing");
+    site.state = parent.join("user");
+    let linked = site.root.path().join("candidate");
+    fs::create_dir_all(linked.join("bin"))?;
+    fs::hard_link(&site.program, linked.join("bin/demo"))?;
+    fs::write(linked.join("ix-module.toml"), MANIFEST)?;
+    let lock = site.root.path().join("catalog.lock");
+    // The presence of a dependency lock selects catalog resolution before
+    // opening the file. No registration, download or approval is needed.
+    for args in [
+        &["install", DEMO][..],
+        &["install", DEMO, "--project"],
+        &[
+            "link",
+            linked.to_str().ok_or("link path")?,
+            "--dependency-lock",
+            lock.to_str().ok_or("lock path")?,
+        ],
+    ] {
+        site.refuse(args, "rollback_incompatible")?;
+        assert!(!parent.try_exists()?, "created the parent for {args:?}");
+        assert!(!lock.try_exists()?);
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-060-AC-7", "FR-057-AC-2")]
+fn a_retained_enriched_generation_prevents_a_grant_before_the_operator_prompt() -> Test {
+    let site = Site::new()?;
+    site.link(&[])?;
+    let previous = site.active_path()?;
+    let linked = site.root.path().join("linked");
+    fs::write(
+        linked.join("ix-module.toml"),
+        MANIFEST.replace("1.0.0", "1.0.1"),
+    )?;
+    site.approve(&["link", linked.to_str().ok_or("link path")?]);
+    let current = site.active_path()?;
+    assert_ne!(previous, current);
+    let ordinary = fs::read(&current)?;
+    let original = fs::read_to_string(&previous)?;
+    let retained = original.replacen(
+        "\"verification\":",
+        r#""review":null,"registration":null,"party":"linked","verification":"#,
+        1,
+    );
+    assert_ne!(original, retained);
+    fs::write(&previous, retained)?;
+    let launched = site.run(RUN)?;
+    assert_eq!(launched.status.code(), Some(7), "{launched:?}");
+    site.refuse(GRANT, "rollback_incompatible")?;
+    assert_eq!(fs::read(&current)?, ordinary);
+    // Only the old envelope blocked the exact operation. With the original
+    // envelope restored the same request gets the operator's grant plan.
+    fs::write(previous, original)?;
+    site.refuse(GRANT, "approval_required")
 }
