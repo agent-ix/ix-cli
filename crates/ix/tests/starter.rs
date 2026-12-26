@@ -256,7 +256,7 @@ fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
     let first = site.active(&set, "1.0.0")?;
     site.publish("1.1.0", &adapter)?;
     let update = success(approval::answer(
-        site.command(&["update", "--modules"]),
+        site.command(&["update", "--modules", "--offline"]),
         "y",
     ));
     let second = site.active(&set, "1.1.0")?;
@@ -302,7 +302,7 @@ fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
     ));
     site.active(&["flow", "quire"], "1.0.0")?;
     success(approval::answer(
-        site.command(&["update", "--modules"]),
+        site.command(&["update", "--modules", "--offline"]),
         "y",
     ));
     site.active(&["flow", "quire"], "1.1.0")?;
