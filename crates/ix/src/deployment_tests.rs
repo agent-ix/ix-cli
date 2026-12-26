@@ -52,6 +52,8 @@ use crate::dispatch::InvocationOutput;
 use crate::module_tests::{package, stack};
 use crate::terminal::Terminal;
 
+mod certificates;
+
 /// Result of one operation with its two output streams.
 pub(super) type Ran = Result<(Result<ExitCode, HostError>, String, String), Box<dyn Error>>;
 pub(super) type Test = Result<(), Box<dyn Error>>;

@@ -654,6 +654,7 @@ impl Plan {
         "FR-111-AC-1",
         "FR-111-AC-3",
         "FR-113-AC-1",
+        "FR-120-AC-3",
         "FR-210-AC-2"
     )]
     pub fn apply(
@@ -721,6 +722,7 @@ impl Plan {
                 )));
             }
         }
+        provider.preflight_complete()?;
         let mut outcomes = BTreeMap::new();
         let mut reports = Vec::with_capacity(self.releases.len());
         let mut stopped = false;
@@ -1054,6 +1056,14 @@ pub trait ApplySession {
         Err(unavailable(
             "The deployment credential provider is unavailable.",
         ))
+    }
+
+    /// Finish read-only admission before a provider performs deployment prerequisites.
+    ///
+    /// # Errors
+    /// Returns a typed refusal before the first release effect.
+    fn preflight_complete(&mut self) -> Result<(), DeployError> {
+        Ok(())
     }
 
     /// Observe one release under the same cluster guard.

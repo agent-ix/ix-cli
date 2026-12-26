@@ -121,6 +121,9 @@ pub struct LiveSession<'a, 'c, E: Executor> {
     /// Verified image identity of each source release.
     images: BTreeMap<ReleaseKey, String>,
     receipts: Option<&'a dyn ModuleReceipts>,
+    certificate_hosts: Option<&'a [String]>,
+    certificate_timeout: Duration,
+    certificate_warning: Option<String>,
     /// Current receipts of the module releases, until the first Helm command ran.
     leases: Vec<ReceiptLease<'a>>,
 }
@@ -141,6 +144,10 @@ pub struct LiveParts<'a, 'c, E: Executor> {
     pub progress: &'a mut dyn DeployProgress,
     /// Receipt authority of the scope that planned the module releases.
     pub receipts: Option<&'a dyn ModuleReceipts>,
+    /// Captured SAN host set for automatic certificate refresh after apply preflight.
+    pub certificate_hosts: Option<&'a [String]>,
+    /// Bound on the automatic certificate refresh.
+    pub certificate_timeout: Duration,
 }
 
 impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
@@ -155,6 +162,8 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             credentials,
             progress,
             receipts,
+            certificate_hosts,
+            certificate_timeout,
         } = parts;
         Self {
             executor,
@@ -168,7 +177,16 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             images: BTreeMap::new(),
             receipts,
             leases: Vec::new(),
+            certificate_hosts,
+            certificate_timeout,
+            certificate_warning: None,
         }
+    }
+
+    /// Take the sanitized warning from an automatic certificate refresh, if it failed.
+    #[must_use]
+    pub fn take_certificate_warning(&mut self) -> Option<String> {
+        self.certificate_warning.take()
     }
 
     /// Authorize the receipts of every module release again, before any effect.
@@ -678,6 +696,32 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         requirement: &CredentialRequirement,
     ) -> Result<bool, DeployError> {
         self.credentials.available(self.kube, requirement)
+    }
+
+    #[implements("FR-120-AC-3")]
+    fn preflight_complete(&mut self) -> Result<(), DeployError> {
+        let Some(hosts) = self.certificate_hosts else {
+            return Ok(());
+        };
+        match self.cluster.refresh_for_deployment_under_guard(
+            self.guard,
+            hosts,
+            self.certificate_timeout,
+        ) {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => {
+                self.certificate_warning = Some(error.to_string());
+                Ok(())
+            }
+            Err(error) if error.code() == ErrorCode::Interrupted => Err(DeployError::new(
+                DeployErrorCode::Interrupted,
+                error.to_string(),
+            )),
+            Err(error) => {
+                self.certificate_warning = Some(error.to_string());
+                Ok(())
+            }
+        }
     }
 
     #[implements("FR-110-AC-1", "FR-110-AC-2", "FR-110-AC-6")]

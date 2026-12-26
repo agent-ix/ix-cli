@@ -133,6 +133,8 @@ impl Fixture {
                 credentials: &mut self.sources,
                 progress: &mut self.events,
                 receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
             },
             LiveOptions {
                 watchers: NonZeroUsize::new(4).ok_or("no watcher")?,

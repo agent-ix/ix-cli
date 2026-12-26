@@ -91,6 +91,8 @@ pub(crate) fn remove(
                 credentials: &mut credentials,
                 progress: &mut progress,
                 receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
             },
             options,
         )
@@ -423,6 +425,8 @@ pub(super) fn halt<E: Executor + Sync>(
                 credentials: &mut credentials,
                 progress: &mut progress,
                 receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
             },
             options,
         )
