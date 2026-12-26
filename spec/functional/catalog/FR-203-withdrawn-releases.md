@@ -20,7 +20,7 @@ resolving it and shall tell the operator which installed modules it affects.
 
 ## Behavior
 
-Planned in AGE-2380. The index carries a `withdrawals` list.
+The index carries a `withdrawals` list.
 
 | Field | Value |
 |---|---|
@@ -62,7 +62,12 @@ no date or sequence, so the rule uses only the record and the revision:
   higher revision. Removing it from the index does not lift it.
 
 An offline host applies its records. A project file or manifest cannot clear
-one. Removing a source keeps the records that match an installed copy.
+one. Removing a source keeps the records that match an installed copy. Reusing
+a source ID at a different location does not transfer those records.
+
+The bundled catalog belongs to the official source. The host applies recorded
+official withdrawals to its entries even when the network source is disabled.
+An older bundled index cannot lower a revision or clear an installed block.
 
 The host never uninstalls or replaces a module by itself.
 
