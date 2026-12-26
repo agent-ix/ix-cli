@@ -525,23 +525,22 @@ fn the_npm_binary_and_the_host_share_one_home_across_the_switch() -> Result {
     assert_eq!(unconfirmed(&records), SETTINGS.map(|(subject, _)| subject));
     let legacy = home
         .secret(GITHUB)?
-        .ok_or("legacy fixture credential missing")?;
-    assert!(!legacy.expose_secret().is_empty());
+        .filter(|value| !value.expose_secret().is_empty())
+        .ok_or("legacy fixture credential is missing or empty")?;
 
     success(&home.ix(&["config", "takeover", "--yes"])?);
     assert_eq!(success(&home.ix(&WHICH)?), "age-file");
     home.set_secret(GHCR, "synthetic-token")?;
-    assert_eq!(
-        home.secret(GHCR)?
-            .as_ref()
-            .map(|value| value.expose_secret()),
-        Some("synthetic-token")
+    assert!(
+        home.secret(GHCR)?.as_ref().map(SecretValue::expose_secret) == Some("synthetic-token"),
+        "Rust did not read back the newly stored fixture credential"
     );
-    assert_eq!(
+    assert!(
         home.secret(GITHUB)?
             .as_ref()
-            .map(|value| value.expose_secret()),
-        Some(legacy.expose_secret())
+            .map(SecretValue::expose_secret)
+            == Some(legacy.expose_secret()),
+        "Rust did not preserve the legacy fixture credential"
     );
     assert!(npm_reads(&home, &launcher, GITHUB)? && npm_reads(&home, &launcher, GHCR)?);
     success(&home.ix(&REMOVE)?);
