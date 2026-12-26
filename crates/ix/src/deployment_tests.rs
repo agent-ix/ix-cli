@@ -978,8 +978,14 @@ fn json_refresh_counts_all_deployables_and_reports_version_changes() -> Test {
     let mut fixture = Fixture::new()?;
     let args = fixture.parse(&["local", "refresh", "--json"])?;
     let refresh = |fixture: &Fixture| -> Result<Value, Box<dyn Error>> {
-        let (exit, stdout, stderr) =
-            Streams::capture(|output| catalog::refresh(fixture, &args, output));
+        let (exit, stdout, stderr) = Streams::capture(|output| {
+            output.renderer = ix_ui::Renderer::new(
+                ix_ui::Capabilities::new(50, true, false, false),
+                ix_ui::Theme::Dark,
+                None,
+            );
+            catalog::refresh(fixture, &args, output)
+        });
         assert_eq!(exit?, ExitCode::SUCCESS);
         assert!(stderr.is_empty(), "{stderr}");
         Ok(serde_json::from_str(&stdout)?)
@@ -998,6 +1004,7 @@ fn json_refresh_counts_all_deployables_and_reports_version_changes() -> Test {
     let message = changed["message"]
         .as_str()
         .ok_or("refresh report lacks a message")?;
+    assert!(!message.contains('\x1b'));
     place(message, "service:alpha  — 1.0.0 -> 1.1.0")?;
     place(message, "Refreshed: 1 chart(s) updated.")?;
     Ok(())

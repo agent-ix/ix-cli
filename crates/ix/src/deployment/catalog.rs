@@ -21,13 +21,14 @@ use ix_discovery::{
 };
 use ix_secrets::{Keyring, SecretValue, SecretsError, Session};
 use ix_trace_rs::implements;
-use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Table};
+use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Renderer, Table};
 use serde::Serialize;
 
 use super::{Systems, invalid, unavailable};
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use crate::secrets::{GHCR, invocation_session, legacy_ghcr_value};
+use crate::terminal::Terminal;
 
 const UNCATEGORIZED: &str = "uncategorized";
 
@@ -250,7 +251,7 @@ pub(crate) fn refresh(
 ) -> Result<ExitCode, HostError> {
     let found = discover(systems, args, DiscoveryMode::Refresh)?;
     if args.get_flag("json") {
-        let message = render_changes(&found, output);
+        let message = render_changes(&found, Terminal::piped().stdout);
         return crate::lifecycle::write_json(
             &RefreshReport {
                 count: found.charts.len(),
@@ -351,14 +352,11 @@ pub(super) fn show_changes(
     found: &ChartDiscovery,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let text = render_changes(found, output);
+    let text = render_changes(found, output.renderer);
     write_output(output.stdout, text.as_bytes())
 }
 
-fn render_changes(
-    found: &ChartDiscovery,
-    output: &InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> String {
+fn render_changes(found: &ChartDiscovery, renderer: Renderer) -> String {
     let changes = found
         .changes
         .iter()
@@ -383,7 +381,7 @@ fn render_changes(
     } else {
         format!("Refreshed: {} chart(s) updated.", changes.len())
     };
-    output.renderer.listing(
+    renderer.listing(
         "ix local refresh",
         FrameStatus::Passed,
         &[],
