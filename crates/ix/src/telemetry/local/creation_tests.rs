@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-use std::process::Command;
 use std::os::unix::fs::PermissionsExt as _;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ix_cli_kit::Outcome;
@@ -12,7 +12,8 @@ use ix_trace_rs::trace;
 use super::*;
 
 const DRIVER: &str = "IX_TEST_TELEMETRY_UMASK_ROOT";
-const TEST: &str = "telemetry::local::creation_tests::restrictive_umask_keeps_new_telemetry_files_usable";
+const TEST: &str =
+    "telemetry::local::creation_tests::restrictive_umask_keeps_new_telemetry_files_usable";
 
 #[test]
 #[trace("FR-089-AC-3")]
@@ -33,12 +34,19 @@ fn restrictive_umask_keeps_new_telemetry_files_usable() -> std::io::Result<()> {
     let temporary = tempfile::tempdir_in("/tmp")?;
     let root = temporary.path().canonicalize()?;
     std::fs::create_dir(root.join("telemetry"))?;
-    std::fs::set_permissions(root.join("telemetry"), std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(
+        root.join("telemetry"),
+        std::fs::Permissions::from_mode(0o700),
+    )?;
     let child = Command::new(std::env::current_exe()?)
         .args(["--exact", TEST, "--test-threads=1"])
         .env(DRIVER, &root)
         .output()?;
-    assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
     for file in [LOCK, PUBLISHED] {
         let metadata = std::fs::metadata(root.join("telemetry").join(file))?;
         assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
