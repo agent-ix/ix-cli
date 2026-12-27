@@ -122,7 +122,8 @@ struct State {
     endpoint_down: bool,
     slow_connect: bool,
     delete_fault: Option<DeleteFault>,
-    webhook_down: bool,
+    /// Text of the objects whose webhook does not answer.
+    webhook_down: Option<&'static str>,
     withhold_issuance: bool,
     access: Vec<u8>,
     ready_reply: ReadyReply,
@@ -168,7 +169,7 @@ impl Fixture {
                 endpoint_down: false,
                 slow_connect: false,
                 delete_fault: None,
-                webhook_down: false,
+                webhook_down: None,
                 withhold_issuance: false,
                 access: Vec::new(),
                 ready_reply: ReadyReply::Healthy,
@@ -646,7 +647,13 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             }
             json_result(&pod)
         }
-        ["apply", "--dry-run=server", "-f", "-"] if state.webhook_down => Ok(failed()),
+        ["apply", "--dry-run=server", "-f", "-"]
+            if state
+                .webhook_down
+                .is_some_and(|text| String::from_utf8_lossy(input).contains(text)) =>
+        {
+            Ok(failed())
+        }
         ["get", "job" | "clusterissuer", ..]
         | ["rollout", ..]
         | ["get", "certificate", "ix-ca", ..]

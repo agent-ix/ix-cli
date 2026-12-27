@@ -51,7 +51,7 @@ The infrastructure phases SHALL run in dependency order. Live state that satisfi
 
 | Phase | Observable completion |
 |---|---|
-| cert-manager | The configured version is installed and its controller, cainjector and webhook deployments are ready. |
+| cert-manager | The configured version is installed and its controller, cainjector and webhook deployments are ready. The API server admits a server-side dry-run of the CA and issuer objects, which shows that it reaches the webhook. |
 | CA and issuer | The managed `ix-ca-issuer`, `cert-manager/ix-ca` backed by `ix-ca-secret`, and `ix-local-issuer` are applied. Reconciliation retains an existing matching CA. |
 | ingress-nginx | The configured kind ingress-nginx controller is ready. Recreate only its two known admission jobs when needed for reconciliation. |
 | wildcard and ingress TLS | Apply the two leaf certificates in [the refresh contract](./FR-070-cluster-certificate-refresh.md). Set the controller's default TLS Secret to `ingress-nginx/ix-tls` and set `ssl-redirect` and `hsts` to false. Wait for rollout, successful server-side dry-run webhook admission and current certificate readiness. |

@@ -271,7 +271,12 @@ fn each_readiness_deadline_names_its_stage_and_skips_later_work()
             "Kubernetes API did not become ready",
         ),
         (
-            |state| state.webhook_down = true,
+            |state| state.webhook_down = Some("kind: ClusterIssuer"),
+            Phase::CertManager,
+            "cert-manager webhook did not become ready",
+        ),
+        (
+            |state| state.webhook_down = Some("kind: Ingress"),
             Phase::IngressTls,
             "ingress admission webhook did not become ready",
         ),

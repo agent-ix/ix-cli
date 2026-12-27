@@ -745,7 +745,13 @@ impl<E: Executor> Cluster<'_, E> {
         ] {
             self.rollout(context, deployment, "cert-manager", timeout)?;
         }
-        Ok(())
+        // A ready pod can still be unreachable through its Service.
+        self.wait_webhook(
+            context,
+            CA,
+            timeout,
+            "The cert-manager webhook did not become ready.",
+        )
     }
 
     fn install_issuers(&self, context: &Context) -> Result<(), Error> {
@@ -920,12 +926,29 @@ impl<E: Executor> Cluster<'_, E> {
             "ingress-nginx",
             timeout,
         )?;
+        self.wait_webhook(
+            context,
+            WEBHOOK_PROBE,
+            timeout,
+            "The ingress admission webhook did not become ready.",
+        )
+    }
+
+    /// Wait until the API server can admit `probe` through the webhooks that receive it.
+    #[implements("FR-066-AC-4")]
+    fn wait_webhook(
+        &self,
+        context: &Context,
+        probe: &[u8],
+        timeout: Duration,
+        unready: &'static str,
+    ) -> Result<(), Error> {
         let deadline = self.executor.now() + timeout;
         while let Some(remaining) = time_left(self.executor, deadline) {
             match self.kube(
                 context,
                 &argv(["apply", "--dry-run=server", "-f", "-"]),
-                WEBHOOK_PROBE,
+                probe,
                 remaining.min(PROVIDER_LIMIT),
             ) {
                 Ok(_) => return Ok(()),
@@ -936,10 +959,7 @@ impl<E: Executor> Cluster<'_, E> {
                 )?,
             }
         }
-        Err(Error::new(
-            ErrorCode::Timeout,
-            "The ingress admission webhook did not become ready.",
-        ))
+        Err(Error::new(ErrorCode::Timeout, unready))
     }
 
     fn resource(
