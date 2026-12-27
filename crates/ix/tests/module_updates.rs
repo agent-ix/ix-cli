@@ -198,6 +198,53 @@ fn versions(rows: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[trace("FR-115-AC-7", "FR-048-AC-13", "FR-202-AC-1")]
+#[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install from a catalog"
+)]
+fn a_catalog_install_reports_json_after_an_approval_on_the_terminal() -> Test {
+    const INSTALL: &[&str] = &["install", "agent-ix/alpha", "--json"];
+    const QUESTION: &str = "Install and trust the listed artifacts?";
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+
+    let unattended = site.run(INSTALL)?;
+    let declined = answer(site.command(INSTALL), "n");
+    for (refused, questions) in [(unattended, 0), (declined, 1)] {
+        assert_eq!(
+            refused.status.code(),
+            Some(i32::from(Outcome::Refused.code())),
+            "{refused:?}"
+        );
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        let screen = String::from_utf8(refused.stderr)?;
+        assert_eq!(screen.matches(QUESTION).count(), questions, "{screen}");
+        assert!(screen.contains("The operator did not approve this change."));
+        assert!(site.active()?.is_empty());
+    }
+
+    let installed = site.approve(INSTALL);
+    let screen = String::from_utf8(installed.stderr)?;
+    assert_eq!(screen.matches(QUESTION).count(), 1, "{screen}");
+    assert!(!screen.contains('\x1b'), "{screen:?}");
+    let report: Value = serde_json::from_slice(&installed.stdout)?;
+    assert_eq!(
+        String::from_utf8(installed.stdout)?,
+        format!("{}\n", ix_cli_kit::json::encode_canonical(&report, false)?)
+    );
+    assert_eq!(report.pointer("/phase"), Some(&json!("active")));
+    assert_eq!(
+        report.pointer("/plan/0/module"),
+        Some(&json!("agent-ix/alpha"))
+    );
+    let receipts = report.pointer("/receipts").and_then(Value::as_array);
+    assert_eq!(receipts.map(Vec::len), Some(1));
+    assert_eq!(site.active()?, versions(&[("alpha", "1.0.0")]));
+    Ok(())
+}
+
 #[trace("FR-188-AC-5")]
 #[test]
 #[cfg_attr(
