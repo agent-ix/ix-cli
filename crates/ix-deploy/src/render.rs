@@ -179,7 +179,7 @@ impl RenderScope {
     ///
     /// # Errors
     /// Refuses a container without an image and one whose pull policy always reads the registry.
-    #[implements("FR-066-AC-6")]
+    #[implements("FR-066-AC-8")]
     pub fn cached_images(&self) -> Result<BTreeSet<String>, DeployError> {
         let mut images = BTreeSet::new();
         for (key, object) in &self.objects {

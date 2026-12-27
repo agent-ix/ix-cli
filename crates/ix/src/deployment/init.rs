@@ -121,7 +121,7 @@ impl Settings {
 }
 
 /// Local manifest that the operator names for an offline init.
-#[implements("FR-066-AC-6")]
+#[implements("FR-066-AC-8")]
 fn manifest(args: &ArgMatches, name: &str) -> Result<Option<ManifestSource>, Error> {
     args.get_one::<PathBuf>(name)
         .map(|path| {
@@ -406,7 +406,7 @@ where
     }
 
     /// Require everything that the selected releases would otherwise read from a registry.
-    #[implements("FR-066-AC-6")]
+    #[implements("FR-066-AC-8")]
     fn require_local(&self, rendered: &[RenderScope]) -> Result<(), HostError> {
         let mut images = BTreeSet::new();
         for scope in rendered {

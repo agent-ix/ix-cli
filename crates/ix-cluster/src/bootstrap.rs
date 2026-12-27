@@ -593,7 +593,7 @@ impl<E: Executor> Cluster<'_, E> {
     /// # Errors
     /// Refuses an absent or stopped cluster, an image that a node does not hold and a name that
     /// is no image reference.
-    #[implements("FR-066-AC-6")]
+    #[implements("FR-066-AC-8")]
     pub fn require_cached_images(&self, images: &BTreeSet<String>) -> Result<(), Error> {
         self.verify_cached_images(&self.running_instance()?, images)
     }

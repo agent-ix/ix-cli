@@ -241,14 +241,43 @@ impl Pair {
         self.operator.path("kubeconfig")
     }
 
-    /// Run one route on one cluster and return its standard output.
-    fn ix(&self, cluster: &str, args: &[&str]) -> Result<String, String> {
+    /// One route on one cluster.
+    fn route(&self, cluster: &str, args: &[&str]) -> Command {
         let mut command = self.operator.ix(args);
         command
             .env("KUBECONFIG", self.kubeconfig())
             .env("IX_KIND_CLUSTER_NAME", cluster)
             .env("IX_DEV_DIR", self.operator.path("dev").join(cluster));
-        run(&mut command).map_err(|error| error.to_string())
+        command
+    }
+
+    /// Run one route on one cluster and return its standard output.
+    fn ix(&self, cluster: &str, args: &[&str]) -> Result<String, String> {
+        run(&mut self.route(cluster, args)).map_err(|error| error.to_string())
+    }
+
+    /// Site values of the web server below one configuration directory.
+    fn site(&self, root: &str, marker: &str) -> Test {
+        let values = self.operator.path(root).join("values.d");
+        fs::create_dir_all(&values)?;
+        fs::write(values.join("web.yaml"), format!("marker: {marker}\n"))?;
+        Ok(())
+    }
+
+    /// Identity and revision of the two issued certificate Secrets.
+    fn certificates(&self, cluster: &str) -> Test<[String; 2]> {
+        let read = |namespace: &str, name: &str| {
+            run(Command::new("kubectl")
+                .arg("--kubeconfig")
+                .arg(self.kubeconfig())
+                .args(["--context", &format!("kind-{cluster}"), "-n", namespace])
+                .args(["get", "secret", name, "-o"])
+                .arg("jsonpath={.metadata.uid}/{.metadata.resourceVersion}"))
+        };
+        Ok([
+            read("default", "ix-dev-wildcard-tls")?,
+            read("ingress-nginx", "ix-tls")?,
+        ])
     }
 
     /// Run the same kind of route on both clusters at the same time.
@@ -350,7 +379,13 @@ fn https_port(init: &str) -> Test<String> {
 
 #[test]
 #[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two disposable clusters"]
-#[trace("FR-184-AC-5", "FR-162-AC-9", "FR-065-AC-5", "FR-190-AC-6")]
+#[trace(
+    "FR-184-AC-5",
+    "FR-184-AC-7",
+    "FR-162-AC-9",
+    "FR-065-AC-5",
+    "FR-190-AC-6"
+)]
 fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
     let pair = Pair::create()?;
@@ -360,6 +395,11 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     let (port, other) = (https_port(&one)?, https_port(&two)?);
     assert_ne!(port, other);
     let (baseline, other_baseline) = (pair.apps(first)?, pair.apps(second)?);
+
+    // The shared site values belong to the everyday cluster, so neither page shows them.
+    pair.site("state", "shared")?;
+    let own = format!("{second}-own-values");
+    pair.site(&format!("state/clusters/{second}"), &own)?;
 
     let [one, two] = pair.both([
         &["local", "up", "web", "extra", "--from-source"],
@@ -386,7 +426,7 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     );
     let served = page("web", &port)?;
     assert!(served.starts_with(first.as_str()), "{served}");
-    assert!(page("web", &other)?.starts_with(second.as_str()));
+    assert!(page("web", &other)?.starts_with(&own));
 
     let data = pair.operator.path("home/.ix/clusters").join(first);
     fs::write(data.join("marker"), "kept")?;
@@ -634,5 +674,48 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
         let name = entry?.file_name();
         assert!(!clusters.lines().any(|line| *line == *name), "{clusters}");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl and Helm; creates one disposable cluster"]
+#[trace("FR-066-AC-4", "FR-070-AC-2")]
+fn an_interrupted_init_resumes_and_a_covered_certificate_is_not_reissued() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    let init: &[&str] = &["local", "init", "--skip-auth"];
+
+    let mut first = pair
+        .route(name, init)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // The exported entry shows that the cluster exists and its infrastructure does not.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while pair.entry(name).is_err() {
+        if first.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = first.kill();
+            first.wait()?;
+            return Err("init did not reach its infrastructure phase".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    run(Command::new("kill").args(["-INT", &first.id().to_string()]))?;
+    assert!(!first.wait()?.success(), "the interrupted init succeeded");
+    let node = || {
+        run(Command::new("docker")
+            .args(["inspect", "--format", "{{.Id}}"])
+            .arg(format!("{name}-control-plane")))
+    };
+    let before = node()?;
+
+    pair.ix(name, init)?;
+    assert_eq!(node()?, before, "the retry replaced the cluster");
+
+    let issued = pair.certificates(name)?;
+    pair.ix(name, &["local", "cluster", "refresh-cert", "--if-needed"])?;
+    assert_eq!(pair.certificates(name)?, issued);
+    pair.ix(name, &["local", "cluster", "refresh-cert"])?;
     Ok(())
 }
