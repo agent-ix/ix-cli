@@ -207,6 +207,77 @@ fn lifecycle<T>(result: Result<T, ModulePlanError>) -> Option<LifecycleCode> {
     }
 }
 
+fn assert_profile_bundle_plans(
+    installer: &Installer<'_, CanonicalAdmission>,
+    digests: [&ArtifactDigest; 2],
+) -> Test {
+    let profile = plan(
+        installer,
+        &select(installer, ContributionKind::Profile, "development")?,
+    )?;
+    assert_eq!(names(&profile), ["api", "store"]);
+    for (row, digest) in profile.preview(None)?.into_iter().zip(digests) {
+        assert!(
+            row.provenance.ends_with(digest.as_str()),
+            "{}",
+            row.provenance
+        );
+    }
+    let bundle = plan(
+        installer,
+        &select(installer, ContributionKind::Bundle, "full")?,
+    )?;
+    assert_eq!(names(&bundle), ["api", "web", "store"]);
+    // The direct member adds nothing to the server that the profile configures.
+    for release in profile.releases() {
+        let same = bundle
+            .releases()
+            .iter()
+            .find(|other| other.key() == release.key())
+            .ok_or("the bundle omits a profile server")?;
+        assert!(release.intent()? == same.intent()?);
+    }
+    for (kind, name, expected) in [
+        (ContributionKind::Profile, "tools", DeployErrorCode::Invalid),
+        (
+            ContributionKind::Profile,
+            "bare",
+            DeployErrorCode::Unavailable,
+        ),
+        (
+            ContributionKind::Profile,
+            "broken",
+            DeployErrorCode::Invalid,
+        ),
+        (ContributionKind::Profile, "bomb", DeployErrorCode::Invalid),
+        (ContributionKind::Bundle, "clash", DeployErrorCode::Conflict),
+    ] {
+        let result = select(installer, kind, name).and_then(|servers| plan(installer, &servers));
+        assert_eq!(deployment(result), Some(expected), "{name}");
+    }
+    assert_eq!(
+        lifecycle(select(installer, ContributionKind::Bundle, "development")),
+        Some(LifecycleCode::ReceiptMissing)
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-181-AC-2", "FR-181-AC-3")]
+fn linked_profiles_and_bundles_keep_pinned_plans_and_refusals() -> Test {
+    let modules = Modules::new()?;
+    let stack = modules.root.path().join("linked-stack");
+    let newer = modules.root.path().join("linked-newer");
+    linked_stack(&stack, "1.0.0", API_DEFAULTS)?;
+    linked_stack(&newer, "2.0.0", "layer: newer\n")?;
+    modules.with(&modules.scope()?, |installer, authority| {
+        let digest = link(&modules, installer, authority, &stack, true)?;
+        let inactive = link(&modules, installer, authority, &newer, false)?;
+        assert_ne!(digest, inactive);
+        assert_profile_bundle_plans(installer, [&digest, &digest])
+    })
+}
+
 #[test]
 #[ignore = "requires an approved writer and compatible reader for external catalog dependency receipts"]
 #[trace(
@@ -227,61 +298,10 @@ fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
         // Another retained version of the member's module is never selected.
         install(installer, authority, &[&newer], false)?;
 
-        let profile = plan(
-            installer,
-            &select(installer, ContributionKind::Profile, "development")?,
-        )?;
-        assert_eq!(names(&profile), ["api", "store"]);
-        let artifacts: Vec<_> = profile
-            .preview(None)?
-            .into_iter()
-            .map(|row| row.provenance)
-            .collect();
-        for (provenance, package) in artifacts.iter().zip([&services, &stack]) {
-            assert!(
-                provenance.ends_with(package.digest.as_str()),
-                "{provenance}"
-            );
-        }
-        let bundle = plan(
-            installer,
-            &select(installer, ContributionKind::Bundle, "full")?,
-        )?;
-        assert_eq!(names(&bundle), ["api", "web", "store"]);
-        // The direct member adds nothing to the server that the profile configures.
-        for release in profile.releases() {
-            let same = bundle
-                .releases()
-                .iter()
-                .find(|other| other.key() == release.key())
-                .ok_or("the bundle omits a profile server")?;
-            assert!(release.intent()? == same.intent()?);
-        }
-
-        for (kind, name, expected) in [
-            (ContributionKind::Profile, "tools", DeployErrorCode::Invalid),
-            (
-                ContributionKind::Profile,
-                "bare",
-                DeployErrorCode::Unavailable,
-            ),
-            (
-                ContributionKind::Profile,
-                "broken",
-                DeployErrorCode::Invalid,
-            ),
-            (ContributionKind::Profile, "bomb", DeployErrorCode::Invalid),
-            (ContributionKind::Bundle, "twins", DeployErrorCode::Conflict),
-            (ContributionKind::Bundle, "clash", DeployErrorCode::Conflict),
-        ] {
-            let result =
-                select(installer, kind, name).and_then(|servers| plan(installer, &servers));
-            assert_eq!(deployment(result), Some(expected), "{name}");
-        }
-        assert_eq!(
-            lifecycle(select(installer, ContributionKind::Bundle, "development")),
-            Some(LifecycleCode::ReceiptMissing)
-        );
+        assert_profile_bundle_plans(installer, [&services.digest, &stack.digest])?;
+        let twins = select(installer, ContributionKind::Bundle, "twins")
+            .and_then(|servers| plan(installer, &servers));
+        assert_eq!(deployment(twins), Some(DeployErrorCode::Conflict));
         Ok(())
     })?;
     let upgrade = publish_stack(directory, "1.1.0", "layer: upgraded\n")?;
