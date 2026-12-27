@@ -54,6 +54,29 @@ help. `ix-flow --help` shows the help of `ix-flow`.
 The exit status is that of `ix-flow`. The exception is status 5, which `ix`
 reserves for an unknown command and reports as 4.
 
+## Where packages come from
+
+A catalog lists each package with its digest and `ix` installs only those bytes.
+The packages of the official catalog are in GitHub releases. A network that limits
+access must allow these hosts:
+
+| Host | Use |
+|---|---|
+| `raw.githubusercontent.com` | Index of the official catalog |
+| `github.com` | Address of a release package |
+| `release-assets.githubusercontent.com` | Download of a release package |
+
+Your own catalog can keep packages beside `ix-index.json` or name a public GitHub
+release. For a release, add `packages` to the `release` of the entry and use the file
+name of each asset as its `location`:
+
+```json
+"packages": { "repository": "acme/ix-modules", "tag": "v0.1.0" }
+```
+
+`ix` sends no credential to GitHub, so it can't read a release of a private
+repository.
+
 ## Package the modules
 
 These maintainer commands include the unavailable auth module's source package.

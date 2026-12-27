@@ -23,9 +23,9 @@ use ix_marketplace::lifecycle::{
 };
 use ix_marketplace::{
     CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource,
-    INDEX_FILENAME, InstallScope, Marketplace, ModuleName, ModuleRequest, OFFICIAL_INDEX_URL,
-    PackageFetcher, PackageLocation, PackageRelease, ResolutionRequest, SearchMode, SearchRequest,
-    SourceLocation, TargetPlatform,
+    INDEX_FILENAME, InstallScope, Marketplace, ModuleName, ModuleRequest, NativeFetcher,
+    OFFICIAL_INDEX_URL, PackageFetcher, PackageLocation, PackageRelease, ResolutionRequest,
+    SearchMode, SearchRequest, SourceLocation, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -848,6 +848,60 @@ fn a_source_list_release_installs_from_its_github_release_and_runs() {
     }
 }
 
+/// An index that names a real GitHub release, read over the native transport.
+struct Live(NativeFetcher<'static>);
+
+impl CatalogFetcher for Live {
+    fn fetch(&self, _: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        let digest = "sha256:51b8121a78cbebbc4586ab1919a8e3ca9fb85bde86afe7d92f7dd4da19a68e2c";
+        let index = json!({"schema_version": 1, "publisher": "agent-ix", "entries": [{
+            "name": "quire", "version": "0.60.0", "contributions": ["command"],
+            "release": {
+                "packages": {"repository": "agent-ix/quire-cli", "tag": "v0.60.0"},
+                "artifacts": [{"platform": "linux/x86_64", "digest": digest,
+                               "location": "quire-0.60.0-linux-x86_64.tar"}],
+                "dependencies": [],
+                "contributions": [{"key": {"kind": "command", "name": "quire"}, "members": []}],
+            },
+        }]});
+        Ok(index.to_string().into_bytes())
+    }
+}
+
+impl PackageFetcher for Live {
+    fn fetch_package(
+        &self,
+        _: &CatalogSource,
+        _: &PackageLocation,
+        _: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        panic!("the package is in a GitHub release")
+    }
+
+    fn fetch_release_asset(
+        &self,
+        release: &PackageRelease,
+        name: &PackageLocation,
+        limit: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        self.0.fetch_release_asset(release, name, limit)
+    }
+}
+
+/// Run with `--features catalog-writer -- --ignored` on a computer with network access.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[trace("FR-116-AC-5")]
+#[test]
+#[ignore = "downloads Quire 0.60.0 from GitHub"]
+fn a_public_github_release_installs_and_runs() {
+    let root = tempdir().expect("user root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    install_online(root.path(), &cache, &Live(NativeFetcher::new()), &["quire"]).expect("install");
+    let output = ix_with(root.path(), "on", ["quire", "--version"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.starts_with(b"quire 0.60.0"), "{output:?}");
+}
+
 #[cfg(unix)]
 #[trace("FR-186-AC-1", "FR-202-AC-1")]
 #[test]
@@ -968,39 +1022,23 @@ fn a_source_list_supplies_the_index_and_a_malformed_list_preserves_it() {
         .map(|entry| {
             assert_eq!(entry["release"]["artifacts"], release["artifacts"]);
             assert_eq!(entry["release"]["contributions"][0]["key"]["name"], "meter");
-            let packages = &entry["release"]["packages"];
-            [
-                &entry["name"],
-                &entry["version"],
-                &entry["group"],
-                &entry["description"],
-                &packages["repository"],
-                &packages["tag"],
-            ]
-            .map(|value| value.as_str().expect("text"))
+            ["name", "version", "group", "description"].map(|key| entry[key].as_str().expect(key))
         })
         .collect();
     assert_eq!(
         rows,
         [
-            [
-                "meter",
-                "1.2.3",
-                "tools",
-                "Reads a meter.",
-                "agent-ix/meter",
-                "v1.2.3",
-            ],
-            [
-                "scale",
-                "2.0.0",
-                "sets",
-                "Weighs.",
-                "agent-ix/ix-cli",
-                "scale-2",
-            ],
+            ["meter", "1.2.3", "tools", "Reads a meter."],
+            ["scale", "2.0.0", "sets", "Weighs."],
         ]
     );
+    let packages: Vec<_> = entries
+        .iter()
+        .map(|entry| &entry["release"]["packages"])
+        .collect();
+    let meter = json!({"repository": "agent-ix/meter", "tag": "v1.2.3"});
+    let scale = json!({"repository": "agent-ix/ix-cli", "tag": "scale-2"});
+    assert_eq!(packages, [&meter, &scale]);
 
     let mut without_group = source.clone();
     without_group["plugins"][0]

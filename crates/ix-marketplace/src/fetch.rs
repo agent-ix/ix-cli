@@ -375,7 +375,7 @@ fn https_error(error: &ureq::Error) -> CatalogError {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::panic, clippy::unwrap_used)]
 
     use std::cell::Cell;
     use std::io::{self, BufRead, BufReader, Write};
@@ -942,7 +942,7 @@ routes = [
             to("/storage/file?signature=secret"),
             String::new(),
         ];
-        let mut cases: Vec<(Vec<(&str, &str, &[u8])>, _)> = elsewhere
+        let mut cases: Vec<(Vec<Response<'_>>, _)> = elsewhere
             .iter()
             .map(|headers| (vec![("302 Found", headers.as_str(), &b""[..])], unavailable))
             .collect();
@@ -1105,10 +1105,13 @@ routes = [
         (result, requests.remove(0))
     }
 
+    /// Status, header lines and body.
+    type Response<'a> = (&'a str, &'a str, &'a [u8]);
+
     /// Answers exactly the given requests while `fetch` runs.
     fn exchanges<T>(
         listener: &TcpListener,
-        responses: &[(&str, &str, &[u8])],
+        responses: &[Response<'_>],
         fetch: impl FnOnce() -> T,
     ) -> (T, Vec<String>) {
         thread::scope(|scope| {

@@ -430,7 +430,10 @@ impl ix_marketplace::PackageFetcher for InstrumentSource {
         _: &ix_marketplace::PackageLocation,
         _: usize,
     ) -> std::result::Result<Vec<u8>, ix_marketplace::CatalogError> {
-        panic!("the index names no GitHub release")
+        Err(ix_marketplace::CatalogError::new(
+            ix_marketplace::CatalogErrorCode::FetchFailed,
+            "the index names no GitHub release",
+        ))
     }
 }
 
