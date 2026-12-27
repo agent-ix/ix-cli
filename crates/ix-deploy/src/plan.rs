@@ -667,27 +667,31 @@ impl Plan {
         result
     }
 
+    /// One failed report per release for a refusal before the preflight.
+    fn refused(&self, error: &DeployError) -> Vec<ApplyReport> {
+        self.releases
+            .iter()
+            .map(|release| {
+                let mut report = ApplyReport::diagnostic(
+                    release,
+                    UNREADABLE,
+                    Stage::Preflight,
+                    error,
+                    Outcome::Failed,
+                );
+                report.message = Some(error.to_string());
+                report
+            })
+            .collect()
+    }
+
     fn apply_releases(
         &self,
         provider: &mut impl ApplySession,
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
         if let Err(error) = provider.apply_available() {
-            return Ok(self
-                .releases
-                .iter()
-                .map(|release| {
-                    let mut report = ApplyReport::diagnostic(
-                        release,
-                        UNREADABLE,
-                        Stage::Preflight,
-                        &error,
-                        Outcome::Failed,
-                    );
-                    report.message = Some(error.to_string());
-                    report
-                })
-                .collect());
+            return Ok(self.refused(&error));
         }
         if self.releases.iter().any(|release| release.scope.is_none()) {
             return Err(unavailable(
@@ -1064,6 +1068,9 @@ pub trait ApplySession {
     ///
     /// Portable providers may keep the default. The live Kubernetes provider uses this
     /// boundary to refuse before preflight or any mutation when guarded Helm is unavailable.
+    ///
+    /// # Errors
+    /// Returns the refusal that every release of the plan then reports.
     fn apply_available(&self) -> Result<(), DeployError> {
         Ok(())
     }
