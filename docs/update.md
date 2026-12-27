@@ -85,9 +85,10 @@ another version, run `ix link` on the directory of that version.
 
 ### Update marketplace modules
 
-The rest of this page applies to a build with the `catalog-writer` feature, which
-is for testing in a disposable root. `ix update` alone updates `ix`. These
-commands update modules from a marketplace. A linked module has no newer version.
+This section and [Lock exact versions](#lock-exact-versions) apply to a build with the
+`catalog-writer` feature, which is for testing in a disposable root. `ix update`
+alone updates `ix`. These commands update modules from a marketplace. A linked module
+has no newer version.
 
 ```sh
 ix modules --outdated            # list modules with a newer version
@@ -125,11 +126,14 @@ needs. Writing it installs nothing. It belongs to one configuration root, and wi
 `--project` to one project, so another computer cannot use it. Run the first command
 again to move the lock to newer versions.
 
+### Catalogs
+
 `ix` reads the official catalog and your registered sources. While the official
-catalog has no index, `ix` skips it with a note. A download that carries modules in
-the directory `ix-catalog` beside `ix` can install them without a network, for
-example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off`
-leaves the official catalog and this directory out.
+catalog has no index, `ix` skips it with a note. A download can also carry modules in
+the directory `ix-catalog` beside `ix`. A build with the `catalog-writer` feature
+installs them without a network, for example with
+`ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves the official
+catalog and this directory out.
 
 ## Doctor
 

@@ -342,7 +342,8 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
     "FR-203-AC-4",
     "FR-203-AC-5",
     "FR-203-AC-6",
-    "FR-203-AC-8"
+    "FR-203-AC-8",
+    "FR-060-AC-10"
 )]
 fn withdrawal_changes_command_admission_without_replacing_the_installed_binary() {
     let site = Site::new();

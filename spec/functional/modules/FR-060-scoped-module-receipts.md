@@ -205,10 +205,11 @@ print the private endpoint or credential reference.
 
 The draft also publishes new withdrawal decisions. It writes them to the existing
 decision ledger of the exact registration before it publishes the catalog
-snapshot, so an interrupted refresh can only leave a stricter state. The pinned
-reader ignores the ledger. A root with a recorded decision is therefore
-ineligible for a switch back to `rust-v0.1.0`, including after the decision is
-lifted. Recovery from a mistaken decision is a `lifted` record with a higher
+snapshot, so the ledger is never older than the published snapshot. An
+interrupted refresh can therefore apply a decision early, including a `lifted`
+one, but cannot lose one. The pinned reader ignores the ledger. A root with a
+recorded decision is therefore ineligible for a switch back to `rust-v0.1.0`,
+including after the decision is lifted. Recovery from a mistaken decision is a `lifted` record with a higher
 revision under [FR-203](../catalog/FR-203-withdrawn-releases.md). The default
 build continues to refuse the whole refresh.
 
