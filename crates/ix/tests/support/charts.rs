@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! One published service chart, for seeding the host cache through its own store.
+//! One published chart, for seeding the host cache through its own store.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -21,7 +21,7 @@ fn sha256(bytes: &[u8]) -> Result<ArtifactDigest, Box<dyn Error>> {
     Ok(ArtifactDigest::try_new(&value)?)
 }
 
-/// A service of the namespace `apps` in the repository `charts/<name>`.
+/// A chart for the namespace `apps` in the repository `charts/<name>`: a service, or an app when it has tags.
 pub(crate) struct Published {
     pub(crate) chart: Chart,
     manifest: Vec<u8>,
@@ -30,7 +30,16 @@ pub(crate) struct Published {
 
 impl Published {
     /// Package the files below the directory of the chart.
-    pub(crate) fn new(name: &str, files: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new(
+        name: &str,
+        tags: &[&str],
+        files: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn Error>> {
+        let (role, deployable) = if tags.is_empty() {
+            (DeployableRole::Service, "service")
+        } else {
+            (DeployableRole::App, "app")
+        };
         let compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(compressed);
         for (file, text) in files {
@@ -50,7 +59,8 @@ impl Published {
                 "size": package.len(),
             }],
             "annotations": {
-                "org.agent-ix.deployable": "service",
+                "org.agent-ix.deployable": deployable,
+                "org.agent-ix.tags": tags.join(","),
                 "org.agent-ix.namespace": "apps",
             },
         })
@@ -65,11 +75,11 @@ impl Published {
                     digest: sha256(&manifest)?,
                 },
                 metadata: DeploymentMetadata {
-                    role: DeployableRole::Service,
+                    role,
                     namespace: Namespace::try_new("apps")?,
                     title: None,
                     category: None,
-                    tags: vec![],
+                    tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
                     source: None,
                     entry: None,
                 },

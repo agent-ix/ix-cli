@@ -672,7 +672,7 @@ fn a_killed_run_leaves_nothing_after_cleanup() -> Test {
         .env("RUNNING", &running)
         .env("STOPPED", &stopped)
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(1800);
+    let deadline = Instant::now() + Duration::from_mins(30);
     let name = loop {
         let name = fs::read_to_string(&running).unwrap_or_default();
         if !name.trim().is_empty() {
@@ -851,6 +851,7 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
     }
     let published = Published::new(
         "web",
+        &["ix-core"],
         &[
             ("Chart.yaml", "apiVersion: v2\nname: web\nversion: 1.0.0\n"),
             ("values.yaml", "marker: offline\n"),
