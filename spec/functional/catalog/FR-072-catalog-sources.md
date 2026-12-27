@@ -34,7 +34,7 @@ HTTPS transport uses only explicit source-bound authorization supplied by its
 caller. It ignores ambient authentication and proxy settings. A Git read uses
 an isolated temporary repository and prohibits ambient credentials, repository
 checkout and execution of publisher content. The Git adapter stops acquisition
-if the staging pack grows past 192 MiB: the 128 MiB of the largest package and
+if the staging pack grows past 576 MiB: the 512 MiB of the largest package and
 64 MiB for the other files of the commit. The limit is the same for a read of
 the index, because each read acquires the whole commit, with the packages in it.
 Git acquisition requires Git 2.38 or newer with HTTPS and the selected object

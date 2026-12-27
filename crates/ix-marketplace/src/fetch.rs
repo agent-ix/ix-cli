@@ -25,7 +25,7 @@ const GITHUB: &str = "https://github.com/";
 /// Storage that a GitHub release answers with.
 const RELEASE_ASSETS: &str = "https://release-assets.githubusercontent.com/";
 /// Maximum raw bytes of one module package.
-pub(crate) const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const PACKAGE_TIMEOUT: Duration = Duration::from_mins(5);
 const MAX_AUTHORIZATION_BYTES: usize = 16 * 1024;
