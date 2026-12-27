@@ -761,3 +761,7 @@ pub(crate) const fn outcome(code: LifecycleCode) -> Outcome {
 #[cfg(test)]
 #[path = "lifecycle_report_tests.rs"]
 mod report_tests;
+
+#[cfg(test)]
+#[path = "lifecycle_event_output_tests.rs"]
+mod event_output_tests;
