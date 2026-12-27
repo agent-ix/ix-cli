@@ -10,7 +10,7 @@ use ix_trace_rs::implements;
 use serde_json::Value;
 
 use crate::schema::Document;
-use crate::storage::{ConfigFile, read_document};
+use crate::storage::{ConfigFile, check_namespace_parent, read_document};
 use crate::{ConfigError, Environment, Namespace, NamespaceId};
 
 /// Source of a configuration value or file incident.
@@ -168,7 +168,12 @@ impl ConfigSnapshot {
         for (path, origin) in
             std::iter::once((user, Origin::User)).chain(project.map(|path| (path, Origin::Project)))
         {
-            let state = match read_document(&path) {
+            let layer = if origin == Origin::User {
+                check_namespace_parent(&path, namespace.id()).and_then(|()| read_document(&path))
+            } else {
+                read_document(&path)
+            };
+            let state = match layer {
                 Ok(ConfigFile::Map(document)) => {
                     let state = match namespace.validate(document.clone()) {
                         Ok(_) => FileState::Valid,

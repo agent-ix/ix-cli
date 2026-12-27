@@ -138,8 +138,8 @@ impl<'a> ConfigStore<'a> {
         let file = self.roots.user_file(namespace.id());
         let parts = key.split('.').collect::<Vec<_>>();
         let value = namespace.parse_edit(&parts, raw)?;
-        ensure_parent(&file)?;
-        let _lock = WriterLock::acquire(&file)?;
+        ensure_namespace_parent(&file, namespace.id())?;
+        let lock = WriterLock::acquire(&file)?;
         let (mut document, observed) = read_stored(&file)?;
         namespace.validate(document.clone())?;
         let mut doubtful = self.doubtful(namespace, &document, observed.as_ref());
@@ -147,6 +147,7 @@ impl<'a> ConfigStore<'a> {
         set_path(&mut document, &parts, value);
         let validated = namespace.validate(document)?;
         let contents = encode(&file, &validated)?;
+        lock.verify(&file)?;
         self.commit(namespace, &contents, &validated, &doubtful)?;
         Ok(file)
     }
@@ -170,8 +171,8 @@ impl<'a> ConfigStore<'a> {
     ) -> Result<(), ConfigError> {
         let namespace = self.namespace(namespace)?;
         let file = self.roots.user_file(namespace.id());
-        ensure_parent(&file)?;
-        let _lock = WriterLock::acquire(&file)?;
+        ensure_namespace_parent(&file, namespace.id())?;
+        let lock = WriterLock::acquire(&file)?;
         let (mut document, observed) = read_stored(&file)?;
         // Compare the value after schema defaults, the form in which callers observed it.
         let validated = namespace.validate(document.clone())?;
@@ -193,6 +194,7 @@ impl<'a> ConfigStore<'a> {
         }
         namespace.validate(document.clone())?;
         let contents = encode(&file, &document)?;
+        lock.verify(&file)?;
         self.commit(namespace, &contents, &document, &doubtful)
     }
 
@@ -213,7 +215,7 @@ impl<'a> ConfigStore<'a> {
     ) -> Result<PathBuf, ConfigError> {
         let namespace = self.namespace(namespace)?;
         let file = self.roots.user_file(namespace.id());
-        ensure_parent(&file)?;
+        ensure_namespace_parent(&file, namespace.id())?;
         let parent = file
             .parent()
             .ok_or(ConfigError::RootUnavailable("namespace"))?;
@@ -245,7 +247,8 @@ impl<'a> ConfigStore<'a> {
         };
         editor(&staged)?;
         let edited = read_bytes(&staged)?.ok_or(ConfigError::EditorFailed)?;
-        let _lock = WriterLock::acquire(&file)?;
+        check_namespace_parent(&file, namespace.id())?;
+        let lock = WriterLock::acquire(&file)?;
         let current = observe(&file)?;
         let current_contents = current.as_ref().map(|(bytes, _)| bytes.as_slice());
         if current_contents != original.as_deref() {
@@ -266,6 +269,7 @@ impl<'a> ConfigStore<'a> {
             // The earlier values of a file without a readable mapping are unknown.
             Err(_) => stored_true(namespace.id(), &document),
         };
+        lock.verify(&file)?;
         self.commit(namespace, &edited, &document, &doubtful)?;
         Ok(file)
     }
@@ -286,6 +290,7 @@ impl<'a> ConfigStore<'a> {
             })
             .filter_map(|namespace| {
                 let file = self.roots.user_file(namespace.id());
+                check_namespace_parent(&file, namespace.id()).ok()?;
                 let (document, observed) = read_stored(&file).ok()?;
                 Some(self.doubtful(*namespace, &document, observed.as_ref()))
             })
@@ -310,11 +315,12 @@ impl<'a> ConfigStore<'a> {
         observed: Option<&Observed>,
     ) -> BTreeSet<CoercedSetting> {
         let mut settings = stored_true(namespace.id(), document);
+        let record_path = self.confirmations(namespace);
         // A record that cannot be read confirms nothing.
         if !settings.is_empty()
             && let Some((contents, Some(modified))) = observed
-            && let Ok(Some((record, _))) =
-                observe_with(&self.confirmations(namespace), private_confirmation)
+            && check_state_directory(&record_path).is_ok()
+            && let Ok(Some((record, _))) = observe_with(&record_path, private_confirmation)
         {
             let mut confirmed = confirmed(&record, contents, *modified);
             if confirmed.contains(&CoercedSetting::Telemetry)
@@ -355,7 +361,7 @@ impl<'a> ConfigStore<'a> {
                 .metadata()
                 .and_then(|metadata| metadata.modified())
                 .map_err(|error| ConfigError::io("inspect", &file, error))?;
-            ensure_parent(&record)?;
+            ensure_state_directory(&record)?;
             publish(&record, &encode_record(&contents, modified, confirmed)?)?;
             staged
         } else {
@@ -379,8 +385,10 @@ impl OwnerFile {
     ///
     /// # Errors
     /// Refuses a link, a special file, non-owner access, an oversized file or a read failure.
+    #[implements("FR-183-AC-1", "FR-126-AC-3")]
     pub fn read(&self) -> Result<Option<Vec<u8>>, ConfigError> {
-        read_bytes(&self.0)
+        check_state_directory(&self.0)?;
+        Ok(observe_with(&self.0, private_owner_file)?.map(|(bytes, _)| bytes))
     }
 
     /// Replace the document under its writer lock.
@@ -391,21 +399,70 @@ impl OwnerFile {
     /// # Errors
     /// Returns the callback error, or a lock, read or publication failure. The earlier document
     /// remains in place unless only the directory synchronization failed.
-    #[implements("FR-126-AC-3")]
+    #[implements("FR-126-AC-3", "FR-183-AC-1")]
     pub fn update<E: From<ConfigError>>(
         &self,
         change: impl FnOnce(Option<Vec<u8>>) -> Result<Vec<u8>, E>,
     ) -> Result<(), E> {
-        ensure_parent(&self.0)?;
-        let _lock = WriterLock::acquire(&self.0)?;
+        ensure_state_directory(&self.0)?;
+        let lock = WriterLock::acquire(&self.0)?;
         let contents = change(self.read()?)?;
         if u64::try_from(contents.len()).map_or(true, |length| length > MAX_CONFIG_FILE_BYTES) {
             return Err(ConfigError::FileTooLarge(self.0.clone()).into());
         }
+        check_state_directory(&self.0)?;
+        lock.verify(&self.0)?;
         publish(&self.0, &contents)?;
         sync_parent(&self.0)?;
         Ok(())
     }
+}
+
+#[implements("FR-076-AC-4")]
+fn ensure_namespace_parent(path: &Path, id: crate::NamespaceId) -> Result<(), ConfigError> {
+    ensure_parent(path)?;
+    check_namespace_parent(path, id)
+}
+
+/// Core lives directly under the chosen root, which may itself be an operator alias.
+#[implements("FR-075-AC-3", "FR-076-AC-4")]
+pub(crate) fn check_namespace_parent(
+    path: &Path,
+    id: crate::NamespaceId,
+) -> Result<(), ConfigError> {
+    if id != crate::CORE.id() {
+        check_state_directory(path)?;
+    }
+    Ok(())
+}
+
+#[implements("FR-126-AC-3", "FR-204-AC-9")]
+fn ensure_state_directory(path: &Path) -> Result<(), ConfigError> {
+    ensure_parent(path)?;
+    check_state_directory(path)
+}
+
+/// The directory immediately below the selected user root belongs to the operator.
+/// Never follow a redirected state directory to an approval or a publication target.
+#[implements("FR-183-AC-1", "FR-126-AC-3", "FR-204-AC-9")]
+fn check_state_directory(path: &Path) -> Result<(), ConfigError> {
+    let parent = path.parent().ok_or(ConfigError::RootUnavailable("state"))?;
+    let metadata = match parent.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(ConfigError::io("inspect", parent, error)),
+    };
+    if !metadata.is_dir() {
+        return Err(ConfigError::UnsafeFile(parent.into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+            return Err(ConfigError::UnsafePermissions(parent.into()));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -524,12 +581,23 @@ fn observe_with(
 }
 
 #[cfg(unix)]
+#[implements("FR-183-AC-1", "FR-126-AC-3")]
+fn private_owner_file(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    metadata.uid() == rustix::process::geteuid().as_raw() && metadata.nlink() == 1
+}
+
+#[cfg(unix)]
 fn private_confirmation(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
 
-    metadata.uid() == rustix::process::geteuid().as_raw()
-        && metadata.nlink() == 1
-        && metadata.mode() & 0o7777 == 0o600
+    private_owner_file(metadata) && metadata.mode() & 0o7777 == 0o600
+}
+
+#[cfg(not(unix))]
+const fn private_owner_file(_: &fs::Metadata) -> bool {
+    true
 }
 
 #[cfg(not(unix))]
@@ -623,7 +691,10 @@ fn stage(path: &Path, contents: &[u8]) -> Result<NamedTempFile, ConfigError> {
     Ok(staged)
 }
 
-struct WriterLock(PathBuf);
+struct WriterLock {
+    path: PathBuf,
+    file: File,
+}
 
 impl WriterLock {
     fn acquire(file: &Path) -> Result<Self, ConfigError> {
@@ -640,10 +711,11 @@ impl WriterLock {
         }
         loop {
             match options.open(&path) {
-                Ok(mut file) => {
-                    let acquired = Self(path);
-                    writeln!(file, "{}", std::process::id())
-                        .map_err(|error| ConfigError::io("write lock for", &acquired.0, error))?;
+                Ok(file) => {
+                    let mut acquired = Self { path, file };
+                    writeln!(acquired.file, "{}", std::process::id()).map_err(|error| {
+                        ConfigError::io("write lock for", &acquired.path, error)
+                    })?;
                     return Ok(acquired);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -658,11 +730,30 @@ impl WriterLock {
             }
         }
     }
+    /// A replaced npm lock belongs to the next writer, even at the same path.
+    #[implements("FR-076-AC-1", "FR-126-AC-3")]
+    fn verify(&self, document: &Path) -> Result<(), ConfigError> {
+        let original = self
+            .file
+            .metadata()
+            .map_err(|error| ConfigError::io("inspect lock for", document, error))?;
+        if self
+            .path
+            .symlink_metadata()
+            .is_ok_and(|current| current.is_file() && same_lock(&original, &current))
+        {
+            return Ok(());
+        }
+        Err(ConfigError::EditConflict(document.into()))
+    }
 }
 
 impl Drop for WriterLock {
+    #[implements("FR-076-AC-1", "FR-126-AC-3")]
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if self.verify(&self.path).is_ok() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

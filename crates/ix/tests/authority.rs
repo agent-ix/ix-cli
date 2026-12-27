@@ -11,6 +11,8 @@
 mod approval;
 #[path = "support/package.rs"]
 mod package;
+#[path = "authority/reopened.rs"]
+mod reopened;
 
 use std::fs;
 use std::path::{Path, PathBuf};

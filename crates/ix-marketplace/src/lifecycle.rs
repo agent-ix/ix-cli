@@ -10,8 +10,12 @@ mod candidate;
 mod catalog;
 mod deployment;
 mod engine;
+mod events;
 mod inputs;
 mod installed;
+#[cfg(test)]
+mod invariant_tests;
+mod invariants;
 mod model;
 mod receipt;
 mod store;
@@ -38,13 +42,17 @@ pub use engine::{
     ArtifactPin, InstallApproval, InstallPlan, Installer, LinkCandidate, MemberBinding,
     ReceiptAction, ReceiptApproval, ReceiptEffect, ReceiptLease, ReceiptPlan, ScopePlan,
 };
+pub use events::{
+    InstallReport, ModuleLifecycleEvent, ModulePhase, ModuleReport, ModuleSubject, Observed,
+    ScopePhase,
+};
 pub use inputs::{ModuleSecrets, NoModuleSecrets, module_config_file};
 pub use installed::{InstalledModules, ModuleHost};
 pub use model::{
     ActivationId, Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, CommitPhase, ContributionBinding,
-    FailurePoint, GenerationId, LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError,
-    ModuleListing, Publication, ReceiptId, TrustId, Uninterrupted,
+    FailurePoint, GenerationId, HistoryReason, LifecycleCause, LifecycleCode, LifecycleControl,
+    LifecycleError, ModuleListing, Publication, ReceiptId, ReceiptState, TrustId, Uninterrupted,
 };
 pub use update::{
     ModuleMove, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, Replaced, Resolve,

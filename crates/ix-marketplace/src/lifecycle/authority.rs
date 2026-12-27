@@ -5,8 +5,16 @@
 //!
 //! A lease holds the shared lock on `authority.lock`. Every change takes it
 //! exclusively before any other lifecycle lock, then holds the root publication
-//! guard until its write is durable. A lease whose lock file was lost authorizes
-//! nothing, and [`AuthorityStore::repair`] restores the file.
+//! guard until its write is durable. The state root needs stable file identity,
+//! shared and exclusive locks, atomic replacement, and durable file and directory
+//! sync. Quiesce all readers and writers before restoring any part of the root.
+//!
+//! A live lease refuses a new start if its lock or record has changed. An
+//! operation already started may finish. A fresh reader requires valid current
+//! authority. [`AuthorityStore::repair`] can restore a missing lock after
+//! validating state. It cannot restore approval or establish the freshness of
+//! an internally consistent v1 backup. Establish freshness independently
+//! before putting a restored root back into service.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -240,14 +248,19 @@ impl AuthorityRecord {
     }
 
     fn trusted(&self, request: ArtifactRequest<'_>) -> Option<TrustId> {
-        self.trust
-            .iter()
-            .find(|item| {
-                item.project.as_deref() == request.scope.project_root()
-                    && item.artifact == *request.identity
-                    && item.origin == *request.origin
-            })
-            .map(|item| item.id)
+        super::invariants::trusted(
+            self.trust.iter().map(|item| {
+                (
+                    item.project.as_deref(),
+                    &item.artifact,
+                    &item.origin,
+                    item.id,
+                )
+            }),
+            request.scope.project_root(),
+            request.identity,
+            request.origin,
+        )
     }
 }
 
@@ -358,7 +371,7 @@ impl AuthorityStore {
         guard.lock_shared().map_err(|_| storage())?;
         Ok(AuthorityLease {
             record: self.load()?,
-            lock: Some((guard, self.lock())),
+            lock: Some((guard, self.clone())),
         })
     }
 
@@ -577,20 +590,25 @@ fn exists(path: &Path) -> Result<bool> {
 
 struct AuthorityLease {
     record: AuthorityRecord,
-    /// The held lock and its path, or `None` without a record.
-    lock: Option<(File, PathBuf)>,
+    /// The held lock and the root whose decisions were observed.
+    lock: Option<(File, AuthorityStore)>,
 }
 
 impl AuthorityLease {
-    /// Refuses a lease whose lock no longer excludes a change.
+    /// Refuse an earlier decision if the record changed under the same lock.
     ///
     /// The caller holds a scope gate, which repair of the lock waits for.
-    #[implements("FR-130-AC-8")]
+    #[implements("FR-130-AC-4", "FR-130-AC-8", "FR-064-AC-6")]
     fn confirm(&self) -> Result<()> {
-        match &self.lock {
-            Some((guard, path)) if !is_current(guard, path)? => Err(lock_missing()),
-            _ => Ok(()),
+        if let Some((guard, store)) = &self.lock {
+            if !is_current(guard, &store.lock())? {
+                return Err(lock_missing());
+            }
+            if store.load()? != self.record {
+                return Err(invalid());
+            }
         }
+        Ok(())
     }
 }
 
@@ -601,6 +619,11 @@ impl Authority for AuthorityStore {
 }
 
 impl AuthorityRead for AuthorityLease {
+    #[implements("FR-130-AC-8", "FR-064-AC-5")]
+    fn confirm_current(&self) -> Result<()> {
+        self.confirm()
+    }
+
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId> {
         self.confirm()?;
         if request.scope.state_root() != self.record.root {
@@ -622,16 +645,29 @@ impl AuthorityRead for AuthorityLease {
             .iter()
             .map(|item| &item.binding)
             .find(|item| {
-                binding.scope.state_root() == self.record.root
-                    && binding.contribution.kind == ContributionKind::Command
-                    && command.first().map(String::as_str)
-                        == Some(binding.contribution.name.as_str())
-                    && item.project.as_deref() == binding.scope.project_root()
-                    && item.module == binding.module
-                    && item.receipt == binding.receipt
-                    && item.activation == binding.activation
-                    && item.command == command
-                    && item.operation == *operation
+                super::invariants::grants(
+                    binding.scope.state_root(),
+                    self.record.root.as_path(),
+                    (binding.contribution.kind == ContributionKind::Command)
+                        .then_some(binding.contribution.name.as_str()),
+                    command,
+                    (
+                        binding.scope.project_root(),
+                        &binding.module,
+                        &binding.receipt,
+                        &binding.activation,
+                        command,
+                        operation,
+                    ),
+                    (
+                        item.project.as_deref(),
+                        &item.module,
+                        &item.receipt,
+                        &item.activation,
+                        item.command.as_slice(),
+                        &item.operation,
+                    ),
+                )
             })
             .map(|item| OperationGrant {
                 operation: item.operation.clone(),
