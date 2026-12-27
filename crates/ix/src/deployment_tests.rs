@@ -399,7 +399,12 @@ impl Fixture {
 
     /// Parse one route with the isolated configuration root of this host.
     pub(super) fn parse(&self, route: &[&str]) -> Result<ArgMatches, Box<dyn Error>> {
-        let root = self.root.path().join("config");
+        let root = self
+            .policy_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| self.root.path())
+            .join("config");
         let args = ["ix".into(), "--config-root".into(), root.into_os_string()]
             .into_iter()
             .chain(route.iter().map(OsString::from));

@@ -107,9 +107,18 @@ impl Plan {
     }
 }
 
+/// Administrator-approved bytes of one server and its optional profile layer.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfilePin {
+    chart: ix_marketplace::ArtifactDigest,
+    defaults: Option<ix_marketplace::ArtifactDigest>,
+}
+
 /// The pinned servers of one selected profile, bundle or server.
 #[derive(Debug)]
 pub struct ModuleServers {
+    pins: Option<BTreeMap<String, ProfilePin>>,
     selection: ContributionBinding,
     servers: Vec<(ReleaseName, MemberBinding)>,
 }
@@ -143,7 +152,11 @@ impl ModuleServers {
         if servers.is_empty() {
             return Err(invalid("The selected profile or bundle names no server.").into());
         }
-        Ok(Self { selection, servers })
+        Ok(Self {
+            selection,
+            servers,
+            pins: None,
+        })
     }
 
     /// Digest of a profile whose servers all belong to its own exact receipt.
@@ -162,6 +175,21 @@ impl ModuleServers {
         self.servers
             .first()
             .map(|(_, member)| &member.artifact.digest)
+    }
+
+    /// Require a complete, administrator-supplied set of chart and defaults digests.
+    ///
+    /// # Errors
+    /// Reject a missing or additional server before opening any chart.
+    #[implements("FR-181-AC-12")]
+    pub fn require_pins(&mut self, pins: &BTreeMap<String, ProfilePin>) -> Result<(), DeployError> {
+        if self.servers.len() != pins.len()
+            || self.names().any(|name| !pins.contains_key(name.as_str()))
+        {
+            return Err(invalid("Profile membership differs from machine policy."));
+        }
+        self.pins = Some(pins.clone());
+        Ok(())
     }
 
     /// Release names of the servers, for reading the operator’s values before any chart.
@@ -201,11 +229,19 @@ impl ModuleServers {
             let archive = content.join(&chart.chart);
             let bytes = read_bounded(&archive)?;
             let digest = chart_digest(&bytes)?;
+            let pin = self.pins.as_ref().and_then(|pins| pins.get(name.as_str()));
+            if pin.is_some_and(|p| p.chart != digest) {
+                return Err(invalid("Chart differs from machine policy.").into());
+            }
             let metadata = declared_metadata(&bytes)?;
             if !keep(&metadata) {
                 continue;
             }
             let defaults = defaults(&mut artifacts, server)?;
+            if pin.is_some_and(|p| p.defaults.as_ref() != defaults.as_ref().map(|(_, d)| d)) {
+                return Err(invalid("Profile defaults differ from machine policy.").into());
+            }
+            let defaults = defaults.map(|(values, _)| values);
             let pinned = ActiveServer {
                 scope: server.binding.scope.clone(),
                 artifact: server.artifact.clone(),
@@ -241,7 +277,7 @@ impl ModuleServers {
 fn defaults<A: Admission<Manifest = ModuleManifest>>(
     artifacts: &mut Artifacts<'_, '_, A>,
     server: &MemberBinding,
-) -> Result<Option<Values>, ModulePlanError> {
+) -> Result<Option<(Values, ix_marketplace::ArtifactDigest)>, ModulePlanError> {
     let mut selected = None;
     for profile in &server.profiles {
         let (content, definition) = artifacts.open(profile)?;
@@ -252,7 +288,8 @@ fn defaults<A: Admission<Manifest = ModuleManifest>>(
         ) else {
             continue;
         };
-        let values = Values::parse(&read_bounded(&content.join(file))?)?;
+        let bytes = read_bounded(&content.join(file))?;
+        let values = (Values::parse(&bytes)?, chart_digest(&bytes)?);
         if selected.replace(values).is_some() {
             return Err(conflict("Two selected profiles give defaults to one server.").into());
         }

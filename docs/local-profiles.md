@@ -96,7 +96,17 @@ tag = "v1"
 [profiles."example/stack:development".settings]
 "global.imageRegistry" = "ghcr.io/agent-ix"
 "features.manualExport" = "false"
+
+[profiles."example/stack:development".servers.api]
+chart = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+defaults = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 ```
+
+Replace the sample digests with independently reviewed values. List every
+server by release name. Pin the SHA-256 of each packaged chart and its
+profile defaults file as distributed. Omit `defaults` only when the profile
+supplies no defaults for that server. A user receipt alone cannot establish
+what bytes the administrator approved.
 
 Every listed profile needs its own digest, namespace, explicit tag other
 than latest and registry. Use a profile whose servers belong to its own

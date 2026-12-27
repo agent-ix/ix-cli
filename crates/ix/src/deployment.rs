@@ -462,9 +462,9 @@ impl Inputs {
         (module, contribution): &(ModuleId, ContributionKey),
         installer: &Installer<'_, CanonicalAdmission>,
     ) -> Result<Plan, HostError> {
-        let servers = ModuleServers::select(installer, module, contribution)?;
+        let mut servers = ModuleServers::select(installer, module, contribution)?;
         if let Some(rule) = &selected.rule {
-            rule.verify(&servers, &self.settings)?;
+            rule.verify(&mut servers, &self.settings)?;
         }
         let mut sites = BTreeMap::new();
         for name in servers.names() {

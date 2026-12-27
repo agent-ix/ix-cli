@@ -21,6 +21,7 @@ pub(crate) struct Policy {
 #[serde(deny_unknown_fields)]
 pub(super) struct Rule {
     digest: ArtifactDigest,
+    servers: BTreeMap<String, ix_deploy::ProfilePin>,
     namespace: String,
     pub(super) tag: String,
     pub(super) settings: BTreeMap<String, String>,
@@ -132,7 +133,7 @@ impl Rule {
     #[implements("FR-181-AC-13")]
     pub(super) fn verify(
         &self,
-        servers: &ModuleServers,
+        servers: &mut ModuleServers,
         computed: &BTreeMap<String, String>,
     ) -> Result<(), DeployError> {
         if servers.profile_digest() != Some(&self.digest)
@@ -143,6 +144,6 @@ impl Rule {
         {
             return Err(denied());
         }
-        Ok(())
+        servers.require_pins(&self.servers)
     }
 }

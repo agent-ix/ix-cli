@@ -6,7 +6,9 @@ use super::*;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
 const PROFILE: &str = "agent-ix/stack:development";
-fn policy(digest: &ArtifactDigest) -> String {
+fn policy(fixture: &Fixture, digest: &ArtifactDigest) -> String {
+    let hash =
+        |name: &str| sha256(&fs::read(fixture.root.path().join("profile").join(name)).unwrap());
     format!(
         r#"schema = 1
 [profiles."{PROFILE}"]
@@ -16,8 +18,18 @@ tag = "v1"
 [profiles."{PROFILE}".settings]
 "global.imageRegistry" = "ghcr.io/agent-ix"
 "features.manualExport" = "false"
+[profiles."{PROFILE}".servers.api]
+chart = "{}"
+defaults = "{}"
+[profiles."{PROFILE}".servers.store]
+chart = "{}"
+defaults = "{}"
 "#,
-        digest.as_str()
+        digest.as_str(),
+        hash("charts/api.tgz"),
+        hash("defaults/api.yaml"),
+        hash("charts/store.tgz"),
+        hash("defaults/store.yaml")
     )
 }
 
@@ -81,7 +93,7 @@ fn managed_profile_restart_and_administrator_recovery() -> Test {
     fs::create_dir(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
     let path = dir.join("local-up.toml");
-    let approved = policy(&digest);
+    let approved = policy(&fixture, &digest);
     let restart = |expected: &str| -> Test {
         let child = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -113,6 +125,17 @@ fn managed_profile_restart_and_administrator_recovery() -> Test {
     restart("denied")?;
     fs::write(&path, approved.replace("ghcr.io/agent-ix", "other.invalid"))?;
     restart("denied")?;
+    for key in ["chart", "defaults"] {
+        let changed: toml::Table = toml::from_str(&approved)?;
+        let old = changed["profiles"][PROFILE]["servers"]["api"][key]
+            .as_str()
+            .unwrap();
+        fs::write(
+            &path,
+            approved.replace(old, &format!("sha256:{}", "f".repeat(64))),
+        )?;
+        restart("denied")?;
+    }
     fs::write(&path, approved)?;
     restart("approved")
 }
@@ -127,7 +150,13 @@ fn policy_child() -> Test {
             .ok_or("no policy directory")?
             .into(),
     );
-    install_profile(&fixture)?;
+    let config = fixture
+        .policy_dir
+        .as_ref()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("config");
     let options = ["--profile", PROFILE, "--plan"];
     let approved = std::env::var("TEST_EXPECT_POLICY")? == "approved";
     let (result, _, _) = request(&fixture, &options)?;
@@ -173,7 +202,7 @@ fn policy_child() -> Test {
             .0
             .is_err()
         );
-        let values = fixture.root.path().join("config/values.d");
+        let values = config.join("values.d");
         fs::create_dir_all(&values)?;
         let site = values.join("api.yaml");
         fs::write(&site, "features:\n  manualExport: true\n")?;
@@ -185,6 +214,18 @@ fn policy_child() -> Test {
     let (status, stdout, stderr) = up_profile(&fixture)?;
     assert_eq!(status.is_ok(), approved, "{status:?} {stdout} {stderr}");
     assert_eq!(fixture.api.take_writes().is_empty(), !approved);
+    if approved {
+        let calls = locked(&fixture.host.calls);
+        let upgrades: Vec<_> = calls.iter().filter(|s| s.contains(" upgrade ")).collect();
+        assert_eq!(upgrades.len(), 2, "{calls:?}");
+        assert!(
+            upgrades
+                .iter()
+                .all(|call| call.contains("features.manualExport=false")
+                    && call.contains("ix-service.image.tag=v1")
+                    && call.contains("--namespace apps"))
+        );
+    }
     Ok(())
 }
 
@@ -215,7 +256,7 @@ fn managed_profile_refuses_app_release_outside_workload_namespace() -> Test {
     fs::create_dir(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
     let file = dir.join("local-up.toml");
-    fs::write(&file, policy(&digest))?;
+    fs::write(&file, policy(&fixture, &digest))?;
     fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
     let (status, _, _) = request(&fixture, &["--profile", PROFILE, "--plan"])?;
     let error = status.expect_err("foreign release was admitted");
