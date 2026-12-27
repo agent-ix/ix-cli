@@ -44,7 +44,7 @@ pub(crate) fn run(
     let credentials = CatalogCredentials::new(&roots);
     let marketplace = Marketplace::try_new(
         configured_sources(roots.user())?,
-        catalog_cache(&roots),
+        catalog_cache(&roots)?,
         fetcher().with_credentials(&credentials),
     )?;
     let admission = crate::installed::admission()?;
