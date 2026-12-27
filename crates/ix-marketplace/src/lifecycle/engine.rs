@@ -280,7 +280,9 @@ impl InstallPlan {
         self.reviews.get(module)
     }
 
-    fn registration(&self, module: &ModuleId) -> Option<&[u8; 32]> {
+    /// Returns the exact source registration fingerprint presented for this module.
+    #[must_use]
+    pub fn registration(&self, module: &ModuleId) -> Option<&[u8; 32]> {
         self.registrations.get(module)
     }
 

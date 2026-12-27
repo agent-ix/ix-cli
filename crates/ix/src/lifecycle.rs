@@ -415,7 +415,20 @@ pub(crate) fn confirm_install(
                 Err(error) => return Err(error.into()),
             };
             let origin = match request.origin {
-                ArtifactOrigin::Catalog => format!("catalog {}", request.identity.source),
+                ArtifactOrigin::Catalog => {
+                    let fingerprint =
+                        plan.registration(&request.identity.module).ok_or_else(|| {
+                            LifecycleError::new(
+                                LifecycleCode::ReleaseMetadataUnavailable,
+                                "The exact source registration is unavailable.",
+                            )
+                        })?;
+                    format!(
+                        "catalog {} (registration sha256:{})",
+                        request.identity.source,
+                        hex::encode(fingerprint)
+                    )
+                }
                 ArtifactOrigin::Link { directory } => directory.display().to_string(),
             };
             let party = plan.party(request.identity);

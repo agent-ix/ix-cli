@@ -199,6 +199,9 @@ binding and keeps the authority record at v2. Ordinary isolated v1 roots
 continue to accept explicit link, operation-grant and revocation writes.
 No root-version-only preapproval may authorize a catalog plan. Approval must
 cover the exact scoped selection, lock, digests and provenance presented.
+The approval prompt shows the source ID and the full registration fingerprint,
+including when the same ID is registered at a different location. It does not
+print the private endpoint or credential reference.
 Publication of new withdrawal decisions remains refused pending a compatible
 decision-ledger and recovery design.
 
