@@ -1202,19 +1202,18 @@ impl<E: Executor> Cluster<'_, E> {
     #[implements("FR-162-AC-12")]
     pub fn create_ready(&self) -> Result<CreateOutcome, Error> {
         let _lease = self.lease()?;
-        let (before, outcome) = match self.observe()? {
-            Some(instance) => (instance, CreateOutcome::AlreadyExists),
-            None => {
-                let config = br#"{"kind":"Cluster","apiVersion":"kind.x-k8s.io/v1alpha4","networking":{"apiServerAddress":"127.0.0.1"}}"#;
-                let instance = self.create_kind(config)?;
-                self.provider(
-                    Program::Kind,
-                    &argv(["export", "kubeconfig", "--name", self.target.name()]),
-                    &[],
-                    PROVIDER_LIMIT,
-                )?;
-                (instance, CreateOutcome::Created)
-            }
+        let (before, outcome) = if let Some(instance) = self.observe()? {
+            (instance, CreateOutcome::AlreadyExists)
+        } else {
+            let config = br#"{"kind":"Cluster","apiVersion":"kind.x-k8s.io/v1alpha4","networking":{"apiServerAddress":"127.0.0.1"}}"#;
+            let instance = self.create_kind(config)?;
+            self.provider(
+                Program::Kind,
+                &argv(["export", "kubeconfig", "--name", self.target.name()]),
+                &[],
+                PROVIDER_LIMIT,
+            )?;
+            (instance, CreateOutcome::Created)
         };
         let context = self.context()?;
         let ready = match self.wait_api(&context) {

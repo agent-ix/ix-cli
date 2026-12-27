@@ -36,9 +36,9 @@ fn shorthand_down_halts_releases_without_deleting_the_cluster() -> Test {
 
     let unconfirmed = lab.ix_with(&lab.kubeconfig(), &["--diagnostics-format=json", "down"])?;
     assert_eq!(unconfirmed.status.code(), Some(1), "{}", text(&unconfirmed));
-    assert!(unconfirmed.stdout.is_empty());
+    assert_eq!(unconfirmed.stdout, b"");
     let diagnostic: serde_json::Value = serde_json::from_slice(&unconfirmed.stderr)?;
-    assert_eq!(diagnostic["kind"], "deploy_unavailable");
+    assert_eq!(diagnostic.get("kind"), Some(&json!("deploy_unavailable")));
     assert_eq!(lab.revisions("apps")?, 1);
 
     record_api_chart(&lab)?;

@@ -76,10 +76,13 @@ impl<'a, W: Write> TerminalSession<'a, W> {
     }
 
     /// Keep stderr static while the invocation writes a machine result.
+    ///
+    /// A human diagnostic terminal still takes a confirmation, in plain text.
     #[must_use]
-    #[implements("FR-048-AC-7", "FR-051-AC-4")]
+    #[implements("FR-048-AC-7", "FR-048-AC-13", "FR-051-AC-4")]
     pub fn with_machine_result(mut self) -> Self {
-        self.renderer.capabilities = Capabilities::new(self.renderer.width(), false, false, true);
+        self.renderer.capabilities =
+            Capabilities::new(self.renderer.width(), self.interactive(), false, true);
         self
     }
 
@@ -184,6 +187,8 @@ impl<'a, W: Write> TerminalSession<'a, W> {
     }
 
     /// Present an interaction when both the diagnostic writer and stdin are terminals.
+    ///
+    /// Next to a machine result only a confirmation is available.
     ///
     /// # Errors
     ///

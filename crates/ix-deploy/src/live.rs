@@ -674,6 +674,7 @@ fn recorded(
         release: release.clone(),
         workload: None,
         bundled: false,
+        operator: crate::operator::eligible(release),
     };
     let mut scope = RenderScope::new(binding, mode);
     scope.collect(revision.record.documents().as_bytes())?;
@@ -859,6 +860,9 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
             .event(DeployEvent::Phase(key.clone(), DeployPhase::Secrets));
         self.ensure_namespace(key.namespace())?;
         self.ensure_namespace(&release.workload_namespace)?;
+        for namespace in classified(release)?.namespaces() {
+            self.ensure_namespace(namespace)?;
+        }
         self.write_secrets(release)?;
         let mut labels = format!("{INTENT_LABEL}={}", revision::intent_label(intent));
         if let Some(image) = self.images.get(key) {

@@ -190,16 +190,19 @@ impl Target {
             "apis" => format!("{}/{}", parts.next()?, parts.next()?),
             _ => return None,
         };
-        if parts.next()? != "namespaces" {
-            return None;
-        }
-        let namespace = parts.next()?;
-        let plural = parts.next()?;
+        let (namespace, plural) = match parts.next()? {
+            "namespaces" => (Some(parts.next()?), parts.next()?),
+            plural => (None, plural),
+        };
         let name = parts.next();
         if parts.next().is_some() {
             return None;
         }
-        let key = ObjectKey::from_plural(&version, plural, namespace, name.unwrap_or(PLACEHOLDER))?;
+        let object = name.unwrap_or(PLACEHOLDER);
+        let key = match namespace {
+            Some(namespace) => ObjectKey::from_plural(&version, plural, namespace, object),
+            None => ObjectKey::from_cluster_plural(&version, plural, object),
+        }?;
         Some(if name.is_some() {
             Self::Object(key)
         } else {
@@ -333,7 +336,7 @@ impl<'a> Policy<'a> {
 
     fn is_revision(&self, key: &ObjectKey) -> bool {
         key.kind() == "Secret"
-            && key.namespace() == self.release.namespace()
+            && key.namespace() == Some(self.release.namespace())
             && (self.revisions.contains_key(key.name())
                 || key.name() == revision::secret_name(self.release, self.next))
     }
@@ -376,7 +379,7 @@ impl<'a> Policy<'a> {
                     let terms = selector.split(',').collect::<BTreeSet<_>>();
                     let name = format!("name={}", self.release.name().as_str());
                     if key.kind() != "Secret"
-                        || key.namespace() != self.release.namespace()
+                        || key.namespace() != Some(self.release.namespace())
                         || !terms.contains("owner=helm")
                         || !terms.contains(name.as_str())
                         || option("watch").is_some()
