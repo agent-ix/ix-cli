@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ix_cluster::{ApiMethod, ApiReply, ApiRequest, KubernetesApi};
 use serde_json::{Map, Value, json};
 
-use crate::effects::KINDS;
+use crate::effects::{CLUSTER_KINDS, KINDS};
 use crate::patch::MERGED;
 
 /// Kinds that the cluster serves beside the kinds that a chart may render.
@@ -552,7 +552,7 @@ fn refusal(status: u16) -> ApiReply {
 }
 
 fn served() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-    KINDS.into_iter().chain(OTHERS)
+    KINDS.into_iter().chain(CLUSTER_KINDS).chain(OTHERS)
 }
 
 /// Kind of the typed list that a collection returns.
@@ -610,7 +610,10 @@ fn discovery(path: &str) -> Option<Value> {
                 .map(|(_, kind, plural)| {
                     json!({
                         "name": plural, "singularName": kind.to_lowercase(), "kind": kind,
-                        "namespaced": !matches!(kind, "Namespace" | "PersistentVolume"),
+                        "namespaced": !matches!(
+                            kind,
+                            "Namespace" | "PersistentVolume" | "ClusterRole" | "ClusterRoleBinding"
+                        ),
                         "verbs": ["create", "delete", "get", "list", "patch", "update", "watch"],
                     })
                 })

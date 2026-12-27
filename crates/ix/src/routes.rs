@@ -120,6 +120,19 @@ fn modules() -> Command {
                 option("audience").required(true),
                 option("secret"),
             ]),
+            leaf(
+                "lock",
+                "Write the exact versions of modules and their dependencies to a lockfile",
+            )
+            .args([
+                required("module", "MODULE").num_args(1..),
+                option("output")
+                    .required(true)
+                    .value_name("FILE")
+                    .value_parser(value_parser!(PathBuf))
+                    .help("Write the lockfile here. `ix install --lock FILE` installs it"),
+                flag("offline").help("Use cached catalogs only"),
+            ]),
             leaf("repair", "Recover the selected module scope"),
             leaf("revoke", "Withdraw module trust or one operation grant")
                 .args([
@@ -344,6 +357,17 @@ fn local() -> Command {
             flag("skip-auth"),
             option("http-port").help("Host port of HTTP on a new cluster, or auto"),
             option("https-port").help("Host port of HTTPS on a new cluster, or auto"),
+            flag("offline")
+                .help("Repair a running cluster from local charts, images and manifests only")
+                .requires_all(["cert-manager-manifest", "ingress-manifest"]),
+            option("cert-manager-manifest")
+                .help("Local cert-manager manifest for --offline")
+                .value_parser(clap::value_parser!(PathBuf))
+                .requires("offline"),
+            option("ingress-manifest")
+                .help("Local ingress-nginx manifest for --offline")
+                .value_parser(clap::value_parser!(PathBuf))
+                .requires("offline"),
         ]),
         leaf("list", "List deployable services")
             .args(catalog_options())
@@ -475,13 +499,24 @@ fn auth() -> Command {
             option("groups"),
             integer_option("ttl"),
         ]),
-        group("kubeconfig", "Manage operator kubeconfigs").subcommand(
+        group("kubeconfig", "Manage operator kubeconfigs").subcommands([
             leaf("issue", "Issue an operator kubeconfig").args([
                 option("output").short('o').required(true),
                 option("context-name"),
                 flag("force"),
             ]),
-        ),
+            leaf(
+                "rotate",
+                "Revoke every operator kubeconfig and replace the credential",
+            )
+            .args([
+                flag("reissue").help("Write a new kubeconfig to --output after the rotation"),
+                option("output")
+                    .short('o')
+                    .help("Destination of the new kubeconfig, which is replaced"),
+                flag("force").help("Do not ask for confirmation"),
+            ]),
+        ]),
         leaf("reset-admin", "Reset the local administrator password").arg(option("user")),
         leaf("reset-user", "Reset a local user password").args([email(), integer_option("ttl")]),
         leaf("rotate-password", "Rotate a local user password").args([
@@ -694,6 +729,7 @@ pub(crate) mod tests {
                 "marketplace search",
                 "marketplace refresh",
                 "marketplace index",
+                "local auth kubeconfig rotate",
                 "local catalog",
                 "local cluster create",
                 "local ephemeral cleanup",
@@ -707,6 +743,7 @@ pub(crate) mod tests {
                 "module validate",
                 "modules authority",
                 "modules grant",
+                "modules lock",
                 "modules pin",
                 "modules repair",
                 "modules revoke",

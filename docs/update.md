@@ -69,7 +69,9 @@ configuration root cannot enable installation.
 
 ## Installed modules
 
-`ix update` alone updates `ix`. These commands update modules:
+`ix update` alone updates `ix`. These commands update modules from a marketplace. To
+move a linked module to another version, run `ix link` on the directory of that
+version.
 
 ```sh
 ix modules --outdated            # list modules with a newer version
@@ -92,19 +94,34 @@ already marks it if the catalog states the requirement. Run `ix update`, then tr
 again. After an update, `ix` prints the `ix rollback` command that restores the
 earlier versions.
 
-To install without a terminal, name one exact catalog release:
+Installing from a catalog always needs an approval at a terminal, because you
+approve the exact files and their source. The variable `IX_APPROVED_RELEASE` names
+only a version and does not replace this approval. An install without a terminal is
+refused and changes nothing. `ix link` also always asks.
+
+After a later `ix` changes your modules, `rust-v0.1.0` can no longer read them. A
+module that `rust-v0.1.0` installed from a catalog is listed as `trust_denied` after
+you update `ix`. Run `ix install` again to approve and start it.
+
+### Lock exact versions
 
 ```sh
-IX_APPROVED_RELEASE=agent-ix/quire@1.2.0 ix install agent-ix/quire
+ix modules lock agent-ix/quire agent-ix/flow --output ix.lock
+ix install --lock ix.lock
 ```
 
-The variable has no effect on `ix link`, which always asks.
+The lockfile names the exact version and digest of each module and of everything it
+needs. Writing it installs nothing. It belongs to one configuration root, and with
+`--project` to one project, so another computer cannot use it. Run the first command
+again to move the lock to newer versions.
+
+### Catalogs
 
 `ix` reads the official catalog and your registered sources. While the official
-catalog has no index, `ix` skips it with a note. A download that carries modules in
-the directory `ix-catalog` beside `ix` can install them without a network, for
-example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off`
-leaves the official catalog and this directory out.
+catalog has no index, `ix` skips it with a note. A download can also carry modules in
+the directory `ix-catalog` beside `ix`. You can install them without a network, for
+example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves
+the official catalog and this directory out.
 
 ## Doctor
 

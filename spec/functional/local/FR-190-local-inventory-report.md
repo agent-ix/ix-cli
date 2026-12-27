@@ -27,6 +27,8 @@ The document follows [the published schema](../../../docs/schemas/local-report.s
 
 The name of an app is the Helm release name of its workloads, else their `app.kubernetes.io/instance` label, else the workload name. Deployments, stateful sets and daemon sets with the same namespace and name form one app.
 
+The pods and replica sets of a workload are the objects in its namespace that satisfy its whole selector, both `matchLabels` and `matchExpressions`, by the Kubernetes rules.
+
 Each value that depends on an observation has one of these forms:
 
 - `read` with the value.
@@ -50,6 +52,7 @@ Without `--json`, `ix local list` keeps its catalog output. `ix local list --jso
 | FR-190-AC-4 | A failed pod, volume claim, service or ingress read marks only the dependent values `unreadable`. A failed workload read marks `apps` `unreadable`. | Test |
 | FR-190-AC-5 | The report contains no environment value or chart value, and no Secret or ConfigMap is requested. | Test |
 | FR-190-AC-6 | After a cluster is deleted, created again and only part of its apps deployed again, the report lists exactly those apps. | Test |
+| FR-190-AC-7 | Each operator of `matchExpressions` selects the objects that Kubernetes selects. A workload that selects its pods only by expressions reports the same digests, volumes and state as one that selects them by labels. | Test |
 
 ## Dependencies
 

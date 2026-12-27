@@ -11,6 +11,7 @@ mod live;
 mod managed;
 mod operations;
 mod progress;
+mod servers;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "deployment_tests.rs"]
@@ -24,7 +25,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::ArgMatches;
-use ix_cluster::{Cluster, Context, Executor, KubernetesApi, SystemExecutor, Target};
+use ix_cluster::{
+    Cluster, Context, DeploymentContext, Executor, HostPorts, KubernetesApi, SystemExecutor, Target,
+};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
     Change, DeployError, DeployErrorCode, DeployEvent, Helm, ImageOptions, ImagePackage,
@@ -33,14 +36,18 @@ use ix_deploy::{
 };
 use ix_discovery::{
     AuthorizedCharts, Chart, ChartRepository, ChartSource, ChartTag, DeployableRole,
-    DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization, Namespace, PublicChartSource,
-    RegistryCredentialLookup, StoredChart,
+    DeployableSelector, DiscoveredDeployable, DiscoveryError, DiscoveryErrorCode, DiscoveryMode,
+    Ghcr, GhcrOrganization, Namespace, PublicChartSource, RegistryCredentialLookup, StoredChart,
+    select_discovered,
 };
 use ix_lifecycle::EventSink;
 use ix_marketplace::lifecycle::{
     ArtifactLimits, AuthorityStore, CanonicalAdmission, Installer, LocalArtifacts,
 };
-use ix_marketplace::{ContributionKey, ContributionKind, ModuleId};
+use ix_marketplace::{
+    CatalogError, CatalogSource, ContributionKey, ContributionKind, ContributionOffer,
+    ContributionSearchReport, ModuleId, SearchMode,
+};
 use ix_trace_rs::implements;
 
 pub(crate) use catalog::{chart_packages, list, refresh};
@@ -52,6 +59,7 @@ use crate::cluster::Ambient;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use catalog::{Catalog, OfflineCharts};
+use exposure::{Routes, TunnelRoutes};
 
 /// Selection and overrides of one local operation.
 #[allow(
@@ -71,6 +79,8 @@ struct Selected<'a> {
     refresh: bool,
     offline: bool,
     expose: bool,
+    /// Marketplace servers that a short name can also mean. Only `up` takes names that need them.
+    servers: Option<ContributionSearchReport>,
 }
 
 impl<'a> Selected<'a> {
@@ -88,6 +98,7 @@ impl<'a> Selected<'a> {
             refresh: false,
             offline: false,
             expose: false,
+            servers: None,
         }
     }
 
@@ -106,7 +117,13 @@ impl<'a> Selected<'a> {
         })
     }
 
-    fn deployment(systems: &impl Systems, args: &'a ArgMatches) -> Result<Self, HostError> {
+    /// Read a deployment selection. The names of an image selection need every catalog.
+    #[implements("FR-092-AC-5", "FR-186-AC-3")]
+    fn deployment(
+        systems: &impl Systems,
+        args: &'a ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) -> Result<Self, HostError> {
         let mut selected = Self {
             module: module_selection(args)?,
             tags: Tags {
@@ -123,7 +140,31 @@ impl<'a> Selected<'a> {
         if let Some(policy) = systems.up_policy()? {
             policy.enforce(&mut selected, args.get_flag("project"))?;
         }
+        if selected.has_short_names() {
+            let preview = ["plan", "diff", "dry-run"]
+                .into_iter()
+                .any(|mode| args.get_flag(mode));
+            let mode = if selected.offline || preview {
+                SearchMode::Offline
+            } else if selected.refresh {
+                SearchMode::Refresh
+            } else {
+                SearchMode::CacheFirst
+            };
+            let roots = crate::config::invocation_roots(args)?;
+            let servers = servers::search(systems, &roots, mode)?;
+            crate::marketplace::note_skipped(output, servers.skipped())?;
+            selected.servers = Some(servers);
+        }
         Ok(selected)
+    }
+
+    /// Whether the catalogs decide what a name of this image selection means.
+    fn has_short_names(&self) -> bool {
+        !self.from_source
+            && self.module.is_none()
+            && self.names.iter().all(|name| name != "all")
+            && self.names.iter().any(|name| !name.starts_with("oci://"))
     }
 
     /// The selection as the operator wrote it.
@@ -149,6 +190,10 @@ impl<'a> Selected<'a> {
 pub(crate) trait Systems {
     fn up_policy(&self) -> Result<Option<managed::Policy>, DeployError> {
         managed::system()
+    }
+    /// Marketplace registrations whose servers share the deployable names.
+    fn catalog_sources(&self, roots: &ConfigRoots) -> Result<Vec<CatalogSource>, CatalogError> {
+        crate::secrets::catalog::configured_sources(roots.user())
     }
     type Executor: Executor + Sync;
     type Charts<'a>: ChartSource + PublicChartSource
@@ -217,7 +262,7 @@ pub(crate) fn run_observed(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<ExitCode, HostError> {
-    let selected = Selected::deployment(systems, args)?;
+    let selected = Selected::deployment(systems, args, output)?;
     if selected.is_complete()? {
         return Err(if selected.from_source {
             unavailable("Source deployment requires explicitly named checkouts.")
@@ -244,6 +289,7 @@ pub(crate) fn run_observed(
     };
     systems.on_cluster(|executor, cluster| {
         let bound = cluster.deployment_context()?;
+        let inputs = inputs.on_ports(bound.published_ports());
         let plan = if let Some(module) = &selected.module {
             let cluster = bound.identity().to_string();
             with_installer(args, &inputs.roots, |installer| {
@@ -256,13 +302,13 @@ pub(crate) fn run_observed(
             let registry = Ghcr::anonymous()?;
             inputs.preview_plan(&selected, bound.identity().to_string(), &registry)?
         };
-        let helm = Helm::new(executor);
-        let plan = if mode == PreviewMode::Plan {
-            plan
-        } else {
-            helm.resolve_dependencies(plan)?
+        let authority = crate::tunnel::distribution(&inputs.roots);
+        let routes = TunnelRoutes {
+            executor,
+            roots: &inputs.roots,
+            authority: &authority,
         };
-        let preview = helm.preview(bound.context(), plan, mode)?;
+        let preview = previewed(executor, &routes, &bound, plan, mode)?;
         if args.get_flag("json") {
             let mut json = ix_cli_kit::json::encode_canonical(&preview, false)
                 .map_err(HostError::OutputEncoding)?;
@@ -274,6 +320,27 @@ pub(crate) fn run_observed(
             describe(bound.target().name(), preview).as_bytes(),
         )
     })
+}
+
+/// Compare a plan, with the tunnel values that its deployment would carry, to the cluster.
+#[implements("FR-114-AC-1", "FR-129-AC-5")]
+fn previewed(
+    executor: &impl Executor,
+    routes: &impl Routes,
+    bound: &DeploymentContext,
+    mut plan: Plan,
+    mode: PreviewMode,
+) -> Result<Vec<Preview>, HostError> {
+    let helm = Helm::new(executor);
+    if mode != PreviewMode::Plan {
+        plan = helm.resolve_dependencies(plan)?;
+    }
+    let exposed = exposure::preview(routes, bound, &mut plan)?;
+    let mut preview = helm.preview(bound.context(), plan, mode)?;
+    for row in &mut preview {
+        row.tunnel_values = exposed.contains(&row.key);
+    }
+    Ok(preview)
 }
 
 fn describe(cluster: &str, preview: Vec<Preview>) -> String {
@@ -298,6 +365,9 @@ fn describe(cluster: &str, preview: Vec<Preview>) -> String {
         if let Some(path) = row.site_path {
             let _ = writeln!(text, "Site values: {}", path.display());
         }
+        if row.tunnel_values {
+            text.push_str("Tunnel: the recorded exposure stays in place\n");
+        }
         for prerequisite in row.prerequisites {
             let _ = writeln!(text, "Requires {prerequisite}");
         }
@@ -318,8 +388,15 @@ fn describe(cluster: &str, preview: Vec<Preview>) -> String {
 }
 
 /// Host configuration captured once for one invocation.
+#[derive(Clone)]
 struct Inputs {
     roots: ConfigRoots,
+    /// Directory that holds the `values.d` of the selected cluster.
+    values_root: PathBuf,
+    /// Own host data directory of the selected cluster, or `None` when it uses the shared data.
+    data_root: Option<PathBuf>,
+    /// Host ports on which the selected cluster answers.
+    published: HostPorts,
     development_root: PathBuf,
     profile: String,
     settings: BTreeMap<String, String>,
@@ -373,7 +450,8 @@ impl Inputs {
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
         let mut mounts = HostMount::of_profile(&profile, &home);
         let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-        if let Some(root) = cluster_data_root(&home, target.name(), owner) {
+        let data_root = cluster_data_root(&home, target.name(), owner);
+        if let Some(root) = &data_root {
             let shared = home.join(".ix");
             for mount in &mut mounts {
                 if let Ok(below) = Path::new(&mount.host).strip_prefix(&shared) {
@@ -383,6 +461,9 @@ impl Inputs {
         }
         Ok(Self {
             settings: helm_values(&ingress, &mounts),
+            values_root: values_root(roots.user(), target.name(), data_root.is_some()),
+            data_root,
+            published: HostPorts::default(),
             roots,
             development_root,
             profile,
@@ -393,6 +474,52 @@ impl Inputs {
         })
     }
 
+    /// The inputs for a cluster that publishes HTTP and HTTPS on these host ports.
+    #[implements("FR-184-AC-6")]
+    fn on_ports(&self, ports: HostPorts) -> Self {
+        let mut inputs = Self {
+            published: ports,
+            ..self.clone()
+        };
+        if let Some(base) = inputs.settings.get_mut("global.publicBaseUrl")
+            && let Some(address) = published_address(base, &self.hosts, ports)
+        {
+            *base = address;
+        }
+        inputs
+    }
+
+    /// Name the published HTTP port in the default address of identity.
+    ///
+    /// Without a configured public address, the identity chart uses `http://` and its own
+    /// host, so its links would reach port 80 of another cluster.
+    #[implements("FR-184-AC-6")]
+    fn address_identity(&self, mut plan: Plan) -> Result<Plan, HostError> {
+        const ADDRESS: &str = "global.publicBaseUrl";
+        let Some(domain) = self
+            .settings
+            .get("global.internalBaseDomain")
+            .filter(|_| self.published.http() != 80 && !self.settings.contains_key(ADDRESS))
+        else {
+            return Ok(plan);
+        };
+        let address = format!("http://identity.{domain}:{}", self.published.http());
+        let values = serde_json::json!({"global": {"publicBaseUrl": address}});
+        let unaddressed = plan
+            .releases()
+            .iter()
+            .filter(|release| {
+                matches!(release.key().name().as_str(), "auth" | "identity")
+                    && release.value_text(&["global", "publicBaseUrl"]).is_none()
+            })
+            .map(|release| release.key().clone())
+            .collect::<Vec<_>>();
+        for key in unaddressed {
+            plan.add_values(&key, &values)?;
+        }
+        Ok(plan)
+    }
+
     fn source_plan(&self, selected: &Selected<'_>, cluster: String) -> Result<Plan, HostError> {
         let names = selected
             .names
@@ -400,10 +527,10 @@ impl Inputs {
             .map(|name| ReleaseName::try_new(name))
             .collect::<Result<Vec<_>, _>>()?;
         let configured_tag = env::var("IX_IMAGE_TAG").unwrap_or_else(|_| "latest".to_owned());
-        Ok(plan_source(SourceRequest {
+        self.address_identity(plan_source(SourceRequest {
             cluster,
             development_root: &self.development_root,
-            config_root: self.roots.user(),
+            config_root: &self.values_root,
             names: &names,
             options: SourceOptions {
                 namespace: selected.namespace.clone(),
@@ -429,6 +556,7 @@ impl Inputs {
     ) -> Result<Plan, HostError> {
         let catalog = Catalog::open(&self.roots)?;
         let charts = catalog_charts(&catalog, selected, &OfflineCharts, DiscoveryMode::Offline)?;
+        refuse_servers(&charts, selected)?;
         self.plan_images(&catalog, &charts, selected, cluster, packages)
     }
 
@@ -450,6 +578,7 @@ impl Inputs {
             DiscoveryMode::CacheFirst
         };
         let charts = catalog_charts(&catalog, selected, registry, mode)?;
+        refuse_servers(&charts, selected)?;
         self.plan_images(&catalog, &charts, selected, cluster, registry)
     }
 
@@ -468,7 +597,7 @@ impl Inputs {
         }
         let mut sites = BTreeMap::new();
         for name in servers.names() {
-            if let Some(site) = site_values(&self.roots, name)? {
+            if let Some(site) = site_values(&self.values_root, name)? {
                 if selected.rule.is_some() {
                     return Err(managed::denied().into());
                 }
@@ -544,20 +673,17 @@ impl Inputs {
                 Selection::Public(_, repository) => repository.name(),
                 Selection::Cataloged(chart) => chart.pin.repository.name(),
             };
-            let site = site_values(&self.roots, &ReleaseName::try_new(release)?)?;
+            let site = site_values(&self.values_root, &ReleaseName::try_new(release)?)?;
             selections.push((selection, site));
         }
         let mut packages = Vec::new();
         for (selection, site) in selections {
-            let anonymous_public = matches!(&selection, Selection::Public(_, _));
-            let package: StoredChart = match selection {
+            let (package, anonymous_public) = match selection {
                 Selection::Public(organization, repository) => {
-                    catalog
-                        .packages
-                        .select(source, &organization, &repository)?
+                    select_public(catalog, charts, source, &organization, &repository)?
                 }
                 Selection::Cataloged(chart) => {
-                    catalog.packages.package(source, chart.pin.clone())?
+                    (catalog.packages.package(source, chart.pin.clone())?, false)
                 }
             };
             let metadata = &package.chart.metadata;
@@ -597,7 +723,7 @@ impl Inputs {
                 anonymous_public: *anonymous_public,
             })
             .collect();
-        Ok(plan_image(
+        self.address_identity(plan_image(
             cluster,
             packages,
             &ImageOptions {
@@ -640,6 +766,34 @@ fn with_installer<T>(
     )?)
 }
 
+/// Read an explicit repository, and tell whether the selection stayed anonymous.
+///
+/// A private chart has no anonymous resolution, so its cataloged pin is read as its
+/// short name does.
+#[implements("FR-107-AC-7")]
+fn select_public(
+    catalog: &Catalog,
+    charts: &[Chart],
+    source: Option<&dyn PublicChartSource>,
+    organization: &GhcrOrganization,
+    repository: &ChartRepository,
+) -> Result<(StoredChart, bool), DiscoveryError> {
+    let refusal = match catalog.packages.select(source, organization, repository) {
+        Ok(package) => return Ok((package, true)),
+        Err(error) => error,
+    };
+    let cataloged = charts.iter().find(|chart| {
+        chart.pin.organization == *organization && chart.pin.repository == *repository
+    });
+    match (refusal.code(), cataloged) {
+        (
+            DiscoveryErrorCode::Authentication | DiscoveryErrorCode::OfflineCacheMiss,
+            Some(chart),
+        ) => Ok((catalog.packages.package(source, chart.pin.clone())?, false)),
+        _ => Err(refusal),
+    }
+}
+
 /// Cataloged charts. A selection of explicit repositories needs none.
 fn catalog_charts(
     catalog: &Catalog,
@@ -660,6 +814,87 @@ fn catalog_charts(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Refuse each short name that does not mean exactly one chart across both catalogs.
+///
+/// A name that neither catalog has is left to the chart selection, which reports it.
+#[implements("FR-092-AC-4", "FR-092-AC-5")]
+fn refuse_servers(charts: &[Chart], selected: &Selected<'_>) -> Result<(), DiscoveryError> {
+    let Some(servers) = &selected.servers else {
+        return Ok(());
+    };
+    for name in selected
+        .names
+        .iter()
+        .filter(|name| !name.starts_with("oci://"))
+    {
+        let refusal = match select_discovered(charts, servers, DeployableSelector::Name(name)) {
+            Ok(DiscoveredDeployable::Chart(_)) => continue,
+            Ok(DiscoveredDeployable::Server(offer)) => inactive(offer),
+            Err(error) => match error.code() {
+                DiscoveryErrorCode::Missing => continue,
+                DiscoveryErrorCode::Ambiguous => match only_server(charts, servers, name) {
+                    Some(offer) => inactive(offer),
+                    None => DiscoveryError::new(
+                        error.code(),
+                        format!(
+                            "{name} matches more than one chart or marketplace server. Select a \
+                             chart as oci://ghcr.io/<organization>/<repository> or an installed \
+                             server with --server <publisher>/<module>:<name>."
+                        ),
+                    ),
+                },
+                DiscoveryErrorCode::IncompleteCatalog => DiscoveryError::new(
+                    error.code(),
+                    format!(
+                        "A marketplace source cannot be read ({}), so {name} can also be a server \
+                         that IX does not see. Run ix marketplace refresh, or select the chart \
+                         as oci://ghcr.io/<organization>/<repository>.",
+                        servers
+                            .failures()
+                            .iter()
+                            .map(|failure| failure.source.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                ),
+                _ => error,
+            },
+        };
+        return Err(refusal);
+    }
+    Ok(())
+}
+
+/// The offer of a name that one server has at several versions and no chart shares.
+fn only_server<'s>(
+    charts: &[Chart],
+    servers: &'s ContributionSearchReport,
+    name: &str,
+) -> Option<&'s ContributionOffer> {
+    let mut offers = servers
+        .offers()
+        .iter()
+        .filter(|offer| offer.contribution.name.as_str() == name);
+    let first = offers.next()?;
+    let shared = charts
+        .iter()
+        .any(|chart| chart.pin.repository.name() == name);
+    (!shared && offers.all(|offer| offer.contribution == first.contribution)).then_some(first)
+}
+
+/// Refuse a server that only an installed module can deploy.
+fn inactive(offer: &ContributionOffer) -> DiscoveryError {
+    let (module, name) = (&offer.contribution.module, &offer.contribution.name);
+    DiscoveryError::new(
+        DiscoveryErrorCode::Inactive,
+        format!(
+            "{name} is a server of a marketplace module. Install {module}, then select it with \
+             --server {module}:{name}.",
+            name = name.as_str(),
+        ),
+    )
 }
 
 /// Find the one cataloged chart with this release name.
@@ -695,12 +930,8 @@ fn module_selection(args: &ArgMatches) -> Result<Option<(ModuleId, ContributionK
 }
 
 /// Read the operator's optional values for one release.
-fn site_values(
-    roots: &ConfigRoots,
-    name: &ReleaseName,
-) -> Result<Option<(PathBuf, Values)>, DeployError> {
-    let path = roots
-        .user()
+fn site_values(root: &Path, name: &ReleaseName) -> Result<Option<(PathBuf, Values)>, DeployError> {
+    let path = root
         .join("values.d")
         .join(format!("{}.yaml", name.as_str()));
     Ok(read_values(&path)?.map(|values| (path, values)))
@@ -934,11 +1165,65 @@ pub(crate) fn cluster_data_directory(home: &Path, name: &str) -> PathBuf {
 #[implements("FR-184-AC-4")]
 fn cluster_data_root(home: &Path, name: &str, owner: DataOwner) -> Option<PathBuf> {
     let root = cluster_data_directory(home, name);
-    (name != EVERYDAY && (owner == DataOwner::Created || root.is_dir())).then_some(root)
+    (!is_everyday(name) && (owner == DataOwner::Created || root.is_dir())).then_some(root)
 }
 
-/// Cluster that keeps the shared host data.
+/// Directory whose `values.d` applies to one cluster.
+///
+/// A cluster with its own host data has its own site values and reads no shared ones. A
+/// throwaway cluster has the settings of the operator, so it reads the shared ones.
+#[implements("FR-184-AC-7")]
+fn values_root(config: &Path, name: &str, owns_data: bool) -> PathBuf {
+    if owns_data && !crate::ephemeral::is_throwaway(name) {
+        config.join("clusters").join(name)
+    } else {
+        config.to_owned()
+    }
+}
+
+/// A public address of the cluster itself with the host port that answers it.
+///
+/// `None` keeps an address that names any port, whose scheme is published on its default port
+/// or that belongs to another host, such as a tunnel.
+#[implements("FR-184-AC-6")]
+fn published_address(base: &str, hosts: &[String], ports: HostPorts) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    let host = url.host_str()?;
+    let is_local = hosts.iter().any(|suffix| {
+        host.strip_suffix(suffix.as_str())
+            .is_some_and(|label| label.is_empty() || label.ends_with('.'))
+    });
+    let port = match url.scheme() {
+        "https" => ports.https(),
+        "http" => ports.http(),
+        _ => return None,
+    };
+    if !is_local || names_port(base) || url.port_or_known_default() == Some(port) {
+        return None;
+    }
+    url.set_port(Some(port)).ok()?;
+    let mut address = url.to_string();
+    if !base.ends_with('/') && address.ends_with('/') {
+        address.pop();
+    }
+    Some(address)
+}
+
+/// Whether an address names a port. A parsed URL no longer shows the default one.
+fn names_port(address: &str) -> bool {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    // The colons of an IPv6 host are inside its brackets.
+    host.rsplit(']').next().unwrap_or(host).contains(':')
+}
+
+/// Cluster that keeps the shared host data and site values.
 const EVERYDAY: &str = "platform";
+
+fn is_everyday(name: &str) -> bool {
+    name == EVERYDAY
+}
 
 fn invalid(message: &'static str) -> DeployError {
     DeployError::new(DeployErrorCode::Invalid, message)
@@ -954,7 +1239,11 @@ mod cluster_data_tests {
 
     use ix_trace_rs::trace;
 
-    use super::{DATA_VARIABLES, DataOwner, HostMount, cluster_data_root};
+    use ix_cluster::HostPorts;
+
+    use super::{
+        DATA_VARIABLES, DataOwner, HostMount, cluster_data_root, published_address, values_root,
+    };
 
     #[trace("FR-184-AC-4")]
     #[test]
@@ -971,6 +1260,43 @@ mod cluster_data_tests {
         std::fs::create_dir_all(home.join(".ix/clusters/platform"))?;
         assert_eq!(cluster_data_root(home, "other", Recorded), own);
         assert_eq!(cluster_data_root(home, "platform", Recorded), None);
+        Ok(())
+    }
+
+    #[trace("FR-184-AC-7")]
+    #[test]
+    fn a_cluster_with_its_own_data_reads_only_its_own_site_values() {
+        let config = Path::new("/config/ix");
+        let own = config.join("clusters/other");
+        assert_eq!(values_root(config, "other", true), own);
+        for (name, owns_data) in [("other", false), ("platform", false), ("ix-e2e-1f", true)] {
+            assert_eq!(values_root(config, name, owns_data), config, "{name}");
+        }
+    }
+
+    #[trace("FR-184-AC-6")]
+    #[test]
+    fn a_public_address_of_the_cluster_names_its_host_port() -> Result<(), ix_cluster::Error> {
+        let hosts = ["dev.ix".to_owned(), "luna.ix".to_owned()];
+        let chosen = HostPorts::resolve(Some("8080"), Some("8443"))?;
+        let address = |base| published_address(base, &hosts, chosen);
+        for (base, expected) in [
+            ("https://identity.dev.ix", "https://identity.dev.ix:8443"),
+            ("https://luna.ix/app/", "https://luna.ix:8443/app/"),
+            ("http://identity.dev.ix", "http://identity.dev.ix:8080"),
+        ] {
+            assert_eq!(address(base).as_deref(), Some(expected));
+            assert_eq!(published_address(base, &hosts, HostPorts::default()), None);
+        }
+        for kept in [
+            "https://identity.dev.ix:9443",
+            "https://identity.dev.ix:443",
+            "http://identity.dev.ix:80/app",
+            "https://cloud.example.dev",
+            "https://notdev.ix",
+        ] {
+            assert_eq!(address(kept), None, "{kept}");
+        }
         Ok(())
     }
 

@@ -8,9 +8,6 @@ description = "Typed catalog discovery, search and index generation for IX"
 repository = "https://github.com/agent-ix/ix-cli"
 publish = false
 
-[features]
-catalog-writer-draft = []
-
 [dependencies]
 hex = "0.4.3"
 ix-lifecycle = { path = "../ix-lifecycle" }

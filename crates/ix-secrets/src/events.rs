@@ -121,12 +121,14 @@ impl<'a> Observation<'a> {
         self.sink.emit(SecretEvent::Backend(state));
     }
 
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
     pub(crate) fn store(&mut self, subject: AgeStore, from: AgeStoreState, to: AgeStoreState) {
         self.report.store = Some((subject, to));
         self.sink
             .emit(SecretEvent::Store(Transition::new(subject, from, to)));
     }
 
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "macos-age")))]
     pub(crate) fn committed(
         &mut self,
         store: AgeStore,

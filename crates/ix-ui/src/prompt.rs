@@ -217,14 +217,16 @@ struct PromptState {
 impl Renderer {
     /// Run a prompt with normalized keys and a caller-owned writer.
     ///
-    /// A noninteractive surface or nonterminal input returns Cancelled without
-    /// reading a key. The caller remains responsible for mutation policy.
+    /// Nonterminal input, or a surface that cannot ask this prompt, returns
+    /// Cancelled without reading a key. A terminal next to a machine result asks
+    /// a confirmation in plain text and no other prompt. The caller remains
+    /// responsible for mutation policy.
     ///
     /// # Errors
     ///
     /// Returns an error from the writer or supplied key reader.
     #[implements("FR-048-AC-8")]
-    #[implements("FR-048-AC-10", "FR-082-AC-5")]
+    #[implements("FR-048-AC-10", "FR-048-AC-13", "FR-082-AC-5")]
     pub fn prompt(
         self,
         writer: &mut impl Write,
@@ -232,11 +234,20 @@ impl Renderer {
         prompt: Prompt<'_>,
         mut key: impl FnMut() -> io::Result<Key>,
     ) -> io::Result<PromptAnswer> {
-        if !input_terminal || !self.capabilities.interactive() {
+        if !input_terminal || !self.capabilities.asks(prompt.kind) {
             return Ok(PromptAnswer::Cancelled);
         }
 
         let mut state = PromptState::new(prompt.kind);
+        if !self.capabilities.interactive() {
+            write_plain(writer, &self.prompt_view(prompt, &state, None))?;
+            loop {
+                if let Some(answer) = state.press(prompt.kind, key()?) {
+                    write_plain(writer, &format!(" › {}", frozen(prompt.kind, &answer)))?;
+                    return Ok(answer);
+                }
+            }
+        }
         let mut view = LiveFrame::new(writer, self.capabilities);
         loop {
             view.draw(&self.prompt_view(prompt, &state, None))?;
@@ -275,7 +286,7 @@ impl Renderer {
         prompt: Prompt<'_>,
         mut cancelled: Option<&mut dyn FnMut() -> bool>,
     ) -> io::Result<PromptAnswer> {
-        if !input_terminal || !self.capabilities.interactive() {
+        if !input_terminal || !self.capabilities.asks(prompt.kind) {
             return Ok(PromptAnswer::Cancelled);
         }
         let mut mode = RawMode::enter()?;
@@ -525,6 +536,14 @@ fn confirm_key(default: bool, key: Key) -> Option<PromptAnswer> {
     } else {
         PromptAnswer::Declined
     })
+}
+
+/// Write lines to a terminal in raw mode, which needs an explicit carriage return.
+fn write_plain(writer: &mut impl Write, text: &str) -> io::Result<()> {
+    for line in text.lines() {
+        write!(writer, "{line}\r\n")?;
+    }
+    writer.flush()
 }
 
 fn frozen(kind: PromptKind<'_>, answer: &PromptAnswer) -> String {

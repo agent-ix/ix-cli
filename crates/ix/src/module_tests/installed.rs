@@ -190,14 +190,9 @@ impl State {
     }
 
     /// Trust and activate `package` in `scope`, and return the digest of the installed artifact.
-    ///
-    /// The default build links the unpacked package, because it installs nothing from a catalog.
     fn install(&self, scope: &InstallScope, package: &Published) -> Result<ArtifactDigest> {
-        if cfg!(feature = "catalog-writer") {
-            self.admit_closure(scope, &[package], Change::Install)?;
-            return Ok(package.digest.clone());
-        }
-        self.admit_link(scope, package, Change::Install)
+        self.admit_closure(scope, &[package], Change::Install)?;
+        Ok(package.digest.clone())
     }
 
     fn admit_link(
@@ -333,7 +328,7 @@ impl State {
     }
 }
 
-/// The directory that the default build links for `package`.
+/// The unpacked directory of `package`, for an install through a link.
 fn linked_directory(package: &Published) -> PathBuf {
     package.file.with_extension("linked")
 }
@@ -423,6 +418,18 @@ impl ix_marketplace::PackageFetcher for InstrumentSource {
     ) -> std::result::Result<Vec<u8>, ix_marketplace::CatalogError> {
         Ok(self.package.clone())
     }
+
+    fn fetch_release_asset(
+        &self,
+        _: &ix_marketplace::PackageRelease,
+        _: &ix_marketplace::PackageLocation,
+        _: usize,
+    ) -> std::result::Result<Vec<u8>, ix_marketplace::CatalogError> {
+        Err(ix_marketplace::CatalogError::new(
+            ix_marketplace::CatalogErrorCode::FetchFailed,
+            "the index names no GitHub release",
+        ))
+    }
 }
 
 /// A private catalog that assigns the root `meter`, read once into the cache.
@@ -511,10 +518,6 @@ fn a_cached_assignment_names_its_absent_module_until_the_source_is_removed() -> 
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to approve and install an assigned module"
-)]
 #[trace("FR-200-AC-4", "FR-200-AC-7", "FR-201-AC-3", "FR-202-AC-5")]
 fn an_assigned_module_needs_its_own_approval_and_dispatches_after_it() -> Result {
     let AssignedCatalog {
@@ -1037,10 +1040,6 @@ fn revoked_trust_stays_revoked_until_a_new_activation_and_grant() -> Result {
 
 #[trace("FR-064-AC-4", "FR-130-AC-2")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer, because only a catalog closure has a dependency"
-)]
 fn revoked_trust_of_a_dependency_refuses_the_module_that_needs_it() -> Result {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;

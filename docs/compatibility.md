@@ -7,7 +7,8 @@ type: reference
 This compatibility baseline records the npm `ix` command surface at `091ba35d93d3d7b74d9e5813a2f8df3a31171c9c`. Use the observed arguments, streams, exits and state changes to verify the Rust migration.
 
 This inventory is the migration baseline. It does not describe first-release
-availability. The first Rust release has no configured live identity backend,
+availability. The [parity report](./parity-report.md) gives the result of each
+route in the Rust host. The first Rust release has no configured live identity backend,
 so `ix local auth` and the optional `agent-ix/auth` module are unavailable.
 
 The built binary exposes 63 command paths. The [parity plan](https://linear.app/agent-ix/document/ix-command-parity-baseline-and-migration-decisions-850b35e80c96) lists 59 of them. The same Vite build also emits `login`, `logout`, `update` and `whoami`. The [argv fixture](../tests/compatibility/argv.tsv) records each command's usage and complete help flag spellings, including short forms and required options. `--config-root` and `--no-project-config` appear in every help result. Their effects depend on how each command enters `BaseCommand`.
@@ -102,6 +103,29 @@ Each command's `--help` writes to stdout and exits `0`. Listings generally use s
 
 The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-5](../spec/functional/core/FR-020-core-plugin-schema.md#acceptance-criteria). The npm teardown exits `0` after a name mismatch. [FR-006](../spec/functional/local/FR-006-cluster-down.md) specifies a nonzero exit.
 
+## Mismatch record
+
+[mismatches.tsv](../tests/compatibility/mismatches.tsv) has at least one case for each of the 63 commands. Each row has the arguments, the exit status and output streams of npm and Rust, a disposition, the acceptance criterion that decides a difference, and a note.
+
+| Disposition | Meaning |
+| --- | --- |
+| `same` | Both hosts give the same exit status on the same streams. |
+| `differs` | The named criterion requires the Rust result. |
+| `unavailable` | The command is present, but the first Rust release has no identity service to complete it. |
+| `module` | An optional module supplies the command. |
+
+The replay runs every row on both hosts, each time in an empty home without `docker`, `kind`, `kubectl`, Helm, Git or an editor on `PATH`. It fails when a result differs from its row, a command has no row or a criterion does not exist. The record therefore covers refusals and local results. It does not compare effects on a cluster or the text of a message. A row names the criterion for its exit status and streams. The same command can differ in other behavior that another criterion defines.
+
+Most rows move a failure from stdout to stderr. These change the exit status from success to failure, so a script can notice them:
+
+- `local cluster down` when `kind` cannot run.
+- `local auth config` `show` and `list` commands, and `tunnel status`, when the cluster cannot be read.
+- `secrets rm` on the shared age store before a takeover.
+- `logout` and `whoami` without the optional `agent-ix/auth` module.
+- `elements new` without Git.
+
+The [parity report](./parity-report.md) describes the other differences of each command and gives the results of the cluster, terminal, migration, offline and synthetic program suites. The replay prints the median startup time of ten runs of both hosts with `--nocapture`.
+
 ## Settings the npm `ix` stored as true
 
 The baseline reads any nonempty text as true for three settings. A user who
@@ -144,7 +168,7 @@ These names appear in the specifications, README or migration plan.
 | Path                                     | Baseline                                                                      | Migration classification                                                                                                                                                        |
 | ---------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `local cluster up`                       | Help is absent, exit `2`. `local init` calls cluster bootstrap.               | Spec-only spelling in [FR-004](../spec/functional/local/FR-004-cluster-subcommand-group.md) and [FR-005](../spec/functional/local/FR-005-cluster-up.md). Preserve `local init`. |
-| `local auth kubeconfig rotate`           | Help is absent, exit `2`.                                                     | Spec-only in [FR-045](../spec/functional/local/FR-045-auth-kubeconfig-rotate.md).                                                                                               |
+| `local auth kubeconfig rotate`           | Help is absent, exit `2`.                                                     | Added in Rust by [FR-045](../spec/functional/local/FR-045-auth-kubeconfig-rotate.md).                                                                                           |
 | `workflow`, `flow`                       | Help is absent, exit `2`. The package declares an empty `oclif.plugins` list. | README describes a preinstalled workflow plugin. The migration plan delivers optional `ix flow`.                                                                                |
 | `init`, `init admin`, top-level `auth …` | Historical spellings in the migrated command table.                           | [FR-001](../spec/functional/local/FR-001-migrated-commands.md) locates these operations in the `local` tree.                                                                    |
 
@@ -190,12 +214,11 @@ The replay uses a temporary home, isolated XDG roots and the `age-file` backend.
 
 The [kind suite](../crates/ix/tests/local_kind.rs) runs source deployment, halt,
 power and teardown of [IT-003](../spec/integration/IT-003-local-environment-lifecycle.md)
-against two disposable clusters that it creates and deletes. It needs the
-`catalog-writer` feature, Docker,
-`kind`, `kubectl` and Helm on `PATH`.
+against two disposable clusters that it creates and deletes. It needs Docker, `kind`, `kubectl`
+and Helm on `PATH`.
 
 ```sh
-cargo test --locked -p ix --features catalog-writer --test local_kind -- --ignored
+cargo test --locked -p ix --test local_kind -- --ignored
 ```
 
 ## Examples from the pinned archive

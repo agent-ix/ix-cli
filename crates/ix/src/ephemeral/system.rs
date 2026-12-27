@@ -14,10 +14,10 @@ use ix_cluster::{Cancellation, CommandRequest, Executor, Program, SystemExecutor
 use ix_trace_rs::implements;
 
 use super::record::Claim;
-use super::redact::Redactor;
 use super::session::{Environment, Failure, Remaining};
 use super::teardown::{self, Places};
 use crate::deployment::DATA_VARIABLES;
+use ix_cluster::Redactor;
 
 const STEP: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "linux", target_os = "macos"))]

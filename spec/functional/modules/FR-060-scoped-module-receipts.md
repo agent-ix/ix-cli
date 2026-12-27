@@ -65,11 +65,9 @@ host derives module storage namespaces under
 credential references or grant identifiers where needed. They carry no
 credential values.
 
-While a previous Rust release is a supported rollback target, the
-marketplace shall publish only state formats that release can reopen while
-enforcing the current approvals, activation and revocation rules.
-[Native distribution rollback](../host/FR-057-distribution-update-and-parity.md)
-owns the compatibility window and incompatible-format refusal.
+The formats move forward only. An earlier `ix` need not read the state that a
+later one wrote. [Native distribution](../host/FR-057-distribution-update-and-parity.md)
+refuses to switch to a binary that does not read the formats of the active one.
 
 ### Persisted lifecycle records
 
@@ -80,9 +78,9 @@ alone grants no authority.
 
 | Record | Binding the reader and writer shall preserve |
 |---|---|
-| Module generation v1 | `version`, canonical `scope` (root and optional project), generation `id`, `receipts` and `active`. Each activation binds `module`, activation `id`, `receipt` and the exact `trust` pairs of receipt and trust ID for its closure. |
+| Module generation, version 1 or 2 | `version`, canonical `scope` (root and optional project), generation `id`, `receipts` and `active`. Each activation binds `module`, activation `id`, `receipt` and the exact `trust` pairs of receipt and trust ID for its closure. Version 2 also binds `history` under [FR-208](./FR-208-report-module-state.md). |
 | Publication v1 | Enrollment binds scope to store. Current and serial records bind version and generation ID. Intent binds version, scope, predecessor, successor, phase and affected receipts. [FR-063](./FR-063-recover-module-publication.md) governs recovery. Reading for compatibility never commits or retires an intent. |
-| Module authority v1 | [FR-130](./FR-130-persist-operator-authority.md) binds `version`, `root`, high-water `serial`, `trust` and `grants`. Keep exact trust IDs, artifacts and origins, activation-specific operation bindings and revocations. Neither receipt verification nor an old generation restores a revoked ID. |
+| Module authority, version 1 or 2 | [FR-130](./FR-130-persist-operator-authority.md) binds `version`, `root`, high-water `serial`, `trust` and `grants`. Keep exact trust IDs, artifacts and origins, activation-specific operation bindings and revocations. Version 2 also binds `registrations`. Neither receipt verification nor an old generation restores a revoked ID. |
 | Withdrawal decisions | The existing unversioned array per registration retains each module, version, digests, status, reason, optional replacement and revision under [FR-203](../catalog/FR-203-withdrawn-releases.md). Check it offline, even after source removal. Reusing a source ID at another location never transfers or lifts a decision. |
 
 The trust record shall retain each scope, artifact, origin and trust ID.
@@ -136,83 +134,56 @@ and require fresh verified approval before use. No approval clears a withdrawal.
 The host shall continue to enforce [FR-201](../optional/FR-201-tool-module-environment.md)
 and require a current authorization for each dependency before dispatch.
 
-### Writes during the supported rollback window
+### Catalog receipts and their registration
 
-Before any durable change the marketplace shall determine whether the pinned
-reader can enforce the whole resulting state under the same approvals.
-This includes trust and grant changes, install, link, activation, update,
-module rollback, removal, recovery, source registration and index refresh.
-The decision covers every affected scope and dependency under the same
-publication and authority guards as the change.
+The marketplace shall install catalog releases in every build. Every publication
+writes a generation of version 2, in which a catalog receipt needs a trust
+decision that binds its registration. The receipt records the exact registration,
+provenance classification, review and approved root assignments. Publication
+pointers, intents, allocator serials and scope enrollment retain their version 1
+wire forms.
 
-With `rust-v0.1.0` pinned, the candidate shall write the original receipt
-shape for representable changes, including installation and activation of a
-trusted local link with an ordinary route, replacement of that link and
-revocation of its trust or operation grant. The previous host must enforce
-the same allow and deny decisions. Mandatory authority that it cannot enforce
-makes the change unrepresentable, even if it can parse every file. Examples
-include a new approval that requires a registration binding or a review,
-an assignment that authorizes additional variables, and a decision that
-depends on a withdrawal unknown to that reader.
-
-For such a change the candidate shall return `rollback_incompatible` (Refused)
-with the affected record kind and pinned reader before the first persistent
-effect. This includes accepting an index that needs a new durable withdrawal
-decision. Refuse the whole refresh before publishing a snapshot or changing
-the decision ledger. Keep prior blocks effective. Refusal leaves enrollment,
-serials, content, intents, pointers, generations, authority, caches and decisions
-unchanged. The host shall neither discard richer fields nor move decisions
-into a file the pinned reader ignores to permit a write or switch.
-It shall never authorize installation or execution from an index it refused.
-A successful read of richer state does not authorize changing it in this
-window. Recovery requiring an incompatible write stays blocked pending a
-separately approved recovery plan.
-
-Any future writer of additional authority shall use an explicit new format
-under a separately approved window and recovery plan. This contract permits
-no automatic migration or change of rollback target.
-
-### Draft registered catalog writer
-
-The private `catalog-writer-draft` build is for qualification in a
-disposable root. The default build retains the supported window above.
-Neither the draft capability nor a successful test authorizes distribution,
-conversion of a live root, or any change to the supported rollback reader.
-
-The draft creates a generation v2 when publishing a registered catalog
-receipt. Its envelope remains scoped and its receipt records the exact
-registration, provenance classification, review and approved root assignments.
-It preserves typed receipt IDs, closure edges and active bindings. The scope
-continues to write v2 after removal of the last registered receipt. Publication
-pointers, intents, allocator serials and scope enrollment retain their v1
-wire forms. Standalone local links continue to use v1 when the scope has never
-published v2. Original and enriched v1 inputs remain readable without a
-rewrite, and the draft does not automatically rewrite historic enriched v1
-generations to v2.
-
-Approving a catalog plan persists a v2 authority record. Its
+Approving a catalog plan persists an authority record of version 2. Its
 `registrations` map keys exact trust IDs to registration, party, review and
 assignments. A later receipt can use an ID only for the matching scope,
 artifact and recorded approvals. A different registration or assigned
 environment requires a new decision. Revocation removes the grant and its
-binding and keeps the authority record at v2. Ordinary isolated v1 roots
-continue to accept explicit link, operation-grant and revocation writes.
+binding and keeps the authority record at version 2. The marketplace shall
+refuse a trust decision for a catalog artifact without this binding with
+`approval_required`.
 No root-version-only preapproval may authorize a catalog plan. Approval must
 cover the exact scoped selection, lock, digests and provenance presented.
 The approval prompt shows the source ID and the full registration fingerprint,
 including when the same ID is registered at a different location. It does not
 print the private endpoint or credential reference.
-Publication of new withdrawal decisions remains refused pending a compatible
-decision-ledger and recovery design.
 
-Generation v2 is a known format in every build. The default build does not
-support it. It shall refuse to list, use, repair or change a scope whose
-selected generation is a valid v2 with `rollback_incompatible`, and shall
-leave the stored bytes unchanged. An invalid v2 generation and every other
-version yield `state_invalid`.
-Damage elsewhere shall not hide this refusal. Repair of a lost authority lock
-shall examine every retained generation of every scope, and shall restore
-nothing while one of them is a valid v2.
+If the registration of a planned catalog artifact is unavailable, then the
+marketplace shall refuse the plan with `release_metadata_unavailable` before the
+first persistent effect.
+
+### Changes to a scope with version 1 receipts
+
+Every lifecycle change shall work in a scope that retains receipts of an earlier
+`ix`. This includes install, link, activation, update, module rollback, removal,
+repair, reclaim, source registration and index refresh. The marketplace shall
+carry each retained receipt into the next generation with its members unchanged.
+It shall neither add evidence to a receipt nor drop recorded evidence.
+
+An original catalog receipt has no registration. Its unproven authority denies
+its use with `trust_denied`, and blocks no other module. An enriched catalog
+receipt remains usable until the next publication in its scope. After that, use
+needs a trust decision that binds the registration.
+A fresh approved install of the same release supplies that decision. The operator
+can then uninstall the unproven receipt.
+
+### Withdrawal decisions
+
+The marketplace shall write new withdrawal decisions to the ledger of the exact
+registration before it publishes the catalog snapshot, so the ledger is never
+older than the published snapshot. An interrupted refresh can therefore apply a
+decision early, including a `lifted` one, but cannot lose one. Recovery from a
+mistaken decision is a `lifted` record with a higher revision under
+[FR-203](../catalog/FR-203-withdrawn-releases.md).
 
 ## Acceptance Criteria
 
@@ -224,9 +195,10 @@ nothing while one of them is a valid v2.
 | FR-060-AC-4 | Reopening a record with an unknown field, a scope different from the containing store, a malformed identity or an unsupported format produces `state_invalid`. None yields an authorized binding. | Test |
 | FR-060-AC-5 | Original linked, original catalog, review and registration, enriched and assigned receipts in user and project scopes reopen without writes. Exact receipt, activation, closure, trust and grant IDs survive. Missing evidence yields no privileged variables or reserved routes. An unbound catalog artifact cannot start, even after source ID reuse. | Test |
 | FR-060-AC-6 | A blocked release remains blocked offline after source removal. A higher lifted revision permits use only with valid authority. Restoring a retained activation after trust or grant revocation never restores the revoked rights. | Test |
-| FR-060-AC-7 | Each incompatible install, update, grant expansion or withdrawal refresh returns `rollback_incompatible` with zero persisted changes. Repeat with a retained receipt that would lose an assignment, an environment grant or a registration. The refusal precedes publication in every scope. | Test |
+| FR-060-AC-7 | Approve and install a catalog release. The generation and the authority record have version 2, and both hold the same registration, party, review and assignments. A link, a rollback and a removal write version 2 too. A changed registration or review needs a new approval. A direct trust request for a catalog artifact returns `approval_required`, and a plan without a registration returns `release_metadata_unavailable`. Both change no byte. | Test |
 | FR-060-AC-8 | In a retained generation, a duplicate field, a partial extension, a mismatched link and party, a wrong-length registration or a broken dependency binding produces `state_invalid`. No operation uses that generation or changes the state to repair it. | Test |
-| FR-060-AC-9 | Read, repair and change a scope whose selected generation is a valid v2 with the default build. Each operation returns `rollback_incompatible` and changes no byte. A v2 generation with an undeclared field and a generation of version 3 return `state_invalid`. Remove the authority lock, keep a valid v2 in one scope, and damage another scope, an enrollment or the pointer of the same scope. Repair of the lock returns `rollback_incompatible` and creates no lock. | Test |
+| FR-060-AC-9 | Start from a version 1 scope with an original catalog receipt and its version 1 authority. The receipt is listed as `trust_denied` and cannot start. Repair and reclaim succeed, and so do an install of another catalog module, a link and a removal. The original receipt keeps its members in each new generation. A fresh approved install of the same release makes the module start, and the original receipt can then be uninstalled. | Test |
+| FR-060-AC-10 | Refresh a catalog that withdraws an installed release. The ledger of that registration holds the decision and the release is blocked offline, before and after the source is removed. A higher `lifted` revision permits its use again. An index that conflicts with a recorded revision changes neither the ledger nor the snapshot. | Test |
 
 ## Dependencies
 

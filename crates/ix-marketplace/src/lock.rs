@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::index::encode;
 use crate::release::{canonicalize_contributions, declares};
-use crate::storage::{open_regular, read_bounded};
+use crate::storage::{open_regular, publish_bytes, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogError, CatalogErrorCode, ContributionDeclaration, ModuleId,
     TargetPlatform,
@@ -240,6 +240,36 @@ impl ResolutionLock {
             }
         })?;
         Self::decode(&bytes, expected_scope)
+    }
+
+    /// Writes the lock in one step. An existing path must hold a valid lock for the same scope.
+    ///
+    /// # Errors
+    /// Returns a lock diagnostic for a path with other content, and `write_failed` if the file
+    /// cannot be published.
+    #[implements("FR-115-AC-8")]
+    pub fn write_file(&self, path: &Path) -> Result<(), CatalogError> {
+        let failed = |error: Option<std::io::Error>| {
+            let failure = CatalogError::new(
+                CatalogErrorCode::WriteFailed,
+                "could not write the resolution lock",
+            );
+            match error {
+                Some(error) => failure.with_context("io", error.kind().to_string()),
+                None => failure,
+            }
+        };
+        match path.symlink_metadata() {
+            Ok(_) => drop(Self::read_file(path, &self.scope())?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(Some(error))),
+        }
+        let directory = match path.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => return Err(failed(None)),
+        };
+        publish_bytes(directory, path, &self.encode()?).map_err(|_| failed(None))
     }
 
     /// Decodes and validates a lock for the independently selected scope.

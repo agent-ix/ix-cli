@@ -11,7 +11,10 @@ use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
-use crate::error::{conflict, invalid};
+use crate::effects::unclassified;
+use crate::error::{conflict, invalid, unavailable};
+use crate::kube::fields;
+use crate::operator::{self, Membership};
 use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
 
 const MAX_RESOURCES: usize = 2048;
@@ -45,11 +48,11 @@ pub enum HookDeletion {
 pub struct Content([u8; 32]);
 
 impl Content {
-    /// Read a serialized object and bind its payload to `namespace`.
+    /// Read a serialized object and bind its payload to `namespace`, unless it has none.
     ///
     /// # Errors
     /// Refuses bytes that do not contain one object with metadata.
-    pub fn parse(bytes: &[u8], namespace: &Namespace) -> Result<Self, DeployError> {
+    pub fn parse(bytes: &[u8], namespace: Option<&Namespace>) -> Result<Self, DeployError> {
         let body = yaml_serde::from_slice::<yaml_serde::Value>(bytes)
             .ok()
             .and_then(|body| serde_json::to_value(body).ok())
@@ -57,7 +60,7 @@ impl Content {
         Self::bind(body, namespace)
     }
 
-    fn bind(body: serde_json::Value, namespace: &Namespace) -> Result<Self, DeployError> {
+    fn bind(body: serde_json::Value, namespace: Option<&Namespace>) -> Result<Self, DeployError> {
         let mut body = bound(body, namespace)?;
         body.sort_all_objects();
         let bytes = serde_json::to_vec(&body).map_err(|_| malformed())?;
@@ -70,13 +73,29 @@ impl Content {
 /// Write the effective namespace into an object that may omit it.
 fn bound(
     mut body: serde_json::Value,
-    namespace: &Namespace,
+    namespace: Option<&Namespace>,
 ) -> Result<serde_json::Value, DeployError> {
-    body.get_mut("metadata")
+    let metadata = body
+        .get_mut("metadata")
         .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(malformed)?
-        .insert("namespace".to_owned(), namespace.as_str().into());
+        .ok_or_else(malformed)?;
+    if let Some(namespace) = namespace {
+        metadata.insert("namespace".to_owned(), namespace.as_str().into());
+    }
     Ok(body)
+}
+
+/// Whether Kubernetes sets the policy `Always` for an image that states none.
+///
+/// The tag decides, also beside a digest. Only a digest without a tag has a fixed content.
+fn pulls_by_default(image: &str) -> bool {
+    let name = image.rsplit('/').next().unwrap_or(image);
+    let (tagged, digest) = name
+        .split_once('@')
+        .map_or((name, None), |(tagged, digest)| (tagged, Some(digest)));
+    tagged
+        .split_once(':')
+        .map_or(digest.is_none(), |(_, tag)| tag == "latest")
 }
 
 struct Rendered {
@@ -95,6 +114,8 @@ pub(crate) struct Binding {
     pub(crate) workload: Option<Namespace>,
     /// Whether each document names the bundled child that renders it.
     pub(crate) bundled: bool,
+    /// Whether the release may hold the scoped operator profile.
+    pub(crate) operator: bool,
 }
 
 /// Redacted scope of a rendered chart in a specific Helm operation mode.
@@ -134,6 +155,25 @@ impl RenderScope {
         self.objects.keys()
     }
 
+    /// Each namespace that holds an object of this render, once.
+    pub(crate) fn namespaces(&self) -> BTreeSet<&Namespace> {
+        self.objects
+            .keys()
+            .filter_map(ObjectKey::namespace)
+            .collect()
+    }
+
+    /// Refuse a render that holds only a part of the scoped operator profile.
+    #[implements("FR-215-AC-3")]
+    pub(crate) fn require_whole_profile(&self) -> Result<(), DeployError> {
+        if self.binding.operator && !operator::is_whole(self.objects()) {
+            return Err(conflict(
+                "The auth chart renders only a part of the scoped operator profile.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether the selected operation renders this object.
     #[must_use]
     pub fn contains(&self, key: &ObjectKey) -> bool {
@@ -166,6 +206,43 @@ impl RenderScope {
                     && matches!(key.kind(), "Deployment" | "DaemonSet" | "StatefulSet")
             })
             .map(|(key, object)| (key, object.child.as_ref()))
+    }
+
+    /// Images that the rendered pods run, when no pod needs a registry to start.
+    ///
+    /// # Errors
+    /// Refuses a container without an image and one whose pull policy always reads the registry.
+    #[implements("FR-066-AC-8")]
+    pub fn cached_images(&self) -> Result<BTreeSet<String>, DeployError> {
+        let mut images = BTreeSet::new();
+        for (key, object) in &self.objects {
+            let spec = match key.kind() {
+                "Pod" => "/spec",
+                "Deployment" | "DaemonSet" | "StatefulSet" | "ReplicaSet" | "Job" => {
+                    "/spec/template/spec"
+                }
+                "CronJob" => "/spec/jobTemplate/spec/template/spec",
+                _ => continue,
+            };
+            let spec = object.body.pointer(spec).ok_or_else(malformed)?;
+            for container in fields(spec, "containers").chain(fields(spec, "initContainers")) {
+                let image = container
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(malformed)?;
+                let policy = container
+                    .get("imagePullPolicy")
+                    .and_then(serde_json::Value::as_str);
+                if policy.map_or_else(|| pulls_by_default(image), |policy| policy == "Always") {
+                    return Err(unavailable(format!(
+                        "Image {image} is pulled on every start, so it cannot run offline. \
+                         Set imagePullPolicy to IfNotPresent or Never, or use a fixed tag."
+                    )));
+                }
+                images.insert(image.to_owned());
+            }
+        }
+        Ok(images)
     }
 
     /// Address of each concrete host that a rendered Ingress declares, once.
@@ -213,7 +290,9 @@ impl RenderScope {
             .collect()
     }
 
-    pub(crate) const fn registry_pull(&self) -> bool {
+    /// Whether a rendered pod pulls with the managed registry Secret, which needs a token.
+    #[must_use]
+    pub const fn registry_pull(&self) -> bool {
         self.registry_pull
     }
 
@@ -237,7 +316,7 @@ impl RenderScope {
         let created = self
             .objects()
             .filter(|key| key.kind() == kind)
-            .map(|key| (key.namespace().as_str(), key.name()))
+            .filter_map(|key| Some((key.namespace()?.as_str(), key.name())))
             .collect::<BTreeSet<_>>();
         references
             .iter()
@@ -284,6 +363,55 @@ impl RenderScope {
         self.collect_document(&text[start..], &mut count)
     }
 
+    /// Classify one object that the operation writes and refuse one without authority.
+    #[implements("FR-112-AC-1", "FR-215-AC-2", "FR-215-AC-4")]
+    fn admitted_key(
+        &self,
+        object: &ManifestObject,
+        body: &serde_json::Value,
+    ) -> Result<ObjectKey, DeployError> {
+        let (version, kind, name) = (&object.api_version, &object.kind, &object.metadata.name);
+        let membership = |key: &ObjectKey| {
+            if self.binding.operator {
+                operator::membership(key, body)
+            } else {
+                Membership::Unlisted
+            }
+        };
+        let differs =
+            || conflict("The auth chart changes an object of the scoped operator profile.");
+        if let Some(key) = ObjectKey::cluster_scoped(version, kind, name) {
+            return match membership(&key) {
+                Membership::Exact => Ok(key),
+                Membership::Differs => Err(differs()),
+                Membership::Unlisted => Err(unclassified()),
+            };
+        }
+        let namespace = match &object.metadata.namespace {
+            Some(namespace) => Namespace::try_new(namespace)
+                .map_err(|_| invalid("Invalid rendered Kubernetes namespace."))?,
+            None => self.binding.release.namespace().clone(),
+        };
+        let foreign = self
+            .binding
+            .workload
+            .as_ref()
+            .is_some_and(|admitted| *admitted != namespace);
+        let outside = || conflict("A rendered object is outside the admitted workload namespace.");
+        let key = ObjectKey::try_new(version, kind, namespace, name)
+            .map_err(|error| if foreign { outside() } else { error })?;
+        match membership(&key) {
+            Membership::Exact => Ok(key),
+            // A recorded revision is evidence. Its access objects stay exact.
+            Membership::Differs if self.binding.workload.is_some() || key.is_access() => {
+                Err(differs())
+            }
+            Membership::Unlisted if foreign => Err(outside()),
+            Membership::Unlisted if key.is_access() => Err(unclassified()),
+            Membership::Unlisted | Membership::Differs => Ok(key),
+        }
+    }
+
     fn collect_document(&mut self, document: &str, count: &mut usize) -> Result<(), DeployError> {
         *count += 1;
         if *count > MAX_RESOURCES + 1 {
@@ -317,27 +445,7 @@ impl RenderScope {
             Hook::Regular => None,
             Hook::Active(deletion) => Some(deletion),
         };
-        let namespace = match object.metadata.namespace {
-            Some(namespace) => Namespace::try_new(&namespace)
-                .map_err(|_| invalid("Invalid rendered Kubernetes namespace."))?,
-            None => self.binding.release.namespace().clone(),
-        };
-        if self
-            .binding
-            .workload
-            .as_ref()
-            .is_some_and(|admitted| *admitted != namespace)
-        {
-            return Err(conflict(
-                "A rendered object is outside the admitted workload namespace.",
-            ));
-        }
-        let key = ObjectKey::try_new(
-            &object.api_version,
-            &object.kind,
-            namespace,
-            &object.metadata.name,
-        )?;
+        let key = self.admitted_key(&object, &body)?;
         let child = if self.binding.bundled {
             bundled_child(&self.binding.release, document)?
         } else {

@@ -10,7 +10,7 @@ pub use git::{MINIMUM_GIT, read_repository_head};
 use std::time::Duration;
 
 use ix_trace_rs::implements;
-use ureq::http::{HeaderValue, StatusCode};
+use ureq::http::{HeaderValue, Response, StatusCode};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use url::Url;
 
@@ -18,13 +18,16 @@ use crate::index::index_too_large;
 use crate::storage::{open_regular, read_bounded};
 use crate::{
     CatalogCredentialRef, CatalogError, CatalogErrorCode, CatalogSource, HttpsEndpoint,
-    INDEX_FILENAME, MAX_INDEX_BYTES, PackageLocation, SourceLocation,
+    INDEX_FILENAME, MAX_INDEX_BYTES, PackageLocation, PackageRelease, SourceLocation,
 };
 
+const GITHUB: &str = "https://github.com/";
+/// Storage that a GitHub release answers with.
+const RELEASE_ASSETS: &str = "https://release-assets.githubusercontent.com/";
 /// Maximum raw bytes of one module package.
-pub(crate) const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-const PACKAGE_TIMEOUT: Duration = Duration::from_mins(5);
+const PACKAGE_TIMEOUT: Duration = Duration::from_mins(20);
 const MAX_AUTHORIZATION_BYTES: usize = 16 * 1024;
 
 /// Reads only the index at a registered location. Offline search never calls this port.
@@ -36,7 +39,7 @@ pub trait CatalogFetcher {
     fn fetch(&self, source: &CatalogSource) -> Result<Vec<u8>, CatalogError>;
 }
 
-/// Reads one package next to a registered index, over the same source-bound transport.
+/// Reads one package beside a registered index or from a GitHub release.
 pub trait PackageFetcher: CatalogFetcher {
     /// Returns the package at `location`, relative to the directory of the index.
     ///
@@ -46,6 +49,17 @@ pub trait PackageFetcher: CatalogFetcher {
         &self,
         source: &CatalogSource,
         location: &PackageLocation,
+        limit: usize,
+    ) -> Result<Vec<u8>, CatalogError>;
+
+    /// Returns the asset `name` of a public GitHub release, without any authorization.
+    ///
+    /// # Errors
+    /// Returns `catalog_index_too_large` past `limit` bytes, or a typed read failure.
+    fn fetch_release_asset(
+        &self,
+        release: &PackageRelease,
+        name: &PackageLocation,
         limit: usize,
     ) -> Result<Vec<u8>, CatalogError>;
 }
@@ -85,6 +99,8 @@ pub trait CatalogCredentialLookup {
 pub struct NativeFetcher<'a> {
     https: ureq::Agent,
     credentials: Option<&'a dyn CatalogCredentialLookup>,
+    github: String,
+    release_assets: String,
 }
 
 impl NativeFetcher<'_> {
@@ -115,6 +131,8 @@ impl NativeFetcher<'_> {
         Self {
             https: config.into(),
             credentials: None,
+            github: GITHUB.to_owned(),
+            release_assets: RELEASE_ASSETS.to_owned(),
         }
     }
 
@@ -124,6 +142,8 @@ impl NativeFetcher<'_> {
         NativeFetcher {
             https: self.https,
             credentials: Some(credentials),
+            github: self.github,
+            release_assets: self.release_assets,
         }
     }
 
@@ -147,27 +167,41 @@ impl NativeFetcher<'_> {
         limit: usize,
         timeout: Duration,
     ) -> Result<Vec<u8>, HttpsFailure> {
+        let authorization = self.authorization(source)?;
+        read_body(self.get(url, authorization, timeout)?, limit)
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        authorization: Option<CatalogAuthorization>,
+        timeout: Duration,
+    ) -> Result<Response<ureq::Body>, CatalogError> {
         let mut request = self
             .https
             .get(url)
             .config()
             .timeout_global(Some(timeout))
             .build();
-        if let Some(CatalogAuthorization(value)) = self.authorization(source)? {
+        if let Some(CatalogAuthorization(value)) = authorization {
             request = request.header("authorization", value);
         }
-        let response = request.call().map_err(|error| https_error(&error))?;
-        if !response.status().is_success() {
-            return Err(HttpsFailure::Status(response.status()));
-        }
-        let limit = u64::try_from(limit).map_err(|_| index_too_large())?;
-        response
-            .into_body()
-            .into_with_config()
-            .limit(limit)
-            .read_to_vec()
-            .map_err(|error| https_error(&error).into())
+        request.call().map_err(|error| https_error(&error))
     }
+}
+
+/// Reads a successful response of at most `limit` bytes.
+fn read_body(response: Response<ureq::Body>, limit: usize) -> Result<Vec<u8>, HttpsFailure> {
+    if !response.status().is_success() {
+        return Err(HttpsFailure::Status(response.status()));
+    }
+    let limit = u64::try_from(limit).map_err(|_| index_too_large())?;
+    response
+        .into_body()
+        .into_with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|error| https_error(&error).into())
 }
 
 /// Why an HTTPS read returned no bytes.
@@ -268,6 +302,35 @@ impl PackageFetcher for NativeFetcher<'_> {
             )),
         }
     }
+
+    #[implements("FR-116-AC-5", "FR-116-AC-6")]
+    fn fetch_release_asset(
+        &self,
+        release: &PackageRelease,
+        name: &PackageLocation,
+        limit: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        let url = format!(
+            "{}{}/releases/download/{}/{}",
+            self.github,
+            release.repository(),
+            release.tag(),
+            name.as_str()
+        );
+        let answer = self.get(&url, None, FETCH_TIMEOUT)?;
+        if !answer.status().is_redirection() {
+            return Err(fetch_failed("GitHub has no such release asset")
+                .with_context("status", answer.status().as_u16().to_string()));
+        }
+        // The address is a temporary permission, so no error can show it.
+        let storage = answer
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .filter(|address| address.starts_with(&self.release_assets))
+            .ok_or_else(|| fetch_failed("GitHub redirected outside its release storage"))?;
+        Ok(read_body(self.get(storage, None, PACKAGE_TIMEOUT)?, limit)?)
+    }
 }
 
 /// Resolves a validated locator beside the index, at the index's own origin.
@@ -312,7 +375,7 @@ fn https_error(error: &ureq::Error) -> CatalogError {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::panic, clippy::unwrap_used)]
 
     use std::cell::Cell;
     use std::io::{self, BufRead, BufReader, Write};
@@ -325,7 +388,8 @@ mod tests {
     use crate::{
         CatalogAuthorization, CatalogCredentialLookup, CatalogCredentialRef, CatalogError,
         CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource, CatalogSourceId,
-        HttpsEndpoint, PackageFetcher, PackageLocation, PublisherId, SourceLocation,
+        HttpsEndpoint, PackageFetcher, PackageLocation, PackageRelease, PublisherId,
+        SourceLocation,
     };
     use ix_trace_rs::trace;
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
@@ -337,9 +401,10 @@ mod tests {
             CatalogArtifacts, LifecycleCode, verify_package_for_test,
         },
         crate::storage::Snapshot,
-        crate::{CatalogCache, InstallScope, ResolutionLock},
+        crate::{CatalogCache, GitRevision, InstallScope, LocalCatalogPath, ResolutionLock},
         serde_json::json,
         sha2::{Digest, Sha256},
+        std::path::Path,
     };
 
     const INDEX: &[u8] = include_bytes!("../tests/fixtures/alpha.json");
@@ -686,6 +751,300 @@ routes = [
         assert_no_request(&listener);
     }
 
+    /// A source whose index names the GitHub release `alpha/tools` at `v1.0.0`.
+    #[cfg(unix)]
+    struct Released {
+        index: String,
+        native: NativeFetcher<'static>,
+    }
+
+    #[cfg(unix)]
+    impl CatalogFetcher for Released {
+        fn fetch(&self, _: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+            Ok(self.index.clone().into_bytes())
+        }
+    }
+
+    #[cfg(unix)]
+    impl PackageFetcher for Released {
+        fn fetch_package(
+            &self,
+            _: &CatalogSource,
+            _: &PackageLocation,
+            _: usize,
+        ) -> Result<Vec<u8>, CatalogError> {
+            panic!("a package in a GitHub release was requested from the source")
+        }
+
+        fn fetch_release_asset(
+            &self,
+            release: &PackageRelease,
+            name: &PackageLocation,
+            limit: usize,
+        ) -> Result<Vec<u8>, CatalogError> {
+            self.native.fetch_release_asset(release, name, limit)
+        }
+    }
+
+    #[cfg(unix)]
+    fn released(package: &[u8], scope: &InstallScope) -> (String, ResolutionLock) {
+        let (index, lock) = metadata(package, scope);
+        let mut index: serde_json::Value = serde_json::from_str(&index).unwrap();
+        let release = index.pointer_mut("/entries/0/release").unwrap();
+        *release.pointer_mut("/artifacts/0/location").unwrap() = json!("tool-1.0.0.tar");
+        release.as_object_mut().unwrap().insert(
+            "packages".to_owned(),
+            json!({"repository": "alpha/tools", "tag": "v1.0.0"}),
+        );
+        (
+            index.to_string(),
+            ResolutionLock::decode(lock.as_bytes(), scope).unwrap(),
+        )
+    }
+
+    /// GitHub and its release storage as two paths of one loopback server.
+    fn github(listener: &TcpListener) -> NativeFetcher<'static> {
+        let address = listener.local_addr().unwrap();
+        NativeFetcher {
+            github: format!("https://{address}/github/"),
+            release_assets: format!("https://{address}/storage/"),
+            ..native()
+        }
+    }
+
+    const ASSET: &str = "GET /github/alpha/tools/releases/download/v1.0.0/tool-1.0.0.tar HTTP/1.1";
+
+    #[cfg(unix)]
+    fn install(
+        source: CatalogSource,
+        fetcher: &Released,
+        bundle: Option<&Path>,
+        lock: &ResolutionLock,
+        access: ArtifactAccess,
+    ) -> Result<(), LifecycleCode> {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut cache = CatalogCache::new(temporary.path().join("cache"));
+        if let Some(bundle) = bundle {
+            cache = cache.with_bundle(bundle);
+        }
+        let sources = [source];
+        let limits = ArtifactLimits::default();
+        let artifacts = CatalogArtifacts::new(&sources, &cache, fetcher, limits, access);
+        let identity = lock.artifacts().first().unwrap().identity();
+        let request = ArtifactRequest {
+            scope: &lock.scope(),
+            identity,
+            origin: &ArtifactOrigin::Catalog,
+        };
+        artifacts
+            .open(request, access)
+            .and_then(|reader| {
+                verify_package_for_test(temporary.path(), reader, &identity.digest, limits)
+            })
+            .map_err(|error| error.code())
+    }
+
+    #[cfg(unix)]
+    #[trace("FR-116-AC-5")]
+    #[test]
+    fn every_kind_of_source_reads_a_github_release_without_authorization() {
+        let listener = loopback();
+        let directory = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(directory.path()).unwrap();
+        let package = package();
+        let (index, lock) = released(&package, &scope);
+        let path = directory.path().join("ix-index.json");
+        std::fs::write(&path, &index).unwrap();
+        let endpoint = || endpoint(&listener, "/catalog/ix-index.json");
+        let locations = [
+            SourceLocation::Official {
+                endpoint: endpoint(),
+            },
+            SourceLocation::Private {
+                endpoint: endpoint(),
+                credential: Some(
+                    CatalogCredentialRef::try_new("marketplace/access-token").unwrap(),
+                ),
+            },
+            SourceLocation::Https {
+                endpoint: endpoint(),
+            },
+            SourceLocation::Git {
+                repository: endpoint(),
+                revision: GitRevision::try_new(&"a".repeat(40)).unwrap(),
+            },
+            SourceLocation::Local {
+                path: LocalCatalogPath::try_new(&path).unwrap(),
+            },
+        ];
+        let fetcher = Released {
+            index,
+            native: github(&listener),
+        };
+        let address = listener.local_addr().unwrap();
+        let redirect = format!("Location: https://{address}/storage/file?signature=secret\r\n");
+        for location in locations {
+            let source = CatalogSource::new(
+                CatalogSourceId::try_new("fixture").unwrap(),
+                PublisherId::try_new("alpha").unwrap(),
+                location,
+            );
+            let (result, requests) = exchanges(
+                &listener,
+                &[
+                    ("302 Found", redirect.as_str(), &b""[..]),
+                    ("200 OK", "", package.as_slice()),
+                ],
+                || install(source, &fetcher, None, &lock, ArtifactAccess::Online),
+            );
+            assert_eq!(result, Ok(()));
+            let [first, second] = requests.as_slice() else {
+                panic!("{requests:?}");
+            };
+            assert!(first.starts_with(ASSET), "{first}");
+            assert!(second.starts_with("GET /storage/file?signature=secret HTTP/1.1"));
+            for request in [first, second] {
+                assert!(!request.to_ascii_lowercase().contains("authorization"));
+            }
+            assert_no_request(&listener);
+        }
+    }
+
+    #[cfg(unix)]
+    #[trace("FR-116-AC-6")]
+    #[test]
+    fn a_github_release_answers_with_one_redirect_to_its_storage_only() {
+        let listener = loopback();
+        let directory = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(directory.path()).unwrap();
+        let package = package();
+        let (index, lock) = released(&package, &scope);
+        let fetcher = Released {
+            index,
+            native: github(&listener),
+        };
+        let address = listener.local_addr().unwrap();
+        let to = |target: &str| format!("Location: {target}\r\n");
+        let storage = to(&format!("https://{address}/storage/file?signature=secret"));
+        let release = PackageRelease::try_new("alpha/tools", "v1.0.0").unwrap();
+        let name = PackageLocation::try_from("tool-1.0.0.tar".to_owned()).unwrap();
+        let mut altered = package.clone();
+        *altered.get_mut(600).unwrap() ^= 1;
+        let unavailable = Err(LifecycleCode::ArtifactUnavailable);
+        let found = ("302 Found", storage.as_str(), &b""[..]);
+
+        let elsewhere = [
+            to(&format!("https://{address}/other/file?signature=secret")),
+            to(&format!(
+                "https://{address}/storage.other/file?signature=secret"
+            )),
+            to(&format!("http://{address}/storage/file?signature=secret")),
+            to("/storage/file?signature=secret"),
+            String::new(),
+        ];
+        let mut cases: Vec<(Vec<Response<'_>>, _)> = elsewhere
+            .iter()
+            .map(|headers| (vec![("302 Found", headers.as_str(), &b""[..])], unavailable))
+            .collect();
+        cases.extend([
+            (vec![("404 Not Found", "", &b""[..])], unavailable),
+            (vec![("200 OK", "", package.as_slice())], unavailable),
+            (vec![found, found], unavailable),
+            (vec![found, ("403 Forbidden", "", b"")], unavailable),
+            (
+                vec![found, ("200 OK", "", altered.as_slice())],
+                Err(LifecycleCode::ArtifactMismatch),
+            ),
+        ]);
+        for (responses, expected) in cases {
+            let source = source(&listener, "/catalog/ix-index.json");
+            let (result, _) = exchanges(&listener, &responses, || {
+                install(source, &fetcher, None, &lock, ArtifactAccess::Online)
+            });
+            assert_eq!(result, expected, "{responses:?}");
+            assert_no_request(&listener);
+
+            if expected == unavailable {
+                let (result, _) = exchanges(&listener, &responses, || {
+                    fetcher.native.fetch_release_asset(&release, &name, 1024)
+                });
+                let error = result.unwrap_err();
+                let shown = format!("{error} {error:?} {:?}", error.context());
+                assert!(!shown.contains("secret"), "{shown}");
+            }
+        }
+
+        let limited = [found, ("200 OK", "", b"package")];
+        for (limit, expected) in [(7, Ok(())), (6, Err(CatalogErrorCode::IndexTooLarge))] {
+            let (result, _) = exchanges(&listener, &limited, || {
+                fetcher.native.fetch_release_asset(&release, &name, limit)
+            });
+            assert_eq!(result.map(|_| ()).map_err(|error| error.code()), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[trace("FR-116-AC-7")]
+    #[test]
+    fn a_package_beside_a_local_or_bundled_index_precedes_its_github_release() {
+        let listener = loopback();
+        let directory = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(directory.path()).unwrap();
+        let package = package();
+        let (index, lock) = released(&package, &scope);
+        let path = directory.path().join("ix-index.json");
+        let file = directory.path().join("tool-1.0.0.tar");
+        std::fs::write(&path, &index).unwrap();
+        let fetcher = Released {
+            index,
+            native: github(&listener),
+        };
+        let address = listener.local_addr().unwrap();
+        let storage = format!("Location: https://{address}/storage/file\r\n");
+        let answers = [
+            ("302 Found", storage.as_str(), &b""[..]),
+            ("200 OK", "", package.as_slice()),
+        ];
+        let source = |location| {
+            CatalogSource::new(
+                CatalogSourceId::try_new("fixture").unwrap(),
+                PublisherId::try_new("alpha").unwrap(),
+                location,
+            )
+        };
+        let local = source(SourceLocation::Local {
+            path: LocalCatalogPath::try_new(&path).unwrap(),
+        });
+        let official = source(SourceLocation::Official {
+            endpoint: endpoint(&listener, "/catalog/ix-index.json"),
+        });
+        let mut altered = package.clone();
+        *altered.get_mut(600).unwrap() ^= 1;
+        for (source, bundle) in [(local, None), (official, Some(directory.path()))] {
+            let run = |access| install(source.clone(), &fetcher, bundle, &lock, access);
+            assert_eq!(
+                run(ArtifactAccess::Offline),
+                Err(LifecycleCode::OfflineArtifactMissing)
+            );
+            assert_no_request(&listener);
+            let (result, requests) = exchanges(&listener, &answers, || run(ArtifactAccess::Online));
+            assert_eq!(result, Ok(()));
+            assert!(requests.first().unwrap().starts_with(ASSET));
+
+            for access in [ArtifactAccess::Offline, ArtifactAccess::Online] {
+                std::fs::write(&file, &package).unwrap();
+                assert_eq!(run(access), Ok(()));
+                std::fs::write(&file, &altered).unwrap();
+                assert_eq!(run(access), Err(LifecycleCode::ArtifactMismatch));
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+                assert!(run(access).is_err());
+                std::fs::remove_file(&file).unwrap();
+                assert_no_request(&listener);
+            }
+        }
+    }
+
     fn native<'a>() -> NativeFetcher<'a> {
         NativeFetcher::with_root_certificate(TLS_CA)
     }
@@ -746,10 +1105,13 @@ routes = [
         (result, requests.remove(0))
     }
 
+    /// Status, header lines and body.
+    type Response<'a> = (&'a str, &'a str, &'a [u8]);
+
     /// Answers exactly the given requests while `fetch` runs.
     fn exchanges<T>(
         listener: &TcpListener,
-        responses: &[(&str, &str, &[u8])],
+        responses: &[Response<'_>],
         fetch: impl FnOnce() -> T,
     ) -> (T, Vec<String>) {
         thread::scope(|scope| {

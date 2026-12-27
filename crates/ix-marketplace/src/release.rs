@@ -157,6 +157,68 @@ impl TryFrom<String> for PackageLocation {
     }
 }
 
+/// Public GitHub release that holds the packages of one module version.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, try_from = "PackageReleaseFields")]
+pub struct PackageRelease {
+    repository: String,
+    tag: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackageReleaseFields {
+    repository: String,
+    tag: String,
+}
+
+impl PackageRelease {
+    /// Validates a GitHub `owner/name` and a release tag.
+    ///
+    /// # Errors
+    /// Rejects a repository or tag outside the FR-084 grammar.
+    #[implements("FR-084-AC-3")]
+    pub fn try_new(repository: &str, tag: &str) -> Result<Self, CatalogError> {
+        let component = |part: &str, limit: usize, punctuation: &[u8]| {
+            (1..=limit).contains(&part.len())
+                && !matches!(part, "." | "..")
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+        };
+        let valid = repository.split_once('/').is_some_and(|(owner, name)| {
+            component(owner, 39, b"-") && component(name, 100, b"._-")
+        }) && component(tag, 128, b"._+-");
+        if !valid {
+            return Err(index_invalid("invalid GitHub release of a package"));
+        }
+        Ok(Self {
+            repository: repository.to_owned(),
+            tag: tag.to_owned(),
+        })
+    }
+
+    /// Returns the GitHub `owner/name`.
+    #[must_use]
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    /// Returns the release tag.
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+}
+
+impl TryFrom<PackageReleaseFields> for PackageRelease {
+    type Error = CatalogError;
+
+    fn try_from(fields: PackageReleaseFields) -> Result<Self, Self::Error> {
+        Self::try_new(&fields.repository, &fields.tag)
+    }
+}
+
 /// A release's requirement on another qualified module.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -223,6 +285,13 @@ pub struct CatalogRelease {
         skip_serializing_if = "Option::is_none"
     )]
     pub host: Option<VersionReq>,
+    /// GitHub release that holds the packages. Without it they are beside the index.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub packages: Option<PackageRelease>,
     /// Artifacts available for exact platforms.
     pub artifacts: Vec<PlatformArtifact>,
     /// Direct module version and source requirements.
@@ -232,7 +301,7 @@ pub struct CatalogRelease {
 }
 
 impl CatalogRelease {
-    #[implements("FR-084-AC-1", "FR-084-AC-2")]
+    #[implements("FR-084-AC-1", "FR-084-AC-2", "FR-084-AC-3")]
     pub(crate) fn validate(&mut self, advertised: &[ContributionKind]) -> Result<(), CatalogError> {
         self.artifacts
             .sort_unstable_by(|left, right| left.platform.cmp(&right.platform));
@@ -250,6 +319,17 @@ impl CatalogRelease {
             || !canonicalize_contributions(&mut self.contributions)
         {
             return Err(index_invalid("invalid marketplace release metadata"));
+        }
+        let asset = |artifact: &PlatformArtifact| {
+            artifact
+                .location
+                .as_ref()
+                .is_some_and(|location| !location.as_str().contains('/'))
+        };
+        if self.packages.is_some() && !self.artifacts.iter().all(asset) {
+            return Err(index_invalid(
+                "an artifact in a GitHub release requires the file name of its asset",
+            ));
         }
         let mut kinds: Vec<_> = self
             .contributions

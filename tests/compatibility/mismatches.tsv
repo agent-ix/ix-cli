@@ -1,0 +1,68 @@
+config doctor	0 stdout	0 stdout	same	-	-
+config edit	1 stdout+stderr	2 stderr	differs	FR-077-AC-2	An editor failure has its own reason on stderr.
+config get theme	0 stdout	0 stdout	same	-	-
+config get unknown-fixture theme	1 stdout	3 stderr	differs	FR-077-AC-1	An unknown namespace is a typed error on stderr.
+config set theme dark	0 stdout	0 stdout	same	-	-
+config set cluster.context fixture	1 stdout	3 stderr	differs	FR-077-AC-1	An invalid value is a typed error on stderr.
+down all fixture	1 stderr	3 stderr	differs	FR-161-AC-1	A mixed selection is an invalid invocation.
+elements init unknown-fixture fixture --no-git --no-github	1 stdout	2 stderr	differs	FR-048-AC-6	An unknown type is a refusal on stderr.
+elements list	0 stdout	0 stdout	same	-	-
+elements new fixture	0 stdout	1 stderr	differs	FR-148-AC-4	npm prints manual steps. Rust creates the repository and here has no git.
+elements tap add not-a-url	1 stdout	3 stderr	differs	FR-144-AC-3	An invalid address is a typed refusal.
+elements tap list	0 stdout	0 stdout	same	-	-
+elements tap remove github.com/agent-ix	1 stdout	2 stderr	differs	FR-144-AC-6	Removal of the root tap is refused on stderr.
+list	1 stdout	1 stderr	differs	FR-048-AC-7	The missing registry token is a diagnostic on stderr.
+list --role invalid	2 stderr	3 stderr	differs	FR-049-AC-2	An invalid option value has the Invalid status.
+local admin-reset	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth accept-invite fixture-token --generate	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config email disable	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config email enable --smtp-host smtp.example.test --smtp-port 587 --smtp-user fixture --from a@example.test	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config email show	0 stdout	1 stderr	unavailable	FR-095-AC-3	npm prints defaults when it cannot read the cluster. Rust fails.
+local auth config email test a@example.test	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config password-reset set cli_only	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config password-reset show	0 stdout	1 stderr	unavailable	FR-095-AC-3	npm prints defaults when it cannot read the cluster. Rust fails.
+local auth config registration set invite_only	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config registration show	0 stdout	1 stderr	unavailable	FR-095-AC-3	npm prints defaults when it cannot read the cluster. Rust fails.
+local auth config social add fixture --display-name F --type oidc --client-id c --issuer https://idp.example.test	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config social list	0 stdout	1 stderr	unavailable	FR-095-AC-3	npm prints an empty list when it cannot read the cluster. Rust fails.
+local auth config social remove fixture	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth config social show fixture	0 stdout	1 stderr	unavailable	FR-095-AC-3	npm reports no provider when it cannot read the cluster. Rust fails.
+local auth create-user a@example.test --tenant 00000000-0000-4000-8000-000000000001	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth invite a@example.test	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth kubeconfig issue -o kubeconfig-fixture	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth reset-admin	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth reset-user a@example.test	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth rotate-password a@example.test --current-password-stdin --generate	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth tenant add a@example.test --tenant 00000000-0000-4000-8000-000000000001	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth tenant list a@example.test	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth tenant remove a@example.test --tenant 00000000-0000-4000-8000-000000000001	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth tenant set-default a@example.test --tenant 00000000-0000-4000-8000-000000000001	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local auth uninvite a@example.test	1 stdout	1 stderr	unavailable	FR-095-AC-3	The unverified cluster is a diagnostic on stderr.
+local cluster down -y	0 stdout	1 stderr	differs	FR-069-AC-3	npm reports an absent cluster when kind cannot run. Rust reports the provider failure.
+local cluster refresh-cert	1 stderr	1 stderr	same	-	-
+local cluster start	1 stdout+stderr	1 stderr	differs	FR-048-AC-7	The failure is a diagnostic on stderr only.
+local cluster status	1 stdout+stderr	1 stdout+stderr	same	-	-
+local cluster stop	1 stdout+stderr	1 stderr	differs	FR-048-AC-7	The failure is a diagnostic on stderr only.
+local halt all fixture	1 stderr	3 stderr	differs	FR-161-AC-1	A mixed selection is an invalid invocation.
+local init	1 stdout	2 stderr	differs	FR-053-AC-5	Rust refuses the shared age store before it looks for kind.
+local list	1 stdout	1 stderr	differs	FR-048-AC-7	The missing registry token is a diagnostic on stderr.
+local refresh	1 stdout	1 stderr	differs	FR-048-AC-7	The missing registry token is a diagnostic on stderr.
+local status	1 stdout	1 stdout+stderr	differs	FR-209-AC-3	The report is on stdout and its failure is on stderr.
+local up	1 stdout	3 stderr	differs	FR-048-AC-6	A missing selection is an invalid invocation.
+login http://example.invalid	1 stdout	2 stderr	module	FR-170-AC-1	The optional module agent-ix/auth supplies the command.
+logout	0 stdout	2 stderr	module	FR-170-AC-1	The optional module agent-ix/auth supplies the command.
+secrets list	0 stdout	0 stdout	same	-	-
+secrets rm core.github-token	0 stdout	2 stderr	differs	FR-082-AC-3	Rust does not change the shared age store before a takeover.
+secrets set core.github-token	1 stdout	2 stderr	differs	FR-080-AC-3	Rust does not change the shared age store before a takeover.
+secrets which core.github-token	0 stdout	0 stdout	same	-	-
+secrets which bad-id	1 stdout	3 stderr	differs	FR-048-AC-6	An invalid ID is an invalid invocation.
+tunnel domain	0 stdout	0 stdout	same	-	-
+tunnel domain single-label	1 stdout+stderr	2 stderr	differs	FR-048-AC-6	An invalid domain is a refusal on stderr.
+tunnel down	1 stdout+stderr	1 stderr	differs	FR-048-AC-7	The failure is a diagnostic on stderr only.
+tunnel expose fixture	1 stdout+stderr	1 stderr	differs	FR-048-AC-7	The failure is a diagnostic on stderr only.
+tunnel status	0 stdout	1 stderr	differs	FR-125-AC-3	npm reports a tunnel that is not installed when it cannot read the cluster. Rust fails.
+tunnel unexpose fixture	1 stdout+stderr	1 stderr	differs	FR-048-AC-7	The failure is a diagnostic on stderr only.
+tunnel up	1 stdout+stderr	1 stderr	differs	FR-123-AC-4	Rust needs a routing profile and names the absent file.
+up all fixture	1 stdout	3 stderr	differs	FR-048-AC-6	A mixed selection is an invalid invocation.
+update --check --registry http://127.0.0.1:9	1 stdout	3 stderr	differs	FR-047-AC-13	Rust refuses an explicit registry.
+whoami	0 stdout	2 stderr	module	FR-170-AC-1	The optional module agent-ix/auth supplies the command.

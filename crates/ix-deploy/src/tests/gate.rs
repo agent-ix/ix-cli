@@ -21,6 +21,7 @@ use crate::*;
 
 const JOBS: &str = "/apis/batch/v1/namespaces/apps/jobs";
 const MAPS: &str = "/api/v1/namespaces/apps/configmaps";
+const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -34,6 +35,7 @@ fn endpoint<T>(api: &Api, work: impl FnOnce(&Path) -> Outcome<T>) -> Outcome<(T,
         release: release.clone(),
         workload: None,
         bundled: false,
+        operator: false,
     };
     let mut scope = RenderScope::new(binding, RenderMode::Uninstall);
     scope.collect(
@@ -86,6 +88,25 @@ fn requests_outside_the_admission_never_reach_the_api() -> Test {
             "/api/v1/namespaces/apps/configmaps?fieldSelector=metadata.name%3Dother",
         ] {
             assert_eq!(client.send("GET", path, &Value::Null)?.0, 403, "{path}");
+        }
+        for (plural, kind) in [
+            ("clusterroles", "ClusterRole"),
+            ("clusterrolebindings", "ClusterRoleBinding"),
+        ] {
+            let collection = format!("{RBAC}/{plural}");
+            let object = format!("{collection}/other");
+            let body = json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind,
+                "metadata": {"name": "other"},
+            });
+            for (method, path, body) in [
+                ("GET", &collection, &Value::Null),
+                ("GET", &object, &Value::Null),
+                ("POST", &collection, &body),
+                ("DELETE", &object, &Value::Null),
+            ] {
+                assert_eq!(client.send(method, path, body)?.0, 403, "{method} {path}");
+            }
         }
         let settings = format!("{MAPS}/settings");
         let other = format!("{MAPS}/other");
@@ -215,5 +236,59 @@ fn protobuf_messages_decode_exactly_or_not_at_all() -> Test {
         decode(&message("DeleteOptions", &field(4, b"Foreground")?)?),
         Some(json!({"propagationPolicy": "Foreground"}))
     );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-8")]
+fn a_render_names_its_images_unless_a_pod_reads_the_registry_on_every_start() -> Test {
+    let images = |containers: &str| -> Outcome<_> {
+        let release = ReleaseKey::new(
+            ReleaseName::try_new("demo")?,
+            ix_discovery::Namespace::try_new("apps")?,
+        );
+        let mut scope = RenderScope::new(
+            Binding {
+                release,
+                workload: None,
+                bundled: false,
+                operator: false,
+            },
+            RenderMode::Install,
+        );
+        let manifest = json!({
+            "apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "nightly"},
+            "spec": {"jobTemplate": {"spec": {"template": {"spec":
+                serde_json::from_str::<Value>(containers)?}}}},
+        });
+        scope.collect(manifest.to_string().as_bytes())?;
+        Ok(scope.cached_images())
+    };
+    let named = images(
+        r#"{"containers": [{"image": "ghcr.io:443/a/api:1"}],
+            "initContainers": [{"image": "b:latest", "imagePullPolicy": "IfNotPresent"},
+                {"image": "c@sha256:0a"}, {"image": "d:1@sha256:0a"}]}"#,
+    )??;
+    assert_eq!(
+        named.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "b:latest",
+            "c@sha256:0a",
+            "d:1@sha256:0a",
+            "ghcr.io:443/a/api:1"
+        ]
+    );
+    for pulled in [
+        r#"{"image": "api:1", "imagePullPolicy": "Always"}"#,
+        r#"{"image": "ghcr.io:443/a/api"}"#,
+        r#"{"image": "api:latest"}"#,
+        r#"{"image": "ghcr.io:443/a/api:latest@sha256:0a"}"#,
+    ] {
+        let refused = images(&format!(r#"{{"containers": [{pulled}]}}"#))?
+            .err()
+            .ok_or("an image that is always pulled was accepted")?;
+        assert_eq!(refused.code(), crate::DeployErrorCode::Unavailable);
+        assert!(refused.to_string().contains("api"), "{refused}");
+    }
     Ok(())
 }

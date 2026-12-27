@@ -4,7 +4,6 @@
 //! `ix local ephemeral`: run a command in a throwaway cluster (FR-185).
 
 mod record;
-mod redact;
 mod session;
 mod system;
 mod teardown;
@@ -92,6 +91,11 @@ fn report(name: &str, event: Event) {
     };
     // A closed standard error must not stop teardown.
     let _ = writeln!(io::stderr(), "ephemeral {name}: {text}");
+}
+
+/// Whether a cluster name belongs to a throwaway run.
+pub(crate) fn is_throwaway(name: &str) -> bool {
+    name.starts_with(PREFIX)
 }
 
 /// Create, deploy, run and delete.

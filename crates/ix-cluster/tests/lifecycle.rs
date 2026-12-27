@@ -20,13 +20,14 @@ use ix_cluster::{
     PhaseResult, PodPhase, Power, Program, PromptReply, Question, RefreshMode, Target, TunnelHook,
 };
 use ix_trace_rs::trace;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-#[path = "lifecycle/events.rs"]
-mod events;
 #[path = "lifecycle/bootstrap.rs"]
 mod bootstrap;
+#[path = "lifecycle/events.rs"]
+mod events;
 #[path = "lifecycle/power_and_teardown.rs"]
 mod power_and_teardown;
 #[path = "lifecycle/status.rs"]
@@ -92,7 +93,9 @@ enum DeleteFault {
 
 #[derive(Clone, Copy)]
 enum AdmissionFault {
-    ActiveWebhook,
+    /// One installed webhook, as JSON.
+    ActiveWebhook(&'static str),
+    ActivePolicy,
     IncompleteApply,
     RetainedSidecar,
     CachedSidecar,
@@ -119,7 +122,8 @@ struct State {
     endpoint_down: bool,
     slow_connect: bool,
     delete_fault: Option<DeleteFault>,
-    webhook_down: bool,
+    /// Text of the objects whose webhook does not answer.
+    webhook_down: Option<&'static str>,
     withhold_issuance: bool,
     access: Vec<u8>,
     ready_reply: ReadyReply,
@@ -133,6 +137,8 @@ struct State {
     admission_fault: Option<AdmissionFault>,
     fail_export: bool,
     fail_pods: bool,
+    /// Error text with which every apply fails.
+    apply_error: Option<String>,
     /// Kubernetes lists by resource. Null refuses the read.
     lists: BTreeMap<&'static str, Value>,
     cancel_after_leaf: bool,
@@ -163,7 +169,7 @@ impl Fixture {
                 endpoint_down: false,
                 slow_connect: false,
                 delete_fault: None,
-                webhook_down: false,
+                webhook_down: None,
                 withhold_issuance: false,
                 access: Vec::new(),
                 ready_reply: ReadyReply::Healthy,
@@ -177,6 +183,7 @@ impl Fixture {
                 admission_fault: None,
                 fail_export: false,
                 fail_pods: false,
+                apply_error: None,
                 lists: BTreeMap::new(),
                 cancel_after_leaf: false,
                 leaf_fault: None,
@@ -248,6 +255,7 @@ fn ok(bytes: impl Into<Vec<u8>>) -> CommandResult {
     CommandResult {
         code: Some(0),
         stdout: bytes.into(),
+        stderr: Vec::new(),
     }
 }
 
@@ -255,6 +263,7 @@ fn failed() -> CommandResult {
     CommandResult {
         code: Some(1),
         stdout: Vec::new(),
+        stderr: Vec::new(),
     }
 }
 
@@ -556,25 +565,48 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             json_result(list)
         };
     }
+    if let (["apply", "-f", ..], Some(text)) = (args, &state.apply_error) {
+        return Ok(CommandResult {
+            stderr: text.clone().into_bytes(),
+            ..failed()
+        });
+    }
     match args {
         ["get", "--raw=/apis/admissionregistration.k8s.io"] => json_result(&json!({
             "name":"admissionregistration.k8s.io","versions":[{"version":"v1"}]
         })),
         ["get", "--raw=/apis/admissionregistration.k8s.io/v1"] => json_result(&json!({
             "groupVersion":"admissionregistration.k8s.io/v1",
-            "resources":[{"name":"mutatingwebhookconfigurations"},{"name":"validatingwebhookconfigurations"}]
+            "resources":[{"name":"mutatingwebhookconfigurations"},{"name":"validatingwebhookconfigurations"},
+                {"name":"validatingadmissionpolicies"}]
         })),
         ["get", path] if path.starts_with("--raw=/apis/admissionregistration.k8s.io/v1/") => {
-            let items = if matches!(state.admission_fault, Some(AdmissionFault::ActiveWebhook)) {
-                json!([{"metadata":{"name":"unverified-mutator"}}])
-            } else {
-                json!([])
+            let items = match state.admission_fault {
+                Some(AdmissionFault::ActiveWebhook(webhook))
+                    if path.ends_with("webhookconfigurations") =>
+                {
+                    let webhook: Value = serde_json::from_str(webhook)
+                        .map_err(|error| unavailable(error.to_string()))?;
+                    json!([{"metadata":{"name":"installed"},"webhooks":[webhook]}])
+                }
+                Some(AdmissionFault::ActivePolicy) if path.ends_with("policies") => {
+                    json!([{"metadata":{"name":"installed"}}])
+                }
+                _ => json!([]),
             };
             json_result(&json!({"metadata":{},"items":items}))
         }
         ["apply", "--dry-run=server", "-f", "-", "-o", "json"] => {
-            let mut resource: Value =
-                yaml_serde::from_slice(input).map_err(|error| unavailable(error.to_string()))?;
+            let mut documents = yaml_serde::Deserializer::from_slice(input)
+                .map(Value::deserialize)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| unavailable(error.to_string()))?;
+            if documents.len() > 1 {
+                return json_result(&json!({"kind":"List","items":documents}));
+            }
+            let mut resource = documents
+                .pop()
+                .ok_or_else(|| unavailable("no fixture manifest"))?;
             match state.admission_fault {
                 Some(AdmissionFault::IncompleteApply) => {
                     return json_result(&json!({"kind":"List","items":[]}));
@@ -615,7 +647,13 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
             }
             json_result(&pod)
         }
-        ["apply", "--dry-run=server", "-f", "-"] if state.webhook_down => Ok(failed()),
+        ["apply", "--dry-run=server", "-f", "-"]
+            if state
+                .webhook_down
+                .is_some_and(|text| String::from_utf8_lossy(input).contains(text)) =>
+        {
+            Ok(failed())
+        }
         ["get", "job" | "clusterissuer", ..]
         | ["rollout", ..]
         | ["get", "certificate", "ix-ca", ..]
@@ -1564,6 +1602,7 @@ impl BootstrapServices<Broker> for Services {
 
 fn bootstrap_config(root: &Path) -> Result<BootstrapConfig, Error> {
     Ok(BootstrapConfig {
+        data_root: Some(root.join("own")),
         mounts: vec![Mount::try_new(root.join("mounted"), true)?],
         hosts: vec!["dev.ix".into()],
         ports: ix_cluster::HostPorts::default(),
@@ -1698,7 +1737,7 @@ fn init_refusal_leaves_cluster_and_mounts_untouched() -> Result<(), Box<dyn std:
             Some(ErrorCode::Unavailable)
         );
         assert_eq!(fixture.writes(), [] as [String; 0]);
-        assert!(!tmp.path().join("mounted").exists());
+        assert!(!tmp.path().join("mounted").exists() && !tmp.path().join("own").exists());
     }
     assert_eq!(broker.forced, [true]);
     Ok(())
@@ -1734,13 +1773,121 @@ fn offline_init_refuses_unsafe_or_unverified_effective_images_before_any_mutatio
         ),
         (
             None,
-            Some(AdmissionFault::ActiveWebhook),
+            Some(AdmissionFault::ActivePolicy),
             "active admission configuration",
         ),
     ] {
         assert_offline_refusal(Some("Never"), missing, admission, diagnostic)?;
     }
+    for webhook in WORKLOAD_WEBHOOKS {
+        assert_offline_refusal(
+            Some("Never"),
+            None,
+            Some(AdmissionFault::ActiveWebhook(webhook)),
+            "active admission configuration",
+        )?;
+    }
     Ok(())
+}
+
+/// Webhooks that could receive a workload or that leave the cluster.
+const WORKLOAD_WEBHOOKS: [&str; 6] = [
+    r#"{"clientConfig":{"service":{}},"rules":[{"apiGroups":[""],"resources":["pods"]}]}"#,
+    r#"{"clientConfig":{"service":{}},"rules":[{"apiGroups":["*"],"resources":["ingresses"]}]}"#,
+    r#"{"clientConfig":{"service":{}},"rules":[{"apiGroups":["networking.k8s.io"],"resources":["*"]}]}"#,
+    r#"{"clientConfig":{"service":{}},"rules":[{"apiGroups":["cert-manager.io","apps"],"resources":["*/*"]}]}"#,
+    r#"{"clientConfig":{"service":{}},"rules":[{"apiGroups":["cert-manager.io"],"resources":["*/*"]},{"apiGroups":["batch"],"resources":["jobs"]}]}"#,
+    r#"{"clientConfig":{"url":"https://admission.example"},"rules":[{"apiGroups":["cert-manager.io"],"resources":["*/*"]}]}"#,
+];
+
+/// The webhooks of the pinned cert-manager and ingress-nginx releases.
+const RELEASE_WEBHOOKS: [&str; 2] = [
+    r#"{"clientConfig":{"service":{}},"rules":[{"apiGroups":["cert-manager.io","acme.cert-manager.io"],"resources":["*/*"]}]}"#,
+    r#"{"clientConfig":{"service":{}},"rules":[{"apiGroups":["networking.k8s.io"],"resources":["ingresses"]}]}"#,
+];
+
+#[test]
+#[trace("FR-066-AC-6")]
+fn offline_init_applies_beside_webhooks_that_receive_no_workload()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The same configuration is installed and part of the manifest.
+    for webhook in RELEASE_WEBHOOKS {
+        let documents = format!(
+            "\n---\napiVersion: networking.k8s.io/v1\nkind: IngressClass\nmetadata:\n  name: nginx\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: ValidatingWebhookConfiguration\nmetadata:\n  name: installed\nwebhooks: [{webhook}]\n"
+        );
+        let (fixture, result) =
+            offline_init(&documents, Some(AdmissionFault::ActiveWebhook(webhook)))?;
+        result?;
+        let calls = &fixture.state.borrow().calls;
+        assert!(calls.iter().any(|call| call.contains(" apply -f ")));
+        assert!(!calls.iter().any(|call| call.contains("https://")));
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-6")]
+fn offline_init_refuses_a_manifest_that_installs_a_workload_webhook()
+-> Result<(), Box<dyn std::error::Error>> {
+    for webhook in WORKLOAD_WEBHOOKS {
+        for kind in [
+            "MutatingWebhookConfiguration",
+            "ValidatingWebhookConfiguration",
+        ] {
+            let documents = format!(
+                "\n---\napiVersion: admissionregistration.k8s.io/v1\nkind: {kind}\nmetadata:\n  name: added\nwebhooks: [{webhook}]\n"
+            );
+            let (fixture, result) = offline_init(&documents, None)?;
+            let failure = result.err().ok_or("a workload webhook was accepted")?;
+            assert_eq!(failure.code(), ErrorCode::Unavailable);
+            assert_eq!(fixture.writes(), [] as [String; 0]);
+        }
+    }
+    Ok(())
+}
+
+/// Run one offline init whose ingress manifest also holds `documents`.
+fn offline_init(
+    documents: &str,
+    admission: Option<AdmissionFault>,
+) -> Result<(Fixture, Result<(), Error>), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let workload = |name: &str, image: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  template:\n    spec:\n      containers:\n      - name: fixture\n        image: {image}\n        imagePullPolicy: Never\n"
+        )
+    };
+    let manager = tmp.path().join("manager.yaml");
+    let ingress = tmp.path().join("ingress.yaml");
+    fs::write(&manager, workload("manager", MANAGER_IMAGE))?;
+    fs::write(&ingress, workload("ingress", INGRESS_IMAGE) + documents)?;
+    let mut config = bootstrap_config(tmp.path())?;
+    config.mounts = Vec::new();
+    config.cert_manager = ManifestSource::admitted_local(manager);
+    config.ingress = ManifestSource::admitted_local(ingress);
+    let request = BootstrapRequest {
+        offline: true,
+        skip_auth: true,
+        ..BootstrapRequest::default()
+    };
+    let fixture = Fixture::new();
+    fixture.state.borrow_mut().admission_fault = admission;
+    let cluster = fixture.cluster(tmp.path())?;
+    let mut broker = Broker::refusing(ErrorCode::Unavailable);
+    let mut services = Services::default();
+    let result = cluster
+        .init(
+            &request,
+            &config,
+            BootstrapCapabilities {
+                credentials: &mut broker,
+                services: &mut services,
+            },
+            |_| {},
+        )
+        .map(|_| ());
+    drop(cluster);
+    Ok((fixture, result))
 }
 
 #[test]
@@ -1750,6 +1897,25 @@ fn offline_init_rejects_a_candidate_without_explicit_cache_only_policy()
     for policy in [Some("IfNotPresent"), Some("Always"), None] {
         assert_offline_refusal(policy, None, None, "imagePullPolicy: Never")?;
     }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-8")]
+fn a_release_image_must_be_cached_on_every_running_node() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    let cluster = fixture.cluster(tmp.path())?;
+    let images = std::collections::BTreeSet::from([MANAGER_IMAGE.to_owned()]);
+    cluster.require_cached_images(&images)?;
+    fixture.state.borrow_mut().missing_cache = Some((WORKER, MANAGER_IMAGE));
+    let refused = cluster.require_cached_images(&images).err();
+    let refused = refused.ok_or_else(|| unavailable("a missing image was accepted"))?;
+    assert!(refused.to_string().contains(MANAGER_IMAGE), "{refused}");
+    fixture.state.borrow_mut().present = false;
+    assert!(cluster.require_cached_images(&images).is_err());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     Ok(())
 }
 
@@ -1817,10 +1983,15 @@ fn assert_offline_refusal(
             .iter()
             .any(|call| call.contains(" apply -f ") || call.contains("Kind export"))
     );
-    if policy != Some("Never") || matches!(admission, Some(AdmissionFault::ActiveWebhook)) {
+    if policy != Some("Never")
+        || matches!(
+            admission,
+            Some(AdmissionFault::ActiveWebhook(_) | AdmissionFault::ActivePolicy)
+        )
+    {
         assert!(!calls.iter().any(|call| call.contains("--dry-run=server")));
     }
-    assert!(!tmp.path().join("mounted").exists());
+    assert!(!tmp.path().join("mounted").exists() && !tmp.path().join("own").exists());
     assert_eq!(fixture.writes(), [] as [String; 0]);
     assert_eq!(broker.forced, [] as [bool; 0]);
     assert_eq!(services.calls, [] as [&str; 0]);

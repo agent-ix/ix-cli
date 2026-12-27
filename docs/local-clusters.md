@@ -26,9 +26,29 @@ trial:
 precedence over a variable, and a variable over the entry. Other clusters are not
 affected. The npm `ix` does not read this file.
 
-The kubeconfig context of `trial` is `kind-trial`. Because it was created on chosen
-ports, its host data is in `~/.ix/clusters/trial`. A port setting never moves the data of
-a cluster that already exists.
+The kubeconfig context of `trial` is `kind-trial`. Its host data is in
+`~/.ix/clusters/trial`, and its [site values](site-values.md) are in
+`~/.config/ix/clusters/trial/values.d`. It does not read the shared `values.d`. A cluster
+that was created on the shared data keeps it.
+
+If `domain.publicBaseUrl` is an address of the cluster, such as
+`https://identity.dev.ix`, login and invitation links get the HTTPS port of `trial`. An
+address that already names a port stays as it is. Without the setting, the links use
+`http://identity.dev.ix` with the HTTP port of `trial`.
+
+## Repair a cluster without a network
+
+```sh
+ix local init --offline --cert-manager-manifest cert-manager.yaml --ingress-manifest ingress-nginx.yaml
+```
+
+The cluster must be running and hold every image. In both files, each container needs
+`imagePullPolicy: Never`. `ix` checks the files, the cached charts and the images on
+each node, and changes nothing if one is missing.
+
+`ix` also changes nothing if the cluster has an admission policy, or a webhook that can
+receive a pod, because these can change the images of a pod. The webhooks of
+cert-manager and ingress-nginx receive only their own objects, so they do not stop it.
 
 ## State of a cluster
 

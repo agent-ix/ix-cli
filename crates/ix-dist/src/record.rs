@@ -58,6 +58,12 @@ const PLATFORMS: [Platform; 4] = [
     },
 ];
 
+/// The Rust targets that a candidate can hold, in the order of the documentation.
+#[must_use]
+pub fn targets() -> [&'static str; 4] {
+    PLATFORMS.map(|platform| platform.target)
+}
+
 impl Platform {
     /// The platform that runs this tool, and so the binary that it asks.
     pub(crate) fn host() -> Result<Self> {
@@ -237,7 +243,7 @@ fn matching(directory: &Path, suffix: &str) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// The Rust version that a rollback returns to.
+/// The release before a candidate.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Previous {
@@ -253,7 +259,7 @@ pub struct Previous {
 pub struct Candidate {
     /// State of the owner's source-availability decision.
     pub source_availability: String,
-    /// Supported rollback target.
+    /// Release before this one.
     pub previous: Previous,
     /// Platforms.
     pub platforms: Vec<Record>,

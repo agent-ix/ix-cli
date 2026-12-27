@@ -19,7 +19,7 @@ use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::effects::KINDS;
+use crate::effects::{CLUSTER_KINDS, KINDS};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -136,6 +136,12 @@ impl Document {
             .pointer("/metadata/namespace")
             .and_then(Value::as_str)
             .unwrap_or(release_namespace);
+        let cluster = CLUSTER_KINDS
+            .iter()
+            .find(|(served, known, _)| Some(*served) == version && Some(*known) == kind);
+        if let Some((version, _, plural)) = cluster {
+            return format!("/apis/{version}/{plural}");
+        }
         KINDS
             .iter()
             .find(|(served, known, _)| Some(*served) == version && Some(*known) == kind)
@@ -272,6 +278,22 @@ fn number(secret: &Value) -> u64 {
 
 /// Set the state of a recorded revision in its labels and in its payload.
 pub fn with_state(secret: &Value, state: &str) -> Result<Value, Failure> {
+    let mut secret = with_record(secret, |record| {
+        if let Some(record) = record.as_object_mut() {
+            record.insert("info".to_owned(), json!({ "status": state }));
+        }
+    })?;
+    if let Some(labels) = secret
+        .pointer_mut("/metadata/labels")
+        .and_then(Value::as_object_mut)
+    {
+        labels.insert("status".to_owned(), state.into());
+    }
+    Ok(secret)
+}
+
+/// Change the payload of a recorded revision.
+pub fn with_record(secret: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, Failure> {
     let mut secret = secret.clone();
     let packed = secret
         .pointer("/data/release")
@@ -281,17 +303,9 @@ pub fn with_state(secret: &Value, state: &str) -> Result<Value, Failure> {
     flate2::read::GzDecoder::new(STANDARD.decode(STANDARD.decode(packed)?)?.as_slice())
         .read_to_end(&mut bytes)?;
     let mut record: Value = serde_json::from_slice(&bytes)?;
-    if let Some(record) = record.as_object_mut() {
-        record.insert("info".to_owned(), json!({ "status": state }));
-    }
+    change(&mut record);
     if let Some(data) = secret.get_mut("data").and_then(Value::as_object_mut) {
         data.insert("release".to_owned(), pack(&record)?.into());
-    }
-    if let Some(labels) = secret
-        .pointer_mut("/metadata/labels")
-        .and_then(Value::as_object_mut)
-    {
-        labels.insert("status".to_owned(), state.into());
     }
     Ok(secret)
 }
@@ -493,7 +507,11 @@ fn install(
             }
         }
         if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
-            metadata.insert("namespace".to_owned(), namespace.into());
+            if document.collection(namespace).contains("/namespaces/") {
+                metadata
+                    .entry("namespace")
+                    .or_insert_with(|| namespace.into());
+            }
         }
         let path = document.object(namespace);
         if client.send("GET", &path, &Value::Null)?.0 == 404 {

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use ix_trace_rs::implements;
 use semver::Version;
 
-use crate::index::index_invalid;
-use crate::storage::{open_regular, read_bounded};
+use crate::index::{encode, index_invalid};
+use crate::storage::{open_regular, publish_bytes, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogError, CatalogErrorCode, CatalogIndex, ModuleId, Withdrawal,
     WithdrawalStatus,
@@ -80,10 +80,24 @@ fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, Ca
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
-/// Resolve an already persisted decision set. The pinned reader cannot enforce
-/// a new ledger entry, so a changing batch fails before catalog publication.
+/// The decisions that apply to an index, without a write.
 #[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
 pub(crate) fn retained(
+    directory: &Path,
+    registration: &[u8; 32],
+    index: &CatalogIndex,
+) -> Result<Vec<Withdrawal>, CatalogError> {
+    merge(
+        read(directory, registration)?,
+        index.declarations().withdrawals,
+    )
+}
+
+/// Record the decisions of an index before its snapshot is published.
+///
+/// Call under the source registration lock. Nothing is written until the whole batch agrees.
+#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7", "FR-060-AC-10")]
+pub(crate) fn record(
     directory: &Path,
     registration: &[u8; 32],
     index: &CatalogIndex,
@@ -91,17 +105,10 @@ pub(crate) fn retained(
     let prior = read(directory, registration)?;
     let next = merge(prior.clone(), index.declarations().withdrawals)?;
     if next != prior {
-        return Err(rollback_refusal());
+        let bytes = encode(&next, MAX_DECISIONS)?;
+        publish_bytes(directory, &path(directory, registration), &bytes)?;
     }
     Ok(next)
-}
-
-#[implements("FR-060-AC-7")]
-pub(crate) fn rollback_refusal() -> CatalogError {
-    CatalogError::new(
-        CatalogErrorCode::RollbackIncompatible,
-        "The rollback reader rust-v0.1.0 cannot enforce catalog withdrawals.",
-    )
 }
 
 fn merge(
@@ -135,7 +142,6 @@ pub(crate) fn withdrawn(index: &CatalogIndex, module: &ModuleId, version: &Versi
 
 #[implements(
     "FR-060-AC-6",
-    "FR-060-AC-7",
     "FR-203-AC-2",
     "FR-203-AC-5",
     "FR-203-AC-6",
@@ -196,8 +202,59 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{decision, path, retained};
-    use crate::{ArtifactIdentity, CatalogIndex};
+    use super::{decision, path, record, retained};
+    use crate::{ArtifactIdentity, CatalogErrorCode, CatalogIndex};
+
+    #[test]
+    #[trace("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7", "FR-060-AC-10")]
+    fn the_writer_records_one_agreed_batch_and_reading_records_nothing() {
+        let root = tempdir().unwrap();
+        let directory = root.path();
+        let ledger = path(directory, &[1; 32]);
+        let index = |items: serde_json::Value| {
+            CatalogIndex::decode(
+                json!({
+                    "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":items
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let item = |version: &str, status: &str, revision: u64| {
+            json!({
+                "module":"fixture/tool", "version":version,
+                "digests":[format!("sha256:{}", "a".repeat(64))],
+                "status":status, "revision":revision, "reason":"broken output"
+            })
+        };
+        let blocked = index(json!([item("1.0.0", "blocked", 2)]));
+        assert_eq!(retained(directory, &[1; 32], &blocked).unwrap().len(), 1);
+        assert!(!ledger.exists());
+        let recorded = record(directory, &[1; 32], &blocked).unwrap();
+        let bytes = std::fs::read(&ledger).unwrap();
+
+        // An index without the decision, or with an older one, changes nothing.
+        for older in [json!([]), json!([item("1.0.0", "lifted", 1)])] {
+            assert_eq!(
+                record(directory, &[1; 32], &index(older)).unwrap(),
+                recorded
+            );
+            assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        }
+        // One conflicting record refuses the batch.
+        let conflict = json!([item("1.0.0", "advisory", 2), item("1.1.0", "blocked", 1)]);
+        assert_eq!(
+            record(directory, &[1; 32], &index(conflict))
+                .unwrap_err()
+                .code(),
+            crate::CatalogErrorCode::IndexInvalid
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        let lifted = index(json!([item("1.0.0", "lifted", 3)]));
+        assert_ne!(record(directory, &[1; 32], &lifted).unwrap(), recorded);
+        assert_ne!(std::fs::read(&ledger).unwrap(), bytes);
+    }
 
     #[test]
     #[trace(
@@ -227,39 +284,38 @@ mod tests {
             let index = CatalogIndex::decode(json!({
                 "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":withdrawals
             }).to_string().as_bytes()).unwrap();
-            retained(&directory, &[1; 32], &index)
+            record(&directory, &[1; 32], &index)
         };
         let active = || decision(root.path(), Some(&[1; 32]), &identity).unwrap();
         let mut original = item("1.0.0", "blocked", 1);
         original["replacement"] = json!("1.1.0");
-        let ledger = path(&directory, &[1; 32]);
-        let persisted =
-            |items: serde_json::Value| std::fs::write(&ledger, items.to_string()).unwrap();
-        assert_eq!(
-            update(json!([original])).unwrap_err().code(),
-            crate::CatalogErrorCode::RollbackIncompatible
-        );
-        assert!(!ledger.exists());
-        persisted(json!([original]));
+        update(json!([original])).unwrap();
         assert!(active().unwrap().to_string().contains("1.1.0"));
+        // The decision belongs to its exact registration.
         assert!(
             decision(root.path(), Some(&[2; 32]), &identity)
                 .unwrap()
                 .is_none()
         );
         assert!(decision(root.path(), None, &identity).unwrap().is_none());
+
+        // A withdrawn replacement is no longer offered.
         let later = item("1.1.0", "advisory", 1);
-        assert!(update(json!([later])).is_err());
-        persisted(json!([original, later]));
+        update(json!([later])).unwrap();
         let reason = active().unwrap().to_string();
         assert!(reason.contains("broken output"));
         assert!(reason.contains("No fixed version is available"));
+
+        // One conflicting revision also holds back the lift beside it.
         let lift = item("1.0.0", "lifted", 2);
-        assert!(update(json!([lift, item("1.1.0", "blocked", 1)])).is_err());
+        assert_eq!(
+            update(json!([lift, item("1.1.0", "blocked", 1)]))
+                .unwrap_err()
+                .code(),
+            CatalogErrorCode::IndexInvalid
+        );
         assert!(active().is_some());
-        assert!(update(json!([lift])).is_err());
-        assert!(active().is_some());
-        persisted(json!([lift, later]));
+        update(json!([lift])).unwrap();
         assert!(active().is_none());
     }
 }

@@ -43,7 +43,7 @@ pub(crate) fn selected(path: &[&str]) -> bool {
         ["modules" | "install" | "link" | "rollback" | "uninstall"]
             | [
                 "modules",
-                "authority" | "grant" | "pin" | "repair" | "revoke" | "unpin"
+                "authority" | "grant" | "lock" | "pin" | "repair" | "revoke" | "unpin"
             ]
     )
 }
@@ -65,17 +65,13 @@ pub(crate) fn run(
         ["modules"] if args.get_flag("outdated") => {
             return crate::module_updates::outdated(args, fetcher, output);
         }
+        ["modules", "lock"] => return crate::module_lock::run(args, fetcher, output),
         ["modules", "pin"] => return crate::module_updates::pin(args, true, output),
         ["modules", "unpin"] => return crate::module_updates::pin(args, false, output),
         _ => {}
     }
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
-    if path == ["install"]
-        || (path == ["link"] && args.get_one::<PathBuf>("dependency-lock").is_some())
-    {
-        InstallPlan::check_catalog_install(roots.user())?;
-    }
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
@@ -202,6 +198,8 @@ fn change(
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install" | "link"]) {
+        // Reading a catalog publishes to the same state and cannot name what is damaged.
+        authority.check_approval()?;
         configured_sources(roots.user())?
     } else {
         Vec::new()
@@ -347,7 +345,7 @@ fn catalog_install_report(
     }
 }
 
-const fn artifact_access(offline: bool) -> ArtifactAccess {
+pub(crate) const fn artifact_access(offline: bool) -> ArtifactAccess {
     if offline {
         ArtifactAccess::Offline
     } else {
@@ -367,8 +365,8 @@ fn receipt_ids(args: &ArgMatches) -> Result<Vec<ReceiptId>, HostError> {
         .collect()
 }
 
-/// Resolve `[publisher/]name[@requirement]` from the configured catalogs.
-fn resolve(
+/// Resolve each `[publisher/]name[@requirement]` together from the configured catalogs.
+pub(crate) fn resolve(
     args: &ArgMatches,
     scope: &InstallScope,
     platform: &TargetPlatform,
@@ -376,9 +374,13 @@ fn resolve(
     access: ArtifactAccess,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ResolutionLock, HostError> {
-    let request = args
-        .get_one::<String>("module")
-        .and_then(|value| module_request(value))
+    let requests = args
+        .get_many::<String>("module")
+        .into_iter()
+        .flatten()
+        .map(|value| module_request(value))
+        .collect::<Option<Vec<_>>>()
+        .filter(|requests| !requests.is_empty())
         .ok_or(HostError::InvalidInvocation(
             "Expected a module as [publisher/]name[@version].",
         ))?;
@@ -393,7 +395,7 @@ fn resolve(
         ResolutionRequest {
             scope,
             platform,
-            roots: &[request],
+            roots: &requests,
             pins: &[],
         },
         mode,
@@ -427,7 +429,7 @@ pub(crate) fn confirm_install(
     heading: &str,
     preapproved: Option<&ApprovedRelease>,
 ) -> Result<InstallApproval, HostError> {
-    plan.check_rollback()?;
+    plan.check_provenance()?;
     store.check_approval()?;
     let mut needs_trust = false;
     let mut uses_catalog = false;
@@ -546,7 +548,7 @@ fn describe_grants(report: &mut String, plan: &InstallPlan, module: &ix_marketpl
     }
 }
 
-/// The release approved in advance for unattended machines.
+/// The release that the setting names. It never approves a catalog plan (FR-060).
 #[implements("FR-187-AC-2")]
 fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
     let Some(value) = std::env::var_os(APPROVED_RELEASE_VARIABLE) else {
@@ -581,6 +583,7 @@ fn scope_directory(plan: &ScopePlan) -> &Path {
 }
 
 /// Show one exact change and ask for the operator's decision.
+#[implements("FR-115-AC-7")]
 pub(crate) fn approve(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     code: &str,

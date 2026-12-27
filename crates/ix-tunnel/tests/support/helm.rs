@@ -113,6 +113,7 @@ impl LocalHelm {
         Ok(CommandResult {
             code: output.status.code(),
             stdout: output.stdout,
+            stderr: Vec::new(),
         })
     }
 }

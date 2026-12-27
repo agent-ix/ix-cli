@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use ix_trace_rs::implements;
 use serde::Deserialize;
-use serde_json::Value;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::bootstrap_images::{Workloads, admitted_pod_images, unverifiable};
 use crate::cluster::{PROVIDER_LIMIT, argv};
@@ -43,27 +43,26 @@ impl<E: Executor> Cluster<'_, E> {
             for resource in list.resources {
                 match resource.name.as_str() {
                     name if name.ends_with("/status") => {}
-                    "mutatingwebhookconfigurations"
-                    | "validatingwebhookconfigurations"
-                    | "mutatingadmissionpolicies"
+                    webhooks @ ("mutatingwebhookconfigurations"
+                    | "validatingwebhookconfigurations") => {
+                        if !observed.contains(webhooks) {
+                            let items: Vec<WebhookConfiguration> =
+                                self.admission_items(context, &format!("{path}/{webhooks}"))?;
+                            if !items.iter().all(WebhookConfiguration::spares_workloads) {
+                                return Err(active_admission());
+                            }
+                            observed.insert(webhooks.to_owned());
+                        }
+                    }
+                    "mutatingadmissionpolicies"
                     | "mutatingadmissionpolicybindings"
                     | "validatingadmissionpolicies"
                     | "validatingadmissionpolicybindings" => {
                         if !observed.contains(&resource.name) {
-                            let collection: AdmissionList =
-                                self.admission_get(context, &format!("{path}/{}", resource.name))?;
-                            if collection
-                                .metadata
-                                .continuation
-                                .is_some_and(|value| !value.is_empty())
-                            {
-                                return Err(unknown_admission());
-                            }
-                            if !collection.items.is_empty() {
-                                return Err(Error::new(
-                                    ErrorCode::Unavailable,
-                                    "Offline bootstrap cannot verify workload behavior with active admission configuration.",
-                                ));
+                            let items: Vec<IgnoredAny> = self
+                                .admission_items(context, &format!("{path}/{}", resource.name))?;
+                            if !items.is_empty() {
+                                return Err(active_admission());
                             }
                             observed.insert(resource.name);
                         }
@@ -80,7 +79,24 @@ impl<E: Executor> Cluster<'_, E> {
         Ok(())
     }
 
-    fn admission_get<T: for<'de> Deserialize<'de>>(
+    /// Every item of one admission collection.
+    fn admission_items<T: DeserializeOwned>(
+        &self,
+        context: &Context,
+        path: &str,
+    ) -> Result<Vec<T>, Error> {
+        let collection: AdmissionList<T> = self.admission_get(context, path)?;
+        if collection
+            .metadata
+            .continuation
+            .is_some_and(|value| !value.is_empty())
+        {
+            return Err(unknown_admission());
+        }
+        Ok(collection.items)
+    }
+
+    fn admission_get<T: DeserializeOwned>(
         &self,
         context: &Context,
         path: &str,
@@ -146,6 +162,64 @@ fn unknown_admission() -> Error {
     )
 }
 
+fn active_admission() -> Error {
+    Error::new(
+        ErrorCode::Unavailable,
+        "Offline bootstrap cannot verify workload behavior with active admission configuration.",
+    )
+}
+
+/// The part of a webhook configuration that decides which objects its webhooks receive.
+#[derive(Deserialize)]
+pub(crate) struct WebhookConfiguration {
+    #[serde(default)]
+    webhooks: Vec<Webhook>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Webhook {
+    client_config: ClientConfig,
+    #[serde(default)]
+    rules: Vec<Rule>,
+}
+
+#[derive(Deserialize)]
+struct ClientConfig {
+    service: Option<IgnoredAny>,
+    url: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rule {
+    api_groups: Vec<String>,
+    resources: Vec<String>,
+}
+
+impl WebhookConfiguration {
+    /// Whether no webhook can receive a workload or call outside the cluster.
+    #[implements("FR-066-AC-6")]
+    pub(crate) fn spares_workloads(&self) -> bool {
+        self.webhooks.iter().all(|webhook| {
+            webhook.client_config.service.is_some()
+                && webhook.client_config.url.is_none()
+                && webhook.rules.iter().all(Rule::spares_workloads)
+        })
+    }
+}
+
+impl Rule {
+    /// Only known groups pass, so a wildcard or a new group stays refused.
+    fn spares_workloads(&self) -> bool {
+        self.api_groups.iter().all(|group| match group.as_str() {
+            "cert-manager.io" | "acme.cert-manager.io" => true,
+            "networking.k8s.io" => self.resources.iter().all(|name| name == "ingresses"),
+            _ => false,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct AdmissionGroup {
     name: String,
@@ -170,9 +244,9 @@ struct ApiResource {
 }
 
 #[derive(Deserialize)]
-struct AdmissionList {
+struct AdmissionList<T> {
     metadata: ListMetadata,
-    items: Vec<Value>,
+    items: Vec<T>,
 }
 
 #[derive(Deserialize)]

@@ -16,7 +16,9 @@ mod inventory;
 mod ports;
 mod process;
 mod readiness;
+mod redact;
 mod release;
+mod selector;
 mod status;
 pub mod workload;
 
@@ -38,7 +40,9 @@ pub use process::{
     ApiConnection, ApiReadiness, Cancellation, CommandRequest, CommandResult, Executor, Program,
     ProtectedCommandResult, SystemExecutor,
 };
+pub use redact::Redactor;
 pub use release::{ReleaseDegraded, ReleaseState, ReleaseUnknown};
+pub use selector::LabelSelector;
 pub use status::{
     ClusterReason, ClusterState, ClusterStatus, Holder, NodeStatus, NotReadReason, NotStatedReason,
     Observed, PodPhase, PodReason, UnhealthyPod, UnreadableReason,

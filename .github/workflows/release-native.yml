@@ -1,0 +1,109 @@
+name: Native release candidate
+
+# Builds the native archives and the npm packages of one commit and keeps them as
+# artifacts of the run (FR-214). It publishes nothing. docs/release-candidates.md
+# says what has to happen before a public release.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # The candidate tool installs into this root, so its state stays out of the runner's home.
+  IX_CONFIG_ROOT: ${{ github.workspace }}/dist/state
+
+jobs:
+  archive:
+    name: Archive ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        # A Linux binary needs the glibc of its runner or newer, so use the oldest runner.
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "${{ matrix.target }}"
+
+      - name: Build ix
+        run: cargo build --locked --release -p ix
+
+      - name: Archive the binary with its record
+        shell: bash
+        run: |
+          mkdir -p dist/candidate dist/state
+          cargo run --locked -p ix-dist --example ix-dist -- archive --dir dist/candidate
+
+      - name: Install the archive into an empty root
+        shell: bash
+        run: |
+          cargo run --locked -p ix-dist --example ix-dist -- \
+            install --dir dist/candidate --root dist/root
+          dist/root/bin/ix version --json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble:
+    name: Assemble the npm packages
+    needs: archive
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The manifest records the revision of the previous release tag.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist/candidate
+          merge-multiple: true
+
+      - name: Make the npm packages and the manifest
+        run: >-
+          cargo run --locked -p ix-dist --example ix-dist --
+          assemble --dir dist/candidate --previous rust-v0.1.0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: dist/candidate/
+          if-no-files-found: error
+          retention-days: 14

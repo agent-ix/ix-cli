@@ -38,6 +38,22 @@ want to support.
 | macOS, Apple silicon | `aarch64-apple-darwin` | macOS arm64 |
 | macOS, Intel | `x86_64-apple-darwin` | macOS x86_64 |
 
+One Apple silicon Mac with Rosetta and Docker can build all four. The tool names
+the platform that it was built for, so build it for the same target as `ix`:
+
+```sh
+rustup target add x86_64-apple-darwin
+cargo build --locked --release --target x86_64-apple-darwin \
+  -p ix -p ix-dist --bins --example ix-dist
+target/x86_64-apple-darwin/release/examples/ix-dist archive \
+  --binary target/x86_64-apple-darwin/release/ix --dir dist/candidate
+```
+
+For Linux, run the two commands from [Build the archives](#build-the-archives) in
+an `ubuntu:22.04` container with `--platform linux/arm64` or `--platform
+linux/amd64`. The plain image has neither Rust, Git, Node.js nor a C compiler, so
+install them in the container first. Those binaries need glibc 2.34 or newer.
+
 ## Make the npm packages
 
 Choose the platforms to assemble together. npm checks the operating system and
@@ -53,7 +69,7 @@ Linux x64 with macOS arm64 is refused. npm would also install that set on Linux
 arm64 and replace a working `ix` with one that can't start.
 
 Copy the archives and records of the set into one `dist/candidate`, then name the
-release that a rollback returns to:
+tag of the release that the candidate replaces. The tag must be in your checkout:
 
 ```sh
 cargo run --locked -p ix-dist --example ix-dist -- \
@@ -63,6 +79,17 @@ cargo run --locked -p ix-dist --example ix-dist -- \
 This adds one npm package per platform, the `@agent-ix/ix` launcher package and
 `candidate.json`. The npm packages contain the archived binaries. Archives from
 different commits are refused.
+
+## Build all four platforms on GitHub
+
+The workflow [Native release candidate](../.github/workflows/release-native.yml)
+does both steps for one commit. It starts only when you run it by hand. Each
+platform builds on its own runner, installs its archive into an empty directory and
+starts the binary. The last job assembles the npm packages. Download the artifact
+`candidate` from the run. It holds the small downloads, the npm packages and
+`candidate.json`.
+
+The workflow publishes nothing and has no credential to do so.
 
 ## Try the candidate
 
@@ -95,10 +122,12 @@ cargo run --locked -p ix-dist --example ix-dist -- \
   rollback --root ~/ix-candidate --revision <commit>
 ```
 
-The earlier binary must first read your current configuration, catalog sources,
-installed modules and trust decisions. If it can't, the rollback is refused and
-nothing changes. The check does not cover other project directories, so run it in
-the project that you use.
+The earlier binary must declare every state format of the active one, and it must
+first read your current configuration, catalog sources, installed modules and trust
+decisions. Otherwise the switch is refused and nothing changes. `rust-v0.1.0`
+declares no formats, so you cannot switch from a later candidate to it. The check
+covers the installed modules of every project. It reads project settings only from
+the current directory, so run it in the project that you use.
 
 ## Standard and optional commands
 
@@ -112,8 +141,8 @@ The optional ones come from modules that you install:
 | `agent-ix/board` | `board` |
 | `agent-ix/relay` | `relay` |
 
-The archive tool includes `board` and `relay` only when the archived binary
-names their providers in a clean environment.
+The archive tool includes `flow`, `board` and `relay` only when the archived
+binary names their providers in a clean environment.
 
 See [Optional modules](./optional-modules.md).
 

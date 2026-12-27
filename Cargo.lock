@@ -1761,11 +1761,9 @@ dependencies = [
  "clap",
  "flate2",
  "hex",
- "ix-cli-kit",
  "ix-config",
  "ix-marketplace",
  "ix-trace-rs 0.1.2",
- "ix-tunnel",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1773,6 +1771,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "toml 1.2.3+spec-1.1.0",
+ "yaml_serde",
 ]
 
 [[package]]
@@ -1793,16 +1792,6 @@ dependencies = [
  "ureq",
  "url",
  "yaml_serde",
-]
-
-[[package]]
-name = "ix-flow-adapter"
-version = "0.1.0"
-dependencies = [
- "ix-cli-kit",
- "ix-programs",
- "ix-trace-rs 0.1.2",
- "ix-ui",
 ]
 
 [[package]]

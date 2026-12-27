@@ -13,7 +13,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: db77890bc777b808e392ce7de83f141b8191bee7
           persist-credentials: false
       - name: Check the published local report schema
         run: |

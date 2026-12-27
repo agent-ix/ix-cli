@@ -21,7 +21,7 @@ Public build and conformance targets using the locked `ix-module` contract, cand
 
 ## Preconditions
 
-Use a clean public checkout without private credentials or SDK-only packages. Use the approved public `ix-module` revision recorded in the lockfile. Stage all candidates privately until source availability and release approval are recorded. Prepare a supported previous Rust candidate, a deliberately incompatible rollback target and a pinned legacy npm install.
+Use a clean public checkout without private credentials or SDK-only packages. Use the approved public `ix-module` revision recorded in the lockfile. Stage all candidates privately until source availability and release approval are recorded. Prepare the previous Rust release, an earlier candidate that declares the same state formats, a target with an older state format and a pinned legacy npm install.
 
 ## Inputs
 
@@ -35,11 +35,11 @@ Candidate package manifests, expected artifact digests, update ownership fixture
    - IT-004-SC-02: Binary digest, version and provenance agree. The legacy executable and global package state remain unchanged.
 3. Exercise manual, Cargo-owned, checks-only and npm-registry override paths.
    - IT-004-SC-03: Manager calls occur only for a verified supported owner and either an explicit mutation request or the operator's [installation opt-in](../functional/host/FR-142-cached-update-notices.md). The sibling npm prefix and files are unchanged.
-4. With the new candidate, perform an ordinary config edit and an approved module activation or trust change in the test scope. Attempt an incompatible rollback, then restore the supported previous Rust binary and read the resulting state. Inspect release metadata.
-   - IT-004-SC-04: The incompatible target is rejected before binary replacement. The supported previous binary reads the committed setting and the current receipt, activation and trust state, including the effect of any revocation. The candidate records source availability and exact inputs before any publication.
+4. With the previous Rust release, perform an ordinary config edit and an approved module activation in the test scope. Switch to the new candidate, read the state and change a trust decision. Attempt a switch to the target with the older format, then to the candidate that declares the same formats. Inspect release metadata.
+   - IT-004-SC-04: The new candidate reads the setting, receipt, activation and trust that the previous release wrote. The target with the older format is rejected before binary replacement. The candidate with the same formats reads the changed state, including the effect of any revocation. The candidate records source availability and exact inputs before any publication.
 5. Exercise manifest admission and structured executable dispatch through the standard host entrypoint with the public conformance fixtures.
    - IT-004-SC-05: A valid manifest and executable complete a structured command. An invalid manifest starts no executable. An invalid protocol frame produces a protocol error with no final payload.
 
 ## Expected Results
 
-A single candidate artifact per platform underlies both packaging formats. Update uses its proven owner. Supported rollback leaves state written by the candidate usable. Default and downstream installs are outside candidate staging.
+A single candidate artifact per platform underlies both packaging formats. Update uses its proven owner. A switch leaves the committed state usable or is refused. Default and downstream installs are outside candidate staging.

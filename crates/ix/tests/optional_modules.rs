@@ -39,7 +39,7 @@ use ix_trace_rs::trace;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
-use approval::{answer, watch};
+use approval::answer;
 use login_service::{Behavior, LoginService};
 
 const IX: &str = env!("CARGO_BIN_EXE_ix");
@@ -87,9 +87,7 @@ impl Site {
             "ix-auth",
             &["ix-auth-login", "ix-auth-logout", "ix-auth-whoami"],
         );
-        let flow = site.module("ix-flow-adapter", &["ix-flow-adapter"]);
-        // The fixture case only needs a program that accepts `--version`.
-        symlink("/bin/true", site.program("ix-flow")).unwrap();
+        let flow = site.flow();
         for module in [&auth, &flow] {
             let module = module.to_str().unwrap();
             for action in ["validate", "test"] {
@@ -99,7 +97,6 @@ impl Site {
             let package = ["module", "package", module, "--output-dir"];
             success(&site.run(&[&package[..], &[catalog.to_str().unwrap()]].concat()));
         }
-        fs::remove_file(site.program("ix-flow")).unwrap();
         for module in [auth, flow] {
             success(&answer(
                 site.command(&["link", module.to_str().unwrap()]),
@@ -120,14 +117,32 @@ impl Site {
             fs::copy(source.join(file), module.join(file)).unwrap();
         }
         for name in executables {
-            // The debug information alone exceeds the package limit.
-            let stripped = Command::new("strip")
-                .arg("-o")
-                .arg(module.join("bin").join(name))
-                .arg(example(&format!("packaged-{name}")))
-                .status();
-            assert!(stripped.unwrap().success());
+            strip(
+                &example(&format!("packaged-{name}")),
+                &module.join("bin").join(name),
+            );
         }
+        module
+    }
+
+    /// Assembles a flow module that contains a fixture in place of the `ix-flow` program.
+    fn flow(&self) -> PathBuf {
+        let module = self.build.path().join("flow");
+        fs::create_dir_all(module.join("bin")).unwrap();
+        strip(&example("module-fixture"), &module.join("bin/ix-flow"));
+        let manifest = recorder(FLOW, &["flow"]).replace("bin/demo", "bin/ix-flow");
+        fs::write(module.join("ix-module.toml"), manifest).unwrap();
+        fs::write(
+            module.join("ix-module-test.toml"),
+            r#"
+            [[cases]]
+            name = "the program starts"
+            command = ["flow"]
+            arguments = ["exit", "0"]
+            expect = { exit = 0 }
+            "#,
+        )
+        .unwrap();
         module
     }
 
@@ -296,6 +311,16 @@ fn recorder(id: &str, roots: &[&str]) -> String {
     manifest
 }
 
+/// Copies an executable without its debug information, which alone exceeds the package limit.
+fn strip(source: &Path, destination: &Path) {
+    let stripped = Command::new("strip")
+        .arg("-o")
+        .arg(destination)
+        .arg(source)
+        .status();
+    assert!(stripped.unwrap().success());
+}
+
 fn token(kind: &str, slug: &str) -> Declaration {
     let id = LegacyId::try_new(&format!("core.auth-{kind}-token-{slug}")).unwrap();
     Declaration::legacy(id, None).unwrap()
@@ -331,7 +356,6 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
 }
 
 #[test]
-#[ignore = "needs an approved withdrawal ledger, because every build refuses to record a withdrawal that rust-v0.1.0 ignores"]
 #[trace(
     "FR-203-AC-1",
     "FR-203-AC-2",
@@ -339,7 +363,8 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
     "FR-203-AC-4",
     "FR-203-AC-5",
     "FR-203-AC-6",
-    "FR-203-AC-8"
+    "FR-203-AC-8",
+    "FR-060-AC-10"
 )]
 fn withdrawal_changes_command_admission_without_replacing_the_installed_binary() {
     let site = Site::new();
@@ -478,28 +503,15 @@ fn failure(output: &Output, code: &str) {
     assert!(text(&output.stderr).contains(&expected), "{output:?}");
 }
 
-/// Install a module from a catalog, with approval in a build that asks for it.
-///
-/// The default build refuses every catalog install before it asks.
+/// Install a module from a catalog, with approval of its plan.
 fn catalog_install(site: &Site, id: &str) -> Output {
-    let command = site.command(&["install", id]);
-    if cfg!(feature = "catalog-writer") {
-        answer(command, "y")
-    } else {
-        watch(command)
-    }
+    answer(site.command(&["install", id]), "y")
 }
 
 /// Requires the refusal of a catalog module that claims a reserved root.
-///
-/// The default build refuses every catalog install before it reads the manifest.
 fn refused_catalog_install(output: &Output) {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let reason = if cfg!(feature = "catalog-writer") {
-        "manifest does not admit this artifact"
-    } else {
-        "cannot be preserved by rust-v0.1.0"
-    };
+    let reason = "manifest does not admit this artifact";
     assert!(text(&output.stderr).contains(reason), "{output:?}");
 }
 
@@ -539,10 +551,6 @@ fn the_base_distribution_offers_no_optional_command() {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install a module from an operator source"
-)]
 #[trace("FR-202-AC-1", "FR-202-AC-3")]
 fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
     let site = Site::new();
@@ -952,6 +960,103 @@ fn board_and_relay_forward_only_their_own_settings() {
 
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn flow_receives_only_the_settings_of_its_program() {
+    const LISTED: [&str; 3] = ["IX_FLOW_CONFIG_ROOT", "IX_FLOW_NODE", "IX_FLOW_STATE_DIR"];
+    const WITHHELD: [&str; 3] = ["GITHUB_TOKEN", "IX_FLOW_BINARY", "IX_FLOW_VERSION"];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/flow", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, FLOW, &["flow"]);
+    let received = site.received("flow", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn signet_receives_only_the_settings_of_its_program() {
+    const LISTED: [&str; 3] = ["SIGNET_HOME", "SIGNET_KEYGEN", "SIGNET_VERIFIER_POLICY"];
+    const WITHHELD: [&str; 2] = ["SIGNET_UNLISTED", "SSH_AUTH_SOCK"];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/signet", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, "agent-ix/signet", &["signet"]);
+    let received = site.received("signet", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn assurance_receives_the_settings_of_its_programs_and_no_token() {
+    /// Every own setting, and one name for each prefix and each other list.
+    const LISTED: [&str; 32] = [
+        "ASSURANCE_PROTECTED_TOKENS",
+        "DISPLAY",
+        "EA_GITLAB_RELEASE_RECEIVER_CONFIG",
+        "EA_SELFTEST_CACHE_DIR",
+        "GITHUB_OUTPUT",
+        "GITSIGN_FULCIO_URL",
+        "GIT_SSH_COMMAND",
+        "HTTPS_PROXY",
+        "IX_FLOW_STATE_DIR",
+        "IX_HOME",
+        "REVIEW_GATE_BASE_SHA",
+        "REVIEW_GATE_PULL_REQUEST",
+        "REVIEW_GATE_REPOSITORY",
+        "SIGSTORE_CONNECTOR_ID",
+        "SIGSTORE_FULCIO_ROOT",
+        "SIGSTORE_FULCIO_URL",
+        "SIGSTORE_OIDC_CLIENT_ID",
+        "SIGSTORE_OIDC_CLIENT_SECRET_FILE",
+        "SIGSTORE_OIDC_ISSUER",
+        "SIGSTORE_OIDC_REDIRECT_URL",
+        "SIGSTORE_REKOR_PUBLIC_KEY",
+        "SIGSTORE_REKOR_URL",
+        "SIGSTORE_REKOR_VERSION",
+        "SIGSTORE_ROOT_FILE",
+        "SIGSTORE_TIMESTAMP_CERT_CHAIN",
+        "SIGSTORE_TIMESTAMP_SERVER_URL",
+        "SIGSTORE_TOKEN_PROVIDER",
+        "SSH_ASKPASS",
+        "SSH_ASKPASS_REQUIRE",
+        "SSH_AUTH_SOCK",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+    ];
+    const WITHHELD: [&str; 8] = [
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "EA_UNLISTED",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "IX_FLOW_BIN",
+        "SIGSTORE_ID_TOKEN",
+        "STORE_TOKEN",
+    ];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/assurance", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, "agent-ix/assurance", &["assurance"]);
+    let received = site.received("assurance", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
     /// Settings of both tools: every program, and one name for each other kind and prefix.
     const SHARED: [&str; 19] = [
@@ -995,15 +1100,10 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
 
     for root in ["quire", "quoin"] {
         let id = format!("agent-ix/{root}");
-        // An operator can register any source as `agent-ix`. The default build
-        // installs nothing from it.
-        let installed = catalog_install(&site, &id);
-        if cfg!(feature = "catalog-writer") {
-            success(&installed);
-            assert_eq!(site.received(root, &set), common, "{root}");
-        } else {
-            refused_catalog_install(&installed);
-        }
+        // An operator can register any source as `agent-ix`, so the publisher
+        // alone assigns no setting to its modules.
+        success(&catalog_install(&site, &id));
+        assert_eq!(site.received(root, &set), common, "{root}");
         link_recorder(&site, &id, &[root]);
         let received = site.received(root, &set);
         let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();
@@ -1117,32 +1217,27 @@ fn a_login_starts_the_desktop_browser_once_unless_disabled() {
     "FR-173-AC-4",
     "FR-056-AC-4"
 )]
-fn flow_becomes_the_installed_ix_flow() {
+fn flow_runs_the_program_of_its_module() {
     let site = Site::installed();
-    let missing = |site: &Site| {
-        let output = site.run(&["flow", "run"]);
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(text(&output.stderr).contains("provider_unavailable: "));
+    let runs = || {
+        let output = site.run(&["flow", "exit", "7"]);
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
     };
-    missing(&site);
-    symlink(example("module-fixture"), site.path("work/ix-flow")).unwrap();
-    missing(&site);
+    assert!(!site.program("ix-flow").exists());
+    runs();
+    for other in [site.program("ix-flow"), site.path("work/ix-flow")] {
+        fs::write(&other, "#!/bin/sh\nexit 9\n").unwrap();
+        fs::set_permissions(other, Permissions::from_mode(0o755)).unwrap();
+    }
+    runs();
     fs::remove_file(site.path("work/ix-flow")).unwrap();
-    fs::write(site.program("ix-flow"), "#!/absent/interpreter\n").unwrap();
-    missing(&site);
-    fs::set_permissions(site.program("ix-flow"), Permissions::from_mode(0o755)).unwrap();
-    let broken = site.run(&["flow", "run"]);
-    assert_eq!(broken.status.code(), Some(4), "{broken:?}");
-    assert!(text(&broken.stderr).contains("provider_failed: "));
     for directory in ["work", "home"] {
         assert_eq!(fs::read_dir(site.path(directory)).unwrap().count(), 0);
     }
 
-    fs::remove_file(site.program("ix-flow")).unwrap();
-    symlink(example("module-fixture"), site.program("ix-flow")).unwrap();
     let help = site.run(&["flow", "--help"]);
     success(&help);
-    assert!(text(&help.stdout).contains("Run Agent IX workflows with the installed ix-flow"));
+    assert!(text(&help.stdout).contains("Record the environment"));
     // The fixture writes a record to the path in its second argument.
     let forwarded = site.run(&["flow", "record", "--help"]);
     success(&forwarded);
@@ -1227,7 +1322,6 @@ fn removing_the_login_module_keeps_sessions_and_the_flow_module() {
         unavailable(&site, root, module);
     }
     assert_eq!(site.sessions(), sessions);
-    symlink(example("module-fixture"), site.program("ix-flow")).unwrap();
     let flow = site.run(&["flow", "exit", "7"]);
     assert_eq!(flow.status.code(), Some(7), "{flow:?}");
 }

@@ -20,6 +20,8 @@
 mod approval;
 #[path = "support/package.rs"]
 mod package;
+#[path = "local_kind/rotation.rs"]
+mod rotation;
 #[path = "local_kind/shorthand.rs"]
 mod shorthand;
 #[path = "support/stack.rs"]
@@ -653,7 +655,7 @@ impl Drop for Operator {
 }
 
 #[test]
-#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl and Helm; creates two throwaway clusters"]
+#[ignore = "needs Docker, kind, kubectl and Helm; creates two throwaway clusters"]
 #[trace(
     "FR-185-AC-1",
     "FR-185-AC-2",

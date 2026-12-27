@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Proof for the rollback window, from the exact two builds and the operator root.
-
-use std::collections::BTreeMap;
+//! Proof that a target build reads the state of the active one, from the two exact builds
+//! and the operator root.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use ix_config::ConfigRoots;
-use ix_marketplace::lifecycle::{RollbackGuard, rollback_guard};
+use ix_marketplace::lifecycle::{SwitchGuard, switch_guard};
 use ix_trace_rs::implements;
 
 use crate::archive::identity;
@@ -28,47 +27,27 @@ const STATE_READS: [&[&str]; 4] = [
 pub(super) fn incompatible(error: impl std::fmt::Display) -> Error {
     Error::new(
         Code::Incompatible,
-        format!("rollback_incompatible: {error}"),
+        format!("the switch is incompatible: {error}"),
     )
 }
 
-/// This is the only supported rollback reader. It predates format reporting.
-pub(crate) const READER: &str = "c012d02de7b8696d8886e9439b9b6e83f3d8943f";
-
-fn pinned_formats() -> BTreeMap<String, u8> {
-    BTreeMap::from([
-        ("catalog-sources".to_owned(), 1),
-        ("module-generations".to_owned(), 1),
-        ("module-authority".to_owned(), 1),
-        ("tunnel-exposures".to_owned(), 1),
-    ])
-}
-
-/// The release owner builds the staging tool from the candidate's clean source.
-#[implements("FR-214-AC-11", "FR-057-AC-2")]
-fn supported(record: &Record) -> Result<BTreeMap<String, u8>> {
-    let writer = ix_marketplace::STATE_FORMATS
-        .into_iter()
-        .chain([("tunnel-exposures", ix_tunnel::STATE_VERSION)])
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect::<BTreeMap<_, _>>();
-    // The v0 reader did not issue a map. Its audited ceiling must not grow
-    // automatically when any writer in this workspace advances its format.
-    let expected = pinned_formats();
-    if record.revision == READER && record.version == "0.1.0" && record.state_formats.is_empty() {
-        return Ok(expected);
+/// Refuse a target that does not declare every state format of the active build.
+///
+/// A target without a declared format gives no evidence that it can read one.
+#[implements("FR-214-AC-5", "FR-057-AC-2")]
+fn reads_formats(current: &Record, target: &Record) -> Result<()> {
+    for (name, version) in &current.state_formats {
+        if target
+            .state_formats
+            .get(name)
+            .is_none_or(|supported| supported < version)
+        {
+            return Err(incompatible(format!(
+                "the target does not read version {version} of {name}"
+            )));
+        }
     }
-    if env!("IX_DIST_SOURCE_STATE") == "clean"
-        && record.revision == env!("IX_DIST_SOURCE_REVISION")
-        && record.version == env!("IX_DIST_HOST_VERSION")
-        && record.state_formats == writer
-        && writer == expected
-    {
-        return Ok(expected);
-    }
-    Err(incompatible(
-        "the revision or declared formats are outside the pinned window",
-    ))
+    Ok(())
 }
 
 fn bound_record(binary: &Path) -> Result<Record> {
@@ -89,16 +68,6 @@ fn bound_record(binary: &Path) -> Result<Record> {
 
 pub(super) fn installed(binary: &Path) -> Result<Record> {
     let record = bound_record(binary)?;
-    let ceiling = pinned_formats();
-    if record
-        .state_formats
-        .iter()
-        .any(|(name, version)| ceiling.get(name).is_none_or(|maximum| version > maximum))
-    {
-        return Err(incompatible(
-            "declared state formats exceed the pinned rollback reader",
-        ));
-    }
     let report = identity(binary).map_err(incompatible)?;
     if report.version != record.version
         || report.revision != record.revision
@@ -114,7 +83,7 @@ pub(super) fn installed(binary: &Path) -> Result<Record> {
 
 /// Keep the identity of *both* probed releases along with the publication exclusion.
 pub(super) struct Switch {
-    guard: RollbackGuard,
+    guard: SwitchGuard,
     current: Option<(PathBuf, Record)>,
     target: (PathBuf, Record),
 }
@@ -144,12 +113,13 @@ fn confirm_record(path: &Path, earlier: &Record) -> Result<()> {
 fn publication_rejects_a_replaced_binary_or_record()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
-    let directory = root.path().join(READER);
+    let revision = "c0".repeat(20);
+    let directory = root.path().join(&revision);
     std::fs::create_dir(&directory)?;
     let binary = directory.join("ix");
     let record = directory.join(RECORD);
     let earlier: Record = serde_json::from_value(serde_json::json!({
-        "revision": READER, "version": "0.1.0", "target": Platform::host()?.target,
+        "revision": revision, "version": "0.1.0", "target": Platform::host()?.target,
         "license": "AGPL-3.0-or-later",
         "inputs": { "cargo_lock_sha256": "", "git_sources": [] },
         "binary_sha256": digest(b"original"), "archive": { "file": "ix", "sha256": "" },
@@ -159,7 +129,7 @@ fn publication_rejects_a_replaced_binary_or_record()
     std::fs::write(&binary, b"original")?;
     let operator = root.path().join("operator");
     let proof = Switch {
-        guard: rollback_guard(&operator)?,
+        guard: switch_guard(&operator)?,
         current: None,
         target: (binary.clone(), earlier.clone()),
     };
@@ -186,22 +156,14 @@ fn operator_root() -> Result<PathBuf> {
 }
 
 /// Acquire the operator's publication guard before probing and retain it through rename.
-#[implements(
-    "FR-214-AC-4",
-    "FR-214-AC-5",
-    "FR-214-AC-9",
-    "FR-214-AC-10",
-    "FR-214-AC-11",
-    "FR-057-AC-2"
-)]
+#[implements("FR-214-AC-4", "FR-214-AC-5", "FR-214-AC-11", "FR-057-AC-2")]
 pub(super) fn admit_switch(previous: Option<&Path>, target: &Path) -> Result<Switch> {
     let root = operator_root()?;
-    let guard = rollback_guard(&root).map_err(incompatible)?;
+    let guard = switch_guard(&root).map_err(incompatible)?;
     let target_record = installed(target)?;
     let Some(current) = previous else {
         // The first installation at this location can still adopt a prior operator root.
         if !guard.is_empty() {
-            supported(&target_record)?;
             probe(target)?;
         }
         return Ok(Switch {
@@ -211,18 +173,7 @@ pub(super) fn admit_switch(previous: Option<&Path>, target: &Path) -> Result<Swi
         });
     };
     let current_record = installed(current)?;
-    let written = supported(&current_record)?;
-    let allowed = supported(&target_record)?;
-    for (name, version) in written {
-        if allowed
-            .get(&name)
-            .is_none_or(|supported| *supported < version)
-        {
-            return Err(incompatible(format!(
-                "the target cannot read version {version} of {name}"
-            )));
-        }
-    }
+    reads_formats(&current_record, &target_record)?;
     probe(current)?;
     probe(target)?;
     Ok(Switch {
