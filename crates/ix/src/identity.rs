@@ -14,7 +14,7 @@ mod settings;
 
 pub(crate) use admin::BootstrapReport;
 pub(crate) use admin::{admit_render, seed_admin};
-pub(crate) use events::IdentityEvent;
+pub(crate) use events::{IdentityCompletion, IdentityEvent};
 pub(crate) use principal::OpenApi;
 
 use std::borrow::Cow;
