@@ -69,3 +69,6 @@ pub use workload::{
 pub mod synthetic;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "windows_tests.rs"]
+mod windows_tests;

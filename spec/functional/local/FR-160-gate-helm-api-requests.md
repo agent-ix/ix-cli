@@ -105,6 +105,7 @@ success.
 | FR-160-AC-7 | After Helm exits or is stopped, the endpoint accepts no connection and its threads ended before the cluster guard is released. | Test |
 | FR-160-AC-8 | A list and a watch of a kind without a selector return the hook of the release and no other object of the namespace. The same read for a kind or namespace without a release object is refused. | Test |
 | FR-160-AC-9 | A revision Secret in protobuf form is admitted and forwarded with equal content. A truncated message, an unknown field and another kind are refused. | Test |
+| FR-160-AC-10 | On Windows, when the host cannot guarantee owner-only access to the temporary kubeconfig, any apply or halt operation that would start a guarded Helm command returns `deploy_unavailable` before a guarded Helm command starts and before the operation writes a namespace or Secret. The gate writes no temporary kubeconfig and sends no request to the Kubernetes API. | Test |
 
 ## Dependencies
 

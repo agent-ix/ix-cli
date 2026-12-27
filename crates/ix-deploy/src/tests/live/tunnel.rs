@@ -10,9 +10,8 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 
 use super::*;
 
-#[test]
-#[trace("FR-160-AC-4", "FR-160-AC-7")]
-fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
+/// An installed release whose record names chart version 1.2.3, and its storage path.
+fn installed() -> Result<(Fixture, String), Box<dyn std::error::Error>> {
     let mut fixture = Fixture::new(None)?;
     fixture.chart("demo", &[("config", CONFIG)])?;
     assert_eq!(outcomes(&fixture.apply(&["demo"])?), [Outcome::Converged]);
@@ -40,6 +39,13 @@ fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
         .state()
         .update(&storage, |value| *value = object);
     fixture.api.take_writes();
+    Ok((fixture, storage))
+}
+
+#[test]
+#[trace("FR-160-AC-4", "FR-160-AC-7")]
+fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
+    let (mut fixture, storage) = installed()?;
 
     let key = ReleaseKey::new(
         ReleaseName::try_new("demo")?,
@@ -86,5 +92,28 @@ fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
     })?;
     assert_eq!(report, HaltOutcome::Removed);
     assert!(fixture.api.state().unguarded.is_empty());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-160-AC-10")]
+fn tunnel_removal_refuses_before_a_request_or_command_without_a_private_kubeconfig() -> Test {
+    let (mut fixture, storage) = installed()?;
+    let releases = targets(&[("demo", "apps")])?;
+    let key = &releases.first().ok_or("missing release")?.key;
+    let api = fixture.api.clone();
+    let (code, before, after) = fixture.session(|session, host, _| {
+        let expected = session.observe_tunnel_revision(key, 1, "demo", "1.2.3")?;
+        session.without_private_kubeconfig();
+        let (_, before) = unsupported::effects(&api, host);
+        let code = session
+            .remove_tunnel_release(key, &expected)
+            .err()
+            .map(|error| error.code());
+        Ok((code, before, unsupported::effects(&api, host)))
+    })?;
+    assert_eq!(code, Some(DeployErrorCode::Unavailable));
+    assert_eq!(after, (Vec::new(), before));
+    assert!(fixture.api.state().get(&storage).is_some());
     Ok(())
 }
