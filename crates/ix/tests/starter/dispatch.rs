@@ -161,35 +161,3 @@ fn removal_ends_new_dispatch_but_the_started_reader_keeps_its_files() -> Test {
     gate.write_all(b"!")?;
     child.complete()
 }
-
-#[test]
-#[cfg(not(feature = "catalog-writer"))]
-#[trace("FR-060-AC-7")]
-fn pinned_host_refuses_catalog_setup_before_creating_state() -> Test {
-    let site = Distribution::new(None)?;
-    let state = site.root.path().join("state");
-    let refused = site
-        .command(&[
-            "--diagnostics-format=json",
-            "install",
-            "agent-ix/starter",
-            "--offline",
-        ])
-        .env(
-            "IX_APPROVED_RELEASE",
-            "agent-ix/starter@0.0.138+local.g603f0d612",
-        )
-        .stdin(Stdio::null())
-        .output()?;
-    let denial: Value = serde_json::from_slice(&refused.stderr)?;
-    assert_eq!(
-        denial.get("kind").and_then(Value::as_str),
-        Some("rollback_incompatible")
-    );
-    assert_eq!(
-        refused.status.code(),
-        Some(i32::from(ix_cli_kit::Outcome::Refused.code()))
-    );
-    assert!(!state.try_exists()?);
-    Ok(())
-}

@@ -526,10 +526,6 @@ fn kit(host: &Host, publisher: &str) -> String {
 
 #[cfg(unix)]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install the module from a marketplace"
-)]
 #[trace("FR-146-AC-4")]
 fn a_module_from_a_marketplace_supplies_its_element() {
     let host = Host::new();

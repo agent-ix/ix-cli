@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use ix_marketplace::InstallScope;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, CanonicalAdmission, Installer, LifecycleCode, ReceiptAction,
-    ReceiptId, Uninterrupted, rollback_guard,
+    ReceiptId, Uninterrupted, switch_guard,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -65,7 +65,7 @@ fn retained_dependencies_keep_shared_content_until_both_scopes_release_it() {
     let user = installer(&site, &adapter);
     let user_member = install_link(&user, &adapter, &site.catalog.scope, &dependency, true);
     assert_ne!(user_member, member);
-    drop(rollback_guard(&site.root).unwrap());
+    drop(switch_guard(&site.root).unwrap());
     let before = files(&site.root);
     assert_eq!(
         receipt_action(&project, ReceiptAction::Uninstall, &[member])

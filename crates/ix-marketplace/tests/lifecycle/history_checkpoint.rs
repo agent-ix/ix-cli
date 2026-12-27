@@ -1,40 +1,103 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! A prospective receipt-history writer must pass the pinned reader checkpoint first.
+//! Generations that another writer altered while a change or a switch was prepared.
 
 use std::fs;
 
 use ix_marketplace::lifecycle::{
     CanonicalAdmission, LifecycleCode, ReceiptAction, ReceiptApproval, ReceiptPlan, Uninterrupted,
-    rollback_guard,
+    switch_guard,
 };
 use ix_trace_rs::trace;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::canonical;
 use super::fixture::{Fixture, files};
 
 #[test]
-#[trace("FR-208-AC-5", "FR-060-AC-7", "FR-060-AC-9", "FR-214-AC-11")]
-fn history_outside_the_reader_window_cannot_be_published_or_silently_erased() {
-    // Check the header and the extra field independently. A strict field
-    // reader alone cannot reject an otherwise valid unsupported version.
-    for (version, extended) in [(1, true), (2, true), (3, false), (3, true)] {
-        let history = AlteredHistory::new(version, extended);
-        assert_eq!(history.switch, LifecycleCode::StateInvalid);
+#[trace("FR-208-AC-5", "FR-060-AC-4", "FR-214-AC-11")]
+fn history_that_breaks_a_rule_of_its_version_is_refused_and_kept() {
+    type Alter = Box<dyn Fn(&mut Value, &Value)>;
+    let set = |history: fn(&Value, &Value) -> Value| -> Alter {
+        Box::new(move |generation, active| {
+            // A second receipt of the same scope that no activation selects.
+            let mut inactive = generation["receipts"][0].clone();
+            inactive["id"]["index"] = json!(1);
+            let id = inactive["id"].clone();
+            generation["receipts"]
+                .as_array_mut()
+                .unwrap()
+                .push(inactive);
+            generation["history"] = history(active, &id);
+        })
+    };
+    let cases: Vec<(&str, Alter)> = vec![
+        (
+            "version 1 with a history",
+            Box::new(|generation, _| generation["version"] = json!(1)),
+        ),
+        (
+            "an unsupported version",
+            Box::new(|generation, _| generation["version"] = json!(3)),
+        ),
+        (
+            "no history",
+            Box::new(|generation, _| {
+                generation.as_object_mut().unwrap().remove("history");
+            }),
+        ),
+        ("a null history", set(|_, _| Value::Null)),
+        ("a missing list", set(|_, _| json!({"superseded": []}))),
+        (
+            "an unknown list",
+            set(|_, _| json!({"superseded": [], "unrecorded": [], "extra": []})),
+        ),
+        (
+            "an active receipt",
+            set(|active, _| json!({"superseded": [active], "unrecorded": []})),
+        ),
+        (
+            "a repeated receipt",
+            set(|_, id| json!({"superseded": [id, id], "unrecorded": []})),
+        ),
+        (
+            "a receipt in both lists",
+            set(|_, id| json!({"superseded": [id], "unrecorded": [id]})),
+        ),
+        (
+            "a missing receipt",
+            set(|_, id| {
+                let mut missing = id.clone();
+                missing["index"] = json!(2);
+                json!({"superseded": [], "unrecorded": [missing]})
+            }),
+        ),
+    ];
+    for (case, alter) in cases {
+        let history = AlteredHistory::new(&*alter);
+        assert_eq!(history.switch, LifecycleCode::StateInvalid, "{case}");
         history.assert_refused(LifecycleCode::StateInvalid);
     }
+    // The same added receipt with a valid history is accepted.
+    let valid = AlteredHistory::new(&*set(|_, id| json!({"superseded": [id], "unrecorded": []})));
+    assert_eq!(valid.switch, LifecycleCode::ScopeChanged);
 }
 
-/// The format of the draft catalog writer is known, and blocks a switch in every build.
+/// A valid change by another writer invalidates the observation, not the state.
 #[test]
 #[trace("FR-060-AC-9", "FR-214-AC-11")]
-fn history_in_the_draft_catalog_format_blocks_a_switch() {
-    let history = AlteredHistory::new(2, false);
-    assert_eq!(history.switch, LifecycleCode::RollbackIncompatible);
-    #[cfg(not(feature = "catalog-writer-draft"))]
-    history.assert_refused(LifecycleCode::RollbackIncompatible);
+fn a_concurrent_format_change_ends_a_prepared_switch_and_keeps_the_scope_usable() {
+    let history = AlteredHistory::new(&|generation, _| super::history::to_version_one(generation));
+    assert_eq!(history.switch, LifecycleCode::ScopeChanged);
+    let fresh = canonical::installer(&history.site, &history.adapter);
+    assert_eq!(fresh.list().unwrap().len(), 1);
+    fresh.repair(&Uninterrupted).unwrap();
+    fresh
+        .uninstall(&history.remove, &history.approval, &Uninterrupted)
+        .unwrap();
+    assert!(fresh.list().unwrap().is_empty());
+    switch_guard(&history.site.root).unwrap().confirm().unwrap();
 }
 
 /// A linked receipt whose generation another writer changed after approval of its removal.
@@ -48,17 +111,17 @@ struct AlteredHistory {
 }
 
 impl AlteredHistory {
-    fn new(version: u8, extended: bool) -> Self {
+    /// Applies `alter` to the generation and the ID of its active receipt.
+    fn new(alter: &dyn Fn(&mut Value, &Value)) -> Self {
         let site = Fixture::new();
         canonical::native_link(&site);
         let scope = site.scope_directory();
-        let pointer: serde_json::Value =
+        let pointer: Value =
             serde_json::from_slice(&fs::read(scope.join("current.json")).unwrap()).unwrap();
         let file = scope
             .join("generations")
             .join(format!("{}.json", pointer["id"]));
-        let mut generation: serde_json::Value =
-            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let mut generation: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         let adapter = canonical::admission(&[]);
         let installer = canonical::installer(&site, &adapter);
         let id = installer.list().unwrap().pop().unwrap().receipt;
@@ -68,11 +131,8 @@ impl AlteredHistory {
         let approval = remove.authorize(|_| true).unwrap();
         drop(installer);
         // Change only the disposable generation.
-        let witness = rollback_guard(&site.root).unwrap();
-        generation["version"] = json!(version);
-        if extended {
-            generation["activation_history"] = json!([id]);
-        }
+        let witness = switch_guard(&site.root).unwrap();
+        alter(&mut generation, &json!(id));
         fs::write(&file, serde_json::to_vec(&generation).unwrap()).unwrap();
         let proposed = files(&site.root);
         let switch = witness.confirm().unwrap_err().code();

@@ -208,12 +208,11 @@ The replay uses a temporary home, isolated XDG roots and the `age-file` backend.
 
 The [kind suite](../crates/ix/tests/local_kind.rs) runs source deployment, halt,
 power and teardown of [IT-003](../spec/integration/IT-003-local-environment-lifecycle.md)
-against two disposable clusters that it creates and deletes. It needs the
-`catalog-writer` feature, Docker,
-`kind`, `kubectl` and Helm on `PATH`.
+against two disposable clusters that it creates and deletes. It needs Docker, `kind`, `kubectl`
+and Helm on `PATH`.
 
 ```sh
-cargo test --locked -p ix --features catalog-writer --test local_kind -- --ignored
+cargo test --locked -p ix --test local_kind -- --ignored
 ```
 
 ## Examples

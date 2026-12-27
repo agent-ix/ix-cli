@@ -142,9 +142,9 @@ fn replacing_a_revoked_record_under_an_unchanged_lock_invalidates_an_already_adm
 }
 
 #[test]
-#[trace("FR-060-AC-7", "FR-214-AC-11")]
+#[trace("FR-214-AC-11")]
 fn a_preflight_observing_revocation_cannot_certify_a_restored_older_authority() {
-    use ix_marketplace::lifecycle::rollback_guard;
+    use ix_marketplace::lifecycle::switch_guard;
 
     let site = Fixture::new();
     let adapter = admission();
@@ -155,12 +155,12 @@ fn a_preflight_observing_revocation_cannot_certify_a_restored_older_authority() 
     let id = store.listing().unwrap().grants.pop().unwrap().id;
     store.revoke(&Revocation::Grant(id)).unwrap();
     let withdrawn = fs::read(&path).unwrap();
-    let checkpoint = rollback_guard(&site.root).unwrap();
+    let checkpoint = switch_guard(&site.root).unwrap();
     fs::write(&path, &saved).unwrap();
     let protected = files(&site.root);
     assert_eq!(
         checkpoint.confirm().unwrap_err().code(),
-        LifecycleCode::RollbackIncompatible
+        LifecycleCode::ScopeChanged
     );
     assert_eq!(files(&site.root), protected);
     // Only an intact, witnessed record is eligible for the handoff.

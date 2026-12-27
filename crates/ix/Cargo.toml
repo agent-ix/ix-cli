@@ -10,7 +10,6 @@ publish = false
 
 [features]
 default = []
-catalog-writer = ["ix-deploy/catalog-writer", "ix-marketplace/catalog-writer-draft"]
 
 [dependencies]
 base64 = "0.22.1"
