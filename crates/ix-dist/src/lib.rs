@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write as _};
 use std::path::Path;
@@ -75,6 +76,10 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Largest unpacked archive member that is read into memory.
 pub(crate) const MAX_ARCHIVE_MEMBER: u64 = 512 * 1024 * 1024;
+/// Largest packed candidate archive read from disk or materialized in aggregate.
+pub(crate) const MAX_ARCHIVE_TOTAL: u64 = 1024 * 1024 * 1024;
+/// Maximum number of entries inspected in a candidate archive.
+pub(crate) const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -119,13 +124,55 @@ fn pack(files: &[(&str, &[u8], u32)]) -> std::io::Result<Vec<u8>> {
     archive.into_inner()?.finish()
 }
 
-/// Reads one file of a packed archive.
-fn unpack(archive: &[u8], name: &str) -> std::io::Result<Option<Vec<u8>>> {
+/// Reads the requested regular files while bounding the complete archive walk.
+fn unpack(archive: &[u8], names: &[String]) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    if names.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the candidate requests too many archive entries",
+        ));
+    }
+    let wanted = names.iter().cloned().collect::<BTreeSet<_>>();
+    let mut found = BTreeMap::new();
+    let mut entries = 0_usize;
+    let mut total = 0_u64;
     for entry in tar::Archive::new(GzDecoder::new(archive)).entries()? {
         let entry = entry?;
-        if entry.path()? == Path::new(name) {
-            return read_bounded(entry, MAX_ARCHIVE_MEMBER).map(Some);
+        entries = entries.checked_add(1).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "archive entry count overflow",
+            )
+        })?;
+        if entries > MAX_ARCHIVE_ENTRIES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the archive has too many entries",
+            ));
         }
+        total = total
+            .checked_add(entry.size())
+            .filter(|size| *size <= MAX_ARCHIVE_TOTAL)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the archive exceeds the total unpacked size limit",
+                )
+            })?;
+        let Some(name) = entry.path()?.to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !wanted.contains(&name) {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() || found.contains_key(&name) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "a requested archive member is not a unique regular file",
+            ));
+        }
+        let bytes = read_bounded(entry, MAX_ARCHIVE_MEMBER)?;
+        found.insert(name, bytes);
     }
-    Ok(None)
+    Ok(found)
 }

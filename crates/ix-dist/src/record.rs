@@ -4,11 +4,15 @@
 //! What a candidate was built from and what it contains.
 
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Code, Error, Result, digest, read, unpack};
+use crate::{
+    Code, Error, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_TOTAL, Result, digest, read, read_bounded, unpack,
+};
 
 /// Name of the binary in an archive.
 pub(crate) const BINARY: &str = "ix";
@@ -175,8 +179,31 @@ impl Record {
 
     /// The archived binary and catalog files, each checked against its recorded digest.
     pub(crate) fn contents(&self, directory: &Path) -> Result<Contents> {
+        if !within(&self.archive.file) {
+            return Err(Error::new(
+                Code::Mismatch,
+                "the archive file is not a contained relative path",
+            ));
+        }
+        if self.catalog.len() >= MAX_ARCHIVE_ENTRIES {
+            return Err(Error::new(
+                Code::Mismatch,
+                "the candidate record requests too many catalog files",
+            ));
+        }
+        let mut names = Vec::with_capacity(self.catalog.len() + 1);
+        names.push(BINARY.to_owned());
+        for file in &self.catalog {
+            if !within(&file.file) {
+                return Err(Error::new(
+                    Code::Mismatch,
+                    "a catalog file is not a contained relative path",
+                ));
+            }
+            names.push(format!("{CATALOG}/{}", file.file));
+        }
         let path = directory.join(&self.archive.file);
-        let archive = read(&path)?;
+        let archive = read_archive(&path)?;
         let changed = || {
             let message = format!("{} differs from its record", path.display());
             Error::new(Code::Mismatch, message)
@@ -184,32 +211,76 @@ impl Record {
         if digest(&archive) != self.archive.sha256 {
             return Err(changed());
         }
-        let member = |name: &str, sha256: &str| {
-            let bytes = unpack(&archive, name)
-                .map_err(Error::storage(&path))?
-                .ok_or_else(changed)?;
-            if digest(&bytes) == sha256 {
-                Ok(bytes)
-            } else {
-                Err(changed())
-            }
-        };
-        let binary = member(BINARY, &self.binary_sha256)?;
+        let mut members = unpack(&archive, &names).map_err(Error::storage(&path))?;
+        let binary = members.remove(BINARY).ok_or_else(changed)?;
+        if digest(&binary) != self.binary_sha256 {
+            return Err(changed());
+        }
+        let mut total = u64::try_from(binary.len()).map_err(|_| {
+            Error::new(
+                Code::Mismatch,
+                "the unpacked archive exceeds the total size limit",
+            )
+        })?;
         let catalog = self
             .catalog
             .iter()
             .map(|file| {
-                // A record is read from disk, so its names must stay within the catalog.
-                if !within(&file.file) {
+                let name = format!("{CATALOG}/{}", file.file);
+                let bytes = members.remove(&name).ok_or_else(changed)?;
+                if digest(&bytes) != file.sha256 {
                     return Err(changed());
                 }
-                let name = format!("{CATALOG}/{}", file.file);
-                let bytes = member(&name, &file.sha256)?;
+                total = checked_total(total, bytes.len())?;
                 Ok((name, bytes))
             })
             .collect::<Result<_>>()?;
         Ok(Contents { binary, catalog })
     }
+}
+
+fn read_archive(path: &Path) -> Result<Vec<u8>> {
+    let path_meta = fs::symlink_metadata(path).map_err(Error::storage(path))?;
+    if !path_meta.file_type().is_file() || path_meta.len() > MAX_ARCHIVE_TOTAL {
+        return Err(Error::new(
+            Code::Mismatch,
+            format!("{} is not a bounded regular archive file", path.display()),
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(Error::storage(path))?;
+    let opened_meta = file.metadata().map_err(Error::storage(path))?;
+    if opened_meta.dev() != path_meta.dev() || opened_meta.ino() != path_meta.ino() {
+        return Err(Error::new(
+            Code::Mismatch,
+            format!("{} changed while opening the archive", path.display()),
+        ));
+    }
+    read_bounded(file, MAX_ARCHIVE_TOTAL).map_err(|error| {
+        Error::new(
+            Code::Mismatch,
+            format!(
+                "{} cannot be read within the archive size limit: {error}",
+                path.display()
+            ),
+        )
+    })
+}
+
+fn checked_total(current: u64, next: usize) -> Result<u64> {
+    let next = u64::try_from(next)
+        .map_err(|_| Error::new(Code::Mismatch, "the unpacked archive is too large"))?;
+    current
+        .checked_add(next)
+        .filter(|total| *total <= MAX_ARCHIVE_TOTAL)
+        .ok_or_else(|| {
+            Error::new(
+                Code::Mismatch,
+                "the unpacked archive exceeds the total size limit",
+            )
+        })
 }
 
 /// What a checked archive holds besides the license.
@@ -236,6 +307,10 @@ fn matching(directory: &Path, suffix: &str) -> Result<Vec<PathBuf>> {
     found.sort();
     Ok(found)
 }
+
+#[cfg(test)]
+#[path = "record_tests.rs"]
+mod tests;
 
 /// The Rust version that a rollback returns to.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
