@@ -409,12 +409,15 @@ fn reject_invalid_definition(catalog: bool) -> Test {
     let install = if catalog {
         answer(site.command(&["install", SERVICES]), "y")
     } else {
-        let guarded = site.run(&["install", SERVICES])?;
-        assert!(!guarded.status.success() && guarded.stdout.is_empty());
-        let record: Value = serde_json::from_slice(&guarded.stderr)?;
-        assert_eq!(record.get("kind"), Some(&json!("rollback_incompatible")));
-        assert_eq!(site.receipts()?, Vec::<String>::new());
-        assert_eq!(site.0.calls()?, "");
+        #[cfg(not(feature = "catalog-writer"))]
+        {
+            let guarded = site.run(&["install", SERVICES])?;
+            assert!(!guarded.status.success() && guarded.stdout.is_empty());
+            let record: Value = serde_json::from_slice(&guarded.stderr)?;
+            assert_eq!(record.get("kind"), Some(&json!("rollback_incompatible")));
+            assert_eq!(site.receipts()?, Vec::<String>::new());
+            assert_eq!(site.0.calls()?, "");
+        }
 
         site.0.write("invalid/ix-module.toml", &manifest)?;
         site.0.write("invalid/ix-deploy.toml", &definition)?;

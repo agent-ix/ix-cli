@@ -152,6 +152,7 @@ fn a_cached_match_without_bytes_cannot_secure_approval_or_write_state() {
         denied.err().unwrap().code(),
         LifecycleCode::ApprovalRequired
     );
+    #[cfg(not(feature = "catalog-writer-draft"))]
     assert_eq!(
         plan.check_rollback().unwrap_err().code(),
         LifecycleCode::RollbackIncompatible

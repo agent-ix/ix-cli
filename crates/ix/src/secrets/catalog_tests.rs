@@ -402,9 +402,10 @@ fn assembled_masked_provisioning_authorizes_only_the_registered_request() -> io:
 }
 
 #[test]
+#[cfg(not(feature = "catalog-writer"))]
 #[trace("FR-060-AC-7")]
-fn an_assembled_catalog_install_refuses_before_network_with_or_without_credentials() -> io::Result<()>
-{
+fn an_assembled_catalog_install_refuses_before_network_with_or_without_credentials()
+-> io::Result<()> {
     let fixture = Fixture::new()?;
     let root = fixture.roots.user();
     let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");

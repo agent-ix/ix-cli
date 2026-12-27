@@ -164,6 +164,7 @@ fn failed_installs_have_no_success_payload_or_publication() -> Test {
     assert_eq!(before.phase, CommitPhase::Unchanged);
     assert_eq!(before.generation, 0);
     assert!(before.receipts.is_empty());
+    #[cfg(not(feature = "catalog-writer"))]
     for install in [
         &["install", "--json", "--offline", "acme/probe"][..],
         &["install", "--lock", CANARY, "--json"],

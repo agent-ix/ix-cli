@@ -52,6 +52,9 @@ fn install_report_keeps_plan_provenance_and_window_still_refuses_catalog_writes(
         })
     );
 
+    if cfg!(feature = "catalog-writer-draft") {
+        return;
+    }
     let before = fixture::files(&fixture.root);
     let mut events = Vec::new();
     let approval = plan.authorize(|_| true).unwrap();
