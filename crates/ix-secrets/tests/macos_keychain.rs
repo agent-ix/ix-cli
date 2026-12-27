@@ -3,14 +3,15 @@
 
 //! Bidirectional npm and Rust credential interoperability on an isolated macOS Keychain.
 //!
-//! The test runs in two processes. The first records the account's real default
-//! Keychain and user search list and proves that it can write them back. It then
-//! creates and selects a disposable Keychain under a private `HOME` and proves that
-//! this left the real settings unchanged, refusing to continue otherwise. The second
-//! process is this executable again under the private `HOME`; it runs the credential
-//! roundtrip. The first process checks the real settings again on exit and restores
-//! them if they differ. A killed run leaves them as they were, because only the
-//! private `HOME` ever selects the disposable Keychain.
+//! The test runs in two processes. The first reads and prints the account's real
+//! default Keychain and user search list. Before writing anything, it reads the
+//! selection of a private `HOME` and refuses to continue if a real path appears there.
+//! It then creates and selects a disposable Keychain under that `HOME` and checks that
+//! the real settings are unchanged. The second process is this executable again under
+//! the private `HOME`; it runs the credential roundtrip. The first process checks the
+//! real settings again on exit and writes them back only if they differ or cannot be
+//! read. A killed run does not reach that check; it relies on the private `HOME`
+//! keeping every selection away from the real settings.
 
 #![cfg(target_os = "macos")]
 
@@ -67,15 +68,17 @@ impl Selection {
         })
     }
 
-    /// Writes this selection and reads it back.
+    /// Writes this selection and reads it back. Both writes are attempted.
     fn restore(&self, home: &Path) -> Result<()> {
         let mut search = vec!["list-keychains", "-d", "user", "-s"];
         search.extend(self.search.iter().map(String::as_str));
-        security_in(home, &search)?;
-        security_in(
+        let listed = security_in(home, &search);
+        let selected = security_in(
             home,
             &["default-keychain", "-d", "user", "-s", &self.default],
-        )?;
+        );
+        listed?;
+        selected?;
         if Self::read(home)? != *self {
             return Err(io::Error::other(format!("Could not restore {self:?}")).into());
         }
@@ -96,22 +99,39 @@ impl RealSelection {
             return Err(io::Error::other("Start this test with the account's own HOME.").into());
         }
         let saved = Selection::read(&home)?;
-        // Rehearse the restore while nothing has changed yet.
-        saved.restore(&home)?;
         eprintln!("Real Keychain selection to keep: {saved:?}");
         Ok(Self { home, saved })
     }
 
-    fn verify_unchanged(&self) -> Result<()> {
-        let now = Selection::read(&self.home)?;
-        if now != self.saved {
-            self.saved.restore(&self.home)?;
+    /// Reads only. Refuses a private `HOME` whose selection names a real path.
+    fn verify_isolated(&self, private_home: &Path) -> Result<()> {
+        let mut seen = keychain_paths(private_home, "list-keychains")?;
+        // A fresh HOME may have no default, which `security` reports as a failure.
+        seen.extend(keychain_paths(private_home, "default-keychain").unwrap_or_default());
+        if seen
+            .iter()
+            .any(|path| *path == self.saved.default || self.saved.search.contains(path))
+        {
             return Err(io::Error::other(format!(
-                "The real Keychain selection changed to {now:?}; it has been restored."
+                "The private HOME does not isolate the real Keychain selection: {seen:?}"
             ))
             .into());
         }
         Ok(())
+    }
+
+    /// Restores if the selection differs or cannot be read, and reports either.
+    fn verify_unchanged(&self) -> Result<()> {
+        let found = match Selection::read(&self.home) {
+            Ok(now) if now == self.saved => return Ok(()),
+            Ok(now) => format!("changed to {now:?}"),
+            Err(error) => format!("could not be read ({error})"),
+        };
+        self.saved.restore(&self.home)?;
+        Err(io::Error::other(format!(
+            "The real Keychain selection {found}; it has been restored."
+        ))
+        .into())
     }
 }
 
@@ -182,6 +202,7 @@ fn run_isolated() -> Result<()> {
         .to_str()
         .ok_or_else(|| io::Error::other("The scratch path is not UTF-8."))?;
 
+    real.verify_isolated(&home)?;
     security_in(&home, &["create-keychain", "-p", PASSWORD, path])?;
     security_in(&home, &["set-keychain-settings", path])?;
     security_in(&home, &["unlock-keychain", "-p", PASSWORD, path])?;
