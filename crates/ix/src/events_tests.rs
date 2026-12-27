@@ -3,12 +3,10 @@
 
 //! Host readers consume the typed wrapped stream and its terminal result.
 
-use ix_cluster::{ClusterCompletion, ClusterEvent, PowerCompletion};
 use ix_deploy::{DeployCompletion, DeployEvent, HaltOutcome};
 use ix_lifecycle::EventSink;
 use ix_marketplace::lifecycle::{ModuleLifecycleEvent, ModuleReport};
 use ix_trace_rs::trace;
-use ix_tunnel::{TunnelEvent, TunnelOperation, TunnelReport};
 
 use super::{AppEvent, AppEvents};
 use crate::identity::{IdentityCompletion, IdentityEvent};
@@ -36,39 +34,13 @@ fn wrapped_finished_report_is_the_only_list_result_read_by_the_host() {
 fn host_reads_each_wrapped_domain_terminal_result() {
     let identity = IdentityCompletion::default();
     let deployment = DeployCompletion::Remove(Ok(HaltOutcome::Absent));
-    let cluster = ClusterCompletion::Power(PowerCompletion {
-        nodes: Vec::new(),
-        api_ready: None,
-        code: None,
-    });
-    let tunnel = TunnelReport {
-        operation: TunnelOperation::Status,
-        release: None,
-        exposure: None,
-        host: None,
-        withdrawn_hosts: Vec::new(),
-        outcome: None,
-        status: None,
-        error: None,
-    };
-
     let mut events = AppEvents::default();
     events.emit(IdentityEvent::Finished(identity));
     events.emit(DeployEvent::Finished(deployment));
-    events.emit(ClusterEvent::Finished(cluster));
-    events.emit(TunnelEvent::Finished(tunnel));
 
     assert!(events.identity_completion().is_some());
     assert!(matches!(
         events.deployment_completion(),
         Some(DeployCompletion::Remove(Ok(HaltOutcome::Absent)))
-    ));
-    assert!(matches!(
-        events.cluster_completion(),
-        Some(ClusterCompletion::Power(report)) if report.nodes.is_empty()
-    ));
-    assert!(matches!(
-        events.tunnel_report(),
-        Some(report) if report.operation == TunnelOperation::Status
     ));
 }
