@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["catalog-writer"]
+default = []
 catalog-writer = ["ix-marketplace/catalog-writer-draft"]
 
 [dependencies]
