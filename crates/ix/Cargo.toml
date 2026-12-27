@@ -96,9 +96,5 @@ path = "../ix-auth/examples/ix-auth-logout.rs"
 name = "packaged-ix-auth-whoami"
 path = "../ix-auth/examples/ix-auth-whoami.rs"
 
-[[example]]
-name = "packaged-ix-flow-adapter"
-path = "../ix-flow-adapter/examples/ix-flow-adapter.rs"
-
 [lints]
 workspace = true

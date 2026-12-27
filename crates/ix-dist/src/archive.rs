@@ -362,7 +362,12 @@ fn optional(repository: &Path, revision: &str, binary: &Path) -> Result<Vec<Opti
         });
     }
     // FR-200 lists planned roots too. Only the archived host decides which it names.
-    for root in ["board", "relay"] {
+    // A root whose manifest is in this revision is already listed.
+    for root in ["flow", "board", "relay"] {
+        let id = format!("agent-ix/{root}");
+        if modules.iter().any(|module| module.module == id) {
+            continue;
+        }
         let output = isolated(binary, &["--diagnostics-format=json", root])?;
         if let Some(tool) = external_tool(root, &output)? {
             modules.push(tool);
@@ -384,7 +389,7 @@ mod tests {
     #[test]
     #[trace("FR-214-AC-1")]
     fn external_roots_require_the_archived_hosts_matching_refusal() -> crate::Result<()> {
-        for root in ["board", "relay"] {
+        for root in ["flow", "board", "relay"] {
             let module = format!("agent-ix/{root}");
             let mut output = Output {
                 status: ExitStatus::from_raw(2 << 8),

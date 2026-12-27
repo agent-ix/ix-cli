@@ -69,6 +69,10 @@ const PROXY_SETTINGS: &[&str] = &[
     "no_proxy",
 ];
 
+/// Settings of the program of the `agent-ix/flow` module. Its npm launcher owns the other
+/// `IX_FLOW_*` names, which would replace the program or its version.
+const FLOW_SETTINGS: &[&str] = &["IX_FLOW_STATE_DIR", "IX_FLOW_CONFIG_ROOT", "IX_FLOW_NODE"];
+
 /// Settings that only the program of the `agent-ix/quire` module reads.
 const QUIRE_SETTINGS: &[&str] = &["QUIRE_SELFTEST_CACHE_DIR"];
 
@@ -129,6 +133,7 @@ fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
     match module.name() {
         "board" => [BOARD_SETTINGS, RELAY_SETTINGS, PROXY_SETTINGS].concat(),
         "relay" => [RELAY_SETTINGS, PROXY_SETTINGS].concat(),
+        FLOW => FLOW_SETTINGS.to_vec(),
         "quire" => [QUIRE_SETTINGS, QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
         "quoin" => [QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
         _ => Vec::new(),
@@ -191,8 +196,7 @@ impl OptionalRoute {
     const fn settings(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Login | Self::Logout | Self::Whoami => Some(LOGIN_SETTINGS),
-            Self::Flow => Some(&[]),
-            Self::Board | Self::Relay => None,
+            Self::Flow | Self::Board | Self::Relay => None,
         }
     }
 }

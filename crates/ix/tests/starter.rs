@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! FR-187 through a staged Linux distribution, using the packaged adapter and native runner.
+//! FR-187 through a staged Linux distribution. Each tool module contains its own program.
 //! Run the default starter test against the current pinned host.
 //!
 //! The two ignored catalog exercises need reviewed local inputs. Set
-//! `IX_TEST_STARTER` to a directory with the clean db77890 ix binary and
-//! locked runner (`ix`, `ix-flow`) and, for native sets, `a/ix-catalog`
+//! `IX_TEST_STARTER` to a directory with the clean db77890 ix binary (`ix`)
+//! and, for native sets, the locked runner (`ix-flow`), `a/ix-catalog`
 //! and `b/ix-catalog` from the AGE-2377 operator run. No downloads.
-//! Build the packaged adapter example for the two synthetic generations.
 //! Live acceptance and source pins: AGE-2377 comment 43508eee.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -36,12 +35,10 @@ use std::process::{Command, Output, Stdio};
 use ix_marketplace::lifecycle::ReceiptId;
 use ix_trace_rs::trace;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 type Test = Result<(), Box<dyn Error>>;
 const IX: &str = env!("CARGO_BIN_EXE_ix");
-const FLOW_REVISION: &str = "81c0e8d630799e1813d2014f6e19e9c01cb8b3f6";
 const TOOLS: [&str; 3] = ["flow", "quire", "quoin"];
 
 fn success(output: Output) -> Output {
@@ -49,28 +46,7 @@ fn success(output: Output) -> Output {
     output
 }
 
-/// The runner is a separate distribution input. Its digest is independent of the
-/// module receipt, which covers the adapter only.
-fn stage_runner(source: &Path, destination: &Path) -> Test {
-    let expected = fs::read(source)?;
-    assert_eq!(
-        hex::encode(Sha256::digest(&expected)),
-        catalog::RUNNER_SHA,
-        "expected locked ix-flow at {FLOW_REVISION}"
-    );
-    let mode = fs::metadata(source)?.permissions().mode();
-    assert_ne!(mode & 0o111, 0);
-    let size = fs::copy(source, destination)?;
-    assert_eq!(fs::read(destination)?, expected);
-    assert_eq!(fs::metadata(destination)?.permissions().mode(), mode);
-    eprintln!(
-        "bin/ix-flow linux/x86_64 {FLOW_REVISION} {size} bytes sha256:{}",
-        hex::encode(Sha256::digest(&expected))
-    );
-    Ok(())
-}
-
-/// Compile a small version reporter for the two synthetic command packages.
+/// Compile a small version reporter for the synthetic command packages.
 fn reporter(root: &Path, version: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let source = root.join("tool.rs");
     fs::write(
@@ -108,25 +84,16 @@ impl Distribution {
         if let Some(inputs) = resources {
             fs::copy(inputs.join("ix"), &host)?;
             catalog::qualify_host(&host)?;
-            stage_runner(&inputs.join("ix-flow"), &bin.join("ix-flow"))?;
         } else {
             fs::hard_link(IX, &host)?;
         }
         Ok(Self { root, bin })
     }
 
-    fn publish(&self, version: &str, adapter: &[u8]) -> Test {
+    fn publish(&self, version: &str) -> Test {
         let catalog = self.bin.join("ix-catalog");
-        let flow = include_str!("../../ix-flow-adapter/module/ix-module.toml")
-            .replace("version = \"0.1.0\"", &format!("version = \"{version}\""));
-        package::publish_files(
-            &catalog,
-            &flow,
-            &[("bin/ix-flow-adapter", adapter, 0o500)],
-            &[],
-        )?;
         let program = reporter(self.root.path(), version)?;
-        for name in ["quire", "quoin"] {
+        for name in TOOLS {
             let manifest = format!(
                 r#"
                 manifest_version = 1
@@ -205,27 +172,18 @@ impl Distribution {
     }
 }
 
-#[trace("FR-187-AC-1", "FR-187-AC-3", "FR-187-AC-4", "FR-173-AC-1")]
+#[trace("FR-187-AC-1", "FR-187-AC-3", "FR-187-AC-4", "FR-173-AC-4")]
 #[test]
-#[ignore = "requires IX_TEST_STARTER with reviewed pre-window host and pinned runner"]
+#[ignore = "requires IX_TEST_STARTER with the reviewed pre-window host"]
 fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
     let site = Distribution::new(Some(&catalog::inputs()?))?;
-    let stripped = site.root.path().join("adapter");
-    success(
-        Command::new("strip")
-            .arg("-o")
-            .arg(&stripped)
-            .arg(Path::new(IX).with_file_name("examples/packaged-ix-flow-adapter"))
-            .output()?,
-    );
-    let adapter = fs::read(stripped)?;
     let standalone = reporter(site.root.path(), "standalone")?;
     for name in ["quire", "quoin"] {
         let path = site.bin.join(name);
         fs::write(&path, &standalone)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     }
-    site.publish("1.0.0", &adapter)?;
+    site.publish("1.0.0")?;
     let install = ["install", "agent-ix/starter", "--offline"];
     let refused = site
         .command(&install)
@@ -251,10 +209,12 @@ fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
         );
         assert_eq!(site.run(&[name, "--version"])?.trim(), "1.0.0");
     }
-    assert_eq!(site.run(&["flow", "--version"])?.trim(), "0.3.5");
+    // `PATH` has no `ix-flow`, so only the module can answer.
+    assert!(!site.bin.join("ix-flow").exists());
+    assert_eq!(site.run(&["flow", "--version"])?.trim(), "1.0.0");
     let set = ["flow", "quire", "quoin", "starter"];
     let first = site.active(&set, "1.0.0")?;
-    site.publish("1.1.0", &adapter)?;
+    site.publish("1.1.0")?;
     let update = success(approval::answer(
         site.command(&["update", "--modules", "--offline"]),
         "y",

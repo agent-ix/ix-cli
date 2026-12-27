@@ -8,9 +8,9 @@ module.
 | Module | Commands | Source |
 |---|---|---|
 | `agent-ix/auth` | `ix login`, `ix logout`, `ix whoami` (unavailable in the first Rust release) | [`crates/ix-auth`](../crates/ix-auth) |
-| `agent-ix/flow` | `ix flow` | [`crates/ix-flow-adapter`](../crates/ix-flow-adapter) |
+| `agent-ix/flow` | `ix flow` | [`ix-flow`](https://github.com/agent-ix/ix-flow) |
 
-Both source modules target Linux and macOS. No other module can claim these commands.
+Both modules target Linux and macOS. No other module can claim these commands.
 
 ## Usage
 
@@ -45,11 +45,13 @@ sessions, so log out first if you no longer need them.
 
 ### Flow
 
-`ix flow` runs the `ix-flow` executable from `PATH` and forwards every
-argument. Install `ix-flow` separately. A workflow sees only the
-[variables that `ix` passes to modules](../spec/functional/host/FR-049-host-dispatch-lifecycle.md),
+`ix flow` runs the `ix-flow` program that the module contains and forwards every
+argument. It does not use an `ix-flow` that you installed separately, and it needs
+no network. A workflow sees only the
+[variables that `ix` passes to modules](../spec/functional/host/FR-049-host-dispatch-lifecycle.md)
+and the [settings of `ix-flow`](../spec/functional/optional/FR-201-tool-module-environment.md),
 so for example `GITHUB_TOKEN` and `SSH_AUTH_SOCK` are absent. `ix flow --help` shows the module's
-help. `ix-flow --help` shows the help of `ix-flow`.
+help. `ix flow run --help` shows the help of `ix-flow run`.
 
 The exit status is that of `ix-flow`. The exception is status 5, which `ix`
 reserves for an unknown command and reports as 4.
@@ -71,6 +73,5 @@ ix module test build/auth
 ix module package build/auth --output-dir build/catalog
 ```
 
-For the flow module use `-p ix-flow-adapter`, `crates/ix-flow-adapter/module`
-and the executable `ix-flow-adapter`. Its module test needs `ix-flow` on
-`PATH`.
+The [`ix-flow`](https://github.com/agent-ix/ix-flow) repository builds and
+releases the flow module.
