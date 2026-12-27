@@ -440,7 +440,10 @@ fn an_assembled_catalog_install_refuses_before_network_with_or_without_credentia
 }
 
 #[test]
-#[ignore = "needs an approved compatible catalog writer to reach authenticated index and package reads"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to reach authenticated index and package reads"
+)]
 #[trace("FR-116-AC-3", "FR-083-AC-1", "FR-115-AC-2")]
 fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() -> io::Result<()> {
     let fixture = Fixture::new()?;

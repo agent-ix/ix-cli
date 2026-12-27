@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use ix_trace_rs::implements;
 use semver::Version;
 
-use crate::index::index_invalid;
-use crate::storage::{open_regular, read_bounded};
+use crate::index::{encode, index_invalid};
+use crate::lifecycle::window::CATALOG_WRITER;
+use crate::storage::{open_regular, publish_bytes, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogError, CatalogErrorCode, CatalogIndex, ModuleId, Withdrawal,
     WithdrawalStatus,
@@ -80,20 +81,49 @@ fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, Ca
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
-/// Resolve an already persisted decision set. The pinned reader cannot enforce
-/// a new ledger entry, so a changing batch fails before catalog publication.
-#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
+/// The decisions that apply to an index, without a write.
+///
+/// The pinned reader cannot enforce a new ledger entry, so only the catalog writer
+/// accepts an index that adds one.
+#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7", "FR-060-AC-7")]
 pub(crate) fn retained(
     directory: &Path,
     registration: &[u8; 32],
     index: &CatalogIndex,
 ) -> Result<Vec<Withdrawal>, CatalogError> {
-    let prior = read(directory, registration)?;
-    let next = merge(prior.clone(), index.declarations().withdrawals)?;
-    if next != prior {
-        return Err(rollback_refusal());
+    pending(directory, registration, index).map(|(next, _)| next)
+}
+
+/// Record the decisions of an index before its snapshot is published.
+///
+/// Call under the source registration lock. Nothing is written until the whole batch agrees.
+#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7", "FR-060-AC-10")]
+pub(crate) fn record(
+    directory: &Path,
+    registration: &[u8; 32],
+    index: &CatalogIndex,
+) -> Result<Vec<Withdrawal>, CatalogError> {
+    let (next, changed) = pending(directory, registration, index)?;
+    if changed {
+        let bytes = encode(&next, MAX_DECISIONS)?;
+        publish_bytes(directory, &path(directory, registration), &bytes)?;
     }
     Ok(next)
+}
+
+/// The merged decisions, and whether they differ from the ledger.
+fn pending(
+    directory: &Path,
+    registration: &[u8; 32],
+    index: &CatalogIndex,
+) -> Result<(Vec<Withdrawal>, bool), CatalogError> {
+    let prior = read(directory, registration)?;
+    let next = merge(prior.clone(), index.declarations().withdrawals)?;
+    let changed = next != prior;
+    if changed && !CATALOG_WRITER {
+        return Err(rollback_refusal());
+    }
+    Ok((next, changed))
 }
 
 #[implements("FR-060-AC-7")]
@@ -196,10 +226,67 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    use super::{decision, path, retained};
-    use crate::{ArtifactIdentity, CatalogIndex};
+    #[cfg(not(feature = "catalog-writer-draft"))]
+    use super::decision;
+    use super::{path, record, retained};
+    #[cfg(not(feature = "catalog-writer-draft"))]
+    use crate::ArtifactIdentity;
+    use crate::CatalogIndex;
 
     #[test]
+    #[cfg(feature = "catalog-writer-draft")]
+    #[trace("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7", "FR-060-AC-10")]
+    fn the_writer_records_one_agreed_batch_and_reading_records_nothing() {
+        let root = tempdir().unwrap();
+        let directory = root.path();
+        let ledger = path(directory, &[1; 32]);
+        let index = |items: serde_json::Value| {
+            CatalogIndex::decode(
+                json!({
+                    "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":items
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap()
+        };
+        let item = |version: &str, status: &str, revision: u64| {
+            json!({
+                "module":"fixture/tool", "version":version,
+                "digests":[format!("sha256:{}", "a".repeat(64))],
+                "status":status, "revision":revision, "reason":"broken output"
+            })
+        };
+        let blocked = index(json!([item("1.0.0", "blocked", 2)]));
+        assert_eq!(retained(directory, &[1; 32], &blocked).unwrap().len(), 1);
+        assert!(!ledger.exists());
+        let recorded = record(directory, &[1; 32], &blocked).unwrap();
+        let bytes = std::fs::read(&ledger).unwrap();
+
+        // An index without the decision, or with an older one, changes nothing.
+        for older in [json!([]), json!([item("1.0.0", "lifted", 1)])] {
+            assert_eq!(
+                record(directory, &[1; 32], &index(older)).unwrap(),
+                recorded
+            );
+            assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        }
+        // One conflicting record refuses the batch.
+        let conflict = json!([item("1.0.0", "advisory", 2), item("1.1.0", "blocked", 1)]);
+        assert_eq!(
+            record(directory, &[1; 32], &index(conflict))
+                .unwrap_err()
+                .code(),
+            crate::CatalogErrorCode::IndexInvalid
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), bytes);
+        let lifted = index(json!([item("1.0.0", "lifted", 3)]));
+        assert_ne!(record(directory, &[1; 32], &lifted).unwrap(), recorded);
+        assert_ne!(std::fs::read(&ledger).unwrap(), bytes);
+    }
+
+    #[test]
+    #[cfg(not(feature = "catalog-writer-draft"))]
     #[trace(
         "FR-203-AC-2",
         "FR-203-AC-4",
@@ -227,7 +314,11 @@ mod tests {
             let index = CatalogIndex::decode(json!({
                 "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":withdrawals
             }).to_string().as_bytes()).unwrap();
-            retained(&directory, &[1; 32], &index)
+            assert_eq!(
+                retained(&directory, &[1; 32], &index).is_err(),
+                record(&directory, &[1; 32], &index).is_err()
+            );
+            record(&directory, &[1; 32], &index)
         };
         let active = || decision(root.path(), Some(&[1; 32]), &identity).unwrap();
         let mut original = item("1.0.0", "blocked", 1);

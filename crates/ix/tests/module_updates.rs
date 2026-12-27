@@ -578,6 +578,103 @@ fn an_approval_in_advance_covers_neither_a_directory_nor_an_unbound_catalog_plan
     Ok(())
 }
 
+/// The version of each module in a lockfile.
+fn locked(bytes: &[u8]) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let lock: Value = serde_json::from_slice(bytes)?;
+    let artifacts = lock.get("artifacts").and_then(Value::as_array);
+    artifacts
+        .ok_or("no artifacts")?
+        .iter()
+        .map(|item| {
+            let field = |name| item.pointer(name).and_then(Value::as_str);
+            let module = field("/artifact/module").ok_or("no module")?;
+            let version = field("/artifact/version").ok_or("no version")?;
+            Ok((module.replace("agent-ix/", ""), version.to_owned()))
+        })
+        .collect()
+}
+
+#[trace("FR-115-AC-8", "FR-086-AC-1", "FR-086-AC-2")]
+#[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install the locked versions"
+)]
+fn a_written_lock_installs_the_locked_versions_after_a_newer_release() -> Test {
+    let site = Site::new()?;
+    site.publish("beta", "1.0.0", "*", &[])?;
+    site.publish("alpha", "1.0.0", "*", &["agent-ix/beta"])?;
+    let file = site.0.path().join("project/ix.lock");
+    let lock = |output: &str, scope: &[&str]| {
+        let args = ["modules", "lock", "agent-ix/alpha", "--output", output];
+        site.run(&[&args[..], scope].concat())
+    };
+    let written = lock("ix.lock", &[])?;
+    assert!(written.status.success(), "{written:?}");
+    let first = fs::read(&file)?;
+    assert_eq!(
+        locked(&first)?,
+        versions(&[("alpha", "1.0.0"), ("beta", "1.0.0")])
+    );
+    assert!(lock("again.lock", &[])?.status.success());
+    assert_eq!(fs::read(site.0.path().join("project/again.lock"))?, first);
+    assert_eq!(site.active()?, BTreeMap::new());
+    let trust: Value =
+        serde_json::from_slice(&site.run(&["modules", "authority", "--json"])?.stdout)?;
+    assert_eq!(trust.get("trust"), Some(&json!([])));
+
+    // Installation still needs an approval, and a newer release does not move the lock.
+    site.publish("beta", "1.1.0", "*", &[])?;
+    let install = ["install", "--lock", "ix.lock"];
+    assert!(!site.run(&install)?.status.success());
+    assert_eq!(site.active()?, BTreeMap::new());
+    site.approve(&install);
+    assert_eq!(
+        site.active()?,
+        versions(&[("alpha", "1.0.0"), ("beta", "1.0.0")])
+    );
+
+    // A lock of another scope and other content stay unchanged.
+    assert!(!lock("ix.lock", &["--project"])?.status.success());
+    assert_eq!(fs::read(&file)?, first);
+    assert!(lock("ix.lock", &[])?.status.success());
+    assert_eq!(
+        locked(&fs::read(&file)?)?,
+        versions(&[("alpha", "1.0.0"), ("beta", "1.1.0")])
+    );
+    fs::write(&file, "notes")?;
+    assert!(!lock("ix.lock", &[])?.status.success());
+    assert_eq!(fs::read(&file)?, b"notes");
+    Ok(())
+}
+
+#[trace("FR-115-AC-9", "FR-060-AC-7")]
+#[test]
+#[cfg(not(feature = "catalog-writer"))]
+fn a_lock_is_refused_while_its_install_would_be() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    let missing = site.0.path().join("missing");
+    let refused = Command::new(IX)
+        .current_dir(site.0.path().join("project"))
+        .env("IX_OFFICIAL_CATALOG", "off")
+        .arg("--config-root")
+        .arg(&missing)
+        .args(["--diagnostics-format=json", "modules", "lock"])
+        .args(["agent-ix/alpha", "--output", "ix.lock"])
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let diagnostic: Value = serde_json::from_slice(&refused.stderr)?;
+    assert_eq!(
+        diagnostic.get("kind"),
+        Some(&json!("rollback_incompatible"))
+    );
+    assert!(!missing.try_exists()?);
+    assert!(!site.0.path().join("project/ix.lock").try_exists()?);
+    Ok(())
+}
+
 #[trace("FR-187-AC-2")]
 #[test]
 #[cfg_attr(

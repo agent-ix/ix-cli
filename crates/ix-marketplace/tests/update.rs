@@ -43,6 +43,7 @@ fn digest() -> ArtifactDigest {
 fn entry(name: &str, version: &str, dependencies: &[(&str, &str)]) -> CatalogEntry {
     let release = CatalogRelease {
         host: None,
+        packages: None,
         artifacts: vec![PlatformArtifact {
             platform: platform(),
             digest: digest(),

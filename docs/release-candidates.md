@@ -19,9 +19,10 @@ cargo run --locked -p ix-dist --example ix-dist -- archive --dir dist/candidate
 
 This is the small download, with `ix` alone. For the standard download, add
 `--catalog <directory>`. The directory holds `ix-index.json` and the module
-packages that it names, and `ix` reads them from `ix-catalog` beside itself, so
-`ix install agent-ix/starter --offline` works. Use one directory per kind of
-download, because both have the same file names.
+packages that it names, and `ix` reads them from `ix-catalog` beside itself. The
+command `ix install agent-ix/starter --offline` needs a build that accepts
+[marketplace installs](./update.md#marketplace-installs). Use one directory per
+kind of download, because both have the same file names.
 
 This writes `ix-<version>-<target>.tar.gz` and a `.json` record. The record has
 the source commit, the digests, the exact Git dependencies and the commands of
@@ -123,8 +124,8 @@ The optional ones come from modules that you install:
 | `agent-ix/board` | `board` |
 | `agent-ix/relay` | `relay` |
 
-The archive tool includes `board` and `relay` only when the archived binary
-names their providers in a clean environment.
+The archive tool includes `flow`, `board` and `relay` only when the archived
+binary names their providers in a clean environment.
 
 See [Optional modules](./optional-modules.md).
 

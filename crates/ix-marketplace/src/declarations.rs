@@ -35,6 +35,13 @@ pub struct CatalogPublisher {
     pub repository: HttpsEndpoint,
 }
 
+impl CatalogPublisher {
+    /// The verified repository as a GitHub `owner/name`, if it is on GitHub.
+    pub(crate) fn github_repository(&self) -> Option<&str> {
+        self.repository.as_str().strip_prefix("https://github.com/")
+    }
+}
+
 /// Who accepted a listed release, and when.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

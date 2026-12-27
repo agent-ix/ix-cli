@@ -17,8 +17,8 @@ use crate::release::present;
 use crate::storage::{open_regular, read_bounded};
 use crate::{
     CatalogDeclarations, CatalogEntry, CatalogError, CatalogErrorCode, CatalogIndex,
-    CatalogPublisher, CatalogRelease, MAX_INDEX_BYTES, ModuleName, PublisherId, ReviewRecord,
-    Withdrawal,
+    CatalogPublisher, CatalogRelease, MAX_INDEX_BYTES, ModuleName, PackageRelease, PublisherId,
+    ReviewRecord, Withdrawal,
 };
 
 #[derive(Deserialize)]
@@ -41,6 +41,11 @@ struct SourceList {
 struct SourceEntry {
     group: String,
     description: String,
+    /// Source repository, which also releases the packages unless `packages` says otherwise.
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    packages: Option<PackageRelease>,
     #[serde(default)]
     ix: Option<IxModule>,
 }
@@ -65,13 +70,56 @@ struct Published {
     review: Option<ReviewRecord>,
 }
 
+/// Names the GitHub release that holds the packages of one published entry.
+#[implements("FR-186-AC-7")]
+fn package_release(
+    catalog: &PublisherId,
+    publishers: &[CatalogPublisher],
+    publisher: Option<&PublisherId>,
+    repo: Option<&str>,
+    packages: Option<PackageRelease>,
+    version: &Version,
+) -> Result<PackageRelease, CatalogError> {
+    let tag = format!("v{version}");
+    if let Some(publisher) = publisher {
+        if packages.is_some() {
+            return Err(index_invalid(
+                "an entry of another publisher cannot name its packages",
+            ));
+        }
+        let repository = publishers
+            .iter()
+            .find(|listed| listed.name == *publisher)
+            .and_then(CatalogPublisher::github_repository)
+            .ok_or_else(|| index_invalid("the publisher has no listed GitHub repository"))?;
+        return PackageRelease::try_new(repository, &tag);
+    }
+    let release = match (packages, repo) {
+        (Some(packages), _) => packages,
+        (None, Some(repo)) => PackageRelease::try_new(repo, &tag)?,
+        (None, None) => {
+            return Err(index_invalid("a published entry names no repository"));
+        }
+    };
+    let owned = release
+        .repository()
+        .split_once('/')
+        .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(catalog.as_str()));
+    if !owned {
+        return Err(index_invalid(
+            "the packages of a catalog's own entry must be in its GitHub account",
+        ));
+    }
+    Ok(release)
+}
+
 impl CatalogIndex {
     /// Builds a publisher's index from the published entries of its source list.
     ///
     /// # Errors
     /// Returns `catalog_index_too_large` or `catalog_index_invalid` for the list or its projection.
-    #[implements("FR-186-AC-2", "FR-186-AC-5")]
-    pub fn from_source_list(publisher: PublisherId, bytes: &[u8]) -> Result<Self, CatalogError> {
+    #[implements("FR-186-AC-2", "FR-186-AC-5", "FR-186-AC-7")]
+    pub fn from_source_list(catalog: PublisherId, bytes: &[u8]) -> Result<Self, CatalogError> {
         if bytes.len() > MAX_INDEX_BYTES {
             return Err(index_too_large());
         }
@@ -94,9 +142,25 @@ impl CatalogIndex {
                 } = entry.ix?;
                 let Published {
                     version,
-                    release,
+                    mut release,
                     review,
                 } = published?;
+                if release.packages.is_some() {
+                    return Some(Err(index_invalid(
+                        "a source list names the packages beside the module, not in its release",
+                    )));
+                }
+                match package_release(
+                    &catalog,
+                    &list.publishers,
+                    publisher.as_ref(),
+                    entry.repo.as_deref(),
+                    entry.packages,
+                    &version,
+                ) {
+                    Ok(packages) => release.packages = Some(packages),
+                    Err(error) => return Some(Err(error)),
+                }
                 let mut kinds: Vec<_> = release
                     .contributions
                     .iter()
@@ -113,15 +177,15 @@ impl CatalogIndex {
                 if let Some(review) = review {
                     listed = listed.with_review(review);
                 }
-                Some(listed)
+                Some(Ok(listed))
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let declarations = CatalogDeclarations {
             publishers: list.publishers,
             withdrawals: list.withdrawals,
             assignments: Vec::new(),
         };
-        Self::try_with_declarations(publisher, entries, declarations)
+        Self::try_with_declarations(catalog, entries, declarations)
     }
 
     /// Reads a bounded source list from a local regular file and projects it.

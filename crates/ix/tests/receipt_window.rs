@@ -25,6 +25,8 @@ use std::process::{Command, Output, Stdio};
 
 use ix_cli_kit::Outcome;
 use ix_marketplace::CatalogSources;
+#[cfg(feature = "catalog-writer")]
+use ix_marketplace::lifecycle::{LifecycleCode, rollback_guard};
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -297,8 +299,8 @@ fn malformed_evidence_cannot_reach_the_program_or_be_repaired_by_inventory() -> 
 }
 
 #[test]
-#[trace("FR-060-AC-7", "FR-057-AC-2")]
-fn catalog_install_and_durable_withdrawal_refuse_before_approval_or_publication() -> Test {
+#[trace("FR-060-AC-7", "FR-060-AC-10", "FR-057-AC-2")]
+fn a_durable_withdrawal_is_refused_or_ends_the_rollback_window() -> Test {
     let site = Site::new()?;
     let directory = site.root.path();
     let published = package::publish(directory, &site.program, MANIFEST, &[])?;
@@ -319,8 +321,28 @@ fn catalog_install_and_durable_withdrawal_refuse_before_approval_or_publication(
             "status":"blocked","revision":1,"reason":"Fixture"
         }]),
     );
-    fs::write(path, index.to_string())?;
-    site.refuse(&refresh, "rollback_incompatible")
+    fs::write(&path, index.to_string())?;
+    #[cfg(not(feature = "catalog-writer"))]
+    site.refuse(&refresh, "rollback_incompatible")?;
+    #[cfg(feature = "catalog-writer")]
+    for (status, revision) in [("blocked", 1), ("lifted", 2)] {
+        let withdrawal = index
+            .pointer_mut("/withdrawals/0")
+            .and_then(Value::as_object_mut)
+            .ok_or("withdrawal")?;
+        withdrawal.insert("status".into(), json!(status));
+        withdrawal.insert("revision".into(), json!(revision));
+        fs::write(&path, index.to_string())?;
+        let recorded = site.run(&refresh)?;
+        assert!(recorded.status.success(), "{recorded:?}");
+        // The pinned reader ignores the ledger, even when it only lifts a block.
+        assert_eq!(
+            rollback_guard(&site.state).err().map(|error| error.code()),
+            Some(LifecycleCode::RollbackIncompatible),
+            "{status}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
