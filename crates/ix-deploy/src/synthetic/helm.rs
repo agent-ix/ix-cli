@@ -209,6 +209,28 @@ impl Opened {
     }
 }
 
+/// Unquoted scalars with the value that Helm sends for them. The fixture does not compute it.
+///
+/// The last one is wrong, for a payload that differs from the render.
+const HELM_VALUES: [(&str, &str); 6] = [
+    ("defaultMode: 0755", "defaultMode: 493"),
+    ("defaultMode: 0644", "defaultMode: 420"),
+    ("cpu: 1.0", "cpu: 1"),
+    ("cpu: 2.0", "cpu: 2"),
+    ("immutable: yes", "immutable: true"),
+    ("defaultMode: 0700", "defaultMode: 511"),
+];
+
+/// The object that Helm reads from one rendered document.
+fn sent(text: &str) -> Result<Value, Failure> {
+    let text = HELM_VALUES
+        .iter()
+        .fold(text.to_owned(), |text, (scalar, value)| {
+            text.replace(scalar, value)
+        });
+    Ok(yaml_serde::from_str(&text)?)
+}
+
 /// Render one template directory. A random value differs between two renders.
 fn render(chart: &Path, prefix: &str) -> Result<Vec<Document>, Failure> {
     static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -228,7 +250,7 @@ fn render(chart: &Path, prefix: &str) -> Result<Vec<Document>, Failure> {
             let file = file.file_name().unwrap_or_default().to_string_lossy();
             Ok(Document {
                 path: format!("{prefix}/templates/{file}"),
-                body: yaml_serde::from_str(&text)?,
+                body: sent(&text)?,
                 text,
             })
         })
@@ -566,7 +588,7 @@ fn recorded(secret: &Value) -> Result<Vec<Document>, Failure> {
         .map(|text| {
             Ok(Document {
                 path: String::new(),
-                body: yaml_serde::from_str(&text)?,
+                body: sent(&text)?,
                 text,
             })
         })
