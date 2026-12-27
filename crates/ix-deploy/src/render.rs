@@ -348,14 +348,13 @@ impl RenderScope {
         let key = ObjectKey::try_new(version, kind, namespace, name)
             .map_err(|error| if foreign { outside() } else { error })?;
         match membership(&key) {
-            Membership::Exact => Ok(key),
             // A recorded revision is evidence. Its access objects stay exact.
             Membership::Differs if self.binding.workload.is_some() || key.is_access() => {
                 Err(differs())
             }
             Membership::Unlisted if foreign => Err(outside()),
             Membership::Unlisted if key.is_access() => Err(unclassified()),
-            Membership::Unlisted | Membership::Differs => Ok(key),
+            Membership::Exact | Membership::Unlisted | Membership::Differs => Ok(key),
         }
     }
 

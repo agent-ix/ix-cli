@@ -22,7 +22,7 @@ use crate::dispatch::InvocationOutput;
 use crate::probe::version_output;
 use crate::update::check::Policy;
 use crate::update::owner::{self, Owner};
-use crate::update::{CachedCandidate, cached_candidate};
+use crate::update::{CachedCandidate, RecoveryStatus, UpdateError, cached_candidate};
 
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -144,9 +144,46 @@ pub(crate) fn run(
         rows.push(("Executable".into(), executable.display().to_string()));
     }
     rows.extend(installation(&owner, &policy));
+    problems += report_recovery(recovery, &mut rows, output)?;
+    if let Owner::Cargo(install) = &owner {
+        problems += report_candidate(cached_candidate(&roots, install), &mut rows, output)?;
+    }
+    for namespace in &policy.invalid {
+        problems += 1;
+        let message = format!("The `{namespace}` settings are invalid and use defaults.");
+        report(
+            output,
+            Record::error("config_invalid", &message).with_fields(DiagnosticFields {
+                subject: Some(namespace),
+                remedy: Some("Run `ix config doctor`."),
+                ..DiagnosticFields::default()
+            }),
+        )?;
+    }
+
+    problems += report_tools(&owner, &selected, &mut rows, output)?;
+    if problems == 0 {
+        return print_listing(
+            output,
+            "ix doctor",
+            FrameStatus::Passed,
+            &rows,
+            Some("No problems found."),
+        );
+    }
+    rows.push(("Problems".into(), problems.to_string()));
+    print_listing(output, "ix doctor", FrameStatus::Failed, &rows, None)?;
+    Ok(Outcome::Partial.into())
+}
+
+/// Report an unfinished self-update. Returns the number of problems.
+fn report_recovery(
+    recovery: Result<Option<RecoveryStatus>, UpdateError>,
+    rows: &mut Vec<(String, String)>,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<usize, HostError> {
     match recovery {
         Ok(Some(recovery)) => {
-            problems += 1;
             let state = if recovery.in_progress {
                 "in progress"
             } else {
@@ -173,9 +210,9 @@ pub(crate) fn run(
                     ..DiagnosticFields::default()
                 }),
             )?;
+            Ok(1)
         }
         Err(error) => {
-            problems += 1;
             report(
                 output,
                 Record::error("update_journal_unreadable", &error.to_string()).with_fields(
@@ -186,60 +223,65 @@ pub(crate) fn run(
                     },
                 ),
             )?;
+            Ok(1)
         }
-        Ok(None) => {}
+        Ok(None) => Ok(0),
     }
-    if let Owner::Cargo(install) = &owner {
-        match cached_candidate(&roots, install) {
-            CachedCandidate::Available(candidate) => {
-                rows.push(("Cached candidate".into(), candidate));
-            }
-            CachedCandidate::Unreadable => {
-                problems += 1;
-                report(
-                    output,
-                    Record::error(
-                        "update_cache_unreadable",
-                        "The cached update check is unreadable.",
-                    )
-                    .with_fields(DiagnosticFields {
-                        subject: Some("update"),
-                        remedy: Some("Run `ix update --check` to refresh it."),
-                        ..DiagnosticFields::default()
-                    }),
-                )?;
-            }
-            CachedCandidate::ClockUnavailable => {
-                problems += 1;
-                report(
-                    output,
-                    Record::error(
-                        "update_clock_unusable",
-                        "The system clock is before the Unix epoch.",
-                    )
-                    .with_fields(DiagnosticFields {
-                        subject: Some("update"),
-                        remedy: Some("Correct the system clock and run `ix update --check`."),
-                        ..DiagnosticFields::default()
-                    }),
-                )?;
-            }
-            CachedCandidate::Missing => {}
-        }
-    }
-    for namespace in &policy.invalid {
-        problems += 1;
-        let message = format!("The `{namespace}` settings are invalid and use defaults.");
-        report(
-            output,
-            Record::error("config_invalid", &message).with_fields(DiagnosticFields {
-                subject: Some(namespace),
-                remedy: Some("Run `ix config doctor`."),
-                ..DiagnosticFields::default()
-            }),
-        )?;
-    }
+}
 
+/// Report the cached update check. Returns the number of problems.
+fn report_candidate(
+    candidate: CachedCandidate,
+    rows: &mut Vec<(String, String)>,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<usize, HostError> {
+    match candidate {
+        CachedCandidate::Available(candidate) => {
+            rows.push(("Cached candidate".into(), candidate));
+            Ok(0)
+        }
+        CachedCandidate::Unreadable => {
+            report(
+                output,
+                Record::error(
+                    "update_cache_unreadable",
+                    "The cached update check is unreadable.",
+                )
+                .with_fields(DiagnosticFields {
+                    subject: Some("update"),
+                    remedy: Some("Run `ix update --check` to refresh it."),
+                    ..DiagnosticFields::default()
+                }),
+            )?;
+            Ok(1)
+        }
+        CachedCandidate::ClockUnavailable => {
+            report(
+                output,
+                Record::error(
+                    "update_clock_unusable",
+                    "The system clock is before the Unix epoch.",
+                )
+                .with_fields(DiagnosticFields {
+                    subject: Some("update"),
+                    remedy: Some("Correct the system clock and run `ix update --check`."),
+                    ..DiagnosticFields::default()
+                }),
+            )?;
+            Ok(1)
+        }
+        CachedCandidate::Missing => Ok(0),
+    }
+}
+
+/// Report the tools that the selected surfaces start. Returns the number of problems.
+fn report_tools(
+    owner: &Owner,
+    selected: &[&str],
+    rows: &mut Vec<(String, String)>,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<usize, HostError> {
+    let mut problems = 0;
     for tool in Tool::ALL {
         if (tool == Tool::Cargo && !matches!(owner, Owner::Cargo(_)))
             || (tool == Tool::Npm && !matches!(owner, Owner::Npm(_)))
@@ -276,18 +318,7 @@ pub(crate) fn run(
         };
         rows.push((tool.name().into(), state));
     }
-    if problems == 0 {
-        return print_listing(
-            output,
-            "ix doctor",
-            FrameStatus::Passed,
-            &rows,
-            Some("No problems found."),
-        );
-    }
-    rows.push(("Problems".into(), problems.to_string()));
-    print_listing(output, "ix doctor", FrameStatus::Failed, &rows, None)?;
-    Ok(Outcome::Partial.into())
+    Ok(problems)
 }
 
 fn installation(owner: &Owner, policy: &Policy) -> Vec<(String, String)> {

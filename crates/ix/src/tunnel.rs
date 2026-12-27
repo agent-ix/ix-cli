@@ -120,17 +120,15 @@ pub(crate) fn run_observed(
     let bound = Cluster::connect(&executor, target, ambient.environment())?;
     let deployment = bound.deployment_context()?;
     let mut connector_removal = GuardedConnectorRemoval::new(&bound, &executor, &deployment);
-    perform(
-        &request,
-        credentials.as_ref(),
-        args,
-        output,
-        (&bound, &executor),
-        &authority,
-        &deployment,
-        &mut connector_removal,
-        events,
-    )
+    Operation {
+        request: &request,
+        credentials: credentials.as_ref(),
+        cluster: &bound,
+        executor: &executor,
+        authority: &authority,
+        target: &deployment,
+    }
+    .perform(args, output, &mut connector_removal, events)
 }
 
 /// The admissions of this distribution, from the selected IX root and its chart store.
@@ -354,162 +352,206 @@ fn missing(message: &'static str) -> HostError {
     Error::new(ErrorCode::Credential, message).into()
 }
 
-/// Run one cluster operation with the given admissions.
-#[implements(
-    "FR-065-AC-5",
-    "FR-123-AC-3",
-    "FR-124-AC-1",
-    "FR-125-AC-2",
-    "FR-127-AC-2",
-    "FR-128-AC-1",
-    "FR-129-AC-2"
-)]
-fn perform<E: Executor>(
-    request: &Request,
-    credentials: Option<&Credentials>,
-    args: &ArgMatches,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-    (bound, executor): (&Cluster<'_, E>, &E),
-    authority: &impl Authority,
-    target: &ix_cluster::DeploymentContext,
-    connector_removal: &mut dyn ConnectorReleaseRemover,
-    events: &mut AppEvents,
-) -> Result<ExitCode, HostError> {
-    let config = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
-    let snapshot = config.snapshot("local", &process_env, &[])?;
-    let settings = Settings::capture(&config, &snapshot)?;
-    let state = StateStore::new(config.roots().user());
-    let _lease = match request {
-        Request::Status | Request::Down => None,
-        _ => Some(bound.lease()?),
-    };
-    let cluster = ("Cluster".to_owned(), bound.target().name().to_owned());
-    let tunnel = Tunnel::new(
-        executor,
-        (target.identity(), target.context()),
-        &settings,
-        &state,
-        authority,
-    );
-    match request {
-        Request::Up => {
-            let credentials =
-                credentials.ok_or_else(|| missing("No Cloudflare tunnel token is available."))?;
-            render_start(output, cluster, &tunnel.up(credentials)?)
-        }
-        Request::Down => {
-            let connector_removal = RefCell::new(connector_removal);
-            let removal = tunnel.down_with(
-                |release| connector_removal.borrow_mut().observe(release),
-                |release, _| connector_removal.borrow_mut().remove(release),
-            )?;
-            let summary = if removal.removed {
-                "Removed platform/cloudflared. Exposures stay recorded."
-            } else {
-                "platform/cloudflared is not installed. Exposures stay recorded."
-            };
-            let code = render(
+/// One cluster operation with the admissions that it may use.
+struct Operation<'a, 'c, E: Executor, A: Authority> {
+    request: &'a Request,
+    credentials: Option<&'a Credentials>,
+    cluster: &'a Cluster<'c, E>,
+    executor: &'a E,
+    authority: &'a A,
+    target: &'a ix_cluster::DeploymentContext,
+}
+
+impl<E: Executor, A: Authority> Operation<'_, '_, E, A> {
+    #[implements(
+        "FR-065-AC-5",
+        "FR-123-AC-3",
+        "FR-124-AC-1",
+        "FR-125-AC-2",
+        "FR-127-AC-2",
+        "FR-128-AC-1",
+        "FR-129-AC-2"
+    )]
+    fn perform(
+        &self,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+        connector_removal: &mut dyn ConnectorReleaseRemover,
+        events: &mut AppEvents,
+    ) -> Result<ExitCode, HostError> {
+        let config = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
+        let snapshot = config.snapshot("local", &process_env, &[])?;
+        let settings = Settings::capture(&config, &snapshot)?;
+        let state = StateStore::new(config.roots().user());
+        let _lease = match self.request {
+            Request::Status | Request::Down => None,
+            _ => Some(self.cluster.lease()?),
+        };
+        let cluster = (
+            "Cluster".to_owned(),
+            self.cluster.target().name().to_owned(),
+        );
+        let tunnel = Tunnel::new(
+            self.executor,
+            (self.target.identity(), self.target.context()),
+            &settings,
+            &state,
+            self.authority,
+        );
+        match self.request {
+            Request::Up => {
+                let credentials = self
+                    .credentials
+                    .ok_or_else(|| missing("No Cloudflare tunnel token is available."))?;
+                render_start(output, cluster, &tunnel.up(credentials)?)
+            }
+            Request::Down => remove_connector(&tunnel, cluster, connector_removal, output),
+            Request::Status => show_status(&tunnel, args.get_flag("json"), output, events),
+            Request::Expose(selector, hostname) => expose(
+                &tunnel,
+                (selector, hostname.as_ref()),
+                cluster,
                 output,
-                "ix tunnel down",
-                &[cluster],
-                Completion::Success(summary),
-            )?;
-            if let Some(reason) = removal.deferred {
-                let message = format!(
-                    "The connector credential Secret stays in the cluster: {}",
-                    deferral(reason)
-                );
-                output
-                    .terminal
-                    .diagnostic(Record::warning("tunnel_cleanup_deferred", &message))
-                    .map_err(HostError::OutputWrite)?;
-            }
-            Ok(code)
-        }
-        Request::Status => {
-            let result = tunnel.status_with_events(events);
-            let report =
-                terminal_tunnel_report(events, TunnelOperation::Status, result.as_ref().err())?;
-            let status = result?;
-            if events.as_slice().len() != 1 || report.status.as_ref() != Some(&status) {
-                return Err(HostError::InvalidInvocation(
-                    "Tunnel status terminal event disagrees with its result.",
-                ));
-            }
-            render_status(output, &status, args.get_flag("json"))
-        }
-        Request::Expose(selector, hostname) => {
-            let result = tunnel.expose_with_events(selector, hostname.clone(), events);
-            let report =
-                terminal_tunnel_report(events, TunnelOperation::Expose, result.as_ref().err())?;
-            let exposed = result?;
-            let outcome = match exposed.outcome {
-                ExposeOutcome::Applied => TunnelOutcome::Applied,
-                ExposeOutcome::Unchanged => TunnelOutcome::Unchanged,
-            };
-            if report.release.as_ref() != Some(&exposed.key)
-                || report.exposure != Some(ExposureLifecycleState::Active)
-                || report.host.as_deref() != Some(exposed.host.as_str())
-                || report.outcome != Some(outcome)
-                || !report.withdrawn_hosts.is_empty()
-                || report.status.is_some()
-            {
-                return Err(HostError::InvalidInvocation(
-                    "Tunnel expose terminal event disagrees with its result.",
-                ));
-            }
-            let summary = match exposed.outcome {
-                ExposeOutcome::Applied => {
-                    "The release routes this host. Cloudflare DNS and edge routing are separate."
-                }
-                ExposeOutcome::Unchanged => "The release already routes this host.",
-            };
-            render(
-                output,
-                "ix tunnel expose",
-                &[
-                    cluster,
-                    (
-                        exposed.host.to_string(),
-                        release_label(&exposed.key.namespace, exposed.key.name.as_str()),
-                    ),
-                ],
-                Completion::Success(summary),
-            )
-        }
-        Request::Unexpose(selector) => {
-            let result = tunnel.unexpose_with_events(selector, events);
-            let report =
-                terminal_tunnel_report(events, TunnelOperation::Unexpose, result.as_ref().err())?;
-            let removed = result?;
-            let withdrawn_hosts = removed
-                .hosts
-                .iter()
-                .map(|host| host.as_str().to_owned())
-                .collect::<Vec<_>>();
-            if report.release.as_ref() != Some(&removed.key)
-                || report.outcome != Some(TunnelOutcome::Removed)
-                || report.withdrawn_hosts != withdrawn_hosts
-                || report.status.is_some()
-            {
-                return Err(HostError::InvalidInvocation(
-                    "Tunnel unexpose terminal event disagrees with its result.",
-                ));
-            }
-            let label = release_label(&removed.key.namespace, removed.key.name.as_str());
-            let hosts = removed
-                .hosts
-                .iter()
-                .map(|host| (host.to_string(), label.clone()));
-            let rows: Vec<_> = std::iter::once(cluster).chain(hosts).collect();
-            render(
-                output,
-                "ix tunnel unexpose",
-                &rows,
-                Completion::Success("The tunnel exposure is removed."),
-            )
+                events,
+            ),
+            Request::Unexpose(selector) => unexpose(&tunnel, selector, cluster, output, events),
         }
     }
+}
+
+fn remove_connector(
+    tunnel: &Tunnel<'_, impl Executor, impl Authority>,
+    cluster: (String, String),
+    connector_removal: &mut dyn ConnectorReleaseRemover,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let connector_removal = RefCell::new(connector_removal);
+    let removal = tunnel.down_with(
+        |release| connector_removal.borrow_mut().observe(release),
+        |release, ()| connector_removal.borrow_mut().remove(release),
+    )?;
+    let summary = if removal.removed {
+        "Removed platform/cloudflared. Exposures stay recorded."
+    } else {
+        "platform/cloudflared is not installed. Exposures stay recorded."
+    };
+    let code = render(
+        output,
+        "ix tunnel down",
+        &[cluster],
+        Completion::Success(summary),
+    )?;
+    if let Some(reason) = removal.deferred {
+        let message = format!(
+            "The connector credential Secret stays in the cluster: {}",
+            deferral(reason)
+        );
+        output
+            .terminal
+            .diagnostic(Record::warning("tunnel_cleanup_deferred", &message))
+            .map_err(HostError::OutputWrite)?;
+    }
+    Ok(code)
+}
+
+fn show_status(
+    tunnel: &Tunnel<'_, impl Executor, impl Authority>,
+    json: bool,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut AppEvents,
+) -> Result<ExitCode, HostError> {
+    let result = tunnel.status_with_events(events);
+    let report = terminal_tunnel_report(events, TunnelOperation::Status, result.as_ref().err())?;
+    let status = result?;
+    if events.as_slice().len() != 1 || report.status.as_ref() != Some(&status) {
+        return Err(HostError::InvalidInvocation(
+            "Tunnel status terminal event disagrees with its result.",
+        ));
+    }
+    render_status(output, &status, json)
+}
+
+fn expose(
+    tunnel: &Tunnel<'_, impl Executor, impl Authority>,
+    (selector, hostname): (&Selector, Option<&Hostname>),
+    cluster: (String, String),
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut AppEvents,
+) -> Result<ExitCode, HostError> {
+    let result = tunnel.expose_with_events(selector, hostname.cloned(), events);
+    let report = terminal_tunnel_report(events, TunnelOperation::Expose, result.as_ref().err())?;
+    let exposed = result?;
+    let outcome = match exposed.outcome {
+        ExposeOutcome::Applied => TunnelOutcome::Applied,
+        ExposeOutcome::Unchanged => TunnelOutcome::Unchanged,
+    };
+    if report.release.as_ref() != Some(&exposed.key)
+        || report.exposure != Some(ExposureLifecycleState::Active)
+        || report.host.as_deref() != Some(exposed.host.as_str())
+        || report.outcome != Some(outcome)
+        || !report.withdrawn_hosts.is_empty()
+        || report.status.is_some()
+    {
+        return Err(HostError::InvalidInvocation(
+            "Tunnel expose terminal event disagrees with its result.",
+        ));
+    }
+    let summary = match exposed.outcome {
+        ExposeOutcome::Applied => {
+            "The release routes this host. Cloudflare DNS and edge routing are separate."
+        }
+        ExposeOutcome::Unchanged => "The release already routes this host.",
+    };
+    render(
+        output,
+        "ix tunnel expose",
+        &[
+            cluster,
+            (
+                exposed.host.to_string(),
+                release_label(&exposed.key.namespace, exposed.key.name.as_str()),
+            ),
+        ],
+        Completion::Success(summary),
+    )
+}
+
+fn unexpose(
+    tunnel: &Tunnel<'_, impl Executor, impl Authority>,
+    selector: &Selector,
+    cluster: (String, String),
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut AppEvents,
+) -> Result<ExitCode, HostError> {
+    let result = tunnel.unexpose_with_events(selector, events);
+    let report = terminal_tunnel_report(events, TunnelOperation::Unexpose, result.as_ref().err())?;
+    let removed = result?;
+    let withdrawn_hosts = removed
+        .hosts
+        .iter()
+        .map(|host| host.as_str().to_owned())
+        .collect::<Vec<_>>();
+    if report.release.as_ref() != Some(&removed.key)
+        || report.outcome != Some(TunnelOutcome::Removed)
+        || report.withdrawn_hosts != withdrawn_hosts
+        || report.status.is_some()
+    {
+        return Err(HostError::InvalidInvocation(
+            "Tunnel unexpose terminal event disagrees with its result.",
+        ));
+    }
+    let label = release_label(&removed.key.namespace, removed.key.name.as_str());
+    let hosts = removed
+        .hosts
+        .iter()
+        .map(|host| (host.to_string(), label.clone()));
+    let rows: Vec<_> = std::iter::once(cluster).chain(hosts).collect();
+    render(
+        output,
+        "ix tunnel unexpose",
+        &rows,
+        Completion::Success("The tunnel exposure is removed."),
+    )
 }
 
 /// Read exactly one final event and verify the stable operation outcome.
@@ -715,6 +757,10 @@ fn connector_key() -> Result<ReleaseKey, Error> {
     Ok(ReleaseKey::new(name, namespace))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "call sites pass this function to `map_err`"
+)]
 fn deployment_error(error: DeployError) -> Error {
     let code = match error.code() {
         DeployErrorCode::Invalid => ErrorCode::Invalid,
@@ -881,36 +927,10 @@ fn render_status(
         (pending.release.clone(), kind.to_owned())
     }));
     rows.extend(report.exposures.iter().map(|exposure| {
-        let detail = match &exposure.exposure {
-            ExposureState::Proven => "active and proven".to_owned(),
-            ExposureState::Drifted {
-                missing_hosts,
-                values_match,
-            } => {
-                let hosts = if missing_hosts.is_empty() {
-                    "no missing host".to_owned()
-                } else {
-                    format!("missing {}", missing_hosts.join(", "))
-                };
-                format!(
-                    "drifted: {hosts}; release values {}",
-                    if *values_match { "match" } else { "differ" }
-                )
-            }
-            ExposureState::Pending { kind } => match kind {
-                PendingKind::Application => "application exposure pending".to_owned(),
-                PendingKind::Removal => "exposure removal pending".to_owned(),
-            },
-            ExposureState::Unknown { reason } => match reason {
-                ExposureUnknownReason::ReleaseValues => {
-                    "unknown: release values could not be read or decoded".to_owned()
-                }
-                ExposureUnknownReason::Ingress => {
-                    "unknown: Ingress could not be read or decoded".to_owned()
-                }
-            },
-        };
-        (exposure.release.clone(), detail)
+        (
+            exposure.release.clone(),
+            exposure_detail(&exposure.exposure),
+        )
     }));
     rows.extend(report.unresolved_legacy.iter().map(|name| {
         (
@@ -933,7 +953,48 @@ fn render_status(
             ),
         ));
     }
-    let completion = match &report.summary {
+    render(
+        output,
+        "ix tunnel status",
+        &rows,
+        status_completion(&report.summary),
+    )
+}
+
+fn exposure_detail(state: &ExposureState) -> String {
+    match state {
+        ExposureState::Proven => "active and proven".to_owned(),
+        ExposureState::Drifted {
+            missing_hosts,
+            values_match,
+        } => {
+            let hosts = if missing_hosts.is_empty() {
+                "no missing host".to_owned()
+            } else {
+                format!("missing {}", missing_hosts.join(", "))
+            };
+            format!(
+                "drifted: {hosts}; release values {}",
+                if *values_match { "match" } else { "differ" }
+            )
+        }
+        ExposureState::Pending { kind } => match kind {
+            PendingKind::Application => "application exposure pending".to_owned(),
+            PendingKind::Removal => "exposure removal pending".to_owned(),
+        },
+        ExposureState::Unknown { reason } => match reason {
+            ExposureUnknownReason::ReleaseValues => {
+                "unknown: release values could not be read or decoded".to_owned()
+            }
+            ExposureUnknownReason::Ingress => {
+                "unknown: Ingress could not be read or decoded".to_owned()
+            }
+        },
+    }
+}
+
+fn status_completion(summary: &StatusSummary) -> Completion<'static> {
+    match summary {
         StatusSummary::Success => Completion::Success("The connector and exposures are ready."),
         StatusSummary::Warning { code } if code == "tunnel_exposure_unproven" => {
             Completion::Diagnostic(Record::warning(
@@ -949,8 +1010,7 @@ fn render_status(
             "tunnel_exposure_unknown",
             "One or more recorded exposures could not be read or decoded.",
         )),
-    };
-    render(output, "ix tunnel status", &rows, completion)
+    }
 }
 
 /// Reconciliation after a cluster start that never prompts.

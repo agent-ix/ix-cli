@@ -170,6 +170,10 @@ fn reply(code: i32, stdout: impl Into<Vec<u8>>) -> CommandResult {
 }
 
 impl Executor for SyntheticKind {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the fixture enumerates the exact provider argv surface"
+    )]
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
         let args: Vec<_> = request
             .args

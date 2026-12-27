@@ -137,7 +137,7 @@ impl Provider {
             Some("outsider@example.test") => Some(OUTSIDER),
             _ => None,
         };
-        let scoped = |scope: &str| scopes.contains(scope);
+        let permits = |scope: &str| scopes.contains(scope);
         let parts = route
             .trim_start_matches("/internal/")
             .split('/')
@@ -152,7 +152,7 @@ impl Provider {
                     "reset_expiry_hours":{"minimum":1,"maximum":12},
                 }),
             ),
-            ("POST", ["users", "lookup"]) if scoped(LOOKUP) => {
+            ("POST", ["users", "lookup"]) if permits(LOOKUP) => {
                 match named.filter(|user| self.is_member(user)) {
                     Some(user) => (
                         200,
@@ -161,7 +161,7 @@ impl Provider {
                     None => refused(404, "user_not_found"),
                 }
             }
-            ("POST", ["operator", "memberships"]) if scoped(WRITE) => {
+            ("POST", ["operator", "memberships"]) if permits(WRITE) => {
                 if body.get("tenant_id") != Some(&json!(TENANT)) {
                     return refused(403, "tenant_not_found");
                 }
@@ -175,7 +175,7 @@ impl Provider {
                     None => refused(404, "user_not_found"),
                 }
             }
-            ("GET", ["operator", "users", user, "memberships"]) if scoped(READ) => {
+            ("GET", ["operator", "users", user, "memberships"]) if permits(READ) => {
                 let rows = self
                     .memberships
                     .iter()
@@ -186,7 +186,7 @@ impl Provider {
                     .collect::<Vec<_>>();
                 (200, json!({ "memberships": rows }))
             }
-            ("DELETE", ["operator", "users", user, "memberships", TENANT]) if scoped(WRITE) => {
+            ("DELETE", ["operator", "users", user, "memberships", TENANT]) if permits(WRITE) => {
                 let member = known(user).filter(|user| self.is_member(user));
                 self.memberships
                     .retain(|(user, tenant, _)| Some(*user) != member || *tenant != TENANT);

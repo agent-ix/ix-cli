@@ -298,7 +298,7 @@ enum Outdated {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Version {
+struct HostIdentity {
     version: semver::Version,
     revision: String,
     source_state: String,
@@ -308,7 +308,7 @@ struct Version {
 #[trace("FR-047-AC-2", "FR-048-AC-7")]
 #[test]
 fn host_identity_carries_the_complete_consumer_format_set() -> Test {
-    let report: Version = Site::new()?.report(&["version", "--json"])?;
+    let report: HostIdentity = Site::new()?.report(&["version", "--json"])?;
     assert_eq!(report.version.to_string(), env!("CARGO_PKG_VERSION"));
     assert_eq!(report.revision, env!("IX_SOURCE_REVISION"));
     assert_eq!(report.source_state, env!("IX_SOURCE_STATE"));
@@ -453,7 +453,7 @@ struct Validation {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Package {
+struct Packaged {
     module: ModuleId,
     version: semver::Version,
     platform: TargetPlatform,
@@ -490,7 +490,7 @@ fn authored_release_is_consumable_as_a_typed_catalog_without_installing() -> Tes
     let site = Site::new()?;
     site.scaffold()?;
     let validation: Validation = site.report(&["module", "validate", "probe", "--json"])?;
-    let package: Package = site.report(&[
+    let package: Packaged = site.report(&[
         "module",
         "package",
         "probe",

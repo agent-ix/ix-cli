@@ -443,8 +443,10 @@ fn assigned_catalog() -> Result<AssignedCatalog> {
     }))?;
     let mut index: Value =
         serde_json::from_slice(&fs::read(state.directory.join("ix-index.json"))?)?;
-    index["assignments"] =
-        json!([{"root":"meter","module":DEMO,"environment":["METER_HOME","METER_CACHE_*"]}]);
+    index.as_object_mut().ok_or("catalog index")?.insert(
+        "assignments".to_owned(),
+        json!([{"root":"meter","module":DEMO,"environment":["METER_HOME","METER_CACHE_*"]}]),
+    );
     fs::write(state.directory.join("ix-index.json"), index.to_string())?;
     let transport = InstrumentSource {
         index: index.to_string().into_bytes(),
@@ -516,6 +518,10 @@ fn a_cached_assignment_names_its_absent_module_until_the_source_is_removed() -> 
     ignore = "needs an approved catalog writer to approve and install an assigned module"
 )]
 #[trace("FR-200-AC-4", "FR-200-AC-7", "FR-201-AC-3", "FR-202-AC-5")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one module goes from its assignment through approval to dispatch"
+)]
 fn an_assigned_module_needs_its_own_approval_and_dispatches_after_it() -> Result {
     let AssignedCatalog {
         state,

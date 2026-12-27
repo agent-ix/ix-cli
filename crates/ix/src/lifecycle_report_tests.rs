@@ -55,13 +55,14 @@ fn superseded_receipt_is_not_presented_as_inactive_or_selected() {
 
 #[trace("FR-207-AC-5")]
 #[test]
-fn json_stdout_is_the_exact_finished_report_for_success_and_failure() {
+fn json_stdout_is_the_exact_finished_report_for_success_and_failure()
+-> Result<(), Box<dyn std::error::Error>> {
     let mut success_events = AppEvents::default();
     success_events.emit(ModuleLifecycleEvent::Finished(ModuleReport::Listed(
         Vec::new(),
     )));
     let success_report = success_events.module_report();
-    let success_json = ix_cli_kit::json::encode_canonical(&success_report, false).unwrap();
+    let success_json = ix_cli_kit::json::encode_canonical(&success_report, false)?;
     let mut success_stdout = Vec::new();
     let success = listed_report(&success_events, Ok(Vec::new()), true, &mut success_stdout);
     assert!(success.is_ok());
@@ -74,9 +75,10 @@ fn json_stdout_is_the_exact_finished_report_for_success_and_failure() {
         committed: None,
     }));
     let failed_report = failed_events.module_report();
-    let failed_json = ix_cli_kit::json::encode_canonical(&failed_report, false).unwrap();
+    let failed_json = ix_cli_kit::json::encode_canonical(&failed_report, false)?;
     let mut failed_stdout = Vec::new();
     let failed = listed_report(&failed_events, Err(error), true, &mut failed_stdout);
     assert!(failed.is_err());
     assert_eq!(failed_stdout, format!("{failed_json}\n").as_bytes());
+    Ok(())
 }

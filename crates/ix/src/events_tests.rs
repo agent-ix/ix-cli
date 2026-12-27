@@ -29,7 +29,7 @@ fn wrapped_finished_report_is_the_only_list_result_read_by_the_host() {
     ));
     let report = events.module_report();
     assert!(matches!(report, Some(ModuleReport::Listed(rows)) if rows.is_empty()));
-    assert_eq!(serde_json::to_value(report).unwrap(), serde_json::json!([]));
+    assert_eq!(serde_json::json!(report), serde_json::json!([]));
 }
 
 #[trace("FR-207-AC-1", "FR-207-AC-2", "FR-207-AC-3", "FR-207-AC-4")]

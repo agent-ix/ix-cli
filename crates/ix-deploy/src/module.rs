@@ -350,7 +350,7 @@ mod tests {
         let names = |names: &[&str]| {
             names
                 .iter()
-                .map(|name| ReleaseName::try_new(*name).unwrap())
+                .map(|name| ReleaseName::try_new(name).unwrap())
                 .collect::<Vec<_>>()
         };
         refuse_shared_names(names(&["api", "web", "store"]).iter()).unwrap();

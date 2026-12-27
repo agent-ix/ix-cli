@@ -6,10 +6,11 @@ use super::*;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 
 const PROFILE: &str = "agent-ix/stack:development";
-fn policy(fixture: &Fixture, digest: &ArtifactDigest) -> String {
-    let hash =
-        |name: &str| sha256(&fs::read(fixture.root.path().join("profile").join(name)).unwrap());
-    format!(
+fn policy(fixture: &Fixture, digest: &ArtifactDigest) -> Result<String, Box<dyn Error>> {
+    let hash = |name: &str| {
+        fs::read(fixture.root.path().join("profile").join(name)).map(|bytes| sha256(&bytes))
+    };
+    Ok(format!(
         r#"schema = 1
 [profiles."{PROFILE}"]
 digest = "{}"
@@ -26,17 +27,17 @@ chart = "{}"
 defaults = "{}"
 "#,
         digest.as_str(),
-        hash("charts/api.tgz"),
-        hash("defaults/api.yaml"),
-        hash("charts/store.tgz"),
-        hash("defaults/store.yaml")
-    )
+        hash("charts/api.tgz")?,
+        hash("defaults/api.yaml")?,
+        hash("charts/store.tgz")?,
+        hash("defaults/store.yaml")?
+    ))
 }
 
 fn request(fixture: &Fixture, options: &[&str]) -> Ran {
     let args = fixture.parse(&[&["local", "up"][..], options].concat())?;
     Ok(Streams::capture(|output| {
-        super::super::run(fixture, &args, output)
+        super::super::run_observed(fixture, &args, output, &mut |_| {})
     }))
 }
 
@@ -93,7 +94,7 @@ fn managed_profile_restart_and_administrator_recovery() -> Test {
     fs::create_dir(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
     let path = dir.join("local-up.toml");
-    let approved = policy(&fixture, &digest);
+    let approved = policy(&fixture, &digest)?;
     let restart = |expected: &str| -> Test {
         let child = std::process::Command::new(std::env::current_exe()?)
             .args([
@@ -127,9 +128,11 @@ fn managed_profile_restart_and_administrator_recovery() -> Test {
     restart("denied")?;
     for key in ["chart", "defaults"] {
         let changed: toml::Table = toml::from_str(&approved)?;
-        let old = changed["profiles"][PROFILE]["servers"]["api"][key]
-            .as_str()
-            .unwrap();
+        let old = ["profiles", PROFILE, "servers", "api"]
+            .into_iter()
+            .try_fold(&changed, |table, name| table.get(name)?.as_table())
+            .and_then(|server| server.get(key)?.as_str())
+            .ok_or("no approved digest")?;
         fs::write(
             &path,
             approved.replace(old, &format!("sha256:{}", "f".repeat(64))),
@@ -144,18 +147,11 @@ fn managed_profile_restart_and_administrator_recovery() -> Test {
 #[ignore = "child of managed_profile_restart_and_administrator_recovery"]
 fn policy_child() -> Test {
     let mut fixture = Fixture::new()?;
-    fixture.policy_dir = Some(
-        std::env::var_os("TEST_MANAGED_DIRECTORY")
-            .ok_or("no policy directory")?
-            .into(),
+    let directory = std::path::PathBuf::from(
+        std::env::var_os("TEST_MANAGED_DIRECTORY").ok_or("no policy directory")?,
     );
-    let config = fixture
-        .policy_dir
-        .as_ref()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("config");
+    let config = directory.with_file_name("config");
+    fixture.policy_dir = Some(directory);
     let options = ["--profile", PROFILE, "--plan"];
     let approved = std::env::var("TEST_EXPECT_POLICY")? == "approved";
     let (result, _, _) = request(&fixture, &options)?;
@@ -178,7 +174,12 @@ fn policy_child() -> Test {
         let args = fixture.parse(&["local", "up", "--profile", PROFILE])?;
         let selection = Selected::deployment(&fixture, &args)?;
         let rule = selection.rule.ok_or("no rule")?;
-        assert_eq!(rule.settings["features.manualExport"], "false");
+        assert_eq!(
+            rule.settings
+                .get("features.manualExport")
+                .map(String::as_str),
+            Some("false")
+        );
         assert_eq!(rule.tag, "v1");
         for extra in [
             &["--tag", "v2"][..],
@@ -255,10 +256,10 @@ fn managed_profile_refuses_app_release_outside_workload_namespace() -> Test {
     fs::create_dir(&dir)?;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
     let file = dir.join("local-up.toml");
-    fs::write(&file, policy(&fixture, &digest))?;
+    fs::write(&file, policy(&fixture, &digest)?)?;
     fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
     let (status, _, _) = request(&fixture, &["--profile", PROFILE, "--plan"])?;
-    let error = status.expect_err("foreign release was admitted");
+    let error = status.err().ok_or("foreign release was admitted")?;
     assert!(error.to_string().contains("machine policy"), "{error}");
     assert!(
         locked(&fixture.host.calls)

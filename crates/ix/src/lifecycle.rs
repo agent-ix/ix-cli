@@ -229,9 +229,7 @@ fn change(
     )?;
     let activate = || !args.get_flag("inactive");
     match path {
-        ["modules", "grant"] => {
-            return crate::authority::grant(&installer, &authority, args, output);
-        }
+        ["modules", "grant"] => crate::authority::grant(&installer, &authority, args, output),
         ["rollback"] => {
             let plan = installer.receipt_plan(ReceiptAction::Rollback, &receipt_ids(args)?)?;
             let approval = confirm_receipts(output, &plan)?;
@@ -239,7 +237,7 @@ fn change(
             let result = installer
                 .observed(&mut events)
                 .rollback(&plan, &approval, &Uninterrupted);
-            return published_report(&events, result, args.get_flag("json"), output.stdout);
+            published_report(&events, result, args.get_flag("json"), output.stdout)
         }
         ["install"] => {
             let lock = if let Some(path) = args.get_one::<PathBuf>("lock") {
@@ -270,7 +268,7 @@ fn change(
                 access,
                 &Uninterrupted,
             );
-            return catalog_install_report(&events, result, args.get_flag("json"), output.stdout);
+            catalog_install_report(&events, result, args.get_flag("json"), output.stdout)
         }
         ["link"] => {
             let directory = args
@@ -293,9 +291,9 @@ fn change(
                 ArtifactAccess::Online,
                 &Uninterrupted,
             );
-            return published_report(&events, result, args.get_flag("json"), output.stdout);
+            published_report(&events, result, args.get_flag("json"), output.stdout)
         }
-        _ => return Err(HostError::UnknownCommand),
+        _ => Err(HostError::UnknownCommand),
     }
 }
 
@@ -314,7 +312,6 @@ fn published_report(
     }
     match (report, result) {
         (ModuleReport::Published(value), Ok(_)) => publication(value, false, stdout),
-        (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
         (_, Err(error)) => Err(error.into()),
         (_, Ok(_)) => Err(HostError::InvalidInvocation(
             "Module lifecycle emitted a mismatched terminal report.",
@@ -339,7 +336,6 @@ fn catalog_install_report(
         (ModuleReport::Installed(report), Ok(_)) => {
             publication(report.publication(), false, stdout)
         }
-        (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
         (_, Err(error)) => Err(error.into()),
         (_, Ok(_)) => Err(HostError::InvalidInvocation(
             "Module lifecycle emitted a mismatched terminal report.",
@@ -722,7 +718,6 @@ fn listed_report(
     }
     match (report, result) {
         (ModuleReport::Listed(rows), Ok(_)) => listings(rows, false, stdout),
-        (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
         (_, Err(error)) => Err(error.into()),
         (_, Ok(_)) => Err(HostError::InvalidInvocation(
             "Module lifecycle emitted a mismatched terminal report.",

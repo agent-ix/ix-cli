@@ -33,7 +33,7 @@ use ix_ui::{Renderer, TerminalSession};
 
 use super::catalog::{Catalog, RegistryTokens};
 use super::exposure::{Routes, TunnelRoutes};
-use super::live::{Presentation, Providers, Request, converge, options, report};
+use super::live::{Change, Presentation, Providers, Request, converge, options, report};
 use super::{Acquired, DataOwner, Inputs, Selected, Systems, invalid, unavailable};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds, snapshot};
 use crate::config::process_env;
@@ -419,9 +419,11 @@ where
         let result = converge(
             (&self.providers, self.routes),
             guard,
-            plan,
-            None,
-            title,
+            Change {
+                plan,
+                certificate_hosts: None,
+                title,
+            },
             &self.settings.apply,
             &mut InvocationOutput {
                 stdout: &mut Vec::<u8>::new(),

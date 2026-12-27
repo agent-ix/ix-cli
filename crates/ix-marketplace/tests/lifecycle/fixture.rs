@@ -483,7 +483,7 @@ impl Trust {
     }
 
     /// Restricts catalog trust to one exact source and publisher.
-    #[cfg(feature = "catalog-writer-draft")]
+    #[allow(dead_code, reason = "only tests of the catalog writer restrict trust")]
     pub(super) fn trust_only(&self, source: &str, publisher: &str) {
         self.0.write().unwrap().provenance = Some((source.to_owned(), publisher.to_owned()));
     }

@@ -245,56 +245,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         let scope = recorded(key, last, RenderMode::Uninstall)?;
         let hooks = recorded_hooks(key, last)?;
         let observed = self.observe_objects(key, scope.objects(), &hooks)?;
-        let owner = EffectOwner::Release(key.clone());
-        let mut effects = Vec::new();
-        for (object, state) in &observed.states {
-            let hook = scope.hook(object).is_some();
-            let mut effect = Effect {
-                key: object.clone(),
-                kind: EffectKind::Create,
-                owner: owner.clone(),
-                live_owner: None,
-                precondition: WritePrecondition::Absent,
-                failed_hook: false,
-                content: scope.content(object),
-            };
-            match state {
-                ObjectObservation::Absent if hook => effects.push(effect),
-                ObjectObservation::Absent => {}
-                ObjectObservation::Present {
-                    owner: live_owner, ..
-                } if !hook
-                    && (live_owner.as_ref() != Some(&owner)
-                        || scope.body(object).is_some_and(is_retained)) =>
-                {
-                    kept.push(object.clone());
-                }
-                ObjectObservation::Present {
-                    owner: live_owner,
-                    version,
-                    failed_hook,
-                } => {
-                    effects.push(Effect {
-                        key: object.clone(),
-                        kind: if hook {
-                            EffectKind::DeleteFailedHook
-                        } else {
-                            EffectKind::Prune
-                        },
-                        owner: owner.clone(),
-                        live_owner: live_owner.clone(),
-                        precondition: WritePrecondition::Exact(version.clone()),
-                        failed_hook: *failed_hook,
-                        content: None,
-                    });
-                    if hook {
-                        effect.content = scope.content(object);
-                        effects.push(effect);
-                    }
-                }
-            }
-        }
-        let effects = admit_effects(effects)?;
+        let effects = admit_effects(removals(key, &scope, &observed.states, kept))?;
         self.remove_former(key, &revisions, &scope, kept)?;
         let args = [
             "uninstall",
@@ -457,6 +408,67 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
 fn is_retained(object: &Value) -> bool {
     metadata(object, "annotations", "helm.sh/resource-policy")
         .is_some_and(|policy| policy.trim().eq_ignore_ascii_case("keep"))
+}
+
+/// Effects that delete the owned objects of a release and run its deletion hooks.
+///
+/// Objects that the release does not own or that Helm retains are added to `kept`.
+fn removals(
+    key: &ReleaseKey,
+    scope: &RenderScope,
+    states: &BTreeMap<ObjectKey, ObjectObservation>,
+    kept: &mut Vec<ObjectKey>,
+) -> Vec<Effect> {
+    let owner = EffectOwner::Release(key.clone());
+    let mut effects = Vec::new();
+    for (object, state) in states {
+        let hook = scope.hook(object).is_some();
+        let mut effect = Effect {
+            key: object.clone(),
+            kind: EffectKind::Create,
+            owner: owner.clone(),
+            live_owner: None,
+            precondition: WritePrecondition::Absent,
+            failed_hook: false,
+            content: scope.content(object),
+        };
+        match state {
+            ObjectObservation::Absent if hook => effects.push(effect),
+            ObjectObservation::Absent => {}
+            ObjectObservation::Present {
+                owner: live_owner, ..
+            } if !hook
+                && (live_owner.as_ref() != Some(&owner)
+                    || scope.body(object).is_some_and(is_retained)) =>
+            {
+                kept.push(object.clone());
+            }
+            ObjectObservation::Present {
+                owner: live_owner,
+                version,
+                failed_hook,
+            } => {
+                effects.push(Effect {
+                    key: object.clone(),
+                    kind: if hook {
+                        EffectKind::DeleteFailedHook
+                    } else {
+                        EffectKind::Prune
+                    },
+                    owner: owner.clone(),
+                    live_owner: live_owner.clone(),
+                    precondition: WritePrecondition::Exact(version.clone()),
+                    failed_hook: *failed_hook,
+                    content: None,
+                });
+                if hook {
+                    effect.content = scope.content(object);
+                    effects.push(effect);
+                }
+            }
+        }
+    }
+    effects
 }
 
 fn recorded_hooks(

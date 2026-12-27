@@ -193,9 +193,11 @@ pub(super) fn deploy<E: Executor + Sync>(
     } = converge(
         (providers, routes),
         &guard,
-        plan,
-        Some(&inputs.hosts),
-        title,
+        Change {
+            plan,
+            certificate_hosts: Some(&inputs.hosts),
+            title,
+        },
         request,
         output,
         events,
@@ -249,6 +251,14 @@ pub(super) fn deploy<E: Executor + Sync>(
     Ok((exit, reports))
 }
 
+/// One planned change of a cluster and how it is shown.
+pub(super) struct Change<'a> {
+    pub(super) plan: Plan,
+    /// Hosts that the local certificate must cover.
+    pub(super) certificate_hosts: Option<&'a [String]>,
+    pub(super) title: String,
+}
+
 /// Observed result of one applied plan.
 pub(super) struct Converged {
     pub(super) plan: Plan,
@@ -262,26 +272,15 @@ pub(super) struct Converged {
 pub(super) fn converge<E: Executor + Sync>(
     (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
     guard: &DeploymentGuard<'_>,
-    mut plan: Plan,
-    certificate_hosts: Option<&[String]>,
-    title: String,
+    mut change: Change<'_>,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<Converged, HostError> {
     let mut exposures = Exposures::new(routes, guard.deployment());
-    let applied = exposures.prepare(&mut plan).and_then(|()| {
-        apply(
-            providers,
-            guard,
-            plan,
-            certificate_hosts,
-            title,
-            request,
-            output,
-            events,
-        )
-    });
+    let applied = exposures
+        .prepare(&mut change.plan)
+        .and_then(|()| apply(providers, guard, change, request, output, events));
     let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
     for (key, error) in &unconfirmed {
         let message = format!(
@@ -316,13 +315,16 @@ fn warn(
 fn apply<E: Executor + Sync>(
     providers: &Providers<'_, '_, E>,
     guard: &DeploymentGuard<'_>,
-    plan: Plan,
-    certificate_hosts: Option<&[String]>,
-    title: String,
+    change: Change<'_>,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(Plan, Vec<ApplyReport>), HostError> {
+    let Change {
+        plan,
+        certificate_hosts,
+        title,
+    } = change;
     let api = (providers.api)(guard.context())?;
     let plan = Helm::new(providers.executor).prepare_apply(&*api, plan)?;
     let console = RefCell::new(Console::deployment(

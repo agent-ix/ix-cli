@@ -423,7 +423,10 @@ fn an_assembled_catalog_install_refuses_before_network_with_or_without_credentia
         );
         let record: serde_json::Value =
             serde_json::from_slice(&refused.stderr).map_err(io::Error::other)?;
-        assert_eq!(record["kind"], "rollback_incompatible");
+        assert_eq!(
+            record.get("kind").and_then(serde_json::Value::as_str),
+            Some("rollback_incompatible")
+        );
         assert!(!diagnostic.contains(TOKEN));
         assert!(!String::from_utf8_lossy(&refused.stdout).contains(TOKEN));
         fixture.assert_no_request();

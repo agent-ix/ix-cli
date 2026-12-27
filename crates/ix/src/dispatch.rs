@@ -158,104 +158,7 @@ impl Providers for BaseDistribution<'_> {
             }
             ["update"] => crate::update::run(args, output),
             ["doctor"] => crate::doctor::run(args, output),
-            ["local", "ephemeral", "run"] => crate::ephemeral::run(args, output),
-            ["local", "ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
-            ["local", "init"] => {
-                let mut events = crate::events::AppEvents::default();
-                crate::deployment::init_observed(&Process, args, output, &mut events)
-            }
-            ["local", "up"] => {
-                let mut events = crate::events::AppEvents::default();
-                let result = crate::deployment::run_observed(&Process, args, output, &mut events);
-                let preview =
-                    args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run");
-                if !preview && result.is_ok() && events.deployment_completion().is_none() {
-                    return Err(HostError::InvalidInvocation(
-                        "Deployment did not emit a terminal event.",
-                    ));
-                }
-                result
-            }
-            ["local", "halt"] => {
-                let mut events = crate::events::AppEvents::default();
-                let result = crate::deployment::halt_observed(&Process, args, output, &mut events);
-                let _completion = events.deployment_completion();
-                result
-            }
-            ["local", "release", "remove"] => {
-                let mut events = crate::events::AppEvents::default();
-                let result =
-                    crate::deployment::remove_observed(&Process, args, output, &mut events);
-                if result.is_ok() && events.deployment_completion().is_none() {
-                    return Err(HostError::InvalidInvocation(
-                        "Release removal did not emit a terminal event.",
-                    ));
-                }
-                result
-            }
-            ["local", "list"] if args.get_flag("json") => {
-                let mut events = crate::events::AppEvents::default();
-                cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
-            }
-            ["local", "catalog" | "list"] => crate::deployment::list(&Process, args, output),
-            ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
-            ["local", "admin-reset"] => {
-                let mut events = crate::events::AppEvents::default();
-                let result =
-                    crate::identity::run_observed(&["reset-admin"], args, output, &mut events);
-                if events.identity_completion().is_none() {
-                    return Err(HostError::InvalidInvocation(
-                        "Identity operation did not emit a terminal event.",
-                    ));
-                }
-                result
-            }
-            ["local", "auth", route @ ..] => {
-                let mut events = crate::events::AppEvents::default();
-                let result = crate::identity::run_observed(route, args, output, &mut events);
-                if events.identity_completion().is_none() {
-                    return Err(HostError::InvalidInvocation(
-                        "Identity operation did not emit a terminal event.",
-                    ));
-                }
-                result
-            }
-            ["local", "status"] | ["local", "cluster", "status"] => {
-                let mut events = crate::events::AppEvents::default();
-                cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
-            }
-            ["local", "cluster", "create"] => {
-                let mut events = crate::events::AppEvents::default();
-                cluster::run_observed(ClusterRoute::Create, args, output, &mut events)
-            }
-            ["local", "cluster", "start"] => {
-                let mut events = crate::events::AppEvents::default();
-                let result = cluster::run_observed(ClusterRoute::Start, args, output, &mut events);
-                if result.is_ok() && events.cluster_completion().is_none() {
-                    return Err(HostError::InvalidInvocation(
-                        "Cluster start did not emit a terminal event.",
-                    ));
-                }
-                result
-            }
-            ["local", "cluster", "stop"] => {
-                let mut events = crate::events::AppEvents::default();
-                let result = cluster::run_observed(ClusterRoute::Stop, args, output, &mut events);
-                if result.is_ok() && events.cluster_completion().is_none() {
-                    return Err(HostError::InvalidInvocation(
-                        "Cluster stop did not emit a terminal event.",
-                    ));
-                }
-                result
-            }
-            ["local", "cluster", "down"] => {
-                let mut events = crate::events::AppEvents::default();
-                cluster::run_observed(ClusterRoute::Down, args, output, &mut events)
-            }
-            ["local", "cluster", "refresh-cert"] => {
-                let mut events = crate::events::AppEvents::default();
-                cluster::run_observed(ClusterRoute::Refresh, args, output, &mut events)
-            }
+            ["local", route @ ..] => local(route, args, output),
             ["elements", route @ ..] => {
                 crate::elements::run(route, args, self.catalog_fetcher, output)
             }
@@ -309,6 +212,97 @@ impl Providers for BaseDistribution<'_> {
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     ) {
         crate::config::report_unconfirmed(args, output);
+    }
+}
+
+/// Run one route below `ix local`.
+#[implements("FR-207-AC-1", "FR-207-AC-2")]
+fn local(
+    route: &[&str],
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let mut events = crate::events::AppEvents::default();
+    match route {
+        ["ephemeral", "run"] => crate::ephemeral::run(args, output),
+        ["ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
+        ["init"] => crate::deployment::init_observed(&Process, args, output, &mut events),
+        ["up"] => {
+            let result = crate::deployment::run_observed(&Process, args, output, &mut events);
+            let preview =
+                args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run");
+            if !preview && result.is_ok() && events.deployment_completion().is_none() {
+                return Err(HostError::InvalidInvocation(
+                    "Deployment did not emit a terminal event.",
+                ));
+            }
+            result
+        }
+        ["halt"] => crate::deployment::halt_observed(&Process, args, output, &mut events),
+        ["release", "remove"] => {
+            let result = crate::deployment::remove_observed(&Process, args, output, &mut events);
+            if result.is_ok() && events.deployment_completion().is_none() {
+                return Err(HostError::InvalidInvocation(
+                    "Release removal did not emit a terminal event.",
+                ));
+            }
+            result
+        }
+        ["list"] if args.get_flag("json") => {
+            cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
+        }
+        ["catalog" | "list"] => crate::deployment::list(&Process, args, output),
+        ["refresh"] => crate::deployment::refresh(&Process, args, output),
+        ["admin-reset"] => {
+            let result = crate::identity::run_observed(&["reset-admin"], args, output, &mut events);
+            if events.identity_completion().is_none() {
+                return Err(HostError::InvalidInvocation(
+                    "Identity operation did not emit a terminal event.",
+                ));
+            }
+            result
+        }
+        ["auth", route @ ..] => {
+            let result = crate::identity::run_observed(route, args, output, &mut events);
+            if events.identity_completion().is_none() {
+                return Err(HostError::InvalidInvocation(
+                    "Identity operation did not emit a terminal event.",
+                ));
+            }
+            result
+        }
+        ["status"] | ["cluster", "status"] => {
+            cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
+        }
+        ["cluster", "create"] => {
+            cluster::run_observed(ClusterRoute::Create, args, output, &mut events)
+        }
+        ["cluster", "start"] => {
+            let result = cluster::run_observed(ClusterRoute::Start, args, output, &mut events);
+            if result.is_ok() && events.cluster_completion().is_none() {
+                return Err(HostError::InvalidInvocation(
+                    "Cluster start did not emit a terminal event.",
+                ));
+            }
+            result
+        }
+        ["cluster", "stop"] => {
+            let result = cluster::run_observed(ClusterRoute::Stop, args, output, &mut events);
+            if result.is_ok() && events.cluster_completion().is_none() {
+                return Err(HostError::InvalidInvocation(
+                    "Cluster stop did not emit a terminal event.",
+                ));
+            }
+            result
+        }
+        ["cluster", "down"] => cluster::run_observed(ClusterRoute::Down, args, output, &mut events),
+        ["cluster", "refresh-cert"] => {
+            cluster::run_observed(ClusterRoute::Refresh, args, output, &mut events)
+        }
+        _ => Err(HostError::BuiltinUnavailable(format!(
+            "local {}",
+            route.join(" ")
+        ))),
     }
 }
 

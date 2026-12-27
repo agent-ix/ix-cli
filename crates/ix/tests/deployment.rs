@@ -7,11 +7,6 @@
 #![forbid(unsafe_code)]
 
 #[path = "support/approval.rs"]
-#[allow(
-    clippy::panic,
-    clippy::unwrap_used,
-    reason = "the terminal driver stops the test on a broken terminal"
-)]
 mod approval;
 #[path = "support/package.rs"]
 mod package;

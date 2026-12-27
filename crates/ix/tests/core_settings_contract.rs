@@ -4,6 +4,11 @@
 //! Retained FR-020 behavior at the Rust settings, credential and diagnostic boundaries.
 //! The npm schema had no per-host map. The Rust schema also supplies empty auth.hosts.
 
+#![allow(
+    clippy::indexing_slicing,
+    reason = "a missing member of a JSON report reads as null"
+)]
+
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;

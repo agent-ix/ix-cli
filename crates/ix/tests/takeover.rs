@@ -434,12 +434,19 @@ fn settings_that_npm_may_have_changed_are_named_until_they_are_confirmed() -> Re
 #[trace("FR-204-AC-7", "FR-047-AC-4")]
 #[test]
 fn an_unadmitted_filesystem_is_refused_with_the_choices() -> Result {
-    let _launcher = baseline()?;
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_variables,
+            reason = "the npm launcher reads the store only on Linux"
+        )
+    )]
+    let launcher = baseline()?;
     let filesystem = std::env::var("IX_TEST_AGE_FILESYSTEM")?;
     let home = Home::npm()?;
     let before = store_hashes(&home)?;
     #[cfg(target_os = "linux")]
-    assert!(npm_reads(&home, &_launcher, "core.github-token")?);
+    assert!(npm_reads(&home, &launcher, "core.github-token")?);
     let record = home.refused(
         &["config", "takeover", "--yes"],
         Outcome::Refused,
@@ -479,7 +486,7 @@ fn an_unadmitted_filesystem_is_refused_with_the_choices() -> Result {
         "refused takeover changed store bytes"
     );
     #[cfg(target_os = "linux")]
-    assert!(npm_reads(&home, &_launcher, "core.github-token")?);
+    assert!(npm_reads(&home, &launcher, "core.github-token")?);
     Ok(())
 }
 

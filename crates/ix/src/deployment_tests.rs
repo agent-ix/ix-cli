@@ -325,7 +325,10 @@ pub(super) struct Fixture {
 impl Systems for Fixture {
     fn up_policy(&self) -> Result<Option<super::managed::Policy>, ix_deploy::DeployError> {
         use std::os::unix::fs::MetadataExt as _;
-        let uid = self.root.path().metadata().unwrap().uid();
+        let root = self.root.path().metadata();
+        let uid = root
+            .map_err(|error| super::unavailable(error.to_string()))?
+            .uid();
         super::managed::load(
             self.policy_dir
                 .as_deref()
@@ -491,7 +494,9 @@ impl Fixture {
 
     fn halt(&self, names: &[&str]) -> Ran {
         let args = self.parse(&[&["local", "halt", "--yes"], names].concat())?;
-        Ok(Streams::capture(|output| halt::run(self, &args, output)))
+        Ok(Streams::capture(|output| {
+            halt::run_observed(self, &args, output, &mut |_| {})
+        }))
     }
 
     /// Request one operation as the broker does for a granted module.
@@ -905,10 +910,10 @@ fn mcp_lifecycle_removal_leaves_child_and_neighbor_releases_and_reports_absence(
     ])?;
     for status in ["removed", "absent"] {
         let (exit, stdout, stderr) =
-            Streams::capture(|output| halt::remove(&fixture, &args, output));
+            Streams::capture(|output| halt::remove_observed(&fixture, &args, output, &mut |_| {}));
         assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
         let value: Value = serde_json::from_str(&stdout)?;
-        assert_eq!(value["status"], status);
+        assert_eq!(value.get("status"), Some(&json!(status)));
     }
     let state = fixture.api.state();
     assert!(
@@ -987,7 +992,8 @@ fn an_unconfirmed_or_ambiguous_halt_has_no_effect() -> Test {
     ] {
         for spelling in [&["down"][..], &["local", "halt"]] {
             let args = fixture.parse(&[spelling, route].concat())?;
-            let (result, stdout, _) = Streams::capture(|output| halt::run(&fixture, &args, output));
+            let (result, stdout, _) =
+                Streams::capture(|output| halt::run_observed(&fixture, &args, output, &mut |_| {}));
             assert!(
                 matches!(&result, Err(HostError::Deployment(error)) if error.code() == expected),
                 "{route:?}"
@@ -1161,15 +1167,16 @@ fn json_refresh_counts_all_deployables_and_reports_version_changes() -> Test {
         &mut fixture,
         &["service/alpha@1.0.0#apps", "app/suite@3.0.0#apps"],
     )?;
-    assert_eq!(refresh(&fixture)?["count"], 2);
+    assert_eq!(refresh(&fixture)?.get("count"), Some(&json!(2)));
     cataloged(
         &mut fixture,
         &["service/alpha@1.1.0#apps", "app/suite@3.0.0#apps"],
     )?;
     let changed = refresh(&fixture)?;
-    assert_eq!(changed["count"], 2);
-    let message = changed["message"]
-        .as_str()
+    assert_eq!(changed.get("count"), Some(&json!(2)));
+    let message = changed
+        .get("message")
+        .and_then(Value::as_str)
         .ok_or("refresh report lacks a message")?;
     assert!(!message.contains('\x1b'));
     place(message, "service:alpha  — 1.0.0 -> 1.1.0")?;
@@ -1386,7 +1393,8 @@ fn this_distribution_refuses_an_exposure_before_cluster_access() -> Test {
         (&["up", "first", "--expose", "--src"], false),
     ] {
         let args = fixture.parse(route)?;
-        let (result, stdout, _) = Streams::capture(|output| super::run(&fixture, &args, output));
+        let (result, stdout, _) =
+            Streams::capture(|output| super::run_observed(&fixture, &args, output, &mut |_| {}));
         match result {
             Err(HostError::Tunnel(error)) => {
                 assert!(unadmitted);
@@ -1764,7 +1772,7 @@ fn install_profile_with(
 fn up_profile(fixture: &Fixture) -> Ran {
     let args = fixture.parse(&["local", "up", "--profile", "agent-ix/stack:development"])?;
     Ok(Streams::capture(|output| {
-        super::run(fixture, &args, output)
+        super::run_observed(fixture, &args, output, &mut |_| {})
     }))
 }
 

@@ -365,53 +365,57 @@ fn local() -> Command {
         ])]),
         leaf("status", "Show the status of local services")
             .arg(flag("json").help("Write what runs in the cluster as JSON")),
-        leaf("up", "Deploy selected services")
-            .args([
-                services(),
-                option("profile")
-                    .value_name("PUBLISHER/MODULE:NAME")
-                    .help("Deploy the servers of an installed profile")
-                    .conflicts_with_all([
-                        "bundle",
-                        "server",
-                        "services",
-                        "from-source",
-                        "src",
-                        "latest",
-                    ]),
-                option("bundle")
-                    .value_name("PUBLISHER/MODULE:NAME")
-                    .help("Deploy the servers of an installed bundle")
-                    .conflicts_with_all(["server", "services", "from-source", "src", "latest"]),
-                option("server")
-                    .value_name("PUBLISHER/MODULE:NAME")
-                    .help("Deploy one server of an installed module")
-                    .conflicts_with_all(["services", "from-source", "src", "latest"]),
-                flag("project")
-                    .help("Select the profile, bundle or server from the project scope")
-                    .requires("module"),
-                flag("from-source"),
-                flag("src"),
-                option("tag"),
-                option("namespace").short('n'),
-                option("include-tag").action(ArgAction::Append),
-                option("exclude-tag").action(ArgAction::Append),
-                flag("continue-on-error"),
-                flag("latest"),
-                flag("refresh"),
-                flag("expose"),
-                flag("plan")
-                    .help("Show the ordered deployment plan")
-                    .conflicts_with_all(["diff", "dry-run"]),
-                flag("diff")
-                    .help("Compare the plan with the selected cluster")
-                    .conflicts_with("dry-run"),
-                flag("dry-run").help("Render and validate charts without writes"),
-                flag("offline").help("Use only locally available deployment inputs"),
-                flag("json").help("Write the preview or the deployment result as JSON"),
-            ])
-            .group(ArgGroup::new("module").args(["profile", "bundle", "server"])),
+        up(),
     ])
+}
+
+fn up() -> Command {
+    leaf("up", "Deploy selected services")
+        .args([
+            services(),
+            option("profile")
+                .value_name("PUBLISHER/MODULE:NAME")
+                .help("Deploy the servers of an installed profile")
+                .conflicts_with_all([
+                    "bundle",
+                    "server",
+                    "services",
+                    "from-source",
+                    "src",
+                    "latest",
+                ]),
+            option("bundle")
+                .value_name("PUBLISHER/MODULE:NAME")
+                .help("Deploy the servers of an installed bundle")
+                .conflicts_with_all(["server", "services", "from-source", "src", "latest"]),
+            option("server")
+                .value_name("PUBLISHER/MODULE:NAME")
+                .help("Deploy one server of an installed module")
+                .conflicts_with_all(["services", "from-source", "src", "latest"]),
+            flag("project")
+                .help("Select the profile, bundle or server from the project scope")
+                .requires("module"),
+            flag("from-source"),
+            flag("src"),
+            option("tag"),
+            option("namespace").short('n'),
+            option("include-tag").action(ArgAction::Append),
+            option("exclude-tag").action(ArgAction::Append),
+            flag("continue-on-error"),
+            flag("latest"),
+            flag("refresh"),
+            flag("expose"),
+            flag("plan")
+                .help("Show the ordered deployment plan")
+                .conflicts_with_all(["diff", "dry-run"]),
+            flag("diff")
+                .help("Compare the plan with the selected cluster")
+                .conflicts_with("dry-run"),
+            flag("dry-run").help("Render and validate charts without writes"),
+            flag("offline").help("Use only locally available deployment inputs"),
+            flag("json").help("Write the preview or the deployment result as JSON"),
+        ])
+        .group(ArgGroup::new("module").args(["profile", "bundle", "server"]))
 }
 
 fn catalog_options() -> [Arg; 4] {

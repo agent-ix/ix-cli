@@ -32,7 +32,7 @@ fn linked() -> Site {
     site.approve(&["link", directory.to_str().unwrap()]);
     assert_eq!(site.run(LAUNCH).status.code(), Some(7));
     site.unapproved(GRANT, "module_grant_plan");
-    assert!(site.authority()["grants"].as_array().unwrap().is_empty());
+    assert_eq!(site.authority().get("grants"), Some(&json!([])));
     assert!(!answer(site.command(GRANT), "n").status.success());
     site.approve(GRANT);
     site

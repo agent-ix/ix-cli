@@ -13,11 +13,6 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-#[allow(
-    clippy::panic,
-    clippy::unwrap_used,
-    reason = "the shared PTY harness fails on terminal setup errors"
-)]
 #[path = "support/approval.rs"]
 mod approval;
 #[path = "support/package.rs"]

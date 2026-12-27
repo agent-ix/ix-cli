@@ -214,12 +214,8 @@ fn the_auth_release_installs_and_halts_the_whole_operator_profile() -> Test {
 #[trace("FR-215-AC-1")]
 fn the_cluster_scoped_name_is_derived_from_the_release() {
     let digest = digest(&SHA256, b"auth/auth");
-    let suffix = digest
-        .as_ref()
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let digest = hex::encode(digest);
+    let (suffix, _) = digest.split_at(12);
     assert_eq!(REVIEWER, format!("auth-service-operator-{suffix}"));
 }
 
