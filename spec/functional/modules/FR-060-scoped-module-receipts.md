@@ -172,6 +172,36 @@ Any future writer of additional authority shall use an explicit new format
 under a separately approved window and recovery plan. This contract permits
 no automatic migration or change of rollback target.
 
+### Draft registered catalog writer
+
+The private `catalog-writer-draft` build is for qualification in a
+disposable root. The default build retains the supported window above.
+Neither the draft capability nor a successful test authorizes distribution,
+conversion of a live root, or any change to the supported rollback reader.
+
+The draft creates a generation v2 when publishing a registered catalog
+receipt. Its envelope remains scoped and its receipt records the exact
+registration, provenance classification, review and approved root assignments.
+It preserves typed receipt IDs, closure edges and active bindings. The scope
+continues to write v2 after removal of the last registered receipt. Publication
+pointers, intents, allocator serials and scope enrollment retain their v1
+wire forms. Standalone local links continue to use v1 when the scope has never
+published v2. Original and enriched v1 inputs remain readable without a
+rewrite, and the draft does not automatically rewrite historic enriched v1
+generations to v2.
+
+Approving a catalog plan persists a v2 authority record. Its
+`registrations` map keys exact trust IDs to registration, party, review and
+assignments. A later receipt can use an ID only for the matching scope,
+artifact and recorded approvals. A different registration or assigned
+environment requires a new decision. Revocation removes the grant and its
+binding and keeps the authority record at v2. Ordinary isolated v1 roots
+continue to accept explicit link, operation-grant and revocation writes.
+No root-version-only preapproval may authorize a catalog plan. Approval must
+cover the exact scoped selection, lock, digests and provenance presented.
+Publication of new withdrawal decisions remains refused pending a compatible
+decision-ledger and recovery design.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |

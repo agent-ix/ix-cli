@@ -413,6 +413,21 @@ pub trait AuthorityRead {
     /// Denies untrusted or unavailable authority.
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId>;
 
+    /// Selects current catalog authority for the exact approved registration.
+    ///
+    /// # Errors
+    /// Refuses if the provider cannot prove that registration binding.
+    fn registered_authorization(
+        &self,
+        _request: ArtifactRequest<'_>,
+        _approval: &super::authority::RegisteredApproval,
+    ) -> Result<TrustId> {
+        Err(LifecycleError::new(
+            LifecycleCode::TrustDenied,
+            "The catalog registration has no matching authority.",
+        ))
+    }
+
     /// Finds the current grant for one operation on the exact command path.
     ///
     /// # Errors
@@ -605,18 +620,13 @@ pub struct Uninterrupted;
 
 impl LifecycleControl for Uninterrupted {}
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "super::receipt::StoredReceipt")]
 pub(super) struct Receipt {
-    #[serde(skip_serializing)]
     pub(super) enriched: bool,
-    #[serde(skip_serializing)]
     pub(super) party: crate::ModuleOrigin,
-    #[serde(skip_serializing)]
     pub(super) review: Option<crate::ReviewRecord>,
-    #[serde(skip_serializing)]
     pub(super) assignments: Vec<crate::RootAssignment>,
-    #[serde(skip_serializing)]
     pub(super) registration: Option<[u8; 32]>,
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,

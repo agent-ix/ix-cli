@@ -13,18 +13,21 @@ use std::process::Command;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, CommitPhase,
     ContributionBinding, FailurePoint, GenerationId, Installer, LifecycleCode, LifecycleControl,
-    LifecycleError, LinkCandidate, LocalArtifacts, Publication, ReceiptAction, TrustId,
-    Uninterrupted,
+    LifecycleError, LinkCandidate, LocalArtifacts, Publication, ReceiptAction, Uninterrupted,
 };
 use ix_marketplace::{
-    CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogSource, Marketplace,
-    MetadataOrigin, ResolutionLock, SearchMode, SearchReport, SearchRequest,
+    CatalogCache, CatalogError, CatalogFetcher, CatalogSource, Marketplace, MetadataOrigin,
+    ResolutionLock, SearchMode, SearchReport, SearchRequest,
 };
+#[cfg(feature = "catalog-writer-draft")]
+use ix_marketplace::{CatalogErrorCode, lifecycle::TrustId};
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
+#[cfg(feature = "catalog-writer-draft")]
+use super::fixture::add;
 use super::fixture::{
-    Catalog, ENTRYPOINT, Fault, Fixture, FixtureAdmission, Manifest, Package, STARTED, add, files,
+    Catalog, ENTRYPOINT, Fault, Fixture, FixtureAdmission, Manifest, Package, STARTED, files,
     receipt_action,
 };
 
@@ -503,6 +506,7 @@ fn lifecycle_operations_start_nothing_and_preserve_unrelated_state() {
     assert_eq!(outside_lifecycle(&fixture).len(), before.len() + 1);
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-117-AC-1")]
 fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
@@ -578,6 +582,7 @@ fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
     );
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-118-AC-3")]
 fn linked_external_members_need_an_exact_selection_and_local_trust() {

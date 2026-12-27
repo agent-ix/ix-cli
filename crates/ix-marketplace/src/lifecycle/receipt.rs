@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Strict generation-one receipt shapes. Deserialization records evidence; it cannot grant trust.
+//! Strict receipt shapes for retained generations. Reading evidence cannot grant trust.
 
 use ix_trace_rs::implements;
-use serde::{Deserialize, Deserializer};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    ser::{Error as _, SerializeStruct},
+};
 
 use super::model::{ArtifactOrigin, Receipt, ReceiptId, TrustId, invalid};
 use crate::{
@@ -73,18 +76,7 @@ impl TryFrom<StoredReceipt> for Receipt {
                 }
                 _ => return Err("incomplete receipt evidence"),
             };
-        if review
-            .as_ref()
-            .is_some_and(|entry| entry.validate().is_err())
-            || local != (party == ModuleOrigin::Linked)
-            || (local && (review.is_some() || registration.is_some() || !assignments.is_empty()))
-            || (!local && enriched && registration.is_none())
-            || (party == ModuleOrigin::FirstParty
-                && wire.artifact.module.publisher() != crate::OFFICIAL_PUBLISHER)
-        {
-            return Err("contradictory receipt evidence");
-        }
-        Ok(Self {
+        let receipt = Self {
             party,
             review,
             registration,
@@ -98,11 +90,56 @@ impl TryFrom<StoredReceipt> for Receipt {
             manifest: wire.manifest,
             lock: wire.lock,
             dependencies: wire.dependencies,
-        })
+        };
+        receipt.validate_encoding()?;
+        Ok(receipt)
+    }
+}
+
+impl Serialize for Receipt {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_encoding().map_err(S::Error::custom)?;
+        let mut receipt =
+            serializer.serialize_struct("Receipt", if self.enriched { 12 } else { 8 })?;
+        receipt.serialize_field("id", &self.id)?;
+        receipt.serialize_field("artifact", &self.artifact)?;
+        receipt.serialize_field("origin", &self.origin)?;
+        receipt.serialize_field("verification", &self.verification)?;
+        receipt.serialize_field("seal", &self.seal)?;
+        receipt.serialize_field("manifest", &self.manifest)?;
+        receipt.serialize_field("lock", &self.lock)?;
+        receipt.serialize_field("dependencies", &self.dependencies)?;
+        if self.enriched {
+            receipt.serialize_field("party", &self.party)?;
+            receipt.serialize_field("review", &self.review)?;
+            receipt.serialize_field("registration", &self.registration)?;
+            receipt.serialize_field("assignments", &self.assignments)?;
+        }
+        receipt.end()
     }
 }
 
 impl Receipt {
+    fn validate_encoding(&self) -> Result<(), &'static str> {
+        let local = matches!(self.origin, ArtifactOrigin::Link { .. });
+        let carries_evidence =
+            self.review.is_some() || self.registration.is_some() || !self.assignments.is_empty();
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|entry| entry.validate().is_err())
+            || local != (self.party == ModuleOrigin::Linked)
+            || ((local || !self.enriched) && carries_evidence)
+            || (!local && self.enriched && self.registration.is_none())
+            || (self.party == ModuleOrigin::FirstParty
+                && (!self.enriched
+                    || self.artifact.module.publisher() != crate::OFFICIAL_PUBLISHER))
+        {
+            return Err("contradictory receipt evidence");
+        }
+        Ok(())
+    }
+
     /// Rollback targets consume only the host's concrete manifest contract.
     #[implements("FR-060-AC-4", "FR-060-AC-8")]
     pub(super) fn native_manifest(

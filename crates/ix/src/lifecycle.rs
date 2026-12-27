@@ -390,7 +390,8 @@ pub(crate) fn confirm_install(
 ) -> Result<InstallApproval, HostError> {
     plan.check_rollback()?;
     store.check_approval()?;
-    let mut untrusted = Vec::new();
+    let mut needs_trust = false;
+    let mut uses_catalog = false;
     let mut report = format!(
         "{heading}Install in {} at generation {}{}.",
         scope_directory(plan.scope()).display(),
@@ -404,10 +405,11 @@ pub(crate) fn confirm_install(
     {
         let current = store.read()?;
         for request in plan.requests() {
-            let trust = match current.authorization(request) {
+            uses_catalog |= matches!(request.origin, ArtifactOrigin::Catalog);
+            let trust = match plan.authorization(current.as_ref(), request) {
                 Ok(_) => "already trusted",
                 Err(error) if error.code() == LifecycleCode::TrustDenied => {
-                    untrusted.push(request);
+                    needs_trust = true;
                     "newly trusted by this approval"
                 }
                 Err(error) => return Err(error.into()),
@@ -446,7 +448,8 @@ pub(crate) fn confirm_install(
             found.display()
         );
     }
-    let approved = if plan.assignments().is_empty()
+    let approved = if !uses_catalog
+        && plan.assignments().is_empty()
         && preapproved.is_some_and(|release| release.covers(plan.lock()))
     {
         output
@@ -463,8 +466,8 @@ pub(crate) fn confirm_install(
         )?
     };
     let approval = plan.authorize(|_| approved)?;
-    if !untrusted.is_empty() {
-        store.trust(&untrusted)?;
+    if needs_trust {
+        store.trust_install(plan, &approval)?;
     }
     Ok(approval)
 }

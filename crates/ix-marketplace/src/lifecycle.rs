@@ -30,8 +30,8 @@ pub(crate) use store::FORMAT as GENERATION_FORMAT;
 pub use admission::CanonicalAdmission;
 pub use artifact::{ArtifactLimits, LocalArtifacts};
 pub use authority::{
-    AuthorityListing, AuthorityStore, GrantBinding, GrantDecision, GrantId, Revocation,
-    TrustDecision,
+    AuthorityListing, AuthorityStore, GrantBinding, GrantDecision, GrantId, RegisteredApproval,
+    Revocation, TrustDecision,
 };
 pub use candidate::{ModuleCandidate, ModulePackage};
 pub use catalog::CatalogArtifacts;

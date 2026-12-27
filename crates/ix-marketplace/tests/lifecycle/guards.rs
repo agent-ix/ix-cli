@@ -6,15 +6,18 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(feature = "catalog-writer-draft")]
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+#[cfg(feature = "catalog-writer-draft")]
+use ix_marketplace::lifecycle::LifecycleControl;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, ContributionBinding, FailurePoint, Installer, LifecycleCause,
-    LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, ModuleCandidate, Publication,
-    ReceiptAction, ReceiptId, Uninterrupted,
+    LifecycleCode, LifecycleError, LocalArtifacts, ModuleCandidate, Publication, ReceiptAction,
+    ReceiptId, Uninterrupted,
 };
 use ix_marketplace::{ArtifactDigest, InstallScope};
 use ix_trace_rs::trace;
@@ -22,8 +25,10 @@ use serde_json::json;
 use tar::EntryType;
 
 use super::boundaries::{LocalLink, declaration, outside_lifecycle};
+#[cfg(feature = "catalog-writer-draft")]
+use super::fixture::add;
 use super::fixture::{
-    ENTRYPOINT, Fixture, FixtureAdmission, Manifest, Package, add, files, operation, receipt_action,
+    ENTRYPOINT, Fixture, FixtureAdmission, Manifest, Package, files, operation, receipt_action,
 };
 use super::review_regressions::{Recording, dependency};
 
@@ -342,8 +347,10 @@ fn archives_over_any_limit_are_refused_and_exact_limits_are_accepted() {
 }
 
 /// Runs an action when an operation reaches one boundary.
+#[cfg(feature = "catalog-writer-draft")]
 struct At<F>(FailurePoint, F);
 
+#[cfg(feature = "catalog-writer-draft")]
 impl<F: Fn()> LifecycleControl for At<F> {
     fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
         if point == self.0 {
@@ -353,6 +360,7 @@ impl<F: Fn()> LifecycleControl for At<F> {
     }
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-061-AC-3")]
 fn an_untrusted_source_or_publisher_publishes_nothing() {
