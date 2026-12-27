@@ -199,9 +199,9 @@ pub(super) fn admit_switch(previous: Option<&Path>, target: &Path) -> Result<Swi
     let guard = rollback_guard(&root).map_err(incompatible)?;
     let target_record = installed(target)?;
     let Some(current) = previous else {
+        supported(&target_record)?;
         // The first installation at this location can still adopt a prior operator root.
         if !guard.is_empty() {
-            supported(&target_record)?;
             probe(target)?;
         }
         return Ok(Switch {
