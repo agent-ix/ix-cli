@@ -554,8 +554,8 @@ mod unix {
         use crate::{Executor as _, SystemExecutor};
 
         use super::{
-            Cancellation, Command, CommandRequest, Duration, ErrorCode, Program, Stdio, command,
-            supervise_and_reap,
+            Cancellation, Command, CommandRequest, Duration, ErrorCode, OsStr, Program, Stdio,
+            command, supervise_and_reap,
         };
 
         #[test]
