@@ -273,7 +273,7 @@ impl Providers for BaseDistribution<'_> {
             ["tunnel", route] => {
                 let mut events = crate::events::AppEvents::default();
                 let result = crate::tunnel::run_observed(route, args, output, &mut events);
-                if matches!(route, "status" | "expose" | "unexpose")
+                if matches!(*route, "status" | "expose" | "unexpose")
                     && result.is_ok()
                     && events.tunnel_report().is_none()
                 {

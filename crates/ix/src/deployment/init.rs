@@ -523,14 +523,6 @@ where
     "FR-055-AC-6",
     "FR-066-AC-7"
 )]
-pub(crate) fn run(
-    systems: &impl Systems,
-    args: &ArgMatches,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
-    run_observed(systems, args, output, &mut |_| {})
-}
-
 pub(crate) fn run_observed(
     systems: &impl Systems,
     args: &ArgMatches,

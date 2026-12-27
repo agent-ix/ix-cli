@@ -44,7 +44,7 @@ use ix_trace_rs::implements;
 
 pub(crate) use catalog::{chart_packages, list, refresh};
 pub(crate) use halt::{remove_observed, run_observed as halt_observed};
-pub(crate) use init::{run as init, run_observed as init_observed};
+pub(crate) use init::run_observed as init_observed;
 pub(crate) use operations::{LocalOperation, local_operations};
 
 use crate::cluster::Ambient;
