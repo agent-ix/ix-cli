@@ -705,6 +705,7 @@ pub(crate) mod tests {
                 "marketplace search",
                 "marketplace refresh",
                 "marketplace index",
+                "local auth kubeconfig rotate",
                 "local catalog",
                 "local cluster create",
                 "local ephemeral cleanup",
