@@ -37,12 +37,22 @@ pub enum Background {
     Dark,
 }
 
+/// What one destination can present.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Surface {
+    /// A pipe, a file or a dumb terminal.
+    Static,
+    /// A terminal next to a machine result, which gets plain text only.
+    Plain,
+    /// A terminal with redraws and styles.
+    Interactive,
+}
+
 /// Facts for a single destination, such as stdout or stderr.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
     columns: usize,
-    terminal: bool,
-    interactive: bool,
+    surface: Surface,
     colored: bool,
     pub(crate) cursor_visible: bool,
 }
@@ -56,11 +66,15 @@ impl Capabilities {
     #[implements("FR-048-AC-2")]
     #[implements("FR-048-AC-7")]
     pub fn new(columns: usize, terminal: bool, no_color: bool, machine: bool) -> Self {
-        let interactive = terminal && !machine;
+        let surface = match (terminal, machine) {
+            (true, false) => Surface::Interactive,
+            (true, true) => Surface::Plain,
+            (false, _) => Surface::Static,
+        };
+        let interactive = matches!(surface, Surface::Interactive);
         Self {
             columns: columns.max(2),
-            terminal,
-            interactive,
+            surface,
             colored: ColorChoice::Auto.decide(interactive, no_color),
             cursor_visible: true,
         }
@@ -103,7 +117,7 @@ impl Capabilities {
     /// Whether this surface supports interactive presentation.
     #[must_use]
     pub const fn interactive(self) -> bool {
-        self.interactive
+        matches!(self.surface, Surface::Interactive)
     }
 
     /// Whether this surface can ask the question of a prompt.
@@ -111,7 +125,11 @@ impl Capabilities {
     /// Next to a machine result, a terminal still takes a confirmation in plain text.
     #[implements("FR-048-AC-13")]
     pub(crate) const fn asks(self, kind: PromptKind<'_>) -> bool {
-        self.interactive || (self.terminal && matches!(kind, PromptKind::Confirm(_)))
+        match self.surface {
+            Surface::Static => false,
+            Surface::Plain => matches!(kind, PromptKind::Confirm(_)),
+            Surface::Interactive => true,
+        }
     }
 
     /// Available columns, in display cells.
