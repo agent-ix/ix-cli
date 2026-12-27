@@ -7,7 +7,7 @@
 //! touched. The operator's kubeconfig and configuration are never read.
 
 #![forbid(unsafe_code)]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "support/approval.rs"]
 #[allow(
@@ -37,7 +37,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ix_cluster::{LocalReport, Observed};
 use ix_discovery::{
-    Chart, ChartCache, ChartPackages, ChartSource, DiscoveryError, DiscoveryMode, GhcrOrganization,
+    Chart, ChartCache, ChartPackages, ChartSource, DeployableRole, DiscoveryError, DiscoveryMode,
+    GhcrOrganization,
 };
 use ix_marketplace::CatalogSources;
 use ix_trace_rs::trace;
@@ -956,6 +957,161 @@ fn an_init_with_identity_seeds_the_administrator_once() -> Test {
         text(&again)
     );
     assert_eq!(published()?, first);
+    Ok(())
+}
+
+/// The PostgreSQL server and the administrator Secret that the identity chart expects.
+const DATABASE: &str = r#"apiVersion: v1
+kind: Secret
+metadata: {name: postgres-secret, namespace: auth}
+stringData: {POSTGRES_PASSWORD: synthetic}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: postgres, namespace: platform, labels: {app: postgres}}
+spec:
+  containers:
+    - name: postgres
+      image: postgres:16-alpine
+      env: [{name: POSTGRES_PASSWORD, value: synthetic}]
+      readinessProbe:
+        exec: {command: [pg_isready, -h, 127.0.0.1, -U, postgres]}
+        periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres, namespace: platform}
+spec:
+  selector: {app: postgres}
+  ports: [{port: 5432}]
+"#;
+
+/// `IX_IDENTITY_INPUTS` is a directory with `auth.tgz`, the packaged umbrella chart of version
+/// `IX_IDENTITY_CHART_VERSION`, and `images.tar`, a Docker archive with the identity image under
+/// the name that the chart renders.
+#[test]
+#[ignore = "needs IX_IDENTITY_INPUTS, IX_IDENTITY_CHART_VERSION, Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
+#[trace("FR-055-AC-6", "FR-096-AC-1", "FR-096-AC-4", "FR-184-AC-6")]
+fn an_init_installs_the_real_identity_chart() -> Test {
+    let inputs = PathBuf::from(std::env::var("IX_IDENTITY_INPUTS")?).canonicalize()?;
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    let kubectl = |args: &[&str]| {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(pair.kubeconfig())
+            .args(["--context", &format!("kind-{name}")])
+            .args(args))
+    };
+    // The database and the image must be there before the identity release.
+    let port = https_port(&pair.ix(name, &["local", "init", "--skip-auth"])?)?;
+    run(Command::new("kind")
+        .args(["load", "image-archive", "--name", name])
+        .arg(inputs.join("images.tar")))?;
+    let database = pair.operator.path("work/database.yaml");
+    fs::write(&database, DATABASE)?;
+    kubectl(&[
+        "apply",
+        "-f",
+        database.to_str().ok_or("a path is not text")?,
+    ])?;
+    kubectl(&[
+        "-n",
+        "platform",
+        "wait",
+        "--for=condition=Ready",
+        "pod/postgres",
+        "--timeout=300s",
+    ])?;
+
+    pair.operator.publish(&Published::packaged(
+        "auth",
+        &std::env::var("IX_IDENTITY_CHART_VERSION")?,
+        DeployableRole::App,
+        "auth",
+        fs::read(inputs.join("auth.tgz"))?,
+    )?)?;
+    pair.operator.settings(
+        "local.yaml",
+        "domain:\n  publicBaseUrl: https://identity.pair.test\n",
+    )?;
+    // Only identity takes part in init. The other two services have no image here.
+    let values = pair
+        .operator
+        .path(&format!("state/clusters/{name}/values.d"));
+    fs::create_dir_all(&values)?;
+    fs::write(
+        values.join("auth.yaml"),
+        "auth-service: {ix-service: {replicaCount: 0}}\npermission-service: {ix-service: {replicaCount: 0}}\n",
+    )?;
+    let init = pair.ix(name, &["local", "init"])?;
+    let address = format!("https://identity.pair.test:{port}");
+    assert!(init.contains(&format!("{address}/login")), "{init}");
+    let origin = kubectl(&[
+        "-n",
+        "auth",
+        "get",
+        "configmap",
+        "identity-config",
+        "-o",
+        "jsonpath={.data.IDENTITY_PUBLIC_BASE_URL}",
+    ])?;
+    assert_eq!(origin, address);
+    let host = format!("identity.{DOMAIN}");
+    run(Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--insecure",
+            "--max-time",
+            "30",
+        ])
+        .args(["--retry", "10", "--retry-all-errors", "--resolve"])
+        .arg(format!("{host}:{port}:127.0.0.1"))
+        .arg(format!("{address}/health")))?;
+
+    let administrators = || {
+        kubectl(&[
+            "-n",
+            "platform",
+            "exec",
+            "postgres",
+            "--",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "identity",
+            "-At",
+            "-c",
+            r#"SELECT username, email, temp_credential_origin FROM "user""#,
+        ])
+    };
+    let seeded = administrators()?;
+    assert_eq!(seeded.trim(), "admin|admin@pair.test|admin_bootstrap");
+    let secret = || {
+        kubectl(&[
+            "-n",
+            "system",
+            "get",
+            "secret",
+            "admin-bootstrap",
+            "-o",
+            "jsonpath={.metadata.uid}/{.metadata.resourceVersion}",
+        ])
+    };
+    let published = secret()?;
+
+    let again = pair.route(name, &["local", "init"]).output()?;
+    assert!(!again.status.success(), "{}", text(&again));
+    assert!(
+        text(&again).contains("An administrator already exists."),
+        "{}",
+        text(&again)
+    );
+    assert_eq!((administrators()?, secret()?), (seeded, published));
     Ok(())
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! One published service chart, for seeding the host cache through its own store.
+//! One published chart, for seeding the host cache through its own store.
 
 use std::error::Error;
 use std::fmt::Write as _;
@@ -21,7 +21,7 @@ fn sha256(bytes: &[u8]) -> Result<ArtifactDigest, Box<dyn Error>> {
     Ok(ArtifactDigest::try_new(&value)?)
 }
 
-/// A service in the repository `charts/<name>`.
+/// A chart in the repository `charts/<name>`.
 pub(crate) struct Published {
     pub(crate) chart: Chart,
     manifest: Vec<u8>,
@@ -29,7 +29,7 @@ pub(crate) struct Published {
 }
 
 impl Published {
-    /// Package the files below the directory of the chart.
+    /// Package a service of version 1.0.0 from the files below the directory of the chart.
     pub(crate) fn new(
         name: &str,
         namespace: &str,
@@ -45,6 +45,21 @@ impl Published {
             archive.append_data(&mut header, format!("{name}/{file}"), text.as_bytes())?;
         }
         let package = archive.into_inner()?.finish()?;
+        Self::packaged(name, "1.0.0", DeployableRole::Service, namespace, package)
+    }
+
+    /// Publish a finished package.
+    pub(crate) fn packaged(
+        name: &str,
+        version: &str,
+        role: DeployableRole,
+        namespace: &str,
+        package: Vec<u8>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let deployable = match role {
+            DeployableRole::App => "app",
+            DeployableRole::Service => "service",
+        };
         let manifest = json!({
             "schemaVersion": 2,
             "config": {"mediaType": "application/vnd.cncf.helm.config.v1+json"},
@@ -54,7 +69,7 @@ impl Published {
                 "size": package.len(),
             }],
             "annotations": {
-                "org.agent-ix.deployable": "service",
+                "org.agent-ix.deployable": deployable,
                 "org.agent-ix.namespace": namespace,
             },
         })
@@ -65,11 +80,11 @@ impl Published {
                 pin: ChartPin {
                     organization: GhcrOrganization::try_new("agent-ix")?,
                     repository: ChartRepository::try_new(&format!("charts/{name}"))?,
-                    version: ChartTag::try_new("1.0.0")?,
+                    version: ChartTag::try_new(version)?,
                     digest: sha256(&manifest)?,
                 },
                 metadata: DeploymentMetadata {
-                    role: DeployableRole::Service,
+                    role,
                     namespace: Namespace::try_new(namespace)?,
                     title: None,
                     category: None,
