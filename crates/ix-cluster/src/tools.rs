@@ -4,7 +4,7 @@
 //! Pinned copies of the cluster programs for a machine that lacks them (FR-216).
 
 use std::env::{self, consts};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -331,6 +331,7 @@ fn download(cancelled: &Cancellation, url: &str, sink: Sink<'_>) -> Result<(), E
 }
 
 /// The executable that a request starts: a path for a supplied program, a name for another.
+#[cfg(unix)]
 pub(crate) fn executable(
     program: Program,
     offline: bool,

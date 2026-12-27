@@ -570,7 +570,7 @@ mod unix {
                 timeout: Duration::from_secs(1),
             };
             let removed = |program| {
-                command(&request(program), false)
+                command(OsStr::new(program.name()), &request(program), false)
                     .get_envs()
                     .filter(|(_, value)| value.is_none())
                     .filter_map(|(name, _)| name.to_str().map(str::to_owned))
