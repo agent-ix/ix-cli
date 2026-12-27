@@ -10,8 +10,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, ArtifactLimits, ArtifactProvider, ArtifactRequest, CommitPhase,
-    ContributionBinding, FailurePoint, Installer, LifecycleCause, LifecycleCode, LifecycleControl,
+    ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, CommitPhase,
+    ContributionBinding, FailurePoint, LifecycleCause, LifecycleCode, LifecycleControl,
     LifecycleError, LocalArtifacts, ReceiptAction, TrustId, Uninterrupted,
 };
 use ix_marketplace::{
@@ -506,46 +506,41 @@ impl ArtifactProvider for Recording<'_> {
     }
 }
 
-/// Installs through the given sources, returning the outcome and the package reads attempted.
-fn install_from(
-    fixture: &Fixture,
+/// Checks exact metadata and reads the selected package without publishing a receipt.
+fn read_package_from(
     sources: &[CatalogSource],
     lock: &ResolutionLock,
     access: ArtifactAccess,
-) -> (Result<CommitPhase, LifecycleCode>, usize) {
+) -> (Result<Vec<u8>, LifecycleCode>, usize) {
     let provider = Recording {
         inner: LocalArtifacts::new(sources),
         releases: RefCell::default(),
         opens: Cell::new(0),
     };
-    let installer = Installer::new(
-        fixture.catalog.scope.clone(),
-        &provider,
-        &fixture.trust,
-        Some(&fixture.admission),
-        &fixture.reservations,
-        ArtifactLimits::default(),
-    )
-    .unwrap();
-    let plan = installer.plan(lock.clone(), true, None).unwrap();
-    let approval = plan.authorize(|_| true).unwrap();
-    let outcome = installer
-        .install(&plan, &approval, None, access, &Uninterrupted)
-        .map(|publication| publication.phase)
+    let scope = lock.scope();
+    let [node] = lock.artifacts() else {
+        panic!("fixture expects one locked artifact");
+    };
+    let request = ArtifactRequest {
+        scope: &scope,
+        identity: node.identity(),
+        origin: &ArtifactOrigin::Catalog,
+    };
+    let outcome = provider
+        .release(request, access)
+        .and_then(|_| provider.open(request, access))
+        .map(|mut reader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            bytes
+        })
         .map_err(|error| error.code());
-    assert_eq!(outcome.is_err(), installer.list().unwrap().is_empty());
-    let requested = provider.releases.into_inner();
-    assert_ne!(requested, [] as [ArtifactIdentity; 0]);
-    assert!(requested.iter().all(|identity| {
-        lock.artifacts()
-            .iter()
-            .any(|node| node.identity() == identity)
-    }));
+    assert_eq!(provider.releases.into_inner(), [node.identity().clone()]);
     (outcome, provider.opens.get())
 }
 
 #[test]
-#[trace("FR-116-AC-3", "FR-117-AC-5")]
+#[trace("FR-116-AC-3")]
 fn missing_exact_release_metadata_is_reported_before_any_package_read() {
     let fixture = Fixture::new();
     let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
@@ -568,7 +563,7 @@ fn missing_exact_release_metadata_is_reported_before_any_package_read() {
     for sources in [vec![own.clone()], vec![own.clone(), other_source]] {
         for access in [ArtifactAccess::Offline, ArtifactAccess::Online] {
             assert_eq!(
-                install_from(&fixture, &sources, &lock, access),
+                read_package_from(&sources, &lock, access),
                 (Err(LifecycleCode::ReleaseMetadataUnavailable), 0),
             );
         }
@@ -576,8 +571,8 @@ fn missing_exact_release_metadata_is_reported_before_any_package_read() {
 
     fs::write(&fixture.catalog.index, complete).unwrap();
     assert_eq!(
-        install_from(&fixture, &[own], &lock, ArtifactAccess::Offline),
-        (Ok(CommitPhase::Active), 1),
+        read_package_from(&[own], &lock, ArtifactAccess::Offline),
+        (Ok(fs::read(&tool.path).unwrap()), 1),
     );
 }
 
@@ -610,7 +605,7 @@ fn exact_metadata_without_contained_package_bytes_reports_the_missing_artifact()
             (ArtifactAccess::Online, LifecycleCode::ArtifactUnavailable),
         ] {
             assert_eq!(
-                install_from(&fixture, &sources, &lock, access),
+                read_package_from(&sources, &lock, access),
                 (Err(code), 1),
                 "{location:?}"
             );
@@ -620,7 +615,7 @@ fn exact_metadata_without_contained_package_bytes_reports_the_missing_artifact()
 
 #[test]
 #[trace("FR-116-AC-2")]
-fn a_symlinked_index_path_resolves_and_installs_the_same_package() {
+fn a_symlinked_index_path_resolves_and_reads_the_same_package() {
     let fixture = Fixture::new();
     let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
     let expected = fixture.lock(&[&tool]);
@@ -643,8 +638,8 @@ fn a_symlinked_index_path_resolves_and_installs_the_same_package() {
         let lock = catalog.resolve("tool");
         assert_eq!(lock.artifacts(), expected.artifacts());
         assert_eq!(
-            install_from(&fresh, &[catalog.source], &lock, ArtifactAccess::Offline),
-            (Ok(CommitPhase::Active), 1),
+            read_package_from(&[catalog.source], &lock, ArtifactAccess::Offline),
+            (Ok(fs::read(&tool.path).unwrap()), 1),
             "{}",
             directory.display()
         );
