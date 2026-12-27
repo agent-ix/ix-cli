@@ -946,7 +946,7 @@ impl<E: Executor> Cluster<'_, E> {
         desired: Power,
         optional_hook: Option<&mut dyn TunnelHook>,
     ) -> Result<PowerReport, PowerFailure> {
-        self.power_with_events(desired, optional_hook, &mut |_| {})
+        self.power_observed(desired, optional_hook, false, &mut |_| {})
     }
 
     /// Start or stop the cluster and deliver typed evidence to the caller's sink.
@@ -957,6 +957,16 @@ impl<E: Executor> Cluster<'_, E> {
         &self,
         desired: Power,
         optional_hook: Option<&mut dyn TunnelHook>,
+        events: &mut impl EventSink<ClusterEvent>,
+    ) -> Result<PowerReport, PowerFailure> {
+        self.power_observed(desired, optional_hook, true, events)
+    }
+
+    fn power_observed(
+        &self,
+        desired: Power,
+        optional_hook: Option<&mut dyn TunnelHook>,
+        observe_health: bool,
         events: &mut impl EventSink<ClusterEvent>,
     ) -> Result<PowerReport, PowerFailure> {
         let mut report = PowerReport::default();
@@ -993,7 +1003,7 @@ impl<E: Executor> Cluster<'_, E> {
                     optional_hook,
                     &mut tunnel_warning_code,
                 )?;
-                if api_ready {
+                if api_ready && observe_health {
                     start_state = self.verified_start_state(&instance)?;
                 }
             }
