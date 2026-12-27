@@ -18,6 +18,8 @@ Use the same overlay planner, state boundaries and per-release guard as explicit
 
 Require the current `RoutingAdmission` for concrete derived and explicit hosts in `tunnel up`, the cluster-start hook and every local deployment projection. Missing, revoked, changed or out-of-scope admission preserves existing active intent and recorded projection and reports the independently observed route outcome. Refuse a deployment that would make an unadmitted route mutation before calling Helm for that release. Before Helm, a deployment asks the tunnel controller for the release's exposure values. A removal marker yields none, a pending application refuses, and a changed projection is recorded as pending. After Helm, the deployment asks the controller to confirm the observed projection.
 
+Plan, diff and dry-run ask the controller for the same values and compare with them, so that an exposed release is not reported as changed only because its route is recorded outside the chart values. They mark each release that carries such values, record nothing and refuse what the deployment would refuse.
+
 Invoke the `TunnelHook` only after verified API readiness and only when `tunnel.autoStart` is enabled. The hook resolves credentials silently and turns tunnel failures into a warning without changing successful cluster-start status. Standalone up returns nonzero for actual failed reconciliation, for a refused admission and for an unresolved pending application or removal. An unresolved legacy entry and an absent release are skipped. Use the host's terminal renderer and safe error codes. Cloudflare and registry credentials are confined to declared secret custody and protected transport. Keep their values out of local provider argv and environment additions, Helm release data, state records, traces and diagnostics.
 
 ## Acceptance Criteria
@@ -28,6 +30,7 @@ Invoke the `TunnelHook` only after verified API readiness and only when `tunnel.
 | FR-129-AC-2 | Explicit up reports missing release as skipped and actual failed release reconciliation as nonzero. A healthy matching release causes zero repeated Helm writes. | Test |
 | FR-129-AC-3 | A restart or deployment honors a prior removal marker, preserves other releases and checks the actual applied projection. Fixture sentinels are absent from argv, logs, state records and all UI sinks. | Test |
 | FR-129-AC-4 | A syntactically valid out-of-profile derived hostname after a domain change causes zero route writes through standalone up, cluster-start and deployment. A changed or unavailable profile produces the same result. Each path preserves active intent and the applied projection. | Test |
+| FR-129-AC-5 | Plan, diff and dry-run of an exposed release carry the values that its deployment would send and mark the release. The tunnel state is byte-identical afterwards, no value is printed, and a pending or unadmitted route is refused. | Test |
 
 ## Dependencies
 

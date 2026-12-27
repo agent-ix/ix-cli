@@ -93,6 +93,11 @@ fn report(name: &str, event: Event) {
     let _ = writeln!(io::stderr(), "ephemeral {name}: {text}");
 }
 
+/// Whether a cluster name belongs to a throwaway run.
+pub(crate) fn is_throwaway(name: &str) -> bool {
+    name.starts_with(PREFIX)
+}
+
 /// Create, deploy, run and delete.
 #[implements("FR-185-AC-1", "FR-088-AC-5")]
 pub(crate) fn run(

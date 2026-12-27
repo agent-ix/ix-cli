@@ -238,3 +238,57 @@ fn protobuf_messages_decode_exactly_or_not_at_all() -> Test {
     );
     Ok(())
 }
+
+#[test]
+#[trace("FR-066-AC-8")]
+fn a_render_names_its_images_unless_a_pod_reads_the_registry_on_every_start() -> Test {
+    let images = |containers: &str| -> Outcome<_> {
+        let release = ReleaseKey::new(
+            ReleaseName::try_new("demo")?,
+            ix_discovery::Namespace::try_new("apps")?,
+        );
+        let mut scope = RenderScope::new(
+            Binding {
+                release,
+                workload: None,
+                bundled: false,
+                operator: false,
+            },
+            RenderMode::Install,
+        );
+        let manifest = json!({
+            "apiVersion": "batch/v1", "kind": "CronJob", "metadata": {"name": "nightly"},
+            "spec": {"jobTemplate": {"spec": {"template": {"spec":
+                serde_json::from_str::<Value>(containers)?}}}},
+        });
+        scope.collect(manifest.to_string().as_bytes())?;
+        Ok(scope.cached_images())
+    };
+    let named = images(
+        r#"{"containers": [{"image": "ghcr.io:443/a/api:1"}],
+            "initContainers": [{"image": "b:latest", "imagePullPolicy": "IfNotPresent"},
+                {"image": "c@sha256:0a"}, {"image": "d:1@sha256:0a"}]}"#,
+    )??;
+    assert_eq!(
+        named.iter().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "b:latest",
+            "c@sha256:0a",
+            "d:1@sha256:0a",
+            "ghcr.io:443/a/api:1"
+        ]
+    );
+    for pulled in [
+        r#"{"image": "api:1", "imagePullPolicy": "Always"}"#,
+        r#"{"image": "ghcr.io:443/a/api"}"#,
+        r#"{"image": "api:latest"}"#,
+        r#"{"image": "ghcr.io:443/a/api:latest@sha256:0a"}"#,
+    ] {
+        let refused = images(&format!(r#"{{"containers": [{pulled}]}}"#))?
+            .err()
+            .ok_or("an image that is always pulled was accepted")?;
+        assert_eq!(refused.code(), crate::DeployErrorCode::Unavailable);
+        assert!(refused.to_string().contains("api"), "{refused}");
+    }
+    Ok(())
+}

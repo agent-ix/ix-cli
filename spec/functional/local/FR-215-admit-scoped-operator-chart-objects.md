@@ -40,7 +40,7 @@ If a listed object differs, then IX shall refuse the plan. If a render contains 
 
 The admitted objects follow the same ownership, precondition, prune, request and halt rules as every other object of the release. When an admitted namespace is absent, IX shall create it ahead of the Helm command.
 
-IX admits the profile by these objects and not by a chart version. A chart with the earlier pod exec role is refused. Admission of the chart does not enable a sign-in route: the routine routes still require the contract reply of [FR-152](./FR-152-admit-scoped-identity-provider.md).
+IX admits the profile by these objects and not by a chart version. A chart with the earlier pod exec role is refused. A chart that renders a Kyverno `ClusterPolicy` is refused too: that policy guarded only the pod exec role, and the identity chart no longer ships either of them. Admission of the chart does not enable a sign-in route: the routine routes still require the contract reply of [FR-152](./FR-152-admit-scoped-identity-provider.md).
 
 ### Replace a release with the earlier pod exec role
 

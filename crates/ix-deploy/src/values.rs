@@ -62,6 +62,17 @@ impl Values {
         Ok((!layer.is_empty()).then_some(Self(layer)))
     }
 
+    /// Text at a path of mapping keys.
+    pub(crate) fn text(&self, path: &[&str]) -> Option<&str> {
+        let key = |name: &str| Value::String(name.to_owned());
+        let (last, parents) = path.split_last()?;
+        let mut mapping = &self.0;
+        for parent in parents {
+            mapping = mapping.get(key(parent))?.as_mapping()?;
+        }
+        mapping.get(key(last))?.as_str()
+    }
+
     pub(crate) fn yaml(&self) -> Result<Vec<u8>, DeployError> {
         yaml_serde::to_string(&self.0)
             .map(|text| for_helm(&text).into_bytes())

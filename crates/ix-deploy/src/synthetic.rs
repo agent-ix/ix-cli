@@ -145,6 +145,8 @@ impl Host {
         let config = Path::new(config.unwrap_or_default());
         let result = match args {
             ["version", ..] => Ok("v3.19.0+fixture".to_owned()),
+            // This client keeps no list of releases, so a preview sees an install.
+            ["list", ..] => Ok("[]".to_owned()),
             ["template", _, chart, ..] => helm::template(Path::new(chart)),
             ["upgrade", ..] => helm::upgrade(args, config).map(|()| String::new()),
             ["uninstall", ..] => helm::uninstall(args, config).map(|()| String::new()),

@@ -237,6 +237,71 @@ fn config_doctor_and_get_report_the_same_origins_and_sanitized_incidents()
 }
 
 #[cfg(unix)]
+#[trace("FR-075-AC-7")]
+#[test]
+fn a_settings_file_that_others_can_read_is_named_before_the_command() -> Result<(), Box<dyn Error>>
+{
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new()?;
+    let settings = fixture.user_file("config.yaml", "theme: light\n")?;
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644))?;
+    let read = fixture.ix(&["config", "get", "theme"])?;
+    assert!(read.status.success(), "{}", text(&read.stderr));
+    assert!(!text(&read.stdout).contains("light"));
+    let warning: Value = serde_json::from_slice(&read.stderr)?;
+    for (field, expected) in [
+        ("kind", "settings_ignored"),
+        ("reason", "unsafe_permissions"),
+        ("path", settings.to_str().ok_or("a path is not text")?),
+    ] {
+        assert_eq!(warning.get(field).and_then(Value::as_str), Some(expected));
+    }
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o600))?;
+    assert!(success(&fixture.ix(&["config", "get", "theme"])?).contains("light"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[trace("FR-075-AC-8")]
+#[test]
+fn a_local_command_names_only_the_cluster_settings_that_it_cannot_use() -> Result<(), Box<dyn Error>>
+{
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new()?;
+    let core = fixture.user_file("config.yaml", "theme: light\n")?;
+    let local = fixture.user_file("config.d/local.yaml", "domain: {}\n")?;
+    for path in [&core, &local] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    }
+    // Without kind or kubectl the command itself cannot reach a cluster.
+    let status = fixture
+        .command()
+        .args(["local", "status"])
+        .env("PATH", "")
+        .output()?;
+    let mut ignored = Vec::new();
+    for line in text(&status.stderr).lines() {
+        let record: Value = serde_json::from_str(line)?;
+        if record.get("kind").and_then(Value::as_str) == Some("settings_ignored") {
+            ignored.push(record);
+        }
+    }
+    let [record] = ignored.as_slice() else {
+        return Err(format!("one warning is expected: {ignored:?}").into());
+    };
+    for (field, expected) in [
+        ("subject", "local"),
+        ("reason", "unsafe_permissions"),
+        ("path", local.to_str().ok_or("a path is not text")?),
+    ] {
+        assert_eq!(record.get(field).and_then(Value::as_str), Some(expected));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[trace("FR-077-AC-2", "FR-076-AC-3")]
 #[test]
 fn config_edit_prefers_visual_and_changes_the_staged_document() -> Result<(), Box<dyn Error>> {

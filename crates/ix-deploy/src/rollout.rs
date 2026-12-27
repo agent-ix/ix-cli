@@ -4,8 +4,9 @@
 //! Derive rollout state from observed controllers and pods (FR-111 and FR-162).
 
 use ix_cluster::workload::{Progress, current_pods, progress, terminal_reason};
-use ix_cluster::{ReleaseDegraded, ReleaseState};
+use ix_cluster::{LabelSelector, ReleaseDegraded, ReleaseState};
 use ix_trace_rs::implements;
+use serde::Deserialize as _;
 use serde_json::Value;
 
 use crate::kube::{Kube, fields};
@@ -66,7 +67,7 @@ fn text<'v>(object: &'v Value, pointer: &str) -> Option<&'v str> {
 
 /// Read what one live workload states, with its pods while the rollout is not finished.
 ///
-/// Without a plain pod selector, the controller alone states the rollout.
+/// Without a pod selector, the controller alone states the rollout.
 pub(crate) fn observe(
     kube: Kube<'_>,
     workload: &ObjectKey,
@@ -147,14 +148,9 @@ fn is_ready(pod: &Value) -> bool {
 
 /// Label selector of the pods that a controller manages.
 fn selector(workload: &Value) -> Option<String> {
-    let labels = workload
-        .pointer("/spec/selector/matchLabels")?
-        .as_object()?;
-    let terms = labels
-        .iter()
-        .map(|(key, value)| Some(format!("{key}={}", value.as_str()?)))
-        .collect::<Option<Vec<_>>>()?;
-    (!terms.is_empty()).then(|| terms.join(","))
+    LabelSelector::deserialize(workload.pointer("/spec/selector")?)
+        .ok()?
+        .query()
 }
 
 /// Exact value of the restart annotation for one revision and image identity.

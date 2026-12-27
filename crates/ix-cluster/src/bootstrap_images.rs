@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::bootstrap_admission::WebhookConfiguration;
 use crate::{Error, ErrorCode};
 
 #[derive(Deserialize)]
@@ -18,6 +19,8 @@ struct Resource {
     metadata: Metadata,
     #[serde(default)]
     spec: Value,
+    #[serde(flatten)]
+    admission: WebhookConfiguration,
 }
 
 #[derive(Deserialize)]
@@ -142,8 +145,12 @@ impl Workloads {
                 "Role" | "RoleBinding" | "ClusterRole" | "ClusterRoleBinding",
             )
             | ("policy/v1", "PodDisruptionBudget")
-            | ("networking.k8s.io/v1", "NetworkPolicy")
+            | ("networking.k8s.io/v1", "NetworkPolicy" | "IngressClass")
             | ("scheduling.k8s.io/v1", "PriorityClass") => return Ok(()),
+            (
+                "admissionregistration.k8s.io/v1",
+                "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration",
+            ) if resource.admission.spares_workloads() => return Ok(()),
             ("apiextensions.k8s.io/v1", "CustomResourceDefinition")
                 if resource
                     .spec

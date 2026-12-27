@@ -163,6 +163,7 @@ pub(super) fn deploy<E: Executor + Sync>(
 ) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
+    let inputs = &inputs.on_ports(bound.published_ports());
     let plan = if let Some(module) = &selected.module {
         let installer = providers.installer.ok_or_else(|| {
             unavailable("The module lifecycle of the selected scope is unavailable.")

@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::{Address, App, Image, Observed, UnreadableReason, Volume};
 use crate::status::Response;
 use crate::workload::{current_pods, progress, terminal_reason};
-use crate::{NotStatedReason, ReleaseDegraded, ReleaseState, ReleaseUnknown};
+use crate::{LabelSelector, NotStatedReason, ReleaseDegraded, ReleaseState, ReleaseUnknown};
 
 const RELEASE: &str = "meta.helm.sh/release-name";
 const INSTANCE: &str = "app.kubernetes.io/instance";
@@ -396,10 +396,7 @@ enum Kind {
 impl Workload {
     /// Whether `object` is a pod or replica set of this workload.
     fn selects(&self, object: &Metadata) -> bool {
-        let selector = &self.spec.selector.match_labels;
-        object.namespace == self.metadata.namespace
-            && !selector.is_empty()
-            && contains(&object.labels, selector)
+        object.namespace == self.metadata.namespace && self.spec.selector.matches(&object.labels)
     }
 }
 
@@ -407,14 +404,8 @@ impl Workload {
 #[serde(rename_all = "camelCase")]
 struct WorkloadSpec {
     #[serde(default)]
-    selector: Selector,
+    selector: LabelSelector,
     template: Template,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct Selector {
-    match_labels: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
