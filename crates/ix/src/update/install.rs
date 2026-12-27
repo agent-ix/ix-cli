@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub(crate) use super::journal::Recovery;
@@ -65,6 +65,12 @@ pub(crate) enum UpdateError {
         reason: Rejection,
         previous: GitRevision,
     },
+    #[error("Could not restore the previous IX from {copy}: {source}")]
+    Restore {
+        #[source]
+        source: JournalError,
+        copy: PathBuf,
+    },
     #[error(transparent)]
     Recovery(#[from] JournalError),
 }
@@ -74,6 +80,7 @@ impl UpdateError {
         match self {
             Self::Offline => "update_offline",
             Self::Backup(_) | Self::Manager(_) => "update_failed",
+            Self::Restore { .. } => "update_restore_failed",
             Self::Recovery(JournalError::Busy) => "update_in_progress",
             Self::Recovery(_) => "update_interrupted",
             Self::RolledBack { .. } => "update_rolled_back",
@@ -83,9 +90,11 @@ impl UpdateError {
     pub(crate) const fn outcome(&self) -> Outcome {
         match self {
             Self::Offline | Self::Recovery(JournalError::Busy) => Outcome::Refused,
-            Self::Backup(_) | Self::Manager(_) | Self::RolledBack { .. } | Self::Recovery(_) => {
-                Outcome::Internal
-            }
+            Self::Backup(_)
+            | Self::Manager(_)
+            | Self::Restore { .. }
+            | Self::RolledBack { .. }
+            | Self::Recovery(_) => Outcome::Internal,
         }
     }
 
@@ -97,6 +106,7 @@ impl UpdateError {
         let message = self.to_string();
         let copy = match self {
             Self::Recovery(error) => error.path().map(|path| path.display().to_string()),
+            Self::Restore { copy, .. } => Some(copy.display().to_string()),
             _ => None,
         };
         let remedy = match self {
@@ -107,7 +117,7 @@ impl UpdateError {
             Self::Recovery(JournalError::Busy) => {
                 "Wait for the active self-update to finish, then retry.".to_owned()
             }
-            Self::Recovery(JournalError::CopyMissing(_)) => {
+            Self::Restore { .. } | Self::Recovery(JournalError::CopyMissing(_)) => {
                 "Restore the named recovery copy before retrying.".to_owned()
             }
             Self::Recovery(_) => "Inspect the named update journal before retrying.".to_owned(),
@@ -163,19 +173,31 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
 pub(crate) fn install(install: &CargoInstall) -> Result<GitRevision, UpdateError> {
     // The private copy must be removed or restored even if the operator interrupts Cargo.
     let _deferral = Deferral::start().map_err(UpdateError::Backup)?;
-    let mut transaction = Transaction::begin(&install.executable, &install.revision)?;
-    transaction.set_phase(Phase::Installing)?;
+    let mut transaction =
+        Transaction::begin(&install.executable, &install.revision).map_err(preparation_error)?;
+    transaction
+        .set_phase(Phase::Installing)
+        .map_err(preparation_error)?;
     let updated = run_for_source(&KIT, &SelfUpdateOpts::default(), InstallSource::Cargo);
     match updated {
         Ok(_) => {
-            transaction.set_phase(Phase::Verifying)?;
+            if let Err(error) = transaction.set_phase(Phase::Verifying) {
+                let copy = transaction.copy_path().to_owned();
+                return match transaction.restore() {
+                    Err(source) => Err(UpdateError::Restore { source, copy }),
+                    Ok(()) => Err(preparation_error(error)),
+                };
+            }
             match verify(install) {
                 Ok(revision) => {
                     transaction.cleanup()?;
                     Ok(revision)
                 }
                 Err(reason) => {
-                    transaction.restore()?;
+                    let copy = transaction.copy_path().to_owned();
+                    transaction
+                        .restore()
+                        .map_err(|source| UpdateError::Restore { source, copy })?;
                     Err(UpdateError::RolledBack {
                         reason,
                         previous: install.revision.clone(),
@@ -190,12 +212,22 @@ pub(crate) fn install(install: &CargoInstall) -> Result<GitRevision, UpdateError
             Err(UpdateError::Manager(error))
         }
         Err(_) => {
-            transaction.restore()?;
+            let copy = transaction.copy_path().to_owned();
+            transaction
+                .restore()
+                .map_err(|source| UpdateError::Restore { source, copy })?;
             Err(UpdateError::RolledBack {
                 reason: Rejection::Manager,
                 previous: install.revision.clone(),
             })
         }
+    }
+}
+
+fn preparation_error(error: JournalError) -> UpdateError {
+    match error {
+        JournalError::Io { source, .. } => UpdateError::Backup(source),
+        error => UpdateError::Recovery(error),
     }
 }
 
@@ -208,7 +240,19 @@ pub(crate) fn inspect_recovery(
 pub(crate) fn recover_before_owner_proof(
     executable: &Path,
 ) -> Result<Option<Recovery>, UpdateError> {
-    Ok(journal::recover(executable)?)
+    let inspection = journal::inspect(executable)?;
+    match (inspection, journal::recover(executable)) {
+        (Some(inspection), Err(error))
+            if inspection.phase == Phase::Restoring && error.path().is_some() =>
+        {
+            Err(UpdateError::Restore {
+                source: error,
+                copy: inspection.copy,
+            })
+        }
+        (_, Ok(recovery)) => Ok(recovery),
+        (_, Err(error)) => Err(UpdateError::Recovery(error)),
+    }
 }
 
 pub(crate) fn inspect_current() -> Result<Option<journal::Inspection>, UpdateError> {
