@@ -138,7 +138,9 @@ impl Providers for BaseDistribution<'_> {
         "FR-074-AC-3",
         "FR-077-AC-1",
         "FR-077-AC-2",
-        "FR-077-AC-3"
+        "FR-077-AC-3",
+        "FR-207-AC-1",
+        "FR-207-AC-4"
     )]
     fn builtin(
         &self,
@@ -165,8 +167,27 @@ impl Providers for BaseDistribution<'_> {
             }
             ["local", "catalog" | "list"] => crate::deployment::list(&Process, args, output),
             ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
-            ["local", "admin-reset"] => crate::identity::run(&["reset-admin"], args, output),
-            ["local", "auth", route @ ..] => crate::identity::run(route, args, output),
+            ["local", "admin-reset"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result =
+                    crate::identity::run_observed(&["reset-admin"], args, output, &mut events);
+                if events.identity_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Identity operation did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
+            ["local", "auth", route @ ..] => {
+                let mut events = crate::events::AppEvents::default();
+                let result = crate::identity::run_observed(route, args, output, &mut events);
+                if events.identity_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Identity operation did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
             ["local", "status"] | ["local", "cluster", "status"] => {
                 cluster::run(ClusterRoute::Status, args, output)
             }
@@ -180,7 +201,16 @@ impl Providers for BaseDistribution<'_> {
             ["elements", route @ ..] => {
                 crate::elements::run(route, args, self.catalog_fetcher, output)
             }
-            ["secrets", action] => crate::secrets::run(action, args, output),
+            ["secrets", action] => {
+                let mut events = crate::events::AppEvents::default();
+                let result = crate::secrets::run_observed(action, args, output, &mut events);
+                if result.is_ok() && events.secret_report().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Credential operation did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
             ["tunnel", route] => crate::tunnel::run(route, args, output),
             ["module", action] => crate::authoring::run(action, args, self, output),
