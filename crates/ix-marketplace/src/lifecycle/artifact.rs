@@ -259,6 +259,7 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    #[implements("FR-063-AC-7", "FR-063-AC-11")]
     fn owned(staging: &Path) -> Result<(TempDir, File)> {
         let directory = tempfile::Builder::new()
             .prefix("candidate-")
@@ -266,6 +267,11 @@ impl Stage {
             .map_err(storage_failure)?;
         let marker = NamedTempFile::new_in(directory.path()).map_err(storage_failure)?;
         marker.as_file().lock().map_err(storage_failure)?;
+        let stamp = super::store::stage_owner(directory.path(), marker.as_file())?;
+        marker
+            .as_file()
+            .write_all(&stamp)
+            .map_err(storage_failure)?;
         let owner = marker
             .persist(directory.path().join("owner.lock"))
             .map_err(|error| storage_failure(error.error))?;
@@ -339,16 +345,7 @@ impl Stage {
 }
 
 pub(super) fn validate_member(name: &str) -> Result<()> {
-    if name.len() > 1024
-        || name.split('/').count() > 64
-        || !name.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && !part.ends_with('.')
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        })
-    {
+    if !super::invariants::valid_member(name.as_bytes()) {
         return Err(unsafe_artifact());
     }
     Ok(())

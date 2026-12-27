@@ -465,6 +465,28 @@ pub struct ContributionBinding {
     pub contribution: ContributionKey,
 }
 
+/// Retained receipt history, independent of present execution authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptState {
+    /// The receipt is known to have never been activated.
+    Installed,
+    /// The committed selection names this exact receipt, even if trust has lapsed.
+    Active,
+    /// A different activation is known to have displaced this receipt.
+    Superseded,
+    /// The stored generation cannot distinguish never-active from formerly active.
+    Unknown,
+}
+
+/// Why a listing cannot establish an inactive receipt's earlier use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryReason {
+    /// The original generation schema never recorded replacement history.
+    HistoryUnrecorded,
+}
+
 /// One row of a scoped lifecycle result.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModuleListing {
@@ -478,6 +500,11 @@ pub struct ModuleListing {
     pub artifact: ArtifactIdentity,
     /// Exact retained receipt.
     pub receipt: ReceiptId,
+    /// State proven by this generation, independent of any refusal to execute.
+    pub state: ReceiptState,
+    /// Missing history behind an unknown state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<HistoryReason>,
     /// Environment grants pinned to each root in this receipt.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<crate::RootAssignment>,
@@ -546,6 +573,9 @@ pub enum FailurePoint {
 
 /// Injectable cancellation and I/O boundary for lifecycle operations.
 pub trait LifecycleControl {
+    /// Records evidence without performing any terminal or provider I/O under the writer lock.
+    fn record(&self, _event: super::ModuleLifecycleEvent) {}
+
     /// Returns whether the caller requested cancellation.
     fn cancelled(&self) -> bool {
         false

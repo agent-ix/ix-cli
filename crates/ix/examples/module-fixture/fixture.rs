@@ -295,6 +295,16 @@ fn structured() -> Result<ExitCode> {
             module.ready()?;
             return Ok(ExitCode::from(9));
         }
+        "blocked-diagnostic" => {
+            let _received = ignore_termination()?;
+            mark(path, &process::id().to_string())?;
+            module.ready()?;
+            module.send(ModuleMessage::Diagnostic(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                message: "the operator pipe is full".to_owned(),
+            }))?;
+            abandon();
+        }
         "flood" => {
             mark(path, &process::id().to_string())?;
             module.ready()?;

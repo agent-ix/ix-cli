@@ -3,6 +3,9 @@
 
 //! Cross-process scope enrollment, immutable generations and durable reference recovery.
 
+mod cleanup;
+pub(super) use cleanup::stage_owner;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
 use super::artifact::{ArtifactLimits, Stage, hash_key, mismatch, seal_tree, sync_dir};
+use super::events::{ScopePhase, scope};
 use super::model::{
     Activation, CommitPhase, FailurePoint, GenerationId, LifecycleCode, LifecycleControl,
     LifecycleError, Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
@@ -339,6 +343,13 @@ impl Store {
                 .checkpoint(FailurePoint::EnrollmentSync)
                 .map_err(|_| storage())?;
             confirm_path(&self.enrollment)?;
+            if !enrolled {
+                control.record(scope(
+                    scope_key(&self.scope)?,
+                    ScopePhase::NeverEnrolled,
+                    ScopePhase::Settled(snapshot.id),
+                ));
+            }
         }
         Ok(())
     }
@@ -405,17 +416,35 @@ impl Store {
             phase: publication.phase,
             receipts: publication.receipts.clone(),
         };
+        let key = scope_key(&self.scope)?;
         write(&self.marker(), &intent).map_err(|_| uncertain())?;
-        replace(
+        let publishing = ScopePhase::Publishing(candidate.id);
+        control.record(scope(key, ScopePhase::Settled(predecessor), publishing));
+        let result = replace(
             &self.pointer(),
             &Pointer {
                 version: FORMAT,
                 id: candidate.id,
             },
         )
-        .map_err(|_| uncertain())?;
-        self.confirm(control)?;
-        self.retire(control, &publication, true)?;
+        .map_err(|_| uncertain())
+        .and_then(|()| self.confirm(control))
+        .and_then(|()| self.retire(control, &publication, true));
+        match &result {
+            Ok(()) => control.record(scope(key, publishing, ScopePhase::Settled(candidate.id))),
+            Err(error)
+                if error.code() == LifecycleCode::RetirementUnconfirmed
+                    && matches!(self.marker().try_exists(), Ok(false)) =>
+            {
+                control.record(scope(
+                    key,
+                    publishing,
+                    ScopePhase::RetirementPending(candidate.id),
+                ));
+            }
+            Err(_) => control.record(scope(key, publishing, ScopePhase::Uncertain)),
+        }
+        result?;
         Ok(publication)
     }
 
@@ -517,7 +546,14 @@ impl Store {
         if intent.is_some() {
             self.confirm(control)?;
         }
+        let previous = if intent.is_some() {
+            ScopePhase::Uncertain
+        } else {
+            ScopePhase::Observed(id)
+        };
+        let key = scope_key(&self.scope)?;
         self.retire(control, &committed, intent.is_some())?;
+        control.record(scope(key, previous, ScopePhase::Settled(id)));
         Ok(Publication {
             phase: CommitPhase::Repaired,
             ..committed
@@ -660,6 +696,7 @@ impl Store {
         Ok(evidence)
     }
 
+    #[implements("FR-063-AC-11", "FR-063-AC-5")]
     fn checked_root(&self) -> Result<()> {
         let mut path = self.root.as_path();
         while path != self.scope.state_root() {
@@ -671,10 +708,15 @@ impl Store {
             }
             path = path.parent().ok_or_else(storage)?;
         }
-        Ok(())
+        cleanup::check_directory(self.scope.state_root())?;
+        for name in ["staging", "content", "pins", "enrolled", "scopes"] {
+            cleanup::check_directory(&self.root.join(name))?;
+        }
+        cleanup::check_directory(&self.directory)?;
+        cleanup::check_directory(&self.directory.join("generations"))
     }
 
-    #[implements("FR-063-AC-6", "FR-063-AC-7")]
+    #[implements("FR-063-AC-6", "FR-063-AC-7", "FR-063-AC-11")]
     pub(super) fn reclaim(
         &self,
         validate: impl Fn(&Snapshot, &InstallScope) -> Result<()>,
@@ -684,16 +726,15 @@ impl Store {
             return Ok(());
         }
         let _root = self.root_guard()?;
+        self.checked_root()?;
         let staging = self.root.join("staging");
         for path in children(&staging)? {
             if path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("candidate-"))
-                && let Ok(owner) = open_read(&path.join("owner.lock"))
-                && owner.try_lock().is_ok()
             {
-                remove_tree(&path)?;
+                cleanup::abandoned(&path)?;
             }
         }
         if !self
@@ -728,12 +769,11 @@ impl Store {
             let Some(key) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if !reachable.contains(key)
-                && let Ok(pin) = open_read(&self.root.join("pins").join(key))
-                && pin.try_lock().is_ok()
-            {
-                remove_tree(&path)?;
-            }
+            cleanup::retired(
+                &path,
+                &self.root.join("pins").join(key),
+                reachable.contains(key),
+            )?;
         }
         drop(writers);
         Ok(())
@@ -762,6 +802,11 @@ impl Store {
                 return self.confirm_content(&stage.seal, control);
             }
             pin_guard.try_lock().map_err(|_| mismatch())?;
+            let tree = open_tree(&target)?;
+            tree.try_lock().map_err(|_| mismatch())?;
+            if !is_current(&tree, &target)? {
+                return Err(mismatch());
+            }
             fs::rename(&target, stage.directory.path().join("damaged")).map_err(|_| storage())?;
         }
         if seal_tree(&stage.content(), limits)? != stage.seal {
@@ -795,10 +840,23 @@ impl Store {
         &self,
         seal: &ArtifactDigest,
         limits: ArtifactLimits,
-    ) -> Result<(File, PathBuf)> {
+    ) -> Result<(ContentGuard, PathBuf)> {
         let pin = open_read(&self.pin_path(seal)).map_err(|_| mismatch())?;
         pin.lock_shared().map_err(|_| storage())?;
-        Ok((pin, self.verify(seal, limits)?))
+        let path = self.content(seal);
+        let tree = open_tree(&path).map_err(|_| mismatch())?;
+        tree.lock_shared().map_err(|_| storage())?;
+        self.verify(seal, limits)?;
+        if !is_current(&tree, &path)? || !is_current(&pin, &self.pin_path(seal))? {
+            return Err(mismatch());
+        }
+        Ok((
+            ContentGuard {
+                _pin: pin,
+                _tree: tree,
+            },
+            path,
+        ))
     }
 
     fn pin_path(&self, seal: &ArtifactDigest) -> PathBuf {
@@ -806,6 +864,30 @@ impl Store {
             .join("pins")
             .join(seal.as_str().trim_start_matches("sha256:"))
     }
+}
+
+/// The tree itself remains locked even if the named pin is displaced.
+pub(super) struct ContentGuard {
+    _pin: File,
+    _tree: File,
+}
+
+#[cfg(unix)]
+fn open_tree(path: &Path) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| storage())
+}
+
+#[cfg(not(unix))]
+fn open_tree(_: &Path) -> Result<File> {
+    Err(storage())
 }
 
 /// Whether only the owner may access a record.
@@ -831,14 +913,6 @@ fn children(directory: &Path) -> Result<Vec<PathBuf>> {
     reader
         .map(|entry| entry.map(|entry| entry.path()).map_err(|_| storage()))
         .collect()
-}
-
-fn remove_tree(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => sync_dir(path.parent().ok_or_else(storage)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(storage()),
-    }
 }
 
 fn uncertain() -> LifecycleError {

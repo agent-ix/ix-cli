@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Pure lifecycle decisions shared by the host and the Kani harnesses.
+
+// FR-061-AC-4. Only relative, nonempty ASCII segments may enter staging.
+pub(super) fn valid_member(name: &[u8]) -> bool {
+    if name.len() > 1024 {
+        return false;
+    }
+    let mut depth = 1;
+    let mut complete = false;
+    for &byte in name {
+        match byte {
+            b'/' if complete && depth < 64 => {
+                depth += 1;
+                complete = false;
+            }
+            b'.' => complete = false,
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => complete = true,
+            _ => return false,
+        }
+    }
+    complete
+}
+
+// FR-063-AC-6, FR-063-AC-7, FR-063-AC-11. The caller retains the locked owner until cleanup ends.
+pub(super) fn may_reclaim(
+    candidate_owned: bool,
+    referenced: bool,
+    lock: impl FnOnce() -> bool,
+) -> bool {
+    candidate_owned && !referenced && lock()
+}
+
+// FR-061-AC-3. A decision for identical bytes from a different origin is insufficient.
+pub(super) fn trusted<P: Eq, I: Eq, O: Eq, Id>(
+    mut decisions: impl Iterator<Item = (P, I, O, Id)>,
+    project: P,
+    artifact: I,
+    origin: O,
+) -> Option<Id> {
+    decisions.find_map(|(scope, identity, source, id)| {
+        (scope == project && identity == artifact && source == origin).then_some(id)
+    })
+}
+
+// FR-130-AC-3. Bind the route to its command contribution and exact activation.
+pub(super) fn grants<R: Eq + ?Sized, B: Eq>(
+    state_root: &R,
+    authority_root: &R,
+    contribution: Option<&str>,
+    command: &[impl AsRef<str>],
+    requested: B,
+    recorded: B,
+) -> bool {
+    state_root == authority_root
+        && contribution.is_some()
+        && contribution == command.first().map(AsRef::as_ref)
+        && requested == recorded
+}
+
+// FR-062-AC-1. The plan seal covers the complete selection and predecessor.
+// Receipt operations additionally bind the action supplied by the caller.
+pub(super) fn approved<P: Eq, S: Eq>(seal: &P, plan: &P, planned: S, requested: S) -> bool {
+    seal == plan && planned == requested
+}
+
+// FR-063-AC-5. Unchanged activations may survive publication of a later generation.
+pub(super) fn valid_activation<S: Eq>(
+    scope: S,
+    expected: S,
+    generation: u64,
+    snapshot: u64,
+    trust_ids: impl IntoIterator<Item = u64>,
+) -> bool {
+    scope == expected
+        && (1..=snapshot).contains(&generation)
+        && trust_ids.into_iter().all(|id| id != 0)
+}

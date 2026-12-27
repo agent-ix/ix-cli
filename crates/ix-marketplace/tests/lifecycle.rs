@@ -17,10 +17,14 @@ mod deployments;
 mod fixture;
 #[path = "lifecycle/guards.rs"]
 mod guards;
+#[path = "lifecycle/history.rs"]
+mod history;
 #[path = "lifecycle/interruption.rs"]
 mod interruption;
 #[path = "lifecycle/invariants.rs"]
 mod invariants;
+#[path = "lifecycle/reopened_authority.rs"]
+mod reopened_authority;
 #[path = "lifecycle/review_regressions.rs"]
 mod review_regressions;
 
