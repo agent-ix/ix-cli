@@ -85,6 +85,14 @@ impl Snapshot {
         self.version == CATALOG_GENERATION_FORMAT
     }
 
+    /// Whether the pinned reader, or this build, cannot enforce the generation.
+    fn outside_window(&self, switching: bool) -> bool {
+        (self.requires_new_reader() && (switching || !super::window::CATALOG_WRITER))
+            || self.receipts.iter().any(|receipt| {
+                (self.version == FORMAT && receipt.enriched) || receipt.require_evidence().is_err()
+            })
+    }
+
     /// Mark creation of a new catalog receipt before its install or activation commits.
     pub(super) fn mark_catalog_write(&mut self) {
         self.version = CATALOG_GENERATION_FORMAT;
@@ -722,12 +730,7 @@ impl Store {
                     authority.validate_generation(&snapshot, &store.scope, switching)?;
                 }
                 found |= snapshot.id == current;
-                incompatible |= (snapshot.requires_new_reader()
-                    && (switching || !super::window::CATALOG_WRITER))
-                    || snapshot.receipts.iter().any(|receipt| {
-                        (snapshot.version == FORMAT && receipt.enriched)
-                            || receipt.require_evidence().is_err()
-                    });
+                incompatible |= snapshot.outside_window(switching);
                 if switching {
                     evidence.push(RetainedGeneration {
                         path,
@@ -746,6 +749,57 @@ impl Store {
         }
         evidence.sort_unstable();
         Ok(evidence)
+    }
+
+    /// Refuse a valid generation outside the window that damaged state would hide.
+    ///
+    /// This reads each generation in its own right. It does not depend on an
+    /// enrollment, a pointer or another generation, and skips an invalid one.
+    #[implements("FR-060-AC-9")]
+    pub(super) fn refuse_hidden_incompatibility(
+        &self,
+        validate_manifest: fn(&Receipt, &InstallScope) -> Result<()>,
+    ) -> Result<()> {
+        for directory in children(&self.root.join("scopes"))? {
+            for path in children(&directory.join("generations"))? {
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                match self.stored_generation(&path, validate_manifest) {
+                    Ok(snapshot) if snapshot.outside_window(false) => {
+                        return Err(super::window::refusal());
+                    }
+                    Err(error) if error.code() != LifecycleCode::StateInvalid => return Err(error),
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the generation at `path` and validate it for the scope that it names.
+    fn stored_generation(
+        &self,
+        path: &Path,
+        validate_manifest: fn(&Receipt, &InstallScope) -> Result<()>,
+    ) -> Result<Snapshot> {
+        let snapshot: Snapshot = read(path)?.ok_or_else(invalid)?;
+        let recorded = &snapshot.scope;
+        if recorded.root != self.scope.state_root() {
+            return Err(invalid());
+        }
+        let scope = InstallScope::from_stored(&recorded.root, recorded.project.as_deref())
+            .ok_or_else(invalid)?;
+        let store = Self::new_at(self.root.clone(), scope)?;
+        if store.generation_path(snapshot.id) != path {
+            return Err(invalid());
+        }
+        snapshot.validate_generation(&store.scope, snapshot.id)?;
+        super::engine::validate_snapshot(&snapshot, &store.scope)?;
+        for receipt in &snapshot.receipts {
+            validate_manifest(receipt, &store.scope)?;
+        }
+        Ok(snapshot)
     }
 
     #[implements("FR-063-AC-11", "FR-063-AC-5")]

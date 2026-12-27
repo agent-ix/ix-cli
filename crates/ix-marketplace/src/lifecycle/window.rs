@@ -188,17 +188,16 @@ fn inspect(root: &Path, mode: Mode, validate_manifest: ManifestCheck) -> Result<
     {
         return Err(refusal());
     }
-    let generations =
-        match Store::new(scope.clone())?.window(switching, authority.as_ref(), validate_manifest) {
-            // The restored lock changes no decision, and a damaged scope authorizes
-            // nothing with or without it.
-            Err(error)
-                if mode == Mode::RestoreLock && error.code() == LifecycleCode::StateInvalid =>
-            {
-                Vec::new()
-            }
-            generations => generations?,
-        };
+    let store = Store::new(scope.clone())?;
+    let generations = match store.window(switching, authority.as_ref(), validate_manifest) {
+        // The restored lock changes no decision, and a damaged scope authorizes
+        // nothing with or without it. Damage must not hide an incompatible scope.
+        Err(error) if mode == Mode::RestoreLock && error.code() == LifecycleCode::StateInvalid => {
+            store.refuse_hidden_incompatibility(validate_manifest)?;
+            Vec::new()
+        }
+        generations => generations?,
+    };
     let decisions = crate::withdrawal::decisions(&root.join("marketplace"))
         .map_err(|_| super::model::invalid())?;
     if decisions.values().any(|items| !items.is_empty()) {
