@@ -19,6 +19,7 @@ use super::super::format::{self, MAX_BLOB, Secrets};
 use super::super::fs::{self, Directory};
 use super::super::{SecretFile, typescript};
 use super::{BLOBS, IDENTITY, PENDING_BLOB, blob_name, blob_names, identity, scan, state_parent};
+use crate::events::{AgeStore, AgeStoreState, Observation};
 use crate::policy::SharedWriter;
 use crate::{DeleteStatus, SecretValue, SecretsError, SecretsErrorCode as Code};
 
@@ -163,6 +164,7 @@ pub(in crate::age_store) fn set(
     request: &SecretFile<'_>,
     value: &SecretValue,
     cancelled: &dyn Fn() -> bool,
+    observation: &mut Observation<'_>,
 ) -> Result<(), SecretsError> {
     fs::check_cancelled(cancelled)?;
     let Writable { store, _lock } = Writable::open(root, programs, cancelled)?;
@@ -198,7 +200,7 @@ pub(in crate::age_store) fn set(
         digest,
         original,
     };
-    observed.commit(&values, &key, cancelled, || rustix::fs::fsync(&blobs))
+    commit(&observed, &values, &key, cancelled, observation)
 }
 
 #[implements("FR-204-AC-1", "FR-204-AC-2")]
@@ -207,6 +209,7 @@ pub(in crate::age_store) fn delete(
     programs: Option<&OsStr>,
     request: &SecretFile<'_>,
     cancelled: &dyn Fn() -> bool,
+    observation: &mut Observation<'_>,
 ) -> Result<DeleteStatus, SecretsError> {
     let Writable { store, _lock } = Writable::open(root, programs, cancelled)?;
     let Some(blobs) = fs::directory(&store, BLOBS)? else {
@@ -228,8 +231,30 @@ pub(in crate::age_store) fn delete(
         digest,
         original: Some(ciphertext),
     };
-    observed.commit(&values, &key, cancelled, || rustix::fs::fsync(&blobs))?;
+    commit(&observed, &values, &key, cancelled, observation)?;
     Ok(DeleteStatus::Deleted)
+}
+
+fn commit(
+    observed: &Observed<'_>,
+    values: &Secrets,
+    key: &Identity,
+    cancelled: &dyn Fn() -> bool,
+    events: &mut Observation<'_>,
+) -> Result<(), SecretsError> {
+    let subject = AgeStore::Shared;
+    let mut state = AgeStoreState::Published;
+    let result = observed.commit(
+        values,
+        key,
+        cancelled,
+        || {
+            events.store(subject, state, AgeStoreState::Replacing);
+            state = AgeStoreState::Replacing;
+        },
+        || rustix::fs::fsync(observed.blobs),
+    );
+    events.committed(subject, state, result)
 }
 
 /// A namespace file as it was read, for the comparison before its replacement.
@@ -276,6 +301,7 @@ impl Observed<'_> {
         values: &Secrets,
         key: &Identity,
         cancelled: &dyn Fn() -> bool,
+        staged: impl FnOnce(),
         confirm: impl FnOnce() -> rustix::io::Result<()>,
     ) -> Result<(), SecretsError> {
         if values.0.is_empty() {
@@ -283,7 +309,7 @@ impl Observed<'_> {
             self.require_unchanged()?;
             fs::remove_file(self.blobs, self.name)?;
         } else {
-            self.replace(values, key, cancelled)?;
+            self.replace(values, key, cancelled, staged)?;
         }
         confirm().map_err(|_| Code::AgeCommitUnconfirmed.into())
     }
@@ -293,8 +319,10 @@ impl Observed<'_> {
         values: &Secrets,
         key: &Identity,
         cancelled: &dyn Fn() -> bool,
+        staged: impl FnOnce(),
     ) -> Result<(), SecretsError> {
         stage(self.blobs, PENDING_BLOB, &format::encrypt(values, key)?)?;
+        staged();
         let published = fs::check_cancelled(cancelled)
             .and_then(|()| self.require_unchanged())
             .and_then(|()| match self.original {
@@ -391,7 +419,7 @@ mod tests {
                 original: stored(&blobs, name)?,
             };
             let failure = observed
-                .commit(&next, &key, &|| false, || Err(rustix::io::Errno::IO))
+                .commit(&next, &key, &|| false, || {}, || Err(rustix::io::Errno::IO))
                 .expect_err("publication succeeded but sync failed");
             assert_eq!(failure.code(), Code::AgeCommitUnconfirmed);
             let visible = stored(&blobs, name)?;

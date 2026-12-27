@@ -7,6 +7,7 @@
 //! path of a Helm 3 or Helm 4 binary to run the ignored test, which repeats them with
 //! the real client.
 
+mod events;
 mod halt;
 mod inputs;
 mod preflight;

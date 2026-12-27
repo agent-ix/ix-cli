@@ -662,6 +662,16 @@ impl Plan {
         provider: &mut impl ApplySession,
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
+        let result = self.apply_releases(provider, continue_on_error);
+        provider.operation_finished(result.as_deref().map_err(DeployError::code));
+        result
+    }
+
+    fn apply_releases(
+        &self,
+        provider: &mut impl ApplySession,
+        continue_on_error: bool,
+    ) -> Result<Vec<ApplyReport>, DeployError> {
         if self.releases.iter().any(|release| release.scope.is_none()) {
             return Err(unavailable(
                 "Every release requires a classified render before apply.",
@@ -1097,6 +1107,9 @@ pub trait ApplySession {
     /// Receive the final report of each planned release in order.
     fn finished(&mut self, _report: &ApplyReport) {}
 
+    /// Receive the terminal report or the stable code of a whole-plan refusal.
+    fn operation_finished(&mut self, _result: Result<&[ApplyReport], DeployErrorCode>) {}
+
     /// Verify remaining workload effects for one confirmed Helm revision.
     ///
     /// Return one row for every rendered workload.
@@ -1156,7 +1169,7 @@ impl Outcome {
 }
 
 /// Redacted result for one planned release.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ApplyReport {
     /// Release selected by the validated plan.
     pub key: ReleaseKey,

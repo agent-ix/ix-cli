@@ -24,6 +24,7 @@ use process_wrap::std::ProcessGroup;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use super::events::{Events, ExchangeEffect, SettingsStage};
 use super::kube::{AUTH, Client, ObjectMetadata};
 use super::{Code, Failure, Report, accounts, required, text};
 
@@ -358,7 +359,12 @@ trait Store {
         before: &Versioned,
         after: &Values,
     ) -> Result<Option<String>, Failure>;
-    fn rollout(&self, versions: &str, timeout: Duration) -> Result<(), Failure>;
+    fn rollout(
+        &self,
+        versions: &str,
+        timeout: Duration,
+        started: &mut dyn FnMut(),
+    ) -> Result<(), Failure>;
 }
 
 impl<E: Executor> Store for Client<'_, E> {
@@ -441,7 +447,12 @@ impl<E: Executor> Store for Client<'_, E> {
         decode_resource(object, &response).map(|resource| resource.version)
     }
 
-    fn rollout(&self, versions: &str, timeout: Duration) -> Result<(), Failure> {
+    fn rollout(
+        &self,
+        versions: &str,
+        timeout: Duration,
+        started: &mut dyn FnMut(),
+    ) -> Result<(), Failure> {
         let before = deployment(self)?;
         if before
             .pointer("/spec/template/metadata/annotations")
@@ -470,6 +481,7 @@ impl<E: Executor> Store for Client<'_, E> {
                 &body,
                 LIMIT,
             )?;
+            started();
         }
         let seconds = format!("--timeout={}s", timeout.as_secs());
         self.call(
@@ -648,16 +660,21 @@ pub(super) fn run(
     request: Request,
     store: &Client<'_, impl Executor>,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+    events: &mut Events<'_>,
 ) -> Result<Report, Failure> {
     store.require_elevated()?;
     if let Command::EmailTest(to) = &request.command {
-        return email_test(store, to);
+        return email_test(store, to, events);
     }
-    run_with(request, store, read)
+    run_observed(request, store, read, events)
 }
 
 #[implements("FR-103-AC-1")]
-fn email_test(client: &Client<'_, impl Executor>, to: &str) -> Result<Report, Failure> {
+fn email_test(
+    client: &Client<'_, impl Executor>,
+    to: &str,
+    events: &mut Events<'_>,
+) -> Result<Report, Failure> {
     let target = email_test_target(client)?;
     let body =
         serde_json::to_vec(&serde_json::json!({"to": to})).map_err(|_| Failure::protocol())?;
@@ -669,7 +686,9 @@ fn email_test(client: &Client<'_, impl Executor>, to: &str) -> Result<Report, Fa
             "The identity deployment changed before the test email was sent.",
         ));
     }
-    post_test_email(client, forward.address()?, &body)?;
+    let sent = post_test_email(client, forward.address()?, &body);
+    events.exchange(ExchangeEffect::TestEmail, &sent);
+    sent?;
     forward.stop()?;
     let mut report = Report::new("Test email sent.");
     report.field("Recipient", to);
@@ -1180,18 +1199,31 @@ fn successful_http_status_line(line: &[u8]) -> bool {
     (200..300).contains(&status)
 }
 
+#[cfg(test)]
+fn run_with(
+    request: Request,
+    store: &impl Store,
+    read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+) -> Result<Report, Failure> {
+    run_observed(request, store, read, &mut Events::new(&mut |_| {}))
+}
+
 #[implements(
     "FR-103-AC-1",
     "FR-103-AC-2",
     "FR-103-AC-3",
     "FR-103-AC-4",
     "FR-103-AC-5",
-    "FR-103-AC-6"
+    "FR-103-AC-6",
+    "FR-207-AC-2",
+    "FR-207-AC-4",
+    "FR-207-AC-5"
 )]
-fn run_with(
+fn run_observed(
     request: Request,
     store: &impl Store,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+    events: &mut Events<'_>,
 ) -> Result<Report, Failure> {
     let mutates = request.mutates();
     let credentials = matches!(
@@ -1216,6 +1248,9 @@ fn run_with(
         }) | Command::SocialAdd(_, true)
     ) {
         store.admit_write(Object::Secret, before_secrets.version.is_some())?;
+    }
+    if mutates {
+        events.settings(SettingsStage::Admitted);
     }
     let mut settings = before.data.clone();
     let mut secrets = before_secrets.data.clone();
@@ -1284,25 +1319,38 @@ fn run_with(
         apply_settings(
             store,
             &before,
-            before_secrets,
             &settings,
-            &secrets,
-            reference,
+            CredentialUpdate {
+                before: before_secrets,
+                desired: &secrets,
+                reference,
+            },
             request.timeout,
+            events,
         )?;
     }
     Ok(report)
 }
 
+struct CredentialUpdate<'a> {
+    before: Versioned,
+    desired: &'a Values,
+    reference: Option<CredentialReference>,
+}
+
 fn apply_settings(
     store: &impl Store,
     before: &Versioned,
-    before_secrets: Versioned,
     settings: &Values,
-    secrets: &Values,
-    reference: Option<CredentialReference>,
+    credential_update: CredentialUpdate<'_>,
     timeout: Duration,
+    events: &mut Events<'_>,
 ) -> Result<(), Failure> {
+    let CredentialUpdate {
+        before: before_secrets,
+        desired: secrets,
+        reference,
+    } = credential_update;
     let credential_changed = &before_secrets.data != secrets;
     let credential = if let Some(reference) = reference {
         let version = if credential_changed {
@@ -1313,6 +1361,9 @@ fn apply_settings(
             before_secrets.version
         }
         .ok_or_else(Failure::protocol)?;
+        if credential_changed {
+            events.settings(SettingsStage::SecretWritten);
+        }
         let value = secrets.get(reference.key()).ok_or_else(Failure::protocol)?;
         let binding = CredentialBinding {
             reference,
@@ -1336,7 +1387,17 @@ fn apply_settings(
                 error
             }
         })?;
-    reconcile(store, &before.data, settings, credential.as_ref(), timeout)
+    if &before.data != settings {
+        events.settings(SettingsStage::ConfigWritten);
+    }
+    reconcile(
+        store,
+        &before.data,
+        settings,
+        credential.as_ref(),
+        timeout,
+        events,
+    )
 }
 
 enum CredentialReference {
@@ -1398,6 +1459,7 @@ fn reconcile(
     desired: &Values,
     credential: Option<&CredentialBinding<'_>>,
     timeout: Duration,
+    events: &mut Events<'_>,
 ) -> Result<(), Failure> {
     let observed = store
         .read(Object::Config)
@@ -1415,12 +1477,16 @@ fn reconcile(
         observed.version.as_deref().unwrap_or("absent"),
         secret_version
     );
-    store.rollout(&versions, timeout).map_err(|error| {
-        partial(
-            &error,
-            "Settings were written. Identity rollout is unresolved.",
-        )
-    })?;
+    store
+        .rollout(&versions, timeout, &mut || {
+            events.settings(SettingsStage::RollingOut);
+        })
+        .map_err(|error| {
+            partial(
+                &error,
+                "Settings were written. Identity rollout is unresolved.",
+            )
+        })?;
     let final_settings = store.read(Object::Config).map_err(|error| {
         partial(
             &error,
@@ -1432,6 +1498,7 @@ fn reconcile(
         binding.check_reference(&final_settings.data)?;
         binding.check_secret(store)?;
     }
+    events.settings(SettingsStage::Settled);
     Ok(())
 }
 
@@ -1607,6 +1674,7 @@ fn email_report(settings: &Values) -> Report {
 
 #[cfg(test)]
 mod tests {
+    mod lifecycle;
     use std::cell::{Cell, RefCell};
     use std::net::TcpListener;
 
@@ -1740,8 +1808,9 @@ mod tests {
             }
         }
 
-        fn rollout(&self, _: &str, _: Duration) -> Result<(), Failure> {
+        fn rollout(&self, _: &str, _: Duration, started: &mut dyn FnMut()) -> Result<(), Failure> {
             self.rollouts.set(self.rollouts.get() + 1);
+            started();
             self.interfere(ChangeStage::DuringRollout);
             Ok(())
         }
@@ -1792,6 +1861,7 @@ mod tests {
             request(Command::EmailTest("person@example.test".into())),
             &client,
             || Err(Failure::protocol()),
+            &mut Events::new(&mut |_| {}),
         );
         assert_eq!(result.err().map(|error| error.code), Some(Code::Denied));
         let log = host

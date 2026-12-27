@@ -392,6 +392,7 @@ pub enum PhaseResult {
 }
 
 /// A stage transition for the host renderer.
+#[derive(Debug)]
 pub struct InitProgress {
     /// Stage being reported.
     pub phase: Phase,
@@ -400,6 +401,7 @@ pub struct InitProgress {
 }
 
 /// Final bootstrap guidance derived from observed state.
+#[derive(Clone, Debug)]
 pub struct InitReport {
     /// Node address for the operator's DNS configuration.
     pub node_ip: Option<IpAddr>,
@@ -410,6 +412,26 @@ pub struct InitReport {
 }
 
 impl<E: Executor> Cluster<'_, E> {
+    /// Converge the selected cluster and send the bootstrap phases and completed report.
+    ///
+    /// # Errors
+    /// Returns the same error as [`Self::init`].
+    pub fn init_with_events<C: CredentialBroker, S: BootstrapServices<C>>(
+        &self,
+        request: &BootstrapRequest,
+        config: &BootstrapConfig,
+        capabilities: BootstrapCapabilities<'_, C, S>,
+        events: &mut impl ix_lifecycle::EventSink<crate::ClusterEvent>,
+    ) -> Result<InitReport, Error> {
+        let result = self.init(request, config, capabilities, |phase| {
+            events.emit(crate::ClusterEvent::Phase(phase));
+        });
+        events.emit(crate::ClusterEvent::Finished(
+            crate::ClusterCompletion::Init(result.as_ref().cloned().map_err(Error::code)),
+        ));
+        result
+    }
+
     /// Converge the selected cluster, then its admitted releases and optional bootstrap identity.
     ///
     /// # Errors
