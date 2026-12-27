@@ -170,7 +170,13 @@ fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
         "board" => [BOARD_SETTINGS, RELAY_SETTINGS, PROXY_SETTINGS].concat(),
         "relay" => [RELAY_SETTINGS, PROXY_SETTINGS].concat(),
         FLOW => FLOW_SETTINGS.to_vec(),
-        "quire" => [QUIRE_SETTINGS, QUOIN_SETTINGS, FLOW_SETTINGS, PROXY_SETTINGS].concat(),
+        "quire" => [
+            QUIRE_SETTINGS,
+            QUOIN_SETTINGS,
+            FLOW_SETTINGS,
+            PROXY_SETTINGS,
+        ]
+        .concat(),
         "quoin" => [QUOIN_SETTINGS, FLOW_SETTINGS, PROXY_SETTINGS].concat(),
         "signet" => SIGNET_SETTINGS.to_vec(),
         "assurance" => [
