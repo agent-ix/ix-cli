@@ -323,6 +323,15 @@ pub(crate) fn pin(
     } else {
         UpdateEvent::Unpinned(&module)
     };
+    if args.get_flag("json") {
+        return write_json(
+            &serde_json::json!({
+                "module": module.to_string(),
+                "pinned": pinned,
+            }),
+            output.stdout,
+        );
+    }
     report(&event, output)
 }
 
