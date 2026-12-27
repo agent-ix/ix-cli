@@ -17,8 +17,11 @@ install contracts.
 ## Behavior
 
 `agent-ix/starter` is an ordinary bundle module in the official catalog. Its
-manifest names the `flow`, `quire` and `quoin` modules at exact versions that
-were tested together. The host has no starter-specific code path. The standard
+manifest names the commands of the `flow`, `quire` and `quoin` modules, and its
+catalog release requires each module at the exact version that was tested with the
+others. The `agent-plugins` repository owns the manifest, in `modules/starter`, beside
+the catalog that pins the versions. The packages of version `<version>` are in the
+GitHub release `starter-v<version>` of that repository. The host has no starter-specific code path. The standard
 download carries the bundle and module archives as the
 [bundled catalog](./FR-186-official-catalog.md), so setup works offline. Setup is
 `ix install agent-ix/starter`, with or without `--offline`. The
