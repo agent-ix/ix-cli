@@ -103,10 +103,12 @@ fn install(
     activate: bool,
 ) -> Test {
     let plan = catalog_plan(installer, packages, activate)?;
-    authority.trust(&plan.requests().collect::<Vec<_>>())?;
+    let approval = plan.authorize(|_| true)?;
+    // Catalog trust also binds the exact source registration.
+    authority.trust_install(&plan, &approval)?;
     installer.install(
         &plan,
-        &plan.authorize(|_| true)?,
+        &approval,
         None,
         ArtifactAccess::Offline,
         &Uninterrupted,
