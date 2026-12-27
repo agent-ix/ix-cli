@@ -25,10 +25,7 @@ use ix_trace_rs::trace;
 use ix_tunnel::{Authority as _, ChartOrigin, ConnectorChart, Error, ErrorCode, InstalledRelease};
 use tempfile::TempDir;
 
-use super::{
-    AutoStart, ConnectorReleaseRemover, HostError, Request, SetupInput, Vault, deployment_error,
-    perform,
-};
+use super::{AutoStart, ConnectorReleaseRemover, HostError, Request, SetupInput, Vault, perform};
 use crate::dispatch::{BuiltinRoute, InvocationOutput, Providers};
 use crate::terminal::Terminal;
 
