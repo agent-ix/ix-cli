@@ -263,15 +263,6 @@ impl Reference {
     }
 }
 
-#[implements("FR-082-AC-1", "FR-082-AC-2", "FR-082-AC-3")]
-pub(crate) fn run(
-    action: &str,
-    args: &ArgMatches,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
-    run_observed(action, args, output, &mut |_| {})
-}
-
 pub(crate) fn run_observed(
     action: &str,
     args: &ArgMatches,

@@ -146,15 +146,6 @@ fn required<'a>(args: &'a ArgMatches, name: &str) -> Result<&'a str, Failure> {
     text(args, name).ok_or_else(|| Failure::invalid("A required identity argument is missing."))
 }
 
-#[implements("FR-095-AC-3", "FR-095-AC-4", "FR-103-AC-1")]
-pub(crate) fn run(
-    route: &[&str],
-    args: &ArgMatches,
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-) -> Result<ExitCode, HostError> {
-    run_observed(route, args, output, &mut |_| {})
-}
-
 pub(crate) fn run_observed(
     route: &[&str],
     args: &ArgMatches,
