@@ -127,6 +127,80 @@ fn doctor_inspection_reports_every_durable_phase_without_changing_files() {
     }
 }
 
+#[trace("FR-213-AC-1")]
+#[test]
+fn killing_an_updater_process_in_each_durable_phase_preserves_inspectable_state() {
+    const CHILD_PHASE: &str = "IX_TEST_UPDATE_INTERRUPT_PHASE";
+    const CHILD_EXECUTABLE: &str = "IX_TEST_UPDATE_INTERRUPT_EXECUTABLE";
+    const CHILD_READY: &str = "IX_TEST_UPDATE_INTERRUPT_READY";
+    const FILTER: &str = "update::journal::tests::killing_an_updater_process_in_each_durable_phase_preserves_inspectable_state";
+
+    if let Some(phase_name) = std::env::var_os(CHILD_PHASE) {
+        let executable = PathBuf::from(std::env::var_os(CHILD_EXECUTABLE).unwrap());
+        let ready = PathBuf::from(std::env::var_os(CHILD_READY).unwrap());
+        let mut transaction =
+            Transaction::begin(&executable, &GitRevision::try_new(FORMER).unwrap()).unwrap();
+        let phase = phase_from_name(phase_name.to_str().unwrap());
+        transaction.set_phase(phase).unwrap();
+        fs::write(ready, b"ready").unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    for phase in [
+        Phase::PreparingCopy,
+        Phase::Prepared,
+        Phase::Installing,
+        Phase::Verifying,
+        Phase::Restoring,
+        Phase::Cleaning,
+    ] {
+        let fixture = Fixture::new();
+        let ready = fixture.root.join("ready");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", FILTER, "--nocapture"])
+            .env(CHILD_PHASE, phase.as_str())
+            .env(CHILD_EXECUTABLE, &fixture.executable)
+            .env(CHILD_READY, &ready)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("updater child exited before {phase:?}: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ready.is_file(), "updater child did not reach {phase:?}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let status = inspect(&fixture.executable).unwrap().unwrap();
+        assert_eq!(status.phase, phase);
+        assert_eq!(
+            fs::read(&fixture.executable).unwrap(),
+            fixture.former_binary
+        );
+        assert_eq!(fs::read(&status.copy).unwrap(), fixture.former_binary);
+        assert!(fixture.journal().is_file());
+        assert!(!status.in_progress);
+        let _keep_directory_alive = &fixture.directory;
+    }
+}
+
+fn phase_from_name(name: &str) -> Phase {
+    match name {
+        "preparing_copy" => Phase::PreparingCopy,
+        "prepared" => Phase::Prepared,
+        "installing" => Phase::Installing,
+        "verifying" => Phase::Verifying,
+        "restoring" => Phase::Restoring,
+        "cleaning" => Phase::Cleaning,
+        _ => panic!("unknown test phase {name}"),
+    }
+}
+
 #[trace("FR-213-AC-2")]
 #[test]
 fn verified_candidate_is_kept_and_cleanup_is_recovered_without_manager_calls() {
