@@ -176,7 +176,9 @@ fn policy_child() -> Test {
             }
         }
         let args = fixture.parse(&["local", "up", "--profile", PROFILE])?;
-        let selection = Selected::deployment(&fixture, &args)?;
+        let (selection, _, _) =
+            Streams::capture(|output| Selected::deployment(&fixture, &args, output));
+        let selection = selection?;
         let rule = selection.rule.ok_or("no rule")?;
         assert_eq!(rule.settings["features.manualExport"], "false");
         assert_eq!(rule.tag, "v1");

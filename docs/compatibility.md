@@ -103,6 +103,29 @@ Each command's `--help` writes to stdout and exits `0`. Listings generally use s
 
 The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-5](../spec/functional/core/FR-020-core-plugin-schema.md#acceptance-criteria). The npm teardown exits `0` after a name mismatch. [FR-006](../spec/functional/local/FR-006-cluster-down.md) specifies a nonzero exit.
 
+## Mismatch record
+
+[mismatches.tsv](../tests/compatibility/mismatches.tsv) has at least one case for each of the 63 commands. Each row has the arguments, the exit status and output streams of npm and Rust, a disposition, the acceptance criterion that decides a difference, and a note.
+
+| Disposition | Meaning |
+| --- | --- |
+| `same` | Both hosts give the same exit status on the same streams. |
+| `differs` | The named criterion requires the Rust result. |
+| `unavailable` | The command is present, but the first Rust release has no identity service to complete it. |
+| `module` | An optional module supplies the command. |
+
+The replay runs every row on both hosts, each time in an empty home without `docker`, `kind`, `kubectl`, Helm, Git or an editor on `PATH`. It fails when a result differs from its row, a command has no row or a criterion does not exist. The record therefore covers refusals and local results. It does not compare effects on a cluster or the text of a message. A row names the criterion for its exit status and streams. The same command can differ in other behavior that another criterion defines.
+
+Most rows move a failure from stdout to stderr. These change the exit status from success to failure, so a script can notice them:
+
+- `local cluster down` when `kind` cannot run.
+- `local auth config` `show` and `list` commands, and `tunnel status`, when the cluster cannot be read.
+- `secrets rm` on the shared age store before a takeover.
+- `logout` and `whoami` without the optional `agent-ix/auth` module.
+- `elements new` without Git.
+
+The [parity report](./parity-report.md) describes the other differences of each command and gives the results of the cluster, terminal, migration, offline and synthetic program suites. The replay prints the median startup time of ten runs of both hosts with `--nocapture`.
+
 ## Settings the npm `ix` stored as true
 
 The baseline reads any nonempty text as true for three settings. A user who
