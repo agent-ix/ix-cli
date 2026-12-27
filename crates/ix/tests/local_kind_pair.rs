@@ -1073,9 +1073,14 @@ fn an_init_installs_the_real_identity_chart() -> Test {
     fs::create_dir_all(&values)?;
     fs::write(
         values.join("auth.yaml"),
-        "global: {imageRegistry: 'localhost:5000'}\nauth-service: {ix-service: {replicaCount: 0}}\npermission-service: {ix-service: {replicaCount: 0}}\n",
+        "auth-service: {ix-service: {replicaCount: 0}}\npermission-service: {ix-service: {replicaCount: 0}}\n",
     )?;
-    let init = pair.ix(name, &["local", "init"]).map_err(|error| {
+    let route = || {
+        let mut init = pair.route(name, &["local", "init"]);
+        init.env("IX_IMAGE_REGISTRY", "localhost:5000");
+        init
+    };
+    let init = run(&mut route()).map_err(|error| {
         let pods = kubectl(&["-n", "auth", "describe", "pods", "-l", IDENTITY_PODS]);
         let logs = kubectl(&["-n", "auth", "logs", "-l", IDENTITY_PODS, "--tail=40"]);
         format!("{error}\n{pods:?}\n{logs:?}")
@@ -1138,7 +1143,7 @@ fn an_init_installs_the_real_identity_chart() -> Test {
     };
     let published = secret()?;
 
-    let again = pair.route(name, &["local", "init"]).output()?;
+    let again = route().output()?;
     assert!(!again.status.success(), "{}", text(&again));
     assert!(
         text(&again).contains("An administrator already exists."),
