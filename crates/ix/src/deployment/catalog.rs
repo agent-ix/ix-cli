@@ -238,7 +238,7 @@ pub(crate) fn list(
         .transpose()?;
     let servers = report
         .iter()
-        .flat_map(|report| report.offers())
+        .flat_map(ix_marketplace::ContributionSearchReport::offers)
         .map(ServerRow::from)
         .collect::<Vec<_>>();
     let shown = if args.get_flag("json") {

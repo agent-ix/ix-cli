@@ -113,7 +113,7 @@ The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-
 | `unavailable` | The command is present, but the first Rust release has no identity service to complete it. |
 | `module` | An optional module supplies the command. |
 
-The replay runs every row on both hosts, each time in an empty home without `docker`, `kind`, `kubectl`, Helm, Git or an editor on `PATH`. It fails when a result differs from its row, a command has no row or a criterion does not exist. The record therefore covers refusals and local results. It does not compare effects on a cluster or the text of a message.
+The replay runs every row on both hosts, each time in an empty home without `docker`, `kind`, `kubectl`, Helm, Git or an editor on `PATH`. It fails when a result differs from its row, a command has no row or a criterion does not exist. The record therefore covers refusals and local results. It does not compare effects on a cluster or the text of a message. A row names the criterion for its exit status and streams. The same command can differ in other behavior that another criterion defines.
 
 Most rows move a failure from stdout to stderr. These change the exit status from success to failure, so a script can notice them:
 
