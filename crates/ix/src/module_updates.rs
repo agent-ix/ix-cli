@@ -221,7 +221,7 @@ pub(crate) fn outdated(
         let credentials = CatalogCredentials::new(&roots);
         let marketplace = Marketplace::try_new(
             configured_sources(roots.user())?,
-            catalog_cache(&roots),
+            catalog_cache(&roots)?,
             fetcher().with_credentials(&credentials),
         )?;
         let authority = AuthorityStore::new(&scope);
@@ -380,7 +380,7 @@ pub(crate) fn update(
     };
     let authority = AuthorityStore::new(&scope);
     let sources = configured_sources(roots.user())?;
-    let cache = catalog_cache(&roots);
+    let cache = catalog_cache(&roots)?;
     let credentials = CatalogCredentials::new(&roots);
     let packages = fetcher().with_credentials(&credentials);
     let artifacts = CatalogArtifacts::new(
@@ -606,7 +606,7 @@ pub(crate) fn cached_behind(roots: &ConfigRoots, fetcher: Fetcher) -> Option<usi
     let rows = installed(&scope).ok()?;
     let marketplace = Marketplace::try_new(
         configured_sources(roots.user()).ok()?,
-        catalog_cache(roots),
+        catalog_cache(roots).ok()?,
         fetcher(),
     )
     .ok()?;

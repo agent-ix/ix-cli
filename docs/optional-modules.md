@@ -79,6 +79,29 @@ name of each asset as its `location`:
 `ix` sends no credential to GitHub, so it can't read a release of a private
 repository.
 
+## Use the private Agent IX catalog
+
+Some Agent IX modules are for customers only. Their catalog is a private GitHub
+repository, so you need a GitHub account that Agent IX gave read access.
+
+Register the catalog once:
+
+```sh
+ix marketplace add private-catalog --kind private --publisher agent-ix \
+  --location https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/ix-index.json \
+  --credential-ref private-catalog/authorization
+ix secrets set private-catalog/authorization
+```
+
+The second command asks for the value of the HTTP `Authorization` header. Enter
+`Bearer`, a space and a GitHub token that can read the repository. `ix` keeps it in
+your [secret store](../spec/functional/secrets/index.md) and sends it only to this
+catalog.
+
+`ix marketplace refresh --source private-catalog` then lists the modules, and
+`ix install` installs them as from any other catalog. The packages are beside the
+index, so no other host is necessary for them.
+
 ## Package the modules
 
 These maintainer commands include the unavailable auth module's source package.

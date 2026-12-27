@@ -63,7 +63,7 @@ pub(crate) fn compose_roots(roots: &ConfigRoots) -> InstalledModules {
         return InstalledModules::default();
     };
     let assignments = crate::secrets::catalog::configured_sources(roots.user())
-        .and_then(|sources| crate::secrets::catalog::catalog_cache(roots).assignments(&sources))
+        .and_then(|sources| crate::secrets::catalog::catalog_cache(roots)?.assignments(&sources))
         .unwrap_or_default();
     InstalledModules::compose(
         ModuleHost {
