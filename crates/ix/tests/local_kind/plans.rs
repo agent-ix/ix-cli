@@ -263,17 +263,16 @@ fn a_failed_rollout_keeps_its_neighbour_and_a_retry_finishes_it() -> Test {
     let repeated = lab.ix(&up)?;
     assert!(repeated.contains("apps/portal: unchanged"), "{repeated}");
 
-    for route in [
-        &["list"][..],
-        &["local", "list"],
-        &["local", "status", "--json"],
-    ] {
+    for route in [&["list"][..], &["local", "list"]] {
         let shown = lab.ix(route)?;
         assert!(
             shown.contains("portal") && shown.contains("docs"),
             "{shown}"
         );
     }
+    // The chart `docs` has no workload, so the status does not list it.
+    let status = lab.ix(&["local", "status", "--json"])?;
+    assert!(status.contains(r#""name":"portal""#), "{status}");
     // A refresh reads the organization, and this host has no way to it.
     let before = objects(&lab)?;
     let refresh = lab
