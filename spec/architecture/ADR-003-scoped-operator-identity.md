@@ -44,7 +44,7 @@ The operator kubeconfig stops being sufficient for `reset-admin`. Recovery uses 
 
 The Service proxy leg from the API server to the pod is plain HTTP inside the cluster. This is accepted for a local cluster. A remote or multi-tenant cluster needs an HTTPS Service target and a new contract version.
 
-Contract version 1 has no operation for `ix local auth config email test`. That route keeps its typed refusal.
+Contract version 1 has no operation for `ix local auth config email test`. That route stays outside the routine operator surface. The host validates the recipient, requires the selected elevated Kubernetes principal, confirms the Deployment has observed its current generation, matches one ready pod to the current Deployment revision and its single settings container, then opens a one-shot port-forward bound to `127.0.0.1`. A Rust HTTP client sends one JSON POST to the specified pod-local email-test path with ambient proxy use and redirects disabled. Cancellation closes the local request and stops/reaps the port-forward before returning. It does not add an operator grant, service token or public route. The path is an integration and fixture contract until a backend release supplies the endpoint. A future least-privilege path can replace this elevated operation only with a separately reviewed contract.
 
 ## Alternatives Considered
 

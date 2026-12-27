@@ -75,9 +75,14 @@ invalid file for any of them fails the run before any pull or install.
 
 ### Output
 
-When a file is applied, the `ix local up` output states the file path in one
-line, `Site values: <path>`, alongside the other preflight lines. When no file
-is present the line is absent.
+In a human-readable preview, `ix local up` shows `Site values: <path>` for
+each planned release that uses the file. After a live deployment, the final
+human-readable report shows that line once per distinct file used by a release
+that converged or was unchanged. A file used only by failed, blocked or
+unstarted releases contributes no line. With no file, the line is absent.
+
+`ix local init` keeps the line in its preflight display. JSON output keeps its
+existing schema.
 
 ## Configuration
 

@@ -6,6 +6,10 @@ type: reference
 
 This compatibility baseline records the npm `ix` command surface at `091ba35d93d3d7b74d9e5813a2f8df3a31171c9c`. Use the observed arguments, streams, exits and state changes to verify the Rust migration.
 
+This inventory is the migration baseline. It does not describe first-release
+availability. The first Rust release has no configured live identity backend,
+so `ix local auth` and the optional `agent-ix/auth` module are unavailable.
+
 The built binary exposes 63 command paths. The [parity plan](https://linear.app/agent-ix/document/ix-command-parity-baseline-and-migration-decisions-850b35e80c96) lists 59 of them. The same Vite build also emits `login`, `logout`, `update` and `whoami`. The [argv fixture](../tests/compatibility/argv.tsv) records each command's usage and complete help flag spellings, including short forms and required options. `--config-root` and `--no-project-config` appear in every help result. Their effects depend on how each command enters `BaseCommand`.
 
 ## Compatibility matrix
@@ -80,7 +84,7 @@ Each command's `--help` writes to stdout and exits `0`. Listings generally use s
 
 ## Porting decisions
 
-- Keep the 59 planned paths in the compatibility inventory. Standard installs include `local auth`. The observed `login`, `logout` and `whoami` are the optional service-auth surface under [FR-021](../spec/functional/core/FR-021-ix-login.md), [FR-022](../spec/functional/core/FR-022-ix-whoami.md) and [FR-023](../spec/functional/core/FR-023-ix-logout.md).
+- Keep the 59 planned paths in the compatibility inventory. `local auth` remains an integration target and is unavailable in the first Rust release because no live backend is configured. `login`, `logout` and `whoami` remain the optional service-auth surface under [FR-021](../spec/functional/core/FR-021-ix-login.md), [FR-022](../spec/functional/core/FR-022-ix-whoami.md) and [FR-023](../spec/functional/core/FR-023-ix-logout.md), and are also unavailable in that release.
 - Local identity routes bind to the verified cluster and their operation-specific authority. The Rust design preserves explicit one-time results and maps incomplete effects to typed recovery outcomes. Scoped production access depends on an admitted provider for the operation. [Local identity design](../plan/age-2353-local-identity.md), [target authority](../spec/functional/local/FR-095-bind-local-identity-authority.md), [credential I/O](../spec/functional/local/FR-104-protect-local-identity-secret-io.md)
 - The dedicated `local init` identity stage runs after readiness. It records whether the administrator was seeded, already present or left with unresolved publication. [Administrator bootstrap](../spec/functional/local/FR-096-seed-local-identity-after-readiness.md)
 - Preserve the dispatch from `up`, `down` and `list` to local service commands. `down` follows [FR-035](../spec/functional/local/FR-035-halt-all-image-mode.md). Cluster deletion has its own two-stage confirmation under [FR-006](../spec/functional/local/FR-006-cluster-down.md) and [NFR-002](../spec/non-functional/local/NFR-002-destructive-operation-confirmation.md).

@@ -107,7 +107,7 @@ The optional ones come from modules that you install:
 
 | Module | Commands |
 |---|---|
-| `agent-ix/auth` | `login`, `logout`, `whoami` |
+| `agent-ix/auth` | `login`, `logout`, `whoami` (unavailable in the first Rust release) |
 | `agent-ix/flow` | `flow` |
 | `agent-ix/board` | `board` |
 | `agent-ix/relay` | `relay` |
@@ -116,6 +116,10 @@ The archive tool includes `board` and `relay` only when the archived binary
 names their providers in a clean environment.
 
 See [Optional modules](./optional-modules.md).
+
+The first Rust release has no configured live identity backend. Its `ix local
+auth` group and `agent-ix/auth` module commands are unavailable. The retained
+auth documentation describes the contract and planned integration only.
 
 ## Before a public release
 

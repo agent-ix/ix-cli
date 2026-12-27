@@ -141,7 +141,7 @@ fn required<'a>(args: &'a ArgMatches, name: &str) -> Result<&'a str, Failure> {
     text(args, name).ok_or_else(|| Failure::invalid("A required identity argument is missing."))
 }
 
-#[implements("FR-095-AC-3", "FR-095-AC-4")]
+#[implements("FR-095-AC-3", "FR-095-AC-4", "FR-103-AC-1")]
 pub(crate) fn run(
     route: &[&str],
     args: &ArgMatches,
@@ -149,11 +149,6 @@ pub(crate) fn run(
 ) -> Result<ExitCode, HostError> {
     let request = Operation::parse(route, args)?;
     let executor = SystemExecutor::process()?;
-    if let Operation::Account(request) = &request
-        && !request.has_provider()
-    {
-        return Err(Failure::missing_provider().into());
-    }
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
     let ambient = crate::cluster::Ambient::capture()?;
     let cluster = Cluster::connect(&executor, target, ambient.environment())?;
@@ -203,9 +198,7 @@ impl Operation {
         Ok(match route {
             ["reset-admin"] => Self::Recover(admin::Selector::parse(text(args, "user"))?),
             ["kubeconfig", "issue"] => Self::Issue(kube::Issue::parse(args)?),
-            ["config", route @ ..] if route != ["email", "test"] => {
-                Self::Settings(settings::Request::parse(route, args)?)
-            }
+            ["config", route @ ..] => Self::Settings(settings::Request::parse(route, args)?),
             _ => Self::Account(accounts::Request::parse(route, args)?),
         })
     }
@@ -451,8 +444,8 @@ mod tests {
     }
 
     #[test]
-    #[trace("FR-095-AC-3", "FR-104-AC-2", "FR-104-AC-3")]
-    fn native_dispatch_refuses_the_route_without_a_provider_before_any_request() {
+    #[trace("FR-103-AC-1", "FR-104-AC-2", "FR-104-AC-3")]
+    fn email_test_rejects_an_invalid_recipient_before_cluster_access() {
         let args = [
             "ix",
             "local",
@@ -460,7 +453,7 @@ mod tests {
             "config",
             "email",
             "test",
-            "synthetic-do-not-log@example.test",
+            "invalid-synthetic-do-not-log",
         ]
         .map(OsString::from);
         let mut stdout = Vec::new();
@@ -472,10 +465,10 @@ mod tests {
             &mut stderr,
             &crate::terminal::Terminal::piped(),
         );
-        assert_eq!(exit, ExitCode::FAILURE);
+        assert_eq!(exit, ExitCode::from(2));
         assert_eq!(stdout.len(), 0);
         let stderr = String::from_utf8_lossy(&stderr);
-        assert!(stderr.contains("admitted local identity provider"));
-        assert!(!stderr.contains("synthetic-do-not-log"));
+        assert!(stderr.contains("An email address is required."), "{stderr}");
+        assert!(!stderr.contains("invalid-synthetic-do-not-log"));
     }
 }
