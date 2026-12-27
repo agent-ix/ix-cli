@@ -475,13 +475,24 @@ fn auth() -> Command {
             option("groups"),
             integer_option("ttl"),
         ]),
-        group("kubeconfig", "Manage operator kubeconfigs").subcommand(
+        group("kubeconfig", "Manage operator kubeconfigs").subcommands([
             leaf("issue", "Issue an operator kubeconfig").args([
                 option("output").short('o').required(true),
                 option("context-name"),
                 flag("force"),
             ]),
-        ),
+            leaf(
+                "rotate",
+                "Revoke every operator kubeconfig and replace the credential",
+            )
+            .args([
+                flag("reissue").help("Write a new kubeconfig to --output after the rotation"),
+                option("output")
+                    .short('o')
+                    .help("Destination of the new kubeconfig, which is replaced"),
+                flag("force").help("Do not ask for confirmation"),
+            ]),
+        ]),
         leaf("reset-admin", "Reset the local administrator password").arg(option("user")),
         leaf("reset-user", "Reset a local user password").args([email(), integer_option("ttl")]),
         leaf("rotate-password", "Rotate a local user password").args([
