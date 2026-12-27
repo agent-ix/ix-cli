@@ -1,6 +1,6 @@
 ---
 type: how-to
-description: Run an OpenShell sandbox on an Ubuntu workstation with Docker.
+description: Run OpenShell on Ubuntu and manage a local Kubernetes workload profile with Rust ix.
 ---
 
 # Run OpenShell locally
@@ -80,40 +80,143 @@ local access and follow upstream instructions for the TLS bundle and user
 authentication. Register the gateway as `openshell-k8s` to keep it distinct
 from the workstation gateway.
 
-## Use an installed profile with Rust ix
+## Install an opt-in workload profile
 
-Rust ix can apply installed profiles. The Snap gateway above remains a user
-service. Installing it does not register an ix module. Keep the cluster-scoped
-Agent Sandbox controller outside the lifecycle of a workload release.
+Use Rust ix 0.1.1, Helm 3 and an authorized disposable kind cluster.
+The Snap gateway, Agent Sandbox controller and workload release have
+separate lifecycles. Install the controller and CRDs before deploying a
+workload that needs them.
 
-Use a provider's reviewed module directory with a packaged Helm chart and
-an explicit opt-in profile. The example names below are placeholders.
-Use a disposable, authorized kind cluster. A plan needs Docker and cluster
-discovery even when it makes no changes.
+Use a reviewed local module directory at `./module` with its packaged Helm
+chart and opt-in profile. Set `IX_KIND_CLUSTER_NAME` to the intended kind
+cluster and export it for ix. Verify its name with `kind get clusters`.
+Set `PROFILE` to the module's qualified profile name, such as
+`example/sandbox:offline`, and `TAG` to the approved image tag. For a
+managed machine, ask the administrator to check the exact profile and
+artifact against the [settings matrix](local-profiles.md#managed-settings-matrix).
+
+Open a dedicated shell and create a temporary lab directory. Use this
+config root for every ix command below. Confirm the first module list is
+empty before linking.
 
 ```sh
+LAB="$(mktemp -d)"
+export IX_CONFIG_ROOT="$LAB/config"
+ix --version
+kind get clusters
+ix modules --json
 ix module validate ./module
 ix link ./module --inactive
 ix modules
-ix rollback ORIGINAL_RECEIPT
-ix local up --profile example/sandbox:offline --plan
 ```
 
-Review the artifact digest before approving the link. Substitute the receipt
-printed by `ix modules`. Rollback activates a retained receipt. Inspect the
-namespace and release in the plan before any deployment. See the
-[profile guide](local-profiles.md) for catalog installation and apply.
+Compare the artifact digest in the link prompt with the reviewed artifact
+before approving. Keep the linked directory intact. Save the receipt from
+`ix modules` as `ORIGINAL_RECEIPT`. A profile distributed inactive should
+be refused until that receipt is activated. Docker and kind discovery must
+work even for a preview.
 
-For an upgrade, validate the next directory, link it and preview again.
-Restore the original selection with `ix rollback ORIGINAL_RECEIPT`.
-A rollback changes the active module. Reconcile an existing release separately.
-Use `ix modules authority --json` to identify an exact artifact for
-`ix modules revoke --artifact DIGEST`. Confirm the profile is refused in a
-new process. Restore trust only after reviewing and approving the link again.
+```sh
+ix local up --profile "$PROFILE" --tag "$TAG" --plan --json
+ix rollback "$ORIGINAL_RECEIPT"
+ix local up --profile "$PROFILE" --tag "$TAG" --plan --json
+```
 
-Remove an authorized test release with Helm in its original cluster and
-namespace. Then run `ix uninstall ORIGINAL_RECEIPT UPGRADE_RECEIPT` with
-the actual retained receipt IDs. Check `ix modules` and confirm the old
-profile is unavailable. Module removal leaves cluster resources and the Snap
-gateway alone. See [module recovery](module-recovery.md) for interrupted
-operations. Never remove a shared gateway as part of a profile test.
+Check that the second preview lists the expected releases and namespaces.
+If discovery fails, check Docker, the kind cluster name, and the cluster's
+kubeconfig. If the profile remains unavailable, check its active receipt and
+artifact trust. If machine policy refuses it, have the administrator check
+the rule before trying again.
+
+Before applying, record `IX_KIND_CLUSTER_NAME`, `PROFILE`, the active
+receipt, the image tag, and the approved release list. Export kubeconfig
+for the same kind cluster to the private lab directory. Confirm its
+context and set `KUBE_CONTEXT` to that name.
+
+```sh
+kind get kubeconfig --name "$IX_KIND_CLUSTER_NAME" > "$LAB/kubeconfig"
+kubectl --kubeconfig "$LAB/kubeconfig" config current-context
+```
+
+For an authorized apply, run the same `ix local up` command without
+`--plan`. Check every release. Set `RELEASE` and `NAMESPACE` to
+`key.name` and `key.namespace` from its JSON preview row.
+
+```sh
+helm status "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE"
+helm history "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE"
+```
+
+Record the healthy Helm revision and run the workload's documented health
+check before accepting the deployment. For an OpenShell gateway, use
+`openshell status --gateway openshell-k8s` after registering the Kubernetes
+gateway as described above.
+
+## Upgrade and roll back
+
+Stage the upgrade in a separate directory such as `./module-next`.
+Validate it and link it inactive. Keep the original version available.
+On a managed host, have the administrator approve the candidate digest,
+chart, defaults and settings before activation. Save the new receipt as
+`UPGRADE_RECEIPT` and set `TAG` to the approved image tag for that version.
+
+```sh
+ix module validate ./module-next
+ix link ./module-next --inactive
+ix modules
+ix rollback "$UPGRADE_RECEIPT"
+ix local up --profile "$PROFILE" --tag "$TAG" --plan --json
+```
+
+Review release names, namespaces, and any change in required services before
+applying. Apply only after authorization and repeat the health checks.
+
+To recover the original selection, have the administrator restore its
+reviewed policy entry where applicable. Set `TAG` back to the original
+approved tag, approve activation of `ORIGINAL_RECEIPT`, and preview the
+restored plan.
+
+```sh
+ix rollback "$ORIGINAL_RECEIPT"
+ix local up --profile "$PROFILE" --tag "$TAG" --plan --json
+```
+
+Receipt rollback restores the module selection and its defaults. For an
+already changed cluster, reconcile each release separately. Apply the
+restored plan if it covers the intended releases and the recovery is
+authorized. If the workload's recovery procedure calls for Helm rollback,
+have the authorized cluster operator select the exact known-good revision
+from Helm history and set `REVISION` to its number. Check release health
+again. Restore application data separately when required by the workload.
+
+```sh
+helm rollback "$RELEASE" "$REVISION" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --wait
+```
+
+## Withdraw access and remove the profile
+
+Use `ix modules authority --json` to identify the artifact digest. To
+disable trust for that artifact, review and approve
+`ix modules revoke --artifact "$DIGEST"` with the exact digest. Confirm
+refusal in a new preview. On a managed host, an administrator can instead
+withdraw the profile's policy entry. To restore artifact trust, validate
+the unchanged reviewed module and approve `ix link` for its directory.
+To restore a policy entry, have the administrator publish the reviewed
+rule again. Confirm recovery with a new preview. See
+[module recovery](module-recovery.md) if publication or removal was interrupted.
+
+For cleanup, have the cluster operator remove each authorized test release
+in its original context and namespace. Then approve removal of all receipts
+created by the test.
+
+```sh
+helm uninstall "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --wait
+ix uninstall "$ORIGINAL_RECEIPT" "$UPGRADE_RECEIPT"
+ix modules
+```
+
+Pass only receipts actually created. Check that the releases and any
+chart-owned resources are gone, and confirm that the old profile is
+unavailable. Retire a dedicated gateway or its controller only under its
+own removal procedure. Remove the lab directory, including its kubeconfig
+and isolated ix state, and close the dedicated shell.

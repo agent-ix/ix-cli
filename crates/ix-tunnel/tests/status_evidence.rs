@@ -71,8 +71,8 @@ fn status_keeps_release_and_ingress_decode_failures_distinct() -> TestResult {
         let report = world.status()??;
         assert_eq!(report.exposures.len(), 1, "{resource}");
         assert_eq!(
-            report.exposures[0].exposure,
-            ExposureState::Unknown { reason },
+            report.exposures.first().map(|row| &row.exposure),
+            Some(&ExposureState::Unknown { reason }),
             "{resource}"
         );
         assert!(matches!(report.summary, StatusSummary::Error { .. }));

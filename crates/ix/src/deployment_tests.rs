@@ -21,6 +21,7 @@ use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{
     Cluster, Context, DeploymentContext, Environment, HostPorts, KubernetesApi, Target,
 };
+use ix_config::ConfigRoots;
 use ix_deploy::synthetic::{Api, Host, with_state};
 use ix_deploy::{DeployErrorCode, HaltTarget, ReleaseKey};
 use ix_discovery::{
@@ -33,7 +34,10 @@ use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, Installer, LocalArtifacts, Revocation,
     Uninterrupted,
 };
-use ix_marketplace::{ArtifactDigest, InstallScope};
+use ix_marketplace::{
+    ArtifactDigest, CatalogError, CatalogSource, CatalogSourceId, InstallScope, LocalCatalogPath,
+    PublisherId, SourceLocation,
+};
 use ix_module::protocol::{BrokerFailure, JsonObject};
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Keyring, Presence, SecretValue,
@@ -103,6 +107,8 @@ pub(super) struct Registry {
     /// Manifest and archive of each further package.
     pub(super) others: Vec<(Vec<u8>, Vec<u8>)>,
     unavailable: AtomicBool,
+    /// Whether the registry refuses the anonymous resolution of a repository.
+    private: bool,
     reads: AtomicUsize,
 }
 
@@ -159,10 +165,15 @@ impl PublicChartSource for Registry {
         _: &GhcrOrganization,
         _: &ChartRepository,
     ) -> Result<Chart, DiscoveryError> {
-        Err(DiscoveryError::new(
-            DiscoveryErrorCode::FetchFailed,
-            "unexpected public selection",
-        ))
+        let (code, message) = if self.private {
+            (DiscoveryErrorCode::Authentication, "synthetic refusal")
+        } else {
+            (
+                DiscoveryErrorCode::FetchFailed,
+                "unexpected public selection",
+            )
+        };
+        Err(DiscoveryError::new(code, message))
     }
 
     fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
@@ -331,9 +342,15 @@ pub(super) struct Fixture {
     token: Option<&'static str>,
     /// Uses of the cluster, its API or the registry through a production entry point.
     reached: AtomicUsize,
+    /// Marketplace registrations of this host.
+    sources: Vec<CatalogSource>,
 }
 
 impl Systems for Fixture {
+    fn catalog_sources(&self, _: &ConfigRoots) -> Result<Vec<CatalogSource>, CatalogError> {
+        Ok(self.sources.clone())
+    }
+
     fn up_policy(&self) -> Result<Option<super::managed::Policy>, ix_deploy::DeployError> {
         use std::os::unix::fs::MetadataExt as _;
         let uid = self.root.path().metadata().unwrap().uid();
@@ -381,6 +398,7 @@ impl Fixture {
             password: None,
             token: None,
             reached: AtomicUsize::new(0),
+            sources: Vec::new(),
         })
     }
 
@@ -462,7 +480,9 @@ impl Fixture {
 
     fn deploy(&self, options: &[&str]) -> Ran {
         let args = self.parse(&[&["local", "up"], options].concat())?;
-        let selected = Selected::deployment(self, &args)?;
+        let (selected, _, notes) =
+            Streams::capture(|output| Selected::deployment(self, &args, output));
+        let selected = selected?;
         let inputs = self.inputs(&args)?;
         let request = Request {
             certificates: Duration::from_secs(1),
@@ -473,7 +493,7 @@ impl Fixture {
             continue_on_error: args.get_flag("continue-on-error"),
             presentation: live::Presentation::up(&args),
         };
-        Ok(Streams::capture(|output| {
+        let (exit, stdout, stderr) = Streams::capture(|output| {
             self.connect(|executor, cluster| {
                 let providers = Providers {
                     executor,
@@ -497,7 +517,8 @@ impl Fixture {
                 )
                 .map(|(exit, _)| exit)
             })
-        }))
+        });
+        Ok((exit, stdout, notes + &stderr))
     }
 
     fn halt(&self, names: &[&str]) -> Ran {
@@ -1048,7 +1069,8 @@ fn a_list_groups_filters_and_warns_when_nothing_matches() -> Test {
     let catalog = fixture.catalog()?;
     let shown = |filters: Filters<'_>| -> Result<String, Box<dyn Error>> {
         let found = catalog.load(&fixture.registry, DiscoveryMode::CacheFirst)?;
-        let (exit, stdout, _) = Streams::capture(|output| catalog::show(&found, &filters, output));
+        let (exit, stdout, _) =
+            Streams::capture(|output| catalog::show(&found, &filters, &[], output));
         assert_eq!(exit?, ExitCode::SUCCESS);
         Ok(stdout)
     };
@@ -1103,18 +1125,223 @@ fn the_json_catalog_reports_selected_deployables_without_reading_the_cluster() -
         read(&["--role", "app"])?,
         json!({"deployables": [
             {"name": "suite", "version": "3.0.0", "role": "app", "tags": ["core"]}
-        ]}),
+        ], "servers": []}),
     );
-    assert_eq!(read(&["--tag", "absent"])?, json!({"deployables": []}));
+    assert_eq!(
+        read(&["--tag", "absent"])?,
+        json!({"deployables": [], "servers": []})
+    );
     assert_eq!(fixture.registry.reads(), 1);
     assert_eq!(
         read(&["--role", "service", "--refresh"])?,
         json!({"deployables": [
             {"name": "zebra", "version": "2.0.0", "role": "service", "tags": ["core"]}
-        ]}),
+        ], "servers": []}),
     );
     assert_eq!(fixture.registry.reads(), 2);
     assert_eq!(fixture.reached.load(Ordering::Relaxed), 3);
+    Ok(())
+}
+
+/// Register a local marketplace of the publisher `acme` that advertises these servers,
+/// each as `name` or `name@version`.
+fn advertise(fixture: &mut Fixture, source: &str, servers: &[&str]) -> Test {
+    let directory = fixture.root.path().join(source);
+    fs::create_dir_all(&directory)?;
+    let entries = servers
+        .iter()
+        .map(|server| server.split_once('@').unwrap_or((server, "1.2.0")))
+        .map(|(name, version)| {
+            json!({
+                "name": format!("{name}-kit"),
+                "version": version,
+                "contributions": ["server"],
+                "release": {
+                    "artifacts": [{
+                        "platform": "linux/x86_64",
+                        "digest": format!("sha256:{}", "a".repeat(64)),
+                    }],
+                    "dependencies": [],
+                    "contributions": [{"key": {"kind": "server", "name": name}, "members": []}],
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    let index = json!({"schema_version": 1, "publisher": "acme", "entries": entries});
+    let path = directory.join("ix-index.json");
+    fs::write(&path, index.to_string())?;
+    fixture.sources.push(CatalogSource::new(
+        CatalogSourceId::try_new(source)?,
+        PublisherId::try_new("acme")?,
+        SourceLocation::Local {
+            path: LocalCatalogPath::try_new(&path)?,
+        },
+    ));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-092-AC-4", "FR-162-AC-14")]
+fn the_catalog_lists_marketplace_servers_beside_the_charts() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@3.0.0#apps"])?;
+    advertise(&mut fixture, "tools", &["search"])?;
+    let list = |fixture: &Fixture, options: &[&str]| -> Ran {
+        let args = fixture.parse(&[&["local", "catalog"], options].concat())?;
+        Ok(Streams::capture(|output| {
+            catalog::list(fixture, &args, output)
+        }))
+    };
+
+    let (exit, stdout, _) = list(&fixture, &["--json"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS);
+    let report: Value = serde_json::from_str(&stdout)?;
+    assert_eq!(report.pointer("/deployables/0/name"), Some(&json!("suite")));
+    let mut server = report
+        .pointer("/servers/0")
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or("the catalog has no server")?;
+    assert!(server.remove("age_seconds").is_some());
+    assert_eq!(
+        Value::Object(server),
+        json!({
+            "name": "search", "module": "acme/search-kit", "source": "tools",
+            "version": "1.2.0", "origin": "fetched",
+        })
+    );
+    let (exit, stdout, _) = list(&fixture, &[])?;
+    assert_eq!(exit?, ExitCode::SUCCESS);
+    assert!(place(&stdout, "suite")? < place(&stdout, "acme/search-kit")?);
+    place(&stdout, "cached, ")?;
+    place(&stdout, "1 marketplace server(s).")?;
+    let (_, stdout, _) = list(&fixture, &["--role", "app"])?;
+    assert!(!stdout.contains("search-kit"), "{stdout}");
+
+    // An unreadable source keeps the other rows and is no complete result.
+    advertise(&mut fixture, "broken", &[])?;
+    fs::write(fixture.root.path().join("broken/ix-index.json"), "{")?;
+    let (exit, stdout, stderr) = list(&fixture, &[])?;
+    assert_eq!(exit?, ExitCode::from(1));
+    place(&stdout, "acme/search-kit")?;
+    place(&stderr, "invalid marketplace index")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-092-AC-5")]
+fn up_refuses_a_name_that_a_marketplace_server_shares_before_an_effect() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(
+        &mut fixture,
+        &["service/first@1.0.0#apps", "app/suite@1.0.0#apps"],
+    )?;
+    advertise(&mut fixture, "tools", &["first", "search@1.1.0", "search"])?;
+    let refused = |fixture: &Fixture, name: &str| -> Result<HostError, Box<dyn Error>> {
+        let (exit, stdout, _) = fixture.deploy(&[name])?;
+        assert_eq!(stdout, "");
+        assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+        Ok(exit.err().ok_or("the deployment was not refused")?)
+    };
+    let code = |error: &HostError| match error {
+        HostError::Discovery(error) => Some(error.code()),
+        _ => None,
+    };
+
+    let error = refused(&fixture, "first")?;
+    assert_eq!(code(&error), Some(DiscoveryErrorCode::Ambiguous));
+    place(&error.to_string(), "oci://ghcr.io/")?;
+    // Two versions of one server are one server.
+    let error = refused(&fixture, "search")?;
+    assert_eq!(code(&error), Some(DiscoveryErrorCode::Inactive));
+    place(&error.to_string(), "--server acme/search-kit:search")?;
+    // A name in neither catalog keeps the refusal of the chart selection.
+    assert_eq!(code(&refused(&fixture, "absent")?), None);
+
+    // Two modules with a server of one name leave the choice to the operator.
+    advertise(&mut fixture, "other", &["search"])?;
+    let index = fixture.root.path().join("other/ix-index.json");
+    fs::write(
+        &index,
+        fs::read_to_string(&index)?.replace("search-kit", "find-kit"),
+    )?;
+    let error = refused(&fixture, "search")?;
+    assert_eq!(code(&error), Some(DiscoveryErrorCode::Ambiguous));
+
+    // A chart that no server shares still deploys.
+    let (exit, stdout, stderr) = fixture.deploy(&["suite"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    fixture.api.take_writes();
+
+    advertise(&mut fixture, "broken", &[])?;
+    fs::write(fixture.root.path().join("broken/ix-index.json"), "{")?;
+    let error = refused(&fixture, "suite")?;
+    assert_eq!(code(&error), Some(DiscoveryErrorCode::IncompleteCatalog));
+    place(&error.to_string(), "broken")?;
+    Ok(())
+}
+
+#[test]
+#[trace("FR-092-AC-5", "FR-107-AC-7")]
+fn a_private_chart_that_shares_its_name_with_a_server_deploys_by_its_repository() -> Test {
+    const SUITE: &str = "oci://ghcr.io/agent-ix/charts/suite";
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    advertise(&mut fixture, "tools", &["suite"])?;
+    let refusal = |fixture: &Fixture, options: &[&str]| -> Result<_, Box<dyn Error>> {
+        let (exit, _, _) = fixture.deploy(options)?;
+        assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+        match exit {
+            Err(HostError::Discovery(error)) => Ok(error.code()),
+            other => Err(format!("no discovery refusal: {other:?}").into()),
+        }
+    };
+    assert_eq!(
+        refusal(&fixture, &["suite"])?,
+        DiscoveryErrorCode::Ambiguous
+    );
+    // Another failure than a refused access never selects the cataloged pin.
+    assert_eq!(
+        refusal(&fixture, &[SUITE])?,
+        DiscoveryErrorCode::FetchFailed
+    );
+
+    fixture.registry.private = true;
+    for repository in ["agent-ix/charts/other", "other/charts/suite"] {
+        let selected = format!("oci://ghcr.io/{repository}");
+        assert_eq!(
+            refusal(&fixture, &[&selected])?,
+            DiscoveryErrorCode::Authentication
+        );
+    }
+    assert_eq!(
+        refusal(&fixture, &[SUITE, "--offline"])?,
+        DiscoveryErrorCode::OfflineCacheMiss
+    );
+    let (exit, stdout, stderr) = fixture.deploy(&[SUITE])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    assert!(!fixture.api.take_writes().is_empty());
+
+    // The stored bytes of the pin serve the same selection without the registry.
+    fixture.registry.fail();
+    let (exit, stdout, stderr) = fixture.deploy(&[SUITE, "--offline"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    Ok(())
+}
+
+#[test]
+#[trace("FR-092-AC-5", "FR-186-AC-3")]
+fn up_names_the_unpublished_official_catalog_in_one_note() -> Test {
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    let (exit, stdout, stderr) = fixture.deploy(&["suite"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    assert!(!stderr.contains("no published index"), "{stderr}");
+
+    fixture.sources.push(CatalogSource::official()?);
+    let (exit, stdout, stderr) = fixture.deploy(&["suite", "--offline"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    assert_eq!(stderr.matches("no published index").count(), 1, "{stderr}");
     Ok(())
 }
 

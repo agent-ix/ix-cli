@@ -20,8 +20,8 @@ variables listed for that module in addition to the
 ## Behavior
 
 Without this, `ix board` and `ix relay` lose credentials and session identity
-that `ix-board` and `agent-msg` read when run by name, and `ix quire` finds
-other modules than `quire`.
+that `ix-board` and `agent-msg` read when run by name, `ix quire` finds
+other modules than `quire`, and `ix flow` opens other runs than `ix-flow`.
 
 | Module | Purpose | Additional variables |
 |---|---|---|
@@ -31,6 +31,7 @@ other modules than `quire`.
 | `agent-ix/relay` | Session and relay | `HERDR_ENV`, `HERDR_PANE_ID`, `IX_RELAY_*`, `AGENT_MSG_ROLE`, `CODEX_HOME`, `CODEX_THREAD_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`, `DBUS_SESSION_BUS_ADDRESS` |
 | `agent-ix/relay` | Board queries, Herdr and SSH | `LINEAR_API_KEY`, `IX_BOARD_*`, `HERDR_SERVER`, `HERDR_SOCKET_PATH`, `SSH_AUTH_SOCK` |
 | `agent-ix/relay` | Proxy | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms |
+| `agent-ix/flow` | Directories of runs and settings, Node program for custom checks | `IX_FLOW_STATE_DIR`, `IX_FLOW_CONFIG_ROOT`, `IX_FLOW_NODE` |
 | `agent-ix/quire` | Module and schema roots, self-test programs | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUIRE_SELFTEST_CACHE_DIR` |
 | `agent-ix/quire` | `quire validate` can start `quoin` | Every variable of `agent-ix/quoin` |
 | `agent-ix/quoin` | Module and schema roots | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUOIN_MODULE_PATHS`, `QUOIN_SEMANTIC_ROOT` |
@@ -50,6 +51,10 @@ can register a source under any publisher name.
 The build facts are listed by name, because a `CARGO_*` prefix would also pass
 registry tokens. Token variables such as `GITHUB_TOKEN` are not in the lists of
 `agent-ix/quire` and `agent-ix/quoin`: `gh` uses its own stored login.
+
+`IX_FLOW_BINARY` and `IX_FLOW_VERSION` are not in the list of `agent-ix/flow`. The
+npm package of `ix-flow` sets them for its own program, and they would replace the
+program or the version of the module.
 
 The list belongs to the host's assignment. A manifest cannot extend it. The
 list of a private module comes with its assignment under

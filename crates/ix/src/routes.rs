@@ -120,6 +120,19 @@ fn modules() -> Command {
                 option("audience").required(true),
                 option("secret"),
             ]),
+            leaf(
+                "lock",
+                "Write the exact versions of modules and their dependencies to a lockfile",
+            )
+            .args([
+                required("module", "MODULE").num_args(1..),
+                option("output")
+                    .required(true)
+                    .value_name("FILE")
+                    .value_parser(value_parser!(PathBuf))
+                    .help("Write the lockfile here. `ix install --lock FILE` installs it"),
+                flag("offline").help("Use cached catalogs only"),
+            ]),
             leaf("repair", "Recover the selected module scope"),
             leaf("revoke", "Withdraw module trust or one operation grant")
                 .args([
@@ -718,6 +731,7 @@ pub(crate) mod tests {
                 "module validate",
                 "modules authority",
                 "modules grant",
+                "modules lock",
                 "modules pin",
                 "modules repair",
                 "modules revoke",

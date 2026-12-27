@@ -14,11 +14,11 @@ use ix_config::ConfigRoots;
 use ix_trace_rs::trace;
 
 use super::record::{Record, orphans, reserve};
-use super::redact::Redactor;
 use super::selection;
 use super::session::{Environment, Event, Failure, Remaining, Report, Session, State};
 use super::system::{System, supervise};
 use super::teardown::Places;
+use ix_cluster::Redactor;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 

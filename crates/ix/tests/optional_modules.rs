@@ -87,9 +87,7 @@ impl Site {
             "ix-auth",
             &["ix-auth-login", "ix-auth-logout", "ix-auth-whoami"],
         );
-        let flow = site.module("ix-flow-adapter", &["ix-flow-adapter"]);
-        // The fixture case only needs a program that accepts `--version`.
-        symlink("/bin/true", site.program("ix-flow")).unwrap();
+        let flow = site.flow();
         for module in [&auth, &flow] {
             let module = module.to_str().unwrap();
             for action in ["validate", "test"] {
@@ -99,7 +97,6 @@ impl Site {
             let package = ["module", "package", module, "--output-dir"];
             success(&site.run(&[&package[..], &[catalog.to_str().unwrap()]].concat()));
         }
-        fs::remove_file(site.program("ix-flow")).unwrap();
         for module in [auth, flow] {
             success(&answer(
                 site.command(&["link", module.to_str().unwrap()]),
@@ -120,14 +117,32 @@ impl Site {
             fs::copy(source.join(file), module.join(file)).unwrap();
         }
         for name in executables {
-            // The debug information alone exceeds the package limit.
-            let stripped = Command::new("strip")
-                .arg("-o")
-                .arg(module.join("bin").join(name))
-                .arg(example(&format!("packaged-{name}")))
-                .status();
-            assert!(stripped.unwrap().success());
+            strip(
+                &example(&format!("packaged-{name}")),
+                &module.join("bin").join(name),
+            );
         }
+        module
+    }
+
+    /// Assembles a flow module that contains a fixture in place of the `ix-flow` program.
+    fn flow(&self) -> PathBuf {
+        let module = self.build.path().join("flow");
+        fs::create_dir_all(module.join("bin")).unwrap();
+        strip(&example("module-fixture"), &module.join("bin/ix-flow"));
+        let manifest = recorder(FLOW, &["flow"]).replace("bin/demo", "bin/ix-flow");
+        fs::write(module.join("ix-module.toml"), manifest).unwrap();
+        fs::write(
+            module.join("ix-module-test.toml"),
+            r#"
+            [[cases]]
+            name = "the program starts"
+            command = ["flow"]
+            arguments = ["exit", "0"]
+            expect = { exit = 0 }
+            "#,
+        )
+        .unwrap();
         module
     }
 
@@ -296,6 +311,16 @@ fn recorder(id: &str, roots: &[&str]) -> String {
     manifest
 }
 
+/// Copies an executable without its debug information, which alone exceeds the package limit.
+fn strip(source: &Path, destination: &Path) {
+    let stripped = Command::new("strip")
+        .arg("-o")
+        .arg(destination)
+        .arg(source)
+        .status();
+    assert!(stripped.unwrap().success());
+}
+
 fn token(kind: &str, slug: &str) -> Declaration {
     let id = LegacyId::try_new(&format!("core.auth-{kind}-token-{slug}")).unwrap();
     Declaration::legacy(id, None).unwrap()
@@ -331,7 +356,10 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
 }
 
 #[test]
-#[ignore = "needs an approved withdrawal ledger, because every build refuses to record a withdrawal that rust-v0.1.0 ignores"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install from a catalog and record its withdrawals"
+)]
 #[trace(
     "FR-203-AC-1",
     "FR-203-AC-2",
@@ -339,7 +367,8 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
     "FR-203-AC-4",
     "FR-203-AC-5",
     "FR-203-AC-6",
-    "FR-203-AC-8"
+    "FR-203-AC-8",
+    "FR-060-AC-10"
 )]
 fn withdrawal_changes_command_admission_without_replacing_the_installed_binary() {
     let site = Site::new();
@@ -952,6 +981,24 @@ fn board_and_relay_forward_only_their_own_settings() {
 
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn flow_receives_only_the_settings_of_its_program() {
+    const LISTED: [&str; 3] = ["IX_FLOW_CONFIG_ROOT", "IX_FLOW_NODE", "IX_FLOW_STATE_DIR"];
+    const WITHHELD: [&str; 3] = ["GITHUB_TOKEN", "IX_FLOW_BINARY", "IX_FLOW_VERSION"];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/flow", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, FLOW, &["flow"]);
+    let received = site.received("flow", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
     /// Settings of both tools: every program, and one name for each other kind and prefix.
     const SHARED: [&str; 19] = [
@@ -1117,32 +1164,27 @@ fn a_login_starts_the_desktop_browser_once_unless_disabled() {
     "FR-173-AC-4",
     "FR-056-AC-4"
 )]
-fn flow_becomes_the_installed_ix_flow() {
+fn flow_runs_the_program_of_its_module() {
     let site = Site::installed();
-    let missing = |site: &Site| {
-        let output = site.run(&["flow", "run"]);
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert!(text(&output.stderr).contains("provider_unavailable: "));
+    let runs = || {
+        let output = site.run(&["flow", "exit", "7"]);
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
     };
-    missing(&site);
-    symlink(example("module-fixture"), site.path("work/ix-flow")).unwrap();
-    missing(&site);
+    assert!(!site.program("ix-flow").exists());
+    runs();
+    for other in [site.program("ix-flow"), site.path("work/ix-flow")] {
+        fs::write(&other, "#!/bin/sh\nexit 9\n").unwrap();
+        fs::set_permissions(other, Permissions::from_mode(0o755)).unwrap();
+    }
+    runs();
     fs::remove_file(site.path("work/ix-flow")).unwrap();
-    fs::write(site.program("ix-flow"), "#!/absent/interpreter\n").unwrap();
-    missing(&site);
-    fs::set_permissions(site.program("ix-flow"), Permissions::from_mode(0o755)).unwrap();
-    let broken = site.run(&["flow", "run"]);
-    assert_eq!(broken.status.code(), Some(4), "{broken:?}");
-    assert!(text(&broken.stderr).contains("provider_failed: "));
     for directory in ["work", "home"] {
         assert_eq!(fs::read_dir(site.path(directory)).unwrap().count(), 0);
     }
 
-    fs::remove_file(site.program("ix-flow")).unwrap();
-    symlink(example("module-fixture"), site.program("ix-flow")).unwrap();
     let help = site.run(&["flow", "--help"]);
     success(&help);
-    assert!(text(&help.stdout).contains("Run Agent IX workflows with the installed ix-flow"));
+    assert!(text(&help.stdout).contains("Record the environment"));
     // The fixture writes a record to the path in its second argument.
     let forwarded = site.run(&["flow", "record", "--help"]);
     success(&forwarded);
@@ -1227,7 +1269,6 @@ fn removing_the_login_module_keeps_sessions_and_the_flow_module() {
         unavailable(&site, root, module);
     }
     assert_eq!(site.sessions(), sessions);
-    symlink(example("module-fixture"), site.program("ix-flow")).unwrap();
     let flow = site.run(&["flow", "exit", "7"]);
     assert_eq!(flow.status.code(), Some(7), "{flow:?}");
 }

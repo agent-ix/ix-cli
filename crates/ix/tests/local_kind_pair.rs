@@ -28,7 +28,7 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -152,10 +152,7 @@ impl Operator {
             .recursive(true)
             .mode(0o700)
             .create(operator.path("state/config.d"))?;
-        fs::write(
-            operator.path("state/config.d/local.yaml"),
-            "cluster:\n  defaultTags: []\n",
-        )?;
+        operator.settings("local.yaml", "cluster:\n  defaultTags: []\n")?;
         ChartCache::new(operator.path("state/cache/deployments/metadata")).load(
             &NoCharts,
             &GhcrOrganization::try_new("agent-ix")?,
@@ -167,6 +164,14 @@ impl Operator {
 
     fn path(&self, relative: &str) -> PathBuf {
         self.0.path().join(relative)
+    }
+
+    /// Write one settings file. ix reads only a file that no other user can read.
+    fn settings(&self, name: &str, text: &str) -> Test {
+        let file = self.path("state/config.d").join(name);
+        fs::write(&file, text)?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+        Ok(())
     }
 
     fn ix(&self, args: &[&str]) -> Command {
@@ -215,9 +220,7 @@ impl Pair {
             pair.chart(name, "web")?;
         }
         pair.chart(&pair.names[0], "extra")?;
-        let file = pair.operator.path("state/config.d/clusters.yaml");
-        fs::write(&file, settings)?;
-        fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        pair.operator.settings("clusters.yaml", &settings)?;
         Ok(pair)
     }
 
@@ -867,10 +870,8 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
     )?;
 
-    fs::write(
-        pair.operator.path("state/config.d/local.yaml"),
-        "cluster:\n  extraApps: [web]\n",
-    )?;
+    pair.operator
+        .settings("local.yaml", "cluster:\n  extraApps: [web]\n")?;
 
     // The cluster lost its ingress controller, and neither side has a network.
     let deployments = ["get", "deployments", "-A", "-o", "name"];

@@ -26,8 +26,8 @@ use ix_marketplace::lifecycle::{
 };
 use ix_marketplace::{
     CatalogCache, CatalogError, CatalogFetcher, CatalogSource, Marketplace, MetadataOrigin,
-    ModuleName, ModuleRequest, PackageFetcher, PackageLocation, ResolutionRequest, SearchMode,
-    SearchRequest, TargetPlatform,
+    ModuleName, ModuleRequest, PackageFetcher, PackageLocation, PackageRelease, ResolutionRequest,
+    SearchMode, SearchRequest, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -52,6 +52,15 @@ impl PackageFetcher for Disconnected {
     fn fetch_package(
         &self,
         _: &CatalogSource,
+        _: &PackageLocation,
+        _: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        panic!("offline artifact reached the network")
+    }
+
+    fn fetch_release_asset(
+        &self,
+        _: &PackageRelease,
         _: &PackageLocation,
         _: usize,
     ) -> Result<Vec<u8>, CatalogError> {

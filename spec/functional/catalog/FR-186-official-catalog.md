@@ -61,8 +61,23 @@ release. `plugins` entries and `modules` entries (modules that are not agent
 plugins) are read alike. Other keys belong to the agent catalog generator and
 are ignored. No digest is ever supplied by the generator. The `publisher` of the
 `ix` object, the `review` of its `published` release and the top-level
-`publishers` and `withdrawals` of the list go into the index unchanged. The
-generator refuses `assignments`, because the official index cannot carry them.
+`publishers` and `withdrawals` of the list go into the index unchanged.
+
+The generator adds the [`packages`](./FR-084-catalog-release-metadata.md) of each
+published release, because the catalog repository holds no packages:
+
+| Entry | Repository | Tag |
+|---|---|---|
+| `packages` of the entry is present | Its `repository` | Its `tag` |
+| Another entry of `agent-ix` | `repo` of the entry | `v<version>` |
+| Entry of another publisher | `repository` of that publisher in `publishers` | `v<version>` |
+
+A repository of an `agent-ix` entry belongs to the GitHub account `agent-ix`. If an
+`agent-ix` entry has neither `packages` nor `repo`, or if an entry of another
+publisher has `packages`, then the generator shall refuse the list. It shall also
+refuse `packages` inside `release`, because the list has one place for it.
+
+The generator refuses `assignments`, because the official index cannot carry them.
 
 A change that adds or changes a published entry runs `ix module validate` and
 `ix module test` on the exact artifact it names before merge.
@@ -77,6 +92,7 @@ A change that adds or changes a published entry runs `ix module validate` and
 | FR-186-AC-4 | With `IX_OFFICIAL_CATALOG=off` the source list has only operator registrations and no request reaches the official host. An unknown value is refused. | Test |
 | FR-186-AC-5 | A source list with a second publisher, a review and a withdrawal yields an index that carries them. A list with `assignments` is refused. | Test |
 | FR-186-AC-6 | With a bundled catalog and no snapshot, an offline search and a search with an unpublished or unreachable index return the bundled rows with the origin `bundled`, no note and exit 0, and write no snapshot. With a cached snapshot the bundled index is not used. An invalid bundled index is reported. | Test |
+| FR-186-AC-7 | The index names `packages` for each row of the table above. A list is refused for a repository of another account in an `agent-ix` entry, for an `agent-ix` entry without a repository, for `packages` in an entry of another publisher and for `packages` inside `release`. | Test |
 
 ## Dependencies
 

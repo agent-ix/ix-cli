@@ -72,6 +72,7 @@ fn reply(stdout: impl Into<Vec<u8>>) -> CommandResult {
     CommandResult {
         code: Some(0),
         stdout: stdout.into(),
+        stderr: Vec::new(),
     }
 }
 

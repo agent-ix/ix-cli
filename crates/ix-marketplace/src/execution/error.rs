@@ -10,6 +10,8 @@ use ix_module::protocol::{BrokerFailure, ProtocolError, ProtocolErrorCode, Proto
 pub enum ExecutionErrorCode {
     /// The authority refused the launch, or the root is ineligible.
     Denied(BrokerFailure),
+    /// The catalog withdrew the installed release or one of its dependencies.
+    Withdrawn,
     /// The structured exchange failed.
     Protocol(ProtocolErrorCode),
     /// The arguments cannot be sent in one protocol frame.
@@ -30,6 +32,9 @@ pub enum ExecutionError {
     /// The authority refused the launch, or the root is ineligible.
     #[error("The module is not authorized to run: {}.", denial_text(*.0))]
     Denied(BrokerFailure),
+    /// The catalog withdrew the installed release or one of its dependencies.
+    #[error("{0}")]
+    Withdrawn(String),
     /// The structured exchange failed and its report was withheld.
     #[error("The module exchange failed during {}: {source}.", phase_text(*.phase))]
     Protocol {
@@ -61,6 +66,7 @@ impl ExecutionError {
     pub fn code(&self) -> ExecutionErrorCode {
         match self {
             Self::Denied(reason) => ExecutionErrorCode::Denied(*reason),
+            Self::Withdrawn(_) => ExecutionErrorCode::Withdrawn,
             Self::Protocol { source, .. } => ExecutionErrorCode::Protocol(source.code()),
             Self::InvocationTooLarge => ExecutionErrorCode::InvocationTooLarge,
             Self::Spawn(_) => ExecutionErrorCode::Spawn,

@@ -24,7 +24,9 @@ mod staging;
 
 pub use archive::archive;
 pub use npm::assemble;
-pub use record::{Artifact, Candidate, Inputs, Inventory, OptionalModule, Previous, Record};
+pub use record::{
+    Artifact, Candidate, Inputs, Inventory, OptionalModule, Previous, Record, targets,
+};
 pub use staging::{install, rollback};
 
 /// Why a candidate operation was refused.

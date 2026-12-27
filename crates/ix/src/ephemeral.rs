@@ -4,7 +4,6 @@
 //! `ix local ephemeral`: run a command in a throwaway cluster (FR-185).
 
 mod record;
-mod redact;
 mod session;
 mod system;
 mod teardown;
