@@ -431,6 +431,7 @@ fn every_advertised_json_route_keeps_diagnostics_separate_on_invalid_input() -> 
         "local catalog",
         "local refresh",
         "local release remove",
+        "tunnel status",
     ];
     assert_eq!(discovered, routes.into_iter().map(str::to_owned).collect());
     for path in discovered {
