@@ -280,7 +280,6 @@ struct Listing {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Outdated {
     installed: ix_marketplace::ArtifactIdentity,
     receipt: ReceiptId,

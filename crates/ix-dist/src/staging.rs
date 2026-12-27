@@ -144,7 +144,7 @@ fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) ->
         Err(error) => return Err(Error::storage(&link)(error)),
     };
     let previous = current.as_ref().map(|link| directory.join(link));
-    let proof = admit_switch(previous.as_deref(), &binary)?;
+    let proof = admit_switch(root, previous.as_deref(), &binary)?;
     // Take the operator lock first. If an operator root aliases bin,
     // the nonblocking selector acquisition refuses instead of deadlocking.
     let selector = fs::File::open(&directory).map_err(Error::storage(&directory))?;
