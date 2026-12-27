@@ -110,6 +110,20 @@ signer and evidence report. Keep the output private. The ephemeral copies
 of the keys, service backups, temporary chart and kubeconfig are removed
 when the test finishes.
 
+## Run the drill in throwaway clusters
+
+`wind_recovery_in_throwaway_clusters` runs the same drill, but `ix local ephemeral run`
+makes and deletes each cluster. The end of one run is the loss of its cluster, and
+the recovery takes place in the cluster of the next run. The lab service is deployed
+with `ix local up` in each cluster. For this test, `ix` in the inputs must have the
+`catalog-writer` feature, because the test installs a synthetic module for the profile of
+the runs. The runs create their clusters with the default node image of kind and download the
+cluster infrastructure. `IX_WIND_NODE` has no effect.
+
+```text
+env IX_WIND_REPO=owner/name IX_WIND_INPUTS=/absolute/private/root ./wind_recovery --ignored --exact wind_recovery_in_throwaway_clusters --test-threads=4 --nocapture
+```
+
 The regular Rust tests cover transport reset, exact missing-key handling and
 the subsecond deadline boundary without starting Docker. Run them with
 
