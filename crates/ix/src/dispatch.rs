@@ -140,6 +140,8 @@ impl Providers for BaseDistribution<'_> {
         "FR-077-AC-2",
         "FR-077-AC-3",
         "FR-207-AC-1",
+        "FR-207-AC-2",
+        "FR-207-AC-3",
         "FR-207-AC-4"
     )]
     fn builtin(
@@ -159,11 +161,38 @@ impl Providers for BaseDistribution<'_> {
             ["local", "ephemeral", "run"] => crate::ephemeral::run(args, output),
             ["local", "ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
             ["local", "init"] => crate::deployment::init(&Process, args, output),
-            ["local", "up"] => crate::deployment::run(&Process, args, output),
-            ["local", "halt"] => crate::deployment::halt(&Process, args, output),
-            ["local", "release", "remove"] => crate::deployment::remove(&Process, args, output),
+            ["local", "up"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result = crate::deployment::run_observed(&Process, args, output, &mut events);
+                let preview =
+                    args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run");
+                if !preview && result.is_ok() && events.deployment_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Deployment did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
+            ["local", "halt"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result = crate::deployment::halt_observed(&Process, args, output, &mut events);
+                let _completion = events.deployment_completion();
+                result
+            }
+            ["local", "release", "remove"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result =
+                    crate::deployment::remove_observed(&Process, args, output, &mut events);
+                if result.is_ok() && events.deployment_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Release removal did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
             ["local", "list"] if args.get_flag("json") => {
-                cluster::run(ClusterRoute::Status, args, output)
+                let mut events = crate::events::AppEvents::default();
+                cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
             }
             ["local", "catalog" | "list"] => crate::deployment::list(&Process, args, output),
             ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
@@ -189,14 +218,40 @@ impl Providers for BaseDistribution<'_> {
                 result
             }
             ["local", "status"] | ["local", "cluster", "status"] => {
-                cluster::run(ClusterRoute::Status, args, output)
+                let mut events = crate::events::AppEvents::default();
+                cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
             }
-            ["local", "cluster", "create"] => cluster::run(ClusterRoute::Create, args, output),
-            ["local", "cluster", "start"] => cluster::run(ClusterRoute::Start, args, output),
-            ["local", "cluster", "stop"] => cluster::run(ClusterRoute::Stop, args, output),
-            ["local", "cluster", "down"] => cluster::run(ClusterRoute::Down, args, output),
+            ["local", "cluster", "create"] => {
+                let mut events = crate::events::AppEvents::default();
+                cluster::run_observed(ClusterRoute::Create, args, output, &mut events)
+            }
+            ["local", "cluster", "start"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result = cluster::run_observed(ClusterRoute::Start, args, output, &mut events);
+                if result.is_ok() && events.cluster_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Cluster start did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
+            ["local", "cluster", "stop"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result = cluster::run_observed(ClusterRoute::Stop, args, output, &mut events);
+                if result.is_ok() && events.cluster_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Cluster stop did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
+            ["local", "cluster", "down"] => {
+                let mut events = crate::events::AppEvents::default();
+                cluster::run_observed(ClusterRoute::Down, args, output, &mut events)
+            }
             ["local", "cluster", "refresh-cert"] => {
-                cluster::run(ClusterRoute::Refresh, args, output)
+                let mut events = crate::events::AppEvents::default();
+                cluster::run_observed(ClusterRoute::Refresh, args, output, &mut events)
             }
             ["elements", route @ ..] => {
                 crate::elements::run(route, args, self.catalog_fetcher, output)
@@ -212,7 +267,19 @@ impl Providers for BaseDistribution<'_> {
                 result
             }
             ["secrets", "age", "import"] => crate::secrets::import(args, output),
-            ["tunnel", route] => crate::tunnel::run(route, args, output),
+            ["tunnel", route] => {
+                let mut events = crate::events::AppEvents::default();
+                let result = crate::tunnel::run_observed(route, args, output, &mut events);
+                if matches!(route, "status" | "expose" | "unexpose")
+                    && result.is_ok()
+                    && events.tunnel_report().is_none()
+                {
+                    return Err(HostError::InvalidInvocation(
+                        "Tunnel operation did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
             ["module", action] => crate::authoring::run(action, args, self, output),
             path if crate::lifecycle::selected(path) => {
                 crate::lifecycle::run(path, args, self.catalog_fetcher, output)

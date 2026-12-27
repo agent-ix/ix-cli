@@ -19,6 +19,7 @@ use ix_deploy::{
     LiveParts, LiveSession, ReleaseKey, ReleaseName, TunnelRevision,
 };
 use ix_discovery::Namespace;
+use ix_lifecycle::EventSink;
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
 use ix_trace_rs::implements;
 use ix_tunnel::{
@@ -84,11 +85,12 @@ impl Request {
     }
 }
 
-#[implements("FR-123-AC-4")]
-pub(crate) fn run(
+#[implements("FR-123-AC-4", "FR-207-AC-3")]
+pub(crate) fn run_observed(
     route: &str,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<ix_tunnel::TunnelEvent>,
 ) -> Result<ExitCode, HostError> {
     if route == "domain" {
         return domain(args, output);
@@ -126,6 +128,7 @@ pub(crate) fn run(
         &authority,
         &deployment,
         &mut connector_removal,
+        events,
     )
 }
 
@@ -369,6 +372,7 @@ fn perform<E: Executor>(
     authority: &impl Authority,
     target: &ix_cluster::DeploymentContext,
     connector_removal: &mut dyn ConnectorReleaseRemover,
+    events: &mut dyn EventSink<ix_tunnel::TunnelEvent>,
 ) -> Result<ExitCode, HostError> {
     let config = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
     let snapshot = config.snapshot("local", &process_env, &[])?;
@@ -421,9 +425,13 @@ fn perform<E: Executor>(
             }
             Ok(code)
         }
-        Request::Status => render_status(output, &tunnel.status()?, args.get_flag("json")),
+        Request::Status => render_status(
+            output,
+            &tunnel.status_with_events(events)?,
+            args.get_flag("json"),
+        ),
         Request::Expose(selector, hostname) => {
-            let exposed = tunnel.expose(selector, hostname.clone())?;
+            let exposed = tunnel.expose_with_events(selector, hostname.clone(), events)?;
             let summary = match exposed.outcome {
                 ExposeOutcome::Applied => {
                     "The release routes this host. Cloudflare DNS and edge routing are separate."
@@ -444,7 +452,7 @@ fn perform<E: Executor>(
             )
         }
         Request::Unexpose(selector) => {
-            let removed = tunnel.unexpose(selector)?;
+            let removed = tunnel.unexpose_with_events(selector, events)?;
             let label = release_label(&removed.key.namespace, removed.key.name.as_str());
             let hosts = removed
                 .hosts

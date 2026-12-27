@@ -16,10 +16,11 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, ReleaseState};
 use ix_deploy::{
-    ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
-    Plan,
+    ApplyReport, DeployError, DeployEvent, Helm, LiveOptions, LiveParts, LiveSession,
+    ModuleReceipts, Outcome, Plan,
 };
 use ix_discovery::{ChartSource, PublicChartSource};
+use ix_lifecycle::EventSink;
 use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
@@ -66,6 +67,7 @@ pub(super) fn run(
     selected: &Selected<'_>,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let request = Request {
         certificates: certificate_timeout()?,
@@ -104,6 +106,7 @@ pub(super) fn run(
                 &charts,
                 &request,
                 output,
+                events,
             )
         })
     };
@@ -156,6 +159,7 @@ pub(super) fn deploy<E: Executor + Sync>(
     charts: &(impl ChartSource + PublicChartSource),
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
@@ -194,6 +198,7 @@ pub(super) fn deploy<E: Executor + Sync>(
         title,
         request,
         output,
+        events,
     )?;
     let mut text = if request.presentation == Presentation::Json {
         let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
@@ -262,6 +267,7 @@ pub(super) fn converge<E: Executor + Sync>(
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<Converged, HostError> {
     let mut exposures = Exposures::new(routes, guard.deployment());
     let applied = exposures.prepare(&mut plan).and_then(|()| {
@@ -273,6 +279,7 @@ pub(super) fn converge<E: Executor + Sync>(
             title,
             request,
             output,
+            events,
         )
     });
     let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
@@ -314,6 +321,7 @@ fn apply<E: Executor + Sync>(
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(Plan, Vec<ApplyReport>), HostError> {
     let api = (providers.api)(guard.context())?;
     let plan = Helm::new(providers.executor).prepare_apply(&*api, plan)?;
@@ -330,7 +338,7 @@ fn apply<E: Executor + Sync>(
             environment: providers.environment,
             token: providers.token,
         };
-        let mut progress = Events(&console);
+        let mut progress = Events::new(&console, Some(events));
         let mut session = LiveSession::new(
             LiveParts {
                 executor: providers.executor,

@@ -259,7 +259,8 @@ fn perform<S: Systems>(
         Kind::Up => {
             let selected = Selected::deployment(args)?;
             let inputs = Inputs::resolve(args)?;
-            let (exit, reports) = live::run(systems, &inputs, &selected, args, output)?;
+            let (exit, reports) =
+                live::run(systems, &inputs, &selected, args, output, &mut |_| {})?;
             Projection::Up {
                 complete: exit == ExitCode::SUCCESS,
                 releases: reports
@@ -269,7 +270,7 @@ fn perform<S: Systems>(
             }
         }
         Kind::Halt => {
-            let (exit, report) = halt::perform(systems, args, output)?;
+            let (exit, report) = halt::perform(systems, args, output, &mut |_| {})?;
             Projection::Halt {
                 complete: exit == ExitCode::SUCCESS,
                 releases: report
