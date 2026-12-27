@@ -198,7 +198,7 @@ fn versions(rows: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-#[trace("FR-115-AC-7", "FR-048-AC-13", "FR-202-AC-1")]
+#[trace("FR-115-AC-7", "FR-048-AC-13")]
 #[test]
 #[cfg_attr(
     not(feature = "catalog-writer"),
