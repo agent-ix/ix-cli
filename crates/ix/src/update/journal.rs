@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! Durable recovery state for Cargo self-updates (FR-213).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ix_marketplace::GitRevision;
+use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
+
+use super::owner::read_receipt;
+use crate::dispatch::VersionReport;
+use crate::probe::version_output;
+
+const FORMAT: u32 = 1;
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
+const JOURNAL: &str = ".ix-update-journal.json";
+const LOCK: &str = ".ix-update.lock";
+const COPY_PREFIX: &str = ".ix-previous-";
+const VERIFY_LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Phase {
+    PreparingCopy,
+    Prepared,
+    Installing,
+    Verifying,
+    Restoring,
+    Cleaning,
+}
+
+impl Phase {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreparingCopy => "preparing_copy",
+            Self::Prepared => "prepared",
+            Self::Installing => "installing",
+            Self::Verifying => "verifying",
+            Self::Restoring => "restoring",
+            Self::Cleaning => "cleaning",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    format: u32,
+    phase: Phase,
+    executable: PathBuf,
+    copy: PathBuf,
+    former_revision: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JournalError {
+    #[error("another update is running")]
+    Busy,
+    #[error("update journal at {} cannot be used: {reason}", .path.display())]
+    Unreadable { path: PathBuf, reason: String },
+    #[error("the recovery copy is missing at {}", .0.display())]
+    CopyMissing(PathBuf),
+    #[error("update recovery failed at {} ({})", .path.display(), .source.kind())]
+    Io { path: PathBuf, source: io::Error },
+}
+
+impl JournalError {
+    fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+
+    pub(super) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Unreadable { path, .. } | Self::Io { path, .. } => Some(path),
+            Self::CopyMissing(path) => Some(path),
+            Self::Busy => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Inspection {
+    pub(super) phase: Phase,
+    pub(super) copy: PathBuf,
+    pub(super) in_progress: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Recovery {
+    FormerRevision,
+    VerifiedCandidate,
+    RolledBack,
+}
+
+struct UpdateLock {
+    _file: File,
+}
+
+impl UpdateLock {
+    fn acquire(executable: &Path, create: bool) -> Result<Self, JournalError> {
+        let path = sidecar(executable, LOCK)?;
+        let file = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .map_err(|error| JournalError::io(&path, error))?,
+            Ok(_) => {
+                return Err(JournalError::Unreadable {
+                    path,
+                    reason: "lock path is not a regular file".into(),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !create => {
+                return Err(JournalError::io(path, error));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        return Self::acquire(executable, false);
+                    }
+                    Err(error) => return Err(JournalError::io(path, error)),
+                }
+            }
+            Err(error) => return Err(JournalError::io(path, error)),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy),
+            Err(std::fs::TryLockError::Error(error)) => Err(JournalError::io(path, error)),
+        }
+    }
+}
+
+pub(super) struct Transaction {
+    journal_path: PathBuf,
+    record: Journal,
+    _lock: UpdateLock,
+}
+
+impl Transaction {
+    pub(super) fn begin(
+        executable: &Path,
+        former_revision: &GitRevision,
+    ) -> Result<Self, JournalError> {
+        let lock = UpdateLock::acquire(executable, true)?;
+        let journal_path = sidecar(executable, JOURNAL)?;
+        if fs::symlink_metadata(&journal_path).is_ok() {
+            return Err(JournalError::Unreadable {
+                path: journal_path,
+                reason: "an earlier update journal needs recovery".into(),
+            });
+        }
+        let copy = reserve_copy(executable)?;
+        let record = Journal {
+            format: FORMAT,
+            phase: Phase::PreparingCopy,
+            executable: executable.to_owned(),
+            copy,
+            former_revision: former_revision.as_str().to_owned(),
+        };
+        if let Err(error) = write_journal(&journal_path, &record) {
+            let _ = fs::remove_file(&record.copy);
+            return Err(error);
+        }
+        fs::copy(executable, &record.copy).map_err(|error| JournalError::io(executable, error))?;
+        File::open(&record.copy)
+            .and_then(|copy| copy.sync_all())
+            .map_err(|error| JournalError::io(&record.copy, error))?;
+        sync_parent(&record.copy)?;
+        let mut transaction = Self {
+            journal_path,
+            record,
+            _lock: lock,
+        };
+        transaction.set_phase(Phase::Prepared)?;
+        Ok(transaction)
+    }
+
+    pub(super) fn set_phase(&mut self, phase: Phase) -> Result<(), JournalError> {
+        self.record.phase = phase;
+        write_journal(&self.journal_path, &self.record)
+    }
+
+    pub(super) fn copy_path(&self) -> &Path {
+        &self.record.copy
+    }
+
+    pub(super) fn cleanup(mut self) -> Result<(), JournalError> {
+        self.set_phase(Phase::Cleaning)?;
+        remove_if_present(&self.record.copy)?;
+        sync_parent(&self.record.copy)?;
+        remove_if_present(&self.journal_path)?;
+        sync_parent(&self.journal_path)
+    }
+
+    pub(super) fn restore(mut self) -> Result<(), JournalError> {
+        self.set_phase(Phase::Restoring)?;
+        if !regular_file(&self.record.copy)? {
+            return Err(JournalError::CopyMissing(self.record.copy.clone()));
+        }
+        replace_from_copy(&self.record.copy, &self.record.executable)?;
+        self.set_phase(Phase::Cleaning)?;
+        remove_if_present(&self.record.copy)?;
+        sync_parent(&self.record.copy)?;
+        remove_if_present(&self.journal_path)?;
+        sync_parent(&self.journal_path)
+    }
+}
+
+/// Inspect a journal and lock without changing either file.
+pub(super) fn inspect(executable: &Path) -> Result<Option<Inspection>, JournalError> {
+    let path = sidecar(executable, JOURNAL)?;
+    let Some(record) = read_if_present(&path, executable)? else {
+        return Ok(None);
+    };
+    let lock_path = sidecar(executable, LOCK)?;
+    let in_progress = match fs::symlink_metadata(&lock_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(JournalError::io(lock_path, error)),
+        Ok(_) => match UpdateLock::acquire(executable, false) {
+            Ok(_) => false,
+            Err(JournalError::Busy) => true,
+            Err(error) => return Err(error),
+        },
+    };
+    Ok(Some(Inspection {
+        phase: record.phase,
+        copy: record.copy,
+        in_progress,
+    }))
+}
+
+/// Resolve a durable interruption before the caller proves Cargo ownership.
+pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalError> {
+    let path = sidecar(executable, JOURNAL)?;
+    let initial = match read_if_present(&path, executable) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let lock_path = sidecar(executable, LOCK)?;
+    if !fs::symlink_metadata(&lock_path).is_ok_and(|metadata| metadata.file_type().is_file()) {
+        return Err(JournalError::Unreadable {
+            path: lock_path,
+            reason: "journal exists without its update lock".into(),
+        });
+    }
+    let lock = match UpdateLock::acquire(executable, false) {
+        Ok(lock) => lock,
+        Err(JournalError::Busy) => return Err(JournalError::Busy),
+        Err(error) => return Err(error),
+    };
+    let Some(record) = read_if_present(&path, executable)? else {
+        drop(lock);
+        return Ok(None);
+    };
+    if record.former_revision != initial.former_revision
+        || record.copy != initial.copy
+        || record.phase != initial.phase
+    {
+        return Err(JournalError::Unreadable {
+            path,
+            reason: "journal changed while recovery acquired the lock".into(),
+        });
+    }
+    let transaction = Transaction {
+        journal_path: path,
+        record,
+        _lock: lock,
+    };
+
+    if executable_revision(executable).as_deref() == Some(&transaction.record.former_revision) {
+        transaction.cleanup()?;
+        return Ok(Some(Recovery::FormerRevision));
+    }
+    if verified_candidate(executable) {
+        transaction.cleanup()?;
+        return Ok(Some(Recovery::VerifiedCandidate));
+    }
+    if !regular_file(&transaction.record.copy)? {
+        return Err(JournalError::CopyMissing(transaction.record.copy.clone()));
+    }
+    transaction.restore()?;
+    Ok(Some(Recovery::RolledBack))
+}
+
+fn verified_candidate(executable: &Path) -> bool {
+    let Some(root) = executable.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let Ok(receipt) = read_receipt(root) else {
+        return false;
+    };
+    if receipt.pin.is_some() {
+        return false;
+    }
+    let Ok(revision) = executable_revision(executable).ok_or(()) else {
+        return false;
+    };
+    revision == receipt.revision.as_str()
+}
+
+fn executable_revision(executable: &Path) -> Option<String> {
+    let output = version_output(executable, &["version", "--json"], VERIFY_LIMIT).ok()?;
+    let report: VersionReport = serde_json::from_str(&output).ok()?;
+    GitRevision::try_new(&report.revision).ok()?;
+    Some(report.revision.into_owned())
+}
+
+fn read_if_present(path: &Path, executable: &Path) -> Result<Option<Journal>, JournalError> {
+    let bytes = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            if metadata.len() > MAX_JOURNAL_BYTES {
+                return Err(JournalError::Unreadable {
+                    path: path.to_owned(),
+                    reason: "journal is too large".into(),
+                });
+            }
+            let mut bytes = Vec::new();
+            File::open(path)
+                .and_then(|file| file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes))
+                .map_err(|error| JournalError::io(path, error))?;
+            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_JOURNAL_BYTES {
+                return Err(JournalError::Unreadable {
+                    path: path.to_owned(),
+                    reason: "journal is too large".into(),
+                });
+            }
+            bytes
+        }
+        Ok(_) => {
+            return Err(JournalError::Unreadable {
+                path: path.to_owned(),
+                reason: "journal is not a regular file".into(),
+            });
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(JournalError::io(path, error)),
+    };
+    let record: Journal =
+        serde_json::from_slice(&bytes).map_err(|error| JournalError::Unreadable {
+            path: path.to_owned(),
+            reason: error.to_string(),
+        })?;
+    validate(path, executable, &record)?;
+    Ok(Some(record))
+}
+
+fn validate(path: &Path, executable: &Path, record: &Journal) -> Result<(), JournalError> {
+    let invalid = |reason: &str| JournalError::Unreadable {
+        path: path.to_owned(),
+        reason: reason.into(),
+    };
+    if record.format != FORMAT {
+        return Err(invalid("unknown journal format"));
+    }
+    if !record.executable.is_absolute()
+        || !record.copy.is_absolute()
+        || record.executable != executable
+    {
+        return Err(invalid("journal names another executable"));
+    }
+    if GitRevision::try_new(&record.former_revision).is_err() {
+        return Err(invalid("journal has an invalid former revision"));
+    }
+    if record.copy.parent() != executable.parent()
+        || !record
+            .copy
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(COPY_PREFIX))
+    {
+        return Err(invalid(
+            "journal recovery copy is outside the executable directory",
+        ));
+    }
+    Ok(())
+}
+
+fn write_journal(path: &Path, record: &Journal) -> Result<(), JournalError> {
+    let parent = path.parent().ok_or_else(|| JournalError::Unreadable {
+        path: path.to_owned(),
+        reason: "journal has no parent directory".into(),
+    })?;
+    let mut temporary =
+        NamedTempFile::new_in(parent).map_err(|error| JournalError::io(path, error))?;
+    serde_json::to_writer(&mut temporary, record).map_err(|error| JournalError::Unreadable {
+        path: path.to_owned(),
+        reason: error.to_string(),
+    })?;
+    temporary
+        .flush()
+        .map_err(|error| JournalError::io(path, error))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| JournalError::io(path, error))?;
+    temporary
+        .persist(path)
+        .map_err(|error| JournalError::io(path, error.error))?;
+    sync_parent(path)
+}
+
+fn reserve_copy(executable: &Path) -> Result<PathBuf, JournalError> {
+    let parent = executable
+        .parent()
+        .ok_or_else(|| JournalError::io(executable, io::ErrorKind::NotFound.into()))?;
+    let backup = tempfile::Builder::new()
+        .prefix(COPY_PREFIX)
+        .tempfile_in(parent)
+        .map_err(|error| JournalError::io(parent, error))?;
+    let (_, path) = backup
+        .keep()
+        .map_err(|error| JournalError::io(parent, error.error))?;
+    sync_parent(&path)?;
+    Ok(path)
+}
+
+fn replace_from_copy(copy: &Path, executable: &Path) -> Result<(), JournalError> {
+    let parent = executable
+        .parent()
+        .ok_or_else(|| JournalError::io(executable, io::ErrorKind::NotFound.into()))?;
+    let replacement =
+        NamedTempFile::new_in(parent).map_err(|error| JournalError::io(executable, error))?;
+    fs::copy(copy, replacement.path()).map_err(|error| JournalError::io(copy, error))?;
+    File::open(replacement.path())
+        .and_then(|file| file.sync_all())
+        .map_err(|error| JournalError::io(copy, error))?;
+    replacement
+        .persist(executable)
+        .map_err(|error| JournalError::io(copy, error.error))?;
+    sync_parent(executable)
+}
+
+fn sidecar(executable: &Path, name: &str) -> Result<PathBuf, JournalError> {
+    let parent = executable
+        .parent()
+        .ok_or_else(|| JournalError::io(executable, io::ErrorKind::NotFound.into()))?;
+    Ok(parent.join(name))
+}
+
+fn regular_file(path: &Path) -> Result<bool, JournalError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.file_type().is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(JournalError::io(path, error)),
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<(), JournalError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(JournalError::io(path, error)),
+    }
+}
+
+fn sync_parent(path: &Path) -> Result<(), JournalError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| JournalError::io(path, io::ErrorKind::NotFound.into()))?;
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| JournalError::io(parent, error))
+}
+
+#[cfg(test)]
+#[path = "journal_tests.rs"]
+mod tests;

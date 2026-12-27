@@ -29,11 +29,18 @@ pub(crate) fn head(limit: Duration) -> Result<GitRevision, CatalogError> {
     read_repository_head(&HttpsEndpoint::try_new(REPOSITORY)?, limit)
 }
 
-/// Seconds since the Unix epoch, or zero for a clock before it.
-pub(crate) fn now() -> u64 {
+/// Why the wall clock could not provide a Unix timestamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClockError {
+    BeforeUnixEpoch,
+}
+
+/// Seconds since the Unix epoch.
+pub(crate) fn now() -> Result<u64, ClockError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| ClockError::BeforeUnixEpoch)
 }
 
 /// The last attempted check. It informs a notice and authorizes nothing.
@@ -72,6 +79,12 @@ impl CheckRecord {
 /// Advisory check result under the selected cache root.
 pub(crate) struct CheckCache(PathBuf);
 
+/// A cache record that cannot be read as a valid current record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CacheError {
+    Unreadable,
+}
+
 impl CheckCache {
     pub(crate) fn new(roots: &ConfigRoots) -> Self {
         Self(roots.cache().to_owned())
@@ -79,13 +92,27 @@ impl CheckCache {
 
     /// Read the record that applies to `installed`, or nothing.
     #[implements("FR-142-AC-4")]
-    pub(crate) fn read(&self, installed: &GitRevision, now: u64) -> Option<CheckRecord> {
-        let record = read_record(&self.0.join(RECORD_FILE)).ok()?;
-        (record.schema_version == RECORD_VERSION
-            && record.repository == REPOSITORY
-            && record.installed == *installed
-            && record.checked_at <= now)
-            .then_some(record)
+    pub(crate) fn read(
+        &self,
+        installed: &GitRevision,
+        now: u64,
+    ) -> Result<Option<CheckRecord>, CacheError> {
+        let path = self.0.join(RECORD_FILE);
+        let record = match read_record(&path) {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(CacheError::Unreadable),
+        };
+        if record.schema_version != RECORD_VERSION || record.repository != REPOSITORY {
+            return Err(CacheError::Unreadable);
+        }
+        if record.installed != *installed {
+            return Ok(None);
+        }
+        if record.checked_at > now {
+            return Err(CacheError::Unreadable);
+        }
+        Ok(Some(record))
     }
 
     pub(crate) fn publish(&self, record: &CheckRecord) -> io::Result<()> {
@@ -245,14 +272,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cache = CheckCache(directory.path().join("cache"));
         let installed = revision('1');
-        assert_eq!(cache.read(&installed, 100), None);
+        assert_eq!(cache.read(&installed, 100), Ok(None));
 
         let record = CheckRecord::new(installed.clone(), Some(revision('2')), 100);
         cache.publish(&record).unwrap();
-        assert_eq!(cache.read(&installed, 160), Some(record.clone()));
+        assert_eq!(cache.read(&installed, 160), Ok(Some(record.clone())));
         assert_eq!(record.age(160), 60);
-        assert_eq!(cache.read(&installed, 99), None, "a future record");
-        assert_eq!(cache.read(&revision('3'), 160), None, "another commit");
+        assert_eq!(
+            cache.read(&installed, 99),
+            Err(CacheError::Unreadable),
+            "a future record"
+        );
+        assert_eq!(cache.read(&revision('3'), 160), Ok(None), "another commit");
 
         let path = cache.0.join(RECORD_FILE);
         let valid = serde_json::to_value(&record).unwrap();
@@ -268,9 +299,21 @@ mod tests {
                 .unwrap()
                 .insert(member.into(), value);
             fs::write(&path, changed.to_string()).unwrap();
-            assert_eq!(cache.read(&installed, 160), None, "{member}");
+            assert_eq!(
+                cache.read(&installed, 160),
+                Err(CacheError::Unreadable),
+                "{member}"
+            );
         }
         fs::write(&path, format!("{valid}{}", " ".repeat(8192))).unwrap();
-        assert_eq!(cache.read(&installed, 160), None, "an oversized record");
+        assert_eq!(
+            cache.read(&installed, 160),
+            Err(CacheError::Unreadable),
+            "an oversized record"
+        );
     }
 }
+
+#[cfg(test)]
+#[path = "check_tests.rs"]
+mod recovery_tests;
