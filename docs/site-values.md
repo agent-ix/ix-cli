@@ -12,7 +12,8 @@ optional file per app.
 
 `<ix config dir>` is the directory that holds `config.d/local.yaml`
 (`$XDG_CONFIG_HOME/ix`, by default `~/.config/ix`). `<app>` is the name you
-pass to `ix local up`. The file is optional; without it `ix local up` behaves
+pass to `ix local up`. A [second cluster](local-clusters.md) reads
+`<ix config dir>/clusters/<cluster>/values.d/<app>.yaml` instead. The file is optional; without it `ix local up` behaves
 as it does without site values.
 
 ## Shape

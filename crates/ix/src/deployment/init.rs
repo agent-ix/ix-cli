@@ -10,10 +10,12 @@ mod stages;
 mod tests;
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsString;
 use std::io::Write;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::ArgMatches;
@@ -34,7 +36,7 @@ use ix_ui::{Renderer, TerminalSession};
 use super::catalog::{Catalog, RegistryTokens};
 use super::exposure::{Routes, TunnelRoutes};
 use super::live::{Presentation, Providers, Request, converge, options, report};
-use super::{Acquired, DataOwner, Inputs, Selected, Systems, invalid, unavailable};
+use super::{Acquired, DataOwner, Inputs, Selected, Systems, invalid, is_everyday, unavailable};
 use crate::cluster::{certificate_timeout, has_prompt, positive_seconds, snapshot};
 use crate::config::process_env;
 use crate::diagnostics::HostError;
@@ -74,20 +76,25 @@ impl Settings {
             exclude_tag: text("exclude-tag"),
             reconfigure_credentials: args.get_flag("reconfigure-credentials"),
             skip_auth: args.get_flag("skip-auth"),
-            offline: false,
+            offline: args.get_flag("offline"),
         };
         let config = BootstrapConfig {
+            data_root: inputs.data_root.clone(),
             mounts: node_mounts(&inputs)?,
             hosts: inputs.hosts.clone(),
             ports,
-            cert_manager: ManifestSource::cert_manager(&version(
-                "IX_CERT_MANAGER_VERSION",
-                "v1.14.5",
-            )?)?,
-            ingress: ManifestSource::ingress_nginx(&version(
-                "IX_INGRESS_NGINX_VERSION",
-                "v1.15.1",
-            )?)?,
+            cert_manager: match manifest(args, "cert-manager-manifest")? {
+                Some(local) => local,
+                None => {
+                    ManifestSource::cert_manager(&version("IX_CERT_MANAGER_VERSION", "v1.14.5")?)?
+                }
+            },
+            ingress: match manifest(args, "ingress-manifest")? {
+                Some(local) => local,
+                None => {
+                    ManifestSource::ingress_nginx(&version("IX_INGRESS_NGINX_VERSION", "v1.15.1")?)?
+                }
+            },
             cert_manager_timeout: positive_seconds("IX_CERT_MANAGER_TIMEOUT_SECONDS", 180)?,
             ingress_timeout: positive_seconds("IX_INGRESS_NGINX_TIMEOUT_SECONDS", 180)?,
             certificate_timeout: certificate_timeout()?,
@@ -113,15 +120,44 @@ impl Settings {
     }
 }
 
-/// Host ports of this cluster: the flag, the variable, its configuration entry, then 80 and 443.
+/// Refuse a release that needs the managed pull Secret when no token can fill it.
 ///
-/// Also returns whether the operator chose one of them.
+/// The deployment writes that Secret, so without this check it would fail after the
+/// infrastructure changed.
+#[implements("FR-066-AC-8")]
+fn require_pull_token(
+    rendered: &[RenderScope],
+    token: &dyn Fn() -> Result<Option<SecretValue>, DeployError>,
+) -> Result<(), HostError> {
+    if rendered.iter().any(RenderScope::registry_pull) && token()?.is_none() {
+        return Err(unavailable(
+            "A selected release pulls with the Secret ghcr-creds, and no registry token is \
+             available. Set IX_GHCR_TOKEN, or run ix secrets set local.ghcr-token.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Local manifest that the operator names for an offline init.
+#[implements("FR-066-AC-8")]
+fn manifest(args: &ArgMatches, name: &str) -> Result<Option<ManifestSource>, Error> {
+    args.get_one::<PathBuf>(name)
+        .map(|path| {
+            std::path::absolute(path)
+                .map(ManifestSource::admitted_local)
+                .map_err(|_| Error::new(ErrorCode::Invalid, "A manifest path is not usable."))
+        })
+        .transpose()
+}
+
+/// Host ports of this cluster: the flag, the variable, its configuration entry, then 80 and 443.
 #[implements("FR-184-AC-1")]
 fn host_ports(
     args: &ArgMatches,
     environment: &dyn Fn(&str) -> Option<OsString>,
     configured: ClusterPorts,
-) -> Result<(HostPorts, bool), Error> {
+) -> Result<HostPorts, Error> {
     let selected = |flag, variable, entry| {
         args.get_one::<String>(flag)
             .cloned()
@@ -134,8 +170,7 @@ fn host_ports(
     };
     let http = selected("http-port", "IX_CLUSTER_HTTP_PORT", configured.http);
     let https = selected("https-port", "IX_CLUSTER_HTTPS_PORT", configured.https);
-    let ports = HostPorts::resolve(http.as_deref(), https.as_deref())?;
-    Ok((ports, http.is_some() || https.is_some()))
+    HostPorts::resolve(http.as_deref(), https.as_deref())
 }
 
 /// The configured ports of the cluster that this invocation selects.
@@ -147,20 +182,19 @@ fn configured_ports(args: &ArgMatches) -> Result<ClusterPorts, HostError> {
     Ok(ClusterPorts::resolve(snapshot, target.name())?)
 }
 
-/// Whether this init creates a cluster with its own host data.
+/// Whether this init creates a cluster, which then owns its host data and site values.
 ///
-/// An existing cluster keeps the data that it has, whatever ports are set now.
+/// An existing cluster keeps the data that it has.
 #[implements("FR-184-AC-4")]
-fn data_owner(systems: &impl Systems, chosen: bool) -> Result<DataOwner, HostError> {
-    if !chosen {
-        return Ok(DataOwner::Recorded);
-    }
+fn data_owner(systems: &impl Systems) -> Result<DataOwner, HostError> {
     systems.on_cluster(|_, cluster| {
-        Ok(if cluster.exists()? {
-            DataOwner::Recorded
-        } else {
-            DataOwner::Created
-        })
+        Ok(
+            if is_everyday(cluster.target().name()) || cluster.exists()? {
+                DataOwner::Recorded
+            } else {
+                DataOwner::Created
+            },
+        )
     })
 }
 
@@ -351,7 +385,12 @@ where
     #[implements("FR-054-AC-5", "FR-055-AC-6", "FR-067-AC-1", "FR-096-AC-5")]
     fn prepare(&self, target: &Target, request: &BootstrapRequest) -> Result<Prepared, HostError> {
         let catalog = Catalog::open(&self.settings.inputs.roots)?;
-        let charts = catalog.load(self.charts, DiscoveryMode::CacheFirst)?.charts;
+        let mode = if request.offline {
+            DiscoveryMode::Offline
+        } else {
+            DiscoveryMode::CacheFirst
+        };
+        let charts = catalog.load(self.charts, mode)?.charts;
         let entries = charts.iter().map(Entry).collect::<Vec<_>>();
         let names = request
             .select_default_apps(&entries, |name| {
@@ -360,10 +399,13 @@ where
             .into_iter()
             .map(|entry| entry.name().to_owned())
             .collect::<Vec<_>>();
+        let mut rendered = Vec::new();
         let defaults = if names.is_empty() {
             None
         } else {
-            Some(self.acquire(&catalog, &charts, names, target)?.0)
+            let (staged, scopes) = self.acquire(&catalog, &charts, names, target)?;
+            rendered.extend(scopes);
+            Some(staged)
         };
         let identity = if request.skip_auth {
             None
@@ -373,9 +415,24 @@ where
             for scope in &scopes {
                 admit_render(scope)?;
             }
+            rendered.extend(scopes);
             Some(staged)
         };
+        if request.offline {
+            self.require_local(&rendered)?;
+        }
         Ok(Prepared { defaults, identity })
+    }
+
+    /// Require everything that the selected releases would otherwise lack without a registry.
+    #[implements("FR-066-AC-8")]
+    fn require_local(&self, rendered: &[RenderScope]) -> Result<(), HostError> {
+        require_pull_token(rendered, self.providers.token)?;
+        let mut images = BTreeSet::new();
+        for scope in rendered {
+            images.extend(scope.cached_images()?);
+        }
+        Ok(self.providers.cluster.require_cached_images(&images)?)
     }
 
     fn acquire(
@@ -385,14 +442,18 @@ where
         names: Vec<String>,
         target: &Target,
     ) -> Result<(Staged, Vec<RenderScope>), HostError> {
-        let selected = Selected::releases(names);
+        let selected = Selected {
+            offline: self.settings.request.offline,
+            ..Selected::releases(names)
+        };
         let acquired = self
             .settings
             .inputs
             .acquire(catalog, charts, &selected, self.charts)?;
         let staged = Staged { selected, acquired };
         // The kind instance does not exist yet, so this plan only proves the inputs.
-        let plan = self.compile(&staged, target.name().to_owned())?;
+        let ports = self.settings.config.ports;
+        let plan = self.compile(&staged, target.name().to_owned(), ports)?;
         let helm = Helm::new(self.providers.executor);
         let scopes = plan
             .releases()
@@ -402,18 +463,29 @@ where
         Ok((staged, scopes))
     }
 
-    fn compile(&self, staged: &Staged, cluster: String) -> Result<Plan, HostError> {
-        let plan = self
-            .settings
-            .inputs
-            .compile(&staged.acquired, &staged.selected, cluster)?;
+    fn compile(
+        &self,
+        staged: &Staged,
+        cluster: String,
+        ports: HostPorts,
+    ) -> Result<Plan, HostError> {
+        let plan = self.settings.inputs.on_ports(ports).compile(
+            &staged.acquired,
+            &staged.selected,
+            cluster,
+        )?;
         Ok(Helm::new(self.providers.executor).resolve_dependencies(plan)?)
     }
 
     /// Apply one step under the exclusion that init lent.
     #[implements("FR-054-AC-5", "FR-055-AC-6", "FR-109-AC-1")]
     fn deploy(&self, staged: &Staged, guard: &DeploymentGuard<'_>) -> Result<(), HostError> {
-        let plan = self.compile(staged, guard.deployment().identity().to_string())?;
+        let bound = guard.deployment();
+        let plan = self.compile(
+            staged,
+            bound.identity().to_string(),
+            bound.published_ports(),
+        )?;
         let title = format!("ix local init · {}", staged.selected.title());
         let mut terminal = self.terminal.borrow_mut();
         let result = converge(
@@ -529,15 +601,23 @@ pub(crate) fn run_observed(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     identity_events: &mut dyn EventSink<IdentityEvent>,
 ) -> Result<ExitCode, HostError> {
-    crate::secrets::preflight_cluster_init(args)?;
-    let (ports, chosen) = host_ports(args, &process_env, configured_ports(args)?)?;
-    let settings = Settings::read(args, ports, data_owner(systems, chosen)?)?;
+    // Offline init asks for no credential, so it needs no store to write one to.
+    let credentialed = !args.get_flag("offline") || args.get_flag("reconfigure-credentials");
+    if credentialed {
+        crate::secrets::preflight_cluster_init(args)?;
+    }
     let session = invocation_session(args)?;
     let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
     let interactive = has_prompt(args) && output.terminal.interactive();
-    if !interactive && (settings.request.reconfigure_credentials || tokens.token()?.is_none()) {
+    if credentialed
+        && !interactive
+        && (args.get_flag("reconfigure-credentials") || tokens.token()?.is_none())
+    {
         return Err(no_terminal().into());
     }
+    let ports = host_ports(args, &process_env, configured_ports(args)?)?;
+    // Only now is the cluster read: a missing credential is reported without a provider.
+    let settings = Settings::read(args, ports, data_owner(systems)?)?;
     Host {
         settings: &settings,
         tokens: &tokens,

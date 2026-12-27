@@ -7,7 +7,7 @@
 //! touched. The operator's kubeconfig and configuration are never read.
 
 #![forbid(unsafe_code)]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "support/approval.rs"]
 #[allow(
@@ -16,6 +16,10 @@
     reason = "failed fixture IO fails the test"
 )]
 mod approval;
+#[path = "support/charts.rs"]
+mod charts;
+#[path = "support/no_charts.rs"]
+mod no_charts;
 #[path = "support/package.rs"]
 mod package;
 #[path = "support/stack.rs"]
@@ -26,20 +30,20 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ix_cluster::{LocalReport, Observed};
-use ix_discovery::{
-    Chart, ChartCache, ChartSource, DiscoveryError, DiscoveryMode, GhcrOrganization,
-};
+use ix_discovery::{ChartCache, ChartPackages, DeployableRole, DiscoveryMode};
 use ix_marketplace::CatalogSources;
 use ix_trace_rs::trace;
 use tempfile::TempDir;
+
+use charts::Published;
 
 type Test<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -125,15 +129,6 @@ fn run(command: &mut Command) -> Test<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// A registry without charts, so that init has no default release.
-struct NoCharts;
-
-impl ChartSource for NoCharts {
-    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
-        Ok(Vec::new())
-    }
-}
-
 /// The isolated state of one operator.
 struct Operator(TempDir);
 
@@ -148,21 +143,35 @@ impl Operator {
             .recursive(true)
             .mode(0o700)
             .create(operator.path("state/config.d"))?;
-        fs::write(
-            operator.path("state/config.d/local.yaml"),
-            "cluster:\n  defaultTags: []\n",
-        )?;
-        ChartCache::new(operator.path("state/cache/deployments/metadata")).load(
-            &NoCharts,
-            &GhcrOrganization::try_new("agent-ix")?,
-            DiscoveryMode::CacheFirst,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-        )?;
+        operator.settings("local.yaml", "cluster:\n  defaultTags: []\n")?;
+        no_charts::store(&operator.path("state/cache"))?;
         Ok(operator)
     }
 
     fn path(&self, relative: &str) -> PathBuf {
         self.0.path().join(relative)
+    }
+
+    /// Put one chart in the host cache, as a discovery and a download would.
+    fn publish(&self, published: &Published) -> Test {
+        let pin = &published.chart.pin;
+        let cache = self.path("state/cache/deployments");
+        ChartPackages::new(cache.join("charts")).package(Some(published), pin.clone())?;
+        ChartCache::new(cache.join("metadata")).load(
+            published,
+            &pin.organization,
+            DiscoveryMode::Refresh,
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        )?;
+        Ok(())
+    }
+
+    /// Write one settings file. ix reads only a file that no other user can read.
+    fn settings(&self, name: &str, text: &str) -> Test {
+        let file = self.path("state/config.d").join(name);
+        fs::write(&file, text)?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+        Ok(())
     }
 
     fn ix(&self, args: &[&str]) -> Command {
@@ -215,9 +224,7 @@ impl Pair {
             pair.chart(name, "web")?;
         }
         pair.chart(&pair.names[0], "extra")?;
-        let file = pair.operator.path("state/config.d/clusters.yaml");
-        fs::write(&file, settings)?;
-        fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        pair.operator.settings("clusters.yaml", &settings)?;
         Ok(pair)
     }
 
@@ -245,14 +252,43 @@ impl Pair {
         self.operator.path("kubeconfig")
     }
 
-    /// Run one route on one cluster and return its standard output.
-    fn ix(&self, cluster: &str, args: &[&str]) -> Result<String, String> {
+    /// One route on one cluster.
+    fn route(&self, cluster: &str, args: &[&str]) -> Command {
         let mut command = self.operator.ix(args);
         command
             .env("KUBECONFIG", self.kubeconfig())
             .env("IX_KIND_CLUSTER_NAME", cluster)
             .env("IX_DEV_DIR", self.operator.path("dev").join(cluster));
-        run(&mut command).map_err(|error| error.to_string())
+        command
+    }
+
+    /// Run one route on one cluster and return its standard output.
+    fn ix(&self, cluster: &str, args: &[&str]) -> Result<String, String> {
+        run(&mut self.route(cluster, args)).map_err(|error| error.to_string())
+    }
+
+    /// Site values of the web server below one configuration directory.
+    fn site(&self, root: &str, marker: &str) -> Test {
+        let values = self.operator.path(root).join("values.d");
+        fs::create_dir_all(&values)?;
+        fs::write(values.join("web.yaml"), format!("marker: {marker}\n"))?;
+        Ok(())
+    }
+
+    /// Identity and revision of the two issued certificate Secrets.
+    fn certificates(&self, cluster: &str) -> Test<[String; 2]> {
+        let read = |namespace: &str, name: &str| {
+            run(Command::new("kubectl")
+                .arg("--kubeconfig")
+                .arg(self.kubeconfig())
+                .args(["--context", &format!("kind-{cluster}"), "-n", namespace])
+                .args(["get", "secret", name, "-o"])
+                .arg("jsonpath={.metadata.uid}/{.metadata.resourceVersion}"))
+        };
+        Ok([
+            read("default", "ix-dev-wildcard-tls")?,
+            read("ingress-nginx", "ix-tls")?,
+        ])
     }
 
     /// Run the same kind of route on both clusters at the same time.
@@ -264,6 +300,55 @@ impl Pair {
             (one.join(), two)
         });
         Ok([one.map_err(|_| "a route panicked")??, two?])
+    }
+
+    /// Run `kubectl` on one cluster and return its standard output.
+    fn kubectl(&self, cluster: &str, args: &[&str]) -> Test<String> {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(self.kubeconfig())
+            .args(["--context", &format!("kind-{cluster}")])
+            .args(args))
+    }
+
+    /// Start the registry and the PostgreSQL server of one cluster, and push the archived image.
+    fn serve_providers(&self, name: &str, images: &Path) -> Test {
+        run(Command::new("kind")
+            .args(["load", "image-archive", "--name", name])
+            .arg(images))?;
+        let database = self.operator.path("work/database.yaml");
+        fs::write(&database, DATABASE)?;
+        self.kubectl(
+            name,
+            &[
+                "apply",
+                "-f",
+                database.to_str().ok_or("a path is not text")?,
+            ],
+        )?;
+        self.kubectl(
+            name,
+            &[
+                "-n",
+                "platform",
+                "wait",
+                "--for=condition=Ready",
+                "pod/postgres",
+                "pod/registry",
+                "--timeout=300s",
+            ],
+        )?;
+        // `init` pulls an image of the tag `latest` at every start, so it must be in a registry.
+        for args in [
+            &["tag", IDENTITY_IMAGE, "localhost:5000/identity:latest"][..],
+            &["push", "--plain-http", "localhost:5000/identity:latest"],
+        ] {
+            run(Command::new("docker")
+                .args(["exec", &format!("{name}-control-plane")])
+                .args(["ctr", "-n", "k8s.io", "images"])
+                .args(args))?;
+        }
+        Ok(())
     }
 
     /// The kubeconfig entry of one cluster.
@@ -354,7 +439,13 @@ fn https_port(init: &str) -> Test<String> {
 
 #[test]
 #[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two disposable clusters"]
-#[trace("FR-184-AC-5", "FR-162-AC-9", "FR-065-AC-5", "FR-190-AC-6")]
+#[trace(
+    "FR-184-AC-5",
+    "FR-184-AC-7",
+    "FR-162-AC-9",
+    "FR-065-AC-5",
+    "FR-190-AC-6"
+)]
 fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
     let pair = Pair::create()?;
@@ -364,6 +455,11 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     let (port, other) = (https_port(&one)?, https_port(&two)?);
     assert_ne!(port, other);
     let (baseline, other_baseline) = (pair.apps(first)?, pair.apps(second)?);
+
+    // The shared site values belong to the everyday cluster, so neither page shows them.
+    pair.site("state", "shared")?;
+    let own = format!("{second}-own-values");
+    pair.site(&format!("state/clusters/{second}"), &own)?;
 
     let [one, two] = pair.both([
         &["local", "up", "web", "extra", "--from-source"],
@@ -390,7 +486,7 @@ fn two_clusters_serve_https_and_deleting_one_leaves_the_other() -> Test {
     );
     let served = page("web", &port)?;
     assert!(served.starts_with(first.as_str()), "{served}");
-    assert!(page("web", &other)?.starts_with(second.as_str()));
+    assert!(page("web", &other)?.starts_with(&own));
 
     let data = pair.operator.path("home/.ix/clusters").join(first);
     fs::write(data.join("marker"), "kept")?;
@@ -577,11 +673,8 @@ fn ephemeral_probe_child() -> Test {
     fixture_child()
 }
 
-#[test]
-#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
-#[trace("FR-185-AC-9")]
-fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
-    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+/// An operator with the synthetic stack installed, whose profile a throwaway cluster deploys.
+fn stack_operator() -> Test<Operator> {
     let operator = Operator::create()?;
     CatalogSources::new(operator.path("state/marketplace"))
         .add(package::source(operator.0.path())?)?;
@@ -589,6 +682,86 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
     stack::publish_stack(operator.0.path(), "1.0.0", stack::API_DEFAULTS)?;
     let installed = approval::answer(operator.ix(&["install", stack::STACK]), "y");
     assert!(installed.status.success(), "{installed:?}");
+    Ok(operator)
+}
+
+/// Run the end-to-end suite of another repository unchanged, such as `platform-test-kit`.
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and an executable suite in IX_TEST_SUITE; creates one throwaway cluster"]
+#[trace("FR-185-AC-1")]
+fn a_given_suite_passes_in_a_throwaway_cluster() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let suite = std::env::var_os("IX_TEST_SUITE").ok_or("set IX_TEST_SUITE to an executable")?;
+    let operator = stack_operator()?;
+    let status = operator
+        .ix(&["local", "ephemeral", "run", "--skip-auth"])
+        .args(["--profile", &format!("{}:development", stack::STACK)])
+        .arg("--")
+        .arg(suite)
+        .status()?;
+    run(&mut operator.ix(&["local", "ephemeral", "cleanup"]))?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+/// The kind clusters of this host that a throwaway run made.
+fn throwaway_clusters() -> Test<Vec<String>> {
+    Ok(run(Command::new("kind").args(["get", "clusters"]))?
+        .lines()
+        .filter(|line| line.starts_with("ix-e2e-"))
+        .map(str::to_owned)
+        .collect())
+}
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl and Helm; creates one throwaway cluster"]
+#[trace("FR-185-AC-4")]
+fn a_killed_run_leaves_nothing_after_cleanup() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let operator = stack_operator()?;
+    let (running, stopped) = (operator.path("running"), operator.path("stopped"));
+    let mut child = operator
+        .ix(&["local", "ephemeral", "run", "--skip-auth"])
+        .args(["--profile", &format!("{}:development", stack::STACK)])
+        .args(["--", "/bin/sh", "-c"])
+        .arg("echo \"$IX_KIND_CLUSTER_NAME\" > \"$RUNNING\"; while ! test -e \"$STOPPED\"; do sleep 1; done")
+        .env("RUNNING", &running)
+        .env("STOPPED", &stopped)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_mins(30);
+    let name = loop {
+        let name = fs::read_to_string(&running).unwrap_or_default();
+        if !name.trim().is_empty() {
+            break name.trim().to_owned();
+        }
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            run(&mut operator.ix(&["local", "ephemeral", "cleanup"]))?;
+            return Err("the run did not start its command".into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    // SIGKILL, so the run cannot delete its own cluster.
+    child.kill()?;
+    child.wait()?;
+    fs::write(&stopped, "")?;
+    let left = throwaway_clusters()?.contains(&name);
+    let cleaned = run(&mut operator.ix(&["local", "ephemeral", "cleanup"]));
+    assert!(left, "the killed run had no cluster {name}");
+    assert!(cleaned?.contains(&name));
+    let after = throwaway_clusters()?;
+    assert!(!after.contains(&name), "{after:?}");
+    assert!(!operator.path("home/.ix/clusters").join(&name).exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
+#[trace("FR-185-AC-9")]
+fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let operator = stack_operator()?;
     let meeting = operator.path("meeting");
     fs::create_dir(&meeting)?;
 
@@ -638,5 +811,466 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
         let name = entry?.file_name();
         assert!(!clusters.lines().any(|line| *line == *name), "{clusters}");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl and Helm; creates one disposable cluster"]
+#[trace("FR-066-AC-4", "FR-070-AC-2")]
+fn an_interrupted_init_resumes_and_a_covered_certificate_is_not_reissued() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    let init: &[&str] = &["local", "init", "--skip-auth"];
+
+    let mut first = pair
+        .route(name, init)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // The exported entry shows that the cluster exists and its infrastructure does not.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while pair.entry(name).is_err() {
+        if first.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = first.kill();
+            first.wait()?;
+            return Err("init did not reach its infrastructure phase".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    run(Command::new("kill").args(["-INT", &first.id().to_string()]))?;
+    assert!(!first.wait()?.success(), "the interrupted init succeeded");
+    let node = || {
+        run(Command::new("docker")
+            .args(["inspect", "--format", "{{.Id}}"])
+            .arg(format!("{name}-control-plane")))
+    };
+    let before = node()?;
+
+    pair.ix(name, init)?;
+    assert_eq!(node()?, before, "the retry replaced the cluster");
+
+    let issued = pair.certificates(name)?;
+    pair.ix(name, &["local", "cluster", "refresh-cert", "--if-needed"])?;
+    assert_eq!(pair.certificates(name)?, issued);
+
+    // One more LAN suffix leaves both certificates without coverage, so both are reissued.
+    run(pair
+        .route(name, &["local", "cluster", "refresh-cert"])
+        .env("IX_INTERNAL_BASE_DOMAINS", format!("{DOMAIN},second.test")))?;
+    let reissued = pair.certificates(name)?;
+    assert!(
+        reissued
+            .iter()
+            .zip(&issued)
+            .all(|(now, before)| now != before),
+        "{issued:?} {reissued:?}"
+    );
+    Ok(())
+}
+
+/// An identity service with the parts that init uses: the settings, the container and the
+/// administrator command. Only the program behind the command is synthetic.
+const IDENTITY: &str = r#"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: identity-config
+data:
+  IDENTITY_PUBLIC_BASE_URL: {{ .Values.global.publicBaseUrl | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: identity-program
+data:
+  python: |
+    #!/bin/sh
+    # python -m identity.cli init-admin --output json --email ADDRESS
+    test "$2 $3" = "identity.cli init-admin" || exit 64
+    if ! mkdir /state/admin 2> /dev/null; then
+      echo '{"error":"admin_exists"}' >&2
+      exit 2
+    fi
+    expires=$(date -u -d "@$(($(date +%s) + 3600))" +%Y-%m-%dT%H:%M:%SZ)
+    printf '{"user_id":"d55b9574-9bd5-4d8a-98fb-25706ded5d1c","email":"%s","username":"admin",' "$7"
+    printf '"password":"synthetic-once","expires_at":"%s","login_url":"http://ignored.test"}' "$expires"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity
+spec:
+  selector:
+    matchLabels: {app: identity}
+  template:
+    metadata:
+      labels: {app: identity}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: fastapi
+          image: busybox:1.36
+          command: [sh, -c, 'echo "$IDENTITY_PUBLIC_BASE_URL" > /state/index.html; exec httpd -f -p 8080 -h /state']
+          env: [{name: PATH, value: "/program:/bin:/usr/bin"}]
+          envFrom: [{secretRef: {name: identity-secrets, optional: true}}, {configMapRef: {name: identity-config}}]
+          volumeMounts: [{name: program, mountPath: /program}, {name: state, mountPath: /state}]
+      volumes:
+        - name: program
+          configMap: {name: identity-program, defaultMode: 365}
+        - name: state
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: identity
+spec:
+  selector: {app: identity}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: identity
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [identity.pair.test]
+  rules:
+    - host: identity.pair.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: identity, port: {number: 80}}}
+"#;
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
+#[trace("FR-055-AC-6", "FR-096-AC-1", "FR-096-AC-4", "FR-184-AC-6")]
+fn an_init_with_identity_seeds_the_administrator_once() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    pair.operator.publish(&Published::new(
+        "auth",
+        "auth",
+        &[
+            ("Chart.yaml", "apiVersion: v2\nname: auth\nversion: 1.0.0\n"),
+            ("values.yaml", "global: {}\n"),
+            ("templates/identity.yaml", IDENTITY),
+        ],
+    )?)?;
+    pair.operator.settings(
+        "local.yaml",
+        "domain:\n  publicBaseUrl: https://identity.pair.test\n",
+    )?;
+    let init = pair.ix(name, &["local", "init"])?;
+    let port = https_port(&init)?;
+    // The links of identity and the published login name the port of this cluster.
+    let address = format!("https://identity.pair.test:{port}");
+    assert_eq!(page("identity", &port)?.trim(), address);
+    assert!(init.contains(&format!("{address}/login")), "{init}");
+    assert!(init.contains("admin@pair.test"), "{init}");
+    let published = || {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(pair.kubeconfig())
+            .args(["--context", &format!("kind-{name}"), "-n", "system"])
+            .args(["get", "secret", "admin-bootstrap", "-o"])
+            .arg("go-template={{.metadata.uid}} {{.metadata.resourceVersion}} {{base64decode .data.password}} {{base64decode .data.login_url}}"))
+    };
+    let first = published()?;
+    assert!(
+        first.ends_with(&format!(" synthetic-once {address}/login")),
+        "{first}"
+    );
+
+    // A second init cannot prove the earlier seed, so it says so and changes no credential.
+    let again = pair.route(name, &["local", "init"]).output()?;
+    assert!(!again.status.success(), "{}", text(&again));
+    assert!(
+        text(&again).contains("An administrator already exists."),
+        "{}",
+        text(&again)
+    );
+    assert_eq!(published()?, first);
+    Ok(())
+}
+
+/// The name of the identity image in the archive.
+const IDENTITY_IMAGE: &str = "ghcr.io/agent-ix/identity:latest";
+
+/// The label of the identity pods in the real chart.
+const IDENTITY_PODS: &str = "app.kubernetes.io/instance=identity";
+
+/// The PostgreSQL server and the administrator Secret that the identity chart expects, and a
+/// registry that only the node itself reaches.
+const DATABASE: &str = r"apiVersion: v1
+kind: Secret
+metadata: {name: postgres-secret, namespace: auth}
+stringData: {POSTGRES_PASSWORD: synthetic}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: postgres, namespace: platform, labels: {app: postgres}}
+spec:
+  containers:
+    - name: postgres
+      image: postgres:16-alpine
+      env: [{name: POSTGRES_PASSWORD, value: synthetic}]
+      readinessProbe:
+        exec: {command: [pg_isready, -h, 127.0.0.1, -U, postgres]}
+        periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres, namespace: platform}
+spec:
+  selector: {app: postgres}
+  ports: [{port: 5432}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: registry, namespace: platform}
+spec:
+  hostNetwork: true
+  containers:
+    - name: registry
+      image: registry:2
+      env: [{name: REGISTRY_HTTP_ADDR, value: '127.0.0.1:5000'}]
+";
+
+/// `IX_IDENTITY_INPUTS` is a directory with `auth.tgz`, the packaged umbrella chart of version
+/// `IX_IDENTITY_CHART_VERSION`, and `images.tar`, a Docker archive with [`IDENTITY_IMAGE`].
+#[test]
+#[ignore = "needs IX_IDENTITY_INPUTS, IX_IDENTITY_CHART_VERSION, Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
+#[trace("FR-055-AC-6", "FR-096-AC-1", "FR-096-AC-4", "FR-184-AC-6")]
+fn an_init_installs_the_real_identity_chart() -> Test {
+    let inputs = PathBuf::from(std::env::var("IX_IDENTITY_INPUTS")?).canonicalize()?;
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    let kubectl = |args: &[&str]| pair.kubectl(name, args);
+    // The database and the image must be there before the identity release.
+    let port = https_port(&pair.ix(name, &["local", "init", "--skip-auth"])?)?;
+    pair.serve_providers(name, &inputs.join("images.tar"))?;
+    pair.operator.publish(&Published::packaged(
+        "auth",
+        &std::env::var("IX_IDENTITY_CHART_VERSION")?,
+        DeployableRole::App,
+        "auth",
+        fs::read(inputs.join("auth.tgz"))?,
+    )?)?;
+    pair.operator.settings(
+        "local.yaml",
+        "domain:\n  publicBaseUrl: https://identity.pair.test\n",
+    )?;
+    // Only identity takes part in init. The other two services have no image here.
+    let values = pair
+        .operator
+        .path(&format!("state/clusters/{name}/values.d"));
+    fs::create_dir_all(&values)?;
+    fs::write(
+        values.join("auth.yaml"),
+        "auth-service: {ix-service: {replicaCount: 0}}\npermission-service: {ix-service: {replicaCount: 0}}\n",
+    )?;
+    let route = || {
+        let mut init = pair.route(name, &["local", "init"]);
+        init.env("IX_IMAGE_REGISTRY", "localhost:5000");
+        init
+    };
+    let init = run(&mut route()).map_err(|error| {
+        let pods = kubectl(&["-n", "auth", "describe", "pods", "-l", IDENTITY_PODS]);
+        let logs = kubectl(&["-n", "auth", "logs", "-l", IDENTITY_PODS, "--tail=40"]);
+        format!("{error}\n{pods:?}\n{logs:?}")
+    })?;
+    let address = format!("https://identity.pair.test:{port}");
+    assert!(init.contains(&format!("{address}/login")), "{init}");
+    let origin = kubectl(&[
+        "-n",
+        "auth",
+        "get",
+        "configmap",
+        "identity-config",
+        "-o",
+        "jsonpath={.data.IDENTITY_PUBLIC_BASE_URL}",
+    ])?;
+    assert_eq!(origin, address);
+    let host = format!("identity.{DOMAIN}");
+    run(Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--insecure",
+            "--max-time",
+            "30",
+        ])
+        .args(["--retry", "10", "--retry-all-errors", "--resolve"])
+        .arg(format!("{host}:{port}:127.0.0.1"))
+        .arg(format!("{address}/health")))?;
+
+    let administrators = || {
+        kubectl(&[
+            "-n",
+            "platform",
+            "exec",
+            "postgres",
+            "--",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "identity",
+            "-At",
+            "-c",
+            r#"SELECT username, email, temp_credential_origin FROM "user""#,
+        ])
+    };
+    let seeded = administrators()?;
+    assert_eq!(seeded.trim(), "admin|admin@pair.test|admin_bootstrap");
+    let secret = || {
+        kubectl(&[
+            "-n",
+            "system",
+            "get",
+            "secret",
+            "admin-bootstrap",
+            "-o",
+            "jsonpath={.metadata.uid}/{.metadata.resourceVersion}",
+        ])
+    };
+    let published = secret()?;
+
+    let again = route().output()?;
+    assert!(!again.status.success(), "{}", text(&again));
+    assert!(
+        text(&again).contains("An administrator already exists."),
+        "{}",
+        text(&again)
+    );
+    assert_eq!((administrators()?, secret()?), (seeded, published));
+    Ok(())
+}
+
+/// The pinned releases that init installs.
+const RELEASES: [(&str, &str); 2] = [
+    (
+        "manager.yaml",
+        "https://github.com/jetstack/cert-manager/releases/download/v1.14.5/cert-manager.yaml",
+    ),
+    (
+        "ingress.yaml",
+        "https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.15.1/deploy/static/provider/kind/deploy.yaml",
+    ),
+];
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
+#[trace("FR-066-AC-6", "FR-066-AC-8")]
+fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    let node = format!("{name}-control-plane");
+    let port = https_port(&pair.ix(name, &["local", "init", "--skip-auth"])?)?;
+    let kubectl = |args: &[&str]| {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(pair.kubeconfig())
+            .args(["--context", &format!("kind-{name}")])
+            .args(args))
+    };
+
+    // Everything that a network supplied is now local: two manifests and one selected chart.
+    for (file, url) in RELEASES {
+        let release = run(Command::new("curl").args(["--fail", "--silent", "--location", url]))?;
+        let cached = release.replace("imagePullPolicy: IfNotPresent", "imagePullPolicy: Never");
+        assert_ne!(cached, release);
+        fs::write(pair.operator.path(file), cached)?;
+    }
+    let published = Published::new(
+        "web",
+        "apps",
+        &[
+            ("Chart.yaml", "apiVersion: v2\nname: web\nversion: 1.0.0\n"),
+            ("values.yaml", "marker: offline\n"),
+            ("templates/all.yaml", &WEB.replace("NAME", "web")),
+        ],
+    )?;
+    pair.operator.publish(&published)?;
+
+    pair.operator
+        .settings("local.yaml", "cluster:\n  extraApps: [web]\n")?;
+
+    // The cluster lost its ingress controller, and neither side has a network.
+    let deployments = ["get", "deployments", "-A", "-o", "name"];
+    kubectl(&[
+        "delete",
+        "deployment",
+        "ingress-nginx-controller",
+        "-n",
+        "ingress-nginx",
+    ])?;
+    let damaged = kubectl(&deployments)?;
+    let inside = |args: &[&str]| run(Command::new("docker").args(["exec", &node]).args(args));
+    let gateway = inside(&["ip", "route", "show", "default"])?;
+    let gateway = gateway
+        .split_whitespace()
+        .nth(2)
+        .ok_or("the node has no default route")?;
+    // A dead gateway, because the Service addresses of the cluster also need a default route.
+    let subnet = gateway.split('.').take(2).collect::<Vec<_>>().join(".");
+    let dead = format!("{subnet}.255.250");
+    let route = |via: &str| {
+        inside(&[
+            "ip", "route", "replace", "default", "via", via, "dev", "eth0",
+        ])
+    };
+    route(&dead)?;
+    assert!(inside(&["crictl", "pull", "busybox:1.35"]).is_err());
+    let offline = || {
+        let mut command = pair.route(name, &["local", "init", "--skip-auth", "--offline"]);
+        for (flag, (file, _)) in ["--cert-manager-manifest", "--ingress-manifest"]
+            .iter()
+            .zip(RELEASES)
+        {
+            command.arg(flag).arg(pair.operator.path(file));
+        }
+        for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            command.env(proxy, "http://127.0.0.1:9");
+        }
+        command
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env_remove("IX_GHCR_TOKEN");
+        command
+    };
+
+    let refused = offline().output()?;
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("busybox:1.36"),
+        "{}",
+        text(&refused)
+    );
+    assert_eq!(kubectl(&deployments)?, damaged);
+
+    route(gateway)?;
+    inside(&["crictl", "pull", "busybox:1.36"])?;
+    route(&dead)?;
+    run(&mut offline())?;
+    let policies = kubectl(&[
+        "get",
+        "deployments",
+        "-A",
+        "-l",
+        "app.kubernetes.io/instance in (cert-manager, ingress-nginx)",
+        "-o",
+        "jsonpath={range .items[*]}{.spec.template.spec.containers[*].imagePullPolicy} {end}",
+    ])?;
+    assert_eq!(policies.trim(), ["Never"; 4].join(" "));
+    assert!(page("web", &port)?.starts_with("offline"));
     Ok(())
 }
