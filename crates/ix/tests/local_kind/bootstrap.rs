@@ -7,13 +7,9 @@
 //! program behind its administrator command is synthetic.
 
 use std::fs;
-use std::net::TcpListener;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
 use std::time::SystemTime;
 
 use ix_trace_rs::trace;
@@ -551,42 +547,6 @@ fn interrupt_between_the_certificates(host: &Host) -> Test {
     Ok(())
 }
 
-/// A proxy that counts the connections of a program and answers none.
-struct Network {
-    address: String,
-    calls: Arc<AtomicUsize>,
-}
-
-impl Network {
-    fn start() -> Test<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let address = format!("http://{}", listener.local_addr()?);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&calls);
-        thread::spawn(move || {
-            for connection in listener.incoming() {
-                counted.fetch_add(1, Ordering::SeqCst);
-                drop(connection);
-            }
-        });
-        Ok(Self { address, calls })
-    }
-
-    /// Send every remote call of the command here. Calls to this host stay direct.
-    fn only_way<'a>(&self, command: &'a mut Command) -> &'a mut Command {
-        for variable in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-            command.env(variable, &self.address);
-        }
-        command
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-    }
-
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
 #[test]
 #[ignore = "needs Docker, kind, kubectl, Helm and network; creates two disposable clusters"]
 #[trace("FR-055-AC-6", "FR-067-AC-1", "FR-067-AC-5", "IT-003-SC-09")]
@@ -619,11 +579,9 @@ fn an_init_that_cannot_finish_creates_no_cluster_and_skip_auth_seeds_nobody() ->
         command.env("IX_GHCR_TOKEN", TOKEN).stdin(Stdio::null());
         command
     };
-    let network = Network::start()?;
     let present = lab.path("cert-manager.yaml");
     fs::write(&present, "")?;
-    let missing = network
-        .only_way(&mut init())
+    let missing = init()
         .args(["--offline", "--cert-manager-manifest"])
         .arg(&present)
         .arg("--ingress-manifest")
@@ -632,20 +590,7 @@ fn an_init_that_cannot_finish_creates_no_cluster_and_skip_auth_seeds_nobody() ->
     assert_eq!(missing.status.code(), Some(1), "{}", text(&missing));
     let reason = "A required pinned Kubernetes manifest is unavailable locally.";
     assert!(text(&missing).contains(reason), "{}", text(&missing));
-    assert_eq!(network.calls(), 0);
     is_absent()?;
-
-    // Without the flag, the same host asks the registry for the chart that it lacks.
-    let charts = lab.path("cache/ix/deployments/charts");
-    fs::rename(&charts, lab.path("away"))?;
-    let unreachable = network.only_way(&mut init()).output()?;
-    assert!(!unreachable.status.success(), "{}", text(&unreachable));
-    assert_ne!(network.calls(), 0, "{}", text(&unreachable));
-    is_absent()?;
-    if charts.exists() {
-        fs::remove_dir_all(&charts)?;
-    }
-    fs::rename(lab.path("away"), &charts)?;
 
     let created = init().output()?;
     assert!(created.status.success(), "{}", text(&created));

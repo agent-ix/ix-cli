@@ -769,7 +769,7 @@ fn an_excluded_default_selection_still_deploys_identity() -> Test {
 }
 
 #[test]
-#[trace("FR-066-AC-8")]
+#[trace("FR-066-AC-6", "FR-066-AC-8")]
 fn offline_init_needs_local_manifests_and_a_running_cluster() -> Test {
     let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
     let root = machine.fixture.root.path();
@@ -800,14 +800,19 @@ fn offline_init_needs_local_manifests_and_a_running_cluster() -> Test {
         &["--ingress-manifest", &ingress],
     ]
     .concat();
-    let (exit, stdout, stderr) = machine.init(&options)?;
-    let error = exit.err().ok_or("an absent cluster was accepted")?;
-    place(&error.to_string(), "Offline init needs running kind nodes")?;
-    place(&stderr, "Prerequisites: check failed")?;
-    assert_eq!(stdout, "");
-    assert!(!machine.called("create cluster") && !machine.called("Helm"));
-    assert_eq!(machine.fixture.registry.reads(), 0);
-    Ok(())
+    let refused = |reason: &str| -> Test {
+        let (exit, stdout, stderr) = machine.init(&options)?;
+        let error = exit.err().ok_or("an offline init was accepted")?;
+        place(&error.to_string(), reason)?;
+        place(&stderr, "Prerequisites: check failed")?;
+        assert_eq!(stdout, "");
+        assert!(!machine.called("create cluster") && !machine.called("Helm"));
+        assert_eq!(machine.fixture.registry.reads(), 0);
+        Ok(())
+    };
+    refused("Offline init needs running kind nodes")?;
+    std::fs::remove_file(&ingress)?;
+    refused("A required pinned Kubernetes manifest is unavailable locally.")
 }
 
 #[test]
