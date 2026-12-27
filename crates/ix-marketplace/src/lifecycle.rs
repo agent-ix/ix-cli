@@ -25,7 +25,7 @@ pub use window::{RollbackGuard, rollback_guard};
 mod update;
 
 pub(crate) use authority::FORMAT as AUTHORITY_FORMAT;
-pub(crate) use store::FORMAT as GENERATION_FORMAT;
+pub(crate) use store::GENERATION_FORMAT;
 
 pub use admission::CanonicalAdmission;
 pub use artifact::{ArtifactLimits, LocalArtifacts};

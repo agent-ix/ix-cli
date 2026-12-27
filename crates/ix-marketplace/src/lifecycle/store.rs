@@ -24,8 +24,13 @@ use super::model::{
 };
 use crate::{ArtifactDigest, InstallScope};
 
-pub(crate) const FORMAT: u8 = 1;
+const FORMAT: u8 = 1;
 const CATALOG_GENERATION_FORMAT: u8 = 2;
+pub(crate) const GENERATION_FORMAT: u8 = if super::window::CATALOG_WRITER {
+    CATALOG_GENERATION_FORMAT
+} else {
+    FORMAT
+};
 const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
 const ROOT_LOCK: &str = "root.lock";
 const PUBLICATION_LOCK: &str = "publication.lock";
