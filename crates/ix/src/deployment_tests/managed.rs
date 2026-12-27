@@ -142,7 +142,6 @@ fn managed_profile_restart_and_administrator_recovery() -> Test {
 
 #[test]
 #[ignore = "child of managed_profile_restart_and_administrator_recovery"]
-#[trace("FR-181-AC-13")]
 fn policy_child() -> Test {
     let mut fixture = Fixture::new()?;
     fixture.policy_dir = Some(
