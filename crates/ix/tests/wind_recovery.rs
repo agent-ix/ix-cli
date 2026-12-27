@@ -177,13 +177,17 @@ impl Lab {
             .env("KUBECONFIG", self.path("config.yaml"))
             .env("IX_UPDATE_CHECK", "false")
             .env("IX_OFFICIAL_CATALOG", "off")
+            // A busy host can download the images slowly.
+            .env("IX_CERT_MANAGER_TIMEOUT_SECONDS", "900")
+            .env("IX_INGRESS_NGINX_TIMEOUT_SECONDS", "900")
+            .env("IX_CERT_WAIT_TIMEOUT_SECONDS", "600")
             .env("NO_COLOR", "1")
             .env("LC_ALL", "C");
         c
     }
     fn ix(&self, args: &[&str]) -> Test<String> {
         let mut c = self.cmd("timeout");
-        c.arg("600s")
+        c.arg("1800s")
             .arg(self.inputs.join("ix"))
             .arg("local")
             .args(args);
