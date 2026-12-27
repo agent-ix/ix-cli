@@ -180,7 +180,7 @@ fn execute_with_telemetry(
     };
     let result = match plan {
         Plan::Dispatch(selected) => {
-            if let Some(args) = selected.settings_reader() {
+            if let Some(args) = selected.cluster_settings() {
                 providers.ignored_settings(args, &mut output);
             }
             dispatch::run(selected, providers, || &*modules, &supervision, &mut output)

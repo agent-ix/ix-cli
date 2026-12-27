@@ -116,6 +116,7 @@ pub(crate) fn run(
     let (title, rows, completion) = match action {
         Action::Get { namespace, key } => {
             let snapshot = store.snapshot(namespace, &process_env, &[])?;
+            warn_ignored(&snapshot, output);
             let name = format!("{namespace}.{key}");
             let (rows, summary) = match snapshot.get(key) {
                 Some(value) if value.is_array() || value.is_object() => {
@@ -275,44 +276,50 @@ fn doctor(
     Ok(Outcome::Partial.into())
 }
 
-/// Name each settings file that contributes no values to the command that starts now.
+/// Name each cluster settings file that contributes no values to the command that starts now.
 ///
-/// An unsafe directory is an error of the command itself.
-#[implements("FR-075-AC-7")]
+/// Settings that cannot be read at all are reported by the command that needs them.
+#[implements("FR-075-AC-7", "FR-075-AC-8")]
 pub(crate) fn report_ignored(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) {
+    let namespaces = [LOCAL, CLUSTERS];
     let Ok(store) =
-        invocation_roots(args).and_then(|roots| Ok(ConfigStore::new(roots, &NAMESPACES)?))
+        invocation_roots(args).and_then(|roots| Ok(ConfigStore::new(roots, &namespaces)?))
     else {
         return;
     };
     for schema in store.namespaces() {
-        let name = schema.id().as_str();
-        let Ok(snapshot) = store.diagnostic_snapshot(name, &process_env, &[]) else {
+        if let Ok(snapshot) = store.snapshot(schema.id().as_str(), &process_env, &[]) {
+            warn_ignored(&snapshot, output);
+        }
+    }
+}
+
+fn warn_ignored(
+    snapshot: &ConfigSnapshot,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) {
+    for layer in snapshot.files() {
+        let FileState::Invalid(error) = &layer.state else {
             continue;
         };
-        for layer in snapshot.files() {
-            let FileState::Invalid(error) = &layer.state else {
-                continue;
-            };
-            if matches!(error, ConfigError::UnsafeDirectoryPermissions(_)) {
-                continue;
-            }
-            let message = format!("This settings file is ignored. {error}");
-            let path = layer.path.display().to_string();
-            // A closed stderr does not stop the command.
-            let _ = output.terminal.diagnostic(
-                Record::warning("settings_ignored", &message).with_fields(DiagnosticFields {
-                    subject: Some(name),
-                    path: Some(&path),
-                    reason: Some(error.code().as_str()),
-                    remedy: Some("Run `ix config doctor` to see every settings file."),
-                    ..DiagnosticFields::default()
-                }),
-            );
-        }
+        let message = format!("This settings file is ignored. {error}");
+        let path = layer.path.display().to_string();
+        // A closed stderr does not stop the command.
+        let _ =
+            output
+                .terminal
+                .diagnostic(Record::warning("settings_ignored", &message).with_fields(
+                    DiagnosticFields {
+                        subject: Some(snapshot.namespace().as_str()),
+                        path: Some(&path),
+                        reason: Some(error.code().as_str()),
+                        remedy: Some("Run `ix config doctor` to see every settings file."),
+                        ..DiagnosticFields::default()
+                    },
+                ));
     }
 }
 

@@ -59,7 +59,7 @@ pub(crate) trait Providers {
     ) {
     }
 
-    /// Name the settings files that the command that starts now cannot use.
+    /// Name the cluster settings files that the command that starts now cannot use.
     fn ignored_settings(
         &self,
         _args: &ArgMatches,
@@ -369,18 +369,13 @@ impl<'a> Selection<'a> {
         )
     }
 
-    /// The arguments of a built-in command that uses settings and does not itself report on
-    /// their files.
+    /// The arguments of a built-in command that uses the cluster settings.
     #[implements("FR-075-AC-7")]
-    pub(crate) fn settings_reader(&self) -> Option<&'a ArgMatches> {
+    pub(crate) fn cluster_settings(&self) -> Option<&'a ArgMatches> {
         let Operation::Builtin(invocation) = &self.0 else {
             return None;
         };
-        matches!(
-            *invocation.route.0,
-            ["local" | "tunnel", ..] | ["config", "get"]
-        )
-        .then_some(invocation.args)
+        matches!(*invocation.route.0, ["local" | "tunnel", ..]).then_some(invocation.args)
     }
 
     /// The arguments of a built-in command after which doubtful settings are reported.
