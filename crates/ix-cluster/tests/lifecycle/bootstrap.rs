@@ -426,13 +426,14 @@ fn init_applies_narrow_access_and_only_reports_dns_guidance()
             .is_some_and(|kind| kind.starts_with("ClusterRole"))
     }));
 
-    // The only host entries are the admitted mount and the invocation lock. The fixture refuses
-    // any provider command outside kind, Docker and Kubernetes reads and applies.
+    // The only host entries are the admitted mount, the cluster's own data directory and the
+    // invocation lock. The fixture refuses any provider command outside kind, Docker and
+    // Kubernetes reads and applies.
     let mut entries = fs::read_dir(tmp.path())?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<Result<Vec<_>, _>>()?;
     entries.sort();
-    assert_eq!(entries, ["fixture-daemon.example.lock", "mounted"]);
+    assert_eq!(entries, ["fixture-daemon.example.lock", "mounted", "own"]);
     assert_eq!(fs::read_dir(tmp.path().join("mounted"))?.count(), 0);
     Ok(())
 }
