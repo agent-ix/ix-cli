@@ -1059,7 +1059,7 @@ fn assurance_receives_the_settings_of_its_programs_and_no_token() {
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
     /// Settings of both tools: every program, and one name for each other kind and prefix.
-    const SHARED: [&str; 19] = [
+    const SHARED: [&str; 22] = [
         "CARGO_TARGET_DIR",
         "CI",
         "CVC5_BIN",
@@ -1070,6 +1070,9 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         "GIT_SSH_COMMAND",
         "HTTPS_PROXY",
         "IX_FILAMENT_MODULES_PATH",
+        "IX_FLOW_CONFIG_ROOT",
+        "IX_FLOW_NODE",
+        "IX_FLOW_STATE_DIR",
         "IX_HOME",
         "IX_SCHEMA_PATH",
         "QUOIN_MODULE_PATHS",
@@ -1080,10 +1083,11 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         "Z3_BIN",
         "no_proxy",
     ];
-    const WITHHELD: [&str; 5] = [
+    const WITHHELD: [&str; 6] = [
         "CARGO_REGISTRY_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
+        "IX_FLOW_BINARY",
         "IX_GHCR_TOKEN",
         "QUOIN_UNLISTED",
     ];
