@@ -73,7 +73,7 @@ tag of the release that the candidate replaces. The tag must be in your checkout
 
 ```sh
 cargo run --locked -p ix-dist --example ix-dist -- \
-  assemble --dir dist/candidate --previous rust-v0.1.0
+  assemble --dir dist/candidate --previous rust-v0.1.1
 ```
 
 This adds one npm package per platform, the `@agent-ix/ix` launcher package and
