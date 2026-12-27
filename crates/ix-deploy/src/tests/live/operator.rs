@@ -315,6 +315,9 @@ fn only_the_auth_release_holds_the_operator_profile() -> Test {
         role("ClusterRole", "reader", None, "secrets"),
         json!({"apiVersion": "v1", "kind": "ConfigMap",
                "metadata": {"name": "other", "namespace": "system"}}),
+        // The policy that an earlier identity chart rendered beside its exec role.
+        json!({"apiVersion": "kyverno.io/v1", "kind": "ClusterPolicy",
+               "metadata": {"name": "ix-cli-admin-exec"}, "spec": {"rules": []}}),
     ] {
         let mut objects = profile();
         objects.push(("extra", object));
