@@ -1161,6 +1161,15 @@ impl Executor for Fixture {
                 ReadFault::Malformed => reply(0, "[{\"name\": 1}]"),
             });
         }
+        if request.program == Program::Helm
+            && parts.starts_with(&["get", "values"])
+            && let Some(fault) = self.read_faults.borrow().get("values")
+        {
+            return Ok(match fault {
+                ReadFault::Denied => reply(1, ""),
+                ReadFault::Malformed => reply(0, "{\"broken\":"),
+            });
+        }
         let result = match request.program {
             Program::Docker => self.docker(&parts),
             Program::Kind => self.kind(&parts),
