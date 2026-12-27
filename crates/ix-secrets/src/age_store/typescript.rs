@@ -9,6 +9,7 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use ix_trace_rs::implements;
+use rustix::fs::{Mode, OFlags, open};
 use serde_json::Value;
 
 use crate::{SecretsError, SecretsErrorCode as Code};
@@ -37,6 +38,7 @@ enum Package {
     Other,
 }
 
+#[implements("FR-204-AC-6")]
 fn is_typescript(program: &Path) -> bool {
     let Ok(target) = program.canonicalize() else {
         return false;
@@ -44,7 +46,7 @@ fn is_typescript(program: &Path) -> bool {
     match owner(&target) {
         Package::TypeScript => true,
         Package::Rust => false,
-        Package::Other => shim_packages(program)
+        Package::Other => shim_packages(program, &target)
             .iter()
             .any(|package| manifest(package) == Some(Package::TypeScript)),
     }
@@ -85,9 +87,9 @@ fn manifest(directory: &Path) -> Option<Package> {
 ///
 /// Package managers write such a shim where they do not link. It names the package by a
 /// quoted path that can start with the shim's own directory as `$basedir`.
-fn shim_packages(program: &Path) -> Vec<PathBuf> {
+fn shim_packages(program: &Path, target: &Path) -> Vec<PathBuf> {
     let mut bytes = Vec::new();
-    let read = File::open(program).and_then(|file| file.take(MAX_SHIM).read_to_end(&mut bytes));
+    let read = open_regular(target).and_then(|file| file.take(MAX_SHIM).read_to_end(&mut bytes));
     if read.is_err() || !bytes.starts_with(b"#!") {
         return Vec::new();
     }
@@ -117,13 +119,33 @@ fn shim_packages(program: &Path) -> Vec<PathBuf> {
 }
 
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = open_regular(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
     let mut bytes = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).map_or(true, |length| length > limit) {
         return Err(ErrorKind::FileTooLarge.into());
     }
     Ok(bytes)
 }
+
+fn open_regular(path: &Path) -> io::Result<File> {
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+#[path = "typescript/file_admission.rs"]
+mod file_admission;
 
 #[cfg(test)]
 mod tests {
@@ -193,6 +215,14 @@ mod tests {
                 program(&ix, &shim)?;
                 assert_eq!(refused(&prefix)?, expected, "{shim} {manifest:?}");
             }
+            fs::remove_file(&ix)?;
+            let shim = prefix.join("shims/ix");
+            program(
+                &shim,
+                &format!("#!/bin/sh\nexec node '{absolute}/bin/ix.js'\n"),
+            )?;
+            symlink("../shims/ix", &ix)?;
+            assert_eq!(refused(&prefix)?, expected, "linked shim {manifest:?}");
         }
         Ok(())
     }
