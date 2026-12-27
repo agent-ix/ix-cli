@@ -26,6 +26,7 @@ use ix_cluster::{
 use ix_config::{CLUSTERS, ClusterPorts, ConfigSnapshot, ConfigStore};
 use ix_deploy::{DeployError, DeployErrorCode, Helm, Plan, RenderMode, RenderScope};
 use ix_discovery::{Chart, ChartSource, DeployableRole, DiscoveryMode, PublicChartSource};
+use ix_lifecycle::EventSink;
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode};
 use ix_trace_rs::implements;
 use ix_ui::{Renderer, TerminalSession};
@@ -38,7 +39,9 @@ use crate::cluster::{certificate_timeout, has_prompt, positive_seconds, snapshot
 use crate::config::process_env;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use crate::identity::{BootstrapReport, OpenApi, admit_render, render_bootstrap, seed_admin};
+use crate::identity::{
+    BootstrapReport, IdentityEvent, OpenApi, admit_render, render_bootstrap, seed_admin_observed,
+};
 use crate::secrets::{
     invocation_session, legacy_ghcr_value, overriding_ghcr_variable, replace_ghcr,
 };
@@ -334,6 +337,7 @@ struct Services<'a, 'c, 'm, 't, E: Executor, C, R, N: Write> {
     renderer: Renderer,
     terminal: &'a RefCell<&'m mut TerminalSession<'t, N>>,
     observed: &'a RefCell<Observed>,
+    identity_events: &'a mut dyn EventSink<IdentityEvent>,
 }
 
 impl<E, C, R, N> Services<'_, '_, '_, '_, E, C, R, N>
@@ -495,11 +499,12 @@ where
     fn seed_admin(&mut self, _plan: &Prepared, context: &Context) -> Result<(), Error> {
         let seed = stage(
             self.observed,
-            seed_admin(
+            seed_admin_observed(
                 self.providers.executor,
                 context,
                 self.providers.api,
                 &self.settings.domain,
+                self.identity_events,
             )
             .map_err(HostError::from),
         )?;
@@ -521,6 +526,15 @@ pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    run_observed(systems, args, output, &mut |_| {})
+}
+
+pub(crate) fn run_observed(
+    systems: &impl Systems,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    identity_events: &mut dyn EventSink<IdentityEvent>,
+) -> Result<ExitCode, HostError> {
     crate::secrets::preflight_cluster_init(args)?;
     let (ports, chosen) = host_ports(args, &process_env, configured_ports(args)?)?;
     let settings = Settings::read(args, ports, data_owner(systems, chosen)?)?;
@@ -536,7 +550,7 @@ pub(crate) fn run(
         environment: &process_env,
         interactive,
     }
-    .start(systems, output)
+    .start(systems, output, identity_events)
 }
 
 /// Invocation facts that the providers of one init share.
@@ -553,6 +567,7 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
         &self,
         systems: &impl Systems,
         output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+        identity_events: &mut dyn EventSink<IdentityEvent>,
     ) -> Result<ExitCode, HostError> {
         let charts = systems.charts(self.tokens)?;
         let authority = crate::tunnel::distribution(&self.settings.inputs.roots);
@@ -572,6 +587,7 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
                     (&routes, &charts),
                     (&nested, renderer),
                     &stages,
+                    identity_events,
                     &mut |event| stages.borrow_mut().observe(&event),
                 );
                 stages.borrow_mut().close();
@@ -594,6 +610,7 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
         (routes, charts): (&impl Routes, &(impl ChartSource + PublicChartSource)),
         (terminal, renderer): (&RefCell<&mut TerminalSession<'_, N>>, Renderer),
         operator: &dyn Operator,
+        identity_events: &mut dyn EventSink<IdentityEvent>,
         observe: &mut dyn FnMut(InitProgress),
     ) -> (Result<InitReport, HostError>, Observed) {
         let observed = RefCell::new(Observed::default());
@@ -625,6 +642,7 @@ impl<K: Keyring, V: Fn(&str) -> Option<OsString>> Host<'_, K, V> {
             renderer,
             terminal,
             observed: &observed,
+            identity_events,
         };
         let result = cluster.init(
             &self.settings.request,
