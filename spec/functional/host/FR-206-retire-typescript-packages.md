@@ -47,8 +47,8 @@ packages. The reader for the previous revision, the npm state readers and the
 compatibility fixtures stay available for rollback.
 
 A review may prepare a draft before the switch. The maintainer shall keep it
-unmerged until the owner records the switch, the end of the agreed rollback
-window and approval of this removal. The [slice D record](../../../plan/age-2382-retire-typescript.md)
+unmerged until the owner records the switch and approval of this removal. The
+[slice D record](../../../plan/age-2382-retire-typescript.md)
 names the consumers, replacements, notice boundaries and checks. No registry
 operation follows from deleting a source directory.
 

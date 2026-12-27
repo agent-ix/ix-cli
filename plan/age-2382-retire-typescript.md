@@ -1,6 +1,6 @@
 # AGE-2382: Retire the TypeScript ix repositories
 
-Requirement: [FR-206](../spec/functional/host/FR-206-retire-typescript-packages.md). Starts after AGE-2381 has switched, the rollback window has passed and the owner has said to go ahead.
+Requirement: [FR-206](../spec/functional/host/FR-206-retire-typescript-packages.md). Starts after AGE-2381 has switched and the owner has said to go ahead.
 
 Decided by the owner: the TypeScript is archived once the Rust replacement is in place. No new TypeScript work: consumers move to Rust or are dropped, and no final TypeScript release is made. Deprecation notices are registry metadata. This plan archives nothing by itself: each repository waits for the owner's recorded decision (FR-206-AC-5).
 
@@ -46,9 +46,8 @@ FR-206-AC-1 to AC-5, and each removal reviewed and tested in the repositories th
 ## Slice D: decision and evidence
 
 **Draft only.** Leave the PR open and unmerged until the owner records the
-switch, the length and end of the rollback window and the separate decision
-to retire these sources. The proposed four weeks have no start date in this
-draft. A successful local archive test authorizes no switch.
+switch and the separate decision to retire these sources. A successful local
+archive test authorizes no switch.
 
 ### What stays in the checkout
 
@@ -86,7 +85,7 @@ observable CLI, storage and migration behaviors keep their own tests.
 | FR-030 through FR-033, FR-035 through FR-038 | Moved to FR-053, FR-054, FR-068, FR-105 through FR-114, FR-120 through FR-129 and FR-161. Withdrawn the TypeScript export signatures, loader paths, npm flag constructors and source-file checks. Rust checks the resulting plan, effects, errors and routes. |
 | FR-034 | FR-091-AC-3/4 owns organization-scoped snapshots, forced reads and comparisons by full repository identity. FR-162-AC-5/11 owns version changes, the unchanged count, failure retention and JSON totals. Withdraw the loader call sequence, Listing calls, JavaScript exception contract and name-only matching with the npm implementation. Preserve the original output cases in the compatibility replay. |
 | FR-039 through FR-045 and FR-046 in `local/auth.md` | Moved to FR-095 through FR-104 and FR-150 through FR-152. Withdrawn package imports, oclif configuration checks, Vitest mocks and greps of old files because the native boundary checks target, tenant, authority and secret custody. FR-046 in the site values file is a separate requirement. Its AC-2 through AC-5 move to FR-108-AC-1 and the others stay. |
-| FR-047-AC-12 | Moved npm delivery to FR-205 and FR-214. The requirement to keep a second editable host is withdrawn after the rollback window. The installed npm host remains a rollback and compatibility input under FR-204. |
+| FR-047-AC-12 | Moved npm delivery to FR-205 and FR-214. The requirement to keep a second editable host is withdrawn when the TypeScript app is removed. The installed npm host remains a rollback and compatibility input under FR-204. |
 | TM-001 | Withdrawn as release evidence. It records the baseline test suite. Generate current coverage from trace tags in the Cargo workspace and the separate replay. |
 
 FR-066 through FR-071, FR-171 and FR-172 cite historical npm algorithms.
@@ -111,14 +110,13 @@ ix-build run --ticket AGE-2382 --class point -- cargo test --locked --manifest-p
 
 1. Record successful consumer tests or the owner's explicit drop decision for
    each row of slice D. Confirm the corresponding decisions for slices A to C.
-2. Record the switched Rust version and revision, the accepted rollback drill,
-   the rollback deadline and the dated owner clearance. Keep the draft blocked
-   until the deadline passes. Reconcile the held FR-205 delivery changes before
-   review. Remove only the former workspace publisher job.
+2. Record the switched Rust version and revision and the dated owner clearance.
+   Reconcile the held FR-205 delivery changes before review. Remove only the
+   former workspace publisher job.
 3. In a clean checkout build the Rust host and apply the focused checks in
    [AGENTS.md](../AGENTS.md). Stage the [native release](../docs/release-candidates.md),
    run the pinned [compatibility replay](../docs/compatibility.md#usage) and
-   collect independent evidence for build, tests, replay, release and rollback.
+   collect independent evidence for build, tests, replay and release.
    A fixture or a compiled replay alone cannot close FR-206-AC-4.
 4. Validate the spec and inspect the computed matrix for FR-206, FR-204,
    FR-205 and FR-214. Resolve every changed reference before the gate.
@@ -143,6 +141,6 @@ writer, tag action or archive command.
 | # | Decision | Recommendation |
 | --- | --- | --- |
 | 1 | `cli-agent-evals`: port to Rust or drop | Closed: kept, and moved off `ix-cli-core` in cli-agent-evals#28 |
-| 2 | Rollback window before slice D | One release cycle of at least four weeks after the switch |
+| 2 | Rollback window before slice D | Closed on 2026-12-27: there is none. Slice D needs the switch and the owner's approval |
 | 3 | Do not-yet-ported platforms (Windows) block retirement | No. The last TypeScript version stays on npm. |
 | 4 | Archive each repository, one decision for each | The owner decides after the switch. The ticket records each decision before anything is archived. |
