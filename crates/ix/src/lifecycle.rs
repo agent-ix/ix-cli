@@ -16,9 +16,9 @@ use ix_cli_kit::streams::Record;
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, ArtifactOrigin, Authority, AuthorityStore, CanonicalAdmission,
-    CatalogArtifacts, GenerationId, InstallApproval, InstallPlan, Installer, LifecycleCode,
-    LifecycleError, LocalArtifacts, ModuleListing, Publication, ReceiptAction, ReceiptApproval,
-    ReceiptId, ReceiptPlan, ScopePlan, Uninterrupted,
+    CatalogArtifacts, GenerationId, HistoryReason, InstallApproval, InstallPlan, Installer,
+    LifecycleCode, LifecycleError, LocalArtifacts, ModuleListing, ModuleReport, Publication,
+    ReceiptAction, ReceiptApproval, ReceiptId, ReceiptPlan, ReceiptState, ScopePlan, Uninterrupted,
 };
 use ix_marketplace::{
     ApprovedRelease, ContributionKind, InstallScope, LockedArtifact, Marketplace, ModuleName,
@@ -31,6 +31,7 @@ use semver::VersionReq;
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::events::AppEvents;
 use crate::marketplace::note_skipped;
 use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources};
 
@@ -80,20 +81,16 @@ pub(crate) fn run(
     }
     let exists = roots.user().try_exists().map_err(|_| inaccessible())?;
     // Without state there is nothing to list or recover.
-    if matches!(path, ["modules"] | ["modules", "repair"]) && !exists {
-        return if path.len() == 1 {
-            listings(&[], args.get_flag("json"), output.stdout)
-        } else {
-            publication(
-                &Publication {
-                    generation: GenerationId::default(),
-                    phase: ix_marketplace::lifecycle::CommitPhase::Unchanged,
-                    receipts: Vec::new(),
-                },
-                args.get_flag("json"),
-                output.stdout,
-            )
-        };
+    if path == ["modules", "repair"] && !exists {
+        return publication(
+            &Publication {
+                generation: GenerationId::default(),
+                phase: ix_marketplace::lifecycle::CommitPhase::Unchanged,
+                receipts: Vec::new(),
+            },
+            args.get_flag("json"),
+            output.stdout,
+        );
     }
     let scope = match project {
         Some(project) => InstallScope::project(roots.user(), project),
@@ -113,10 +110,15 @@ pub(crate) fn run(
         ArtifactLimits::default(),
     )?;
     match path {
-        ["modules"] => listings(&installer.list()?, json, output.stdout),
+        ["modules"] => {
+            let mut events = AppEvents::default();
+            let result = installer.observed(&mut events).list();
+            listed_report(&events, result, json, output.stdout)
+        }
         ["modules", "repair"] => {
             let restored = authority.repair();
-            let recovered = installer.repair(&Uninterrupted);
+            let mut events = AppEvents::default();
+            let recovered = installer.observed(&mut events).repair(&Uninterrupted);
             if restored? {
                 output
                     .terminal
@@ -126,7 +128,7 @@ pub(crate) fn run(
                     ))
                     .map_err(HostError::OutputWrite)?;
             }
-            publication(&recovered?, json, output.stdout)
+            published_report(&events, recovered, json, output.stdout)
         }
         ["modules", "authority"] => crate::authority::list(&authority, json, output.stdout),
         ["modules", "revoke"] => crate::authority::revoke(&authority, args, output),
@@ -134,8 +136,12 @@ pub(crate) fn run(
             let selected = installer.with_dependent_bundles(&receipt_ids(args)?)?;
             let plan = installer.receipt_plan(ReceiptAction::Uninstall, &selected)?;
             let approval = confirm_receipts(output, &plan)?;
-            let result = installer.uninstall(&plan, &approval, &Uninterrupted)?;
-            publication(&result, json, output.stdout)
+            let mut events = AppEvents::default();
+            let result =
+                installer
+                    .observed(&mut events)
+                    .uninstall(&plan, &approval, &Uninterrupted);
+            published_report(&events, result, json, output.stdout)
         }
         _ => change(path, args, &roots, &scope, fetcher, output),
     }
@@ -218,15 +224,18 @@ fn change(
         ArtifactLimits::default(),
     )?;
     let activate = || !args.get_flag("inactive");
-    let mut install_report = None;
-    let result = match path {
+    match path {
         ["modules", "grant"] => {
             return crate::authority::grant(&installer, &authority, args, output);
         }
         ["rollback"] => {
             let plan = installer.receipt_plan(ReceiptAction::Rollback, &receipt_ids(args)?)?;
             let approval = confirm_receipts(output, &plan)?;
-            installer.rollback(&plan, &approval, &Uninterrupted)?
+            let mut events = AppEvents::default();
+            let result = installer
+                .observed(&mut events)
+                .rollback(&plan, &approval, &Uninterrupted);
+            return published_report(&events, result, args.get_flag("json"), output.stdout);
         }
         ["install"] => {
             let lock = if let Some(path) = args.get_one::<PathBuf>("lock") {
@@ -247,12 +256,17 @@ fn change(
                 )?
             };
             let plan = installer.plan(lock, activate(), None)?;
-            if args.get_flag("json") {
-                install_report = Some(install_provenance(&plan));
-            }
             let approval =
                 confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
-            installer.install(&plan, &approval, None, access, &Uninterrupted)?
+            let mut events = AppEvents::default();
+            let result = installer.observed(&mut events).install(
+                &plan,
+                &approval,
+                None,
+                access,
+                &Uninterrupted,
+            );
+            return catalog_install_report(&events, result, args.get_flag("json"), output.stdout);
         }
         ["link"] => {
             let directory = args
@@ -267,45 +281,66 @@ fn change(
             let plan = installer.plan(lock, activate(), Some(&link))?;
             // A directory can claim any release, so no advance approval applies to it.
             let approval = confirm_install(output, &plan, &authority, "", None)?;
-            installer.install(
+            let mut events = AppEvents::default();
+            let result = installer.observed(&mut events).install(
                 &plan,
                 &approval,
                 Some(link),
                 ArtifactAccess::Online,
                 &Uninterrupted,
-            )?
+            );
+            return published_report(&events, result, args.get_flag("json"), output.stdout);
         }
         _ => return Err(HostError::UnknownCommand),
-    };
-    if let Some(report) = install_report {
-        return write_json(
-            &serde_json::json!({
-                "plan": report,
-                "generation": result.generation,
-                "phase": result.phase,
-                "receipts": result.receipts
-            }),
-            output.stdout,
-        );
     }
-    publication(&result, args.get_flag("json"), output.stdout)
 }
 
-#[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
-fn install_provenance(plan: &InstallPlan) -> Vec<serde_json::Value> {
-    plan.requests()
-        .map(|request| {
-            let identity = request.identity;
-            serde_json::json!({
-                "module": identity.module,
-                "version": identity.version,
-                "publisher": identity.module.publisher(),
-                "source": identity.source,
-                "party": identity.origin(),
-                "review": plan.review(&identity.module),
-            })
-        })
-        .collect()
+fn published_report(
+    events: &AppEvents,
+    result: Result<Publication, LifecycleError>,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<ExitCode, HostError> {
+    let report = events.module_report().ok_or(HostError::InvalidInvocation(
+        "Module lifecycle did not emit a terminal report.",
+    ))?;
+    if json {
+        let exit = write_json(report, stdout)?;
+        return result.map(|_| exit).map_err(HostError::from);
+    }
+    match (report, result) {
+        (ModuleReport::Published(value), Ok(_)) => publication(value, false, stdout),
+        (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
+        (_, Err(error)) => Err(error.into()),
+        (_, Ok(_)) => Err(HostError::InvalidInvocation(
+            "Module lifecycle emitted a mismatched terminal report.",
+        )),
+    }
+}
+
+fn catalog_install_report(
+    events: &AppEvents,
+    result: Result<Publication, LifecycleError>,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<ExitCode, HostError> {
+    let report = events.module_report().ok_or(HostError::InvalidInvocation(
+        "Module lifecycle did not emit a terminal report.",
+    ))?;
+    if json {
+        let exit = write_json(report, stdout)?;
+        return result.map(|_| exit).map_err(HostError::from);
+    }
+    match (report, result) {
+        (ModuleReport::Installed(_) | ModuleReport::Published(_), Ok(value)) => {
+            publication(&value, false, stdout)
+        }
+        (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
+        (_, Err(error)) => Err(error.into()),
+        (_, Ok(_)) => Err(HostError::InvalidInvocation(
+            "Module lifecycle emitted a mismatched terminal report.",
+        )),
+    }
 }
 
 const fn artifact_access(offline: bool) -> ArtifactAccess {
@@ -634,15 +669,8 @@ fn listings(
     }
     let mut report = String::new();
     for row in rows {
-        let status = row.activation.map_or_else(
-            || "inactive".to_owned(),
-            |activation| {
-                row.ineligible.map_or_else(
-                    || format!("active {activation}"),
-                    |code| format!("selected {activation} ({})", code.as_str()),
-                )
-            },
-        );
+        let activation = row.activation.map(|activation| activation.to_string());
+        let status = listing_status(row.state, row.reason, activation.as_deref(), row.ineligible);
         let _ = writeln!(
             report,
             "{} {} {} {} {} {} {status} {}",
@@ -656,6 +684,58 @@ fn listings(
         );
     }
     write_output(stdout, report.as_bytes())
+}
+
+fn listed_report(
+    events: &AppEvents,
+    result: Result<Vec<ModuleListing>, LifecycleError>,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<ExitCode, HostError> {
+    let report = events.module_report().ok_or(HostError::InvalidInvocation(
+        "Module lifecycle did not emit a terminal report.",
+    ))?;
+    if json {
+        let exit = write_json(report, stdout)?;
+        return result.map(|_| exit).map_err(HostError::from);
+    }
+    match (report, result) {
+        (ModuleReport::Listed(rows), Ok(_)) => listings(rows, false, stdout),
+        (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
+        (_, Err(error)) => Err(error.into()),
+        (_, Ok(_)) => Err(HostError::InvalidInvocation(
+            "Module lifecycle emitted a mismatched terminal report.",
+        )),
+    }
+}
+
+#[implements("FR-208-AC-1", "FR-208-AC-3", "FR-208-AC-4")]
+fn listing_status(
+    state: ReceiptState,
+    reason: Option<HistoryReason>,
+    activation: Option<&str>,
+    ineligible: Option<LifecycleCode>,
+) -> String {
+    let state = match state {
+        ReceiptState::Installed => "installed",
+        ReceiptState::Active => "active",
+        ReceiptState::Superseded => "superseded",
+        ReceiptState::Unknown => "unknown",
+    };
+    let reason = match reason {
+        Some(HistoryReason::HistoryUnrecorded) => "history_unrecorded",
+        None => "none",
+    };
+    let activation_label = activation.unwrap_or("none");
+    let eligibility = match (activation, ineligible) {
+        (None, None) => "not_applicable".to_owned(),
+        (None, Some(code)) => format!("blocked_without_selection({})", code.as_str()),
+        (Some(_), None) => "eligible".to_owned(),
+        (Some(_), Some(code)) => format!("blocked({})", code.as_str()),
+    };
+    format!(
+        "receipt={state} history={reason} activation={activation_label} eligibility={eligibility}"
+    )
 }
 
 pub(crate) fn write_json(
@@ -677,3 +757,7 @@ pub(crate) const fn outcome(code: LifecycleCode) -> Outcome {
         _ => Outcome::Refused,
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle_report_tests.rs"]
+mod report_tests;

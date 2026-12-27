@@ -15,6 +15,7 @@ mod dispatch;
 mod doctor;
 mod elements;
 mod ephemeral;
+mod events;
 mod help;
 mod identity;
 mod installed;
