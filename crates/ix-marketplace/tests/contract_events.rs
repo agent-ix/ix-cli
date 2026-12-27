@@ -22,7 +22,7 @@ use serde_json::json;
 
 #[test]
 #[trace("FR-202-AC-1", "FR-207-AC-5", "FR-060-AC-7")]
-fn install_report_keeps_plan_provenance_and_window_still_refuses_catalog_writes() {
+fn install_report_of_a_catalog_release_keeps_the_provenance_of_its_plan() {
     let fixture = Fixture::new();
     let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
     let review = json!({"reviewer": "A. Reviewer", "date": "2026-12-02"});
@@ -32,33 +32,9 @@ fn install_report_keeps_plan_provenance_and_window_still_refuses_catalog_writes(
         .plan(fixture.lock(&[&package]), true, None)
         .unwrap();
 
-    // The pinned reader forbids a real catalog publication. Use a synthetic
-    // success to check the existing wire shape independently of that guard.
-    let receipt = json!({"scope": vec![7; 32], "generation": 1, "index": 0});
-    let publication = Publication {
-        generation: serde_json::from_value(json!(2)).unwrap(),
-        phase: CommitPhase::Active,
-        receipts: vec![serde_json::from_value(receipt.clone()).unwrap()],
-    };
-    let report = ModuleReport::Installed(InstallReport::new(&plan, publication));
-    assert_eq!(
-        serde_json::to_value(report).unwrap(),
-        json!({
-            "plan": [{
-                "module": "fixture/tool", "version": "1.0.0", "publisher": "fixture",
-                "source": "fixture", "party": "community", "review": review,
-            }],
-            "generation": 2, "phase": "active", "receipts": [receipt],
-        })
-    );
-
-    if cfg!(feature = "catalog-writer-draft") {
-        return;
-    }
-    let before = fixture::files(&fixture.root);
     let mut events = Vec::new();
     let approval = plan.authorize(|_| true).unwrap();
-    let error = installer
+    let publication = installer
         .observed(&mut |event| events.push(event))
         .install(
             &plan,
@@ -67,16 +43,21 @@ fn install_report_keeps_plan_provenance_and_window_still_refuses_catalog_writes(
             ArtifactAccess::Offline,
             &Uninterrupted,
         )
-        .unwrap_err();
-    assert_eq!(error.code(), LifecycleCode::RollbackIncompatible);
-    let [Event::Finished(report)] = events.as_slice() else {
+        .unwrap();
+    assert_eq!(publication.phase, CommitPhase::Active);
+    let Some(Event::Finished(finished)) = events.last() else {
         panic!("{events:?}")
     };
-    assert_eq!(
-        serde_json::to_value(report).unwrap(),
-        json!({"code": "rollback_incompatible"})
-    );
-    assert_eq!(fixture::files(&fixture.root), before);
+    let expected = json!({
+        "plan": [{
+            "module": "fixture/tool", "version": "1.0.0", "publisher": "fixture",
+            "source": "fixture", "party": "community", "review": review,
+        }],
+        "generation": 2, "phase": "active", "receipts": publication.receipts,
+    });
+    assert_eq!(serde_json::to_value(finished).unwrap(), expected);
+    let report = ModuleReport::Installed(InstallReport::new(&plan, publication));
+    assert_eq!(serde_json::to_value(report).unwrap(), expected);
 }
 
 fn install(

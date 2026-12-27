@@ -243,7 +243,7 @@ fn matching(directory: &Path, suffix: &str) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// The Rust version that a rollback returns to.
+/// The release before a candidate.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Previous {
@@ -259,7 +259,7 @@ pub struct Previous {
 pub struct Candidate {
     /// State of the owner's source-availability decision.
     pub source_availability: String,
-    /// Supported rollback target.
+    /// Release before this one.
     pub previous: Previous,
     /// Platforms.
     pub platforms: Vec<Record>,

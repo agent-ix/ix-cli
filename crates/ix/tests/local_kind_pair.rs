@@ -189,6 +189,10 @@ impl Operator {
             .env("IX_GHCR_TOKEN", "synthetic")
             .env("IX_INTERNAL_BASE_DOMAINS", DOMAIN)
             .env("NO_COLOR", "1")
+            // Two clusters at once pull and start the infrastructure images slowly.
+            .env("IX_CERT_MANAGER_TIMEOUT_SECONDS", "600")
+            .env("IX_INGRESS_NGINX_TIMEOUT_SECONDS", "600")
+            .env("IX_CERT_WAIT_TIMEOUT_SECONDS", "600")
             .env_remove("DOCKER_CONTEXT")
             .env_remove("KUBECONFIG")
             .env_remove("IX_KIND_CLUSTER_NAME")
@@ -683,7 +687,7 @@ fn stack_operator() -> Test<Operator> {
 
 /// Run the end-to-end suite of another repository unchanged, such as `platform-test-kit`.
 #[test]
-#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and an executable suite in IX_TEST_SUITE; creates one throwaway cluster"]
+#[ignore = "needs Docker, kind, kubectl, Helm and an executable suite in IX_TEST_SUITE; creates one throwaway cluster"]
 #[trace("FR-185-AC-1")]
 fn a_given_suite_passes_in_a_throwaway_cluster() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -710,7 +714,7 @@ fn throwaway_clusters() -> Test<Vec<String>> {
 }
 
 #[test]
-#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl and Helm; creates one throwaway cluster"]
+#[ignore = "needs Docker, kind, kubectl and Helm; creates one throwaway cluster"]
 #[trace("FR-185-AC-4")]
 fn a_killed_run_leaves_nothing_after_cleanup() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -753,7 +757,7 @@ fn a_killed_run_leaves_nothing_after_cleanup() -> Test {
 }
 
 #[test]
-#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
 #[trace("FR-185-AC-9")]
 fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);

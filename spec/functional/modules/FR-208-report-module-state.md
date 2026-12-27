@@ -25,7 +25,9 @@ When a rollback activates a superseded receipt, the marketplace shall record it 
 
 The listing shall report ineligibility beside the state, with its lifecycle code. Ineligibility shall not change the state.
 
-The record shall use a new state format version. If a generation has the former format, then the listing shall report an inactive receipt as `unknown` with the reason `history_unrecorded`. The next publication shall write the new format and keep that reason until the receipt is activated. If a binary reads an unsupported format version, then it shall return `state_invalid` and write nothing.
+The record shall use version 2 of the [module generation](./FR-060-scoped-module-receipts.md). Its `history` holds two ascending lists of retained, inactive receipts: `superseded`, and `unrecorded` for a receipt that a version 1 generation left inactive. An inactive receipt in neither list is `installed`. If a generation has version 1, then the listing shall report an inactive receipt as `unknown` with the reason `history_unrecorded`. The next publication shall write version 2 and keep that reason until the receipt is activated.
+
+If a version 2 generation has no `history`, or a list names an active, missing, repeated or otherwise listed receipt, then the marketplace shall return `state_invalid`. The same applies to a version 1 generation with a `history`. If a binary reads an unsupported format version, then it shall return `state_invalid` and write nothing.
 
 ## Acceptance Criteria
 
@@ -35,7 +37,7 @@ The record shall use a new state format version. If a generation has the former 
 | FR-208-AC-2 | Roll back to the first version. The states swap in one generation. Interrupt the publication at each `FailurePoint`. A fresh reader sees both former states, both new states or `publication_uncertain`. | Test |
 | FR-208-AC-3 | Revoke trust of the active receipt. The listing keeps `active` and adds the refusal code. | Test |
 | FR-208-AC-4 | Read a former-format generation with an inactive receipt. The listing reports `unknown` with `history_unrecorded`. A later activation reports `active`. | Test |
-| FR-208-AC-5 | Read a generation of an unsupported format. The command returns `state_invalid` and the store bytes are unchanged. | Test |
+| FR-208-AC-5 | Read a generation of an unsupported format, or one whose `history` breaks a rule of its version. The command returns `state_invalid` and the store bytes are unchanged. | Test |
 
 ## Dependencies
 

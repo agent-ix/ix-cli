@@ -22,7 +22,6 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
 use super::canonical;
-#[cfg(feature = "catalog-writer-draft")]
 use super::fixture::add;
 use super::fixture::{
     Fault, Fixture, FixtureAdmission, Manifest, Package, in_child, receipt_action, run_child,
@@ -197,7 +196,6 @@ fn visible_directories_and_renames_are_synced_on_retry() {
     }
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-061-AC-3", "FR-064-AC-2", "FR-119-AC-2")]
 fn exact_package_repairs_damaged_retained_content() {
@@ -516,7 +514,6 @@ fn rollback_requires_the_pinned_receipt_when_the_same_artifact_has_another_activ
     assert_eq!(current.receipt, first.receipt);
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-117-AC-4")]
 fn supplied_locks_that_disagree_with_release_edges_publish_nothing() {
@@ -919,7 +916,6 @@ fn abandon_stage_child() {
 }
 
 /// Rewrites one locked module's contribution declarations.
-#[cfg(feature = "catalog-writer-draft")]
 fn redeclare(
     fixture: &Fixture,
     lock: &ResolutionLock,
@@ -938,7 +934,6 @@ fn redeclare(
     ResolutionLock::decode(value.to_string().as_bytes(), &fixture.catalog.scope).unwrap()
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-117-AC-2")]
 fn verified_artifacts_that_disagree_with_locked_declarations_publish_nothing() {

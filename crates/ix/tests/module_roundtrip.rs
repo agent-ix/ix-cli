@@ -3,8 +3,8 @@
 
 //! Author, publish, install and run synthetic modules through a local marketplace.
 //!
-//! The installer writes executables that this process then starts. Each build runs
-//! one test of this file, so no other thread can fork while an executable is open for writing.
+//! The installer writes executables that this process then starts. This file has one
+//! test, so no other thread can fork while an executable is open for writing.
 
 #![cfg(unix)]
 #![allow(
@@ -26,8 +26,6 @@ use ix_marketplace::execution::{
     ChildScope, Interrupts, ModuleRegistry, OperationGrant, RetainedArtifact, RouteAuthority,
     StructuredOutcome, Supervision, child_environment,
 };
-#[cfg(not(feature = "catalog-writer"))]
-use ix_marketplace::lifecycle::CanonicalAdmission;
 use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactPin,
     ArtifactRequest, Authority, AuthorityRead, ContributionBinding, Installer, LifecycleCode,
@@ -260,35 +258,6 @@ impl Consumer {
         })
     }
 
-    /// Links the directory of an author.
-    #[cfg(not(feature = "catalog-writer"))]
-    fn link(&self, directory: &Path) {
-        let admission = CanonicalAdmission::new(
-            Version::parse(env!("CARGO_PKG_VERSION")).expect("host version"),
-            TargetPlatform::try_new(&running_platform()).expect("platform"),
-            BTreeSet::new(),
-        );
-        self.with_installer(|installer| {
-            let link = installer
-                .capture_link(directory, &Uninterrupted)
-                .expect("captured directory");
-            let lock = admission
-                .link_lock(&self.scope(), &link, None)
-                .expect("link lock");
-            let plan = installer.plan(lock, true, Some(&link)).expect("plan");
-            let approval = plan.authorize(|_| true).expect("approval");
-            installer
-                .install(
-                    &plan,
-                    &approval,
-                    Some(link),
-                    ArtifactAccess::Offline,
-                    &Uninterrupted,
-                )
-                .expect("link");
-        });
-    }
-
     fn refused(&self, lock: ResolutionLock, code: LifecycleCode) {
         self.install(lock, |installer, installed| {
             assert_eq!(installed.map_err(|error| error.code()), Err(code));
@@ -398,30 +367,6 @@ fn assert_active(installer: &Installer<'_, ContractAdmission>) {
     assert!(ask(installer).contains("12345678901234567890123"));
 }
 
-/// Only one of the two tests runs in a build, as the module comment requires.
-#[cfg(not(feature = "catalog-writer"))]
-#[trace("FR-052-AC-5", "FR-060-AC-7")]
-#[test]
-fn authored_modules_run_from_links_and_their_packages_are_refused() {
-    let workspace = Workspace::new();
-    let authored = publish(&workspace);
-    let published = tree(&workspace.out());
-    let consumer = Consumer::new(&workspace, "installed");
-    let lock = consumer.resolve(&["demo", "api"]);
-    consumer.refused(lock, LifecycleCode::RollbackIncompatible);
-    for (directory, _) in authored.values() {
-        consumer.link(directory);
-        fs::remove_dir_all(directory).expect("remove the author's directory");
-    }
-    consumer.with_installer(assert_active);
-    assert_eq!(tree(&workspace.out()), published);
-    assert!(!workspace.path("started").exists());
-}
-
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install the published packages"
-)]
 #[trace("FR-138-AC-2", "FR-138-AC-5", "FR-052-AC-5")]
 #[test]
 fn authored_modules_install_from_a_local_marketplace_and_changed_packages_do_not() {

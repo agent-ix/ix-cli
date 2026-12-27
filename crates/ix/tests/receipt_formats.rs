@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Candidate-only persistence cases for the pinned original reader.
-//! Build the module-fixture example alongside the host. These synthetic cases do
-//! not qualify a native switch or identify an executable as a historical writer.
+//! Receipts of every stored format, read and changed by the built host (FR-060).
+//! Build the module-fixture example alongside the host.
 
 #![cfg(unix)]
 #![allow(
@@ -23,10 +22,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use ix_cli_kit::Outcome;
 use ix_marketplace::CatalogSources;
-#[cfg(feature = "catalog-writer")]
-use ix_marketplace::lifecycle::{LifecycleCode, rollback_guard};
+use ix_marketplace::lifecycle::switch_guard;
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -155,15 +152,6 @@ impl Site {
             Some(&json!(kind)),
             "{records}"
         );
-        if kind == "rollback_incompatible" {
-            assert_eq!(
-                output.status.code(),
-                Some(i32::from(Outcome::Refused.code())),
-                "{records}"
-            );
-            assert_eq!(diagnostics.len(), 1, "approval before refusal: {records}");
-            assert!(records.contains("rust-v0.1.0"), "{records}");
-        }
         assert_eq!(before, persisted()?, "a refusal changed state");
         Ok(())
     }
@@ -299,8 +287,8 @@ fn malformed_evidence_cannot_reach_the_program_or_be_repaired_by_inventory() -> 
 }
 
 #[test]
-#[trace("FR-060-AC-7", "FR-060-AC-10", "FR-057-AC-2")]
-fn a_durable_withdrawal_is_refused_or_ends_the_rollback_window() -> Test {
+#[trace("FR-060-AC-10", "FR-057-AC-2")]
+fn a_switch_reads_every_recorded_withdrawal() -> Test {
     let site = Site::new()?;
     let directory = site.root.path();
     let published = package::publish(directory, &site.program, MANIFEST, &[])?;
@@ -308,10 +296,6 @@ fn a_durable_withdrawal_is_refused_or_ends_the_rollback_window() -> Test {
     let refresh = ["marketplace", "refresh", "--source", "fixture"];
     let fetched = site.run(&refresh)?;
     assert!(fetched.status.success(), "{fetched:?}");
-    #[cfg(not(feature = "catalog-writer"))]
-    for args in [&["install", DEMO][..], &["install", DEMO, "--project"]] {
-        site.refuse(args, "rollback_incompatible")?;
-    }
     let path = directory.join("ix-index.json");
     let mut index: Value = serde_json::from_slice(&fs::read(&path)?)?;
     index.as_object_mut().ok_or("catalog")?.insert(
@@ -322,9 +306,6 @@ fn a_durable_withdrawal_is_refused_or_ends_the_rollback_window() -> Test {
         }]),
     );
     fs::write(&path, index.to_string())?;
-    #[cfg(not(feature = "catalog-writer"))]
-    site.refuse(&refresh, "rollback_incompatible")?;
-    #[cfg(feature = "catalog-writer")]
     for (status, revision) in [("blocked", 1), ("lifted", 2)] {
         let withdrawal = index
             .pointer_mut("/withdrawals/0")
@@ -335,50 +316,146 @@ fn a_durable_withdrawal_is_refused_or_ends_the_rollback_window() -> Test {
         fs::write(&path, index.to_string())?;
         let recorded = site.run(&refresh)?;
         assert!(recorded.status.success(), "{recorded:?}");
-        // The pinned reader ignores the ledger, even when it only lifts a block.
-        assert_eq!(
-            rollback_guard(&site.state).err().map(|error| error.code()),
-            Some(LifecycleCode::RollbackIncompatible),
-            "{status}"
+        switch_guard(&site.state)?.confirm()?;
+    }
+    // A switch cannot continue after a decision changed.
+    let guard = switch_guard(&site.state)?;
+    let ledger = fs::read_dir(site.state.join("marketplace"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains("withdrawals-"))
+        .ok_or("no ledger")?;
+    let decisions = fs::read_to_string(&ledger)?;
+    fs::write(&ledger, decisions.replace("Fixture", "Changed"))?;
+    assert!(guard.confirm().is_err());
+    Ok(())
+}
+
+/// The text of a stored generation without what version 1 does not have. An empty scope
+/// has version 1 already.
+fn version_one(text: &str) -> String {
+    match text.split_once(",\"history\":") {
+        Some((members, _)) => format!(
+            "{}}}",
+            members.replacen("\"version\":2", "\"version\":1", 1)
+        ),
+        None => text.to_owned(),
+    }
+}
+
+/// Rewrites the module state to the records that `rust-v0.1.0` wrote.
+fn restore_original_records(site: &Site) -> Test {
+    let authority = site.state.join("module-lifecycle/v1/authority.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&authority)?)?;
+    let members = record.as_object_mut().ok_or("authority")?;
+    // Only a catalog approval raises the version of this record.
+    if members.insert("version".into(), json!(1)) == Some(json!(2)) {
+        members.remove("registrations").ok_or("registrations")?;
+    }
+    assert!(!members.contains_key("registrations"));
+    fs::write(&authority, record.to_string())?;
+    let current = site.active_path()?;
+    for entry in fs::read_dir(current.parent().ok_or("generations")?)? {
+        let path = entry?.path();
+        // The sealed manifest and lock keep their exact bytes.
+        let mut text = version_one(&fs::read_to_string(&path)?);
+        // The receipt evidence follows every original member.
+        if let Some(start) = text.find(",\"party\":") {
+            let end = text.find("}],\"active\":").ok_or("active")?;
+            assert!(start < end, "{text}");
+            text.replace_range(start..end, "");
+        }
+        let generation: Value = serde_json::from_str(&text)?;
+        assert_eq!(generation.get("version"), Some(&json!(1)));
+        if let Some(receipt) = generation.pointer("/receipts/0").and_then(Value::as_object) {
+            assert_eq!(receipt.len(), 8, "{receipt:?}");
+        }
+        fs::write(&path, text)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-060-AC-5", "FR-214-AC-9")]
+fn an_original_link_keeps_its_receipt_activation_and_grant_and_starts() -> Test {
+    for scope in [&[][..], &["--project"]] {
+        let site = Site::new()?;
+        site.link(scope)?;
+        site.approve(&[GRANT, scope].concat());
+        let read = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+            let output = site.run(args)?;
+            assert!(output.status.success(), "{output:?}");
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+        let inventory = [&["modules", "--json"][..], scope].concat();
+        let authority = ["modules", "authority", "--json"];
+        let (listed, decided) = (read(&inventory)?, read(&authority)?);
+        assert!(
+            listed
+                .pointer("/0/activation")
+                .is_some_and(|id| !id.is_null())
         );
+        assert!(decided.pointer("/trust/0/id").is_some(), "{decided}");
+        assert!(decided.pointer("/grants/0/id").is_some(), "{decided}");
+
+        restore_original_records(&site)?;
+        let original = capture(&site.state)?;
+        assert_eq!(read(&inventory)?, listed);
+        assert_eq!(read(&authority)?, decided);
+        assert_eq!(site.run(RUN)?.status.code(), Some(7));
+        assert_eq!(capture(&site.state)?, original, "reading changed the state");
+
+        // The next change keeps the decisions of the original release.
+        let directory = site.root.path().join("linked");
+        let manifest = MANIFEST.replace("1.0.0", "1.0.1");
+        fs::write(directory.join("ix-module.toml"), manifest)?;
+        let link = ["link", directory.to_str().ok_or("link path")?, "--inactive"];
+        site.approve(&[&link, scope].concat());
+        assert_eq!(site.run(RUN)?.status.code(), Some(7));
+        assert_eq!(read(&authority)?.get("grants"), decided.get("grants"));
     }
     Ok(())
 }
 
 #[test]
-#[cfg(not(feature = "catalog-writer"))]
-#[trace("FR-060-AC-7", "FR-057-AC-2")]
-fn missing_root_is_not_created_when_catalog_selection_is_incompatible() -> Test {
-    let mut site = Site::new()?;
-    let parent = site.root.path().join("missing");
-    site.state = parent.join("user");
-    let linked = site.root.path().join("candidate");
-    fs::create_dir_all(linked.join("bin"))?;
-    fs::hard_link(&site.program, linked.join("bin/demo"))?;
-    fs::write(linked.join("ix-module.toml"), MANIFEST)?;
-    let lock = site.root.path().join("catalog.lock");
-    // The presence of a dependency lock selects catalog resolution before
-    // opening the file. No registration, download or approval is needed.
-    for args in [
-        &["install", DEMO][..],
-        &["install", DEMO, "--project"],
-        &[
-            "link",
-            linked.to_str().ok_or("link path")?,
-            "--dependency-lock",
-            lock.to_str().ok_or("lock path")?,
-        ],
-    ] {
-        site.refuse(args, "rollback_incompatible")?;
-        assert!(!parent.try_exists()?, "created the parent for {args:?}");
-        assert!(!lock.try_exists()?);
-    }
+#[trace("FR-060-AC-9", "FR-214-AC-9")]
+fn an_original_catalog_receipt_is_kept_and_starts_after_a_new_approval() -> Test {
+    let site = Site::new()?;
+    let directory = site.root.path();
+    package::publish(directory, &site.program, MANIFEST, &[])?;
+    CatalogSources::new(site.state.join("marketplace")).add(package::source(directory)?)?;
+    site.approve(&["install", DEMO]);
+    assert_eq!(site.run(RUN)?.status.code(), Some(7));
+    restore_original_records(&site)?;
+
+    let rows = || -> Result<Vec<Value>, Box<dyn Error>> {
+        let listing = site.run(&["modules", "--json"])?;
+        assert!(listing.status.success(), "{listing:?}");
+        Ok(serde_json::from_slice(&listing.stdout)?)
+    };
+    let before = rows()?;
+    let [original] = before.as_slice() else {
+        return Err(format!("{before:?}").into());
+    };
+    assert_eq!(original.get("ineligible"), Some(&json!("trust_denied")));
+    site.refuse(RUN, "trust_denied")?;
+    assert!(site.run(&["modules", "repair"])?.status.success());
+
+    site.approve(&["install", DEMO]);
+    assert_eq!(site.run(RUN)?.status.code(), Some(7));
+    let after = rows()?;
+    assert_eq!(after.len(), 2, "{after:?}");
+    let kept = after
+        .iter()
+        .find(|row| row.get("receipt") == original.get("receipt"))
+        .ok_or("the original receipt is gone")?;
+    assert_eq!(kept.get("ineligible"), Some(&json!("trust_denied")));
     Ok(())
 }
 
 #[test]
-#[trace("FR-060-AC-7", "FR-057-AC-2")]
-fn a_retained_enriched_generation_prevents_a_grant_before_the_operator_prompt() -> Test {
+#[trace("FR-060-AC-5", "FR-057-AC-2")]
+fn a_retained_enriched_generation_permits_a_grant() -> Test {
     let site = Site::new()?;
     site.link(&[])?;
     let previous = site.active_path()?;
@@ -391,20 +468,22 @@ fn a_retained_enriched_generation_prevents_a_grant_before_the_operator_prompt() 
     let current = site.active_path()?;
     assert_ne!(previous, current);
     let ordinary = fs::read(&current)?;
-    let original = fs::read_to_string(&previous)?;
+    let original = version_one(&fs::read_to_string(&previous)?);
     let retained = original.replacen(
         "\"verification\":",
         r#""review":null,"registration":null,"party":"linked","verification":"#,
         1,
     );
     assert_ne!(original, retained);
-    fs::write(&previous, retained)?;
+    fs::write(&previous, &retained)?;
     let launched = site.run(RUN)?;
     assert_eq!(launched.status.code(), Some(7), "{launched:?}");
-    site.refuse(GRANT, "rollback_incompatible")?;
+    site.refuse(GRANT, "approval_required")?;
+    site.approve(GRANT);
+    let authority = site.run(&["modules", "authority", "--json"])?;
+    let authority: Value = serde_json::from_slice(&authority.stdout)?;
+    assert!(authority.pointer("/grants/0/id").is_some(), "{authority}");
     assert_eq!(fs::read(&current)?, ordinary);
-    // Only the old envelope blocked the exact operation. With the original
-    // envelope restored the same request gets the operator's grant plan.
-    fs::write(previous, original)?;
-    site.refuse(GRANT, "approval_required")
+    assert_eq!(fs::read_to_string(&previous)?, retained);
+    Ok(())
 }

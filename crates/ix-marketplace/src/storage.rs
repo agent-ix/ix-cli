@@ -148,11 +148,8 @@ impl CatalogCache {
         index: &mut CatalogIndex,
         publish: impl FnOnce() -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
-        if !crate::lifecycle::window::CATALOG_WRITER && !index.withdrawals().is_empty() {
-            return Err(crate::withdrawal::rollback_refusal());
-        }
-        let _publication = crate::lifecycle::window::catalog_publication(&self.registry)
-            .map_err(|error| catalog_publication_failure(&error))?;
+        let _publication = crate::lifecycle::switch::catalog_publication(&self.registry)
+            .map_err(|_| catalog_publication_failure())?;
         let binding = source.registration()?;
         let registry = crate::CatalogSources::new(&self.registry);
         if index.withdrawals().is_empty()
@@ -491,12 +488,7 @@ fn cache_invalid() -> CatalogError {
     )
 }
 
-pub(crate) fn catalog_publication_failure(
-    error: &crate::lifecycle::LifecycleError,
-) -> CatalogError {
-    if error.code() == crate::lifecycle::LifecycleCode::RollbackIncompatible {
-        return crate::withdrawal::rollback_refusal();
-    }
+pub(crate) fn catalog_publication_failure() -> CatalogError {
     CatalogError::new(
         CatalogErrorCode::CacheInvalid,
         "invalid state at the catalog publication boundary",

@@ -14,10 +14,9 @@ use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
-    InstallApproval, InstallPlan, Installer, LifecycleCause, LifecycleCode, LifecycleError,
-    LocalArtifacts, ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate,
-    ReceiptId, Resolve, ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for,
-    plan_update, standings,
+    InstallApproval, Installer, LifecycleCause, LifecycleCode, LifecycleError, LocalArtifacts,
+    ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, ReceiptId, Resolve,
+    ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogError, InstallScope, Marketplace, ModuleId, ModuleName, ModuleRequest,
@@ -106,14 +105,18 @@ fn installed(scope: &InstallScope) -> Result<Vec<ModuleListing>, LifecycleError>
 }
 
 /// Fetch every source once, so that later resolutions read one set of snapshots.
+#[implements("FR-133-AC-6")]
 fn refresh(
     marketplace: &Marketplace<NativeFetcher<'_>>,
+    authority: &AuthorityStore,
     offline: bool,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<SearchMode, HostError> {
     if offline {
         return Ok(SearchMode::Offline);
     }
+    // Reading a catalog publishes to the same state and cannot name what is damaged.
+    authority.check_approval()?;
     let found = marketplace.search(SearchRequest {
         query: None,
         source: None,
@@ -221,7 +224,8 @@ pub(crate) fn outdated(
             catalog_cache(&roots),
             fetcher().with_credentials(&credentials),
         )?;
-        let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
+        let authority = AuthorityStore::new(&scope);
+        let mode = refresh(&marketplace, &authority, args.get_flag("offline"), output)?;
         let admission = crate::installed::admission()?;
         let pins = ModulePins::new(&scope).read()?;
         let select = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
@@ -407,22 +411,12 @@ pub(crate) fn update(
     if before.is_empty() {
         return report(&UpdateEvent::NothingToMove, output);
     }
-    if before.iter().any(|row| {
-        row.activation.is_some()
-            && row.party != ix_marketplace::ModuleOrigin::Linked
-            && match &selection {
-                UpdateSelection::All => true,
-                UpdateSelection::One(module) => row.artifact.module == *module,
-            }
-    }) {
-        InstallPlan::check_catalog_install(roots.user())?;
-    }
     let marketplace = Marketplace::try_new(
         sources.clone(),
         cache.clone(),
         fetcher().with_credentials(&credentials),
     )?;
-    let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
+    let mode = refresh(&marketplace, &authority, args.get_flag("offline"), output)?;
     let pins = ModulePins::new(&scope).read()?;
     let resolver = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
         select(

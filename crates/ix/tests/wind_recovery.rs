@@ -746,7 +746,7 @@ fn wind_recovery_after_cluster_loss() -> Test {
 /// The same drill, in clusters that `ix local ephemeral run` makes. The end of one run is the
 /// loss of its cluster, and the recovery takes place in the cluster of the next run.
 #[test]
-#[ignore = "dedicated Docker runner and an ix with the catalog-writer feature, see docs/wind-recovery.md"]
+#[ignore = "dedicated Docker runner, see docs/wind-recovery.md"]
 #[trace("FR-185-AC-1")]
 fn wind_recovery_in_throwaway_clusters() -> Test {
     let mut lab = Lab::create(true)?;

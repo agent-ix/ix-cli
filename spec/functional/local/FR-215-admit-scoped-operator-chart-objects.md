@@ -52,6 +52,7 @@ The supported route is one upgrade with Helm itself, under an elevated context:
 2. Repeat a failed upgrade with Helm until the new revision is deployed. Until then the older revision decides.
 3. Restart `deployment/identity` in `auth`. The upgrade enables the operator contract in a ConfigMap, which a running pod does not read again. Until the restart the operator exchange answers 503.
 4. Replace the operator ServiceAccount with [`ix local auth kubeconfig rotate`](./FR-045-auth-kubeconfig-rotate.md), because the ServiceAccount and its earlier tokens survive the upgrade.
+5. Apply the same chart and values with `ix local up auth`. Helm creates none of the keys that the chart declares in `ix-local.secrets.yaml`, and this step adds the missing ones under [FR-113](./FR-113-preflight-deployment-credentials.md). A Secret without the owner annotation of the release is refused, and the message names the annotation to set.
 
 When the deployed revision renders the complete profile, IX shall upgrade and halt the release as usual, also when an older revision names the earlier objects. IX has no admission for the earlier role and does not convert the release.
 
