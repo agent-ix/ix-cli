@@ -121,7 +121,12 @@ again to move the lock to newer versions.
 catalog has no index, `ix` skips it with a note. A download can also carry modules in
 the directory `ix-catalog` beside `ix`. You can install them without a network, for
 example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves
-the official catalog and this directory out.
+the official catalog and these modules out.
+
+The standard download also carries the default specification modules of Quoin, in
+`ix-catalog/spec-modules`. `ix quire validate` uses them while you have installed none.
+`ix quoin module ensure-defaults` installs newer ones from the network, and from then on
+Quire uses the installed ones.
 
 ## Doctor
 

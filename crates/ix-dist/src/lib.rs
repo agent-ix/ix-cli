@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write as _};
 use std::path::Path;
@@ -22,6 +23,7 @@ mod npm;
 mod preflight;
 mod record;
 pub mod release;
+mod specifications;
 mod staging;
 
 pub use archive::archive;
@@ -128,13 +130,26 @@ fn pack(files: &[(&str, &[u8], u32)]) -> std::io::Result<Vec<u8>> {
     archive.into_inner()?.finish()
 }
 
-/// Reads one file of a packed archive.
-fn unpack(archive: &[u8], name: &str) -> std::io::Result<Option<Vec<u8>>> {
-    for entry in tar::Archive::new(GzDecoder::new(archive)).entries()? {
+/// Reads the first member of each wanted name from a packed archive, in one pass.
+fn unpack(archive: &[u8], wanted: &BTreeSet<&str>) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    members(GzDecoder::new(archive), wanted)
+}
+
+/// Reads the first member of each wanted name from a tar stream, in one pass.
+fn members(tar: impl Read, wanted: &BTreeSet<&str>) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    for entry in tar::Archive::new(tar).entries()? {
+        if found.len() == wanted.len() {
+            break;
+        }
         let entry = entry?;
-        if entry.path()? == Path::new(name) {
-            return read_bounded(entry, MAX_ARCHIVE_MEMBER).map(Some);
+        let path = entry.path()?.into_owned();
+        let Some(name) = path.to_str().filter(|name| wanted.contains(name)) else {
+            continue;
+        };
+        if !found.contains_key(name) {
+            found.insert(name.to_owned(), read_bounded(entry, MAX_ARCHIVE_MEMBER)?);
         }
     }
-    Ok(None)
+    Ok(found)
 }

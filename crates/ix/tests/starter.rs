@@ -46,13 +46,22 @@ fn success(output: Output) -> Output {
     output
 }
 
-/// Compile a small version reporter for the synthetic command packages.
+/// Compile a small program for the synthetic command packages. It reports its version, and like
+/// Quire it validates only with a specification module in its search path, which it prints.
 fn reporter(root: &Path, version: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let source = root.join("tool.rs");
     fs::write(
         &source,
         r#"fn main() {
-        assert_eq!(std::env::args().nth(1).as_deref(), Some("--version"));
+        let command = std::env::args().nth(1);
+        if command.as_deref() == Some("validate") {
+            let path = std::env::var("IX_FILAMENT_MODULES_PATH").unwrap_or_default();
+            println!("{path}");
+            let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+            let modules = entries.filter(|entry| entry.path().join("manifest.yaml").is_file());
+            std::process::exit(if modules.count() == 0 { 3 } else { 0 });
+        }
+        assert_eq!(command.as_deref(), Some("--version"));
         println!("{}", env!("TOOL_VERSION"));
     }"#,
     )?;
@@ -264,5 +273,54 @@ fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
     for name in ["quire", "quoin"] {
         assert_eq!(fs::read(site.bin.join(name))?, standalone);
     }
+    Ok(())
+}
+
+#[trace("FR-187-AC-5")]
+#[test]
+fn an_offline_setup_validates_with_the_carried_specification_modules() -> Test {
+    let site = Distribution::new(None)?;
+    site.publish("1.0.0")?;
+    let install = ["install", "agent-ix/starter", "--offline"];
+    success(approval::answer(site.command(&install), "y"));
+    let validate = |root: &str, settings: &[(&str, &str)]| -> Result<_, Box<dyn Error>> {
+        let mut command = site.command(&[root, "validate"]);
+        let output = command.envs(settings.iter().copied()).output()?;
+        let path = String::from_utf8(output.stdout)?.trim().to_owned();
+        Ok((output.status.code(), path))
+    };
+    let none = (Some(3), String::new());
+    let module = |directory: &Path| -> Test {
+        fs::create_dir_all(directory.join("spec-artifacts-iso"))?;
+        fs::write(directory.join("spec-artifacts-iso/manifest.yaml"), "")?;
+        Ok(())
+    };
+
+    // A distribution without the modules, such as the small download, sets nothing.
+    assert_eq!(validate("quire", &[])?, none);
+
+    let carried = site.bin.canonicalize()?.join("ix-catalog/spec-modules");
+    module(&carried)?;
+    let carried = (Some(0), carried.display().to_string());
+    assert_eq!(validate("quire", &[])?, carried);
+    let empty = [("IX_FILAMENT_MODULES_PATH", ""), ("IX_SCHEMA_PATH", "")];
+    assert_eq!(validate("quire", &empty)?, carried);
+    assert_eq!(validate("quoin", &[])?, none);
+
+    // A setting of the operator is passed on as it is.
+    let own = [("IX_FILAMENT_MODULES_PATH", "/own")];
+    assert_eq!(validate("quire", &own)?, (Some(3), "/own".into()));
+    assert_eq!(validate("quire", &[("IX_SCHEMA_PATH", "/own")])?, none);
+
+    // Only an installed module, in the config root that Quire reads, replaces the carried ones.
+    let other = site.root.path().join("other");
+    module(&other.join("filament/modules"))?;
+    let other = other.display().to_string();
+    assert_eq!(validate("quire", &[("IX_HOME", &other)])?, none);
+    let installed = site.root.path().join("home/.ix/filament/modules");
+    fs::create_dir_all(installed.join("interrupted"))?;
+    assert_eq!(validate("quire", &[])?, carried);
+    module(&installed)?;
+    assert_eq!(validate("quire", &[])?, none);
     Ok(())
 }

@@ -20,9 +20,36 @@ use sha2::{Digest as _, Sha256};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const PLATFORMS: [&str; 2] = ["linux/x86_64", "macos/aarch64"];
+const PLATFORMS: [&str; 3] = ["linux/aarch64", "linux/x86_64", "macos/aarch64"];
+
+/// A Quoin that installs one specification module, and other files as the real one does. It
+/// refuses a caller's variable, because it must see only `PATH` and its own home.
+const QUOIN: &str = r#"#!/bin/sh
+set -eu
+[ "$*" = "module ensure-defaults" ]
+[ -z "${CARGO_MANIFEST_DIR+set}" ]
+modules="$IX_HOME/filament/modules"
+mkdir -p "$modules/spec-artifacts-iso/schemas" "$HOME/other"
+echo "name: iso" > "$modules/spec-artifacts-iso/manifest.yaml"
+echo "{}" > "$modules/spec-artifacts-iso/schemas/FR.json"
+echo done > "$modules/spec-artifacts-iso/.quoin-extract-complete"
+echo "{}" > "$IX_HOME/filament/registry.json"
+"#;
+
+/// The files of a module package with this program.
+fn package(program: &str) -> Vec<u8> {
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_ustar();
+    header.set_size(program.len() as u64);
+    header.set_mode(0o755);
+    archive
+        .append_data(&mut header, "bin/quoin", program.as_bytes())
+        .and_then(|()| archive.into_inner())
+        .unwrap_or_default()
+}
 
 struct Official {
+    quoin: String,
     index: Value,
     assets: BTreeMap<String, Vec<u8>>,
     requested: RefCell<Vec<String>>,
@@ -32,7 +59,12 @@ impl Official {
     /// Two starter sets, of which only the newer one can be the bundled one, and a module
     /// outside both.
     fn new() -> Self {
+        Self::with_quoin(QUOIN)
+    }
+
+    fn with_quoin(program: &str) -> Self {
         let mut official = Self {
+            quoin: program.to_owned(),
             index: json!({"schema_version": 1, "publisher": "agent-ix", "entries": []}),
             assets: BTreeMap::new(),
             requested: RefCell::default(),
@@ -61,7 +93,11 @@ impl Official {
         let mut artifacts = Vec::new();
         for platform in on {
             let file = format!("{name}-{version}-{}.tar", platform.replace('/', "-"));
-            let bytes = format!("package {file}").into_bytes();
+            let bytes = if name == "quoin" {
+                package(&self.quoin)
+            } else {
+                format!("package {file}").into_bytes()
+            };
             artifacts.push(json!({
                 "platform": platform,
                 "digest": format!("sha256:{}", hex::encode(Sha256::digest(&bytes))),
@@ -215,11 +251,17 @@ fn the_bundled_catalog_is_the_newest_starter_set_and_nothing_else() -> TestResul
     assert_eq!(official.requested.borrow().len(), packages.len());
     let mut expected: Vec<_> = packages.iter().map(|file| file.file.clone()).collect();
     expected.push("ix-index.json".into());
+    expected.push("spec-modules".into());
     expected.sort();
     assert_eq!(names(directory.path())?, expected);
     for package in &packages {
         let bytes = fs::read(directory.path().join(&package.file))?;
-        assert_eq!(bytes, format!("package {}", package.file).into_bytes());
+        assert!(
+            official
+                .assets
+                .iter()
+                .any(|(asset, published)| asset.ends_with(&package.file) && *published == bytes)
+        );
         assert_eq!(package.sha256, hex::encode(Sha256::digest(&bytes)));
     }
     Ok(())
@@ -230,11 +272,17 @@ fn the_bundled_catalog_is_the_newest_starter_set_and_nothing_else() -> TestResul
 fn the_bundled_catalog_is_what_an_install_of_the_starter_selects() -> TestResult {
     // The bundle names a command of `signet` and gives no version for that module.
     let mut official = Official::new();
-    official.list("starter", "0.11.0", &[("flow", "=0.4.1")]);
+    official.list("starter", "0.11.0", &[("quoin", "=0.54.1")]);
     official.bundle("signet")?;
     let directory = tempfile::tempdir()?;
     bundled_catalog(&official, directory.path())?;
-    let expected = ["flow 0.4.1", "signet 0.1.0", "starter 0.11.0"];
+    let expected = [
+        "flow 0.4.1",
+        "quire 0.60.0",
+        "quoin 0.54.1",
+        "signet 0.1.0",
+        "starter 0.11.0",
+    ];
     assert_eq!(listed(directory.path())?, expected);
 
     // `ix install agent-ix/starter` selects no pre-release.
@@ -309,4 +357,49 @@ fn an_incomplete_withdrawn_or_changed_set_gives_no_catalog() -> TestResult {
     assert_eq!(stray.code(), Code::Inputs);
     assert_eq!(names(directory.path())?, ["stray"]);
     Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-17")]
+fn the_bundled_catalog_holds_the_specification_modules_that_its_quoin_installs() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    bundled_catalog(&Official::new(), directory.path())?;
+    let modules = directory.path().join("spec-modules");
+    assert_eq!(names(&modules)?, ["spec-artifacts-iso"]);
+    let module = modules.join("spec-artifacts-iso");
+    assert_eq!(
+        names(&module)?,
+        [".quoin-extract-complete", "manifest.yaml", "schemas"]
+    );
+    assert_eq!(fs::read(module.join("manifest.yaml"))?, b"name: iso\n");
+    assert_eq!(fs::read(module.join("schemas/FR.json"))?, b"{}\n");
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-17")]
+fn a_set_whose_quoin_installs_no_specification_modules_gives_no_catalog() -> TestResult {
+    let refused = |official: &Official, reason: &str| -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let Err(error) = bundled_catalog(official, directory.path()) else {
+            return Err(format!("a catalog although: {reason}").into());
+        };
+        assert_eq!(error.code(), Code::Inputs, "{reason}");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(!directory.path().join("ix-index.json").exists(), "{reason}");
+        Ok(())
+    };
+    let link = format!("{QUOIN}ln -s manifest.yaml \"$modules/spec-artifacts-iso/alias\"\n");
+    for (program, reason) in [
+        ("#!/bin/sh\necho no network >&2\nexit 1\n", "no network"),
+        ("#!/bin/sh\nexit 0\n", "installed no specification module"),
+        (&link, "alias is not a regular file"),
+    ] {
+        refused(&Official::with_quoin(program), reason)?;
+    }
+
+    // The set runs on this platform, but its Quoin does not.
+    let mut official = Official::new();
+    official.list("starter", "0.11.0", &[("flow", "=0.4.1")]);
+    refused(&official, "has no quoin package")
 }

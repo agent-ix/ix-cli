@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 
 use ix_marketplace::execution::{ModuleRoute, child_environment};
 use ix_marketplace::{ModuleOrigin, OFFICIAL_PUBLISHER};
@@ -14,6 +15,13 @@ use ix_trace_rs::implements;
 
 const AUTH: &str = "auth";
 const FLOW: &str = "flow";
+const QUIRE: &str = "quire";
+
+/// Config root of Quire and Quoin, below which specification modules are installed.
+const IX_HOME: &str = "IX_HOME";
+/// Search paths of Quire and Quoin for specification modules.
+const MODULES_PATH: &str = "IX_FILAMENT_MODULES_PATH";
+const SCHEMA_PATH: &str = "IX_SCHEMA_PATH";
 
 /// Settings that select the operator's credential store and desktop browser.
 const LOGIN_SETTINGS: &[&str] = &[
@@ -78,9 +86,9 @@ const QUIRE_SETTINGS: &[&str] = &["QUIRE_SELFTEST_CACHE_DIR"];
 
 /// Settings that the program of the `agent-ix/quoin` module reads. `quire` can start it.
 const QUOIN_SETTINGS: &[&str] = &[
-    "IX_HOME",
-    "IX_FILAMENT_MODULES_PATH",
-    "IX_SCHEMA_PATH",
+    IX_HOME,
+    MODULES_PATH,
+    SCHEMA_PATH,
     "QUOIN_MODULE_PATHS",
     "QUOIN_SEMANTIC_ROOT",
     "QUOIN_ORG",
@@ -170,7 +178,7 @@ fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
         "board" => [BOARD_SETTINGS, RELAY_SETTINGS, PROXY_SETTINGS].concat(),
         "relay" => [RELAY_SETTINGS, PROXY_SETTINGS].concat(),
         FLOW => FLOW_SETTINGS.to_vec(),
-        "quire" => [
+        QUIRE => [
             QUIRE_SETTINGS,
             QUOIN_SETTINGS,
             FLOW_SETTINGS,
@@ -298,5 +306,43 @@ pub(crate) fn environment(
             .iter()
             .map(ix_marketplace::VariablePattern::as_str),
     );
-    child_environment(std::env::vars_os(), config_root, &settings)
+    let mut environment = child_environment(std::env::vars_os(), config_root, &settings);
+    let module = route.command().module_id();
+    let quire = module.publisher() == OFFICIAL_PUBLISHER && module.name() == QUIRE;
+    if quire && settings.contains(&MODULES_PATH) {
+        let carried = carried_specifications(&environment);
+        environment.extend(carried.map(|path| (MODULES_PATH.into(), path.into())));
+    }
+    environment
+}
+
+/// The specification modules that this distribution carries, for a Quire that has no others.
+///
+/// Quire reads its search path before the installed modules, so an installed one or a setting
+/// of the operator leaves the carried ones out.
+#[implements("FR-187-AC-5")]
+fn carried_specifications(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let value = |name: &str| {
+        let found = environment.iter().find(|(key, _)| key == name);
+        found.map(|(_, value)| value).filter(|it| !it.is_empty())
+    };
+    if value(MODULES_PATH).or(value(SCHEMA_PATH)).is_some() {
+        return None;
+    }
+    let root = match value(IX_HOME) {
+        Some(root) => PathBuf::from(root),
+        None => home::home_dir()?.join(".ix"),
+    };
+    let installed = match root.join("filament/modules").read_dir() {
+        Ok(mut entries) => entries.any(|entry| {
+            // An unreadable entry can be a module, and then Quire reports it.
+            entry.map_or(true, |entry| entry.path().join("manifest.yaml").exists())
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if installed {
+        return None;
+    }
+    let carried = crate::secrets::catalog::distribution_catalog()?.join("spec-modules");
+    carried.is_dir().then_some(carried)
 }

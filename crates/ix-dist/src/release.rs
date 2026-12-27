@@ -148,8 +148,10 @@ pub fn check(directory: &Path, npm: &Path) -> Result<Vec<Package>> {
             if digest(&bytes) != artifact.sha256 {
                 return Err(differs());
             }
-            let manifest = unpack(&bytes, "package/package.json")
+            let name = "package/package.json";
+            let manifest = unpack(&bytes, &[name].into())
                 .map_err(Error::storage(&file))?
+                .remove(name)
                 .ok_or_else(differs)?;
             let manifest: Manifest = serde_json::from_slice(&manifest).map_err(|_| differs())?;
             let integrity = format!("sha512-{}", STANDARD.encode(Sha512::digest(&bytes)));

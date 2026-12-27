@@ -129,6 +129,15 @@ fn a_failed_copy_of_the_starter_set_stops_only_the_standard_downloads() -> Resul
     let starter = commands(catalog)?;
     let step = "cargo run --locked -p ix-dist --example ix-dist -- catalog --dir dist/catalog";
     assert!(starter.contains(step), "{starter}");
+    // The upload would leave out hidden files of the specification modules.
+    let upload = catalog
+        .get("steps")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|step| step.pointer("/with/name") == Some(&json!("catalog")));
+    let hidden = upload.and_then(|step| step.pointer("/with/include-hidden-files"));
+    assert_eq!(hidden, Some(&json!(true)));
     // A failed copy fails neither the run nor another job, and its last step has no output.
     let copy = |member: &str| catalog.get(member);
     assert_eq!(copy("continue-on-error"), Some(&json!(true)));

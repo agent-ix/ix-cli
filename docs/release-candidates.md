@@ -31,7 +31,10 @@ cargo run --release --locked -p ix-dist --example ix-dist -- \
 `ix` reads the set from `ix-catalog` beside itself, so
 `ix install agent-ix/starter --offline` works. The set has the packages of all its
 platforms. Quire and Quoin have none for Intel Macs, so make no standard download
-there. Use one directory per kind of download, because a directory can have only one
+there. The copy also runs the Quoin of the set once, which puts the default
+specification modules into `ix-catalog/spec-modules`, so `ix quire validate` works
+without a network too. For this it needs a network and a platform that has a Quoin
+package. Use one directory per kind of download, because a directory can have only one
 archive per platform.
 
 This writes `ix-<version>-<target>.tar.gz`, or `ix-standard-<version>-<target>.tar.gz`,

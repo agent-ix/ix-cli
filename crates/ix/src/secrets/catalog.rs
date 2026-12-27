@@ -66,11 +66,16 @@ pub(crate) fn catalog_cache(roots: &ConfigRoots) -> Result<CatalogCache, Catalog
     let cache = CatalogCache::new(roots.cache().join("marketplace"))
         .with_assignment_policy(CatalogSource::private_endpoints()?, reserved)
         .with_registry(roots.user().join("marketplace"));
-    let executable = std::env::current_exe().and_then(|path| path.canonicalize());
-    Ok(match executable.ok().as_deref().and_then(Path::parent) {
-        Some(directory) => cache.with_bundle(directory.join("ix-catalog")),
+    Ok(match distribution_catalog() {
+        Some(directory) => cache.with_bundle(directory),
         None => cache,
     })
+}
+
+/// Where this distribution carries its catalog, whether or not the directory exists.
+pub(crate) fn distribution_catalog() -> Option<PathBuf> {
+    let executable = std::env::current_exe().and_then(|path| path.canonicalize());
+    Some(executable.ok()?.parent()?.join("ix-catalog"))
 }
 
 /// Lazy credential port. Public and cached reads leave the session uninitialized.
