@@ -38,7 +38,7 @@ The cluster has its own host data directory (FR-184). No child inherits `IX_VAUL
 
 Deletion is complete only when the recorded daemon answers with the recorded ID, that daemon no longer lists the cluster, and the host data directory is gone. A container can own files in that directory that the operator cannot delete. The host then removes them through a container of the cluster's node image, without network access. If anything remains, then the host shall keep the record and report the reason, with the path of remaining host data.
 
-`ix local ephemeral cleanup` deletes each recorded cluster whose lock no running process holds, against the Docker daemon the record names. Inherited Docker variables have no effect on it. A cluster without an ownership record is never deleted by this command.
+`ix local ephemeral cleanup` deletes each recorded cluster whose lock no running process holds, against the Docker daemon the record names. Inherited Docker variables have no effect on it. An interrupt does not stop the removal of a cluster. If another one is left, then cleanup exits 130 before it. A cluster without an ownership record is never deleted by this command.
 
 ## Acceptance Criteria
 
