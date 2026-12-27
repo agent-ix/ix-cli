@@ -24,7 +24,8 @@ use ix_marketplace::lifecycle::{
 use ix_marketplace::{
     CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogIndex, CatalogSource,
     INDEX_FILENAME, InstallScope, Marketplace, ModuleName, ModuleRequest, OFFICIAL_INDEX_URL,
-    PackageFetcher, PackageLocation, ResolutionRequest, SearchMode, SourceLocation, TargetPlatform,
+    PackageFetcher, PackageLocation, ResolutionRequest, SearchMode, SearchRequest, SourceLocation,
+    TargetPlatform,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -287,8 +288,16 @@ fn an_unpublished_official_catalog_is_skipped_with_one_note() {
     let search = ["search", "meter", "--offline", "--json"];
     let found = ix_with(root, "on", search);
     assert!(found.status.success(), "{found:?}");
+    // The two searches can run in different seconds.
+    let without_age = |mut rows: Value| {
+        for row in rows.as_array_mut().expect("rows") {
+            let age = row.as_object_mut().expect("row").remove("age_seconds");
+            assert!(age.is_some_and(|age| age.is_u64()));
+        }
+        rows
+    };
     let rows: Value = serde_json::from_slice(&found.stdout).expect("JSON rows");
-    assert_eq!(rows, result(&ix(root, search)));
+    assert_eq!(without_age(rows), without_age(result(&ix(root, search))));
     let note: Value = serde_json::from_slice(&found.stderr).expect("one note");
     assert_eq!(note["kind"], "catalog_source_skipped");
     assert_eq!(note["subject"], "official");
@@ -413,6 +422,22 @@ fn assert_planned_review(plan: &ix_marketplace::lifecycle::InstallPlan) {
     }
 }
 
+/// Read the official index into the cache.
+#[cfg(unix)]
+fn cache_official(cache: &CatalogCache, published: &Published) {
+    let source = CatalogSource::official().expect("official");
+    let report = Marketplace::try_new([source], cache.clone(), Shared(published))
+        .expect("marketplace")
+        .search(SearchRequest {
+            query: None,
+            source: None,
+            mode: SearchMode::Refresh,
+            now: 1,
+        })
+        .expect("search");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+}
+
 /// Resolve `names` from the official source with a new index read and install them online.
 #[cfg(unix)]
 fn install_online<F: PackageFetcher>(
@@ -497,10 +522,8 @@ fn install_online<F: PackageFetcher>(
     let encoded = plan.lock().encode().expect("encode");
     let replay = ix_marketplace::ResolutionLock::decode(&encoded, &scope).expect("decode");
     let plan = installer.plan(replay, true, None).expect("replay");
-    authority
-        .trust(&plan.requests().collect::<Vec<_>>())
-        .expect("trust");
     let approval = plan.authorize(|_| true).expect("approval");
+    authority.trust_install(&plan, &approval)?;
     installer
         .install(
             &plan,
@@ -512,9 +535,43 @@ fn install_online<F: PackageFetcher>(
         .map(|_| ())
 }
 
+/// The default build refuses the install before it can record trust or request a package.
+#[cfg(all(unix, not(feature = "catalog-writer")))]
+#[trace("FR-060-AC-7")]
+#[test]
+fn an_online_catalog_install_is_refused_without_trust_package_requests_or_receipts() {
+    let published = tempdir().expect("published directory");
+    publish_command(published.path(), "quire");
+    let root = tempdir().expect("user root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    let fetcher = Recorded {
+        published: Some(Published(published.path().to_owned())),
+        packages: Mutex::default(),
+    };
+    let refusal = install_online(root.path(), &cache, &fetcher, &["quire"]).expect_err("refusal");
+    assert_eq!(
+        refusal.code(),
+        ix_marketplace::lifecycle::LifecycleCode::RollbackIncompatible
+    );
+    assert_eq!(*fetcher.packages.lock().expect("package requests"), [""; 0]);
+    let scope = InstallScope::user(root.path()).expect("scope");
+    assert!(
+        AuthorityStore::new(&scope)
+            .listing()
+            .expect("authority")
+            .is_empty()
+    );
+    let listing = result(&ix_with(root.path(), "off", ["modules", "--json"]));
+    assert_eq!(listing, json!([]));
+}
+
 #[cfg(unix)]
 #[trace("FR-202-AC-4")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to reach the admission of a catalog module"
+)]
 fn an_outside_module_in_the_official_catalog_cannot_take_a_first_party_root() {
     let directory = tempdir().expect("published directory");
     publish_as(directory.path(), "copper", "board");
@@ -540,14 +597,11 @@ fn an_outside_module_in_the_official_catalog_cannot_take_a_first_party_root() {
     assert_eq!(listing, json!([]));
 }
 
-/// The same module name occurs under two publishers with different artifacts.
+/// Publish one module name under two publishers with different artifacts.
 #[cfg(unix)]
-#[trace("FR-202-AC-1", "FR-202-AC-4", "FR-072-AC-7")]
-#[test]
-fn community_provenance_survives_selection_and_offline_listing() {
-    let published = tempdir().expect("published directory");
-    publish_as(published.path(), "copper", "meter");
-    let file = published.path().join(INDEX_FILENAME);
+fn publish_two_meters(published: &Path) {
+    publish_as(published, "copper", "meter");
+    let file = published.join(INDEX_FILENAME);
     let mut index: Value = serde_json::from_slice(&fs::read(&file).expect("index")).expect("JSON");
     index["publishers"] = json!([{"name":"copper","repository":"https://example.org/copper"}]);
     index["entries"][0]["review"] = json!({"reviewer":"Bob","date":"2026-11-10"});
@@ -560,7 +614,51 @@ fn community_provenance_survives_selection_and_offline_listing() {
         .as_array_mut()
         .expect("entries")
         .push(other);
-    fs::write(&file, index.to_string()).expect("publish index");
+    fs::write(file, index.to_string()).expect("publish index");
+}
+
+/// Require the community listing of `copper/meter` in text and JSON.
+#[cfg(unix)]
+fn assert_community_search(root: &Path) {
+    let rows = result(&ix_with(
+        root,
+        "on",
+        ["search", "copper/meter", "--offline", "--json"],
+    ));
+    assert_eq!(rows[0]["publisher"], "copper");
+    assert_eq!(rows[0]["party"], "community");
+    assert_eq!(rows[0]["review"]["reviewer"], "Alice");
+    let text = ix_with(root, "on", ["search", "copper/meter", "--offline"]);
+    success(&text);
+    let report = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        report.contains("community") && report.contains("Alice"),
+        "{report}"
+    );
+}
+
+#[cfg(unix)]
+#[trace("FR-202-AC-1", "FR-202-AC-4", "FR-072-AC-7")]
+#[test]
+fn community_provenance_appears_in_an_offline_search() {
+    let published = tempdir().expect("published directory");
+    publish_two_meters(published.path());
+    let root = tempdir().expect("root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    cache_official(&cache, &Published(published.path().to_owned()));
+    assert_community_search(root.path());
+}
+
+#[cfg(unix)]
+#[trace("FR-202-AC-1", "FR-202-AC-4", "FR-072-AC-7")]
+#[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install and list a community module"
+)]
+fn community_provenance_survives_selection_and_offline_listing() {
+    let published = tempdir().expect("published directory");
+    publish_two_meters(published.path());
     let root = tempdir().expect("root");
     let cache = CatalogCache::new(root.path().join("cache/marketplace"));
     install_online(
@@ -570,22 +668,8 @@ fn community_provenance_survives_selection_and_offline_listing() {
         &["copper/meter"],
     )
     .expect("install");
-    let rows = result(&ix_with(
-        root.path(),
-        "on",
-        ["search", "copper/meter", "--offline", "--json"],
-    ));
-    assert_eq!(rows[0]["publisher"], "copper");
-    assert_eq!(rows[0]["party"], "community");
-    assert_eq!(rows[0]["review"]["reviewer"], "Alice");
-    let text = ix_with(root.path(), "on", ["search", "copper/meter", "--offline"]);
-    success(&text);
-    let report = String::from_utf8_lossy(&text.stdout);
-    assert!(
-        report.contains("community") && report.contains("Alice"),
-        "{report}"
-    );
-    fs::remove_file(file).expect("remove remote index");
+    assert_community_search(root.path());
+    fs::remove_file(published.path().join(INDEX_FILENAME)).expect("remove remote index");
     let listed = result(&ix_with(root.path(), "off", ["modules", "--json"]));
     assert_eq!(listed[0]["artifact"]["module"], "copper/meter");
     assert_eq!(listed[0]["artifact"]["source"], "official");
@@ -609,6 +693,10 @@ impl<F: CatalogFetcher> CatalogFetcher for Shared<'_, F> {
 #[cfg(unix)]
 #[trace("FR-116-AC-4", "FR-187-AC-1")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install from the official source"
+)]
 fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
     let bundle = tempdir().expect("bundled catalog");
     publish_command(bundle.path(), "quire");
@@ -652,9 +740,9 @@ fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
 }
 
 #[cfg(unix)]
-#[trace("FR-186-AC-1", "FR-201-AC-2")]
+#[trace("FR-186-AC-1", "FR-202-AC-1")]
 #[test]
-fn a_fresh_root_searches_and_installs_from_the_official_source() {
+fn a_fresh_root_lists_and_searches_the_official_source() {
     let published = tempdir().expect("published directory");
     publish_command(published.path(), "quire");
 
@@ -669,14 +757,7 @@ fn a_fresh_root_searches_and_installs_from_the_official_source() {
     assert_eq!(sources, [CatalogSource::official().expect("official")]);
 
     let cache = CatalogCache::new(root.path().join("cache/marketplace"));
-    install_online(
-        root.path(),
-        &cache,
-        &Published(published.path().to_owned()),
-        &["quire"],
-    )
-    .expect("install");
-
+    cache_official(&cache, &Published(published.path().to_owned()));
     let found = result(&ix_with(
         root.path(),
         "on",
@@ -685,6 +766,27 @@ fn a_fresh_root_searches_and_installs_from_the_official_source() {
     assert_eq!(found[0]["source"], "official");
     assert_eq!(found[0]["party"], "first_party");
     assert_eq!(found[0]["review"], Value::Null);
+}
+
+#[cfg(unix)]
+#[trace("FR-186-AC-1", "FR-201-AC-2")]
+#[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install from the official source"
+)]
+fn a_fresh_root_installs_and_runs_a_first_party_module() {
+    let published = tempdir().expect("published directory");
+    publish_command(published.path(), "quire");
+    let root = tempdir().expect("user root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    install_online(
+        root.path(),
+        &cache,
+        &Published(published.path().to_owned()),
+        &["quire"],
+    )
+    .expect("install");
     let modules = result(&ix_with(root.path(), "on", ["modules", "--json"]));
     assert_eq!(modules[0]["artifact"]["source"], "official");
     assert_eq!(modules[0]["ineligible"], Value::Null);

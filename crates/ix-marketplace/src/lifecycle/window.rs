@@ -166,6 +166,7 @@ pub(super) fn for_admission<A: super::model::Admission>(root: &Path) -> Result<V
     Ok(guard)
 }
 
+#[implements("FR-133-AC-6")]
 fn inspect(root: &Path, mode: Mode, validate_manifest: ManifestCheck) -> Result<Evidence> {
     let switching = mode == Mode::Switch;
     if !root.try_exists().map_err(|_| storage())? {
@@ -187,8 +188,16 @@ fn inspect(root: &Path, mode: Mode, validate_manifest: ManifestCheck) -> Result<
     {
         return Err(refusal());
     }
-    let generations =
-        Store::new(scope.clone())?.window(switching, authority.as_ref(), validate_manifest)?;
+    let store = Store::new(scope.clone())?;
+    let generations = match store.window(switching, authority.as_ref(), validate_manifest) {
+        // The restored lock changes no decision, and a damaged scope authorizes
+        // nothing with or without it. Damage must not hide an incompatible scope.
+        Err(error) if mode == Mode::RestoreLock && error.code() == LifecycleCode::StateInvalid => {
+            store.refuse_hidden_incompatibility(validate_manifest)?;
+            Vec::new()
+        }
+        generations => generations?,
+    };
     let decisions = crate::withdrawal::decisions(&root.join("marketplace"))
         .map_err(|_| super::model::invalid())?;
     if decisions.values().any(|items| !items.is_empty()) {

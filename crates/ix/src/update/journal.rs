@@ -107,7 +107,18 @@ pub(crate) enum Recovery {
 }
 
 struct UpdateLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for UpdateLock {
+    /// Release the lock itself, not only this descriptor.
+    ///
+    /// A child process that starts at the same time holds a copy of the descriptor
+    /// until it runs its program, and that copy would keep the lock.
+    fn drop(&mut self) {
+        // Closing the descriptor is the fallback.
+        let _ = self.file.unlock();
+    }
 }
 
 impl UpdateLock {
@@ -118,7 +129,7 @@ impl UpdateLock {
             .ok_or_else(|| JournalError::io(executable, io::ErrorKind::InvalidInput.into()))?;
         let file = File::open(parent).map_err(|error| JournalError::io(parent, error))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy),
             Err(std::fs::TryLockError::Error(error)) => Err(JournalError::io(parent, error)),
         }
@@ -159,7 +170,7 @@ impl UpdateLock {
             Err(error) => return Err(JournalError::io(path, error)),
         };
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy),
             Err(std::fs::TryLockError::Error(error)) => Err(JournalError::io(path, error)),
         }

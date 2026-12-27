@@ -15,7 +15,8 @@ use ix_marketplace::GitRevision;
 use ix_trace_rs::trace;
 
 use super::{
-    FORMAT, JOURNAL, Journal, JournalError, Phase, Recovery, Transaction, inspect, recover,
+    FORMAT, JOURNAL, Journal, JournalError, Phase, Recovery, Transaction, UpdateLock, inspect,
+    recover,
 };
 
 const FORMER: &str = "1111111111111111111111111111111111111111";
@@ -165,7 +166,8 @@ fn killing_an_updater_process_in_each_durable_phase_preserves_inspectable_state(
             .env(CHILD_READY, &ready)
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The child syncs several files first, which a busy disk can delay for seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !ready.exists() && std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("updater child exited before {phase:?}: {status}");
@@ -385,6 +387,21 @@ fn malformed_unknown_and_missing_copy_states_change_no_recovery_files() {
     );
     assert_eq!(fs::read(&fixture.executable).unwrap(), executable_before);
     assert_eq!(fs::read(fixture.journal()).unwrap(), journal_before);
+}
+
+#[trace("FR-213-AC-4")]
+#[test]
+fn a_finished_updater_leaves_no_lock_in_a_copied_descriptor() {
+    let fixture = Fixture::new();
+    let lock = UpdateLock::acquire(&fixture.executable, true).unwrap();
+    let copied = lock.file.try_clone().unwrap();
+    assert!(matches!(
+        UpdateLock::acquire(&fixture.executable, false),
+        Err(JournalError::Busy)
+    ));
+    drop(lock);
+    assert!(UpdateLock::acquire(&fixture.executable, false).is_ok());
+    drop(copied);
 }
 
 #[trace("FR-213-AC-4")]

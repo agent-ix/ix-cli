@@ -14,11 +14,14 @@ use ix_discovery::{
     Namespace,
 };
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, ContributionBinding,
-    GrantBinding, GrantId, InstalledModules, Installer, LocalArtifacts, ModuleHost, ModuleSecrets,
-    Revocation, Uninterrupted, module_config_file,
+    ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
+    ContributionBinding, GrantBinding, GrantId, InstalledModules, Installer, LocalArtifacts,
+    ModuleHost, ModuleSecrets, Revocation, Uninterrupted, module_config_file,
 };
-use ix_marketplace::{ArtifactDigest, InstallScope, ResolutionLock, TargetPlatform};
+use ix_marketplace::{
+    ArtifactDigest, CatalogCache, CatalogSource, InstallScope, Marketplace, ResolutionLock,
+    SearchMode, SearchRequest, TargetPlatform,
+};
 
 use super::*;
 use package::Published;
@@ -110,6 +113,14 @@ impl ModuleSecrets for Secrets {
     }
 }
 
+/// What an approved plan changes.
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    /// Record the trust decisions and publish nothing.
+    TrustOnly,
+    Install,
+}
+
 /// One IX state root with a local catalog of synthetic packages.
 struct State {
     directory: PathBuf,
@@ -178,29 +189,68 @@ impl State {
         )?)
     }
 
-    /// Trust and activate packages in `scope`, with the root module first.
-    fn install(&self, scope: &InstallScope, packages: &[&Published]) -> Result {
-        let root = packages
-            .first()
-            .and_then(|root| root.node.pointer("/artifact/module"))
-            .ok_or("a root package is required")?;
-        let document = json!({
-            "schema_version": 1, "scope": scope, "platform": format!("{OS}/{ARCH}"),
-            "roots": [root],
-            "artifacts": packages.iter().map(|package| &package.node).collect::<Vec<_>>(),
-        });
-        let lock = ResolutionLock::decode(document.to_string().as_bytes(), scope)?;
+    /// Trust and activate `package` in `scope`, and return the digest of the installed artifact.
+    ///
+    /// The default build links the unpacked package, because it installs nothing from a catalog.
+    fn install(&self, scope: &InstallScope, package: &Published) -> Result<ArtifactDigest> {
+        if cfg!(feature = "catalog-writer") {
+            self.admit_closure(scope, &[package], Change::Install)?;
+            return Ok(package.digest.clone());
+        }
+        self.admit_link(scope, package, Change::Install)
+    }
+
+    fn admit_link(
+        &self,
+        scope: &InstallScope,
+        package: &Published,
+        change: Change,
+    ) -> Result<ArtifactDigest> {
+        let source = linked_directory(package);
+        if !source.exists() {
+            package::unpack(package, &source)?;
+        }
+        self.with_installer(scope, |installer| {
+            let link = installer.capture_link(&source, &Uninterrupted)?;
+            let digest = link.digest().clone();
+            let lock = Self::admission()?.link_lock(scope, &link, None)?;
+            let plan = installer.plan(lock, true, Some(&link))?;
+            let approval = plan.authorize(|_| true)?;
+            self.store().trust_install(&plan, &approval)?;
+            if change == Change::Install {
+                installer.install(
+                    &plan,
+                    &approval,
+                    Some(link),
+                    ArtifactAccess::Offline,
+                    &Uninterrupted,
+                )?;
+            }
+            Ok(digest)
+        })
+    }
+
+    /// Admit a catalog closure to `scope`, with the root module first.
+    fn admit_closure(
+        &self,
+        scope: &InstallScope,
+        packages: &[&Published],
+        change: Change,
+    ) -> Result {
+        let lock = catalog_lock(scope, packages)?;
         self.with_installer(scope, |installer| {
             let plan = installer.plan(lock, true, None)?;
-            self.store().trust(&plan.requests().collect::<Vec<_>>())?;
             let approval = plan.authorize(|_| true)?;
-            installer.install(
-                &plan,
-                &approval,
-                None,
-                ArtifactAccess::Offline,
-                &Uninterrupted,
-            )?;
+            self.store().trust_install(&plan, &approval)?;
+            if change == Change::Install {
+                installer.install(
+                    &plan,
+                    &approval,
+                    None,
+                    ArtifactAccess::Offline,
+                    &Uninterrupted,
+                )?;
+            }
             Ok(())
         })
     }
@@ -283,6 +333,38 @@ impl State {
     }
 }
 
+/// The directory that the default build links for `package`.
+fn linked_directory(package: &Published) -> PathBuf {
+    package.file.with_extension("linked")
+}
+
+/// Remove everything that `package` was installed from.
+fn remove_source(package: &Published) -> Result {
+    fs::remove_file(&package.file)?;
+    let linked = linked_directory(package);
+    if linked.exists() {
+        fs::remove_dir_all(linked)?;
+    }
+    Ok(())
+}
+
+/// The lock of a catalog closure, with the root module first.
+fn catalog_lock(scope: &InstallScope, packages: &[&Published]) -> Result<ResolutionLock> {
+    let root = packages
+        .first()
+        .and_then(|root| root.node.pointer("/artifact/module"))
+        .ok_or("a root package is required")?;
+    let document = json!({
+        "schema_version": 1, "scope": scope, "platform": format!("{OS}/{ARCH}"),
+        "roots": [root],
+        "artifacts": packages.iter().map(|package| &package.node).collect::<Vec<_>>(),
+    });
+    Ok(ResolutionLock::decode(
+        document.to_string().as_bytes(),
+        scope,
+    )?)
+}
+
 struct InstalledHost {
     modules: InstalledModules,
     catalog: Catalog,
@@ -343,14 +425,16 @@ impl ix_marketplace::PackageFetcher for InstrumentSource {
     }
 }
 
-#[test]
-#[trace("FR-200-AC-4", "FR-200-AC-7", "FR-201-AC-3", "FR-202-AC-5")]
-fn cached_assignment_drives_invocation_approval_and_removed_source_dispatch() -> Result {
-    use ix_marketplace::lifecycle::CatalogArtifacts;
-    use ix_marketplace::{
-        CatalogCache, CatalogSource, Marketplace, ModuleOrigin, SearchMode, SearchRequest,
-    };
+/// A private catalog that assigns the root `meter`, read once into the cache.
+struct AssignedCatalog {
+    state: State,
+    demo: Published,
+    sources: [CatalogSource; 1],
+    cache: CatalogCache,
+    reserved: BTreeSet<String>,
+}
 
+fn assigned_catalog() -> Result<AssignedCatalog> {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "meter", "1.0.0"), &[])?;
     let registered: CatalogSource = serde_json::from_value(json!({
@@ -389,6 +473,24 @@ fn cached_assignment_drives_invocation_approval_and_removed_source_dispatch() ->
             .iter()
             .all(|entry| entry.party == ModuleOrigin::FirstParty)
     );
+    Ok(AssignedCatalog {
+        state,
+        demo,
+        sources,
+        cache,
+        reserved,
+    })
+}
+
+#[test]
+#[trace("FR-200-AC-4", "FR-202-AC-5")]
+fn a_cached_assignment_names_its_absent_module_until_the_source_is_removed() -> Result {
+    let AssignedCatalog {
+        state,
+        sources,
+        cache,
+        ..
+    } = assigned_catalog()?;
     let mut inactive = state.user_host()?;
     inactive.modules = inactive
         .modules
@@ -405,7 +507,23 @@ fn cached_assignment_drives_invocation_approval_and_removed_source_dispatch() ->
     assert!(absent.stderr.contains("command_not_found"), "{absent:?}");
     assert!(!absent.stderr.contains(DEMO));
     assert!(!inactive.run(&["--help"]).stdout.contains(DEMO));
+    Ok(())
+}
 
+#[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to approve and install an assigned module"
+)]
+#[trace("FR-200-AC-4", "FR-200-AC-7", "FR-201-AC-3", "FR-202-AC-5")]
+fn an_assigned_module_needs_its_own_approval_and_dispatches_after_it() -> Result {
+    let AssignedCatalog {
+        state,
+        demo,
+        sources,
+        cache,
+        reserved,
+    } = assigned_catalog()?;
     let adapter = State::admission()?;
     let store = state.store();
     let offline_fetcher = InstrumentSource {
@@ -427,8 +545,7 @@ fn cached_assignment_drives_invocation_approval_and_removed_source_dispatch() ->
         &reserved,
         ArtifactLimits::default(),
     )?;
-    let document = json!({"schema_version":1,"scope":state.user,"platform":format!("{OS}/{ARCH}"),"roots":[DEMO],"artifacts":[demo.node]});
-    let lock = ResolutionLock::decode(document.to_string().as_bytes(), &state.user)?;
+    let lock = catalog_lock(&state.user, &[&demo])?;
     let plan = installer.plan(lock.clone(), true, None)?;
     let release = format!("{DEMO}@1.0.0").parse::<ix_marketplace::ApprovedRelease>()?;
     assert!(release.covers(&lock));
@@ -470,8 +587,8 @@ fn cached_assignment_drives_invocation_approval_and_removed_source_dispatch() ->
     );
     assert!(!report.contains("module_install_preapproved"));
     assert!(installer.list()?.is_empty());
-    store.trust(&plan.requests().collect::<Vec<_>>())?;
     let approval = plan.authorize(|_| true)?;
+    store.trust_install(&plan, &approval)?;
     installer.install(
         &plan,
         &approval,
@@ -530,8 +647,8 @@ fn assert_refused(host: &InstalledHost, path: &[&str], file: &Path, reason: Brok
 fn installed_commands_run_in_both_modes_from_their_retained_artifact() -> Result {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
-    state.install(&state.user, &[&demo])?;
-    fs::remove_file(&demo.file)?;
+    state.install(&state.user, &demo)?;
+    remove_source(&demo)?;
     let host = state.user_host()?;
     host.run(&["demo", "inspect", "ok"])
         .succeeded("{\"exact\": 1.50, \"large\": 12345678901234567890123}\n");
@@ -548,8 +665,8 @@ fn project_modules_join_user_modules_only_in_their_project() -> Result {
     let extra = state.publish(&module(EXTRA, "extra", "1.0.0"), &[])?;
     let project = state.project("project")?;
     let other = state.project("other")?;
-    state.install(&state.user, &[&demo])?;
-    state.install(&project, &[&extra])?;
+    state.install(&state.user, &demo)?;
+    state.install(&project, &extra)?;
     for (scopes, has_extra) in [
         (vec![state.user.clone(), project], true),
         (vec![state.user.clone(), other], false),
@@ -579,11 +696,11 @@ fn a_revoked_module_is_refused_and_the_others_stay_usable() -> Result {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
     let extra = state.publish(&module(EXTRA, "extra", "1.0.0"), &[])?;
-    state.install(&state.user, &[&demo])?;
-    state.install(&state.user, &[&extra])?;
+    let installed = state.install(&state.user, &demo)?;
+    state.install(&state.user, &extra)?;
     let file = state.scratch("pid");
     let selected = state.user_host()?;
-    state.store().revoke(&Revocation::Artifact(demo.digest))?;
+    state.store().revoke(&Revocation::Artifact(installed))?;
     for host in [selected, state.user_host()?] {
         assert_refused(
             &host,
@@ -607,7 +724,7 @@ fn damaged_retained_content_is_refused_before_and_after_selection() -> Result {
 
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
-    state.install(&state.user, &[&demo])?;
+    state.install(&state.user, &demo)?;
     let selected = state.user_host()?;
     let executable = state.retained_executable()?;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
@@ -633,10 +750,10 @@ fn damaged_retained_content_is_refused_before_and_after_selection() -> Result {
 fn a_superseded_selection_starts_nothing() -> Result {
     let state = State::new()?;
     let first = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
-    state.install(&state.user, &[&first])?;
+    state.install(&state.user, &first)?;
     let selected = state.user_host()?;
     let second = state.publish(&module(DEMO, "demo", "2.0.0"), &[])?;
-    state.install(&state.user, &[&second])?;
+    state.install(&state.user, &second)?;
     let file = state.scratch("pid");
     assert_refused(
         &selected,
@@ -654,8 +771,8 @@ fn one_damaged_scope_refuses_the_commands_of_every_scope() -> Result {
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
     let extra = state.publish(&module(EXTRA, "extra", "1.0.0"), &[])?;
     let project = state.project("project")?;
-    state.install(&state.user, &[&demo])?;
-    state.install(&project, &[&extra])?;
+    state.install(&state.user, &demo)?;
+    state.install(&project, &extra)?;
     let scopes = [state.user.clone(), project];
     let routes = [["demo", "inspect"], ["extra", "inspect"]];
     let file = state.scratch("pid");
@@ -694,7 +811,7 @@ fn a_linked_or_unreadable_configuration_file_starts_nothing() -> Result {
 
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
-    state.install(&state.user, &[&demo])?;
+    state.install(&state.user, &demo)?;
     let host = state.user_host()?;
     let file = state.scratch("pid");
     let route = &["demo", "configured"];
@@ -725,7 +842,7 @@ fn required_configuration_must_match_every_declared_kind() -> Result {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
     let project = state.project("project")?;
-    state.install(&project, &[&demo])?;
+    state.install(&project, &demo)?;
     let host = state.host(std::slice::from_ref(&project))?;
     let file = state.scratch("pid");
     let route = &["demo", "configured"];
@@ -787,7 +904,7 @@ fn required_secrets_must_exist_in_the_scope_of_the_receipt() -> Result {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
     let project = state.project("project")?;
-    state.install(&project, &[&demo])?;
+    state.install(&project, &demo)?;
     let host = state.host(std::slice::from_ref(&project))?;
     let file = state.scratch("pid");
     let route = &["demo", "authenticated"];
@@ -836,7 +953,7 @@ fn a_stored_module_secret_admits_the_route_of_its_scope_only() -> Result {
     let state = State::open(owner.path())?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
     let project = state.project("project")?;
-    state.install(&project, &[&demo])?;
+    state.install(&project, &demo)?;
 
     let roots = crate::config::resolve_roots(Some(user.as_os_str()), true)?;
     let selector = Some(OsString::from("isolated"));
@@ -880,7 +997,7 @@ fn a_stored_module_secret_admits_the_route_of_its_scope_only() -> Result {
 fn a_grant_revoked_during_an_operation_denies_the_next_request() -> Result {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
-    state.install(&state.user, &[&demo])?;
+    state.install(&state.user, &demo)?;
     let ungranted = state.user_host()?;
     ungranted
         .run(&["demo", "inspect", "broker"])
@@ -913,15 +1030,42 @@ fn a_grant_revoked_during_an_operation_denies_the_next_request() -> Result {
 fn revoked_trust_stays_revoked_until_a_new_activation_and_grant() -> Result {
     let state = State::new()?;
     let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
+    check_revoked_trust(&state, &["demo"], |change| {
+        state.admit_link(&state.user, &demo, change)
+    })
+}
+
+#[trace("FR-064-AC-4", "FR-130-AC-2")]
+#[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only a catalog closure has a dependency"
+)]
+fn revoked_trust_of_a_dependency_refuses_the_module_that_needs_it() -> Result {
+    let state = State::new()?;
+    let demo = state.publish(&module(DEMO, "demo", "1.0.0"), &[])?;
     let extra = state.publish(&module(EXTRA, "extra", "1.0.0"), &[DEMO])?;
-    let packages = [&extra, &demo];
-    state.install(&state.user, &packages)?;
+    check_revoked_trust(&state, &["demo", "extra"], |change| {
+        state.admit_closure(&state.user, &[&extra, &demo], change)?;
+        Ok(demo.digest.clone())
+    })
+}
+
+/// Revoke `demo` while it runs, and require every command in `roots` to stay refused.
+///
+/// `admit` applies the same approved plan again and returns the digest of `demo`.
+fn check_revoked_trust(
+    state: &State,
+    roots: &[&str],
+    admit: impl Fn(Change) -> Result<ArtifactDigest>,
+) -> Result {
+    let installed = admit(Change::Install)?;
     let old_grant = state.lookup_grant()?;
     state.store().grant(old_grant.clone())?;
 
     // The child is running when the operator withdraws trust in its artifact.
     let mut host = state.user_host()?;
-    let (store, selection) = (state.store(), Revocation::Artifact(demo.digest.clone()));
+    let (store, selection) = (state.store(), Revocation::Artifact(installed));
     host.catalog.finished = Some(Arc::new(move || {
         assert!(
             store
@@ -933,41 +1077,32 @@ fn revoked_trust_stays_revoked_until_a_new_activation_and_grant() -> Result {
         .succeeded(&format!("[{LOOKED_UP},\"trust_denied\"]\n"));
     assert_eq!(host.catalog.credentials.get(), 1);
 
-    let refused = |root: &str| -> Result {
-        let reopened = reopen(&state, &[root, "inspect", "broker"])?;
-        assert_eq!(reopened.stdout, "", "{reopened:?}");
-        assert_eq!(reopened.kind.as_deref(), Some("trust_denied"));
-        assert_eq!(reopened.credentials, 0);
+    let refused = || -> Result {
+        for root in roots {
+            let reopened = reopen(state, &[root, "inspect", "broker"])?;
+            assert_eq!(reopened.stdout, "", "{reopened:?}");
+            assert_eq!(reopened.kind.as_deref(), Some("trust_denied"));
+            assert_eq!(reopened.credentials, 0);
+        }
         Ok(())
     };
-    refused("demo")?;
-    refused("extra")?;
+    refused()?;
 
     // Trust alone does not restore the activation that used the old decision.
-    state.with_installer(&state.user, |installer| {
-        let document = json!({
-            "schema_version": 1, "scope": state.user, "platform": format!("{OS}/{ARCH}"),
-            "roots": [EXTRA], "artifacts": [extra.node, demo.node],
-        });
-        let lock = ResolutionLock::decode(document.to_string().as_bytes(), &state.user)?;
-        let plan = installer.plan(lock, true, None)?;
-        state.store().trust(&plan.requests().collect::<Vec<_>>())?;
-        Ok(())
-    })?;
-    refused("demo")?;
-    refused("extra")?;
+    admit(Change::TrustOnly)?;
+    refused()?;
 
-    state.install(&state.user, &packages)?;
+    admit(Change::Install)?;
     let renewed = state.lookup_grant()?;
     assert_ne!(renewed.activation, old_grant.activation);
-    let denied = reopen(&state, &["demo", "inspect", "broker"])?;
+    let denied = reopen(state, &["demo", "inspect", "broker"])?;
     assert_eq!(
         denied.stdout,
         "[\"capability_denied\",\"capability_denied\"]\n"
     );
     assert_eq!(denied.credentials, 0);
     state.store().grant(renewed)?;
-    let granted = reopen(&state, &["demo", "inspect", "broker"])?;
+    let granted = reopen(state, &["demo", "inspect", "broker"])?;
     assert_eq!(granted.stdout, format!("[{LOOKED_UP},{LOOKED_UP}]\n"));
     assert_eq!(granted.credentials, 2);
     Ok(())
@@ -1053,7 +1188,7 @@ fn a_granted_module_reaches_the_local_operations_of_the_base_distribution() -> R
     let state = State::new()?;
     let manifest = module(DEMO, "demo", "1.0.0").replace("^1.2", "*");
     let demo = state.publish(&manifest, &[])?;
-    state.install(&state.user, &[&demo])?;
+    state.install(&state.user, &demo)?;
     let root = state.user.state_root().as_os_str().to_owned();
     let options = ["--no-project-config".into(), "--config-root".into(), root];
     let request = |operation: &str| {
