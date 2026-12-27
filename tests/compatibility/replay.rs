@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use ix_trace_rs::trace;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const ARGV: &str = include_str!("argv.tsv");
+const MISMATCHES: &str = include_str!("mismatches.tsv");
 const MATRIX: &str = include_str!("../../docs/compatibility.md");
 const SENTINEL: &str = "fixture-secret-do-not-print";
 static NEXT_SANDBOX: AtomicUsize = AtomicUsize::new(0);
@@ -84,6 +86,7 @@ impl Sandbox {
             .env("KUBECONFIG", self.directory.join("no-kubeconfig"))
             .env("PATH", self.directory.join("bin"))
             .env("IX_SECRETS_BACKEND", "age-file")
+            .env("IX_OFFICIAL_CATALOG", "off")
             .env("NO_COLOR", "1")
             .env("LC_ALL", "C.UTF-8");
         command
@@ -731,6 +734,90 @@ fn each_host_reads_the_state_that_the_other_one_wrote() {
     }
     // The age store needs TMPDIR on ext4, Btrfs or tmpfs.
     rust(&["secrets", "which", "core.github-token"], "age-file");
+}
+
+/// Describe the exit status and the streams that received output.
+fn observed(output: &Output) -> String {
+    let streams = match (output.stdout.is_empty(), output.stderr.is_empty()) {
+        (false, false) => "stdout+stderr",
+        (false, true) => "stdout",
+        (true, false) => "stderr",
+        (true, true) => "none",
+    };
+    let code = output.status.code().expect("exit status");
+    format!("{code} {streams}")
+}
+
+/// Return whether one specification defines an acceptance criterion.
+fn defines(directory: &Path, criterion: &str) -> bool {
+    let row = format!("| {criterion} |");
+    fs::read_dir(directory)
+        .expect("specification directory")
+        .map(|entry| entry.expect("specification entry").path())
+        .any(|path| {
+            if path.is_dir() {
+                return defines(&path, criterion);
+            }
+            path.extension().is_some_and(|extension| extension == "md")
+                && fs::read_to_string(&path)
+                    .expect("read specification")
+                    .lines()
+                    .any(|line| line.starts_with(&row))
+        })
+}
+
+/// Replay each recorded case on both hosts. A difference needs a criterion.
+#[trace("FR-057-AC-3")]
+#[test]
+fn every_baseline_route_has_a_recorded_disposition() {
+    let specifications = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec");
+    let routes: Vec<_> = ARGV
+        .lines()
+        .map(|row| row.split('\t').next().expect("route"))
+        .collect();
+    let mut covered = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for row in MISMATCHES.lines() {
+        let [case, npm, rust, disposition, criterion, note] =
+            row.split('\t').collect::<Vec<_>>()[..]
+        else {
+            panic!("bad mismatch row: {row}");
+        };
+        let args: Vec<_> = case.split(' ').collect();
+        let route = routes
+            .iter()
+            .filter(|route| args.starts_with(&route.split(' ').collect::<Vec<_>>()))
+            .max_by_key(|route| route.len())
+            .unwrap_or_else(|| panic!("{case} is not a baseline route"));
+        covered.insert(*route);
+
+        let expected = match disposition {
+            "same" => npm == rust && criterion == "-" && note == "-",
+            "changed" | "unavailable" => {
+                npm != rust && note != "-" && defines(&specifications, criterion)
+            }
+            _ => false,
+        };
+        if !expected {
+            wrong.push(format!("{case}: the disposition does not fit the row"));
+        }
+        // A command must not see the state that another host or case wrote.
+        for (host, recorded, output) in [
+            ("npm", npm, Sandbox::new().run(&args)),
+            ("rust", rust, Sandbox::new().rust(&args)),
+        ] {
+            let actual = observed(&output);
+            if actual != recorded {
+                wrong.push(format!("{case}: {host} gave {actual}, recorded {recorded}"));
+            }
+        }
+    }
+    let missing: Vec<_> = routes
+        .iter()
+        .filter(|route| !covered.contains(*route))
+        .collect();
+    assert!(missing.is_empty(), "routes without a case: {missing:?}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Record the startup time of both hosts. Run with `--nocapture` to read it.
