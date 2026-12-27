@@ -25,6 +25,7 @@ scope before publishing state.
 | `ix link` | Install and activate a verified snapshot of an explicitly selected local directory. An explicit inactive selection publishes receipts only. |
 | `ix uninstall` | Remove one or more exact receipt IDs from the selected scope, using the dependency checks in [publication](./FR-062-publish-module-activations.md). |
 | `ix rollback` | Activate one or more explicitly selected retained receipt IDs under [rollback validation](./FR-062-publish-module-activations.md). |
+| `ix modules lock` | Resolve one or more module requests together for the selected scope and write the resulting [lockfile](../catalog/FR-086-scoped-resolution-lockfiles.md) to a named path. |
 
 The host shall reserve these command roots. User scope uses the selected
 IX state root. An explicit project selection requires the current canonical
@@ -35,6 +36,16 @@ If the operator supplies a lock, then the marketplace shall validate its
 selected dependency edges and pins against the
 [exact release requirements](./FR-117-admit-locked-contributions.md) before
 publishing receipts.
+
+`ix modules lock` shall use the resolver, catalogs and scope selection of
+`ix install`. It asks for no approval, because the lockfile conveys none, and it
+shall leave receipts, activations, trust and grants unchanged. `ix install --lock`
+installs the file after the ordinary approval. The write replaces the named path
+in one step. If the path holds anything except a valid lock for the same scope,
+then the host shall refuse the write and keep the existing file. While the
+[supported window](./FR-060-scoped-module-receipts.md#writes-during-the-supported-rollback-window)
+refuses every catalog install, the command shall return `rollback_incompatible`
+and write no file.
 
 When approval is needed, the host shall present the action, canonical scope,
 planned generation, and complete exact lock or receipt selection and its
@@ -70,6 +81,8 @@ activation identifies the installed receipts and the activation failure.
 | FR-115-AC-4 | Undo or remove by exact receipt IDs selected from the same scope. An unknown or wrong-scope rollback receipt returns `receipt_missing`. An already removed receipt reports absence and writes no generation. | Test |
 | FR-115-AC-5 | Request noninteractive removal of an active receipt, an inactive receipt and an already removed receipt. The presented plan names the scope and generation, the module and version of both retained receipts, the activation that ends and the absent receipt. The request returns `approval_required` and changes no state. | Test |
 | FR-115-AC-6 | `ix modules --help` names `quoin module`. | Test |
+| FR-115-AC-7 | Lock a module that has a dependency, twice from unchanged catalogs. Both files are byte-identical and name both exact artifacts, and no receipt or trust decision exists. A newer release appears. `ix install --lock` installs the locked versions after approval. Locking again replaces the file with the newer version. A path that holds other content or a lock of another scope keeps its bytes. | Test |
+| FR-115-AC-8 | In the supported rollback window, `ix modules lock` returns `rollback_incompatible`, writes no file and creates no state root. | Test |
 
 ## Dependencies
 
