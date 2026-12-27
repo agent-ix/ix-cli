@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use ix_module::protocol::Operation;
 use ix_trace_rs::implements;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::model::{
     ActivationId, ArtifactOrigin, ArtifactRequest, Authority, AuthorityRead, ContributionBinding,
@@ -175,8 +175,41 @@ pub(super) struct AuthorityRecord {
     serial: u64,
     trust: Vec<TrustDecision>,
     grants: Vec<GrantDecision>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "registered_decisions",
+        skip_serializing_if = "Option::is_none"
+    )]
     registrations: Option<BTreeMap<TrustId, RegisteredApproval>>,
+}
+
+fn registered_decisions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<BTreeMap<TrustId, RegisteredApproval>>, D::Error> {
+    struct UniqueDecisions;
+
+    impl<'de> de::Visitor<'de> for UniqueDecisions {
+        type Value = BTreeMap<TrustId, RegisteredApproval>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("catalog approvals keyed by unique trust IDs")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(
+            self,
+            mut entries: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut decisions = BTreeMap::new();
+            while let Some((id, approval)) = entries.next_entry()? {
+                if decisions.insert(id, approval).is_some() {
+                    return Err(de::Error::custom("duplicate catalog approval trust ID"));
+                }
+            }
+            Ok(decisions)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueDecisions).map(Some)
 }
 
 impl AuthorityRecord {
@@ -862,6 +895,55 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(20);
+
+    #[trace("FR-060-AC-3", "FR-060-AC-4", "FR-214-AC-11")]
+    #[test]
+    fn authority_registration_wire_rejects_null_and_repeated_ids() {
+        let temporary = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(temporary.path()).unwrap();
+        let authority = AuthorityStore::new(&scope);
+        let identity = artifact("reader");
+        let origin = ArtifactOrigin::Link {
+            directory: temporary.path().to_owned(),
+        };
+        authority
+            .trust(&[ArtifactRequest {
+                scope: &scope,
+                identity: &identity,
+                origin: &origin,
+            }])
+            .unwrap();
+        let file = authority.record();
+        let legacy = fs::read(&file).unwrap();
+        let mut version_one: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        version_one["registrations"] = serde_json::Value::Null;
+        fs::write(&file, serde_json::to_vec(&version_one).unwrap()).unwrap();
+        assert_eq!(
+            authority.load().unwrap_err().code(),
+            LifecycleCode::StateInvalid
+        );
+
+        let approval = json!({
+            "registration": vec![0; 32],
+            "party": "community",
+            "review": null,
+            "assignments": [],
+        });
+        let duplicate = format!(r#"{{"1":{approval},"1":{approval}}}"#);
+        let mut deserializer = serde_json::Deserializer::from_str(&duplicate);
+        let error = registered_decisions(&mut deserializer).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate catalog approval trust ID")
+        );
+        fs::write(&file, legacy).unwrap();
+        assert!(
+            !super::super::window::rollback_guard(scope.state_root())
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[cfg(feature = "catalog-writer-draft")]
     #[trace("FR-060-AC-6", "FR-214-AC-11")]
