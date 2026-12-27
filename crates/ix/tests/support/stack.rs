@@ -10,6 +10,9 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
 
+#[cfg(unix)]
+use ix_module::manifest::MANIFEST_FILE;
+
 use super::package::{Published, publish_files};
 
 pub(crate) const SERVICES: &str = "agent-ix/services";
@@ -112,12 +115,52 @@ pub(crate) fn publish_stack(
     version: &str,
     api_defaults: &str,
 ) -> Result<Published, Box<dyn Error>> {
+    stack_fixture(version, api_defaults, false, |manifest, files| {
+        publish_files(directory, manifest, files, &[SERVICES])
+    })
+}
+
+/// Write a standalone stack for the pinned reader. Its profile members are local to the link.
+#[cfg(unix)]
+#[allow(
+    dead_code,
+    reason = "only linked fixture targets need a source directory"
+)]
+pub(crate) fn linked_stack(
+    directory: &Path,
+    version: &str,
+    api_defaults: &str,
+) -> Result<(), Box<dyn Error>> {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    stack_fixture(version, api_defaults, true, |manifest, files| {
+        let manifest = (MANIFEST_FILE, manifest.as_bytes(), 0o400);
+        for (name, bytes, mode) in std::iter::once(manifest).chain(files.iter().copied()) {
+            let path = directory.join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, bytes)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    })
+}
+
+fn stack_fixture<T>(
+    version: &str,
+    api_defaults: &str,
+    standalone: bool,
+    write: impl FnOnce(&str, &[(&str, &[u8], u32)]) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
     let member = |module: &str, kind: &str, name: &str| {
         format!("{{ module = \"{module}\", kind = \"{kind}\", name = \"{name}\" }}")
     };
+    let services = if standalone { STACK } else { SERVICES };
     let (api, web) = (
-        member(SERVICES, "server", "api"),
-        member(SERVICES, "server", "web"),
+        member(services, "server", "api"),
+        member(services, "server", "web"),
     );
     let (store, plain) = (
         member(STACK, "server", "store"),
@@ -132,7 +175,12 @@ pub(crate) fn publish_stack(
         member(STACK, "profile", "development"),
         member(STACK, "profile", "alternate"),
     );
-    let mut text = manifest(STACK, version, &["store", "plain", "vault", "web"]);
+    let servers: &[&str] = if standalone {
+        &["store", "plain", "vault", "web", "api"]
+    } else {
+        &["store", "plain", "vault", "web"]
+    };
+    let mut text = manifest(STACK, version, servers);
     text.push_str(
         "[[commands]]\nroot = \"stackctl\"\n[[commands.routes]]\npath = []\nhelp = \"Run\"\n\
          executable = { entrypoint = \"bin/demo\", mode = \"passthrough\" }\n",
@@ -153,26 +201,34 @@ pub(crate) fn publish_stack(
         ("bundles", "full", [&*development, &api, &web].join(", ")),
         ("bundles", "clash", [&*development, &alternate].join(", ")),
     ] {
+        if standalone && name == "twins" {
+            continue;
+        }
         let _ = write!(
             text,
             "[[{kind}]]\nname = \"{name}\"\nmembers = [{members}]\n"
         );
     }
 
-    let chart = chart("store", "core")?;
+    let store_chart = chart("store", "core")?;
     let vault = chart_with("vault", "guarded", Some(VAULT_SECRETS))?;
     let bomb = format!(
         "base: &base [{}]\nlist: [{}]\n",
         ["x"; 1_000].join(","),
         ["*base"; 1_000].join(",")
     );
-    let mut definition = definition(&["store", "vault"]);
+    let charts: &[&str] = if standalone {
+        &["store", "vault", "api", "web"]
+    } else {
+        &["store", "vault"]
+    };
+    let mut definition = definition(charts);
     for (profile, module, server, file) in [
-        ("development", SERVICES, "api", "api"),
+        ("development", services, "api", "api"),
         ("development", STACK, "store", "store"),
-        ("alternate", SERVICES, "api", "store"),
-        ("broken", SERVICES, "web", "broken"),
-        ("bomb", SERVICES, "web", "bomb"),
+        ("alternate", services, "api", "store"),
+        ("broken", services, "web", "broken"),
+        ("bomb", services, "web", "bomb"),
     ] {
         if !definition.contains(&format!("name = \"{profile}\"")) {
             let _ = write!(definition, "[[profiles]]\nname = \"{profile}\"\n");
@@ -182,19 +238,26 @@ pub(crate) fn publish_stack(
             "[[profiles.values]]\nmodule = \"{module}\"\nserver = \"{server}\"\nfile = \"defaults/{file}.yaml\"\n"
         );
     }
-    publish_files(
-        directory,
-        &text,
-        &[
-            ("bin/demo", b"#!/bin/sh\n", 0o500),
-            ("charts/store.tgz", &chart, 0o400),
-            ("charts/vault.tgz", &vault, 0o400),
-            ("defaults/bomb.yaml", bomb.as_bytes(), 0o400),
-            ("defaults/api.yaml", api_defaults.as_bytes(), 0o400),
-            ("defaults/store.yaml", b"store: defaults\n", 0o400),
-            ("defaults/broken.yaml", b"- item\n", 0o400),
-            ("ix-deploy.toml", definition.as_bytes(), 0o400),
-        ],
-        &[SERVICES],
-    )
+    let mut files: Vec<(&str, &[u8], u32)> = vec![
+        ("bin/demo", b"#!/bin/sh\n", 0o500),
+        ("charts/store.tgz", &store_chart, 0o400),
+        ("charts/vault.tgz", &vault, 0o400),
+        ("defaults/bomb.yaml", bomb.as_bytes(), 0o400),
+        ("defaults/api.yaml", api_defaults.as_bytes(), 0o400),
+        ("defaults/store.yaml", b"store: defaults\n", 0o400),
+        ("defaults/broken.yaml", b"- item\n", 0o400),
+        ("ix-deploy.toml", definition.as_bytes(), 0o400),
+    ];
+    let linked_charts = if standalone {
+        Some([chart("api", "core")?, chart("web", "ui")?])
+    } else {
+        None
+    };
+    if let Some([api, web]) = &linked_charts {
+        files.extend([
+            ("charts/api.tgz", api.as_slice(), 0o400),
+            ("charts/web.tgz", web.as_slice(), 0o400),
+        ]);
+    }
+    write(&text, &files)
 }

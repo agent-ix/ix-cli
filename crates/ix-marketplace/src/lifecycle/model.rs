@@ -397,11 +397,36 @@ pub trait Authority {
 
 /// Short-lived read lease over the current persisted trust and grant policy.
 pub trait AuthorityRead {
+    /// Confirm that this lease still guards the policy at the point of use.
+    /// Providers whose read guard excludes every change for its entire lifetime
+    /// have no additional work. Replaceable file guards must check their identity.
+    ///
+    /// # Errors
+    /// Refuses an operation whose original guard or decision was displaced.
+    fn confirm_current(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Selects the current authorization for the exact scope, identity and provenance.
     ///
     /// # Errors
     /// Denies untrusted or unavailable authority.
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId>;
+
+    /// Selects current catalog authority for the exact approved registration.
+    ///
+    /// # Errors
+    /// Refuses if the provider cannot prove that registration binding.
+    fn registered_authorization(
+        &self,
+        _request: ArtifactRequest<'_>,
+        _approval: &super::authority::RegisteredApproval,
+    ) -> Result<TrustId> {
+        Err(LifecycleError::new(
+            LifecycleCode::TrustDenied,
+            "The catalog registration has no matching authority.",
+        ))
+    }
 
     /// Finds the current grant for one operation on the exact command path.
     ///
@@ -465,6 +490,28 @@ pub struct ContributionBinding {
     pub contribution: ContributionKey,
 }
 
+/// Retained receipt history, independent of present execution authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptState {
+    /// The receipt is known to have never been activated.
+    Installed,
+    /// The committed selection names this exact receipt, even if trust has lapsed.
+    Active,
+    /// A different activation is known to have displaced this receipt.
+    Superseded,
+    /// The stored generation cannot distinguish never-active from formerly active.
+    Unknown,
+}
+
+/// Why a listing cannot establish an inactive receipt's earlier use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryReason {
+    /// The original generation schema never recorded replacement history.
+    HistoryUnrecorded,
+}
+
 /// One row of a scoped lifecycle result.
 #[derive(Clone, Debug, Serialize)]
 pub struct ModuleListing {
@@ -478,6 +525,11 @@ pub struct ModuleListing {
     pub artifact: ArtifactIdentity,
     /// Exact retained receipt.
     pub receipt: ReceiptId,
+    /// State proven by this generation, independent of any refusal to execute.
+    pub state: ReceiptState,
+    /// Missing history behind an unknown state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<HistoryReason>,
     /// Environment grants pinned to each root in this receipt.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub assignments: Vec<crate::RootAssignment>,
@@ -546,6 +598,9 @@ pub enum FailurePoint {
 
 /// Injectable cancellation and I/O boundary for lifecycle operations.
 pub trait LifecycleControl {
+    /// Records evidence without performing any terminal or provider I/O under the writer lock.
+    fn record(&self, _event: super::ModuleLifecycleEvent) {}
+
     /// Returns whether the caller requested cancellation.
     fn cancelled(&self) -> bool {
         false
@@ -565,18 +620,13 @@ pub struct Uninterrupted;
 
 impl LifecycleControl for Uninterrupted {}
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "super::receipt::StoredReceipt")]
 pub(super) struct Receipt {
-    #[serde(skip_serializing)]
     pub(super) enriched: bool,
-    #[serde(skip_serializing)]
     pub(super) party: crate::ModuleOrigin,
-    #[serde(skip_serializing)]
     pub(super) review: Option<crate::ReviewRecord>,
-    #[serde(skip_serializing)]
     pub(super) assignments: Vec<crate::RootAssignment>,
-    #[serde(skip_serializing)]
     pub(super) registration: Option<[u8; 32]>,
     pub(super) id: ReceiptId,
     pub(super) artifact: ArtifactIdentity,

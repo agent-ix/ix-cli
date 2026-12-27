@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use ix_trace_rs::implements;
 
+use crate::events::{AgeStore as Store, Observation};
 use crate::policy::{AgeMutation, AgeWriteRefusal, SharedWriter, authorize_age_write};
 use crate::{
     AgeSelection, CredentialAddress, DeleteStatus, Presence, SecretValue, SecretsError,
@@ -58,10 +59,7 @@ impl AgeStores {
     ///
     /// Construction has no I/O and does not apply the selector to other backends.
     #[must_use]
-    pub const fn new(
-        user_root: PathBuf,
-        selector: Option<OsString>,
-    ) -> Self {
+    pub const fn new(user_root: PathBuf, selector: Option<OsString>) -> Self {
         Self {
             user_root,
             selector,
@@ -140,12 +138,15 @@ impl AgeStores {
         address: &CredentialAddress,
         value: &SecretValue,
         cancelled: &dyn Fn() -> bool,
+        observation: &mut Observation<'_>,
     ) -> Result<(), SecretsError> {
         let file = self.write_target(address)?;
         let root = &self.user_root;
         match file.store {
-            Store::Shared => shared::set(root, self.programs(), &file, value, cancelled),
-            _ => platform::set(root, &file, value, cancelled),
+            Store::Shared => {
+                shared::set(root, self.programs(), &file, value, cancelled, observation)
+            }
+            _ => platform::set(root, &file, value, cancelled, observation),
         }
     }
 
@@ -153,19 +154,24 @@ impl AgeStores {
         &self,
         address: &CredentialAddress,
         cancelled: &dyn Fn() -> bool,
+        observation: &mut Observation<'_>,
     ) -> Result<DeleteStatus, SecretsError> {
         let file = self.write_target(address)?;
         let root = &self.user_root;
         match file.store {
-            Store::Shared => shared::delete(root, self.programs(), &file, cancelled),
-            _ => platform::delete(root, &file, cancelled),
+            Store::Shared => shared::delete(root, self.programs(), &file, cancelled, observation),
+            _ => platform::delete(root, &file, cancelled, observation),
         }
     }
 
     #[implements("FR-080-AC-5")]
-    pub(crate) fn import(&self, cancelled: &dyn Fn() -> bool) -> Result<(), SecretsError> {
+    pub(crate) fn import(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        observation: &mut Observation<'_>,
+    ) -> Result<(), SecretsError> {
         self.authorize(AgeMutation::Import)?;
-        platform::import(&self.user_root, cancelled)
+        platform::import(&self.user_root, cancelled, observation)
     }
 
     /// Checks that a takeover of the shared store is possible, without changing anything.
@@ -239,14 +245,6 @@ fn write_refusal(refusal: AgeWriteRefusal) -> SecretsError {
         AgeWriteRefusal::IsolatedSelectionRequired => SecretsErrorCode::AgeSelectionInvalid,
     }
     .into()
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Store {
-    Shared,
-    Legacy,
-    Catalog,
-    Module,
 }
 
 #[cfg_attr(

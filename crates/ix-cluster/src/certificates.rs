@@ -13,7 +13,7 @@ use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
 use crate::cluster::{PROVIDER_LIMIT, argv, dns_label, malformed, nap, time_left};
-use crate::{Cluster, Context, Error, ErrorCode, Executor};
+use crate::{Cluster, Context, DeploymentGuard, Error, ErrorCode, Executor};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Leaf {
@@ -69,8 +69,49 @@ impl<E: Executor> Cluster<'_, E> {
         let _lease = self.lease()?;
         self.existing()?;
         let context = self.context()?;
-        let wildcard = self.observe_leaf(&context, WILDCARD, &sans, PROVIDER_LIMIT)?;
-        let ingress = self.observe_leaf(&context, INGRESS, &sans, PROVIDER_LIMIT)?;
+        self.refresh_context(&context, &sans, timeout, mode)
+    }
+
+    /// Conditionally refresh certificates through the exact deployment guard and context.
+    ///
+    /// # Errors
+    /// Returns a typed target, provider, malformed certificate or deadline failure.
+    #[implements("FR-120-AC-3")]
+    pub fn refresh_for_deployment_under_guard(
+        &self,
+        guard: &DeploymentGuard<'_>,
+        hosts: &[String],
+        timeout: Duration,
+    ) -> Result<Option<Error>, Error> {
+        let result = self.refresh_under_guard(guard, hosts, timeout);
+        match result {
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == ErrorCode::Interrupted => Err(error),
+            Err(error) => Ok(Some(error)),
+        }
+    }
+
+    fn refresh_under_guard(
+        &self,
+        guard: &DeploymentGuard<'_>,
+        hosts: &[String],
+        timeout: Duration,
+    ) -> Result<CertificateReport, Error> {
+        let sans = desired_sans(hosts)?;
+        certificate_deadline(self.executor, timeout)?;
+        self.reverify(guard.deployment())?;
+        self.refresh_context(guard.context(), &sans, timeout, RefreshMode::IfNeeded)
+    }
+
+    fn refresh_context(
+        &self,
+        context: &Context,
+        sans: &BTreeSet<String>,
+        timeout: Duration,
+        mode: RefreshMode,
+    ) -> Result<CertificateReport, Error> {
+        let wildcard = self.observe_leaf(context, WILDCARD, sans, PROVIDER_LIMIT)?;
+        let ingress = self.observe_leaf(context, INGRESS, sans, PROVIDER_LIMIT)?;
         if mode == RefreshMode::IfNeeded
             && wildcard.is_some()
             && let Some(ingress_sans) = ingress
@@ -81,9 +122,9 @@ impl<E: Executor> Cluster<'_, E> {
             });
         }
         for leaf in LEAVES {
-            self.apply_leaf(&context, leaf, &sans)?;
+            self.apply_leaf(context, leaf, sans)?;
         }
-        let ingress_sans = self.wait_leaves(&context, &sans, timeout)?;
+        let ingress_sans = self.wait_leaves(context, sans, timeout)?;
         Ok(CertificateReport {
             applied: true,
             ingress_sans,

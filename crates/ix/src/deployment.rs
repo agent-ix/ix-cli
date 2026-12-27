@@ -26,15 +26,16 @@ use clap::ArgMatches;
 use ix_cluster::{Cluster, Context, Executor, KubernetesApi, SystemExecutor, Target};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
-    Change, DeployError, DeployErrorCode, Helm, ImageOptions, ImagePackage, ModuleServers, Plan,
-    Preview, PreviewMode, ReleaseName, SourceOptions, SourceRequest, Values, plan_image,
-    plan_source, read_values,
+    Change, DeployError, DeployErrorCode, DeployEvent, Helm, ImageOptions, ImagePackage,
+    ModuleServers, Plan, Preview, PreviewMode, ReleaseName, SourceOptions, SourceRequest, Values,
+    plan_image, plan_source, read_values,
 };
 use ix_discovery::{
     AuthorizedCharts, Chart, ChartRepository, ChartSource, ChartTag, DeployableRole,
     DiscoveryErrorCode, DiscoveryMode, Ghcr, GhcrOrganization, Namespace, PublicChartSource,
     RegistryCredentialLookup, StoredChart,
 };
+use ix_lifecycle::EventSink;
 use ix_marketplace::lifecycle::{
     ArtifactLimits, AuthorityStore, CanonicalAdmission, Installer, LocalArtifacts,
 };
@@ -42,8 +43,8 @@ use ix_marketplace::{ContributionKey, ContributionKind, ModuleId};
 use ix_trace_rs::implements;
 
 pub(crate) use catalog::{chart_packages, list, refresh};
-pub(crate) use halt::{remove, run as halt};
-pub(crate) use init::run as init;
+pub(crate) use halt::{remove_observed, run_observed as halt_observed};
+pub(crate) use init::run_observed as init_observed;
 pub(crate) use operations::{LocalOperation, local_operations};
 
 use crate::cluster::Ambient;
@@ -197,6 +198,15 @@ pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
+    run_observed(systems, args, output, &mut |_| {})
+}
+
+pub(crate) fn run_observed(
+    systems: &impl Systems,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
+) -> Result<ExitCode, HostError> {
     let selected = Selected::deployment(args)?;
     if selected.is_complete()? {
         return Err(if selected.from_source {
@@ -220,7 +230,7 @@ pub(crate) fn run(
     } else if args.get_flag("dry-run") {
         PreviewMode::DryRun
     } else {
-        return live::run(systems, &inputs, &selected, args, output).map(|(exit, _)| exit);
+        return live::run(systems, &inputs, &selected, args, output, events).map(|(exit, _)| exit);
     };
     systems.on_cluster(|executor, cluster| {
         let bound = cluster.deployment_context()?;
@@ -479,7 +489,7 @@ impl Inputs {
     }
 
     /// Read the operator values of every selected chart, then its verified package.
-    #[implements("FR-107-AC-2", "FR-108-AC-2", "FR-114-AC-1")]
+    #[implements("FR-107-AC-2", "FR-108-AC-2", "FR-113-AC-1", "FR-114-AC-1")]
     fn acquire(
         &self,
         catalog: &Catalog,
@@ -504,6 +514,7 @@ impl Inputs {
         }
         let mut packages = Vec::new();
         for (selection, site) in selections {
+            let anonymous_public = matches!(&selection, Selection::Public(_, _));
             let package: StoredChart = match selection {
                 Selection::Public(organization, repository) => {
                     catalog
@@ -521,7 +532,7 @@ impl Inputs {
                 )
                 .into());
             }
-            packages.push((package, site));
+            packages.push((package, site, anonymous_public));
         }
         let (excluded_children, advertised_versions) =
             child_reporting(charts, tags, selected.latest);
@@ -533,7 +544,7 @@ impl Inputs {
     }
 
     /// Compile acquired charts into a plan for one cluster.
-    #[implements("FR-107-AC-3", "FR-108-AC-2")]
+    #[implements("FR-107-AC-3", "FR-108-AC-2", "FR-113-AC-1")]
     fn compile(
         &self,
         acquired: &Acquired,
@@ -543,11 +554,12 @@ impl Inputs {
         let packages = acquired
             .packages
             .iter()
-            .map(|(package, site)| ImagePackage {
+            .map(|(package, site, anonymous_public)| ImagePackage {
                 chart: &package.chart,
                 manifest: &package.manifest,
                 archive: &package.package,
                 site: site.clone(),
+                anonymous_public: *anonymous_public,
             })
             .collect();
         Ok(plan_image(
@@ -567,7 +579,7 @@ impl Inputs {
 
 /// Verified charts with the operator's values, independent of a cluster.
 struct Acquired {
-    packages: Vec<(StoredChart, Option<(PathBuf, Values)>)>,
+    packages: Vec<(StoredChart, Option<(PathBuf, Values)>, bool)>,
     excluded_children: BTreeSet<ReleaseName>,
     advertised_versions: BTreeMap<ReleaseName, ChartTag>,
 }

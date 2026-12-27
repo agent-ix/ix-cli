@@ -11,6 +11,7 @@ mod bootstrap_admission;
 mod bootstrap_images;
 mod certificates;
 mod cluster;
+mod events;
 mod inventory;
 mod ports;
 mod process;
@@ -30,6 +31,7 @@ pub use cluster::{
     DownReport, Environment, MemberOutcome, MemberReport, Power, PowerFailure, PowerReport,
     PromptReply, Question, Target, TunnelHook,
 };
+pub use events::{ClusterCompletion, ClusterEvent, PowerCompletion, PowerState};
 pub use inventory::{Address, App, Image, LocalReport, REPORT_SCHEMA_VERSION, Volume};
 pub use ports::HostPorts;
 pub use process::{

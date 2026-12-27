@@ -10,7 +10,8 @@ use serde::Deserialize as _;
 use super::approval::answer;
 use super::package::{publish_files, source};
 use super::stack::{
-    API_DEFAULTS, SERVICES, STACK, definition, manifest, publish_services, publish_stack,
+    API_DEFAULTS, SERVICES, STACK, definition, linked_stack, manifest, publish_services,
+    publish_stack,
 };
 use super::*;
 
@@ -50,6 +51,32 @@ impl Site {
         let catalog = self.0.path("catalog");
         publish_services(&catalog, version)?;
         publish_stack(&catalog, version, api_defaults)?;
+        Ok(())
+    }
+
+    fn stack_source(
+        &self,
+        version: &str,
+        api_defaults: &str,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let directory = self.0.path(&format!("stack-{version}"));
+        linked_stack(&directory, version, api_defaults)?;
+        Ok(directory)
+    }
+
+    fn link(&self, source: &std::path::Path, flags: &[&str]) -> Test {
+        let source = source.to_str().ok_or("expected a UTF-8 source path")?;
+        self.approve(&[&["link", source][..], flags].concat());
+        Ok(())
+    }
+
+    fn install_stack(&self, version: &str, api_defaults: &str, catalog: bool) -> Test {
+        if catalog {
+            self.publish(version, api_defaults)?;
+            self.approve(&["install", STACK]);
+        } else {
+            self.link(&self.stack_source(version, api_defaults)?, &[])?;
+        }
         Ok(())
     }
 
@@ -126,8 +153,19 @@ fn names(rows: &[Value]) -> Vec<&str> {
 }
 
 #[test]
-#[trace("FR-181-AC-1", "FR-056-AC-2", "FR-052-AC-5")]
+#[trace("FR-181-AC-1", "FR-056-AC-2")]
 fn installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
+    install_and_list(false)
+}
+
+#[test]
+#[ignore = "needs an approved catalog writer for the external stack and services closure after the pinned rust-v0.1.0 reader window"]
+#[trace("FR-181-AC-1", "FR-056-AC-2", "FR-052-AC-5")]
+fn catalog_installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
+    install_and_list(true)
+}
+
+fn install_and_list(catalog: bool) -> Test {
     let site = Site::new()?;
     let operator = [
         ("config/values.d/api.yaml", "layer: site # kept\n"),
@@ -144,14 +182,13 @@ fn installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
         assert_eq!(site.0.calls()?, "");
         Ok(())
     };
-    site.publish("1.0.0", API_DEFAULTS)?;
-    site.approve(&["install", STACK]);
-    assert_eq!(site.receipts()?.len(), 2);
+    let receipts_per_version = if catalog { 2 } else { 1 };
+    site.install_stack("1.0.0", API_DEFAULTS, catalog)?;
+    assert_eq!(site.receipts()?.len(), receipts_per_version);
     check()?;
-    site.publish("1.1.0", "layer: upgraded\n")?;
-    site.approve(&["install", STACK]);
+    site.install_stack("1.1.0", "layer: upgraded\n", catalog)?;
     let installed = site.receipts()?;
-    assert_eq!(installed.len(), 4);
+    assert_eq!(installed.len(), 2 * receipts_per_version);
     check()?;
     let removal: Vec<_> = ["uninstall"]
         .into_iter()
@@ -190,9 +227,19 @@ fn assert_only_reads(calls: &str) {
     "FR-054-AC-2"
 )]
 fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
+    check_profile_preview(false)
+}
+
+#[test]
+#[ignore = "needs an approved catalog writer for pinned cross-module profile receipts after the rust-v0.1.0 reader window"]
+#[trace("FR-180-AC-1", "FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
+fn a_catalog_profile_preview_layers_defaults_for_other_modules() -> Test {
+    check_profile_preview(true)
+}
+
+fn check_profile_preview(catalog: bool) -> Test {
     let site = Site::new()?;
-    site.publish("1.0.0", API_DEFAULTS)?;
-    site.approve(&["install", STACK]);
+    site.install_stack("1.0.0", API_DEFAULTS, catalog)?;
     site.0.write(
         "config/values.d/api.yaml",
         format!("layer: site\nsite: {SITE_SENTINEL}\n"),
@@ -253,15 +300,15 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
 #[trace("FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4", "FR-054-AC-2")]
 fn an_unusable_selection_is_refused_before_helm() -> Test {
     let site = Site::new()?;
-    site.publish("1.0.0", API_DEFAULTS)?;
+    let source = site.stack_source("1.0.0", API_DEFAULTS)?;
     let profile = format!("{STACK}:development");
     let missing = || site.refused(&["--profile", &profile, "--plan"]);
     assert_eq!(missing()?.0, "receipt_missing");
-    site.approve(&["install", STACK, "--project"]);
+    site.link(&source, &["--project"])?;
     assert_eq!(missing()?.0, "receipt_missing");
     let rows = site.preview(&["--profile", &profile, "--project", "--plan"])?;
     assert_eq!(names(&rows), ["api", "store"]);
-    site.approve(&["install", STACK, "--inactive"]);
+    site.link(&source, &["--inactive"])?;
     assert_eq!(missing()?.0, "module_inactive");
 
     // The first member has no chart. The malformed values of the last member are reported
@@ -294,20 +341,20 @@ fn an_unusable_selection_is_refused_before_helm() -> Test {
 #[trace("FR-181-AC-10", "FR-054-AC-5")]
 fn one_server_is_planned_alone_and_an_unusable_one_makes_no_helm_call() -> Test {
     let site = Site::new()?;
-    site.publish("1.0.0", API_DEFAULTS)?;
-    let server = format!("{SERVICES}:api");
+    let source = site.stack_source("1.0.0", API_DEFAULTS)?;
+    let server = format!("{STACK}:api");
     let refused = |name: &str| site.refused(&["--server", name, "--plan"]);
     assert_eq!(refused(&server)?.0, "receipt_missing");
-    site.approve(&["install", STACK, "--inactive"]);
+    site.link(&source, &["--inactive"])?;
     assert_eq!(refused(&server)?.0, "module_inactive");
-    site.approve(&["install", STACK]);
+    site.link(&source, &[])?;
     let rows = site.preview(&["--server", &server, "--diff"])?;
     assert_eq!(names(&rows), ["api"]);
     assert_only_reads(&site.0.calls()?);
     // The profile that also names the server adds no defaults.
     assert!(!site.0.path("values").exists());
 
-    let (code, message) = refused(&format!("{SERVICES}:absent"))?;
+    let (code, message) = refused(&format!("{STACK}:absent"))?;
     assert!(
         !code.is_empty() && code != "invalid_invocation",
         "{message}"
@@ -325,7 +372,7 @@ fn one_server_is_planned_alone_and_an_unusable_one_makes_no_helm_call() -> Test 
         &["--server", &server, "--from-source"],
         &["--server", &server, "--src"],
         &["--server", &server, "--latest"],
-        &["--server", SERVICES],
+        &["--server", STACK],
     ] {
         let (code, _) = site.refused(&[args, &["--plan"]].concat())?;
         assert_eq!(code, "invalid_invocation", "{args:?}");
@@ -334,20 +381,53 @@ fn one_server_is_planned_alone_and_an_unusable_one_makes_no_helm_call() -> Test 
 }
 
 #[test]
-#[trace("FR-180-AC-4")]
+#[trace("FR-180-AC-4", "FR-060-AC-7")]
 fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
+    reject_invalid_definition(false)
+}
+
+#[test]
+#[ignore = "needs an approved catalog writer so ix install can reach invalid deployment definition admission"]
+#[trace("FR-180-AC-4")]
+fn catalog_install_reaches_invalid_deployment_definition_admission() -> Test {
+    reject_invalid_definition(true)
+}
+
+fn reject_invalid_definition(catalog: bool) -> Test {
     let site = Site::new()?;
     let definition = definition(&["api"]);
+    let manifest = manifest(SERVICES, "1.0.0", &["api"]);
     let published = publish_files(
         &site.0.path("catalog"),
-        &manifest(SERVICES, "1.0.0", &["api"]),
+        &manifest,
         &[
             ("bin/demo", b"#!/bin/sh\n", 0o500),
             ("ix-deploy.toml", definition.as_bytes(), 0o400),
         ],
         &[],
     )?;
-    let install = answer(site.command(&["install", SERVICES]), "y");
+    let install = if catalog {
+        answer(site.command(&["install", SERVICES]), "y")
+    } else {
+        #[cfg(not(feature = "catalog-writer"))]
+        {
+            let guarded = site.run(&["install", SERVICES])?;
+            assert!(!guarded.status.success() && guarded.stdout.is_empty());
+            let record: Value = serde_json::from_slice(&guarded.stderr)?;
+            assert_eq!(record.get("kind"), Some(&json!("rollback_incompatible")));
+            assert_eq!(site.receipts()?, Vec::<String>::new());
+            assert_eq!(site.0.calls()?, "");
+        }
+
+        site.0.write("invalid/ix-module.toml", &manifest)?;
+        site.0.write("invalid/ix-deploy.toml", &definition)?;
+        site.0.write("invalid/bin/demo", "#!/bin/sh\n")?;
+        fs::set_permissions(
+            site.0.path("invalid/bin/demo"),
+            fs::Permissions::from_mode(0o500),
+        )?;
+        answer(site.command(&["link", "invalid"]), "y")
+    };
     assert!(!install.status.success());
     let screen = String::from_utf8(install.stderr)?;
     assert!(
@@ -403,21 +483,14 @@ fn a_module_with_a_valid_definition_validates_and_packages() -> Test {
 #[trace("FR-181-AC-7", "FR-181-AC-2")]
 fn a_module_chart_gets_no_deployment_credential() -> Test {
     let site = Site::new()?;
-    site.publish("1.0.0", API_DEFAULTS)?;
-    site.approve(&["install", STACK]);
-    for (name, expected, word) in [
-        ("guarded", "deploy_unavailable", "vault"),
-        ("twins", "deploy_conflict", "one name"),
-    ] {
-        let bundle = format!("{STACK}:{name}");
-        for mode in ["--plan", "--diff"] {
-            let (code, message) = site.refused(&["--bundle", &bundle, mode])?;
-            assert_eq!(code, expected);
-            assert!(message.contains(word), "{message}");
-            assert!(!message.contains(CREDENTIAL_SENTINEL));
-        }
-    }
+    site.install_stack("1.0.0", API_DEFAULTS, false)?;
     let guarded = format!("{STACK}:guarded");
+    for mode in ["--plan", "--diff"] {
+        let (code, message) = site.refused(&["--bundle", &guarded, mode])?;
+        assert_eq!(code, "deploy_unavailable");
+        assert!(message.contains("vault"), "{message}");
+        assert!(!message.contains(CREDENTIAL_SENTINEL));
+    }
     let others = ["--bundle", &guarded, "--plan", "--exclude-tag", "guarded"];
     assert_eq!(names(&site.preview(&others)?), ["api", "store"]);
 
@@ -433,5 +506,21 @@ fn a_module_chart_gets_no_deployment_credential() -> Test {
     let record: Value = serde_json::from_slice(&output.stderr)?;
     assert_eq!(record.get("kind"), Some(&json!("deploy_unavailable")));
     assert_only_reads(&site.0.calls()?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs an approved catalog writer to install distinct modules with one server name under a pinned external closure"]
+#[trace("FR-181-AC-2")]
+fn two_catalog_servers_with_one_name_are_refused_before_helm() -> Test {
+    let site = Site::new()?;
+    site.install_stack("1.0.0", API_DEFAULTS, true)?;
+    let twins = format!("{STACK}:twins");
+    for mode in ["--plan", "--diff"] {
+        let (code, message) = site.refused(&["--bundle", &twins, mode])?;
+        assert_eq!(code, "deploy_conflict");
+        assert!(message.contains("one name"), "{message}");
+        assert!(!message.contains(CREDENTIAL_SENTINEL));
+    }
     Ok(())
 }

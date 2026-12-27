@@ -16,7 +16,10 @@ use base64::engine::general_purpose::STANDARD;
 use ix_cluster::Program;
 use ix_secrets::SecretValue;
 use ix_trace_rs::trace;
-use ix_tunnel::{ChartOrigin, ConnectorOutcome, Credentials, DeferredCleanup, ErrorCode, Workload};
+use ix_tunnel::{
+    ChartOrigin, ConnectorOutcome, Credentials, DeferredCleanup, ErrorCode, ExposureState,
+    ExposureUnknownReason, StatusSummary, Workload,
+};
 use serde_json::{Value, json};
 use support::{
     APP_SENTINEL, ChartRender, Fence, HelmFault, REGISTRY_SENTINEL, ReadFault, Release,
@@ -414,6 +417,77 @@ fn down_removes_only_the_connector_and_its_credential() -> TestResult {
 }
 
 #[test]
+#[trace("FR-160-AC-4")]
+fn guarded_down_holds_cleanup_until_the_typed_release_remover_returns() -> TestResult {
+    let world = World::new()?;
+    world.up()??;
+    let mut observed = None;
+    let result = world.run(|tunnel, _| {
+        tunnel.down_with(
+            |release| {
+                let cleanup_written = world
+                    .state()
+                    .ok()
+                    .and_then(|state| state.get("cleanups").and_then(Value::as_array).cloned())
+                    .is_some_and(|cleanups| !cleanups.is_empty());
+                if cleanup_written {
+                    return Err(ix_tunnel::Error::new(
+                        ErrorCode::State,
+                        "synthetic cleanup marker preceded guarded observation",
+                    ));
+                }
+                observed = Some((
+                    release.name.as_str().to_owned(),
+                    release.namespace.as_str().to_owned(),
+                    release.revision,
+                    release.chart.clone(),
+                ));
+                Ok(release.revision)
+            },
+            |release, revision| {
+                let cleanup_written = world
+                    .state()
+                    .ok()
+                    .and_then(|state| state.get("cleanups").and_then(Value::as_array).cloned())
+                    .is_some_and(|cleanups| !cleanups.is_empty());
+                assert!(
+                    cleanup_written,
+                    "the cleanup marker must follow observation"
+                );
+                assert_eq!(
+                    revision, release.revision,
+                    "the observed revision must be reused"
+                );
+                Err(ix_tunnel::Error::new(
+                    ErrorCode::Provider,
+                    "synthetic guarded refusal",
+                ))
+            },
+        )
+    })?;
+    assert_eq!(code(&result), Some(ErrorCode::Provider));
+    assert_eq!(
+        observed,
+        Some((
+            "cloudflared".to_owned(),
+            "platform".to_owned(),
+            1,
+            "cloudflared-0.12.0".to_owned(),
+        ))
+    );
+    assert!(world.cluster.release("platform", "cloudflared").is_some());
+    assert!(world.cluster.secrets.borrow().contains_key(SECRET));
+    assert!(
+        world
+            .state()?
+            .get("cleanups")
+            .and_then(Value::as_array)
+            .is_some_and(|cleanups| !cleanups.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
 #[trace("FR-124-AC-3")]
 fn a_fresh_down_resumes_after_an_interrupted_uninstall() -> TestResult {
     let world = World::new()?;
@@ -547,6 +621,8 @@ fn status_lists_only_hosts_with_a_known_origin() -> TestResult {
 fn failed_observations_are_not_absence() -> TestResult {
     let world = World::new()?;
     world.up()??;
+    world.cluster.install("apps", "docs", Release::service());
+    world.expose(&selector("docs"), None)??;
     world.cluster.reset_calls();
     world.status()??;
     let asked = world
@@ -563,11 +639,25 @@ fn failed_observations_are_not_absence() -> TestResult {
                 ReadFault::Denied => ErrorCode::Provider,
                 ReadFault::Malformed => ErrorCode::Protocol,
             };
-            assert_eq!(
-                code(&world.status()?),
-                Some(expected),
-                "{resource} {fault:?}"
-            );
+            let status = world.status()?;
+            if resource == "ingresses" {
+                let status = status?;
+                assert_eq!(
+                    status.summary,
+                    StatusSummary::Error {
+                        code: "tunnel_exposure_unknown".to_owned(),
+                    },
+                    "{resource} {fault:?}"
+                );
+                assert!(status.exposures.iter().any(|exposure| matches!(
+                    &exposure.exposure,
+                    ExposureState::Unknown {
+                        reason: ExposureUnknownReason::Ingress
+                    }
+                )));
+            } else {
+                assert_eq!(code(&status), Some(expected), "{resource} {fault:?}");
+            }
             world.cluster.clear_faults();
         }
     }

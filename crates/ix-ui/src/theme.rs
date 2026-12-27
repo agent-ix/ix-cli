@@ -145,6 +145,13 @@ pub(crate) enum Style {
 }
 
 impl Renderer {
+    /// Apply the resolved theme without changing the stream's capabilities.
+    #[must_use]
+    #[implements("FR-048-AC-2")]
+    pub const fn with_theme(self, theme: Theme, background: Option<Background>) -> Self {
+        Self::new(self.capabilities, theme, background)
+    }
+
     /// Resolve this process's theme and terminal settings for stdout.
     #[must_use]
     #[implements("FR-048-AC-12", "FR-051-AC-4")]

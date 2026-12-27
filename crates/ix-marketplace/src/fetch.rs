@@ -333,14 +333,13 @@ mod tests {
     #[cfg(unix)]
     use {
         crate::lifecycle::{
-            ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
-            Installer, LifecycleCode, Uninterrupted,
+            ArtifactAccess, ArtifactLimits, ArtifactOrigin, ArtifactProvider, ArtifactRequest,
+            CatalogArtifacts, LifecycleCode, verify_package_for_test,
         },
         crate::storage::Snapshot,
-        crate::{CatalogCache, InstallScope, ResolutionLock, TargetPlatform},
+        crate::{CatalogCache, InstallScope, ResolutionLock},
         serde_json::json,
         sha2::{Digest, Sha256},
-        std::collections::BTreeSet,
     };
 
     const INDEX: &[u8] = include_bytes!("../tests/fixtures/alpha.json");
@@ -587,9 +586,9 @@ routes = [
     }
 
     #[cfg(unix)]
-    #[trace("FR-116-AC-3", "FR-061-AC-2", "FR-061-AC-3")]
+    #[trace("FR-116-AC-3")]
     #[test]
-    fn a_remote_install_accepts_only_the_locked_bytes_from_the_registered_origin() {
+    fn remote_package_verification_accepts_only_locked_bytes_from_the_registered_origin() {
         let listener = loopback();
         let sources = [source(&listener, "/catalog/ix-index.json")];
         let package = package();
@@ -598,46 +597,33 @@ routes = [
         let (index, lock) = metadata(&package, &scope);
         let cache = CatalogCache::new(temporary.path().join("cache"));
         let fetcher = native();
-        let authority = AuthorityStore::new(&scope);
-        let admission = CanonicalAdmission::new(
-            semver::Version::new(1, 0, 0),
-            TargetPlatform::try_new("linux/x86_64").unwrap(),
-            BTreeSet::new(),
-        );
-        let reserved = BTreeSet::new();
-        let install = |access| {
-            let artifacts = CatalogArtifacts::new(
-                &sources,
-                &cache,
-                &fetcher,
-                ArtifactLimits::default(),
-                access,
-            );
-            let installer = Installer::new(
-                scope.clone(),
-                &artifacts,
-                &authority,
-                Some(&admission),
-                &reserved,
-                ArtifactLimits::default(),
-            )
-            .unwrap();
-            let lock = ResolutionLock::decode(lock.as_bytes(), &scope).unwrap();
-            let plan = installer.plan(lock, true, None).unwrap();
-            authority
-                .trust(&plan.requests().collect::<Vec<_>>())
-                .unwrap();
-            let approval = plan.authorize(|_| true).unwrap();
-            let result = installer.install(&plan, &approval, None, access, &Uninterrupted);
-            (
-                result.map(|_| ()).map_err(|error| error.code()),
-                installer.list().unwrap().len(),
-            )
+        let staging = tempfile::tempdir_in(temporary.path()).unwrap();
+        let lock = ResolutionLock::decode(lock.as_bytes(), &scope).unwrap();
+        let request = ArtifactRequest {
+            scope: &scope,
+            identity: lock.artifacts().first().unwrap().identity(),
+            origin: &ArtifactOrigin::Catalog,
+        };
+        let limits = ArtifactLimits::default();
+        let verify = |access| {
+            let artifacts = CatalogArtifacts::new(&sources, &cache, &fetcher, limits, access);
+            artifacts
+                .release(request, access)
+                .and_then(|_| artifacts.open(request, access))
+                .and_then(|reader| {
+                    verify_package_for_test(
+                        staging.path(),
+                        reader,
+                        &request.identity.digest,
+                        limits,
+                    )
+                })
+                .map_err(|error| error.code())
         };
 
         assert_eq!(
-            install(ArtifactAccess::Offline),
-            (Err(LifecycleCode::ReleaseMetadataUnavailable), 0)
+            verify(ArtifactAccess::Offline),
+            Err(LifecycleCode::ReleaseMetadataUnavailable)
         );
         cache
             .publish(&mut Snapshot::new(
@@ -647,8 +633,8 @@ routes = [
             ))
             .unwrap();
         assert_eq!(
-            install(ArtifactAccess::Offline),
-            (Err(LifecycleCode::OfflineArtifactMissing), 0)
+            verify(ArtifactAccess::Offline),
+            Err(LifecycleCode::OfflineArtifactMissing)
         );
         assert_no_request(&listener);
 
@@ -659,28 +645,26 @@ routes = [
         let mut altered = package.clone();
         *altered.get_mut(600).unwrap() ^= 1;
         let served = ("200 OK", "", index.as_bytes());
-        for (response, expected, installed) in [
+        for (response, expected) in [
             (
                 ("302 Found", redirect.as_str(), &b""[..]),
                 Err(LifecycleCode::ArtifactUnavailable),
-                0,
             ),
             (
                 ("404 Not Found", "", b"absent"),
                 Err(LifecycleCode::ArtifactUnavailable),
-                0,
             ),
             (
                 ("200 OK", "", altered.as_slice()),
                 Err(LifecycleCode::ArtifactMismatch),
-                0,
             ),
-            (("200 OK", "", package.as_slice()), Ok(()), 1),
+            (("200 OK", "", package.as_slice()), Ok(())),
         ] {
             let (result, requests) = exchanges(&listener, &[served, response], || {
-                install(ArtifactAccess::Online)
+                verify(ArtifactAccess::Online)
             });
-            assert_eq!(result, (expected, installed));
+            assert_eq!(result, expected);
+            assert!(std::fs::read_dir(staging.path()).unwrap().next().is_none());
             assert!(
                 requests
                     .first()
@@ -695,7 +679,10 @@ routes = [
             );
             assert_no_request(&listener);
         }
-        assert_eq!(install(ArtifactAccess::Offline), (Ok(()), 1));
+        assert_eq!(
+            verify(ArtifactAccess::Offline),
+            Err(LifecycleCode::OfflineArtifactMissing)
+        );
         assert_no_request(&listener);
     }
 

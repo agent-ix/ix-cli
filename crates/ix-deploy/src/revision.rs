@@ -97,6 +97,10 @@ impl Record {
         self.0.get("chart")?.pointer("/metadata/name")?.as_str()
     }
 
+    pub(crate) fn chart_version(&self) -> Option<&str> {
+        self.0.get("chart")?.pointer("/metadata/version")?.as_str()
+    }
+
     /// Recorded objects and hooks in the document form of `helm template`.
     pub(crate) fn documents(&self) -> String {
         let mut text = self.text("manifest").to_owned();

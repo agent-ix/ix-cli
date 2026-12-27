@@ -200,7 +200,7 @@ fn doctor(
     let mut failures = 0;
     for schema in store.namespaces() {
         let name = schema.id().as_str();
-        let snapshot = store.snapshot(name, &process_env, &[])?;
+        let snapshot = store.diagnostic_snapshot(name, &process_env, &[])?;
         let mut file_has_issue = false;
         for layer in snapshot.files() {
             let label = format!("{name} ({})", layer.origin.label());

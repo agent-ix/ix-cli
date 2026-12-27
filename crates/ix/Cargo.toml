@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = []
+catalog-writer = ["ix-marketplace/catalog-writer-draft"]
+
 [dependencies]
 base64 = "0.22.1"
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "string"] }
@@ -22,6 +26,7 @@ ix-deploy = { path = "../ix-deploy" }
 ix-discovery = { path = "../ix-discovery" }
 ix-cluster = { path = "../ix-cluster" }
 ix-elements = { path = "../ix-elements" }
+ix-lifecycle = { path = "../ix-lifecycle" }
 ix-marketplace = { path = "../ix-marketplace" }
 ix-programs = { path = "../ix-programs" }
 ix-module.workspace = true
@@ -51,6 +56,7 @@ ix-cli-kit.workspace = true
 [dev-dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["derive"] }
 ix-deploy = { path = "../ix-deploy", features = ["synthetic"] }
+ix-dist = { path = "../ix-dist" }
 ix-auth = { path = "../ix-auth" }
 aws-lc-rs = { version = "1.20.0", default-features = false }
 flate2 = "1.1.11"

@@ -184,6 +184,11 @@ impl HostError {
     }
 
     /// Whether the operator or the host stopped the operation.
+    /// The diagnostic identifier, without message text or contextual fields.
+    pub(crate) fn stable_code(&self) -> &'static str {
+        self.code().as_str()
+    }
+
     pub(crate) fn is_interrupted(&self) -> bool {
         matches!(
             self.code(),
@@ -408,7 +413,11 @@ pub(crate) fn configuration_record<'a>(
         ConfigErrorCode::InvalidField | ConfigErrorCode::InvalidYaml => {
             Some("Run `ix config edit [plugin]` to repair a configuration file.")
         }
-        ConfigErrorCode::UnsafePermissions => Some("Restrict file access to the owner."),
+        ConfigErrorCode::UnsafePermissions
+            if matches!(error, ConfigError::UnsafePermissions(_)) =>
+        {
+            Some("Restrict file access to the owner.")
+        }
         _ => None,
     };
     Record::error(reason.diagnostic_kind(), message).with_fields(DiagnosticFields {

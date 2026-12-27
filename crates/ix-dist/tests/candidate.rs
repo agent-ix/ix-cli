@@ -134,7 +134,7 @@ esac
     }
 }
 
-const FORMATS: &str = r#","state_formats":{"modules":1}"#;
+const FORMATS: &str = r#","state_formats":{"module-generations":1}"#;
 
 fn sha256(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(Sha256::digest(fs::read(path)?)))
@@ -174,7 +174,7 @@ fn a_clean_binary_is_archived_with_its_source_and_others_are_refused() -> TestRe
     );
     let glibc = cfg!(target_os = "linux").then_some("2.17");
     assert_eq!(record.glibc.as_deref(), glibc);
-    assert_eq!(record.state_formats.get("modules"), Some(&1));
+    assert_eq!(record.state_formats.get("module-generations"), Some(&1));
     assert_eq!(record.inventory.standard, ["config get", "up"]);
     let [flow] = record.inventory.optional.as_slice() else {
         return Err("one optional module".into());

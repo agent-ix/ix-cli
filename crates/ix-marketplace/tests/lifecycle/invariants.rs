@@ -5,20 +5,31 @@
 
 #![allow(clippy::indexing_slicing)]
 
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(feature = "catalog-writer-draft")]
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
+use ix_marketplace::lifecycle::{CommitPhase, LifecycleCode, ReceiptAction, Uninterrupted};
+#[cfg(feature = "catalog-writer-draft")]
 use ix_marketplace::lifecycle::{
-    CommitPhase, ContributionBinding, LifecycleCode, LifecycleError, Publication, ReceiptAction,
-    ReceiptId, TrustId, Uninterrupted,
+    ContributionBinding, LifecycleError, Publication, ReceiptId, TrustId,
 };
 use ix_trace_rs::trace;
+#[cfg(feature = "catalog-writer-draft")]
 use proptest::prelude::*;
+#[cfg(feature = "catalog-writer-draft")]
 use proptest::test_runner::{RngSeed, TestCaseError, TestRunner};
-use serde_json::{Value, json};
+#[cfg(feature = "catalog-writer-draft")]
+use serde_json::Value;
+use serde_json::json;
 
-use super::fixture::{Fixture, Manifest, Package, add, receipt_action};
+use super::fixture::{Fixture, Manifest, receipt_action};
+#[cfg(feature = "catalog-writer-draft")]
+use super::fixture::{Package, add};
+use super::recovery_link::LinkRelease;
 
 #[test]
 #[trace("FR-062-AC-5")]
@@ -38,8 +49,10 @@ fn the_first_of_every_combination_of_refusals_decides_a_rollback() {
         };
         let fixture = Fixture::new();
         let installer = fixture.installer();
-        let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-        let retained = add(&installer, fixture.lock(&[&tool]), false, &Uninterrupted).unwrap();
+        let tool = LinkRelease::publish(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+        let retained = tool
+            .install(&installer, &fixture.catalog, false, &Uninterrupted)
+            .unwrap();
         let mut selected = retained.receipts;
         if holds(LifecycleCode::ArtifactMismatch) {
             fs::remove_file(fixture.installed_manifest()).unwrap();
@@ -50,17 +63,27 @@ fn the_first_of_every_combination_of_refusals_decides_a_rollback() {
                 {"key":{"kind":"command","name":"rival"},"members":[]},
                 {"key":{"kind":"command","name":"tool"},"members":[]},
             ]);
-            let rival = fixture.publish("rival", "1.0.0", Manifest::declaring(contributions));
-            add(&installer, fixture.lock(&[&rival]), true, &Uninterrupted).unwrap();
+            let rival = LinkRelease::publish(
+                &fixture,
+                "rival",
+                "1.0.0",
+                Manifest::declaring(contributions),
+            );
+            rival
+                .install(&installer, &fixture.catalog, true, &Uninterrupted)
+                .unwrap();
         }
         if holds(LifecycleCode::ReceiptMissing) {
-            let absent = fixture.publish("absent", "1.0.0", Manifest::command("absent"));
-            let removed = add(&installer, fixture.lock(&[&absent]), false, &Uninterrupted).unwrap();
+            let absent =
+                LinkRelease::publish(&fixture, "absent", "1.0.0", Manifest::command("absent"));
+            let removed = absent
+                .install(&installer, &fixture.catalog, false, &Uninterrupted)
+                .unwrap();
             receipt_action(&installer, ReceiptAction::Uninstall, &removed.receipts).unwrap();
             selected.extend(removed.receipts);
         }
         if holds(LifecycleCode::TrustDenied) {
-            fixture.trust.authorize_module("tool", None);
+            fixture.trust.revoke(&tool.directory);
         }
         if holds(LifecycleCode::IncompatibleCandidate) {
             fixture.admission.incompatible();
@@ -79,6 +102,7 @@ fn the_first_of_every_combination_of_refusals_decides_a_rollback() {
     }
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[derive(Clone, Debug)]
 enum Change {
     /// Installs one version of the tool and its dependency.
@@ -104,9 +128,12 @@ enum Change {
     },
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 const TRUSTED: [&str; 2] = ["tool", "child"];
+#[cfg(feature = "catalog-writer-draft")]
 const VERSIONS: [&str; 2] = ["1.0.0", "2.0.0"];
 
+#[cfg(feature = "catalog-writer-draft")]
 fn change() -> impl Strategy<Value = Change> {
     let selection = (0..6_usize, prop::bool::weighted(0.7));
     prop_oneof![
@@ -121,9 +148,11 @@ fn change() -> impl Strategy<Value = Change> {
 }
 
 /// The committed generation, read without the code under test.
+#[cfg(feature = "catalog-writer-draft")]
 #[derive(Clone, Debug, PartialEq)]
 struct Committed(Value);
 
+#[cfg(feature = "catalog-writer-draft")]
 impl Committed {
     fn read(fixture: &Fixture) -> Self {
         let scope = fixture.scope_directory();
@@ -159,6 +188,7 @@ impl Committed {
     }
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 struct Sequence {
     fixture: Fixture,
     tools: [[Package; 2]; 2],
@@ -177,6 +207,7 @@ struct Sequence {
     refused: BTreeSet<&'static str>,
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 impl Sequence {
     fn new() -> Self {
         let fixture = Fixture::new();
@@ -352,6 +383,7 @@ impl Sequence {
     }
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace(
     "FR-060-AC-1",

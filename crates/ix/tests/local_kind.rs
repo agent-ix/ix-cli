@@ -16,6 +16,8 @@ mod package;
 #[path = "support/stack.rs"]
 #[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
 mod stack;
+#[path = "local_kind/shorthand.rs"]
+mod shorthand;
 
 use std::error::Error;
 use std::fs::{self, File};

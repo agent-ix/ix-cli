@@ -13,6 +13,7 @@ use ix_deploy::{
     CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployPhase, DeployProgress,
     ObjectKey, Outcome, Plan, ReleaseKey, ReleaseName, RenderScope, Rollout, RolloutDetail,
 };
+use ix_lifecycle::EventSink;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use ix_ui::{
@@ -146,6 +147,17 @@ impl<'t, W: Write> Console<'t, W> {
         console
     }
 
+    /// Write a certificate warning without ending the deployment progress view.
+    pub(super) fn certificate_warning(&mut self, message: &str) -> io::Result<()> {
+        self.session
+            .diagnostic(ix_cli_kit::streams::Record::warning(
+                "cluster_certificates",
+                &format!("The cluster certificates are not verified: {message}"),
+            ))?;
+        self.draw();
+        Ok(())
+    }
+
     /// Queue every release of a prepared plan, or its selected children.
     #[implements("FR-162-AC-1")]
     pub(super) fn deployment(
@@ -239,7 +251,7 @@ impl<'t, W: Write> Console<'t, W> {
                     row.settle(state);
                 }
             }
-            DeployEvent::Finished(release, outcome) => {
+            DeployEvent::ReleaseFinished(release, outcome) => {
                 for row in self.of(&release) {
                     match outcome {
                         Outcome::Blocked | Outcome::Unstarted => row.end(PhaseState::Cancelled),
@@ -259,6 +271,7 @@ impl<'t, W: Write> Console<'t, W> {
                     row.enter("uninstall");
                 }
             }
+            DeployEvent::State(_) | DeployEvent::Finished(_) => {}
         }
     }
 
@@ -341,17 +354,32 @@ fn snapshot_rows<'r>(rows: &'r [Row], details: &'r [Option<String>]) -> Vec<Phas
 }
 
 /// Event receiver of a console that also serves credential questions.
-pub(super) struct Events<'c, 't, W: Write>(pub(super) &'c RefCell<Console<'t, W>>);
+pub(super) struct Events<'c, 't, 's, W: Write> {
+    console: &'c RefCell<Console<'t, W>>,
+    sink: Option<&'s mut dyn EventSink<DeployEvent>>,
+}
 
-impl<W: Write> DeployProgress for Events<'_, '_, W> {
+impl<'c, 't, 's, W: Write> Events<'c, 't, 's, W> {
+    pub(super) fn new(
+        console: &'c RefCell<Console<'t, W>>,
+        sink: Option<&'s mut dyn EventSink<DeployEvent>>,
+    ) -> Self {
+        Self { console, sink }
+    }
+}
+
+impl<W: Write> DeployProgress for Events<'_, '_, '_, W> {
     fn event(&mut self, event: DeployEvent) {
-        let mut console = self.0.borrow_mut();
+        if let Some(sink) = &mut self.sink {
+            sink.emit(event.clone());
+        }
+        let mut console = self.console.borrow_mut();
         console.apply(event);
         console.draw();
     }
 
     fn tick(&mut self) {
-        self.0.borrow_mut().draw();
+        self.console.borrow_mut().draw();
     }
 }
 

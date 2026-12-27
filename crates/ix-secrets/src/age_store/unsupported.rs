@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+use crate::events::Observation;
+
 use super::{
     DeleteStatus, Presence, SecretFile, SecretValue, SecretsError, SecretsErrorCode, Store,
 };
@@ -29,6 +31,7 @@ pub(super) fn set(
     _file: &SecretFile<'_>,
     _value: &SecretValue,
     _cancelled: &dyn Fn() -> bool,
+    _observation: &mut Observation<'_>,
 ) -> Result<(), SecretsError> {
     Err(SecretsErrorCode::AgeUnavailable.into())
 }
@@ -37,11 +40,16 @@ pub(super) fn delete(
     _root: &Path,
     _file: &SecretFile<'_>,
     _cancelled: &dyn Fn() -> bool,
+    _observation: &mut Observation<'_>,
 ) -> Result<DeleteStatus, SecretsError> {
     Err(SecretsErrorCode::AgeUnavailable.into())
 }
 
-pub(super) fn import(_root: &Path, _cancelled: &dyn Fn() -> bool) -> Result<(), SecretsError> {
+pub(super) fn import(
+    _root: &Path,
+    _cancelled: &dyn Fn() -> bool,
+    _observation: &mut Observation<'_>,
+) -> Result<(), SecretsError> {
     Err(SecretsErrorCode::AgeUnavailable.into())
 }
 
@@ -51,6 +59,7 @@ pub(super) mod shared {
     use std::path::Path;
 
     use super::super::SecretFile;
+    use crate::events::Observation;
     use crate::policy::SharedWriter;
     use crate::{DeleteStatus, SecretValue, SecretsError, SecretsErrorCode};
 
@@ -98,6 +107,7 @@ pub(super) mod shared {
         _file: &SecretFile<'_>,
         _value: &SecretValue,
         _cancelled: &dyn Fn() -> bool,
+        _observation: &mut Observation<'_>,
     ) -> Result<(), SecretsError> {
         Err(SecretsErrorCode::AgeUnavailable.into())
     }
@@ -107,6 +117,7 @@ pub(super) mod shared {
         _programs: Option<&OsStr>,
         _file: &SecretFile<'_>,
         _cancelled: &dyn Fn() -> bool,
+        _observation: &mut Observation<'_>,
     ) -> Result<DeleteStatus, SecretsError> {
         Err(SecretsErrorCode::AgeUnavailable.into())
     }

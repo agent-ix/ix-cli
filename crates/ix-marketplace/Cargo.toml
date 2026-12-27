@@ -8,8 +8,12 @@ description = "Typed catalog discovery, search and index generation for IX"
 repository = "https://github.com/agent-ix/ix-cli"
 publish = false
 
+[features]
+catalog-writer-draft = []
+
 [dependencies]
 hex = "0.4.3"
+ix-lifecycle = { path = "../ix-lifecycle" }
 ix-module.workspace = true
 ix-trace-rs = { git = "https://github.com/agent-ix/ix-trace-rs", tag = "v0.1.2", version = "0.1.2" }
 jiff = { version = "0.2", default-features = false, features = ["serde", "std"] }

@@ -38,6 +38,8 @@ pub struct ImagePackage<'a> {
     pub archive: &'a Path,
     /// Operator-owned values captured before artifact access, when present.
     pub site: Option<(PathBuf, Values)>,
+    /// Whether the operator selected this OCI repository without a registry grant.
+    pub anonymous_public: bool,
 }
 
 /// A chart definition the module host admitted from one exact artifact.
@@ -119,6 +121,7 @@ pub(crate) struct PendingImage {
     /// Rendered child name, which is its alias when one is declared, to its chart name.
     dependencies: BTreeMap<ReleaseName, ReleaseName>,
     contracts: Vec<BundledContract>,
+    anonymous_public: bool,
 }
 
 impl PendingImage {
@@ -126,6 +129,7 @@ impl PendingImage {
     #[implements(
         "FR-107-AC-1",
         "FR-107-AC-3",
+        "FR-113-AC-1",
         "FR-113-AC-2",
         "FR-181-AC-7",
         "FR-181-AC-8"
@@ -135,6 +139,14 @@ impl PendingImage {
         release: &mut DesiredRelease,
         rendered: &RenderScope,
     ) -> Result<(), DeployError> {
+        if self.anonymous_public
+            && (rendered.registry_named()
+                || rendered.registry_pull()
+                || rendered.foreign_secret().is_some()
+                || rendered.foreign_account().is_some())
+        {
+            return Err(ungranted(&release.key));
+        }
         if release.authority.is_some() {
             if rendered.registry_named() {
                 return Err(ungranted(&release.key));
@@ -182,11 +194,15 @@ impl PendingImage {
                     continue;
                 }
             }
-            release.secrets.extend(crate::credentials::parse(
+            let contracts = crate::credentials::parse(
                 &contract.bytes,
                 &release.key,
                 &release.workload_namespace,
-            )?);
+            )?;
+            if self.anonymous_public && !contracts.is_empty() {
+                return Err(ungranted(&release.key));
+            }
+            release.secrets.extend(contracts);
         }
         Ok(())
     }
@@ -243,7 +259,7 @@ fn make_release(
         .map_err(|_| conflict("The local OCI chart bytes do not match the selected pin."))?;
     let mut identity = [0; 32];
     identity.copy_from_slice(digest(&SHA256, artifact.manifest()).as_ref());
-    release(
+    let mut release = release(
         Artifact {
             name: pin.repository.name(),
             metadata: &package.chart.metadata,
@@ -258,7 +274,11 @@ fn make_release(
         },
         package.site,
         options,
-    )
+    )?;
+    if let Some(pending) = &mut release.pending_image {
+        pending.anonymous_public = package.anonymous_public;
+    }
+    Ok(release)
 }
 
 /// Prepare one release from an active marketplace server and its admitted chart.
@@ -279,7 +299,7 @@ pub fn plan_server<L: 'static>(
 
 fn ungranted(release: &ReleaseKey) -> DeployError {
     unavailable(format!(
-        "The module chart of {} needs a deployment credential, and no operator grant covers it.",
+        "The selected chart of {} needs a deployment credential, and no operator grant covers it.",
         release.name().as_str()
     ))
 }
@@ -413,6 +433,7 @@ fn release(
         pending_image: Some(PendingImage {
             dependencies,
             contracts,
+            anonymous_public: false,
         }),
         scope: None,
         authority: None,
