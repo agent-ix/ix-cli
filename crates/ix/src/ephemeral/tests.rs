@@ -224,7 +224,7 @@ fn a_time_limit_and_an_interrupt_end_every_descendant() -> Test {
     Ok(())
 }
 
-#[trace("FR-185-AC-8")]
+#[trace("FR-185-AC-8", "FR-216-AC-6")]
 #[test]
 fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
     let root = tempfile::tempdir()?;
@@ -238,10 +238,15 @@ fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
         })
     };
     let ports = HostPorts::resolve(Some("8080"), Some("8443"))?;
-    let by_default = selection(&claim, &roots(None)?, ports);
+    let by_default = selection(&claim, &roots(None)?, ports, "/bin".into());
     assert!(by_default.iter().all(|(name, _)| *name != "IX_CONFIG_ROOT"));
     let system = System {
-        variables: selection(&claim, &roots(Some(selected.as_os_str()))?, ports),
+        variables: selection(
+            &claim,
+            &roots(Some(selected.as_os_str()))?,
+            ports,
+            "/bin:/tools/kind".into(),
+        ),
         claim,
         places: Places {
             locks: root.path(),
@@ -271,6 +276,7 @@ fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
         };
         for (name, expected) in [
             ("IX_CONFIG_ROOT", selected.as_os_str()),
+            ("PATH", OsStr::new("/bin:/tools/kind")),
             ("KUBECONFIG", &kubeconfig),
             ("DOCKER_HOST", OsStr::new("unix:///run/docker.sock")),
             ("IX_KIND_CLUSTER_NAME", OsStr::new("ix-e2e-child")),

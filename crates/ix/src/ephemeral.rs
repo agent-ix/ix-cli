@@ -54,11 +54,17 @@ fn unique_name() -> Result<String, Error> {
         .fold(PREFIX.to_owned(), |name, byte| format!("{name}{byte:02x}")))
 }
 
-/// Variables that select the recorded cluster and the configuration of the run.
-#[implements("FR-185-AC-8")]
-fn selection(claim: &Claim, roots: &ConfigRoots, ports: HostPorts) -> Variables {
+/// Variables that select the recorded cluster, its programs and the configuration of the run.
+#[implements("FR-185-AC-8", "FR-216-AC-6")]
+fn selection(
+    claim: &Claim,
+    roots: &ConfigRoots,
+    ports: HostPorts,
+    search_path: OsString,
+) -> Variables {
     let name = &claim.record.name;
     let mut variables: Variables = vec![
+        ("PATH", search_path),
         ("IX_KIND_CLUSTER_NAME", name.into()),
         ("KUBECONFIG", claim.kubeconfig().into_os_string()),
         ("DOCKER_HOST", (&claim.record.endpoint).into()),
@@ -128,6 +134,8 @@ pub(crate) fn run(
     let ix = env::current_exe().map_err(|_| failed("Could not locate ix."))?;
     // Interrupt handlers are in place before anything needs teardown.
     let interrupts = SystemExecutor::process()?;
+    // The programs are in place before anything is created.
+    let search_path = interrupts.search_path()?;
     let ambient = Ambient::capture()?;
     let target = Target::try_new(Some(OsStr::new(&name)))?;
     let record = {
@@ -146,7 +154,7 @@ pub(crate) fn run(
         .cloned()
         .unwrap_or_else(|| PathBuf::from(format!("{name}-logs")));
     let environment = System {
-        variables: selection(&claim, &roots, ports),
+        variables: selection(&claim, &roots, ports, search_path),
         claim,
         places: Places {
             locks: ambient.locks(),

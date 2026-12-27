@@ -20,6 +20,7 @@ mod redact;
 mod release;
 mod selector;
 mod status;
+mod tools;
 pub mod workload;
 
 pub use api::{ApiClient, ApiMethod, ApiReply, ApiRequest, KubernetesApi};
@@ -47,6 +48,7 @@ pub use status::{
     ClusterReason, ClusterState, ClusterStatus, Holder, NodeStatus, NotReadReason, NotStatedReason,
     Observed, PodPhase, PodReason, UnhealthyPod, UnreadableReason,
 };
+pub use tools::{SuppliedTool, supplied_tool};
 
 use serde::{Deserialize, Serialize};
 

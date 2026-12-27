@@ -35,7 +35,7 @@ pub enum Program {
 }
 
 impl Program {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Docker => "docker",
             Self::Kind => "kind",
@@ -166,7 +166,7 @@ impl Cancellation {
         self.0.store(true, Ordering::Relaxed);
     }
 
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         if self.0.load(Ordering::Relaxed) {
             Err(Error::interrupted())
         } else {
@@ -178,6 +178,7 @@ impl Cancellation {
 /// Native supervised process executor.
 pub struct SystemExecutor {
     cancelled: Cancellation,
+    offline: bool,
     #[cfg(unix)]
     signals: Vec<signal_hook::SigId>,
 }
@@ -188,6 +189,7 @@ impl SystemExecutor {
     pub const fn new(cancelled: Cancellation) -> Self {
         Self {
             cancelled,
+            offline: false,
             #[cfg(unix)]
             signals: Vec::new(),
         }
@@ -212,6 +214,26 @@ impl SystemExecutor {
         }
         Ok(executor)
     }
+
+    /// Whether to refuse the download of a cluster program that the machine lacks.
+    #[must_use]
+    pub const fn offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    #[cfg(unix)]
+    fn executable(&self, program: Program) -> Result<OsString, Error> {
+        crate::tools::executable(program, self.offline, &self.cancelled)
+    }
+
+    /// The search path of this process, extended so that it has every cluster program.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if a program is neither installed nor obtainable.
+    pub fn search_path(&self) -> Result<OsString, Error> {
+        crate::tools::search_path(self.offline, &self.cancelled)
+    }
 }
 
 #[cfg(unix)]
@@ -230,7 +252,8 @@ impl Executor for SystemExecutor {
         #[cfg(unix)]
         {
             let capture_errors = request.program == Program::Kubectl;
-            let mut capture = unix::execute(&self.cancelled, request, capture_errors)?;
+            let program = self.executable(request.program)?;
+            let mut capture = unix::execute(&self.cancelled, &program, request, capture_errors)?;
             Ok(CommandResult {
                 code: capture.code,
                 stdout: std::mem::take(&mut *capture.stdout),
@@ -254,7 +277,8 @@ impl Executor for SystemExecutor {
         self.check_cancelled()?;
         #[cfg(unix)]
         {
-            unix::execute(&self.cancelled, request, true)
+            let program = self.executable(request.program)?;
+            unix::execute(&self.cancelled, &program, request, true)
         }
         #[cfg(not(unix))]
         {
@@ -297,6 +321,7 @@ impl Executor for SystemExecutor {
 
 #[cfg(unix)]
 mod unix {
+    use std::ffi::OsStr;
     use std::io::{self, Read, Write};
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, Command, Stdio};
@@ -315,22 +340,25 @@ mod unix {
 
     pub(super) fn execute(
         cancelled: &Cancellation,
+        program: &OsStr,
         request: CommandRequest<'_>,
         capture_errors: bool,
     ) -> Result<ProtectedCommandResult, Error> {
-        let mut child = command(&request, capture_errors).spawn().map_err(|_| {
-            Error::new(
-                ErrorCode::Provider,
-                format!("Could not start {}.", request.program.name()),
-            )
-        })?;
+        let mut child = command(program, &request, capture_errors)
+            .spawn()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Provider,
+                    format!("Could not start {}.", request.program.name()),
+                )
+            })?;
         supervise_and_reap(cancelled, &mut child, &request)
     }
 
     /// Program, arguments and environment of one request.
     #[implements("FR-106-AC-3")]
-    fn command(request: &CommandRequest<'_>, capture_errors: bool) -> Command {
-        let mut command = Command::new(request.program.name());
+    fn command(program: &OsStr, request: &CommandRequest<'_>, capture_errors: bool) -> Command {
+        let mut command = Command::new(program);
         command
             .args(request.args)
             .process_group(0)
