@@ -62,10 +62,23 @@ impl Values {
         Ok((!layer.is_empty()).then_some(Self(layer)))
     }
 
+    /// Text at a path of mapping keys.
+    pub(crate) fn text(&self, path: &[&str]) -> Option<&str> {
+        let key = |name: &str| Value::String(name.to_owned());
+        let (last, parents) = path.split_last()?;
+        let mut mapping = &self.0;
+        for parent in parents {
+            mapping = mapping.get(key(parent))?.as_mapping()?;
+        }
+        mapping.get(key(last))?.as_str()
+    }
+
     pub(crate) fn yaml(&self) -> Result<Vec<u8>, DeployError> {
         yaml_serde::to_string(&self.0)
-            .map(|text| for_helm(&text).into_bytes())
-            .map_err(|_| invalid("Helm values cannot be encoded."))
+            .ok()
+            .and_then(|text| for_helm(&text))
+            .map(String::into_bytes)
+            .ok_or_else(|| invalid("Helm values cannot be encoded."))
     }
 }
 
@@ -165,7 +178,7 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 /// Decode one document of a chart or a values file with the scalar rules of Helm.
 #[implements("FR-108-AC-4", "FR-160-AC-11")]
 pub(crate) fn decode_for_helm(bytes: &[u8]) -> Option<Value> {
-    decode(from_helm(std::str::from_utf8(bytes).ok()?).as_bytes())
+    decode(from_helm(std::str::from_utf8(bytes).ok()?)?.as_bytes())
 }
 
 /// What an expanded document may still hold. Visiting it builds nothing.

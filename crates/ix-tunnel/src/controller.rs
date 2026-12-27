@@ -448,6 +448,33 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     /// does not start Helm.
     #[implements("FR-129-AC-3", "FR-129-AC-4")]
     pub fn prepare_deployment(&self, key: &ReleaseKey) -> Result<Option<Value>, Error> {
+        let Some(proposal) = self.propose(key, |record| self.store.put(record))? else {
+            return Ok(None);
+        };
+        self.store.put(proposal.record)?;
+        Ok(Some(proposal.overlay))
+    }
+
+    /// Exposure values that a deployment of the release would add now.
+    ///
+    /// The tunnel state stays as it is, so a preview shows what the deployment would send.
+    ///
+    /// # Errors
+    /// Refuses what [`Tunnel::prepare_deployment`] refuses.
+    #[implements("FR-129-AC-5")]
+    pub fn preview_deployment(&self, key: &ReleaseKey) -> Result<Option<Value>, Error> {
+        let proposal = self.propose(key, |_| Ok(()))?;
+        Ok(proposal.map(|proposal| proposal.overlay))
+    }
+
+    /// Plan the exposure of the next deployment.
+    ///
+    /// `settled` receives the record of a pending application that the cluster now confirms.
+    fn propose(
+        &self,
+        key: &ReleaseKey,
+        settled: impl FnOnce(Record) -> Result<(), Error>,
+    ) -> Result<Option<Proposal>, Error> {
         self.require_target(key)?;
         let state = self.store.load()?;
         let Some(mut record) = state.record(key).cloned() else {
@@ -466,7 +493,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 return Err(pending(key));
             };
             record.exposure = Exposure::Active(intent.clone());
-            self.store.put(record.clone())?;
+            settled(record.clone())?;
         }
         let intent = match &record.exposure {
             Exposure::Removing { .. } => return Ok(None),
@@ -497,7 +524,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             &view.withdrawn(Some(recorded), Some(&proposed)),
             &proposed.parts,
         );
-        self.store.put(Record {
+        let record = Record {
             exposure: Exposure::Applying {
                 prior: Some(intent.clone()),
                 proposed: Intent {
@@ -506,8 +533,8 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
                 },
             },
             ..record.clone()
-        })?;
-        Ok(Some(overlay))
+        };
+        Ok(Some(Proposal { record, overlay }))
     }
 
     /// Confirm the observed exposure after a Helm deployment of the release.
@@ -1044,6 +1071,13 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Exposure of the next deployment, before anything is recorded.
+struct Proposal {
+    /// Pending record that must be durable before Helm starts.
+    record: Record,
+    overlay: Value,
 }
 
 /// The recorded intent that a pending release conclusively shows.

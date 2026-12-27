@@ -186,6 +186,16 @@ impl DesiredRelease {
         self.refresh_dependencies
     }
 
+    /// Text that the last values layer with this path gives, unless it is empty.
+    #[must_use]
+    pub fn value_text(&self, path: &[&str]) -> Option<&str> {
+        self.layers
+            .iter()
+            .rev()
+            .find_map(|layer| layer.text(path))
+            .filter(|text| !text.is_empty())
+    }
+
     /// Credential declarations scoped to the selected workload namespace.
     #[must_use]
     pub fn secret_contracts(&self) -> &[SecretContract] {
@@ -391,6 +401,8 @@ pub struct Preview {
     pub children: Vec<ChildPreview>,
     /// Capabilities requiring work or evidence before apply.
     pub prerequisites: Vec<&'static str>,
+    /// Whether the recorded tunnel exposure adds values to this release.
+    pub tunnel_values: bool,
 }
 
 /// An exact cluster selection and dependency-ordered invocation.
@@ -577,6 +589,7 @@ impl Plan {
                         Vec::new()
                     },
                     prerequisites,
+                    tunnel_values: false,
                 })
             })
             .collect()

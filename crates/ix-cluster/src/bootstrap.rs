@@ -311,6 +311,8 @@ fn version_source(base: &str, version: &str, suffix: &str) -> Result<ManifestSou
 
 /// Pre-resolved kind infrastructure settings.
 pub struct BootstrapConfig {
+    /// Directory that marks a new cluster as the owner of its host data and site values.
+    pub data_root: Option<PathBuf>,
     /// Admitted host path bindings.
     pub mounts: Vec<Mount>,
     /// Validated LAN suffixes.
@@ -486,9 +488,8 @@ impl<E: Executor> Cluster<'_, E> {
             let plan = services.preflight(&self.target, request, credential)?;
             Ok((manager, ingress, offline_evidence, plan))
         })?;
-        let (context, created) = progress.run(Phase::Kind, || {
-            self.init_kind(&config.mounts, config.ports, offline_evidence)
-        })?;
+        let (context, created) =
+            progress.run(Phase::Kind, || self.init_kind(config, offline_evidence))?;
         progress.run(Phase::CertManager, || {
             self.install_manager(&context, manager, config.cert_manager_timeout)
         })?;
@@ -574,15 +575,7 @@ impl<E: Executor> Cluster<'_, E> {
         else {
             return Err(unavailable_manifest());
         };
-        let instance = self
-            .observe()?
-            .filter(|instance| instance.members().all(|node| node.running))
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::Unavailable,
-                    "Offline init needs running kind nodes to verify their image caches.",
-                )
-            })?;
+        let instance = self.running_instance()?;
         let context = self.context()?;
         crate::readiness::verify_auth(&context.user)?;
         let namespace = context.namespace.as_deref().unwrap_or("default");
@@ -591,8 +584,38 @@ impl<E: Executor> Cluster<'_, E> {
         self.check_offline_admission(&context)?;
         let mut images = self.effective_offline_images(&context, manager, &manager_workloads)?;
         images.extend(self.effective_offline_images(&context, ingress, &ingress_workloads)?);
+        self.verify_cached_images(&instance, &images)?;
+        Ok(OfflineEvidence { instance, context })
+    }
+
+    /// Require every image in the runtime cache of every running node.
+    ///
+    /// # Errors
+    /// Refuses an absent or stopped cluster, an image that a node does not hold and a name that
+    /// is no image reference.
+    #[implements("FR-066-AC-8")]
+    pub fn require_cached_images(&self, images: &BTreeSet<String>) -> Result<(), Error> {
+        self.verify_cached_images(&self.running_instance()?, images)
+    }
+
+    fn running_instance(&self) -> Result<Instance, Error> {
+        self.observe()?
+            .filter(|instance| instance.members().all(|node| node.running))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "Offline init needs running kind nodes to verify their image caches.",
+                )
+            })
+    }
+
+    fn verify_cached_images(
+        &self,
+        instance: &Instance,
+        images: &BTreeSet<String>,
+    ) -> Result<(), Error> {
         for member in instance.members() {
-            for image in &images {
+            for image in images {
                 let result = self.provider(
                     Program::Docker,
                     &argv([
@@ -615,23 +638,21 @@ impl<E: Executor> Cluster<'_, E> {
                     _ => {
                         return Err(Error::new(
                             ErrorCode::Unavailable,
-                            format!(
-                                "Could not verify cached infrastructure image {image} on every kind node."
-                            ),
+                            format!("Could not verify cached image {image} on every kind node."),
                         ));
                     }
                 }
             }
         }
-        Ok(OfflineEvidence { instance, context })
+        Ok(())
     }
 
     fn init_kind(
         &self,
-        mounts: &[Mount],
-        ports: HostPorts,
+        config: &BootstrapConfig,
         offline: Option<OfflineEvidence>,
     ) -> Result<(Context, bool), Error> {
+        let mounts = &config.mounts;
         let observed = self.observe()?;
         let created = observed.is_none();
         if offline.as_ref().is_some_and(|before| {
@@ -673,18 +694,21 @@ impl<E: Executor> Cluster<'_, E> {
                 ));
             }
         } else {
-            for mount in mounts {
+            let created = mounts.iter().filter(|mount| mount.create);
+            for path in config
+                .data_root
+                .iter()
+                .chain(created.map(|mount| &mount.path))
+            {
                 self.executor.check_cancelled()?;
-                if mount.create {
-                    fs::create_dir_all(&mount.path).map_err(|_| {
-                        Error::new(
-                            ErrorCode::Failed,
-                            "Could not prepare a configured host bind directory.",
-                        )
-                    })?;
-                }
+                fs::create_dir_all(path).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Failed,
+                        "Could not prepare a configured host bind directory.",
+                    )
+                })?;
             }
-            let config = kind_config(self.target.name(), ports, mounts)?;
+            let config = kind_config(self.target.name(), config.ports, mounts)?;
             self.create_kind(&config)?;
         }
         self.provider(
@@ -721,7 +745,13 @@ impl<E: Executor> Cluster<'_, E> {
         ] {
             self.rollout(context, deployment, "cert-manager", timeout)?;
         }
-        Ok(())
+        // A ready pod can still be unreachable through its Service.
+        self.wait_webhook(
+            context,
+            CA,
+            timeout,
+            "The cert-manager webhook did not become ready.",
+        )
     }
 
     fn install_issuers(&self, context: &Context) -> Result<(), Error> {
@@ -896,12 +926,29 @@ impl<E: Executor> Cluster<'_, E> {
             "ingress-nginx",
             timeout,
         )?;
+        self.wait_webhook(
+            context,
+            WEBHOOK_PROBE,
+            timeout,
+            "The ingress admission webhook did not become ready.",
+        )
+    }
+
+    /// Wait until the API server can admit `probe` through the webhooks that receive it.
+    #[implements("FR-066-AC-4")]
+    fn wait_webhook(
+        &self,
+        context: &Context,
+        probe: &[u8],
+        timeout: Duration,
+        unready: &'static str,
+    ) -> Result<(), Error> {
         let deadline = self.executor.now() + timeout;
         while let Some(remaining) = time_left(self.executor, deadline) {
             match self.kube(
                 context,
                 &argv(["apply", "--dry-run=server", "-f", "-"]),
-                WEBHOOK_PROBE,
+                probe,
                 remaining.min(PROVIDER_LIMIT),
             ) {
                 Ok(_) => return Ok(()),
@@ -912,10 +959,7 @@ impl<E: Executor> Cluster<'_, E> {
                 )?,
             }
         }
-        Err(Error::new(
-            ErrorCode::Timeout,
-            "The ingress admission webhook did not become ready.",
-        ))
+        Err(Error::new(ErrorCode::Timeout, unready))
     }
 
     fn resource(

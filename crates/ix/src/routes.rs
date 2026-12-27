@@ -357,6 +357,17 @@ fn local() -> Command {
             flag("skip-auth"),
             option("http-port").help("Host port of HTTP on a new cluster, or auto"),
             option("https-port").help("Host port of HTTPS on a new cluster, or auto"),
+            flag("offline")
+                .help("Repair a running cluster from local charts, images and manifests only")
+                .requires_all(["cert-manager-manifest", "ingress-manifest"]),
+            option("cert-manager-manifest")
+                .help("Local cert-manager manifest for --offline")
+                .value_parser(clap::value_parser!(PathBuf))
+                .requires("offline"),
+            option("ingress-manifest")
+                .help("Local ingress-nginx manifest for --offline")
+                .value_parser(clap::value_parser!(PathBuf))
+                .requires("offline"),
         ]),
         leaf("list", "List deployable services")
             .args(catalog_options())

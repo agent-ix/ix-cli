@@ -513,7 +513,7 @@ fn touched(queue: &OwnedFd) -> io::Result<BTreeSet<String>> {
 }
 
 #[test]
-#[trace("FR-095-AC-4")]
+#[trace("FR-095-AC-4", "FR-075-AC-8")]
 fn scoped_and_recovery_routes_never_touch_a_login_session() -> Test {
     let site = Site::new()?;
     site.run_both()?;

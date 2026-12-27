@@ -35,6 +35,12 @@ npm install -g @agent-ix/ix@0.10.3
 ## After the switch
 
 - Settings, keyring entries and clusters stay in place.
+- A new cluster other than `platform` has its own host data and site values, also on ports
+  80 and 443. If such a cluster already has its own data in `~/.ix/clusters/<name>`, move the
+  site values that it needs to `clusters/<name>/values.d` in the `ix` config directory.
+  Before, it read the shared `values.d`.
+- `ix` still ignores a settings file that other users can read, but now names it. Run
+  `chmod 600` on that file.
 - `ix config takeover` lets the new version change an existing age store. Without it,
   the store is only read. On XFS, OverlayFS and network filesystems the store is not
   available, so enter those credentials again with `ix secrets set`.
