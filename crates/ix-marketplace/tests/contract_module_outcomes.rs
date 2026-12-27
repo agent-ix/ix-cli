@@ -154,6 +154,7 @@ fn a_closed_consumer_cannot_change_requests_or_disclose_a_provider_refusal() {
             let phase = match report {
                 ModuleReport::Published(value) => Ok(value.phase),
                 ModuleReport::Failed { code, .. } => Err(*code),
+                ModuleReport::Installed(_) => panic!("link returned a catalog install report"),
                 ModuleReport::Listed(_) => panic!("install returned a listing"),
             };
             runs.push((requests, phase, events.len()));
