@@ -10,7 +10,8 @@ use std::path::Path;
 use ix_marketplace::execution::{ModuleRegistry, child_environment};
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, InstalledModules,
-    Installer, LifecycleCause, LifecycleCode, ModuleHost, NoModuleSecrets, Uninterrupted,
+    Installer, LifecycleCause, LifecycleCode, LifecycleError, LinkCandidate, ModuleHost,
+    NoModuleSecrets, Publication, Uninterrupted,
 };
 use ix_marketplace::{ResolutionLock, TargetPlatform};
 use ix_module::manifest::ManifestErrorCode;
@@ -306,6 +307,45 @@ fn assert_inert(root: &Path) {
     }
 }
 
+/// Reuses the valid link's declarations while pinning the exact malformed candidate bytes.
+fn locked_link(
+    site: &Fixture,
+    adapter: &CanonicalAdmission,
+    installer: &Installer<'_, CanonicalAdmission>,
+    file: &str,
+    manifest: &str,
+) -> (ResolutionLock, LinkCandidate) {
+    let baseline = site.link_dir("baseline");
+    fs::write(baseline.join(MANIFEST), TOOL).unwrap();
+    let valid = installer.capture_link(&baseline, &Uninterrupted).unwrap();
+    let scope = &site.catalog.scope;
+    let template = adapter.link_lock(scope, &valid, None).unwrap();
+
+    let input = site.link_dir("selected");
+    fs::write(input.join(file), manifest).unwrap();
+    let candidate = installer.capture_link(&input, &Uninterrupted).unwrap();
+    let mut document = serde_json::to_value(template).unwrap();
+    document["artifacts"][0]["artifact"]["digest"] = serde_json::json!(candidate.digest());
+    let lock = ResolutionLock::decode(&serde_json::to_vec(&document).unwrap(), scope).unwrap();
+    (lock, candidate)
+}
+
+fn install_link(
+    installer: &Installer<'_, CanonicalAdmission>,
+    lock: ResolutionLock,
+    candidate: LinkCandidate,
+) -> Result<Publication, LifecycleError> {
+    let plan = installer.plan(lock, true, Some(&candidate))?;
+    let approval = plan.authorize(|_| true)?;
+    installer.install(
+        &plan,
+        &approval,
+        Some(candidate),
+        ArtifactAccess::Offline,
+        &Uninterrupted,
+    )
+}
+
 #[test]
 #[trace("FR-061-AC-5", "FR-117-AC-1")]
 fn every_contract_violation_refuses_the_install_without_running_the_module() {
@@ -368,10 +408,10 @@ fn every_contract_violation_refuses_the_install_without_running_the_module() {
     ] {
         let mut fixture = Fixture::new();
         fixture.reservations.insert("modules".to_owned());
-        let package = publish(&fixture, MANIFEST, &manifest);
         let admission = admission(&[]);
         let installer = installer(&fixture, &admission);
-        let error = add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap_err();
+        let (lock, link) = locked_link(&fixture, &admission, &installer, MANIFEST, &manifest);
+        let error = install_link(&installer, lock, link).unwrap_err();
         assert_eq!(
             error.code(),
             LifecycleCode::AdmissionRejected,
@@ -395,10 +435,10 @@ fn an_absent_manifest_and_a_reserved_namespace_are_refused() {
         ),
     ] {
         let fixture = Fixture::new();
-        let package = publish(&fixture, file, TOOL);
         let admission = admission(reserved);
         let installer = installer(&fixture, &admission);
-        let error = add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap_err();
+        let (lock, link) = locked_link(&fixture, &admission, &installer, file, TOOL);
+        let error = install_link(&installer, lock, link).unwrap_err();
         assert_eq!(error.code(), LifecycleCode::AdmissionRejected);
         assert_eq!(error.cause(), Some(LifecycleCause::Manifest(expected)));
         assert_inert(&fixture.root);
@@ -409,10 +449,10 @@ fn an_absent_manifest_and_a_reserved_namespace_are_refused() {
 #[trace("FR-061-AC-5", "FR-117-AC-1")]
 fn an_admitted_module_keeps_its_typed_manifest_and_does_not_run() {
     let fixture = Fixture::new();
-    let package = publish(&fixture, MANIFEST, TOOL);
     let admission = admission(&[]);
     let installer = installer(&fixture, &admission);
-    let published = add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap();
+    let (lock, link) = locked_link(&fixture, &admission, &installer, MANIFEST, TOOL);
+    let published = install_link(&installer, lock, link).unwrap();
     let manifest = installer
         .manifest(*published.receipts.first().unwrap())
         .unwrap();
@@ -445,7 +485,7 @@ fn a_community_source_cannot_claim_a_reserved_route_even_with_the_assigned_ident
 }
 
 #[test]
-#[trace("FR-118-AC-3")]
+#[trace("FR-118-AC-3", "FR-060-AC-7")]
 fn a_link_takes_external_members_only_from_the_supplied_lock() {
     let fixture = Fixture::new();
     let tool = publish(&fixture, MANIFEST, TOOL);
@@ -485,18 +525,12 @@ members = [
         selected,
         ["fixture/linked", "fixture/tool"].map(str::to_owned).into()
     );
-    let plan = installer.plan(lock, true, Some(&link)).unwrap();
-    let approval = plan.authorize(|_| true).unwrap();
-    installer
-        .install(
-            &plan,
-            &approval,
-            Some(link),
-            ArtifactAccess::Offline,
-            &Uninterrupted,
-        )
-        .unwrap();
-    assert_eq!(installer.list().unwrap().len(), 2);
+    assert_eq!(
+        install_link(&installer, lock, link).unwrap_err().code(),
+        LifecycleCode::RollbackIncompatible
+    );
+    assert!(installer.list().unwrap().is_empty());
+    assert_inert(&fixture.root);
     assert!(!directory.join(ENTRYPOINT).with_file_name(STARTED).exists());
 }
 
@@ -504,7 +538,9 @@ members = [
 #[trace("FR-117-AC-3")]
 fn a_valid_module_is_not_published_without_an_admission_adapter() {
     let fixture = Fixture::new();
-    let package = publish(&fixture, MANIFEST, TOOL);
+    let adapter = admission(&[]);
+    let writer = installer(&fixture, &adapter);
+    let (lock, link) = locked_link(&fixture, &adapter, &writer, MANIFEST, TOOL);
     let installer = Installer::<CanonicalAdmission>::new(
         fixture.catalog.scope.clone(),
         &fixture.catalog,
@@ -515,9 +551,7 @@ fn a_valid_module_is_not_published_without_an_admission_adapter() {
     )
     .unwrap();
     assert_eq!(
-        add(&installer, fixture.lock(&[&package]), true, &Uninterrupted)
-            .unwrap_err()
-            .code(),
+        install_link(&installer, lock, link).unwrap_err().code(),
         LifecycleCode::AdmissionUnavailable
     );
     assert!(installer.list().unwrap().is_empty());

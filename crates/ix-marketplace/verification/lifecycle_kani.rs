@@ -35,6 +35,37 @@ fn admitted_paths_stay_relative() {
     assert!(valid_member(b"a/.x-1"));
 }
 
+// FR-061-AC-4. Insert either traversal component at any boundary in an
+// otherwise admitted three-segment path, including both ends.
+#[kani::proof]
+#[kani::unwind(11)]
+fn a_traversal_component_never_enters_a_staged_path() {
+    let insertion: usize = kani::any();
+    kani::assume(insertion <= 3);
+    let parent: bool = kani::any();
+    let traversal: &[u8] = if parent { b".." } else { b"." };
+    let mut path = [0; 9];
+    let mut len = 0;
+    for segment in 0..4 {
+        if segment != 0 {
+            path[len] = b'/';
+            len += 1;
+        }
+        if segment == insertion {
+            for &byte in traversal {
+                path[len] = byte;
+                len += 1;
+            }
+        } else {
+            let letter: u8 = kani::any();
+            kani::assume(letter.is_ascii_alphanumeric());
+            path[len] = letter;
+            len += 1;
+        }
+    }
+    assert!(!valid_member(&path[..len]));
+}
+
 // FR-061-AC-4. An independent wider sum defines the acceptance rule for every u64 input.
 #[kani::proof]
 fn expanded_size_never_wraps_or_bypasses_either_ceiling() {
