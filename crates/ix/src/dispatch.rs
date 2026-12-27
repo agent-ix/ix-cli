@@ -160,7 +160,10 @@ impl Providers for BaseDistribution<'_> {
             ["doctor"] => crate::doctor::run(args, output),
             ["local", "ephemeral", "run"] => crate::ephemeral::run(args, output),
             ["local", "ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
-            ["local", "init"] => crate::deployment::init(&Process, args, output),
+            ["local", "init"] => {
+                let mut events = crate::events::AppEvents::default();
+                crate::deployment::init_observed(&Process, args, output, &mut events)
+            }
             ["local", "up"] => {
                 let mut events = crate::events::AppEvents::default();
                 let result = crate::deployment::run_observed(&Process, args, output, &mut events);

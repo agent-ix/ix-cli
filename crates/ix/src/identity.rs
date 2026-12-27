@@ -13,7 +13,7 @@ mod principal;
 mod settings;
 
 pub(crate) use admin::BootstrapReport;
-pub(crate) use admin::{admit_render, seed_admin};
+pub(crate) use admin::{admit_render, seed_admin_observed};
 pub(crate) use events::{IdentityCompletion, IdentityEvent};
 pub(crate) use principal::OpenApi;
 
