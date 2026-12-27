@@ -176,6 +176,18 @@ impl Lab {
     fn create() -> Test<Self> {
         let lab = Self::without_target()?;
         lab.cluster(&lab.target, &[])?;
+        Ok(lab)
+    }
+
+    /// Create only the sentinel, for a test that creates its own target.
+    fn without_target() -> Test<Self> {
+        let id = std::process::id();
+        let lab = Self {
+            root: TempDir::new()?,
+            target: format!("ix-it-{id}-target"),
+            sentinel: format!("ix-it-{id}-sentinel"),
+        };
+        lab.cluster(&lab.sentinel, &[])?;
         lab.chart("store", "data", STORE)?;
         lab.chart("api", "apps", API)?;
         fs::write(lab.path("dev/store/ix-local.secrets.yaml"), CONTRACT)?;
