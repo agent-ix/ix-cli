@@ -35,13 +35,14 @@ Resolve global settings, select the route, validate the invocation and resolve t
 
 ### Update ownership
 
-The existing npm entrypoint retains the legacy registry lookup and global package update. The Rust `ix update` parses `--check` and `--registry <url>` for compatibility. The registry flag applies to an npm-owned Rust distribution only. The first Rust release ships no such distribution, so either Rust mode rejects an explicit `--registry` with `Outcome::Invalid` before doing I/O.
+The existing npm entrypoint retains the legacy registry lookup and global package update. The Rust `ix update` parses `--check` and `--registry <url>` for compatibility. An npm installation of the Rust host updates from npmjs only, and Cargo has no npm registry, so either Rust mode rejects an explicit `--registry` with `Outcome::Invalid` before doing I/O.
 
 | Running Rust binary owner | `update --check` | `update` |
 |---|---|---|
 | Confirmed Cargo install of the official Rust package, with matching package receipt and effective install root | Report Cargo branch tracking through kit self-update. | Delegate to the kit for the same package and root and surface a typed manager error if it fails. |
 | Confirmed Cargo install whose receipt records a `rev`, `tag` or `branch` | Return a successful report that names the pin. | Return a successful report with the command that replaces the pin. The kit tracks the default branch, so the host does not dispatch it. |
-| Standalone artifact, unknown ownership, another package manager, or an npm-shaped path without a registered Rust npm package | Return a successful report with manual check instructions for the Rust distribution. | Return a successful report with manual update instructions for the Rust distribution. |
+| Confirmed global npm install of `@agent-ix/ix` whose packages carry the version of the binary | Report the installed version and the latest one on npmjs. | Install the exact newer version into the same prefix with npm, under [FR-205](../functional/host/FR-205-deliver-through-npm.md). |
+| Standalone artifact, unknown ownership, another package manager, or an npm-shaped path outside a confirmed global installation | Return a successful report with manual check instructions for the Rust distribution. | Return a successful report with manual update instructions for the Rust distribution. |
 
 Path classification by kit is a discovery hint. The immutable Rust distribution identity and the installed package's ownership determine whether the host may dispatch. Manual reports name the Rust releases or owning manager and start no package-manager process. A sibling TypeScript `ix` earlier on PATH supplies no evidence of ownership. Keep the Rust route's channel and package coordinates separate from the legacy npm package identity. Follow [ix-cli-kit FR-018](https://github.com/agent-ix/ix-cli-kit/blob/main/spec/functional/FR-018-self-update.md) for supported Cargo behavior. The host adds what the kit leaves out: [ownership evidence](../functional/host/FR-139-prove-update-owner.md), [verification and restore](../functional/host/FR-141-restore-previous-binary.md) and the [automatic policy](../functional/host/FR-142-cached-update-notices.md). The kit's manual report suggests an npm package, so the host writes its own.
 

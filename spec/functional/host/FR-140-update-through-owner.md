@@ -13,7 +13,7 @@ relationships:
 
 ## Description
 
-When the operator runs `ix update`, the Rust host shall update the binary only through its confirmed Cargo owner and otherwise report the manual action.
+When the operator runs `ix update`, the Rust host shall update the binary only through its confirmed owner and otherwise report the manual action. This requirement covers Cargo, and [FR-205](./FR-205-deliver-through-npm.md) covers npm.
 
 ## Behavior
 
@@ -25,7 +25,7 @@ When the operator runs `ix update`, the Rust host shall update the binary only t
 - The operator's explicit update runs in CI. CI suppresses only [automatic work](./FR-142-cached-update-notices.md).
 - A Cargo launch or build failure shall return `update_failed` with the kit Internal outcome and keep the installed binary.
 - The kit names no package when it calls Cargo, so the repository shall contain exactly one package with an executable target.
-- Update and check shall start no deployment and change no server, module, npm package or configuration.
+- Update and check shall start no deployment and change no server, module, other npm package or configuration.
 
 ## Acceptance Criteria
 

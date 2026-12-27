@@ -23,7 +23,7 @@ When the operator runs `ix doctor`, the Rust host shall report the installation,
 
 | Surface | Tools |
 |---|---|
-| `update` | `git` and, for a confirmed Cargo installation, `cargo` |
+| `update` | `git`, and the package manager of a confirmed installation: `cargo` or `npm` |
 | `local` | `docker`, `kind`, `kubectl`, `helm` |
 | `tunnel` | `kubectl`, `helm` |
 | `elements` | `git` |
