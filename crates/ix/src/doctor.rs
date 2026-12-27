@@ -20,9 +20,9 @@ use crate::config::{invocation_roots, print_listing, process_env};
 use crate::diagnostics::HostError;
 use crate::dispatch::InvocationOutput;
 use crate::probe::version_output;
-use crate::update::cached_candidate;
 use crate::update::check::Policy;
 use crate::update::owner::{self, Owner};
+use crate::update::{CachedCandidate, cached_candidate};
 
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -132,6 +132,7 @@ pub(crate) fn run(
         .collect::<Vec<_>>();
     let roots = invocation_roots(args)?;
     let policy = Policy::resolve(args, &roots, &process_env)?;
+    let recovery = crate::update::recovery_status();
     let owner = owner::current();
     let mut problems = 0_usize;
     let mut rows = vec![("IX".to_owned(), LONG_VERSION.to_owned())];
@@ -139,10 +140,88 @@ pub(crate) fn run(
         rows.push(("Executable".into(), executable.display().to_string()));
     }
     rows.extend(installation(&owner, &policy));
-    if let Owner::Cargo(install) = &owner
-        && let Some(candidate) = cached_candidate(&roots, install)
-    {
-        rows.push(("Cached candidate".into(), candidate));
+    match recovery {
+        Ok(Some(recovery)) => {
+            problems += 1;
+            let state = if recovery.in_progress {
+                "in progress"
+            } else {
+                "interrupted"
+            };
+            let kind = if recovery.in_progress {
+                "update_in_progress"
+            } else {
+                "update_interrupted"
+            };
+            rows.push(("Update recovery".into(), state.into()));
+            rows.push(("Update phase".into(), recovery.phase.into()));
+            let copy = recovery.copy.display().to_string();
+            report(
+                output,
+                Record::error(
+                    kind,
+                    &format!("Self-update is {state} during {}.", recovery.phase),
+                )
+                .with_fields(DiagnosticFields {
+                    subject: Some("update"),
+                    path: Some(&copy),
+                    remedy: Some("Run `ix update` after the active updater exits."),
+                    ..DiagnosticFields::default()
+                }),
+            )?;
+        }
+        Err(error) => {
+            problems += 1;
+            report(
+                output,
+                Record::error("update_journal_unreadable", &error.to_string()).with_fields(
+                    DiagnosticFields {
+                        subject: Some("update"),
+                        remedy: Some("Inspect the journal and recovery copy before retrying."),
+                        ..DiagnosticFields::default()
+                    },
+                ),
+            )?;
+        }
+        Ok(None) => {}
+    }
+    if let Owner::Cargo(install) = &owner {
+        match cached_candidate(&roots, install) {
+            CachedCandidate::Available(candidate) => {
+                rows.push(("Cached candidate".into(), candidate));
+            }
+            CachedCandidate::Unreadable => {
+                problems += 1;
+                report(
+                    output,
+                    Record::error(
+                        "update_cache_unreadable",
+                        "The cached update check is unreadable.",
+                    )
+                    .with_fields(DiagnosticFields {
+                        subject: Some("update"),
+                        remedy: Some("Run `ix update --check` to refresh it."),
+                        ..DiagnosticFields::default()
+                    }),
+                )?;
+            }
+            CachedCandidate::ClockUnavailable => {
+                problems += 1;
+                report(
+                    output,
+                    Record::error(
+                        "update_clock_unusable",
+                        "The system clock is before the Unix epoch.",
+                    )
+                    .with_fields(DiagnosticFields {
+                        subject: Some("update"),
+                        remedy: Some("Correct the system clock and run `ix update --check`."),
+                        ..DiagnosticFields::default()
+                    }),
+                )?;
+            }
+            CachedCandidate::Missing => {}
+        }
     }
     for namespace in &policy.invalid {
         problems += 1;
