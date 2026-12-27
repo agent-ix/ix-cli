@@ -455,7 +455,7 @@ fn offline_image_previews_use_only_verified_stored_packages() -> Test {
     }
     assert!(!host.calls()?.contains("helm "));
 
-    let published = Published::new("demo", &[], &[("Chart.yaml", "name: demo\n")])?;
+    let published = Published::new("demo", &[("Chart.yaml", "name: demo\n")])?;
     let pin = &published.chart.pin;
     let cache = host.path("config/cache/deployments");
     let store = ChartPackages::new(cache.join("charts"));

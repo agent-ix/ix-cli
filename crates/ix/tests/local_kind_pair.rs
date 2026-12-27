@@ -842,7 +842,7 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
             .args(args))
     };
 
-    // Everything that a network supplied is now local: two manifests and one default chart.
+    // Everything that a network supplied is now local: two manifests and one selected chart.
     for (file, url) in RELEASES {
         let release = run(Command::new("curl").args(["--fail", "--silent", "--location", url]))?;
         let cached = release.replace("imagePullPolicy: IfNotPresent", "imagePullPolicy: Never");
@@ -851,7 +851,6 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
     }
     let published = Published::new(
         "web",
-        &["ix-core"],
         &[
             ("Chart.yaml", "apiVersion: v2\nname: web\nversion: 1.0.0\n"),
             ("values.yaml", "marker: offline\n"),
@@ -866,6 +865,11 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
         &pin.organization,
         DiscoveryMode::Refresh,
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    )?;
+
+    fs::write(
+        pair.operator.path("state/config.d/local.yaml"),
+        "cluster:\n  extraApps: [web]\n",
     )?;
 
     // The cluster lost its ingress controller, and neither side has a network.
