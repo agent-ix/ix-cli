@@ -49,6 +49,8 @@ pub(crate) enum Rejection {
     Report,
     #[error("the new binary reports another commit than Cargo's receipt")]
     Revision,
+    #[error("an earlier update was interrupted before it was verified")]
+    Interrupted,
 }
 
 /// A refused or failed update.
@@ -58,6 +60,8 @@ pub(crate) enum UpdateError {
     Offline,
     #[error("Could not prepare the update ({}). The installed IX is unchanged.", .0.kind())]
     Backup(io::Error),
+    #[error("Could not print the path of the recovery copy ({}). The installed IX is unchanged.", .0.kind())]
+    Announce(io::Error),
     #[error("Cargo could not update IX. The installed IX is unchanged. {0}")]
     Manager(#[source] SelfUpdateError),
     #[error("The update was rejected and the previous IX is restored: {reason}.")]
@@ -79,7 +83,7 @@ impl UpdateError {
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
             Self::Offline => "update_offline",
-            Self::Backup(_) | Self::Manager(_) => "update_failed",
+            Self::Backup(_) | Self::Announce(_) | Self::Manager(_) => "update_failed",
             Self::Restore { .. } => "update_restore_failed",
             Self::Recovery(JournalError::Busy) => "update_in_progress",
             Self::Recovery(_) => "update_interrupted",
@@ -91,6 +95,7 @@ impl UpdateError {
         match self {
             Self::Offline | Self::Recovery(JournalError::Busy) => Outcome::Refused,
             Self::Backup(_)
+            | Self::Announce(_)
             | Self::Manager(_)
             | Self::Restore { .. }
             | Self::RolledBack { .. }
@@ -112,6 +117,9 @@ impl UpdateError {
         let remedy = match self {
             Self::Offline => "Run `ix update` without `--offline`.".to_owned(),
             Self::Backup(_) => "Make Cargo's `bin` directory writable.".to_owned(),
+            Self::Announce(_) => {
+                "Run `ix update` where its standard output can be written.".to_owned()
+            }
             Self::Manager(_) => "Run `ix doctor update`, then retry.".to_owned(),
             Self::RolledBack { previous, .. } => reinstall_command(previous),
             Self::Recovery(JournalError::Busy) => {
@@ -158,6 +166,9 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
 }
 
 /// Update through Cargo and return the verified commit.
+///
+/// `announce` reports the recovery copy before Cargo starts. If it fails, then Cargo
+/// does not start.
 #[implements(
     "FR-140-AC-3",
     "FR-140-AC-5",
@@ -168,13 +179,22 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
     "FR-141-AC-5",
     "FR-141-AC-6",
     "FR-141-AC-7",
-    "FR-047-AC-13"
+    "FR-047-AC-13",
+    "FR-213-AC-7",
+    "FR-213-AC-8"
 )]
-pub(crate) fn install(install: &CargoInstall) -> Result<GitRevision, UpdateError> {
+pub(crate) fn install(
+    install: &CargoInstall,
+    announce: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<GitRevision, UpdateError> {
     // The private copy must be removed or restored even if the operator interrupts Cargo.
     let _deferral = Deferral::start().map_err(UpdateError::Backup)?;
-    let mut transaction = Transaction::begin(&install.executable, &install.revision)
-        .map_err(preparation_error)?;
+    let mut transaction =
+        Transaction::begin(&install.executable, &install.revision).map_err(preparation_error)?;
+    if let Err(error) = announce(transaction.copy_path()) {
+        transaction.cleanup()?;
+        return Err(UpdateError::Announce(error));
+    }
     transaction
         .set_phase(Phase::Installing)
         .map_err(preparation_error)?;

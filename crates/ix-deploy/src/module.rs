@@ -136,10 +136,7 @@ impl ModuleServers {
                     .map(|name| (name, member))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut names = BTreeSet::new();
-        if !servers.iter().all(|(name, _)| names.insert(name)) {
-            return Err(conflict("Two selected modules declare a server with one name.").into());
-        }
+        refuse_shared_names(servers.iter().map(|(name, _)| name))?;
         if servers.is_empty() {
             return Err(invalid("The selected profile or bundle names no server.").into());
         }
@@ -219,6 +216,21 @@ impl ModuleServers {
     }
 }
 
+/// Refuses servers of different modules that would become one release.
+#[implements("FR-181-AC-2")]
+fn refuse_shared_names<'a>(
+    mut servers: impl Iterator<Item = &'a ReleaseName>,
+) -> Result<(), DeployError> {
+    let mut names = BTreeSet::new();
+    if servers.all(|name| names.insert(name)) {
+        Ok(())
+    } else {
+        Err(conflict(
+            "Two selected modules declare a server with one name.",
+        ))
+    }
+}
+
 /// Reads the defaults of the only profile that supplies them for this server.
 fn defaults<A: Admission<Manifest = ModuleManifest>>(
     artifacts: &mut Artifacts<'_, '_, A>,
@@ -266,5 +278,29 @@ impl<A: Admission<Manifest = ModuleManifest>> Artifacts<'_, '_, A> {
             }
         };
         Ok((pin.content(), definition))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use ix_trace_rs::trace;
+
+    use super::refuse_shared_names;
+    use crate::{DeployErrorCode, ReleaseName};
+
+    #[trace("FR-181-AC-2")]
+    #[test]
+    fn two_servers_with_one_name_are_refused_and_distinct_names_are_not() {
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| ReleaseName::try_new(*name).unwrap())
+                .collect::<Vec<_>>()
+        };
+        refuse_shared_names(names(&["api", "web", "store"]).iter()).unwrap();
+        let error = refuse_shared_names(names(&["web", "api", "web"]).iter()).unwrap_err();
+        assert_eq!(error.code(), DeployErrorCode::Conflict);
+        assert!(error.to_string().contains("one name"), "{error}");
     }
 }

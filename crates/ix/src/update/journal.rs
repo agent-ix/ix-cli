@@ -3,12 +3,15 @@
 
 //! Durable recovery state for Cargo self-updates (FR-213).
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ix_marketplace::GitRevision;
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -19,6 +22,7 @@ use crate::probe::version_output;
 const FORMAT: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
 const JOURNAL: &str = ".ix-update-journal.json";
+#[cfg(not(unix))]
 const LOCK: &str = ".ix-update.lock";
 const COPY_PREFIX: &str = ".ix-previous-";
 const VERIFY_LIMIT: Duration = Duration::from_secs(10);
@@ -93,11 +97,13 @@ pub(super) struct Inspection {
     pub(super) in_progress: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Recovery {
     FormerRevision,
     VerifiedCandidate,
-    RolledBack,
+    RolledBack(GitRevision),
+    /// The updater stopped before it could change the executable.
+    Unchanged,
 }
 
 struct UpdateLock {
@@ -105,6 +111,20 @@ struct UpdateLock {
 }
 
 impl UpdateLock {
+    #[cfg(unix)]
+    fn acquire(executable: &Path, _create: bool) -> Result<Self, JournalError> {
+        let parent = executable
+            .parent()
+            .ok_or_else(|| JournalError::io(executable, io::ErrorKind::InvalidInput.into()))?;
+        let file = File::open(parent).map_err(|error| JournalError::io(parent, error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy),
+            Err(std::fs::TryLockError::Error(error)) => Err(JournalError::io(parent, error)),
+        }
+    }
+
+    #[cfg(not(unix))]
     fn acquire(executable: &Path, create: bool) -> Result<Self, JournalError> {
         let path = sidecar(executable, LOCK)?;
         let file = match fs::symlink_metadata(&path) {
@@ -208,6 +228,18 @@ impl Transaction {
         sync_parent(&self.journal_path)
     }
 
+    /// Remove a copy that can be partial.
+    ///
+    /// The journal keeps `preparing_copy` until it is removed. A recovery that is
+    /// interrupted here is then repeated, and never restores that copy.
+    #[implements("FR-213-AC-2")]
+    fn discard_preparation(self) -> Result<(), JournalError> {
+        remove_if_present(&self.record.copy)?;
+        sync_parent(&self.record.copy)?;
+        remove_if_present(&self.journal_path)?;
+        sync_parent(&self.journal_path)
+    }
+
     pub(super) fn restore(mut self) -> Result<(), JournalError> {
         self.set_phase(Phase::Restoring)?;
         if !regular_file(&self.record.copy)? {
@@ -222,13 +254,21 @@ impl Transaction {
     }
 }
 
-/// Inspect a journal and lock without changing either file.
+/// Inspect the journal and active-lock state without changing installation files.
 pub(super) fn inspect(executable: &Path) -> Result<Option<Inspection>, JournalError> {
     let path = sidecar(executable, JOURNAL)?;
     let Some(record) = read_if_present(&path, executable)? else {
         return Ok(None);
     };
+    #[cfg(unix)]
+    let in_progress = match UpdateLock::acquire(executable, false) {
+        Ok(_) => false,
+        Err(JournalError::Busy) => true,
+        Err(error) => return Err(error),
+    };
+    #[cfg(not(unix))]
     let lock_path = sidecar(executable, LOCK)?;
+    #[cfg(not(unix))]
     let in_progress = match fs::symlink_metadata(&lock_path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(JournalError::io(lock_path, error)),
@@ -253,7 +293,9 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         Ok(None) => return Ok(None),
         Err(error) => return Err(error),
     };
+    #[cfg(not(unix))]
     let lock_path = sidecar(executable, LOCK)?;
+    #[cfg(not(unix))]
     if !fs::symlink_metadata(&lock_path).is_ok_and(|metadata| metadata.file_type().is_file()) {
         return Err(JournalError::Unreadable {
             path: lock_path,
@@ -284,20 +326,18 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         _lock: lock,
     };
 
+    let is_former = executable_revision(executable).as_deref()
+        == Some(transaction.record.former_revision.as_str());
     if transaction.record.phase == Phase::PreparingCopy {
-        if executable_revision(executable).as_deref()
-            == Some(&transaction.record.former_revision)
-        {
-            transaction.cleanup()?;
-            return Ok(Some(Recovery::FormerRevision));
-        }
-        return Err(JournalError::Unreadable {
-            path: executable.to_owned(),
-            reason: "the executable changed before its recovery copy was prepared".into(),
-        });
+        // The updater had not touched the executable, and the copy can be partial.
+        transaction.discard_preparation()?;
+        return Ok(Some(if is_former {
+            Recovery::FormerRevision
+        } else {
+            Recovery::Unchanged
+        }));
     }
-
-    if executable_revision(executable).as_deref() == Some(&transaction.record.former_revision) {
+    if is_former {
         transaction.cleanup()?;
         return Ok(Some(Recovery::FormerRevision));
     }
@@ -308,8 +348,14 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
     if !regular_file(&transaction.record.copy)? {
         return Err(JournalError::CopyMissing(transaction.record.copy.clone()));
     }
+    let former = GitRevision::try_new(&transaction.record.former_revision).map_err(|error| {
+        JournalError::Unreadable {
+            path: transaction.journal_path.clone(),
+            reason: error.to_string(),
+        }
+    })?;
     transaction.restore()?;
-    Ok(Some(Recovery::RolledBack))
+    Ok(Some(Recovery::RolledBack(former)))
 }
 
 fn verified_candidate(executable: &Path) -> bool {

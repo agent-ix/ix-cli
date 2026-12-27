@@ -252,7 +252,7 @@ fn candidate_without_matching_receipt_is_replaced_byte_for_byte() {
 
     assert_eq!(
         recover(&fixture.executable).unwrap(),
-        Some(Recovery::RolledBack)
+        Some(Recovery::RolledBack(GitRevision::try_new(FORMER).unwrap()))
     );
     assert_eq!(
         fs::read(&fixture.executable).unwrap(),
@@ -261,6 +261,68 @@ fn candidate_without_matching_receipt_is_replaced_byte_for_byte() {
     assert!(!copy.exists());
     assert!(!fixture.journal().exists());
     assert!(super::super::owner::read_receipt(&fixture.root).is_err());
+}
+
+#[trace("FR-213-AC-2")]
+#[test]
+fn an_executable_replaced_while_the_copy_was_prepared_is_kept() {
+    let fixture = Fixture::new();
+    let mut transaction = fixture.begin();
+    let copy = transaction.copy_path().to_owned();
+    transaction.set_phase(Phase::PreparingCopy).unwrap();
+    fs::write(&copy, b"partial").unwrap();
+    fs::write(&fixture.executable, &fixture.candidate_binary).unwrap();
+    drop(transaction);
+
+    assert_eq!(
+        recover(&fixture.executable).unwrap(),
+        Some(Recovery::Unchanged)
+    );
+    assert_eq!(
+        fs::read(&fixture.executable).unwrap(),
+        fixture.candidate_binary
+    );
+    assert!(!copy.exists());
+    assert!(!fixture.journal().exists());
+    assert_eq!(recover(&fixture.executable).unwrap(), None);
+}
+
+#[trace("FR-213-AC-2")]
+#[test]
+fn an_interrupted_cleanup_of_a_partial_copy_is_repeated_and_never_restores_it() {
+    // Without its write permission the directory keeps the copy, so the cleanup stops
+    // before its first removal. A copy that is gone stops it before the second one.
+    for copy_removed in [false, true] {
+        let fixture = Fixture::new();
+        let mut transaction = fixture.begin();
+        let copy = transaction.copy_path().to_owned();
+        transaction.set_phase(Phase::PreparingCopy).unwrap();
+        fs::write(&copy, b"partial").unwrap();
+        fs::write(&fixture.executable, &fixture.candidate_binary).unwrap();
+        drop(transaction);
+        if copy_removed {
+            fs::remove_file(&copy).unwrap();
+        } else {
+            let bin = fixture.executable.parent().unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o555)).unwrap();
+            let stopped = recover(&fixture.executable);
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(stopped.is_err(), "this test needs a user without root");
+        }
+        let status = inspect(&fixture.executable).unwrap().unwrap();
+        assert_eq!(status.phase, Phase::PreparingCopy);
+
+        assert_eq!(
+            recover(&fixture.executable).unwrap(),
+            Some(Recovery::Unchanged)
+        );
+        assert_eq!(
+            fs::read(&fixture.executable).unwrap(),
+            fixture.candidate_binary
+        );
+        assert!(!copy.exists());
+        assert!(!fixture.journal().exists());
+    }
 }
 
 #[trace("FR-213-AC-1")]

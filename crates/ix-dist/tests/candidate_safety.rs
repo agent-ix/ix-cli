@@ -93,7 +93,7 @@ fn rust_host(directory: &Path, revision: &str) -> Result<PathBuf, Box<dyn std::e
     let source_text = format!(
         r##"fn main() {{
             if std::env::args().skip(1).eq(["version", "--json"]) {{
-                println!("{{}}", r#"{{"version":"1.0.0","revision":"{revision}","source_state":"clean","state_formats":{{"modules":1}}}}"#);
+                println!("{{}}", r#"{{"version":"1.0.0","revision":"{revision}","source_state":"clean","state_formats":{{"module-generations":1}}}}"#);
             }}
         }}"##
     );
@@ -210,7 +210,7 @@ fn write_candidate(
             sha256: index_sha,
         }],
         glibc: cfg!(target_os = "linux").then(|| "2.17".into()),
-        state_formats: BTreeMap::from([("modules".into(), 1)]),
+        state_formats: BTreeMap::from([("module-generations".into(), 1)]),
         inventory: Inventory {
             standard: Vec::new(),
             optional: Vec::new(),

@@ -114,7 +114,10 @@ pub(crate) fn run(
             Some("IX is up to date."),
         );
     }
-    let updated = install::install(&install)?;
+    let updated = install::install(&install, |copy| {
+        writeln!(output.stdout, "Recovery copy:\n  {}", copy.display())?;
+        output.stdout.flush()
+    })?;
     rows.push(("Updated commit".into(), updated.as_str().into()));
     print_listing(
         output,
@@ -155,6 +158,8 @@ fn report_recovery_inspection(
     )
 }
 
+/// Report a resolved interruption. A restored copy means that the update was rejected.
+#[implements("FR-213-AC-2")]
 fn report_recovery(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     recovery: install::Recovery,
@@ -166,7 +171,16 @@ fn report_recovery(
         install::Recovery::VerifiedCandidate => {
             "The verified candidate is installed; recovery is complete."
         }
-        install::Recovery::RolledBack => "The previous IX was restored; recovery is complete.",
+        install::Recovery::Unchanged => {
+            "The interrupted update had not changed IX; recovery is complete."
+        }
+        install::Recovery::RolledBack(previous) => {
+            return Err(UpdateError::RolledBack {
+                reason: install::Rejection::Interrupted,
+                previous,
+            }
+            .into());
+        }
     };
     let rows = vec![("Update recovery".into(), summary.into())];
     print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary))
@@ -363,7 +377,20 @@ pub(crate) fn automatic(
     if !(live && policy.opt_in && policy.operator_checks) {
         return;
     }
-    let _ = match install::install(&install) {
+    let announce = |copy: &std::path::Path| {
+        let message = format!(
+            "Installing IX commit {}. The recovery copy is {}.",
+            candidate.as_str(),
+            copy.display()
+        );
+        output.terminal.diagnostic(
+            Record::warning("update_recovery_copy", &message).with_fields(DiagnosticFields {
+                subject: Some("update"),
+                ..DiagnosticFields::default()
+            }),
+        )
+    };
+    let _ = match install::install(&install, announce) {
         Ok(updated) => output.terminal.diagnostic(Record::warning(
             "update_installed",
             &format!("IX is updated to commit {}.", updated.as_str()),
