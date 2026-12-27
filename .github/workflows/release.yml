@@ -1,0 +1,108 @@
+name: Release to npm
+
+# Publishes the archives of one successful "Native release candidate" run on npmjs
+# under the dist-tag `next` (FR-214). It does not move `latest`, so it switches nobody.
+# npm's Trusted Publisher entries name this file, so keep its name.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Run ID of the successful "Native release candidate" on main
+        required: true
+        type: string
+      approval:
+        description: https link of the owner's recorded source-availability decision
+        required: true
+        type: string
+      publish:
+        description: Upload to npmjs. Without it, the run only checks.
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  npm:
+    name: Publish the npm packages
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+      id-token: write # npm Trusted Publishing
+    steps:
+      - name: Find the commit of the candidate
+        id: candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          gh run view "$RUN" --repo "$GITHUB_REPOSITORY" \
+            --json workflowName,headBranch,conclusion,headSha \
+            --jq '"\(.workflowName) / \(.headBranch) / \(.conclusion)", "revision=\(.headSha)"' \
+            > "$RUNNER_TEMP/candidate"
+          grep -Fx 'Native release candidate / main / success' "$RUNNER_TEMP/candidate"
+          grep '^revision=' "$RUNNER_TEMP/candidate" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.candidate.outputs.revision }}
+          # The manifest records the revision of the previous release tag.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+
+      # A `registry-url` would write a token setting, which turns off Trusted Publishing.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install an npm with Trusted Publishing
+        run: npm install -g npm@11.6.2
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist/candidate
+          merge-multiple: true
+          run-id: ${{ inputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Make the approved npm packages
+        shell: bash
+        env:
+          APPROVAL: ${{ inputs.approval }}
+        run: |
+          cargo run --locked -p ix-dist --example ix-dist -- \
+            assemble --dir dist/candidate --previous rust-v0.1.1 --approval "$APPROVAL"
+
+      - name: Compare the packages with npmjs
+        run: cargo run --locked -p ix-dist --example ix-dist -- publish --dir dist/candidate --check
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: dist/candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the packages under next
+        if: inputs.publish
+        run: cargo run --locked -p ix-dist --example ix-dist -- publish --dir dist/candidate

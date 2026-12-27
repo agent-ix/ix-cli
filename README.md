@@ -10,6 +10,16 @@ Build `target/debug/ix` from the workspace root with
 `cargo build --locked -p ix`. The [command replay](docs/compatibility.md)
 uses a separate, pinned reference build.
 
+## Install
+
+```sh
+npm install -g @agent-ix/ix
+ix doctor
+```
+
+There are binaries for Linux and macOS, on x64 and arm64. On another platform, use the
+last TypeScript version, `@agent-ix/ix@0.10.3`.
+
 ## OpenShell
 
 Run an OpenShell sandbox with Docker using the [local setup guide](docs/openshell.md).
