@@ -37,7 +37,7 @@ selected dependency edges and pins against the
 [exact release requirements](./FR-117-admit-locked-contributions.md) before
 publishing receipts.
 
-`ix modules lock` shall use the resolver, catalogs and scope selection of
+The `ix modules lock` command shall use the resolver, catalogs and scope selection of
 `ix install`. It asks for no approval, because the lockfile conveys none, and it
 shall leave receipts, activations, trust and grants unchanged. `ix install --lock`
 installs the file after the ordinary approval. The write replaces the named path

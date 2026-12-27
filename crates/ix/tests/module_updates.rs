@@ -608,10 +608,13 @@ fn a_lock_is_refused_while_its_install_would_be() -> Test {
     let site = Site::new()?;
     site.publish("alpha", "1.0.0", "*", &[])?;
     let missing = site.0.path().join("missing");
-    let refused = site
-        .command(&["--diagnostics-format=json", "modules", "lock"])
-        .args(["agent-ix/alpha", "--output", "ix.lock", "--config-root"])
+    let refused = Command::new(IX)
+        .current_dir(site.0.path().join("project"))
+        .env("IX_OFFICIAL_CATALOG", "off")
+        .arg("--config-root")
         .arg(&missing)
+        .args(["--diagnostics-format=json", "modules", "lock"])
+        .args(["agent-ix/alpha", "--output", "ix.lock"])
         .stdin(Stdio::null())
         .output()?;
     assert!(!refused.status.success(), "{refused:?}");
