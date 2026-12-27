@@ -76,7 +76,7 @@ fn one_file_can_use_the_whole_limit_that_the_other_files_leave() {
     let site = Fixture::new();
     let installer = site.installer();
     let source = site.link_dir("member");
-    let others: u64 = ["manifest.json", fixture::ENTRYPOINT]
+    let others: u64 = ["manifest.json", "payload.txt", fixture::ENTRYPOINT]
         .map(|name| source.join(name).metadata().unwrap().len())
         .iter()
         .sum();
