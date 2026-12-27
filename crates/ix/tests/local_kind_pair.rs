@@ -886,7 +886,11 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
     // A dead gateway, because the Service addresses of the cluster also need a default route.
     let subnet = gateway.split('.').take(2).collect::<Vec<_>>().join(".");
     let dead = format!("{subnet}.255.250");
-    let route = |via: &str| inside(&["ip", "route", "replace", "default", "via", via, "onlink"]);
+    let route = |via: &str| {
+        inside(&[
+            "ip", "route", "replace", "default", "via", via, "dev", "eth0",
+        ])
+    };
     route(&dead)?;
     assert!(inside(&["crictl", "pull", "busybox:1.35"]).is_err());
     let offline = || {
