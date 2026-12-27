@@ -410,6 +410,7 @@ fn every_advertised_json_route_keeps_diagnostics_separate_on_invalid_input() -> 
         "modules unpin",
         "modules authority",
         "modules grant",
+        "modules lock",
         "modules repair",
         "modules revoke",
         "module validate",

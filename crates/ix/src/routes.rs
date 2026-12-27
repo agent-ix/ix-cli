@@ -720,6 +720,7 @@ pub(crate) mod tests {
                 "module validate",
                 "modules authority",
                 "modules grant",
+                "modules lock",
                 "modules pin",
                 "modules repair",
                 "modules revoke",
