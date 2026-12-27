@@ -110,17 +110,28 @@ profile defaults file as distributed. Omit `defaults` only when the profile
 supplies no defaults for that server. A user receipt alone cannot establish
 what bytes the administrator approved.
 
-Every listed profile needs its own digest, namespace, explicit tag other
-than latest and registry. Use a profile whose servers belong to its own
-receipt. A new module digest needs a new administrator decision. Module
-trust and activation checks continue to apply. The profile supplies chart
-defaults. Only the declared settings and pinned tag are passed as computed
-overrides. Choose charts that work without automatic host mounts or
-operator-specific settings. A different effective registry, conflicting
-computed setting, different CLI tag or namespace, or any selected server's
-site values file causes refusal. Direct servers, bundles, named releases,
-source builds, project scope, tag filters and exposure are unavailable
-through managed local up.
+### Managed settings matrix
+
+Use the matrix to check what the administrator must approve and what an
+operator can select.
+
+| Setting | Administrator approval | Operator choice or refusal |
+| --- | --- | --- |
+| Profile and module | Exact qualified profile and self-contained artifact digest | An unlisted profile or different digest is refused. |
+| Releases | Exact release names and packaged chart bytes | Missing, additional or changed members are refused. |
+| Profile defaults | Exact defaults bytes for each release that supplies them | Changed, missing or unexpected defaults are refused. |
+| Namespace | Exact namespace for the profile | Omit `--namespace` or pass the approved value. |
+| Image tag | Explicit tag other than `latest` | Omit `--tag` or pass the approved value. |
+| Image registry | Include `global.imageRegistry` in `settings` | A conflicting effective registry is refused. |
+| Other Helm settings | Approve each string value in `settings` | Conflicting computed overrides are refused. |
+| Site values | Use approved chart and profile values | A selected release's site values file causes refusal. |
+| Invocation | Allow user-scope profile selection only | Direct servers, bundles, named releases and source builds are refused. |
+
+Module trust and activation continue to apply. A new module digest needs
+a new administrator decision. Managed local up passes the declared settings
+and pinned tag as computed overrides. Choose charts that work without
+automatic host mounts or operator-specific settings. Managed local up
+refuses project scope, tag filters and exposure.
 
 Stage and validate changes as the administrator, then atomically replace
 the file in the managed directory. Each new invocation reads one snapshot.
