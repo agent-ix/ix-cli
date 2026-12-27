@@ -148,16 +148,17 @@ pub(crate) fn linked_stack(
     })
 }
 
-fn stack_fixture<T>(
-    version: &str,
-    api_defaults: &str,
-    standalone: bool,
-    write: impl FnOnce(&str, &[(&str, &[u8], u32)]) -> Result<T, Box<dyn Error>>,
-) -> Result<T, Box<dyn Error>> {
+/// The module that declares the shared servers.
+const fn services(standalone: bool) -> &'static str {
+    if standalone { STACK } else { SERVICES }
+}
+
+/// The manifest with the servers, profiles and bundles of the stack.
+fn stack_manifest(version: &str, standalone: bool) -> String {
     let member = |module: &str, kind: &str, name: &str| {
         format!("{{ module = \"{module}\", kind = \"{kind}\", name = \"{name}\" }}")
     };
-    let services = if standalone { STACK } else { SERVICES };
+    let services = services(standalone);
     let (api, web) = (
         member(services, "server", "api"),
         member(services, "server", "web"),
@@ -209,19 +210,17 @@ fn stack_fixture<T>(
             "[[{kind}]]\nname = \"{name}\"\nmembers = [{members}]\n"
         );
     }
+    text
+}
 
-    let store_chart = chart("store", "core")?;
-    let vault = chart_with("vault", "guarded", Some(VAULT_SECRETS))?;
-    let bomb = format!(
-        "base: &base [{}]\nlist: [{}]\n",
-        ["x"; 1_000].join(","),
-        ["*base"; 1_000].join(",")
-    );
+/// The deployment definition with the charts and defaults of the stack.
+fn stack_definition(standalone: bool) -> String {
     let charts: &[&str] = if standalone {
         &["store", "vault", "api", "web"]
     } else {
         &["store", "vault"]
     };
+    let services = services(standalone);
     let mut definition = definition(charts);
     for (profile, module, server, file) in [
         ("development", services, "api", "api"),
@@ -238,6 +237,24 @@ fn stack_fixture<T>(
             "[[profiles.values]]\nmodule = \"{module}\"\nserver = \"{server}\"\nfile = \"defaults/{file}.yaml\"\n"
         );
     }
+    definition
+}
+
+fn stack_fixture<T>(
+    version: &str,
+    api_defaults: &str,
+    standalone: bool,
+    write: impl FnOnce(&str, &[(&str, &[u8], u32)]) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    let text = stack_manifest(version, standalone);
+    let store_chart = chart("store", "core")?;
+    let vault = chart_with("vault", "guarded", Some(VAULT_SECRETS))?;
+    let bomb = format!(
+        "base: &base [{}]\nlist: [{}]\n",
+        ["x"; 1_000].join(","),
+        ["*base"; 1_000].join(",")
+    );
+    let definition = stack_definition(standalone);
     let mut files: Vec<(&str, &[u8], u32)> = vec![
         ("bin/demo", b"#!/bin/sh\n", 0o500),
         ("charts/store.tgz", &store_chart, 0o400),

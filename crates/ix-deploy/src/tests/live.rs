@@ -14,6 +14,8 @@ mod halt;
 #[cfg(unix)]
 mod inputs;
 #[cfg(unix)]
+mod operator;
+#[cfg(unix)]
 mod preflight;
 #[cfg(unix)]
 mod restart_identity;
@@ -824,13 +826,14 @@ fn failed_and_unfinished_revisions_have_a_recovery() -> Test {
     "FR-160-AC-4",
     "FR-160-AC-5",
     "FR-160-AC-6",
-    "FR-161-AC-3"
+    "FR-161-AC-3",
+    "FR-215-AC-1"
 )]
 fn real_helm_passes_every_live_scenario() -> Test {
     let helm = std::env::var_os(HELM)
         .map(PathBuf::from)
         .ok_or("set IX_TEST_HELM to a Helm binary")?;
-    let scenarios: [(&str, Scenario); 8] = [
+    let scenarios: [(&str, Scenario); 9] = [
         ("upgrade", converges_and_upgrades),
         (
             "conflicts",
@@ -842,6 +845,7 @@ fn real_helm_passes_every_live_scenario() -> Test {
         ("hooks", runs_and_cleans_up_hooks),
         ("halt", halts_only_owned_objects),
         ("recovery", recovers_failed_and_unfinished_revisions),
+        ("operator", operator::installs_and_halts_the_whole_profile),
     ];
     for (name, scenario) in scenarios {
         scenario(Some(&helm)).map_err(|error| format!("{name}: {error}"))?;

@@ -606,17 +606,18 @@ pub(crate) fn run_observed(
     if credentialed {
         crate::secrets::preflight_cluster_init(args)?;
     }
-    let ports = host_ports(args, &process_env, configured_ports(args)?)?;
-    let settings = Settings::read(args, ports, data_owner(systems)?)?;
     let session = invocation_session(args)?;
     let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
     let interactive = has_prompt(args) && output.terminal.interactive();
     if credentialed
         && !interactive
-        && (settings.request.reconfigure_credentials || tokens.token()?.is_none())
+        && (args.get_flag("reconfigure-credentials") || tokens.token()?.is_none())
     {
         return Err(no_terminal().into());
     }
+    let ports = host_ports(args, &process_env, configured_ports(args)?)?;
+    // Only now is the cluster read: a missing credential is reported without a provider.
+    let settings = Settings::read(args, ports, data_owner(systems)?)?;
     Host {
         settings: &settings,
         tokens: &tokens,

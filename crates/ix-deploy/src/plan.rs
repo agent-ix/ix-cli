@@ -17,6 +17,7 @@ use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
 use crate::makefile::LoadedImages;
+use crate::operator;
 use crate::render::Binding;
 use crate::{
     CredentialRequirement, DeployError, DeployErrorCode, EffectOwner, HelmUpgrade, NodeLoad,
@@ -175,6 +176,7 @@ impl DesiredRelease {
             release: self.key.clone(),
             workload: Some(self.workload_namespace.clone()),
             bundled: !self.source,
+            operator: self.authority.is_none() && operator::eligible(&self.key),
         }
     }
 
@@ -760,10 +762,9 @@ impl Plan {
         for requirement in &required {
             if !provider.credential_available(requirement)? {
                 return Err(unavailable(format!(
-                    "Required key {} of Secret {}/{} has no available source.",
+                    "Required key {} of Secret {} has no available source.",
                     requirement.key,
-                    requirement.secret.namespace(),
-                    requirement.secret.name()
+                    requirement.secret.qualified_name()
                 )));
             }
         }
@@ -1269,10 +1270,9 @@ impl fmt::Display for ApplyReport {
         for row in &self.workloads {
             write!(
                 formatter,
-                "\n  {} {}/{}: {}",
+                "\n  {} {}: {}",
                 row.workload.kind(),
-                row.workload.namespace(),
-                row.workload.name(),
+                row.workload.qualified_name(),
                 label(&row.state)?
             )?;
             if let Some(child) = &row.child {
