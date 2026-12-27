@@ -3,7 +3,9 @@
 
 //! Durable recovery state for Cargo self-updates (FR-213).
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -19,6 +21,7 @@ use crate::probe::version_output;
 const FORMAT: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024;
 const JOURNAL: &str = ".ix-update-journal.json";
+#[cfg(not(unix))]
 const LOCK: &str = ".ix-update.lock";
 const COPY_PREFIX: &str = ".ix-previous-";
 const VERIFY_LIMIT: Duration = Duration::from_secs(10);
@@ -105,6 +108,20 @@ struct UpdateLock {
 }
 
 impl UpdateLock {
+    #[cfg(unix)]
+    fn acquire(executable: &Path, _create: bool) -> Result<Self, JournalError> {
+        let parent = executable
+            .parent()
+            .ok_or_else(|| JournalError::io(executable, io::ErrorKind::InvalidInput.into()))?;
+        let file = File::open(parent).map_err(|error| JournalError::io(parent, error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(JournalError::Busy),
+            Err(std::fs::TryLockError::Error(error)) => Err(JournalError::io(parent, error)),
+        }
+    }
+
+    #[cfg(not(unix))]
     fn acquire(executable: &Path, create: bool) -> Result<Self, JournalError> {
         let path = sidecar(executable, LOCK)?;
         let file = match fs::symlink_metadata(&path) {
@@ -222,13 +239,21 @@ impl Transaction {
     }
 }
 
-/// Inspect a journal and lock without changing either file.
+/// Inspect the journal and active-lock state without changing installation files.
 pub(super) fn inspect(executable: &Path) -> Result<Option<Inspection>, JournalError> {
     let path = sidecar(executable, JOURNAL)?;
     let Some(record) = read_if_present(&path, executable)? else {
         return Ok(None);
     };
+    #[cfg(unix)]
+    let in_progress = match UpdateLock::acquire(executable, false) {
+        Ok(_) => false,
+        Err(JournalError::Busy) => true,
+        Err(error) => return Err(error),
+    };
+    #[cfg(not(unix))]
     let lock_path = sidecar(executable, LOCK)?;
+    #[cfg(not(unix))]
     let in_progress = match fs::symlink_metadata(&lock_path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(JournalError::io(lock_path, error)),
@@ -253,7 +278,9 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         Ok(None) => return Ok(None),
         Err(error) => return Err(error),
     };
+    #[cfg(not(unix))]
     let lock_path = sidecar(executable, LOCK)?;
+    #[cfg(not(unix))]
     if !fs::symlink_metadata(&lock_path).is_ok_and(|metadata| metadata.file_type().is_file()) {
         return Err(JournalError::Unreadable {
             path: lock_path,
