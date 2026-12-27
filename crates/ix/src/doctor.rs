@@ -28,7 +28,7 @@ const PROBE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Command surfaces and the external tools that they start.
 pub(crate) const SURFACES: [(&str, &[Tool]); 5] = [
-    ("update", &[Tool::Git, Tool::Cargo]),
+    ("update", &[Tool::Git, Tool::Cargo, Tool::Npm]),
     (
         "local",
         &[Tool::Docker, Tool::Kind, Tool::Kubectl, Tool::Helm],
@@ -43,6 +43,7 @@ pub(crate) const SURFACES: [(&str, &[Tool]); 5] = [
 pub(crate) enum Tool {
     Git,
     Cargo,
+    Npm,
     Docker,
     Kind,
     Kubectl,
@@ -50,9 +51,10 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Git,
         Self::Cargo,
+        Self::Npm,
         Self::Docker,
         Self::Kind,
         Self::Kubectl,
@@ -63,6 +65,7 @@ impl Tool {
         match self {
             Self::Git => "git",
             Self::Cargo => "cargo",
+            Self::Npm => "npm",
             Self::Docker => "docker",
             Self::Kind => "kind",
             Self::Kubectl => "kubectl",
@@ -73,7 +76,7 @@ impl Tool {
     /// Arguments that print a version without contacting a daemon or a cluster.
     const fn version_args(self) -> &'static [&'static str] {
         match self {
-            Self::Git | Self::Cargo | Self::Docker => &["--version"],
+            Self::Git | Self::Cargo | Self::Npm | Self::Docker => &["--version"],
             Self::Kind => &["version"],
             Self::Kubectl => &["version", "--client"],
             Self::Helm => &["version", "--short"],
@@ -84,7 +87,7 @@ impl Tool {
         match self {
             Self::Git => Some([MINIMUM_GIT.0.into(), MINIMUM_GIT.1.into(), 0]),
             Self::Cargo => version_numbers(env!("CARGO_PKG_RUST_VERSION")),
-            Self::Docker | Self::Kind | Self::Kubectl | Self::Helm => None,
+            Self::Npm | Self::Docker | Self::Kind | Self::Kubectl | Self::Helm => None,
         }
     }
 
@@ -98,6 +101,7 @@ impl Tool {
                 "Install Rust {} or newer from https://rustup.rs.",
                 env!("CARGO_PKG_RUST_VERSION")
             ),
+            Self::Npm => "Install Node.js with npm from https://nodejs.org/.".into(),
             Self::Docker => "Install Docker from https://docs.docker.com/get-docker/.".into(),
             Self::Kind => "Install kind from https://kind.sigs.k8s.io/.".into(),
             Self::Kubectl => "Install kubectl from https://kubernetes.io/docs/tasks/tools/.".into(),
@@ -237,7 +241,9 @@ pub(crate) fn run(
     }
 
     for tool in Tool::ALL {
-        if tool == Tool::Cargo && !matches!(owner, Owner::Cargo(_)) {
+        if (tool == Tool::Cargo && !matches!(owner, Owner::Cargo(_)))
+            || (tool == Tool::Npm && !matches!(owner, Owner::Npm(_)))
+        {
             continue;
         }
         let surfaces = SURFACES
@@ -290,6 +296,10 @@ fn installation(owner: &Owner, policy: &Policy) -> Vec<(String, String)> {
         Owner::Pinned(install, pin) => (
             format!("Cargo, in {}, pinned to {pin}", install.root.display()),
             Some("inactive for a pinned installation"),
+        ),
+        Owner::Npm(install) => (
+            format!("npm, in {}", install.prefix.display()),
+            Some("inactive for an npm installation"),
         ),
         Owner::Unconfirmed(reason) => (
             format!("unconfirmed, because {reason}"),

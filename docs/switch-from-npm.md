@@ -4,6 +4,20 @@ The Rust `ix` uses the settings, keyring entries and clusters of the npm `ix`
 where they are. Only the age store changes hands, and only when you say so. The
 npm `ix` is the TypeScript version of `@agent-ix/ix`, up to 0.10.3.
 
+## Install the Rust `ix`
+
+On Linux and macOS, x64 or arm64, run one of these commands. Both replace version
+0.10.3 in the same place:
+
+```sh
+npm install -g @agent-ix/ix@latest
+ix update --registry https://registry.npmjs.org/
+```
+
+A plain `ix update` in version 0.10.3 looks in another registry. It fails and keeps
+version 0.10.3. On another platform, such as Windows, stay on version 0.10.3. The
+installation of a later version fails there and leaves it in place.
+
 ## Take over the age store
 
 Skip this section if your credentials are in the operating-system keyring. The
