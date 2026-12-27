@@ -9,6 +9,13 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+#[path = "support/approval.rs"]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "failed fixture IO fails the test"
+)]
+mod approval;
 #[path = "support/package.rs"]
 mod package;
 #[path = "support/stack.rs"]
@@ -19,6 +26,7 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -132,9 +140,14 @@ struct Operator(TempDir);
 impl Operator {
     fn create() -> Test<Self> {
         let operator = Self(TempDir::new()?);
-        for directory in ["home", "state/config.d", "work"] {
-            fs::create_dir_all(operator.path(directory))?;
+        for directory in ["home", "work"] {
+            fs::create_dir(operator.path(directory))?;
         }
+        // ix refuses a configuration directory that a group can write.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(operator.path("state/config.d"))?;
         fs::write(
             operator.path("state/config.d/local.yaml"),
             "cluster:\n  defaultTags: []\n",
@@ -561,7 +574,7 @@ fn ephemeral_probe_child() -> Test {
 }
 
 #[test]
-#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
+#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
 #[trace("FR-185-AC-9")]
 fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -570,9 +583,8 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
         .add(package::source(operator.0.path())?)?;
     stack::publish_services(operator.0.path(), "1.0.0")?;
     stack::publish_stack(operator.0.path(), "1.0.0", stack::API_DEFAULTS)?;
-    run(operator
-        .ix(&["install", stack::STACK])
-        .env("IX_APPROVED_RELEASE", format!("{}@1.0.0", stack::STACK)))?;
+    let installed = approval::answer(operator.ix(&["install", stack::STACK]), "y");
+    assert!(installed.status.success(), "{installed:?}");
     let meeting = operator.path("meeting");
     fs::create_dir(&meeting)?;
 

@@ -11,17 +11,25 @@
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+#[path = "support/approval.rs"]
+#[allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "failed fixture IO fails the test"
+)]
+mod approval;
 #[path = "support/package.rs"]
 mod package;
+#[path = "local_kind/shorthand.rs"]
+mod shorthand;
 #[path = "support/stack.rs"]
 #[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
 mod stack;
-#[path = "local_kind/shorthand.rs"]
-mod shorthand;
 
 use std::error::Error;
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -546,9 +554,14 @@ impl Operator {
     /// Install a synthetic stack whose charts have no workload.
     fn create() -> Test<Self> {
         let operator = Self(TempDir::new()?);
-        for directory in ["home", "state/config.d", "work"] {
-            fs::create_dir_all(operator.path(directory))?;
+        for directory in ["home", "work"] {
+            fs::create_dir(operator.path(directory))?;
         }
+        // ix refuses a configuration directory that a group can write.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(operator.path("state/config.d"))?;
         fs::write(
             operator.path("state/config.d/local.yaml"),
             "cluster:\n  defaultTags: []\n",
@@ -563,9 +576,8 @@ impl Operator {
             .add(package::source(operator.0.path())?)?;
         stack::publish_services(operator.0.path(), "1.0.0")?;
         stack::publish_stack(operator.0.path(), "1.0.0", stack::API_DEFAULTS)?;
-        run(operator
-            .ix(&["install", stack::STACK])
-            .env("IX_APPROVED_RELEASE", format!("{}@1.0.0", stack::STACK)))?;
+        let installed = approval::answer(operator.ix(&["install", stack::STACK]), "y");
+        assert!(installed.status.success(), "{installed:?}");
         Ok(operator)
     }
 
@@ -641,7 +653,7 @@ impl Drop for Operator {
 }
 
 #[test]
-#[ignore = "needs Docker, kind, kubectl and Helm; creates two throwaway clusters"]
+#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl and Helm; creates two throwaway clusters"]
 #[trace(
     "FR-185-AC-1",
     "FR-185-AC-2",
