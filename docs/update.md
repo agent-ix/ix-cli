@@ -16,8 +16,8 @@ ix doctor                    # check the installation and its external tools
 
 `ix update` installs the version behind the `latest` tag on
 `https://registry.npmjs.org/` if it is newer than yours. It uses the npm of the same
-prefix, or else the first one on `PATH`. It ignores another registry that npm has for the `@agent-ix` scope. An
-installation in a project directory is not updated.
+prefix, or else the first one on `PATH`. It ignores another registry that npm has
+for the `@agent-ix` scope. An installation in a project directory is not updated.
 
 `ix` keeps a copy of the package until the new `ix` command runs. If it does not run, `ix`
 restores the copy and returns `update_rolled_back`. After an update, the report
