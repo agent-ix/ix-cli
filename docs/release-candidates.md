@@ -99,6 +99,8 @@ platform builds on its own runner, installs its archive into an empty directory 
 starts the binary. The last job assembles the npm packages. Download the artifact
 `candidate` from the run. It holds the small downloads, the npm packages and
 `candidate.json`. The artifacts `standard-<target>` hold the standard downloads.
+If the job `Copy the starter set` fails, the run still succeeds, but it has no
+standard downloads. Correct the official catalog, then run the workflow again.
 To publish both kinds, attach their archives and records to the GitHub release of the
 version.
 
