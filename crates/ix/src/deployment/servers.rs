@@ -30,7 +30,7 @@ pub(super) fn search(
         .map_or(0, |duration| duration.as_secs());
     Marketplace::try_new(
         systems.catalog_sources(roots)?,
-        catalog_cache(roots),
+        catalog_cache(roots)?,
         fetcher,
     )?
     .search_servers(SearchRequest {

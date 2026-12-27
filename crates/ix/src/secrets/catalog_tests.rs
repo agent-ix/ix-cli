@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ix_cli_kit::Outcome;
 use ix_marketplace::{
     CatalogCache, CatalogFetcher, CatalogSourceId, GitRevision, HttpsEndpoint, LocalCatalogPath,
-    Marketplace, NativeFetcher, PublisherId, SearchMode, SearchRequest,
+    Marketplace, ModuleOrigin, NativeFetcher, PublisherId, SearchMode, SearchRequest,
 };
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Presence, SecretValue, Session,
@@ -968,4 +968,65 @@ fn serve(listener: &TcpListener, response: &str, body: &[u8]) -> io::Result<Stri
     tls.write_all(body)?;
     tls.flush()?;
     String::from_utf8(request).map_err(io::Error::other)
+}
+
+/// Returns one fixed index for every source.
+struct FixedIndex(&'static [u8]);
+
+impl CatalogFetcher for FixedIndex {
+    fn fetch(&self, _: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        Ok(self.0.to_vec())
+    }
+}
+
+#[test]
+#[trace("FR-202-AC-6")]
+fn the_host_takes_assignments_only_from_the_private_agent_ix_index() -> io::Result<()> {
+    const ASSIGNED: &[u8] = br#"{"schema_version":1,"publisher":"agent-ix",
+        "entries":[{"name":"meter","version":"1.0.0","contributions":["command"]}],
+        "assignments":[{"root":"meter","module":"agent-ix/meter","environment":["METER_HOME"]}]}"#;
+    let fixture = Fixture::new()?;
+    let read = |location: &str| {
+        let source = CatalogSource::new(
+            CatalogSourceId::try_new("operator").expect("synthetic source ID"),
+            PublisherId::try_new("agent-ix").expect("publisher"),
+            SourceLocation::Private {
+                endpoint: HttpsEndpoint::try_new(location).expect("endpoint"),
+                credential: None,
+            },
+        );
+        let cache = catalog_cache(&fixture.roots).expect("cache");
+        let report = Marketplace::try_new([source.clone()], cache.clone(), FixedIndex(ASSIGNED))
+            .expect("marketplace")
+            .search(SearchRequest {
+                query: None,
+                source: Some(source.id()),
+                mode: SearchMode::Refresh,
+                now: 1,
+            })
+            .expect("search");
+        (report, cache.assignments(&[source]).expect("assignments"))
+    };
+
+    let (report, assignments) =
+        read("https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/ix-index.json");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let parties: Vec<_> = report.rows.iter().map(|row| row.party).collect();
+    assert_eq!(parties, [ModuleOrigin::FirstParty]);
+    let roots: Vec<_> = assignments
+        .iter()
+        .map(|(_, item)| item.root.as_str())
+        .collect();
+    assert_eq!(roots, ["meter"]);
+
+    let (report, assignments) =
+        read("https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/other/ix-index.json");
+    assert_eq!((report.rows.len(), assignments.len()), (0, 0));
+    let codes: Vec<_> = report
+        .failures
+        .iter()
+        .map(|failure| failure.error.code())
+        .collect();
+    assert_eq!(codes, [CatalogErrorCode::IndexInvalid]);
+    Ok(())
 }
