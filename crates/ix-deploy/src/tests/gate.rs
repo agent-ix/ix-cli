@@ -252,6 +252,7 @@ fn a_render_names_its_images_unless_a_pod_reads_the_registry_on_every_start() ->
                 release,
                 workload: None,
                 bundled: false,
+                operator: false,
             },
             RenderMode::Install,
         );

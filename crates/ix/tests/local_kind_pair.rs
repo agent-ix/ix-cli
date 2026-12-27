@@ -617,11 +617,8 @@ fn ephemeral_probe_child() -> Test {
     fixture_child()
 }
 
-#[test]
-#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
-#[trace("FR-185-AC-9")]
-fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
-    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+/// An operator with the synthetic stack installed, whose profile a throwaway cluster deploys.
+fn stack_operator() -> Test<Operator> {
     let operator = Operator::create()?;
     CatalogSources::new(operator.path("state/marketplace"))
         .add(package::source(operator.0.path())?)?;
@@ -629,6 +626,34 @@ fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
     stack::publish_stack(operator.0.path(), "1.0.0", stack::API_DEFAULTS)?;
     let installed = approval::answer(operator.ix(&["install", stack::STACK]), "y");
     assert!(installed.status.success(), "{installed:?}");
+    Ok(operator)
+}
+
+/// Run the end-to-end suite of another repository unchanged, such as `platform-test-kit`.
+#[test]
+#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and an executable suite in IX_TEST_SUITE; creates one throwaway cluster"]
+#[trace("FR-185-AC-1")]
+fn a_given_suite_passes_in_a_throwaway_cluster() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let suite = std::env::var_os("IX_TEST_SUITE").ok_or("set IX_TEST_SUITE to an executable")?;
+    let operator = stack_operator()?;
+    let status = operator
+        .ix(&["local", "ephemeral", "run", "--skip-auth"])
+        .args(["--profile", &format!("{}:development", stack::STACK)])
+        .arg("--")
+        .arg(suite)
+        .status()?;
+    run(&mut operator.ix(&["local", "ephemeral", "cleanup"]))?;
+    assert!(status.success(), "{status}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
+#[trace("FR-185-AC-9")]
+fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let operator = stack_operator()?;
     let meeting = operator.path("meeting");
     fs::create_dir(&meeting)?;
 
