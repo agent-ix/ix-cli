@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::ArgMatches;
-use ix_marketplace::lifecycle::{LifecycleCode, LifecycleError};
+use ix_marketplace::lifecycle::{AuthorityStore, LifecycleCode, LifecycleError};
 use ix_marketplace::{InstallScope, Marketplace, NativeFetcher};
 use ix_trace_rs::implements;
 
@@ -18,7 +18,7 @@ use crate::dispatch::{InvocationOutput, write_output};
 use crate::lifecycle::{artifact_access, project_directory, resolve, write_json};
 use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources};
 
-#[implements("FR-115-AC-8")]
+#[implements("FR-115-AC-8", "FR-133-AC-6")]
 pub(crate) fn run(
     args: &ArgMatches,
     fetcher: fn() -> NativeFetcher<'static>,
@@ -39,6 +39,8 @@ pub(crate) fn run(
         Some(project) => InstallScope::project(roots.user(), project),
         None => InstallScope::user(roots.user()),
     }?;
+    // Reading a catalog publishes to the same state and cannot name what is damaged.
+    AuthorityStore::new(&scope).check_approval()?;
     let credentials = CatalogCredentials::new(&roots);
     let marketplace = Marketplace::try_new(
         configured_sources(roots.user())?,

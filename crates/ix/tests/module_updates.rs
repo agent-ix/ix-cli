@@ -242,6 +242,73 @@ fn a_catalog_install_reports_json_after_an_approval_on_the_terminal() -> Test {
     Ok(())
 }
 
+#[trace("FR-133-AC-6")]
+#[test]
+fn a_command_that_reads_a_catalog_names_damaged_state_first() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    site.publish("beta", "1.0.0", "*", &[])?;
+    site.approve(&["install", "agent-ix/alpha"]);
+    site.publish("alpha", "1.1.0", "*", &[])?;
+    let linked = site.linkable("gamma", "1.0.0")?;
+    let linked = linked.to_str().ok_or("the path is not text")?;
+    let lockfile = site.0.path().join("module.lock");
+    let output = lockfile.to_str().ok_or("the path is not text")?;
+    let closure = site.0.path().join("closure.lock");
+    let closure = closure.to_str().ok_or("the path is not text")?;
+    let locked = site.run(&["modules", "lock", "agent-ix/beta", "--output", closure])?;
+    assert!(locked.status.success(), "{locked:?}");
+
+    let refusals = |reason: Option<&str>| -> Test {
+        for args in [
+            &["install", "agent-ix/beta"][..],
+            &["install", "--lock", closure],
+            &["link", linked],
+            &["link", linked, "--dependency-lock", closure],
+            &["modules", "lock", "agent-ix/beta", "--output", output],
+            &["update", "--modules"],
+            &["modules", "--outdated"],
+        ] {
+            let refused = site.run(&[&["--diagnostics-format", "json"], args].concat())?;
+            assert!(!refused.status.success(), "{args:?}: {refused:?}");
+            assert!(refused.stdout.is_empty(), "{args:?}: {refused:?}");
+            let records = String::from_utf8(refused.stderr)?;
+            let last: Value = serde_json::from_str(records.lines().last().ok_or("no record")?)?;
+            assert_eq!(
+                last.get("kind"),
+                Some(&json!("state_invalid")),
+                "{args:?}: {last}"
+            );
+            if let Some(reason) = reason {
+                assert_eq!(last.get("reason"), Some(&json!(reason)), "{args:?}: {last}");
+                let remedy = last.get("remedy").and_then(Value::as_str);
+                assert!(
+                    remedy.is_some_and(|text| text.contains("ix modules repair")),
+                    "{args:?}: {last}"
+                );
+            }
+        }
+        assert!(!lockfile.try_exists()?);
+        Ok(())
+    };
+    let record = site
+        .0
+        .path()
+        .join("state/module-lifecycle/v1/authority.json");
+    fs::remove_file(record.with_extension("lock"))?;
+    refusals(Some("authority_lock_missing"))?;
+    assert!(site.run(&["modules", "repair"])?.status.success());
+
+    let valid = fs::read(&record)?;
+    fs::write(&record, b"{}")?;
+    refusals(None)?;
+    fs::write(&record, valid)?;
+    assert_eq!(site.active()?, versions(&[("alpha", "1.0.0")]));
+    site.approve(&["update", "--modules"]);
+    assert_eq!(site.active()?, versions(&[("alpha", "1.1.0")]));
+    Ok(())
+}
+
 #[trace("FR-188-AC-5")]
 #[test]
 fn a_module_that_needs_a_newer_host_does_not_hold_back_the_others() -> Test {

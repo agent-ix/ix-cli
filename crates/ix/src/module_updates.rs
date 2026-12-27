@@ -105,14 +105,18 @@ fn installed(scope: &InstallScope) -> Result<Vec<ModuleListing>, LifecycleError>
 }
 
 /// Fetch every source once, so that later resolutions read one set of snapshots.
+#[implements("FR-133-AC-6")]
 fn refresh(
     marketplace: &Marketplace<NativeFetcher<'_>>,
+    authority: &AuthorityStore,
     offline: bool,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<SearchMode, HostError> {
     if offline {
         return Ok(SearchMode::Offline);
     }
+    // Reading a catalog publishes to the same state and cannot name what is damaged.
+    authority.check_approval()?;
     let found = marketplace.search(SearchRequest {
         query: None,
         source: None,
@@ -220,7 +224,8 @@ pub(crate) fn outdated(
             catalog_cache(&roots),
             fetcher().with_credentials(&credentials),
         )?;
-        let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
+        let authority = AuthorityStore::new(&scope);
+        let mode = refresh(&marketplace, &authority, args.get_flag("offline"), output)?;
         let admission = crate::installed::admission()?;
         let pins = ModulePins::new(&scope).read()?;
         let select = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
@@ -411,7 +416,7 @@ pub(crate) fn update(
         cache.clone(),
         fetcher().with_credentials(&credentials),
     )?;
-    let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
+    let mode = refresh(&marketplace, &authority, args.get_flag("offline"), output)?;
     let pins = ModulePins::new(&scope).read()?;
     let resolver = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
         select(

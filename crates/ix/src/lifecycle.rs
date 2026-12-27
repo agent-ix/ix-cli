@@ -198,6 +198,8 @@ fn change(
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install" | "link"]) {
+        // Reading a catalog publishes to the same state and cannot name what is damaged.
+        authority.check_approval()?;
         configured_sources(roots.user())?
     } else {
         Vec::new()

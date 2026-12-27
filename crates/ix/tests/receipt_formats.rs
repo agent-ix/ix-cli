@@ -343,13 +343,16 @@ fn version_one(text: &str) -> String {
     }
 }
 
-/// Rewrites a catalog install to the records that `rust-v0.1.0` wrote.
+/// Rewrites the module state to the records that `rust-v0.1.0` wrote.
 fn restore_original_records(site: &Site) -> Test {
     let authority = site.state.join("module-lifecycle/v1/authority.json");
     let mut record: Value = serde_json::from_slice(&fs::read(&authority)?)?;
     let members = record.as_object_mut().ok_or("authority")?;
-    members.insert("version".into(), json!(1));
-    members.remove("registrations").ok_or("registrations")?;
+    // Only a catalog approval raises the version of this record.
+    if members.insert("version".into(), json!(1)) == Some(json!(2)) {
+        members.remove("registrations").ok_or("registrations")?;
+    }
+    assert!(!members.contains_key("registrations"));
     fs::write(&authority, record.to_string())?;
     let current = site.active_path()?;
     for entry in fs::read_dir(current.parent().ok_or("generations")?)? {
@@ -368,6 +371,48 @@ fn restore_original_records(site: &Site) -> Test {
             assert_eq!(receipt.len(), 8, "{receipt:?}");
         }
         fs::write(&path, text)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-060-AC-5", "FR-214-AC-9")]
+fn an_original_link_keeps_its_receipt_activation_and_grant_and_starts() -> Test {
+    for scope in [&[][..], &["--project"]] {
+        let site = Site::new()?;
+        site.link(scope)?;
+        site.approve(&[GRANT, scope].concat());
+        let read = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+            let output = site.run(args)?;
+            assert!(output.status.success(), "{output:?}");
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+        let inventory = [&["modules", "--json"][..], scope].concat();
+        let authority = ["modules", "authority", "--json"];
+        let (listed, decided) = (read(&inventory)?, read(&authority)?);
+        assert!(
+            listed
+                .pointer("/0/activation")
+                .is_some_and(|id| !id.is_null())
+        );
+        assert!(decided.pointer("/trust/0/id").is_some(), "{decided}");
+        assert!(decided.pointer("/grants/0/id").is_some(), "{decided}");
+
+        restore_original_records(&site)?;
+        let original = capture(&site.state)?;
+        assert_eq!(read(&inventory)?, listed);
+        assert_eq!(read(&authority)?, decided);
+        assert_eq!(site.run(RUN)?.status.code(), Some(7));
+        assert_eq!(capture(&site.state)?, original, "reading changed the state");
+
+        // The next change keeps the decisions of the original release.
+        let directory = site.root.path().join("linked");
+        let manifest = MANIFEST.replace("1.0.0", "1.0.1");
+        fs::write(directory.join("ix-module.toml"), manifest)?;
+        let link = ["link", directory.to_str().ok_or("link path")?, "--inactive"];
+        site.approve(&[&link, scope].concat());
+        assert_eq!(site.run(RUN)?.status.code(), Some(7));
+        assert_eq!(read(&authority)?.get("grants"), decided.get("grants"));
     }
     Ok(())
 }
