@@ -134,6 +134,9 @@ pub enum ConfigError {
     /// A settings file was accessible to non-owners.
     #[error("Configuration file must be owner-only: {}.", .0.display())]
     UnsafePermissions(PathBuf),
+    /// The directory is owned by another user or lets group or other users write settings.
+    #[error("Configuration directory must be owned by you and only writable by you: {}. For a directory you own, use `chmod 755` or `chmod 700` on that directory.", .0.display())]
+    UnsafeDirectoryPermissions(PathBuf),
     /// A symlink or special file occupied the requested path.
     #[error("Configuration path is not a regular file: {}.", .0.display())]
     UnsafeFile(PathBuf),
@@ -181,7 +184,9 @@ impl ConfigError {
             Self::InvalidDeclaration(_) => ErrorCode::InvalidDeclaration,
             Self::InvalidYaml(_) => ErrorCode::InvalidYaml,
             Self::InvalidField { .. } => ErrorCode::InvalidField,
-            Self::UnsafePermissions(_) => ErrorCode::UnsafePermissions,
+            Self::UnsafePermissions(_) | Self::UnsafeDirectoryPermissions(_) => {
+                ErrorCode::UnsafePermissions
+            }
             Self::UnsafeFile(_) => ErrorCode::UnsafeFile,
             Self::FileTooLarge(_) => ErrorCode::FileTooLarge,
             Self::Io { .. } => ErrorCode::Io,

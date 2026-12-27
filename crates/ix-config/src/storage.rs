@@ -17,8 +17,8 @@ use crate::confirmation::{confirmed, encode_record, stamp_revision, stored_true}
 use crate::schema::Document;
 use crate::snapshot::{set_path, unregistered};
 use crate::{
-    CoercedSetting, ConfigError, ConfigRoots, ConfigSnapshot, Environment, FlagOverride, Namespace,
-    Origin, STATE_DIRECTORY, confirmation_record,
+    CoercedSetting, ConfigError, ConfigRoots, ConfigSnapshot, Environment, FileState, FlagOverride,
+    Namespace, Origin, STATE_DIRECTORY, confirmation_record,
 };
 
 /// Maximum number of bytes read from one namespace file.
@@ -94,8 +94,33 @@ impl<'a> ConfigStore<'a> {
     /// Read this invocation's resolved settings for a registered namespace.
     ///
     /// # Errors
-    /// Returns an error for an unregistered namespace or inconsistent schema.
+    /// Returns an error for an unregistered namespace, inconsistent schema, or unsafe user
+    /// directory ownership or permissions.
     pub fn snapshot(
+        &self,
+        name: &str,
+        env: &impl Environment,
+        flags: &[FlagOverride<'_>],
+    ) -> Result<ConfigSnapshot, ConfigError> {
+        let snapshot = self.diagnostic_snapshot(name, env, flags)?;
+        if let Some(path) = snapshot
+            .files()
+            .iter()
+            .find_map(|layer| match &layer.state {
+                FileState::Invalid(ConfigError::UnsafeDirectoryPermissions(path)) => Some(path),
+                _ => None,
+            })
+        {
+            return Err(ConfigError::UnsafeDirectoryPermissions(path.clone()));
+        }
+        Ok(snapshot)
+    }
+
+    /// Report settings layer failures without stopping inspection of subsequent layers.
+    ///
+    /// # Errors
+    /// Returns an error for an unregistered namespace or inconsistent schema.
+    pub fn diagnostic_snapshot(
         &self,
         name: &str,
         env: &impl Environment,
@@ -459,7 +484,7 @@ fn check_state_directory(path: &Path) -> Result<(), ConfigError> {
     {
         use std::os::unix::fs::MetadataExt as _;
         if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
-            return Err(ConfigError::UnsafePermissions(parent.into()));
+            return Err(ConfigError::UnsafeDirectoryPermissions(parent.into()));
         }
     }
     Ok(())
