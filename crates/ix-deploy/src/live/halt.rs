@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::{DeployEvent, LiveSession, is_owned, metadata, recorded};
 use crate::error::{conflict, unavailable};
-use crate::gate::{self, Admission, Operation};
+use crate::gate::{Admission, Operation};
 use crate::kube::object_version;
 use crate::plan::{UNREADABLE, refusal};
 use crate::revision::{self, Revision, RevisionState};
@@ -99,7 +99,9 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     /// Refuses uncertain release history or an unconfirmed uninstall.
     #[implements("FR-162-AC-13")]
     pub fn remove_release(&mut self, key: &ReleaseKey) -> Result<HaltOutcome, DeployError> {
-        let result = gate::require_supported_platform()
+        let result = self
+            .privacy
+            .require()
             .and_then(|()| self.check_helm())
             .and_then(|()| self.check_interrupted())
             .and_then(|()| self.uninstall(key, None, None, &mut Vec::new()));
@@ -139,7 +141,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         releases: &[HaltTarget],
         delete_claims: bool,
     ) -> Result<HaltReport, DeployError> {
-        gate::require_supported_platform()?;
+        self.privacy.require()?;
         self.check_helm()?;
         let mut report = HaltReport::default();
         for target in releases {
@@ -221,7 +223,6 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         expected_tunnel: Option<&super::TunnelRevision>,
         kept: &mut Vec<ObjectKey>,
     ) -> Result<HaltOutcome, DeployError> {
-        gate::require_supported_platform()?;
         let revisions = self.revisions(key)?;
         if let Some(expected) = expected_tunnel
             && !revisions

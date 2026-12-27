@@ -36,19 +36,34 @@ use workers::{Connection, Connections, Stop};
 use crate::DeployError;
 use crate::error::unavailable;
 
-/// Refuse a guarded Helm command on a platform where its temporary kubeconfig cannot be
-/// kept private to the owner.
-///
-/// # Errors
-/// Fails on every platform without Unix file modes.
-#[implements("FR-160-AC-10")]
-pub(crate) fn require_supported_platform() -> Result<(), DeployError> {
-    if cfg!(unix) {
-        Ok(())
-    } else {
-        Err(unavailable(
-            "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
-        ))
+/// Whether the temporary kubeconfig of a guarded Helm command can be kept private.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KubeconfigPrivacy {
+    /// The file system API restricts the file to its owner.
+    OwnerOnly,
+    /// No such restriction can be guaranteed.
+    Unavailable,
+}
+
+impl KubeconfigPrivacy {
+    /// The guarantee of this platform. Only Unix file modes give one.
+    pub(crate) const fn host() -> Self {
+        if cfg!(unix) {
+            Self::OwnerOnly
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    /// Admit guarded Helm commands only with a private kubeconfig.
+    #[implements("FR-160-AC-10")]
+    pub(crate) fn require(self) -> Result<(), DeployError> {
+        match self {
+            Self::OwnerOnly => Ok(()),
+            Self::Unavailable => Err(unavailable(
+                "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
+            )),
+        }
     }
 }
 
@@ -67,7 +82,7 @@ pub(crate) fn run<T>(
     context: &str,
     command: impl FnOnce(&Path) -> T,
 ) -> Result<(T, Verdict), DeployError> {
-    require_supported_platform()?;
+    KubeconfigPrivacy::host().require()?;
     let failure = || unavailable("Cannot open the guarded Helm endpoint.");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| failure())?;
     listener.set_nonblocking(true).map_err(|_| failure())?;

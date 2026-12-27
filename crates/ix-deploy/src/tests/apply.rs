@@ -123,6 +123,8 @@ struct Session {
     unreadable: bool,
     /// Secret names that no declared source can supply.
     unresolved: BTreeSet<String>,
+    /// Final reports in the order received.
+    finished: Vec<(ReleaseKey, Outcome)>,
     log: Log,
 }
 
@@ -151,6 +153,7 @@ impl Session {
             watches: 0,
             unreadable: false,
             unresolved: BTreeSet::new(),
+            finished: Vec::new(),
             log,
         })
     }
@@ -183,6 +186,10 @@ impl ApplySession for Session {
         } else {
             Err(failure(DeployErrorCode::Unavailable))
         }
+    }
+
+    fn finished(&mut self, report: &ApplyReport) {
+        self.finished.push((report.key.clone(), report.outcome));
     }
 
     fn preflight(
@@ -598,6 +605,11 @@ fn an_unsupported_platform_fails_every_release_before_a_lookup_or_effect() -> Te
         assert_eq!(report.diagnostic, Some("deploy_unavailable"));
         assert!(!report.helm_started);
     }
+    let finished = reports
+        .iter()
+        .map(|report| (report.key.clone(), report.outcome))
+        .collect::<Vec<_>>();
+    assert_eq!(session.finished, finished);
     assert_eq!(session.take_log(), [] as [String; 0]);
     Ok(())
 }

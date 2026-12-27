@@ -667,8 +667,8 @@ impl Plan {
         result
     }
 
-    /// One failed report per release for a refusal before the preflight.
-    fn refused(&self, error: &DeployError) -> Vec<ApplyReport> {
+    /// Finish every release with one failed report for a refusal before the preflight.
+    fn refused(&self, provider: &mut impl ApplySession, error: &DeployError) -> Vec<ApplyReport> {
         self.releases
             .iter()
             .map(|release| {
@@ -680,6 +680,7 @@ impl Plan {
                     Outcome::Failed,
                 );
                 report.message = Some(error.to_string());
+                provider.finished(&report);
                 report
             })
             .collect()
@@ -691,7 +692,7 @@ impl Plan {
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
         if let Err(error) = provider.apply_available() {
-            return Ok(self.refused(&error));
+            return Ok(self.refused(provider, &error));
         }
         if self.releases.iter().any(|release| release.scope.is_none()) {
             return Err(unavailable(
