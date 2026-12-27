@@ -21,7 +21,7 @@ fn sha256(bytes: &[u8]) -> Result<ArtifactDigest, Box<dyn Error>> {
     Ok(ArtifactDigest::try_new(&value)?)
 }
 
-/// A service of the namespace `apps` in the repository `charts/<name>`.
+/// A service in the repository `charts/<name>`.
 pub(crate) struct Published {
     pub(crate) chart: Chart,
     manifest: Vec<u8>,
@@ -30,7 +30,11 @@ pub(crate) struct Published {
 
 impl Published {
     /// Package the files below the directory of the chart.
-    pub(crate) fn new(name: &str, files: &[(&str, &str)]) -> Result<Self, Box<dyn Error>> {
+    pub(crate) fn new(
+        name: &str,
+        namespace: &str,
+        files: &[(&str, &str)],
+    ) -> Result<Self, Box<dyn Error>> {
         let compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(compressed);
         for (file, text) in files {
@@ -51,7 +55,7 @@ impl Published {
             }],
             "annotations": {
                 "org.agent-ix.deployable": "service",
-                "org.agent-ix.namespace": "apps",
+                "org.agent-ix.namespace": namespace,
             },
         })
         .to_string()
@@ -66,7 +70,7 @@ impl Published {
                 },
                 metadata: DeploymentMetadata {
                     role: DeployableRole::Service,
-                    namespace: Namespace::try_new("apps")?,
+                    namespace: Namespace::try_new(namespace)?,
                     title: None,
                     category: None,
                     tags: vec![],

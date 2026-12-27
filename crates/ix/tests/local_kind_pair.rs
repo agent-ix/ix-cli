@@ -166,6 +166,20 @@ impl Operator {
         self.0.path().join(relative)
     }
 
+    /// Put one chart in the host cache, as a discovery and a download would.
+    fn publish(&self, published: &Published) -> Test {
+        let pin = &published.chart.pin;
+        let cache = self.path("state/cache/deployments");
+        ChartPackages::new(cache.join("charts")).package(Some(published), pin.clone())?;
+        ChartCache::new(cache.join("metadata")).load(
+            published,
+            &pin.organization,
+            DiscoveryMode::Refresh,
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        )?;
+        Ok(())
+    }
+
     /// Write one settings file. ix reads only a file that no other user can read.
     fn settings(&self, name: &str, text: &str) -> Test {
         let file = self.path("state/config.d").join(name);
@@ -816,6 +830,135 @@ fn an_interrupted_init_resumes_and_a_covered_certificate_is_not_reissued() -> Te
     Ok(())
 }
 
+/// An identity service with the parts that init uses: the settings, the container and the
+/// administrator command. Only the program behind the command is synthetic.
+const IDENTITY: &str = r#"apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: identity-config
+data:
+  IDENTITY_PUBLIC_BASE_URL: {{ .Values.global.publicBaseUrl | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: identity-program
+data:
+  python: |
+    #!/bin/sh
+    # python -m identity.cli init-admin --output json --email ADDRESS
+    test "$2 $3" = "identity.cli init-admin" || exit 64
+    if ! mkdir /state/admin; then
+      echo '{"error":"admin_exists"}' >&2
+      exit 2
+    fi
+    expires=$(date -u -d "@$(($(date +%s) + 3600))" +%Y-%m-%dT%H:%M:%SZ)
+    printf '{"user_id":"d55b9574-9bd5-4d8a-98fb-25706ded5d1c","email":"%s","username":"admin",' "$7"
+    printf '"password":"synthetic-once","expires_at":"%s","login_url":"http://ignored.test"}' "$expires"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity
+spec:
+  selector:
+    matchLabels: {app: identity}
+  template:
+    metadata:
+      labels: {app: identity}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: fastapi
+          image: busybox:1.36
+          command: [sh, -c, 'echo "$IDENTITY_PUBLIC_BASE_URL" > /state/index.html; exec httpd -f -p 8080 -h /state']
+          env: [{name: PATH, value: "/program:/bin:/usr/bin"}]
+          envFrom: [{configMapRef: {name: identity-config}}]
+          volumeMounts: [{name: program, mountPath: /program}, {name: state, mountPath: /state}]
+      volumes:
+        - name: program
+          configMap: {name: identity-program, defaultMode: 0555}
+        - name: state
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: identity
+spec:
+  selector: {app: identity}
+  ports: [{port: 80, targetPort: 8080}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: identity
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [identity.pair.test]
+  rules:
+    - host: identity.pair.test
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: identity, port: {number: 80}}}
+"#;
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
+#[trace("FR-055-AC-6", "FR-096-AC-1", "FR-096-AC-4", "FR-184-AC-6")]
+fn an_init_with_identity_seeds_the_administrator_once() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    pair.operator.publish(&Published::new(
+        "auth",
+        "auth",
+        &[
+            ("Chart.yaml", "apiVersion: v2\nname: auth\nversion: 1.0.0\n"),
+            ("values.yaml", "global: {}\n"),
+            ("templates/identity.yaml", IDENTITY),
+        ],
+    )?)?;
+    pair.operator.settings(
+        "local.yaml",
+        "domain:\n  publicBaseUrl: https://identity.pair.test\n",
+    )?;
+    let init = pair.ix(name, &["local", "init"])?;
+    let port = https_port(&init)?;
+    // The links of identity and the published login name the port of this cluster.
+    let address = format!("https://identity.pair.test:{port}");
+    assert_eq!(page("identity", &port)?.trim(), address);
+    assert!(init.contains(&format!("{address}/login")), "{init}");
+    assert!(init.contains("admin@pair.test"), "{init}");
+    let published = || {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(pair.kubeconfig())
+            .args(["--context", &format!("kind-{name}"), "-n", "system"])
+            .args(["get", "secret", "admin-bootstrap", "-o"])
+            .arg("go-template={{.metadata.uid}} {{.metadata.resourceVersion}} {{base64decode .data.password}} {{base64decode .data.login_url}}"))
+    };
+    let first = published()?;
+    assert!(
+        first.ends_with(&format!(" synthetic-once {address}/login")),
+        "{first}"
+    );
+
+    // A second init cannot prove the earlier seed, so it says so and changes no credential.
+    let again = pair.route(name, &["local", "init"]).output()?;
+    assert!(!again.status.success(), "{}", text(&again));
+    assert!(
+        text(&again).contains("An administrator already exists."),
+        "{}",
+        text(&again)
+    );
+    assert_eq!(published()?, first);
+    Ok(())
+}
+
 /// The pinned releases that init installs.
 const RELEASES: [(&str, &str); 2] = [
     (
@@ -854,21 +997,14 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
     }
     let published = Published::new(
         "web",
+        "apps",
         &[
             ("Chart.yaml", "apiVersion: v2\nname: web\nversion: 1.0.0\n"),
             ("values.yaml", "marker: offline\n"),
             ("templates/all.yaml", &WEB.replace("NAME", "web")),
         ],
     )?;
-    let pin = &published.chart.pin;
-    let cache = pair.operator.path("state/cache/deployments");
-    ChartPackages::new(cache.join("charts")).package(Some(&published), pin.clone())?;
-    ChartCache::new(cache.join("metadata")).load(
-        &published,
-        &pin.organization,
-        DiscoveryMode::Refresh,
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-    )?;
+    pair.operator.publish(&published)?;
 
     pair.operator
         .settings("local.yaml", "cluster:\n  extraApps: [web]\n")?;
