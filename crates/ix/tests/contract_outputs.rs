@@ -280,19 +280,15 @@ struct Listing {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Outdated {
-    installed: ix_marketplace::ArtifactIdentity,
-    receipt: ReceiptId,
-    #[serde(flatten)]
-    standing: Standing,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "standing", rename_all = "snake_case")]
-enum Standing {
-    Pinned,
+#[serde(tag = "standing", rename_all = "snake_case", deny_unknown_fields)]
+enum Outdated {
+    Pinned {
+        installed: ix_marketplace::ArtifactIdentity,
+        receipt: ReceiptId,
+    },
     Behind {
+        installed: ix_marketplace::ArtifactIdentity,
+        receipt: ReceiptId,
         available: semver::Version,
         #[serde(skip_serializing_if = "Option::is_none")]
         needs_host: Option<semver::VersionReq>,
@@ -615,12 +611,11 @@ fn module_pin_changes_are_json_for_an_installed_module() -> Test {
         let outdated: Vec<Outdated> =
             site.report(&["modules", "--outdated", "--offline", "--json"])?;
         if verb == "pin" {
-            let [held] = outdated.as_slice() else {
+            let [Outdated::Pinned { receipt, installed }] = outdated.as_slice() else {
                 return Err("expected one pinned module".into());
             };
-            assert_eq!(held.receipt, row.receipt);
-            assert_eq!(held.installed, row.artifact);
-            assert!(matches!(held.standing, Standing::Pinned));
+            assert_eq!(*receipt, row.receipt);
+            assert_eq!(installed, &row.artifact);
         } else {
             assert!(outdated.is_empty());
         }
