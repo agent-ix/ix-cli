@@ -332,7 +332,7 @@ fn catalog_install_report(
         return result.map(|_| exit).map_err(HostError::from);
     }
     match (report, result) {
-        (ModuleReport::Published(_), Ok(value)) => publication(&value, false, stdout),
+        (ModuleReport::Installed(_), Ok(value)) => publication(&value, false, stdout),
         (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
         (_, Err(error)) => Err(error.into()),
         (_, Ok(_)) => Err(HostError::InvalidInvocation(
