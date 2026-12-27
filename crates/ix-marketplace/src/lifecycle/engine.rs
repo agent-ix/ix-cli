@@ -348,35 +348,6 @@ impl InstallPlan {
         }
         Ok(InstallApproval(self.clone()))
     }
-
-    /// Reuses approval only when a retry drops roots from the exact approved
-    /// closure and keeps every retained artifact's provenance and edges.
-    #[must_use]
-    #[implements("FR-188-AC-5", "FR-060-AC-1")]
-    pub fn approval_for_subset(&self, approved: &InstallApproval) -> Option<InstallApproval> {
-        let earlier = &approved.0;
-        if self.scope != earlier.scope
-            || self.activate != earlier.activate
-            || self.origin != earlier.origin
-            || self.lock.platform() != earlier.lock.platform()
-            || !self
-                .lock
-                .roots()
-                .iter()
-                .all(|root| earlier.lock.roots().contains(root))
-        {
-            return None;
-        }
-        self.lock
-            .artifacts()
-            .iter()
-            .all(|node| {
-                let identity = node.identity();
-                earlier.lock.artifacts().contains(node)
-                    && self.registered_approval(identity) == earlier.registered_approval(identity)
-            })
-            .then(|| InstallApproval(self.clone()))
-    }
 }
 
 /// Host approval bound to one install action, scope, predecessor and lock.
@@ -634,6 +605,92 @@ impl<'a, A: Admission> Installer<'a, A> {
     #[implements("FR-062-AC-3")]
     pub fn plan_update(&self, baseline: &ScopePlan, lock: ResolutionLock) -> Result<InstallPlan> {
         self.plan_against(lock, true, None, Some(baseline))
+    }
+
+    /// Carries update approval to unchanged approved nodes and independently
+    /// retained, currently eligible roots. Changed dependency closures need fresh approval.
+    ///
+    /// # Errors
+    /// Returns a typed failure if the original predecessor or its authority cannot be read.
+    #[implements("FR-188-AC-5", "FR-060-AC-1")]
+    pub fn approval_for_update_retry(
+        &self,
+        plan: &InstallPlan,
+        approved: &InstallApproval,
+    ) -> Result<Option<InstallApproval>> {
+        let earlier = &approved.0;
+        if plan.scope != earlier.scope
+            || plan.scope.scope != *self.store.scope()
+            || !plan.activate
+            || !earlier.activate
+            || plan.origin != ArtifactOrigin::Catalog
+            || earlier.origin != ArtifactOrigin::Catalog
+            || plan.lock.platform() != earlier.lock.platform()
+            || !plan
+                .lock
+                .roots()
+                .iter()
+                .all(|root| earlier.lock.roots().contains(root))
+        {
+            return Ok(None);
+        }
+        let retained: Vec<_> = plan
+            .lock
+            .artifacts()
+            .iter()
+            .filter(|node| {
+                !earlier.lock.artifacts().contains(node)
+                    || plan.registered_approval(node.identity())
+                        != earlier.registered_approval(node.identity())
+            })
+            .collect();
+        if retained.is_empty() {
+            return Ok(Some(InstallApproval(plan.clone())));
+        }
+
+        let authority = self.authority.read()?;
+        let gate = self.store.read_guard()?;
+        let snapshot = self.snapshot(gate.is_some())?;
+        stale(snapshot.id, &plan.scope)?;
+        for node in retained {
+            let module = &node.identity().module;
+            // An unapproved change can only be the exact retention of a
+            // standalone active module, never a different dependency.
+            if !node.dependencies().is_empty()
+                || !plan.lock.roots().contains(module)
+                || plan
+                    .lock
+                    .artifacts()
+                    .iter()
+                    .any(|other| other.dependencies().contains(module))
+            {
+                return Ok(None);
+            }
+            let Some(active) = snapshot
+                .active
+                .iter()
+                .find(|active| &active.module == module)
+            else {
+                return Ok(None);
+            };
+            let receipt = snapshot.receipt(active.receipt).ok_or_else(invalid)?;
+            let provenance = receipt.registration.map(|registration| RegisteredApproval {
+                registration,
+                party: receipt.party,
+                review: receipt.review.clone(),
+                assignments: receipt.assignments.clone(),
+            });
+            if locked_node(receipt, self.store.scope())? != *node
+                || !receipt.dependencies.is_empty()
+                || provenance != plan.registered_approval(node.identity())
+                || self
+                    .check_activation(&snapshot, active, authority.as_ref())
+                    .is_err()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(InstallApproval(plan.clone())))
     }
 
     fn plan_against(

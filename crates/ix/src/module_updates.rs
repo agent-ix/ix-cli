@@ -488,7 +488,7 @@ impl Change<'_> {
     ) -> Result<Option<UpdateEvent<'static>>, HostError> {
         let mut held = BTreeSet::new();
         let mut refused: Vec<ModuleUpdate> = Vec::new();
-        let mut approved: Vec<InstallApproval> = Vec::new();
+        let mut approved: Option<InstallApproval> = None;
         loop {
             let update = match plan_update(self.statuses, &held, self.selection, resolver)? {
                 UpdatePlanning::NothingToMove if refused.is_empty() => {
@@ -503,10 +503,12 @@ impl Change<'_> {
             let plan = self
                 .installer
                 .plan_update(self.baseline, update.lock.clone())?;
-            let approval = if let Some(approval) = approved
-                .iter()
-                .find_map(|prior| plan.approval_for_subset(prior))
-            {
+            let reused = approved
+                .as_ref()
+                .map(|prior| self.installer.approval_for_update_retry(&plan, prior))
+                .transpose()?
+                .flatten();
+            let approval = if let Some(approval) = reused {
                 approval
             } else {
                 confirm_install(output, &plan, self.authority, &heading(&update), None)?
@@ -532,7 +534,7 @@ impl Change<'_> {
             if held.len() == count {
                 return Err(error.into());
             }
-            approved.push(approval);
+            approved = Some(approval);
             refused.push(update);
         }
     }
