@@ -275,7 +275,8 @@ fn an_interrupted_removal_ends_at_the_next_start_and_a_namesake_stays_private() 
     let mut exposed = public.map(str::to_owned);
     exposed.sort_unstable();
     assert_eq!(site.hosts()?, exposed);
-    assert_eq!(site.legacy()?, ["other"]);
+    // The bound entry stays until the removal.
+    assert_eq!(site.legacy()?, ["docs", "other"]);
     let release = site.revision("apps")?.0;
 
     // Kill the removal after Helm changed the route and before the intent is final.
@@ -290,6 +291,7 @@ fn an_interrupted_removal_ends_at_the_next_start_and_a_namesake_stays_private() 
     removal.wait()?;
     removed?;
     assert_eq!(early, None, "the removal ended before the interrupt");
+    assert_eq!(site.legacy()?, ["other"]);
     assert!(
         site.state()?.to_string().contains("removing"),
         "{}",
