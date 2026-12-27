@@ -90,7 +90,7 @@ fn raw_archive(members: &[Member<'_>]) -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
-/// Requires a refused extraction that preserves the prior generation and all outside files.
+/// Requires a refusal that preserves the prior activation and all outside files.
 fn refused_unchanged(
     fixture: &Fixture,
     package: &Package,
@@ -98,17 +98,42 @@ fn refused_unchanged(
     code: LifecycleCode,
     case: &str,
 ) {
-    let generation = fixture.installer().scope_plan().unwrap().generation();
+    let reader = fixture.installer();
+    let generation = reader.scope_plan().unwrap().generation();
+    let active = reader.bindings().unwrap();
+    assert_eq!(active.len(), 1, "{case}");
     let before = outside_lifecycle(fixture);
-    let staging = archive_staging(fixture);
-    let outcome = ModuleCandidate::open(&staging, &package.path, limits)
-        .map(|_| ())
-        .map_err(|error| error.code());
+    #[cfg(feature = "catalog-writer-draft")]
+    let (staging, outcome) = {
+        let installer = Installer::new(
+            fixture.catalog.scope.clone(),
+            &fixture.catalog,
+            &fixture.trust,
+            Some(&fixture.admission),
+            &fixture.reservations,
+            limits,
+        )
+        .unwrap();
+        let result = add(&installer, fixture.lock(&[package]), true, &Uninterrupted)
+            .map(|_| ())
+            .map_err(|error| error.code());
+        (fixture.root.join("module-lifecycle/v1/staging"), result)
+    };
+    #[cfg(not(feature = "catalog-writer-draft"))]
+    let (staging, outcome) = {
+        let staging = archive_staging(fixture);
+        let result = ModuleCandidate::open(&staging, &package.path, limits)
+            .map(|_| ())
+            .map_err(|error| error.code());
+        (staging, result)
+    };
     assert_eq!(outcome, Err(code), "{case}");
     assert_eq!(fs::read_dir(staging).unwrap().count(), 0, "{case}");
     assert_eq!(outside_lifecycle(fixture), before, "{case}");
-    let after = fixture.installer().scope_plan().unwrap().generation();
+    let reader = fixture.installer();
+    let after = reader.scope_plan().unwrap().generation();
     assert_eq!(after, generation, "{case}");
+    assert_eq!(reader.bindings().unwrap(), active, "{case}");
 }
 
 #[test]
