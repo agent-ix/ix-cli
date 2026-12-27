@@ -15,7 +15,6 @@ mod fixture;
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -104,10 +103,10 @@ fn a_closed_consumer_cannot_change_requests_or_disclose_a_provider_refusal() {
                 requests: Mutex::default(),
                 refuse,
             };
-            let (mut writer, reader) = UnixStream::pair().unwrap();
-            if closed {
-                reader.shutdown(std::net::Shutdown::Read).unwrap();
-            }
+            let (reader, mut writer) = io::pipe().unwrap();
+            // A closed pipe has no reader. Socket half-close can still accept
+            // buffered writes on macOS.
+            let _reader = (!closed).then_some(reader);
             let mut events = Vec::new();
             let outcome = publish(&site, &adapter, &Uninterrupted, &mut |event| {
                 let write = writer.write_all(b"effect");
