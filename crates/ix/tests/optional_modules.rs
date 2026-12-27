@@ -548,19 +548,8 @@ fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
         );
     }
     fs::write(&path, index.to_string()).unwrap();
-    let output = answer(site.command(&["install", "agent-ix/probe", "--json"]), "y");
+    let output = answer(site.command(&["install", "agent-ix/probe"]), "y");
     success(&output);
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        result.pointer("/plan/0/publisher"),
-        Some(&json!("agent-ix"))
-    );
-    assert_eq!(result.pointer("/plan/0/source"), Some(&json!("fixture")));
-    assert_eq!(result.pointer("/plan/0/party"), Some(&json!("community")));
-    assert_eq!(
-        result.pointer("/plan/0/review/reviewer"),
-        Some(&json!("Morgan"))
-    );
     let prompt = text(&output.stderr).split_whitespace().collect::<String>();
     for word in [
         "agent-ix/probe",
@@ -580,6 +569,7 @@ fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
     success(&listed);
     let rows: Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!(rows.pointer("/0/publisher"), Some(&json!("agent-ix")));
+    assert_eq!(rows.pointer("/0/artifact/source"), Some(&json!("fixture")));
     assert_eq!(rows.pointer("/0/party"), Some(&json!("community")));
     assert_eq!(rows.pointer("/0/review/reviewer"), Some(&json!("Morgan")));
 }
