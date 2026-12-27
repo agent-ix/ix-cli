@@ -51,7 +51,7 @@ target/x86_64-apple-darwin/release/examples/ix-dist archive \
 
 For Linux, run the two commands from [Build the archives](#build-the-archives) in
 an `ubuntu:22.04` container with `--platform linux/arm64` or `--platform
-linux/amd64`. Those binaries need glibc 2.35.
+linux/amd64`. Those binaries need glibc 2.34 or newer.
 
 ## Make the npm packages
 
