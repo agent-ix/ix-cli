@@ -32,8 +32,13 @@ fn a_worker_slot_can_be_reused_but_the_number_of_live_slots_is_bounded() -> Test
             peer,
         ));
     }
-    let (server, _peer) = pair(&listener)?;
+    let (server, mut peer) = pair(&listener)?;
     assert!(connections.register(server, deadline)?.is_none());
+    peer.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut response = String::new();
+    peer.read_to_string(&mut response)?;
+    assert!(response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+    assert!(response.ends_with("Content-Length: 0\r\n\r\n"));
     drop(slots.pop());
     let (server, _peer) = pair(&listener)?;
     assert!(connections.register(server, deadline)?.is_some());
