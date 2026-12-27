@@ -348,6 +348,35 @@ impl InstallPlan {
         }
         Ok(InstallApproval(self.clone()))
     }
+
+    /// Reuses approval only when a retry drops roots from the exact approved
+    /// closure and keeps every retained artifact's provenance and edges.
+    #[must_use]
+    #[implements("FR-188-AC-5", "FR-060-AC-1")]
+    pub fn approval_for_subset(&self, approved: &InstallApproval) -> Option<InstallApproval> {
+        let earlier = &approved.0;
+        if self.scope != earlier.scope
+            || self.activate != earlier.activate
+            || self.origin != earlier.origin
+            || self.lock.platform() != earlier.lock.platform()
+            || !self
+                .lock
+                .roots()
+                .iter()
+                .all(|root| earlier.lock.roots().contains(root))
+        {
+            return None;
+        }
+        self.lock
+            .artifacts()
+            .iter()
+            .all(|node| {
+                let identity = node.identity();
+                earlier.lock.artifacts().contains(node)
+                    && self.registered_approval(identity) == earlier.registered_approval(identity)
+            })
+            .then(|| InstallApproval(self.clone()))
+    }
 }
 
 /// Host approval bound to one install action, scope, predecessor and lock.
