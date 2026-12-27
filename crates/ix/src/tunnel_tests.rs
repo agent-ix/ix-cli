@@ -359,6 +359,7 @@ impl Providers for TunnelRoutes<'_> {
         let target = bound.deployment_context()?;
         let mut connector_removal = SyntheticConnectorRemoval {
             cluster: self.cluster,
+            expected: None,
         };
         perform(
             &request,
@@ -375,24 +376,56 @@ impl Providers for TunnelRoutes<'_> {
 
 struct SyntheticConnectorRemoval<'a> {
     cluster: &'a Fixture,
+    expected: Option<(String, String, u64, String)>,
 }
 
 impl ConnectorReleaseRemover for SyntheticConnectorRemoval<'_> {
-    fn observe(&mut self, release: &InstalledRelease) -> Result<ix_deploy::TunnelRevision, Error> {
-        let version = release
+    fn observe(&mut self, release: &InstalledRelease) -> Result<(), Error> {
+        if !release
             .chart
             .strip_prefix("cloudflared-")
-            .filter(|version| !version.is_empty())
-            .ok_or_else(|| Error::new(ErrorCode::Unadmitted, "Invalid connector chart."))?;
-        ix_deploy::TunnelRevision::try_new(release.revision, "cloudflared", version)
-            .map_err(deployment_error)
+            .is_some_and(|version| !version.is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::Unadmitted,
+                "Invalid connector chart.",
+            ));
+        }
+        if self.expected.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unresolved,
+                "A synthetic connector revision is already pending.",
+            ));
+        }
+        self.expected = Some((
+            release.name.as_str().to_owned(),
+            release.namespace.as_str().to_owned(),
+            release.revision,
+            release.chart.clone(),
+        ));
+        Ok(())
     }
 
-    fn remove(
-        &mut self,
-        release: &InstalledRelease,
-        _: ix_deploy::TunnelRevision,
-    ) -> Result<(), Error> {
+    fn remove(&mut self, release: &InstalledRelease) -> Result<(), Error> {
+        let expected = self.expected.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "No synthetic connector observation exists.",
+            )
+        })?;
+        if expected
+            != (
+                release.name.as_str().to_owned(),
+                release.namespace.as_str().to_owned(),
+                release.revision,
+                release.chart.clone(),
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "The synthetic connector release changed after observation.",
+            ));
+        }
         let args = [
             OsString::from("uninstall"),
             OsString::from(release.name.as_str()),

@@ -3,6 +3,7 @@
 
 //! Tunnel routes, credential setup and the cluster-start hook (FR-121 through FR-129).
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -392,9 +393,10 @@ fn perform<E: Executor>(
             render_start(output, cluster, &tunnel.up(credentials)?)
         }
         Request::Down => {
+            let connector_removal = RefCell::new(connector_removal);
             let removal = tunnel.down_with(
-                |release| connector_removal.observe(release),
-                |release, expected| connector_removal.remove(release, expected),
+                |release| connector_removal.borrow_mut().observe(release),
+                |release, _| connector_removal.borrow_mut().remove(release),
             )?;
             let summary = if removal.removed {
                 "Removed platform/cloudflared. Exposures stay recorded."
@@ -460,13 +462,9 @@ fn perform<E: Executor>(
 }
 
 trait ConnectorReleaseRemover {
-    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<TunnelRevision, Error>;
+    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<(), Error>;
 
-    fn remove(
-        &mut self,
-        release: &ix_tunnel::InstalledRelease,
-        expected: TunnelRevision,
-    ) -> Result<(), Error>;
+    fn remove(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<(), Error>;
 }
 
 struct GuardedConnectorRemoval<'a, 'c, E: Executor + Sync> {
@@ -474,6 +472,7 @@ struct GuardedConnectorRemoval<'a, 'c, E: Executor + Sync> {
     executor: &'a E,
     target: &'a ix_cluster::DeploymentContext,
     guard: Option<ix_cluster::DeploymentGuard<'a>>,
+    expected: Option<TunnelRevision>,
 }
 
 impl<'a, 'c, E: Executor + Sync> GuardedConnectorRemoval<'a, 'c, E> {
@@ -487,6 +486,7 @@ impl<'a, 'c, E: Executor + Sync> GuardedConnectorRemoval<'a, 'c, E> {
             executor,
             target,
             guard: None,
+            expected: None,
         }
     }
 
@@ -526,7 +526,7 @@ impl<'a, 'c, E: Executor + Sync> GuardedConnectorRemoval<'a, 'c, E> {
             self.guard = Some(
                 self.cluster
                     .guard_deployment(self.target)
-                    .map_err(deployment_error)?,
+                    .map_err(Error::from)?,
             );
         }
         Ok(())
@@ -534,7 +534,13 @@ impl<'a, 'c, E: Executor + Sync> GuardedConnectorRemoval<'a, 'c, E> {
 }
 
 impl<E: Executor + Sync> ConnectorReleaseRemover for GuardedConnectorRemoval<'_, '_, E> {
-    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<TunnelRevision, Error> {
+    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<(), Error> {
+        if self.expected.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unresolved,
+                "A connector revision is already awaiting removal.",
+            ));
+        }
         self.ensure_guard()?;
         let guard = self.guard.as_ref().ok_or_else(|| {
             Error::new(
@@ -545,16 +551,22 @@ impl<E: Executor + Sync> ConnectorReleaseRemover for GuardedConnectorRemoval<'_,
         let api = guard.context().api().map_err(Error::from)?;
         let mut credentials = NoDeploymentCredentials;
         let mut progress = QuietDeploymentProgress;
-        self.session(&api, &mut credentials, &mut progress)?
-            .and_then(|session| guarded_connector_revision(&session, release))
+        let expected = {
+            let session = self.session(&api, &mut credentials, &mut progress)?;
+            guarded_connector_revision(&session, release)?
+        };
+        self.expected = Some(expected);
+        Ok(())
     }
 
-    fn remove(
-        &mut self,
-        _: &ix_tunnel::InstalledRelease,
-        expected: TunnelRevision,
-    ) -> Result<(), Error> {
+    fn remove(&mut self, _: &ix_tunnel::InstalledRelease) -> Result<(), Error> {
         self.ensure_guard()?;
+        let expected = self.expected.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The observed connector revision is unavailable.",
+            )
+        })?;
         let guard = self.guard.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorCode::Unresolved,
