@@ -17,7 +17,7 @@ for the reasons.
 |---|---|
 | FR-005-AC-7 | Moved to FR-048. Withdraw the npm import check because Rust renders through ix-ui. FR-066 and FR-067 own bootstrap. |
 | FR-030-AC-1, AC-6 | Moved to FR-106 and FR-107. The parsed flag and plan replace checks of oclif declarations and file paths. |
-| FR-030-AC-7 | Moved to FR-110-AC-3 and AC-5. Withdraw the restart of every workload with a `part-of` label because the native host restarts only a verified workload that still needs it. |
+| FR-030-AC-7 | Moved to FR-106-AC-3, FR-110-AC-3 and FR-110-AC-5. A Deployment, DaemonSet and StatefulSet still restart. Withdraw the restart of every workload with a `part-of` label because the native host restarts only a verified workload that still needs it. |
 | FR-031-AC-3, AC-6, AC-15 and AC-16 | Moved to FR-107, FR-111 and FR-162. Withdraw the class, prop and hook names because the operator sees the rendered deployment and ingress. |
 | FR-032-AC-1, AC-6 | Moved to FR-107 and FR-113. Withdraw the npm helper signature and file boundary because the contract covers registry credentials and their effect. |
 | FR-033-AC-1 through AC-4 | Moved to FR-107 and FR-113. Withdraw the export, import and constant checks because the native plan reads the fetched chart before admission. |
@@ -26,7 +26,7 @@ for the reasons.
 | FR-034-AC-5, AC-6 | FR-162-AC-5 owns an unchanged catalog and failure retention. FR-091-AC-3 preserves the old snapshot. Withdraw success and error callbacks and JavaScript rethrow because the Rust command reports an outcome. |
 | FR-035-AC-8 | Moved to FR-161. Withdraw the TypeScript catch block check because the typed result controls diagnostics and status. |
 | FR-036 | Moved to FR-068. Withdraw oclif registration because FR-050 owns the native registry. |
-| FR-046-AC-2 through AC-5 | Moved to FR-108-AC-1. It owns the values order, the `global` and child projections and an absent site file for source and image releases. The original Helm argument checks were Vitest cases. AC-1, AC-6 and AC-7 stay here. |
+| [FR-046, site values](./FR-046-site-values-per-app.md), AC-2 through AC-5 | Moved to FR-108-AC-1. It owns the values order, the `global` and child projections and an absent site file for source and image releases. The original Helm argument checks were Vitest cases. AC-1, AC-6 and AC-7 stay in force. The other FR-046, in [auth](./auth.md), is not meant here. |
 | FR-066 through FR-071 | Retain pinned npm path citations as compatibility references. The native behaviors are still required. |
 
 ## Contents

@@ -33,6 +33,8 @@ Wave 1 is independent per repository. Wave 2 is one `ix-cli` change and one buil
 
 Status on 2026-12-27: slices A and B are merged, and no public package manifest outside the packages to be retired names one of them. `ix-flow` keeps its own release 0.3.5 as a development dependency for comparison, so its lockfile still resolves `ix-cli-core` 0.12.0 from the registry. That needs the published version, not this source.
 
+The newest npm releases of `ix-flow` (0.3.5) and `cli-agent-evals` (0.3.1) still depend on `ix-cli-core`. Each needs a new release without it before the notice of slice E, and so does each private consumer that publishes a package. `filament-examples` pins `cli-agent-evals` 0.3.0 in `agent-evals` and moves to its new release first.
+
 All six packages are on npmjs (checked 2026-12-25), so each has a notice in one of the slices D to G. The Rust `ix` is published under the same name as the TypeScript one, so its notice names a version range that ends at the last TypeScript version.
 
 `ix-cli` has 18 specification files that mention oclif or `ix-cli-core`, among them `spec.md`, `tests.md`, the runtime plugin platform plan, and requirements under `core/`, `local/`, `host/`, `optional/` and `usecase/`. Slice D goes through them one by one: many only cite the npm baseline and stay.
