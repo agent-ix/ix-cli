@@ -127,6 +127,39 @@ const QUOIN_SETTINGS: &[&str] = &[
 /// Settings that the program of the `agent-ix/signet` module reads.
 const SIGNET_SETTINGS: &[&str] = &["SIGNET_HOME", "SIGNET_KEYGEN", "SIGNET_VERIFIER_POLICY"];
 
+/// Settings that only the program of the `agent-ix/assurance` module, `ssh-keygen` or
+/// `gitsign` reads. The program also starts `quoin`, `quire` and `ix-flow`.
+const ASSURANCE_SETTINGS: &[&str] = &[
+    "ASSURANCE_PROTECTED_TOKENS",
+    "DISPLAY",
+    "EA_GITLAB_RELEASE_RECEIVER_CONFIG",
+    "EA_SELFTEST_CACHE_DIR",
+    "GITHUB_OUTPUT",
+    "GITSIGN_*",
+    "REVIEW_GATE_BASE_SHA",
+    "REVIEW_GATE_PULL_REQUEST",
+    "REVIEW_GATE_REPOSITORY",
+    // Exact names, because `SIGSTORE_*` would also pass an identity token.
+    "SIGSTORE_CONNECTOR_ID",
+    "SIGSTORE_FULCIO_ROOT",
+    "SIGSTORE_FULCIO_URL",
+    "SIGSTORE_OIDC_CLIENT_ID",
+    "SIGSTORE_OIDC_CLIENT_SECRET_FILE",
+    "SIGSTORE_OIDC_ISSUER",
+    "SIGSTORE_OIDC_REDIRECT_URL",
+    "SIGSTORE_REKOR_PUBLIC_KEY",
+    "SIGSTORE_REKOR_URL",
+    "SIGSTORE_REKOR_VERSION",
+    "SIGSTORE_ROOT_FILE",
+    "SIGSTORE_TIMESTAMP_CERT_CHAIN",
+    "SIGSTORE_TIMESTAMP_SERVER_URL",
+    "SIGSTORE_TOKEN_PROVIDER",
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+];
+
 /// Settings of a tool module. Neither an operator catalog nor a manifest can obtain them.
 #[implements("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
@@ -140,6 +173,13 @@ fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
         "quire" => [QUIRE_SETTINGS, QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
         "quoin" => [QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
         "signet" => SIGNET_SETTINGS.to_vec(),
+        "assurance" => [
+            ASSURANCE_SETTINGS,
+            QUOIN_SETTINGS,
+            FLOW_SETTINGS,
+            PROXY_SETTINGS,
+        ]
+        .concat(),
         _ => Vec::new(),
     }
 }

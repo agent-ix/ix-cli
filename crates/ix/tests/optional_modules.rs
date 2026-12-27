@@ -1017,6 +1017,67 @@ fn signet_receives_only_the_settings_of_its_program() {
 
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn assurance_receives_the_settings_of_its_programs_and_no_token() {
+    /// Every own setting, and one name for each prefix and each other list.
+    const LISTED: [&str; 32] = [
+        "ASSURANCE_PROTECTED_TOKENS",
+        "DISPLAY",
+        "EA_GITLAB_RELEASE_RECEIVER_CONFIG",
+        "EA_SELFTEST_CACHE_DIR",
+        "GITHUB_OUTPUT",
+        "GITSIGN_FULCIO_URL",
+        "GIT_SSH_COMMAND",
+        "HTTPS_PROXY",
+        "IX_FLOW_STATE_DIR",
+        "IX_HOME",
+        "REVIEW_GATE_BASE_SHA",
+        "REVIEW_GATE_PULL_REQUEST",
+        "REVIEW_GATE_REPOSITORY",
+        "SIGSTORE_CONNECTOR_ID",
+        "SIGSTORE_FULCIO_ROOT",
+        "SIGSTORE_FULCIO_URL",
+        "SIGSTORE_OIDC_CLIENT_ID",
+        "SIGSTORE_OIDC_CLIENT_SECRET_FILE",
+        "SIGSTORE_OIDC_ISSUER",
+        "SIGSTORE_OIDC_REDIRECT_URL",
+        "SIGSTORE_REKOR_PUBLIC_KEY",
+        "SIGSTORE_REKOR_URL",
+        "SIGSTORE_REKOR_VERSION",
+        "SIGSTORE_ROOT_FILE",
+        "SIGSTORE_TIMESTAMP_CERT_CHAIN",
+        "SIGSTORE_TIMESTAMP_SERVER_URL",
+        "SIGSTORE_TOKEN_PROVIDER",
+        "SSH_ASKPASS",
+        "SSH_ASKPASS_REQUIRE",
+        "SSH_AUTH_SOCK",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+    ];
+    const WITHHELD: [&str; 8] = [
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "EA_UNLISTED",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "IX_FLOW_BIN",
+        "SIGSTORE_ID_TOKEN",
+        "STORE_TOKEN",
+    ];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/assurance", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, "agent-ix/assurance", &["assurance"]);
+    let received = site.received("assurance", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
     /// Settings of both tools: every program, and one name for each other kind and prefix.
     const SHARED: [&str; 19] = [
