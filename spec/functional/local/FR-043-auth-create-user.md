@@ -13,6 +13,15 @@ relationships:
     type: "implements"
     cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-099 owns invitations and account creation. The required flag stays observable at the command line. The oclif configuration check is withdrawn because the parser is native.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 # FR-043: `ix local auth create-user` — One-shot user creation
 
 ## Description
@@ -79,7 +88,7 @@ included the invite token. Rust's recovery and redaction requirements are
 | FR-043-AC-5 | When accept-invite fails after invite succeeded, Rust returns nonzero and reports the pending account and authorized recovery routes. An invite token sentinel appears zero times in failure output, argv or logs. The npm replay documents the earlier disclosure. | Unit test |
 | FR-043-AC-6 | The generated password never appears in argv, stdout, stderr, or ListingMock notes after a successful run. | Unit test |
 | FR-043-AC-7 | `--no-save-vault` skips the vault save even when agent-browser is on PATH. | Unit test |
-| FR-043-AC-8 | The `--tenant` flag is required; missing it is a hard CLI error. | oclif config |
+| FR-043-AC-8 | The `--tenant` flag is required; missing it is a hard CLI error. | Test |
 
 ## Dependencies
 

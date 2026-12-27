@@ -35,7 +35,7 @@ Resolve global settings, select the route, validate the invocation and resolve t
 
 ### Update ownership
 
-The existing npm entrypoint retains the legacy registry lookup and global package update. The Rust `ix update` parses `--check` and `--registry <url>` for compatibility. An npm installation of the Rust host updates from npmjs only, and Cargo has no npm registry, so either Rust mode rejects an explicit `--registry` with `Outcome::Invalid` before doing I/O.
+The pinned npm reference retains the legacy registry lookup and global package update. The Rust `ix update` parses `--check` and `--registry <url>` for compatibility. An npm installation of the Rust host updates from npmjs only, and Cargo has no npm registry, so either Rust mode rejects an explicit `--registry` with `Outcome::Invalid` before doing I/O.
 
 | Running Rust binary owner | `update --check` | `update` |
 |---|---|---|
@@ -123,7 +123,7 @@ Resolve telemetry consent before reading project settings or activating a module
 | [FR-020–FR-023](../functional/core/index.md) and [ix-cli-core](https://github.com/agent-ix/ix-cli-core/tree/189b05b429c1a73f0c6adb63de3d7325e38acfd5/spec) | Keep legacy config and secrets formats and host-scoped login contracts. Login is optional. | Golden files, bidirectional reads, backend-mode and locked-keyring cases, redaction and no-side-effect smoke tests. |
 | [NFR-001–NFR-002](../non-functional/local/index.md), [ix-cli-kit](https://github.com/agent-ix/ix-cli-kit/tree/main/spec) FR-001–FR-018 and NFR-004 | Keep terminal and prompt guarantees using Rust UI and kit primitives. | Piped stream and JSON capture, help/version agreement, terminal snapshots, cancellation and outcome tests. |
 
-The compatibility review distinguishes behavioral criteria from TypeScript build-layout checks. FR-038-AC-19 still applies to the npm build, and the Rust binary proves the corresponding route wiring through its own command replay. For Rust, FR-047-AC-14 supersedes the `local cluster up` route and help obligations in FR-004-AC-1 and FR-004-AC-2. Rust lists `down`, `refresh-cert`, `start`, `status` and `stop` under `local cluster --help`. `local cluster up` returns command-not-found with a hint to use `local init`. `local init --help` exposes the shipped bootstrap flags and the invocation keeps the legacy bootstrap behavior. Rust retains the confirmation and failure behaviors applying to shipped cluster routes.
+The compatibility review distinguishes behavioral criteria from TypeScript build-layout checks. FR-206 withdraws the FR-038-AC-19 build-entry check because the Rust registry has no Vite entries. The pinned replay retains the old route wiring as an observation and checks the corresponding native routes. For Rust, FR-047-AC-14 supersedes the `local cluster up` route and help obligations in FR-004-AC-1 and FR-004-AC-2. Rust lists `down`, `refresh-cert`, `start`, `status` and `stop` under `local cluster --help`. `local cluster up` returns command-not-found with a hint to use `local init`. `local init --help` exposes the shipped bootstrap flags and the invocation keeps the legacy bootstrap behavior. Rust retains the confirmation and failure behaviors applying to shipped cluster routes.
 
 ### Targeted evidence
 
@@ -142,4 +142,4 @@ Use the FR-047 criterion IDs on implementing code and on tests that assert these
 | FR-047-AC-12 | Inspect first-party package metadata, applicable source headers, the npm entrypoint and the downstream install definitions. |
 | FR-047-AC-13 | Compare manager calls for a confirmed Cargo install, a standalone install and an npm-shaped path. Cover `--check`, `--registry`, and manager failure. Keep a sentinel npm sibling package present and assert its files and manager call log stay untouched by Rust. |
 
-Build the new binary beside the TypeScript entrypoint. Implement and verify the base host and shared services, then admit module providers and marketplace operations as their contracts land. The first release claiming parity must pass the pinned command replay and state round-trip checks before any default-entrypoint decision. Publication and default cutover are separate changes.
+The original migration built the binary beside the separately pinned TypeScript entrypoint. Implement and verify the base host and shared services, then admit module providers and marketplace operations as their contracts land. The first release claiming parity must pass the pinned command replay and state round-trip checks before any default-entrypoint decision. Publication and default cutover are separate changes.

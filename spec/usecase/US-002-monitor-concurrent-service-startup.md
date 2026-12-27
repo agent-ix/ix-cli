@@ -17,11 +17,11 @@ As a **developer**, I want to see the deployment state of each service in real t
 
 ## Context
 
-The phase-column table rendered by `PhaseTable<Phase>` from `@agent-ix/ix-ui-cli` replaces the former `AppDisplay` component. It redraws in place on TTY every 80 ms using braille spinners for active phases, and emits plain-text event lines on non-TTY / CI.
+FR-048 and FR-162 define the native progress table and its noninteractive output.
 
 ## Acceptance
 
 - **US-002-AC-1**: TTY output redraws the entire service table in place without scrolling.
 - **US-002-AC-2**: Services blocked on a concurrency pool slot show the `queued` glyph.
 - **US-002-AC-3**: Each service row shows elapsed time since its pipeline began.
-- **US-002-AC-4**: The display is rendered exclusively by `PhaseTable` from `@agent-ix/ix-ui-cli`; no local display logic is duplicated in `packages/local`.
+- **US-002-AC-4**: Moved to FR-048 and FR-162. The named npm component check is withdrawn under FR-206 because the Rust renderer owns the shared progress view.

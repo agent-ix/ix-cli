@@ -1,6 +1,6 @@
 ---
 id: FR-001
-title: "packages/local — Migrated Command Set from ix-local-cli"
+title: "Migrated Command Set from ix-local-cli"
 type: FR
 relationships:
   - target: "ix://agent-ix/ix-local-cli/spec/functional/FR-001"
@@ -64,6 +64,13 @@ relationships:
     type: "implements"
     cardinality: "1:1"
 ---
+
+## Withdrawn under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+The requirement to migrate a package and copy its original command set ended with the migration. FR-047 and FR-050 own routes and composition. The old table includes unshipped paths. Use FR-053 and FR-054 for cluster and deployment behavior.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
 
 ## Description
 

@@ -14,6 +14,14 @@ relationships:
     cardinality: "1:1"
 ---
 
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-048 and FR-162 own queued phase rendering. The service admission rules stay with FR-109 and FR-110.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 ## Description
 
 All behaviors defined in ix-local-cli [FR-021](../core/FR-021-ix-login.md) are preserved in this package without modification.

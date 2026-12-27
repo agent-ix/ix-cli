@@ -5,10 +5,34 @@ description: "Index of artifacts in this directory."
 ---
 # Local
 
+## Retired workspace contracts
+
+Under [FR-206](../host/FR-206-retire-typescript-packages.md), the following source-level checks
+apply only to the [pinned baseline](../../../docs/compatibility.md). Keep the
+original process diagrams and criterion IDs for the replay. The native contracts
+below own the behavior. See the [disposition record](../../../plan/age-2382-retire-typescript.md)
+for the reasons.
+
+| Requirement | Disposition |
+|---|---|
+| FR-005-AC-7 | Moved to FR-048. Withdraw the npm import check because Rust renders through ix-ui. FR-066 and FR-067 own bootstrap. |
+| FR-030-AC-1, AC-6 | Moved to FR-106 and FR-107. The parsed flag and plan replace checks of oclif declarations and file paths. |
+| FR-030-AC-7 | Moved to FR-106-AC-3, FR-110-AC-3 and FR-110-AC-5. A Deployment, DaemonSet and StatefulSet still restart. Withdraw the restart of every workload with a `part-of` label because the native host restarts only a verified workload that still needs it. |
+| FR-031-AC-3, AC-6, AC-15 and AC-16 | Moved to FR-107, FR-111 and FR-162. Withdraw the class, prop and hook names because the operator sees the rendered deployment and ingress. |
+| FR-032-AC-1, AC-6 | Moved to FR-107 and FR-113. Withdraw the npm helper signature and file boundary because the contract covers registry credentials and their effect. |
+| FR-033-AC-1 through AC-4 | Moved to FR-107 and FR-113. Withdraw the export, import and constant checks because the native plan reads the fetched chart before admission. |
+| FR-034-AC-1, AC-2 | FR-048 and FR-162-AC-5/11 own the native report and versions. Withdraw the npm Listing methods and exact title-based layout. |
+| FR-034-AC-3, AC-4 | FR-091-AC-3/4 owns the previous snapshot, organization isolation and comparison by full repository. Withdraw the loader names and chart-name-only identity. |
+| FR-034-AC-5, AC-6 | FR-162-AC-5 owns an unchanged catalog and failure retention. FR-091-AC-3 preserves the old snapshot. Withdraw success and error callbacks and JavaScript rethrow because the Rust command reports an outcome. |
+| FR-035-AC-8 | Moved to FR-161. Withdraw the TypeScript catch block check because the typed result controls diagnostics and status. |
+| FR-036 | Moved to FR-068. Withdraw oclif registration because FR-050 owns the native registry. |
+| [FR-046, site values](./FR-046-site-values-per-app.md), AC-2 through AC-5 | Moved to FR-108-AC-1. It owns the values order, the `global` and child projections and an absent site file for source and image releases. The original Helm argument checks were Vitest cases. AC-1, AC-6 and AC-7 stay in force. The other FR-046, in [auth](./auth.md), is not meant here. |
+| FR-066 through FR-071 | Retain pinned npm path citations as compatibility references. The native behaviors are still required. |
+
 ## Contents
 
-* [FR-001: packages/local — Migrated Command Set from ix-local-cli](./FR-001-migrated-commands.md)
-* [FR-002: Startup Display via PhaseTable — Replaces AppDisplay](./FR-002-phase-table-integration.md)
+* [FR-001: Migrated Command Set from ix-local-cli](./FR-001-migrated-commands.md)
+* [FR-002: Startup display and phase order](./FR-002-phase-table-integration.md)
 * [FR-003: Concurrent Service Startup with Rate-Control Pools](./FR-003-concurrent-startup.md)
 * [FR-004: ix local cluster Subcommand Group (up / down / status)](./FR-004-cluster-subcommand-group.md)
 * [FR-005: Cluster Bring-Up — Init + Compute Effective Set + Deploy](./FR-005-cluster-up.md)

@@ -38,7 +38,7 @@ unchanged.
 ADR-001 keeps these IDs for login so that a session works in both entrypoints.
 The module declares no secret in its own namespace.
 
-`<slug>` follows the [baseline algorithm](ix://agent-ix/ix-cli-core/FR-017). It
+`<slug>` follows the baseline algorithm recorded below for replay. It
 is the lowercase host and port with each other character run replaced by a
 hyphen, followed by a 32-bit hash of the host and port. If the record at a slug
 names another host, then the module treats the requested host as absent and

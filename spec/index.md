@@ -16,5 +16,5 @@ okf_version: "0.1"
 * [Reviews](./reviews/index.md) - Reviews artifacts.
 * [Stakeholder](./stakeholder/index.md) - Stakeholder artifacts.
 * [Usecase](./usecase/index.md) - Usecase artifacts.
-* [Runtime Plugin Platform Plan](./runtime-plugin-platform-plan.md)
+* [Archived runtime plugin platform plan](./runtime-plugin-platform-plan.md)
 * [Spec](./spec.md)

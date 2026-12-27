@@ -4,6 +4,12 @@
 
 The Agent IX command-line tool (`ix`). Optional modules add command groups to it.
 
+## Build
+
+Build `target/debug/ix` from the workspace root with
+`cargo build --locked -p ix`. The [command replay](docs/compatibility.md)
+uses a separate, pinned reference build.
+
 ## Install
 
 ```sh

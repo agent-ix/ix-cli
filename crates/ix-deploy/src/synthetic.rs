@@ -97,6 +97,8 @@ pub struct Host {
     /// Digest that the next `make build` produces.
     pub build: Mutex<char>,
     pub calls: Mutex<Vec<String>>,
+    /// Text of each values file that a Helm call named, in order.
+    pub values: Mutex<Vec<String>>,
     /// Replies that replace those of `cluster_reply`, by the last program arguments.
     pub replies: Mutex<Vec<(&'static str, String)>>,
     start: Instant,
@@ -113,6 +115,7 @@ impl Host {
             images: Mutex::default(),
             build: Mutex::new('1'),
             calls: Mutex::default(),
+            values: Mutex::default(),
             replies: Mutex::default(),
             start: Instant::now(),
             elapsed: AtomicU64::new(0),
@@ -226,6 +229,13 @@ impl Executor for Host {
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("{:?} {}", request.program, args.join(" ")));
         if request.program == Program::Helm {
+            self.values
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(args.windows(2).filter_map(|pair| match pair {
+                    ["--values", path] => fs::read_to_string(path).ok(),
+                    _ => None,
+                }));
             return self.helm(&args, request.kubeconfig).map_err(|_| {
                 ix_cluster::Error::new(ix_cluster::ErrorCode::Provider, "no fixture Helm")
             });

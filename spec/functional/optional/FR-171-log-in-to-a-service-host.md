@@ -33,7 +33,7 @@ The module performs these steps in order. A failed step ends the login.
    [FR-172](./FR-172-isolate-login-sessions.md) accepts a write for this host.
 2. Read `/.well-known/agentix-service.json` from the service origin. The
    document carries the fields of the
-   [discovery contract](ix://agent-ix/ix-cli-core/FR-015) and may carry others.
+   discovery contract reproduced below from the pinned npm baseline and may carry others.
    The audience must be nonblank single-line text. The device authorization
    and token endpoints must have the service origin. The approval page must
    meet the same HTTP rule as the host.

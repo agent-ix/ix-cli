@@ -3,20 +3,14 @@ id: FR-020
 title: "Core Plugin Schema (configSchema and secretsSchema for id `core`)"
 type: FR
 object: configuration
-relationships:
-  - target: "ix://agent-ix/ix-cli-core/spec/stakeholder/StR-001"
-    type: "implements"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-cli-core/spec/stakeholder/StR-002"
-    type: "implements"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-cli-core/spec/functional/FR-004"
-    type: "requires"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-cli-core/spec/functional/FR-003"
-    type: "requires"
-    cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-075 through FR-077 and FR-078 through FR-082 own settings, backend admission, registered secrets and storage. FR-204 owns writer takeover. The Zod schema and JavaScript service calls are withdrawn because native validation tests the stored format directly. Keep the old key names for replay.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
 
 ## Description
 

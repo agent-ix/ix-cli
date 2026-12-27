@@ -2,11 +2,14 @@
 id: StR-002
 title: "Consistent Terminal UX Across All ix Commands"
 type: StR
-relationships:
-  - target: "ix://agent-ix/ix-ui/spec/stakeholder/StR-001"
-    type: "depends_on"
-    cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../functional/host/FR-206-retire-typescript-packages.md)
+
+FR-048 owns consistent terminal surfaces and progress. VC-1 through VC-3's npm imports and console-call checks are withdrawn because the Rust UI consumes typed render data.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
 
 ## Stakeholder Need
 

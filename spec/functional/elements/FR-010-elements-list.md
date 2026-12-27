@@ -1,12 +1,20 @@
 ---
 id: FR-010
-title: "packages/elements — ix elements list"
+title: "ix elements list"
 type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/stakeholder/StR-001"
     type: "implements"
     cardinality: "N:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-145 owns listing and FR-048 owns AC-5 rendering. The JavaScript output wrapper restriction is withdrawn because the host uses Rust views.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
 
 ## Description
 

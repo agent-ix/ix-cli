@@ -186,6 +186,12 @@ The default config root is `$XDG_CONFIG_HOME/ix` or `$HOME/.config/ix`. `IX_CONF
 
 ## Usage
 
+The reference workspace lives in Git history. Use its own lockfile and
+Makefile in the extracted directory. A normal Rust checkout needs none of
+the archived build tools. Keep the `@agent-ix/ix@0.10.3` rollback install
+separate from the comparison binary. [Host switching](./switch-from-npm.md)
+covers restoration of shared state.
+
 Run from the repository root on Linux with Node 22, pnpm 10.33.4, Rust, util-linux `script` and GNU `timeout`. Build the npm reference from an archive of the pinned commit. Build the Rust host with `cargo build -p ix` and point `IX_CANDIDATE` at it. The comparison checks that it accepts every baseline route and flag, that both hosts read each other's settings, and records their startup times. Point `IX_BASELINE_LAUNCHER` at that build's `apps/ix/bin/ix.js`, or use an existing build from the same commit.
 
 ```sh
@@ -215,7 +221,7 @@ and Helm on `PATH`.
 cargo test --locked -p ix --test local_kind -- --ignored
 ```
 
-## Examples
+## Examples from the pinned archive
 
 The focused legacy tests replay state transitions whose process dependencies are mocked at the controller boundary. Run these commands from the extracted baseline directory.
 

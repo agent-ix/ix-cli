@@ -17,6 +17,13 @@ relationships:
     cardinality: "1:1"
 ---
 
+## Moved under [FR-206](../functional/host/FR-206-retire-typescript-packages.md)
+
+FR-170 through FR-172 own discovery, device login, logout and host isolation. Requiring tests in the external npm framework is withdrawn because this command belongs to the authorized auth provider.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
+
 ## Story
 
 As a **developer**, I want to run `ix login filament.dev.ix` and approve the

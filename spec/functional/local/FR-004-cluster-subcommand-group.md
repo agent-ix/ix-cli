@@ -14,6 +14,14 @@ relationships:
     cardinality: "1:1"
 ---
 
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-047-AC-14 and FR-050 own registration. AC-4's npm runner delegation and oclif exit call are withdrawn because the registry uses native handlers. The observed prompt and failure rules remain.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 ## Description
 
 `ix local cluster` registers three oclif commands under the `local cluster` topic:
@@ -24,7 +32,7 @@ relationships:
 | `ix local cluster down` | Destroy cluster (confirmation required) |
 | `ix local cluster status` | Read-only node and pod health summary |
 
-The oclif topic `"local cluster"` is registered in `apps/ix/package.json` under `oclif.topics`. Each command is registered as a build entry in `apps/ix/vite.config.ts`.
+The original topic and its build entries are retained only in the pinned baseline.
 
 ## Acceptance Criteria
 

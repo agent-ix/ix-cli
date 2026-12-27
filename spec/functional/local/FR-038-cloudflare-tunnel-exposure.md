@@ -23,6 +23,14 @@ relationships:
     cardinality: "1:1"
 ---
 
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-121 through FR-129 own tunnel operations. AC-19's Vite entry mapping and AC-3's Zod implementation are withdrawn because the native registry and typed settings own discovery and parsing. Keep replay evidence for the shipped flags.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 ## Description
 
 External app exposure rides on a shared `cloudflared` Deployment that
@@ -114,10 +122,8 @@ reapplied (idempotent under `--reuse-values`); releases that don't
 exist yet are reported as `skipped — no release yet` and don't fail
 the reconcile. Native reconciliation follows [FR-129](./FR-129-reconcile-tunnel-on-restart-and-deploy.md).
 
-The oclif topic `"tunnel"` is registered in `apps/ix/package.json`
-under `oclif.topics`. Each command above MUST be registered as a build
-entry in `apps/ix/vite.config.ts` so it is emitted under
-`dist/commands/tunnel/*`.
+The npm build registered the tunnel topic and its Vite entries. FR-206
+withdraws that build layout. Rust route registration follows FR-050.
 
 `expose` accepts `--hostname=<fqdn>` to override the auto-derived
 `<app>.<baseDomain>`. The override is appended to
@@ -253,7 +259,7 @@ projection. [FR-127](./FR-127-apply-verified-exposure.md),
 | FR-038-AC-24 | `setTunnelBaseDomain(value)` rejects values that fail `isValidBaseDomain` with `TunnelCredentialsError` and does NOT write to disk. | Test |
 | FR-038-AC-25 | `ix tunnel domain` (no arg) prints the current `tunnel.baseDomain`. `ix tunnel domain <value>` validates, persists, and reports the new value plus a reminder to verify the matching `*.<value>` CNAME in Cloudflare DNS. | Test |
 | FR-038-AC-18 | `ix tunnel down` with no installed release exits zero (idempotent). | Test |
-| FR-038-AC-19 | Every `apps/ix/src/commands/tunnel/*.ts` command has a matching `apps/ix/vite.config.ts` build entry and is emitted under `dist/commands/tunnel/*`. | Test |
+| FR-038-AC-19 | Withdrawn under FR-206. The pinned npm route inventory remains the replay reference. FR-050 replaces the Vite build-entry check with native registration. | Inspection |
 | FR-038-AC-26 | npm only. `buildTunnelSetArgs(tunnel, release, null)` returns `[]` when `tunnel.exposed[release]` is absent. | Test |
 | FR-038-AC-27 | npm only. `buildTunnelSetArgs(tunnel, release, null)` for an exposed single-service release emits `global.tunnelBaseDomains[0]=<base>` and `ix-service.ingress.exposeOnTunnel=true`. With a non-null `entryKey`, it emits `<entryKey>.ix-service.ingress.exposeOnTunnel=true` and keeps wrapper, top-level and sibling values unchanged. Native entry projection follows [FR-127](./FR-127-apply-verified-exposure.md). | Test |
 | FR-038-AC-28 | npm only. `buildTunnelSetArgs` with a non-null `tunnel.exposed[release].hostname` appends `<entryKey>.ix-service.ingress.extraHosts[0]=<override>` (or `ix-service.ingress.extraHosts[0]=<override>` for single-service releases). Native host admission and projection follow [FR-127](./FR-127-apply-verified-exposure.md). | Test |
@@ -351,9 +357,7 @@ namespace '<ns>'. Run \`ix up <app>\` first.`
   matching `*.<value>` CNAME in Cloudflare DNS.
 - **FR-038-AC-18**: `ix tunnel down` with no installed release exits
   zero (idempotent).
-- **FR-038-AC-19**: Every `apps/ix/src/commands/tunnel/*.ts` command has
-  a matching `apps/ix/vite.config.ts` build entry and is emitted under
-  `dist/commands/tunnel/*`.
+- **FR-038-AC-19**: The historical command layout is withdrawn under FR-206. FR-050 owns native route registration.
 - **FR-038-AC-26**: npm only. `buildTunnelSetArgs(tunnel, release, null)` returns
   `[]` when `tunnel.exposed[release]` is absent (so install paths can
   append the result unconditionally without leaking tunnel keys onto

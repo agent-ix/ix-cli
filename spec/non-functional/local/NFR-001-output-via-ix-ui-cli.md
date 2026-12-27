@@ -1,21 +1,19 @@
 ---
 id: NFR-001
-title: "All Terminal Output Routes Through @agent-ix/ix-ui-cli"
+title: "Terminal routing and the historical npm renderer"
 type: NFR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/stakeholder/StR-002"
     type: "traces_to"
     cardinality: "1:1"
-  - target: "ix://agent-ix/ix-ui/spec/functional/cli/FR-013"
-    type: "depends_on"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-ui/spec/functional/cli/FR-016"
-    type: "depends_on"
-    cardinality: "1:1"
-  - target: "ix://agent-ix/ix-ui/spec/non-functional/cli/NFR-002"
-    type: "depends_on"
-    cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../../functional/host/FR-206-retire-typescript-packages.md)
+
+FR-048 owns shared terminal rendering, prompts, phase rows and stream separation. AC-1 through AC-7 source scans, Ink boundaries and npm imports are withdrawn because the implementation uses typed Rust views and terminal snapshots.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
 
 ## Statement
 

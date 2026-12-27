@@ -16,6 +16,15 @@ relationships:
     type: "extends"
     cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-101 owns tenant membership.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 # FR-042: `ix local auth tenant` — Tenant membership CRUD
 
 ## Description

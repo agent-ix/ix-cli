@@ -16,6 +16,15 @@ relationships:
     type: "extends"
     cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-102 and FR-104 own target selection and secret handling. The Vitest harness is withdrawn because isolation now uses Rust fixtures.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 # FR-044: `ix local auth kubeconfig issue` — Emit operator-scoped kubeconfig
 
 ## Description

@@ -1,12 +1,20 @@
 ---
 id: FR-012
-title: "packages/elements — ix elements tap (add / remove / list)"
+title: "ix elements tap (add / remove / list)"
 type: FR
 relationships:
   - target: "ix://agent-ix/ix-cli/spec/stakeholder/StR-001"
     type: "implements"
     cardinality: "N:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-144 owns tap persistence and compatibility with existing cache files.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
 
 ## Description
 

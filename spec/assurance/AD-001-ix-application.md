@@ -59,7 +59,7 @@ Arrows point from a consumer to its dependency. Crate names are proposed ownersh
 | Author SDK and tooling | Use the canonical contract to produce manifests and implement the executable protocol. The SDK can produce modules without linking a host or terminal library. SDK distribution and source availability are separate decisions. |
 | External module or repository template | Implements the versioned contract directly or uses an available compatible SDK. Interaction with IX uses admitted manifest data and the executable boundary. |
 
-The public `ix-cli-kit` remains a leaf foundation with no dependency on this product. `ix-cli-core` and `ix-ui-cli` are TypeScript compatibility references and dependencies of the npm entrypoint. Rust uses the frozen baseline formats and fixtures. Existing chart, identity and flow specifications own service and protocol internals. The host owns only their invocation, inputs, refusal and recovery at the CLI boundary.
+The public `ix-cli-kit` remains a leaf foundation with no dependency on this product. `ix-cli-core` and `ix-ui-cli` are pinned compatibility references for the archived npm host. The maintained workspace uses the Rust host, kit and UI. Rust uses the frozen baseline formats and fixtures. Existing chart, identity and flow specifications own service and protocol internals. The host owns only their invocation, inputs, refusal and recovery at the CLI boundary.
 
 ### Process and host composition
 

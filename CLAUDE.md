@@ -1,33 +1,23 @@
 # ix-cli
 
-The `make` commands below apply to the legacy npm workspace only and run recursively across npm packages unless noted. The standalone Rust compatibility replay and its focused test commands are documented in [Compatibility replay usage](docs/compatibility.md#usage) and [examples](docs/compatibility.md#examples).
+The Cargo workspace builds the Rust host in `crates/ix`. Cluster, deployment and
+exposure logic live in `ix-cluster`, `ix-deploy` and `ix-tunnel`. `ix-elements`
+owns tap discovery and scaffolding. `ix-dist` packages the native archives and
+the npm launcher. Preserve the rollback readers and the independent replay
+under `tests/compatibility`.
 
 ## Commands
 
-```bash
-make build                      # build all packages
-make test                       # test all packages
-make lint                       # eslint + prettier check all packages
-make format                     # prettier format all packages
-make install                    # install all workspace dependencies
-make update-lock                # update pnpm-lock.yaml
-make version                    # show computed version
-make info                       # show git info
-make check-local-report         # check the local report against its published schema (Rust)
-make use-local p=<pkg>          # switch dep to local npm.ix
-make use-upstream p=<pkg>       # switch dep back to upstream
+Run Cargo at the repository root. Use the current ticket on shared hosts.
+For example, to check the retained distribution and launcher:
+
+```text
+ix-build run --ticket AGE-2382 --class point -- cargo test --locked -p ix-dist --test retirement --test candidate -j 4 -- --test-threads=4
 ```
 
-## Structure
-
-```
-packages/    # publishable libraries
-apps/        # executable apps (e.g. CLI binaries)
-scripts/     # build tooling (build-tools.js, help.js)
-```
-
-Each package under `packages/` and `apps/` has its own `package.json`, `tsconfig.json`, and `vite.config.ts`.
-Extend the root `tsconfig.json` in each package: `"extends": "../../tsconfig.json"`.
+`make check-local-report` checks the published report schema. Replay uses the
+[separate pinned baseline](docs/compatibility.md). Keep the switch and rollback
+procedure in [Switch from npm](docs/switch-from-npm.md).
 
 ## Engineering contracts
 

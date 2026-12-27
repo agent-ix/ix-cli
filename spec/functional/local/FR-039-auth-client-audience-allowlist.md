@@ -4,6 +4,15 @@ title: "Auth Client Audience Allowlist Rendering"
 type: FR
 object: configuration
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-095 and FR-103 own discovery and provider configuration. FR-171 owns the consumer. The old device-flow library is a compatibility reference.
+
+Source paths, test runners and framework class names below describe the pinned
+[npm baseline](../../../docs/compatibility.md). The named successors govern the
+native host. Keep the observable behavior except for documented differences.
+
 # FR-039: Auth Client Audience Allowlist Rendering
 
 ## Description

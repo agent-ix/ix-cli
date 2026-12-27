@@ -9,10 +9,14 @@ relationships:
   - target: "ix://agent-ix/ix-cli/spec/functional/core/FR-021"
     type: "requires"
     cardinality: "1:1"
-  - target: "ix://agent-ix/ix-cli-core/spec/functional/FR-017"
-    type: "calls"
-    cardinality: "1:1"
 ---
+
+## Moved under [FR-206](../host/FR-206-retire-typescript-packages.md)
+
+FR-170 and FR-172 own the optional provider, host selection, credential isolation and redaction. AC-4's JavaScript wrapper check is withdrawn because FR-048 now owns rendering.
+
+The following text is the archived npm contract. Its IDs remain available to
+the rollback fixtures. It imposes no build or test dependency on the old workspace.
 
 ## Description
 
