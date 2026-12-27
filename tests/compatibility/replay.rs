@@ -793,7 +793,7 @@ fn every_baseline_route_has_a_recorded_disposition() {
 
         let expected = match disposition {
             "same" => npm == rust && criterion == "-" && note == "-",
-            "changed" | "unavailable" => {
+            "differs" | "unavailable" | "module" => {
                 npm != rust && note != "-" && defines(&specifications, criterion)
             }
             _ => false,

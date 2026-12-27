@@ -109,8 +109,9 @@ The diagnostic for a core `cluster.*` key omits the doctor hint from [FR-020-AC-
 | Disposition | Meaning |
 | --- | --- |
 | `same` | Both hosts give the same exit status on the same streams. |
-| `changed` | The named criterion requires the Rust result. |
-| `unavailable` | An optional module supplies the command. |
+| `differs` | The named criterion requires the Rust result. |
+| `unavailable` | The command is present, but the first Rust release has no identity service to complete it. |
+| `module` | An optional module supplies the command. |
 
 The replay runs every row on both hosts, each time in an empty home without `docker`, `kind`, `kubectl`, Helm, Git or an editor on `PATH`. It fails when a result differs from its row, a command has no row or a criterion does not exist. The record therefore covers refusals and local results. It does not compare effects on a cluster or the text of a message.
 
