@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use ix_marketplace::lifecycle::{
     ActivationId, ArtifactAccess, ArtifactLimits, ArtifactOrigin, ArtifactRequest, Authority,
-    AuthorityListing, AuthorityRead, AuthorityStore, ContributionBinding, GrantBinding, Installer,
-    LifecycleCause, LifecycleCode, LifecycleError, Revocation, TrustId, Uninterrupted,
+    AuthorityListing, AuthorityRead, AuthorityStore, CanonicalAdmission, ContributionBinding,
+    GrantBinding, Installer, LifecycleCause, LifecycleCode, LifecycleError, Revocation, TrustId,
+    Uninterrupted,
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogSourceId, InstallScope, PublisherId,
@@ -22,9 +23,8 @@ use ix_marketplace::{
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
-use super::fixture::{
-    Catalog, Fixture, FixtureAdmission, Manifest, add, in_child, operation, run_child,
-};
+use super::canonical::{TOOL, admission};
+use super::fixture::{Catalog, Fixture, in_child, operation, run_child};
 
 const AUDIENCE: &str = "https://catalog.example";
 const LIMIT: Duration = Duration::from_secs(20);
@@ -98,10 +98,9 @@ fn command(binding: &ContributionBinding) -> Vec<String> {
 
 /// Installs one version of `tool` and returns its active command binding.
 fn activate(fixture: &Fixture, version: &str) -> ContributionBinding {
-    let package = fixture.publish("tool", version, Manifest::command("tool"));
-    let installer = fixture.installer();
-    add(&installer, fixture.lock(&[&package]), true, &Uninterrupted).unwrap();
-    installer.bindings().unwrap().pop().unwrap()
+    let catalog = &fixture.catalog;
+    let store = AuthorityStore::new(&catalog.scope);
+    activate_trusted(fixture, catalog, &store, "tool", version)
 }
 
 fn record(root: &Path) -> PathBuf {
@@ -456,32 +455,46 @@ fn activate_trusted(
     catalog: &Catalog,
     store: &AuthorityStore,
     name: &str,
+    version: &str,
 ) -> ContributionBinding {
-    let package = fixture.publish(name, "1.0.0", Manifest::command(name));
-    let installer = governed(fixture, catalog, store);
-    let plan = installer
-        .plan(catalog.lock(&[&package]), true, None)
-        .unwrap();
+    let adapter = admission(&[]);
+    let installer = governed(fixture, catalog, &adapter, store);
+    let directory = fixture.link_dir(&format!("{name}-{version}"));
+    let mut manifest = TOOL
+        .replace("fixture/tool", &format!("fixture/{name}"))
+        .replace("root = \"tool\"", &format!("root = \"{name}\""))
+        .replace("version = \"1.0.0\"", &format!("version = \"{version}\""));
+    manifest.push_str("\n[[secrets]]\nname = \"api-key\"\ndescription = \"Fixture credential\"\n");
+    fs::write(directory.join("ix-module.toml"), manifest).unwrap();
+    let link = installer.capture_link(&directory, &Uninterrupted).unwrap();
+    let lock = adapter.link_lock(&catalog.scope, &link, None).unwrap();
+    let plan = installer.plan(lock, true, Some(&link)).unwrap();
     store.trust(&plan.requests().collect::<Vec<_>>()).unwrap();
     let approval = plan.authorize(|_| true).unwrap();
     let access = ArtifactAccess::Offline;
     installer
-        .install(&plan, &approval, None, access, &Uninterrupted)
+        .install(&plan, &approval, Some(link), access, &Uninterrupted)
         .unwrap();
-    installer.bindings().unwrap().pop().unwrap()
+    installer
+        .bindings()
+        .unwrap()
+        .into_iter()
+        .find(|binding| binding.module.name() == name)
+        .unwrap()
 }
 
 /// An installer that reads its trust from the given authority.
 fn governed<'a>(
     fixture: &'a Fixture,
     catalog: &'a Catalog,
+    adapter: &'a CanonicalAdmission,
     authority: &'a dyn Authority,
-) -> Installer<'a, FixtureAdmission> {
+) -> Installer<'a, CanonicalAdmission> {
     Installer::new(
         catalog.scope.clone(),
         catalog,
         authority,
-        Some(&fixture.admission),
+        Some(adapter),
         &fixture.reservations,
         ArtifactLimits::default(),
     )
@@ -490,7 +503,7 @@ fn governed<'a>(
 
 /// Attempts one operation start and requires that a refusal starts nothing.
 fn start(
-    installer: &Installer<'_, FixtureAdmission>,
+    installer: &Installer<'_, CanonicalAdmission>,
     binding: &ContributionBinding,
 ) -> Result<(), LifecycleCode> {
     let mut started = false;
@@ -524,8 +537,9 @@ fn repair_restores_a_lost_lock_and_the_next_revocation_applies() {
     assert!(!store.repair().unwrap());
     assert!(!path.exists() && !lock.exists());
 
-    let binding = activate_trusted(&fixture, user, &store, "tool");
-    let installer = governed(&fixture, user, &store);
+    let binding = activate_trusted(&fixture, user, &store, "tool", "1.0.0");
+    let adapter = admission(&[]);
+    let installer = governed(&fixture, user, &adapter, &store);
     let valid = fs::read(&path).unwrap();
     assert!(!store.repair().unwrap());
     let selection = artifact(&store);
@@ -567,8 +581,9 @@ fn repair_waits_for_an_operation_that_is_about_to_start() {
     let fixture = Fixture::new();
     let user = &fixture.catalog;
     let store = AuthorityStore::new(&user.scope);
-    let binding = activate_trusted(&fixture, user, &store, "tool");
-    let installer = governed(&fixture, user, &store);
+    let binding = activate_trusted(&fixture, user, &store, "tool", "1.0.0");
+    let adapter = admission(&[]);
+    let installer = governed(&fixture, user, &adapter, &store);
     let lock = record(&fixture.root).with_extension("lock");
     let selection = artifact(&store);
 
@@ -579,7 +594,16 @@ fn repair_waits_for_an_operation_that_is_about_to_start() {
         threads.spawn(|| done.send(store.repair()).unwrap());
         assert!(result.recv_timeout(Duration::from_millis(200)).is_err());
         assert!(!lock.exists());
-        lease.start(|_| Ok(())).unwrap();
+        let mut started = false;
+        let outcome = lease.start(|_| {
+            started = true;
+            Ok(())
+        });
+        assert!(!started);
+        assert_eq!(
+            outcome.err().map(|error| error.code()),
+            Some(LifecycleCode::StateInvalid)
+        );
         assert!(result.recv_timeout(LIMIT).unwrap().unwrap());
     });
     store.revoke(&selection).unwrap();
@@ -606,10 +630,11 @@ fn a_lease_on_a_replaced_lock_authorizes_nothing() {
     let fixture = Fixture::new();
     let user = &fixture.catalog;
     let store = AuthorityStore::new(&user.scope);
-    let binding = activate_trusted(&fixture, user, &store, "tool");
+    let binding = activate_trusted(&fixture, user, &store, "tool", "1.0.0");
     let lock = record(&fixture.root).with_extension("lock");
     let authority = LostAfterRead(&store, lock);
-    let installer = governed(&fixture, user, &authority);
+    let adapter = admission(&[]);
+    let installer = governed(&fixture, user, &adapter, &authority);
     assert_eq!(
         start(&installer, &binding),
         Err(LifecycleCode::StateInvalid)
@@ -624,9 +649,9 @@ fn trust_after_a_lost_record_never_revives_an_activation() {
         let store = AuthorityStore::new(&fixture.catalog.scope);
         let project = fixture.project("project");
         let user = &fixture.catalog;
-        let first = activate_trusted(&fixture, user, &store, "tool");
+        let first = activate_trusted(&fixture, user, &store, "tool", "1.0.0");
         // The highest retained authorization belongs to another scope.
-        let second = activate_trusted(&fixture, &project, &store, "other");
+        let second = activate_trusted(&fixture, &project, &store, "other", "1.0.0");
         let trusted = store.listing().unwrap();
         let highest = trusted.trust.iter().map(|item| item.id).max().unwrap();
         let path = record(&fixture.root);
@@ -644,7 +669,11 @@ fn trust_after_a_lost_record_never_revives_an_activation() {
                 .trust
                 .iter()
                 .zip([&user.scope, &project.scope])
-                .map(|(item, scope)| catalog(scope, &item.artifact))
+                .map(|(item, scope)| ArtifactRequest {
+                    scope,
+                    identity: &item.artifact,
+                    origin: &item.origin,
+                })
                 .collect();
             store.trust(&requests)
         };
@@ -655,8 +684,9 @@ fn trust_after_a_lost_record_never_revives_an_activation() {
 
         let issued = again().unwrap();
         assert!(issued.iter().all(|id| *id > highest), "{issued:?}");
+        let adapter = admission(&[]);
         for (scope, binding) in [(user, &first), (&project, &second)] {
-            let installer = governed(&fixture, scope, &store);
+            let installer = governed(&fixture, scope, &adapter, &store);
             assert_eq!(start(&installer, binding), Err(LifecycleCode::TrustDenied));
         }
     }
@@ -668,7 +698,9 @@ fn each_lost_scope_lock_fails_closed_or_is_created_again() {
     for name in ["root.lock", "writer.lock", "publication.lock"] {
         let fixture = Fixture::new();
         let binding = activate(&fixture, "1.0.0");
-        let installer = fixture.installer();
+        let adapter = admission(&[]);
+        let authority = AuthorityStore::new(&fixture.catalog.scope);
+        let installer = governed(&fixture, &fixture.catalog, &adapter, &authority);
         let lock = if name == "root.lock" {
             fixture.root.join("module-lifecycle/v1").join(name)
         } else {
