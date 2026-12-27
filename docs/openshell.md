@@ -82,7 +82,7 @@ from the workstation gateway.
 
 ## Install an opt-in workload profile
 
-Use Rust ix 0.1.1, Helm 3 and an authorized disposable kind cluster.
+Use the Rust `ix`, Helm 3 and an authorized disposable kind cluster.
 The Snap gateway, Agent Sandbox controller and workload release have
 separate lifecycles. Install the controller and CRDs before deploying a
 workload that needs them.

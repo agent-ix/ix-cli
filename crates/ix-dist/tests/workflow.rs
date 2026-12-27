@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! The workflow that builds a candidate, read as data. Nothing here starts it.
+//! The workflows that build and publish a candidate, read as data. Nothing here starts them.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -10,6 +10,7 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/release-native.yml");
+const PUBLICATION: &str = include_str!("../../../.github/workflows/release.yml");
 
 /// Every shell command of a job, with the line continuations and folds removed.
 fn commands(job: &Value) -> Result<String, Box<dyn Error>> {
@@ -90,7 +91,7 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
         Some(&json!(0))
     );
     let packages = commands(assemble)?;
-    let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.0");
+    let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.1");
     assert!(packages.contains(&step), "{packages}");
 
     for effect in ["publish", "gh ", "git ", "curl", "npm "] {
@@ -99,6 +100,100 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
     }
     for credential in ["secrets.", "github.token", "GITHUB_TOKEN", "id-token"] {
         assert!(!WORKFLOW.contains(credential), "{credential}");
+    }
+    Ok(())
+}
+
+#[trace("FR-214-AC-15")]
+#[test]
+fn the_npm_release_publishes_only_a_selected_candidate_of_main() -> Result<(), Box<dyn Error>> {
+    let workflow: Value = yaml_serde::from_str(PUBLICATION)?;
+    let triggers = workflow
+        .get("on")
+        .and_then(Value::as_object)
+        .ok_or("no triggers")?;
+    assert_eq!(triggers.keys().collect::<Vec<_>>(), ["workflow_dispatch"]);
+    let input = |name: &str, member: &str| {
+        let pointer = format!("/on/workflow_dispatch/inputs/{name}/{member}");
+        workflow.pointer(&pointer)
+    };
+    assert_eq!(input("run", "required"), Some(&json!(true)));
+    assert_eq!(input("approval", "required"), Some(&json!(true)));
+    assert_eq!(input("publish", "default"), Some(&json!(false)));
+
+    let jobs = workflow
+        .get("jobs")
+        .and_then(Value::as_object)
+        .ok_or("no jobs")?;
+    assert_eq!(jobs.keys().collect::<Vec<_>>(), ["npm"]);
+    let job = jobs.get("npm").ok_or("no npm job")?;
+    assert_eq!(
+        job.get("if"),
+        Some(&json!("github.ref == 'refs/heads/main'"))
+    );
+    assert_eq!(
+        job.get("permissions"),
+        Some(&json!({"contents": "read", "actions": "read", "id-token": "write"}))
+    );
+    for credential in ["secrets.", "NODE_AUTH_TOKEN", "registry-url:"] {
+        assert!(!PUBLICATION.contains(credential), "{credential}");
+    }
+
+    let native: Value = yaml_serde::from_str(WORKFLOW)?;
+    let name = native
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("no name")?;
+    let steps = job
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or("no steps")?;
+    let using = |action: &str| {
+        steps.iter().find(|step| {
+            let uses = step.get("uses").and_then(Value::as_str);
+            uses.is_some_and(|uses| uses.starts_with(action))
+        })
+    };
+    let checkout = using("actions/checkout@").ok_or("no checkout")?;
+    assert_eq!(
+        checkout.pointer("/with/ref"),
+        Some(&json!("${{ steps.candidate.outputs.revision }}"))
+    );
+    let download = using("actions/download-artifact@").ok_or("no download")?;
+    assert_eq!(
+        download.pointer("/with/run-id"),
+        Some(&json!("${{ inputs.run }}"))
+    );
+
+    let scripts = commands(job)?;
+    let tool = "cargo run --locked -p ix-dist --example ix-dist --";
+    let order = [
+        format!("grep -Fx '{name} / main / success'"),
+        format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.1 --approval"),
+        format!("{tool} publish --dir dist/candidate --check"),
+    ];
+    let places: Vec<_> = order.iter().map(|step| scripts.find(step)).collect();
+    assert!(places.iter().all(Option::is_some), "{scripts}");
+    assert!(places.is_sorted(), "{scripts}");
+    // An input reaches a script only through its environment.
+    assert!(!scripts.contains("${{"), "{scripts}");
+
+    // The last step alone uploads, and only when that is selected.
+    let upload = steps.last().ok_or("no steps")?;
+    assert_eq!(upload.get("if"), Some(&json!("inputs.publish")));
+    assert_eq!(
+        upload.get("run"),
+        Some(&json!(format!("{tool} publish --dir dist/candidate")))
+    );
+    assert_eq!(scripts.matches(" publish --dir").count(), 2);
+    for effect in [
+        "npm publish",
+        "dist-tag",
+        "gh release",
+        "git tag",
+        "git push",
+    ] {
+        assert!(!scripts.contains(effect), "{effect}\n{scripts}");
     }
     Ok(())
 }

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 
 //! Packages one built `ix` binary per platform as a native archive and npm packages,
-//! and stages candidates beside an installed `ix` (FR-214). Nothing here uploads.
+//! and stages candidates beside an installed `ix` (FR-214). Only [`release::publish`] uploads.
 
 #![forbid(unsafe_code)]
 
@@ -20,10 +20,11 @@ mod archive;
 mod npm;
 mod preflight;
 mod record;
+pub mod release;
 mod staging;
 
 pub use archive::archive;
-pub use npm::assemble;
+pub use npm::{assemble, assemble_approved};
 pub use record::{
     Artifact, Candidate, Inputs, Inventory, OptionalModule, Previous, Record, targets,
 };
@@ -42,6 +43,10 @@ pub enum Code {
     Incompatible,
     /// This platform has no candidate.
     Platform,
+    /// The candidate may not be published, or its approval is not usable.
+    Approval,
+    /// npm or npmjs failed.
+    Registry,
     /// A file or program could not be used.
     Storage,
 }

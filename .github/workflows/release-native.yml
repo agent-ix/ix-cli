@@ -99,7 +99,7 @@ jobs:
       - name: Make the npm packages and the manifest
         run: >-
           cargo run --locked -p ix-dist --example ix-dist --
-          assemble --dir dist/candidate --previous rust-v0.1.0
+          assemble --dir dist/candidate --previous rust-v0.1.1
 
       - uses: actions/upload-artifact@v4
         with:
