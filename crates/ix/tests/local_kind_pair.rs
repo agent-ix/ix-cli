@@ -18,6 +18,8 @@
 mod approval;
 #[path = "support/charts.rs"]
 mod charts;
+#[path = "support/no_charts.rs"]
+mod no_charts;
 #[path = "support/package.rs"]
 mod package;
 #[path = "support/stack.rs"]
@@ -29,17 +31,14 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ix_cluster::{LocalReport, Observed};
-use ix_discovery::{
-    Chart, ChartCache, ChartPackages, ChartSource, DeployableRole, DiscoveryError, DiscoveryMode,
-    GhcrOrganization,
-};
+use ix_discovery::{ChartCache, ChartPackages, DeployableRole, DiscoveryMode};
 use ix_marketplace::CatalogSources;
 use ix_trace_rs::trace;
 use tempfile::TempDir;
@@ -130,15 +129,6 @@ fn run(command: &mut Command) -> Test<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// A registry without charts, so that init has no default release.
-struct NoCharts;
-
-impl ChartSource for NoCharts {
-    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
-        Ok(Vec::new())
-    }
-}
-
 /// The isolated state of one operator.
 struct Operator(TempDir);
 
@@ -154,12 +144,7 @@ impl Operator {
             .mode(0o700)
             .create(operator.path("state/config.d"))?;
         operator.settings("local.yaml", "cluster:\n  defaultTags: []\n")?;
-        ChartCache::new(operator.path("state/cache/deployments/metadata")).load(
-            &NoCharts,
-            &GhcrOrganization::try_new("agent-ix")?,
-            DiscoveryMode::CacheFirst,
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-        )?;
+        no_charts::store(&operator.path("state/cache"))?;
         Ok(operator)
     }
 
@@ -311,6 +296,44 @@ impl Pair {
             (one.join(), two)
         });
         Ok([one.map_err(|_| "a route panicked")??, two?])
+    }
+
+    /// Run `kubectl` on one cluster and return its standard output.
+    fn kubectl(&self, cluster: &str, args: &[&str]) -> Test<String> {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(self.kubeconfig())
+            .args(["--context", &format!("kind-{cluster}")])
+            .args(args))
+    }
+
+    /// Load the archived images into one cluster and start its PostgreSQL server.
+    fn serve_database(&self, name: &str, images: &Path) -> Test {
+        run(Command::new("kind")
+            .args(["load", "image-archive", "--name", name])
+            .arg(images))?;
+        let database = self.operator.path("work/database.yaml");
+        fs::write(&database, DATABASE)?;
+        self.kubectl(
+            name,
+            &[
+                "apply",
+                "-f",
+                database.to_str().ok_or("a path is not text")?,
+            ],
+        )?;
+        self.kubectl(
+            name,
+            &[
+                "-n",
+                "platform",
+                "wait",
+                "--for=condition=Ready",
+                "pod/postgres",
+                "--timeout=300s",
+            ],
+        )?;
+        Ok(())
     }
 
     /// The kubeconfig entry of one cluster.
@@ -878,7 +901,7 @@ spec:
           volumeMounts: [{name: program, mountPath: /program}, {name: state, mountPath: /state}]
       volumes:
         - name: program
-          configMap: {name: identity-program, defaultMode: 0555}
+          configMap: {name: identity-program, defaultMode: 365}
         - name: state
           emptyDir: {}
 ---
@@ -960,8 +983,11 @@ fn an_init_with_identity_seeds_the_administrator_once() -> Test {
     Ok(())
 }
 
+/// The label of the identity pods in the real chart.
+const IDENTITY_PODS: &str = "app.kubernetes.io/instance=identity";
+
 /// The PostgreSQL server and the administrator Secret that the identity chart expects.
-const DATABASE: &str = r#"apiVersion: v1
+const DATABASE: &str = r"apiVersion: v1
 kind: Secret
 metadata: {name: postgres-secret, namespace: auth}
 stringData: {POSTGRES_PASSWORD: synthetic}
@@ -984,7 +1010,7 @@ metadata: {name: postgres, namespace: platform}
 spec:
   selector: {app: postgres}
   ports: [{port: 5432}]
-"#;
+";
 
 /// `IX_IDENTITY_INPUTS` is a directory with `auth.tgz`, the packaged umbrella chart of version
 /// `IX_IDENTITY_CHART_VERSION`, and `images.tar`, a Docker archive with the identity image under
@@ -997,34 +1023,10 @@ fn an_init_installs_the_real_identity_chart() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
     let pair = Pair::create()?;
     let name = &pair.names[0];
-    let kubectl = |args: &[&str]| {
-        run(Command::new("kubectl")
-            .arg("--kubeconfig")
-            .arg(pair.kubeconfig())
-            .args(["--context", &format!("kind-{name}")])
-            .args(args))
-    };
+    let kubectl = |args: &[&str]| pair.kubectl(name, args);
     // The database and the image must be there before the identity release.
     let port = https_port(&pair.ix(name, &["local", "init", "--skip-auth"])?)?;
-    run(Command::new("kind")
-        .args(["load", "image-archive", "--name", name])
-        .arg(inputs.join("images.tar")))?;
-    let database = pair.operator.path("work/database.yaml");
-    fs::write(&database, DATABASE)?;
-    kubectl(&[
-        "apply",
-        "-f",
-        database.to_str().ok_or("a path is not text")?,
-    ])?;
-    kubectl(&[
-        "-n",
-        "platform",
-        "wait",
-        "--for=condition=Ready",
-        "pod/postgres",
-        "--timeout=300s",
-    ])?;
-
+    pair.serve_database(name, &inputs.join("images.tar"))?;
     pair.operator.publish(&Published::packaged(
         "auth",
         &std::env::var("IX_IDENTITY_CHART_VERSION")?,
@@ -1045,7 +1047,11 @@ fn an_init_installs_the_real_identity_chart() -> Test {
         values.join("auth.yaml"),
         "auth-service: {ix-service: {replicaCount: 0}}\npermission-service: {ix-service: {replicaCount: 0}}\n",
     )?;
-    let init = pair.ix(name, &["local", "init"])?;
+    let init = pair.ix(name, &["local", "init"]).map_err(|error| {
+        let pods = kubectl(&["-n", "auth", "describe", "pods", "-l", IDENTITY_PODS]);
+        let logs = kubectl(&["-n", "auth", "logs", "-l", IDENTITY_PODS, "--tail=40"]);
+        format!("{error}\n{pods:?}\n{logs:?}")
+    })?;
     let address = format!("https://identity.pair.test:{port}");
     assert!(init.contains(&format!("{address}/login")), "{init}");
     let origin = kubectl(&[

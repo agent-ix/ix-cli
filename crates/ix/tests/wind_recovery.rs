@@ -15,6 +15,8 @@
     reason = "one of two helpers is used, and failed fixture IO fails the test"
 )]
 mod approval;
+#[path = "support/no_charts.rs"]
+mod no_charts;
 #[path = "support/package.rs"]
 mod package;
 #[path = "wind_recovery/records.rs"]
@@ -27,6 +29,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::thread;
@@ -244,8 +247,19 @@ impl Lab {
         Ok(())
     }
 
-    /// Install the synthetic stack, whose profile the throwaway runs deploy.
+    /// Install the synthetic stack, whose profile the throwaway runs deploy. Their init has no
+    /// default release.
     fn install_stack(&self) -> Test {
+        let settings = self.path("config/ix/config.d");
+        fs::DirBuilder::new().mode(0o700).create(&settings)?;
+        // ix reads only a settings file that no other user can read.
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(settings.join("local.yaml"))?
+            .write_all(b"cluster:\n  defaultTags: []\n")?;
+        no_charts::store(&self.path(".cache/ix"))?;
         let catalog = self.path("catalog");
         fs::create_dir(&catalog)?;
         CatalogSources::new(self.path("config/ix/marketplace")).add(package::source(&catalog)?)?;
