@@ -50,7 +50,7 @@ pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
 pub use materialize::CredentialSource;
-pub use module::{ModuleAuthority, ModulePlanError, ModuleReceipts, ModuleServers};
+pub use module::{ModuleAuthority, ModulePlanError, ModuleReceipts, ModuleServers, ProfilePin};
 pub use plan::{
     ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
     Plan, PreparedImage, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,

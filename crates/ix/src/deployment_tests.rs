@@ -310,6 +310,7 @@ impl Routes for TunnelDouble {
 
 /// One operator host with source checkouts, a cluster and a chart registry.
 pub(super) struct Fixture {
+    policy_dir: Option<std::path::PathBuf>,
     pub(super) root: TempDir,
     pub(super) host: Host,
     pub(super) api: Api,
@@ -322,6 +323,16 @@ pub(super) struct Fixture {
 }
 
 impl Systems for Fixture {
+    fn up_policy(&self) -> Result<Option<super::managed::Policy>, ix_deploy::DeployError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = self.root.path().metadata().unwrap().uid();
+        super::managed::load(
+            self.policy_dir
+                .as_deref()
+                .unwrap_or(&self.root.path().join("managed")),
+            uid,
+        )
+    }
     type Executor = Host;
     type Charts<'a> = &'a Registry;
 
@@ -351,6 +362,7 @@ impl Fixture {
     pub(super) fn new() -> Result<Self, Box<dyn Error>> {
         Ok(Self {
             root: TempDir::new()?,
+            policy_dir: None,
             host: Host::new(None),
             api: Api::new(),
             registry: Registry::default(),
@@ -387,7 +399,12 @@ impl Fixture {
 
     /// Parse one route with the isolated configuration root of this host.
     pub(super) fn parse(&self, route: &[&str]) -> Result<ArgMatches, Box<dyn Error>> {
-        let root = self.root.path().join("config");
+        let root = self
+            .policy_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| self.root.path())
+            .join("config");
         let args = ["ix".into(), "--config-root".into(), root.into_os_string()]
             .into_iter()
             .chain(route.iter().map(OsString::from));
@@ -434,7 +451,7 @@ impl Fixture {
 
     fn deploy(&self, options: &[&str]) -> Ran {
         let args = self.parse(&[&["local", "up"], options].concat())?;
-        let selected = Selected::deployment(&args)?;
+        let selected = Selected::deployment(self, &args)?;
         let inputs = self.inputs(&args)?;
         let request = Request {
             certificates: Duration::from_secs(1),
@@ -1699,11 +1716,23 @@ fn the_status_operation_needs_a_proved_cluster_state() -> Result<(), Box<dyn Err
 ///
 /// Returns the scope and the artifact of its server `api`.
 fn install_profile(fixture: &Fixture) -> Result<(InstallScope, ArtifactDigest), Box<dyn Error>> {
+    install_profile_with(fixture, None)
+}
+
+fn install_profile_with(
+    fixture: &Fixture,
+    api: Option<Vec<u8>>,
+) -> Result<(InstallScope, ArtifactDigest), Box<dyn Error>> {
     let state = fixture.root.path().join("config");
     fs::create_dir(&state)?;
     let scope = InstallScope::user(&state)?;
     let source = fixture.root.path().join("profile");
     stack::linked_stack(&source, "1.0.0", stack::API_DEFAULTS)?;
+    if let Some(bytes) = api {
+        let file = source.join("charts/api.tgz");
+        fs::remove_file(&file)?;
+        fs::write(file, bytes)?;
+    }
     let (artifacts, authority) = (LocalArtifacts::new(&[]), AuthorityStore::new(&scope));
     let (admission, reserved) = (
         crate::installed::admission()?,
@@ -1801,3 +1830,6 @@ fn a_started_profile_deployment_completes_before_its_trust_ends() -> Test {
     assert!(up_profile(&fixture)?.0.is_err());
     Ok(())
 }
+
+#[path = "deployment_tests/managed.rs"]
+mod managed;
