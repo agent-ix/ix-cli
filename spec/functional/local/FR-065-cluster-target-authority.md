@@ -53,6 +53,16 @@ Every command that changes or deletes the state of a cluster SHALL name that clu
 
 When cancellation reaches the controller, the controller SHALL stop scheduling effects, bound and reap started child work through the host, and distinguish observed outcomes from effects whose result is unknown. The controller SHALL retain completed external work and reread affected state on the next invocation. User refusal at a confirmation prompt follows the route's own cancellation contract.
 
+When a `kubectl` call fails, the diagnostic SHALL carry the error text of `kubectl` after the failed action and exit status, on one line without control characters. When it prepares this text, the controller SHALL replace each of these with `[redacted]`:
+
+- every value of a Secret in the submitted manifest, in its encoded, decoded, JSON-escaped and percent-encoded forms
+- the token, password and private key of the selected principal
+- the rest of a line after a name such as `password`, `token`, `secret` or `authorization` and its `=` or `:`
+- a line that prints an object
+- the user information and the query of a URL
+
+If the controller cannot read the submitted manifest, then it SHALL omit the error text. A text above 2,048 characters keeps its end. The error text of the other providers stays withheld.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -62,6 +72,7 @@ When cancellation reaches the controller, the controller SHALL stop scheduling e
 | FR-065-AC-3 | Discovery distinguishes authoritative absence from provider failure. An unverified or replaced node ID receives zero Docker mutations. | Test |
 | FR-065-AC-4 | Two concurrent mutations for one provider/name with different config roots cannot both enter execution. Cancelling the first stops new effects, reaps its child group and releases authority for an observation-led retry. | Test |
 | FR-065-AC-5 | For init, stop, start, teardown, certificate refresh, deployment, halt, local identity and each tunnel route that changes cluster state, the text result names the selected cluster. Every confirmation question about such a change names it too. JSON results keep their published members. | Test |
+| FR-065-AC-6 | A failed `kubectl` apply reports the action, exit status and the error text of `kubectl` on one line. The text contains no submitted Secret value, principal credential, assigned credential, printed object, or URL user information or query. With an unreadable manifest, and for a provider other than `kubectl`, the diagnostic has the action and status alone. | Test |
 
 ## Dependencies
 
