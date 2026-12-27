@@ -423,6 +423,15 @@ impl ix_marketplace::PackageFetcher for InstrumentSource {
     ) -> std::result::Result<Vec<u8>, ix_marketplace::CatalogError> {
         Ok(self.package.clone())
     }
+
+    fn fetch_release_asset(
+        &self,
+        _: &ix_marketplace::PackageRelease,
+        _: &ix_marketplace::PackageLocation,
+        _: usize,
+    ) -> std::result::Result<Vec<u8>, ix_marketplace::CatalogError> {
+        panic!("the index names no GitHub release")
+    }
 }
 
 /// A private catalog that assigns the root `meter`, read once into the cache.

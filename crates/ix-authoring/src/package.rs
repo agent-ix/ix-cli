@@ -146,6 +146,7 @@ fn release(
         .map(|position| entries.remove(position));
     let mut release = CatalogRelease {
         host: Some(manifest.compatibility.host.clone()),
+        packages: None,
         artifacts: Vec::new(),
         dependencies: Vec::new(),
         contributions: module.contributions().to_vec(),

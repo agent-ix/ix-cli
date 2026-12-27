@@ -372,7 +372,8 @@ impl CatalogIndex {
         "FR-202-AC-2",
         "FR-074-AC-1",
         "FR-084-AC-1",
-        "FR-084-AC-2"
+        "FR-084-AC-2",
+        "FR-084-AC-3"
     )]
     fn validate(mut document: CatalogDocument) -> Result<Self, CatalogError> {
         if document.schema_version != SCHEMA_VERSION {
@@ -421,6 +422,18 @@ impl CatalogIndex {
                     ));
                 }
                 release.validate(&entry.contributions)?;
+                if let (Some(packages), Some(publisher)) = (&release.packages, &entry.publisher)
+                    && !declarations.publishers.iter().any(|listed| {
+                        listed.name == *publisher
+                            && listed.github_repository().is_some_and(|repository| {
+                                repository.eq_ignore_ascii_case(packages.repository())
+                            })
+                    })
+                {
+                    return Err(index_invalid(
+                        "the packages are not in the repository of their publisher",
+                    ));
+                }
             }
         }
         document.entries.sort_unstable_by(|left, right| {

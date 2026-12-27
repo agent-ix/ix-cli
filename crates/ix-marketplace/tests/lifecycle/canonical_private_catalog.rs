@@ -13,8 +13,8 @@ use ix_marketplace::lifecycle::{
 use ix_marketplace::{
     CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogSource, CatalogSourceId,
     HttpsEndpoint, Marketplace, ModuleName, ModuleOrigin, ModuleRequest, OFFICIAL_PUBLISHER,
-    PackageFetcher, PackageLocation, PublisherId, ResolutionLock, ResolutionRequest, SearchMode,
-    SourceLocation, TargetPlatform,
+    PackageFetcher, PackageLocation, PackageRelease, PublisherId, ResolutionLock,
+    ResolutionRequest, SearchMode, SourceLocation, TargetPlatform,
 };
 use ix_module::manifest::ManifestErrorCode;
 use serde_json::json;
@@ -53,6 +53,15 @@ impl PackageFetcher for PrivateTransport {
             ));
         }
         Ok(bytes)
+    }
+
+    fn fetch_release_asset(
+        &self,
+        _: &PackageRelease,
+        _: &PackageLocation,
+        _: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        panic!("the index names no GitHub release")
     }
 }
 
