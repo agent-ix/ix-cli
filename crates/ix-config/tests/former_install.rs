@@ -25,6 +25,9 @@ use ix_config::{
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
+#[path = "support/private_fs.rs"]
+mod private_fs;
+
 type Test = Result<(), Box<dyn Error>>;
 
 fn empty(_: &str) -> Option<OsString> {
@@ -38,15 +41,7 @@ fn store(path: &Path) -> Result<ConfigStore<'static>, ConfigError> {
 }
 
 fn seed(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    std::io::Write::write_all(&mut options.open(path)?, contents)
+    private_fs::write(path, contents, true)
 }
 
 #[test]
@@ -220,9 +215,10 @@ fn a_selected_root_alias_stops_at_its_own_namespace_boundary() -> Test {
 #[trace("FR-076-AC-1", "FR-126-AC-3")]
 fn a_replacement_npm_lock_blocks_commit_and_is_never_released_by_the_old_writer() -> Test {
     let home = tempfile::tempdir()?;
-    let path = home.path().join("state.json");
-    let lock = home.path().join("state.json.lock");
-    let successor = home.path().join("successor");
+    let private = home.path().join("private");
+    let path = private.join("state.json");
+    let lock = private.join("state.json.lock");
+    let successor = private.join("successor");
     seed(&path, b"original")?;
     seed(&successor, b"12345\n")?;
     let writer = OwnerFile::new(path.clone());

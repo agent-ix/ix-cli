@@ -24,6 +24,9 @@ use tempfile::TempDir;
 
 const SCHEMAS: [Namespace; 2] = [CORE, LOCAL];
 
+#[path = "support/private_fs.rs"]
+mod private_fs;
+
 struct Fixture(TempDir);
 
 impl Fixture {
@@ -60,15 +63,7 @@ fn empty_env(_name: &str) -> Option<OsString> {
 }
 
 fn write_private(path: &Path, yaml: &str) -> std::io::Result<()> {
-    fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
-    let mut options = File::options();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    std::io::Write::write_all(&mut options.open(path)?, yaml.as_bytes())
+    private_fs::write(path, yaml.as_bytes(), false)
 }
 
 #[trace("FR-075-AC-1")]
