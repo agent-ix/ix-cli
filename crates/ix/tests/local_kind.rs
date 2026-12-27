@@ -104,6 +104,16 @@ metadata:
 data:
   marker: {{ .Values.marker | quote }}
 ---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+spec:
+  ingressClassName: lan
+  rules:
+    - host: api.lan.test
+      http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: api, port: {number: 80}}}}]}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -594,6 +604,14 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         );
     }
 
+    let class = lab.path("class.yaml");
+    fs::write(
+        &class,
+        "apiVersion: networking.k8s.io/v1\nkind: IngressClass\nmetadata: {name: lan}\nspec: {controller: lan.test/none}\n",
+    )?;
+    let class = class.to_str().ok_or("class path")?;
+    lab.kubectl(&lab.target, &["apply", "-f", class])?;
+
     // The tunnel starts with the cluster and fails, because no routing profile exists.
     lab.operator_file("config.d/local.yaml", "tunnel:\n  autoStart: true\n")?;
     let ingress = || {
@@ -603,12 +621,34 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         )
     };
     let routes = ingress()?;
+    for kind in ["IngressClass", "Ingress"] {
+        let row = format!("\"kind\": \"{kind}\"");
+        assert!(routes.contains(&row), "{routes}");
+    }
     let node_name = format!("{}-control-plane", lab.target);
+    // Docker, and not the program under test, tells what each command changed.
+    let power = |field: &str| {
+        run(Command::new("docker").args([
+            "inspect",
+            "--format",
+            &format!("{{{{.State.{field}}}}}"),
+            &node_name,
+        ]))
+    };
+    let running = power("StartedAt")?;
+    let mut ends = Vec::new();
     for action in ["stop", "stop"] {
         let stopped = lab.ix(&["local", "cluster", action])?;
         assert!(stopped.contains(&node_name), "{stopped}");
         assert!(stopped.contains("Stopped all nodes."), "{stopped}");
+        assert_eq!(power("Status")?.trim(), "exited");
+        ends.push(power("FinishedAt")?);
     }
+    assert_eq!(
+        ends.first(),
+        ends.last(),
+        "the second stop changed the node"
+    );
     let halted = lab.report()?;
     assert_eq!(halted.cluster.state, ClusterState::Halted);
     assert_eq!(
@@ -617,14 +657,6 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
             reason: NotReadReason::ClusterHalted
         }
     );
-    let began = || {
-        run(Command::new("docker").args([
-            "inspect",
-            "--format",
-            "{{.State.StartedAt}}",
-            &node_name,
-        ]))
-    };
     let mut starts = Vec::new();
     for action in ["start", "start"] {
         let output = lab.command(&["local", "cluster", action]).output()?;
@@ -636,8 +668,10 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
             shown.contains("routing profile"),
             "no tunnel warning: {shown}"
         );
-        starts.push(began()?);
+        assert_eq!(power("Status")?.trim(), "running");
+        starts.push(power("StartedAt")?);
     }
+    assert_ne!(starts.first(), Some(&running), "the node did not restart");
     assert_eq!(
         starts.first(),
         starts.last(),
@@ -645,10 +679,30 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     );
     assert_eq!(Lab::node_id(&lab.target)?, node);
     assert_eq!(ingress()?, routes);
-    let cluster = lab.ix(&["local", "cluster", "status"])?;
-    assert!(cluster.contains(&node_name), "{cluster}");
-    lab.ready_report()?;
     assert_eq!(lab.marker()?.trim(), "from-chart");
+    lab.ready_report()?;
+
+    // Neither status route changes a release or the kubeconfig.
+    let untouched = || -> Test<_> {
+        let kinds = "deployments,configmaps,secrets,persistentvolumeclaims,ingresses";
+        let columns = "custom-columns=:kind,:metadata.name,:metadata.resourceVersion";
+        let mut objects = String::new();
+        for namespace in ["data", "apps"] {
+            objects +=
+                &lab.kubectl(&lab.target, &["get", kinds, "-n", namespace, "-o", columns])?;
+        }
+        Ok((objects, fs::read(lab.kubeconfig())?))
+    };
+    let before = untouched()?;
+    assert!(before.0.contains("Deployment"), "{}", before.0);
+    lab.until("a healthy report of the cluster", |lab| {
+        let cluster = lab.ix(&["local", "cluster", "status"])?;
+        assert!(cluster.contains(&node_name), "{cluster}");
+        Ok(cluster.contains("All pods healthy."))
+    })?;
+    let report = lab.ready_report()?;
+    assert!(matches!(report.apps, Observed::Read { .. }), "{report:?}");
+    assert_eq!(untouched()?, before);
     assert_eq!((lab.revisions("data")?, lab.revisions("apps")?), (1, 1));
 
     let forged = lab.path("forged");

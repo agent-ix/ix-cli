@@ -280,7 +280,12 @@ fn a_failed_rollout_keeps_its_neighbour_and_a_retry_finishes_it() -> Test {
         .command(&["local", "refresh"])
         .env("IX_GHCR_TOKEN", "synthetic")
         .output()?;
-    assert!(!refresh.status.success(), "{}", text(&refresh));
+    assert_eq!(refresh.status.code(), Some(1), "{}", text(&refresh));
+    assert!(
+        text(&refresh).contains("registry metadata access was refused"),
+        "{}",
+        text(&refresh)
+    );
     assert_eq!(objects(&lab)?, before);
     assert!(lab.ix(&["list"])?.contains("portal"));
 

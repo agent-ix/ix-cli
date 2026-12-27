@@ -252,7 +252,13 @@ impl Site {
 
 #[test]
 #[ignore = "needs Docker, kind, kubectl and Helm; creates two disposable clusters"]
-#[trace("FR-055-AC-7", "FR-129-AC-1", "IT-003-SC-04")]
+#[trace(
+    "FR-055-AC-4",
+    "FR-055-AC-7",
+    "FR-128-AC-2",
+    "FR-129-AC-3",
+    "IT-003-SC-04"
+)]
 fn an_interrupted_removal_ends_at_the_next_start_and_a_namesake_stays_private() -> Test {
     let _turn = host_turn()?;
     let site = Site::create()?;
@@ -369,7 +375,7 @@ impl Drop for Registry {
 
 #[test]
 #[ignore = "needs Docker, kind, kubectl, Helm and the pinned npm launcher in IX_BASELINE_LAUNCHER; creates two disposable clusters"]
-#[trace("FR-129-AC-1", "IT-003-SC-05")]
+#[trace("FR-055-AC-5", "FR-128-AC-1", "IT-003-SC-05")]
 fn an_exposure_of_the_npm_binary_is_removed_for_both_binaries() -> Test {
     let launcher =
         std::env::var_os("IX_BASELINE_LAUNCHER").ok_or("pinned npm launcher required")?;
