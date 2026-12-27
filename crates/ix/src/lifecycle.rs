@@ -81,16 +81,20 @@ pub(crate) fn run(
     }
     let exists = roots.user().try_exists().map_err(|_| inaccessible())?;
     // Without state there is nothing to list or recover.
-    if path == ["modules", "repair"] && !exists {
-        return publication(
-            &Publication {
-                generation: GenerationId::default(),
-                phase: ix_marketplace::lifecycle::CommitPhase::Unchanged,
-                receipts: Vec::new(),
-            },
-            args.get_flag("json"),
-            output.stdout,
-        );
+    if matches!(path, ["modules"] | ["modules", "repair"]) && !exists {
+        return if path.len() == 1 {
+            listings(&[], args.get_flag("json"), output.stdout)
+        } else {
+            publication(
+                &Publication {
+                    generation: GenerationId::default(),
+                    phase: ix_marketplace::lifecycle::CommitPhase::Unchanged,
+                    receipts: Vec::new(),
+                },
+                args.get_flag("json"),
+                output.stdout,
+            )
+        };
     }
     let scope = match project {
         Some(project) => InstallScope::project(roots.user(), project),
