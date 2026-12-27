@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use ix_trace_rs::trace;
 use serde_json::Value;
 
+use super::plans::portal;
 use super::published::{Organization, Package};
 use super::terminal::Terminal;
 use super::{Lab, Test, host_turn, run, text};
@@ -117,69 +118,6 @@ metadata: {name: auth-service-operator-234d8e2970ba}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: auth-service-operator-234d8e2970ba}
 subjects: [{kind: ServiceAccount, namespace: auth, name: auth-service-operator-exchange}]
 "#;
-
-const CHILD: &str = r#"apiVersion: v1
-kind: ConfigMap
-metadata: {name: {{ .Chart.Name }}, namespace: {{ .Release.Namespace }}}
-data: {marker: {{ .Values.marker | quote }}, quoted: {{ .Values.quoted | quote }}}
-{{- if .Values.extra }}
----
-apiVersion: v1
-kind: ConfigMap
-metadata: {name: {{ .Chart.Name }}-extra, namespace: {{ .Release.Namespace }}}
-{{- end }}
----
-apiVersion: apps/v1
-kind: Deployment
-metadata: {name: {{ .Chart.Name }}, namespace: {{ .Release.Namespace }}}
-spec:
-  progressDeadlineSeconds: 15
-  selector: {matchLabels: {app: {{ .Chart.Name }}}}
-  template:
-    metadata: {labels: {app: {{ .Chart.Name }}}}
-    spec:
-      terminationGracePeriodSeconds: 1
-      containers:
-        - name: main
-          image: busybox:1.36
-          command: [sh, -c, {{ ternary "sleep 100000" "exit 1" .Values.healthy | quote }}]
-          volumeMounts: [{name: settings, mountPath: /settings}]
-      volumes: [{name: settings, configMap: {name: {{ .Chart.Name }}, defaultMode: 0755}}]
-"#;
-
-const CHILD_VALUES: &str = "marker: from-chart\nquoted: \"\"\nextra: on\nhealthy: true\n";
-
-/// An umbrella with the workloads `web` and `worker`.
-fn portal() -> Test<Package> {
-    Package::new(
-        "charts/portal",
-        "apps",
-        Some("web"),
-        "ix-core",
-        &[
-            (
-                "Chart.yaml",
-                "apiVersion: v2\nname: portal\nversion: 1.0.0\ndependencies:\n  - {name: web, version: 1.0.0, repository: \"\"}\n  - {name: worker, version: 1.0.0, repository: \"\"}\n",
-            ),
-            (
-                "values.yaml",
-                "web: {marker: from-umbrella}\nworker: {marker: from-umbrella}\n",
-            ),
-            (
-                "charts/web/Chart.yaml",
-                "apiVersion: v2\nname: web\nversion: 1.0.0\n",
-            ),
-            ("charts/web/values.yaml", CHILD_VALUES),
-            ("charts/web/templates/all.yaml", CHILD),
-            (
-                "charts/worker/Chart.yaml",
-                "apiVersion: v2\nname: worker\nversion: 1.0.0\n",
-            ),
-            ("charts/worker/values.yaml", CHILD_VALUES),
-            ("charts/worker/templates/all.yaml", CHILD),
-        ],
-    )
-}
 
 fn auth() -> Test<Package> {
     Package::new(

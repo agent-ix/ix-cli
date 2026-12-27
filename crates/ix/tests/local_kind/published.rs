@@ -102,6 +102,14 @@ impl Package {
             archive,
         })
     }
+
+    pub(super) fn digest(&self) -> &str {
+        self.chart.pin.digest.as_str()
+    }
+
+    pub(super) fn archive(&self) -> &[u8] {
+        &self.archive
+    }
 }
 
 /// Every chart of the organization.
