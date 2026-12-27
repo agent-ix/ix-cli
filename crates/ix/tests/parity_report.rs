@@ -75,12 +75,8 @@ fn the_report_has_each_baseline_route_once_with_its_present_result() -> Test {
         let route = code(route).next().ok_or("a route is code")?;
         let route = route.strip_prefix("ix ").ok_or("a route starts with ix")?;
         assert!(reported.insert(route, result).is_none(), "{route} repeats");
-        if result == "matches" {
-            assert_eq!((criteria, difference), ("", ""), "{route}");
-        } else {
-            assert!(!criteria.is_empty() && !difference.is_empty(), "{route}");
-        }
-        for criterion in criteria.split(", ").filter(|text| !text.is_empty()) {
+        assert!(!criteria.is_empty() && !difference.is_empty(), "{route}");
+        for criterion in criteria.split(", ") {
             assert!(
                 spec.contains(&format!("\n| {criterion} |")),
                 "{route} cites {criterion}, which no specification has"
@@ -93,7 +89,7 @@ fn the_report_has_each_baseline_route_once_with_its_present_result() -> Test {
             .output()?;
         let refusal = String::from_utf8_lossy(&output.stderr);
         match result {
-            "matches" | "differs" | "unavailable" => {
+            "differs" | "unavailable" => {
                 assert!(output.status.success(), "{route}: {refusal}");
                 assert_eq!(
                     result == "unavailable",

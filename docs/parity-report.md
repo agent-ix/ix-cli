@@ -19,9 +19,7 @@ behavior and the porting decisions.
 
 The rows are the 63 routes of [argv.tsv](../tests/compatibility/argv.tsv).
 
-- `matches`: the route and its flags are present, and no difference is recorded.
-  Not every effect on a live cluster or account was compared.
-- `differs`: the route is present, and the cited criterion requires a different
+- `differs`: the route is present, and the cited criteria require a different
   behavior.
 - `unavailable`: the route is present, but the first Rust release cannot
   complete it.
@@ -73,14 +71,14 @@ These differences apply to every route and are not repeated in the rows:
 | `ix local auth tenant set-default` | unavailable | FR-095-AC-3 | The first Rust release configures no identity service, so the route fails without a change to the cluster. |
 | `ix local auth uninvite` | unavailable | FR-095-AC-3 | The first Rust release configures no identity service, so the route fails without a change to the cluster. |
 | `ix local cluster down` | differs | FR-069-AC-1, FR-069-AC-3 | A mistyped cluster name and a provider that cannot be read each fail. npm exits 0 and, without a provider, says that the cluster does not exist. |
-| `ix local cluster refresh-cert` | matches |  |  |
+| `ix local cluster refresh-cert` | differs | FR-070-AC-2, FR-070-AC-3, FR-065-AC-5 | `--if-needed` writes nothing only when the ingress and the wildcard certificate are both ready and cover the hosts. npm checks only the ingress certificate. Success needs the issued host names, and the result names the cluster. |
 | `ix local cluster start` | differs | FR-068-AC-3, FR-068-AC-4 | Reports degraded counts from the observed nodes. A denial by the API until the deadline fails. |
 | `ix local cluster status` | differs | FR-209-AC-1, FR-209-AC-5 | A running pod that is not ready counts as unhealthy. `--json` writes the shared local report, which has other members than the npm document. |
 | `ix local cluster stop` | differs | FR-068-AC-3 | Reports degraded counts from the observed nodes. npm counts every node as stopped. |
 | `ix local halt` | differs | FR-161-AC-1, FR-161-AC-5, FR-161-AC-8 | A named halt keeps the volume claims of the namespace, and a release of another chart with the selected name is refused. npm deletes the claims and removes that release. A source halt needs named checkouts. |
 | `ix local init` | differs | FR-066-AC-3, FR-066-AC-7 | Resumes a stopped cluster and waits for its API. A missing deployment or identity capability is reported before any effect. |
 | `ix local list` | differs | FR-209-AC-5 | `--json` writes the shared local report. An unknown role exits 3. npm exits 2. |
-| `ix local refresh` | matches |  |  |
+| `ix local refresh` | differs | FR-091-AC-4 | Also reports a new digest under the same version, and separates charts of the same name from different repositories. npm compares the name and version. |
 | `ix local status` | differs | FR-209-AC-1, FR-209-AC-5 | A running pod that is not ready counts as unhealthy. `--json` writes the shared local report, which has other members than the npm document. |
 | `ix local up` | differs | FR-162-AC-8, FR-160-AC-1 | `--expose` without an admitted connector chart or in source mode is refused before any effect. npm skips the exposure in source mode. Helm reaches the cluster only through the request gate. |
 | `ix login` | module | FR-047-AC-2 | The optional module `agent-ix/auth` supplies the route. Without it, `ix` names the module and starts nothing. The module has no identity service in the first release. |
@@ -101,9 +99,9 @@ These differences apply to every route and are not repeated in the rows:
 
 ## Startup time
 
-Median of ten runs of each command in the compatibility replay, on one Linux x64 computer that was also
-running builds. The other load makes single runs vary. The Rust host is a debug
-build. The npm host runs on Node.js.
+Median of ten runs of each command in the compatibility replay, on one Linux x64
+computer that was also running builds. The other load makes single runs vary.
+The Rust host is a debug build. The npm host runs on Node.js.
 
 | Command | npm | Rust |
 |---------|-----|------|
@@ -128,6 +126,7 @@ Each row gives the revision that was tested. All runs were on Linux x64.
 
 ## Not compared
 
+- Effects on a live cluster or account that no test above covers.
 - macOS, Linux on Arm and Windows.
 - The effects of `ix local auth` and `ix login` on a live identity service.
 - The effects of `ix tunnel` on a live Cloudflare account.
