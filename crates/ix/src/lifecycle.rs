@@ -586,6 +586,7 @@ fn scope_directory(plan: &ScopePlan) -> &Path {
 }
 
 /// Show one exact change and ask for the operator's decision.
+#[implements("FR-115-AC-7")]
 pub(crate) fn approve(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     code: &str,

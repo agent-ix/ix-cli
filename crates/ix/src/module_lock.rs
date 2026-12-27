@@ -18,7 +18,7 @@ use crate::dispatch::{InvocationOutput, write_output};
 use crate::lifecycle::{artifact_access, project_directory, resolve, write_json};
 use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources};
 
-#[implements("FR-115-AC-7", "FR-115-AC-8")]
+#[implements("FR-115-AC-8", "FR-115-AC-9")]
 pub(crate) fn run(
     args: &ArgMatches,
     fetcher: fn() -> NativeFetcher<'static>,

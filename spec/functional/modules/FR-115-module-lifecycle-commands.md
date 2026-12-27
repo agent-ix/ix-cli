@@ -56,6 +56,9 @@ receipt that is already absent. An approval authorizes that plan for the selecte
 action. An install lock supplied by a project, a general confirmation flag,
 and a grant of artifact trust confer no install approval. A noninteractive
 request without matching host-issued approval returns `approval_required`.
+`--json` selects the form of the result. On a terminal the host still presents the
+plan and asks for the approval on stderr, in the
+[plain form of a machine result](../host/FR-048-terminal-rendering.md).
 If the selected generation changes before publication, then the host shall
 return `scope_changed` without accepting an approval for the stale plan.
 
@@ -82,8 +85,9 @@ activation identifies the installed receipts and the activation failure.
 | FR-115-AC-4 | Undo or remove by exact receipt IDs selected from the same scope. An unknown or wrong-scope rollback receipt returns `receipt_missing`. An already removed receipt reports absence and writes no generation. | Test |
 | FR-115-AC-5 | Request noninteractive removal of an active receipt, an inactive receipt and an already removed receipt. The presented plan names the scope and generation, the module and version of both retained receipts, the activation that ends and the absent receipt. The request returns `approval_required` and changes no state. | Test |
 | FR-115-AC-6 | `ix modules --help` names `quoin module`. | Test |
-| FR-115-AC-7 | Lock a module that has a dependency, twice from unchanged catalogs. Both files are byte-identical and name both exact artifacts, and no receipt or trust decision exists. A newer release appears. `ix install --lock` installs the locked versions after approval. Locking again replaces the file with the newer version. A path that holds other content or a lock of another scope keeps its bytes. | Test |
-| FR-115-AC-8 | In the supported rollback window, `ix modules lock` returns `rollback_incompatible`, writes no file and creates no state root. | Test |
+| FR-115-AC-7 | Install a catalog module and link a directory with `--json` on a terminal, and answer the prompt. Approval publishes the change, and stdout is exactly the JSON report. Declining returns `approval_required` with empty stdout and changes no state. The same request without a terminal returns `approval_required` without a prompt. | Test |
+| FR-115-AC-8 | Lock a module that has a dependency, twice from unchanged catalogs. Both files are byte-identical and name both exact artifacts, and no receipt or trust decision exists. A newer release appears. `ix install --lock` installs the locked versions after approval. Locking again replaces the file with the newer version. A path that holds other content or a lock of another scope keeps its bytes. | Test |
+| FR-115-AC-9 | In the supported rollback window, `ix modules lock` returns `rollback_incompatible`, writes no file and creates no state root. | Test |
 
 ## Dependencies
 

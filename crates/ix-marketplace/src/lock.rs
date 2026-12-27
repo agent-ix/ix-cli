@@ -247,7 +247,7 @@ impl ResolutionLock {
     /// # Errors
     /// Returns a lock diagnostic for a path with other content, and `write_failed` if the file
     /// cannot be published.
-    #[implements("FR-115-AC-7")]
+    #[implements("FR-115-AC-8")]
     pub fn write_file(&self, path: &Path) -> Result<(), CatalogError> {
         let failed = |error: Option<std::io::Error>| {
             let failure = CatalogError::new(
