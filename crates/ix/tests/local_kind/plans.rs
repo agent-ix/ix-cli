@@ -36,7 +36,8 @@ spec:
       containers:
         - name: main
           image: busybox:1.36
-          command: [sh, -c, {{ ternary "sleep 100000" "exit 1" .Values.healthy | quote }}]
+          command: [sleep, "100000"]
+          readinessProbe: {exec: {command: [{{ .Values.healthy | quote }}]}, periodSeconds: 1}
           volumeMounts: [{name: settings, mountPath: /settings}]
       volumes: [{name: settings, configMap: {name: {{ .Chart.Name }}, defaultMode: 0755}}]
 "#;
