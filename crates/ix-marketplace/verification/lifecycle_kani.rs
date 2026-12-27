@@ -10,6 +10,7 @@
 #[path = "../src/lifecycle/invariants.rs"]
 mod invariants;
 
+use invariants::{ObservedReference, expanded_size, observed_reference};
 use invariants::{approved, grants, may_reclaim, trusted, valid_activation, valid_member};
 
 // FR-061-AC-4. Every byte and length up to six, including a/../b.
@@ -32,6 +33,18 @@ fn admitted_paths_stay_relative() {
         assert_ne!(path[len - 1], b'.');
     }
     assert!(valid_member(b"a/.x-1"));
+}
+
+// FR-061-AC-4. An independent wider sum defines the acceptance rule for every u64 input.
+#[kani::proof]
+fn expanded_size_never_wraps_or_bypasses_either_ceiling() {
+    let (used, member, member_limit, expanded_limit): (u64, u64, u64, u64) = kani::any();
+    let result = expanded_size(used, member, member_limit, expanded_limit);
+    let exact = u128::from(used) + u128::from(member);
+    assert_eq!(
+        result.map(u128::from),
+        (member <= member_limit && exact <= u128::from(expanded_limit)).then_some(exact)
+    );
 }
 
 // FR-063-AC-6, FR-063-AC-7, FR-063-AC-11. The owner fact comes from the caller.
@@ -134,5 +147,33 @@ fn activation_cannot_come_from_a_future_or_foreign_snapshot() {
     assert_eq!(
         accepted,
         scope == expected && generation != 0 && generation <= snapshot && ids[0] > 0 && ids[1] > 0
+    );
+}
+
+// FR-063-AC-3 and FR-063-AC-8. Scope values stand for opaque identity classes.
+#[kani::proof]
+fn recovery_cannot_confirm_a_different_reference_or_an_invalid_intent() {
+    let format: u8 = kani::any();
+    let (marker_scope, enrolled_scope): (u32, u32) = kani::any();
+    let (predecessor, successor, observed): (u64, u64, u64) = kani::any();
+    let result = observed_reference(
+        (format, &marker_scope),
+        (1, &enrolled_scope),
+        predecessor,
+        successor,
+        observed,
+    );
+    let valid_intent = format == 1 && marker_scope == enrolled_scope && predecessor < successor;
+    assert_eq!(
+        result == Some(ObservedReference::Predecessor),
+        valid_intent && observed == predecessor
+    );
+    assert_eq!(
+        result == Some(ObservedReference::Successor),
+        valid_intent && observed == successor
+    );
+    assert_eq!(
+        result.is_none(),
+        !valid_intent || (observed != predecessor && observed != successor)
     );
 }

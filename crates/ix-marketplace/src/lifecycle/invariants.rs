@@ -24,6 +24,20 @@ pub(super) fn valid_member(name: &[u8]) -> bool {
     complete
 }
 
+// FR-061-AC-4. Neither expansion ceiling may be bypassed by a wrapped sum.
+pub(super) fn expanded_size(
+    used: u64,
+    member: u64,
+    member_limit: u64,
+    expanded_limit: u64,
+) -> Option<u64> {
+    if member > member_limit {
+        return None;
+    }
+    used.checked_add(member)
+        .filter(|total| *total <= expanded_limit)
+}
+
 // FR-063-AC-6, FR-063-AC-7, FR-063-AC-11. The caller retains the locked owner until cleanup ends.
 pub(super) fn may_reclaim(
     candidate_owned: bool,
@@ -77,4 +91,31 @@ pub(super) fn valid_activation<S: Eq + Copy>(
     scope == expected
         && (1..=snapshot).contains(&generation)
         && trust_ids.into_iter().all(|id| id != 0)
+}
+
+/// Which side of an interrupted publication the durable reference selected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ObservedReference {
+    Predecessor,
+    Successor,
+}
+
+// FR-063-AC-3 and FR-063-AC-8. Recovery can confirm only the observed reference.
+pub(super) fn observed_reference<G: Ord + Copy, S: Eq>(
+    marker: (u8, &S),
+    store: (u8, &S),
+    predecessor: G,
+    successor: G,
+    observed: G,
+) -> Option<ObservedReference> {
+    if marker != store || predecessor >= successor {
+        return None;
+    }
+    if observed == predecessor {
+        Some(ObservedReference::Predecessor)
+    } else if observed == successor {
+        Some(ObservedReference::Successor)
+    } else {
+        None
+    }
 }

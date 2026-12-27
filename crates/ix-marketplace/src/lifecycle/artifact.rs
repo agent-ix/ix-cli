@@ -49,12 +49,13 @@ impl ArtifactLimits {
     /// budget even when plenty of total expanded space remains.
     #[implements("FR-061-AC-4")]
     fn expanded_after(self, used: u64, member: u64) -> Result<u64> {
-        if member > crate::fetch::MAX_PACKAGE_BYTES {
-            return Err(too_large());
-        }
-        used.checked_add(member)
-            .filter(|total| *total <= self.expanded_bytes)
-            .ok_or_else(too_large)
+        super::invariants::expanded_size(
+            used,
+            member,
+            crate::fetch::MAX_PACKAGE_BYTES,
+            self.expanded_bytes,
+        )
+        .ok_or_else(too_large)
     }
 }
 
