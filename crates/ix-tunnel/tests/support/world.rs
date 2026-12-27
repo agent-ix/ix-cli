@@ -223,7 +223,15 @@ impl World {
     }
 
     pub(crate) fn down(&self) -> Result<std::result::Result<ConnectorRemoval, Error>> {
-        self.run(|tunnel, _| {
+        self.down_as(&self.profile)
+    }
+
+    /// Remove the connector under the given authority, which decides the credential cleanup.
+    pub(crate) fn down_as(
+        &self,
+        authority: &impl Authority,
+    ) -> Result<std::result::Result<ConnectorRemoval, Error>> {
+        self.run_as(&self.cluster, authority, |tunnel, _| {
             tunnel.down_with(
                 |release| Ok(release.clone()),
                 |release, _| {
