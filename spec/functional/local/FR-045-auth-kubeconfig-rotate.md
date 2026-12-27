@@ -97,10 +97,16 @@ An interruption before the deletion changes nothing. After the deletion, the
 command SHALL first create both replacements and only then report the
 interruption, because the auth release does not work without the ServiceAccount.
 
-The command sends each write once. If the reply to the deletion is lost, it reads
-the ServiceAccount: when the observed one is gone, the rotation continues. If any
-other reply to a write is lost, the command reports `identity_unresolved` and
-does not send the write again.
+The command sends each write once. Only a 4xx reply proves that a write had no
+effect. After a lost reply or a 5xx reply to the deletion, the command reads the
+ServiceAccount: when it is gone, the rotation continues. In every other such case
+the command reports `identity_unresolved` and does not send the write again.
+
+When the ServiceAccount is missing, one Helm upgrade with the deployed chart
+version and its recorded values restores it. A second rotation then creates a
+missing Secret. A deployment with IX does not restore the ServiceAccount, because
+[FR-110](./FR-110-reconcile-deployment-retries.md) leaves a matching release
+unchanged.
 
 If the Secret is already absent at the start, the command uses the
 ServiceAccount's labels and annotations for the new Secret, under the same
@@ -114,12 +120,13 @@ other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfi
 
 | Code | Trigger | Surface |
 |---|---|---|
-| `identity_not_found` | The ServiceAccount is missing before rotation | "The operator ServiceAccount was never provisioned or a rotation was interrupted. Redeploy the auth release to restore it." |
+| `identity_not_found` | The ServiceAccount is missing before rotation | "The operator ServiceAccount was never provisioned or a rotation was interrupted. Restore it with `helm upgrade auth <chart> -n auth --reuse-values` and the chart version of the release, then rotate again." |
 | `rotation_forbidden` | The caller lacks a right of FR-045-CON-1, or the API denies a read or the deletion | "Caller cannot replace `system/ix-cli-admin`. Re-run from an elevated kubeconfig." |
 | `identity_conflict` | The Secret has another type or names another ServiceAccount | "`system/ix-cli-admin-token` is not the token Secret of `system/ix-cli-admin`. Nothing was changed." |
-| `removal_timeout` | The old Secret is still present 30s after the ServiceAccount deletion | "The old token Secret was not removed within 30s. Earlier kubeconfigs are already invalid. Redeploy the auth release to restore the operator ServiceAccount." |
+| `removal_timeout` | The old Secret is still present 30s after the ServiceAccount deletion | "The old token Secret was not removed within 30s. Earlier kubeconfigs are already invalid, and the operator ServiceAccount is missing. Restore it with `helm upgrade auth <chart> -n auth --reuse-values` and the chart version of the release, then rotate again." |
 | `rotation_conflict` | Another writer replaced or created the ServiceAccount or the Secret first | "Another process replaced `system/ix-cli-admin` or its Secret during rotation. Earlier kubeconfigs are already invalid. Check for a running deployment, then rotate again." |
-| `recreate_timeout` | No new token within 30s of creating the Secret | "The token controller did not fill the new Secret within 30s. Earlier kubeconfigs are already invalid. Check `kubectl describe sa -n system ix-cli-admin` and the controller-manager logs." |
+| `recreate_timeout` | No new token within 30s of creating the Secret | "The token controller did not fill the new Secret within 30s. Earlier kubeconfigs are already invalid. Check `kubectl describe sa -n system ix-cli-admin` and the controller-manager logs, then rotate again." |
+| `identity_unresolved` | A write got no reply or a 5xx reply, and the ServiceAccount is not proven deleted | States which request is unresolved and whether earlier kubeconfigs are or may be invalid. "Rotate again. If the ServiceAccount is missing, that command says how to restore it." |
 | `reissue_failed` | `--reissue` was set and the [FR-044](./FR-044-auth-kubeconfig-issue.md) emission step failed | Propagates the [FR-044](./FR-044-auth-kubeconfig-issue.md) error envelope; the rotation itself has already succeeded at this point, so the caller MUST treat all outstanding scoped kubeconfigs as invalid even on this error. |
 
 ## Constraints
@@ -165,8 +172,9 @@ other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfi
 | FR-045-AC-14 | The operator principal, a caller without any one right of FR-045-CON-1, an absent ServiceAccount, a Secret for another ServiceAccount and an unusable `--output` are each refused with zero writes | Unit test |
 | FR-045-AC-15 | An interruption after the deletion still creates the ServiceAccount and the Secret, and then exits 130. An interruption before the deletion sends no write | Unit test |
 | FR-045-AC-16 | When the reissue fails after a completed rotation, the command exits non-zero with `reissue_failed`, states that the rotation succeeded and that earlier kubeconfigs are invalid, and leaves the file at `--output` unchanged | Unit test |
-| FR-045-AC-17 | A lost reply to the deletion continues when the observed ServiceAccount is gone. A lost reply to a create request reports `identity_unresolved` after one request | Unit test |
+| FR-045-AC-17 | A lost reply or a 5xx reply to the deletion continues when the ServiceAccount is gone, and otherwise reports `identity_unresolved` after one request. A lost reply or a 5xx reply to a create request reports `identity_unresolved` after one request | Unit test |
 | FR-045-AC-18 | The new and the old token value appear in no output, diagnostic or `argv` of a rotation | Unit test and integration test (kind cluster) |
+| FR-045-AC-19 | Each error that leaves the ServiceAccount missing names the Helm upgrade of the auth release. On a cluster without the ServiceAccount, that upgrade and a second rotation produce a ServiceAccount and a filled Secret | Unit and integration test |
 
 ## Sequence
 

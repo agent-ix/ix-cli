@@ -134,7 +134,7 @@ fn report(client: &Client<'_, impl Executor>, reissue: Option<Issue>) -> Report 
         Failure::described(
             Code::ReissueFailed,
             format!(
-                "The rotation succeeded and every earlier operator kubeconfig is invalid, but the new kubeconfig is not confirmed: {} Do not rotate again. Run `ix local auth kubeconfig issue`.",
+                "The rotation succeeded and every earlier operator kubeconfig is invalid, but the new kubeconfig is not confirmed: {} Do not rotate again. Run `ix local auth kubeconfig issue --output <path> --force`.",
                 error.message
             ),
         )
@@ -309,7 +309,7 @@ fn replace(client: &Client<'_, impl Executor>) -> Result<(), Failure> {
     let account: Account = read(api, ACCOUNTS, ACCOUNT)?.ok_or_else(|| {
         Failure::new(
             Code::NotProvisioned,
-            "The operator ServiceAccount was never provisioned or a rotation was interrupted. Redeploy the auth release to restore it.",
+            "The operator ServiceAccount was never provisioned or a rotation was interrupted. Restore it with `helm upgrade auth <chart> -n auth --reuse-values` and the chart version of the release, then rotate again.",
         )
     })?;
     let secret: Option<TokenSecret> = read(api, SECRETS, TOKEN)?;
@@ -350,7 +350,7 @@ fn replace(client: &Client<'_, impl Executor>) -> Result<(), Failure> {
             image_pull_secrets: &account.image_pull_secrets,
             automount_service_account_token: account.automount_service_account_token,
         },
-        "The operator ServiceAccount was deleted and could not be created again. Earlier kubeconfigs are already invalid. Redeploy the auth release to restore it.",
+        "The operator ServiceAccount was deleted and could not be created again. Earlier kubeconfigs are already invalid. Restore it with `helm upgrade auth <chart> -n auth --reuse-values` and the chart version of the release, then rotate again.",
     )?;
     let source = secret
         .as_ref()
@@ -386,6 +386,9 @@ fn replace(client: &Client<'_, impl Executor>) -> Result<(), Failure> {
 }
 
 /// Delete exactly the observed account.
+///
+/// Only a 4xx reply proves that nothing was deleted. A 5xx reply can follow a
+/// committed deletion, so it is read back like a lost reply.
 #[implements("FR-045-AC-17")]
 fn delete(api: &dyn KubernetesApi, uid: &str) -> Result<(), Failure> {
     let path = object_path(ACCOUNTS, ACCOUNT);
@@ -411,15 +414,15 @@ fn delete(api: &dyn KubernetesApi, uid: &str) -> Result<(), Failure> {
         Some(401 | 403) => Err(forbidden()),
         // The UID differs or the account is gone, so its tokens are invalid.
         Some(404 | 409) => Err(conflict()),
-        Some(_) => Err(Failure::new(
+        Some(400..=499) => Err(Failure::new(
             Code::Failed,
             "The Kubernetes API refused the deletion of the operator ServiceAccount. Nothing was changed.",
         )),
-        None => match read::<Named>(api, ACCOUNTS, ACCOUNT) {
+        _ => match read::<Named>(api, ACCOUNTS, ACCOUNT) {
             Ok(None) => Ok(()),
             _ => Err(Failure::new(
                 Code::Unresolved,
-                "The result of the ServiceAccount deletion is unknown. Earlier kubeconfigs may already be invalid. Check `kubectl get serviceaccount -n system ix-cli-admin`, then rotate again.",
+                "The result of the ServiceAccount deletion is unknown. Earlier kubeconfigs may already be invalid. Rotate again. If the ServiceAccount is missing, that command says how to restore it.",
             )),
         },
     }
@@ -443,7 +446,7 @@ fn wait_for_removal(
         if executor.now() >= deadline {
             return Err(Failure::new(
                 Code::RemovalTimeout,
-                "The old token Secret was not removed within 30s. Earlier kubeconfigs are already invalid. Redeploy the auth release to restore the operator ServiceAccount.",
+                "The old token Secret was not removed within 30s. Earlier kubeconfigs are already invalid, and the operator ServiceAccount is missing. Restore it with `helm upgrade auth <chart> -n auth --reuse-values` and the chart version of the release, then rotate again.",
             ));
         }
         executor.pause(STEP);
@@ -480,12 +483,14 @@ fn create(
             }
         }
         Some(Reply { status: 409, .. }) => return Err(conflict()),
-        Some(_) => return Err(Failure::new(Code::Failed, refused)),
-        None => {}
+        Some(Reply {
+            status: 400..=499, ..
+        }) => return Err(Failure::new(Code::Failed, refused)),
+        _ => {}
     }
     Err(Failure::new(
         Code::Unresolved,
-        "The result of a create request is unknown. Earlier kubeconfigs are already invalid. Rotate again. If the operator ServiceAccount is missing, redeploy the auth release.",
+        "The result of a create request is unknown. Earlier kubeconfigs are already invalid. Rotate again. If the ServiceAccount is missing, that command says how to restore it.",
     ))
 }
 
@@ -502,7 +507,7 @@ fn wait_for_token(
         executor.check_cancelled().map_err(|_| {
             Failure::new(
                 Code::Interrupted,
-                "The rotation was interrupted after the operator ServiceAccount was replaced. Earlier kubeconfigs are already invalid. Run `ix local auth kubeconfig issue` for a new one.",
+                "The rotation was interrupted after the operator ServiceAccount was replaced. Earlier kubeconfigs are already invalid. Run `ix local auth kubeconfig issue --output <path> --force` for a new one.",
             )
         })?;
         if let Ok(Some(bytes)) = fetch(api, SECRETS, TOKEN)
@@ -524,7 +529,7 @@ fn wait_for_token(
         if executor.now() >= deadline {
             return Err(Failure::new(
                 Code::RecreateTimeout,
-                "The token controller did not fill the new Secret within 30s. Earlier kubeconfigs are already invalid. Check `kubectl describe sa -n system ix-cli-admin` and the controller-manager logs.",
+                "The token controller did not fill the new Secret within 30s. Earlier kubeconfigs are already invalid. Check `kubectl describe sa -n system ix-cli-admin` and the controller-manager logs, then rotate again.",
             ));
         }
         executor.pause(STEP);

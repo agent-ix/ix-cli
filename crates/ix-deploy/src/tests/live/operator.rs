@@ -400,9 +400,7 @@ fn a_release_with_the_exec_role_needs_one_upgrade_with_helm() -> Test {
         .ok_or("no revision")?;
     let earlier = with_record(&deployed_by_helm(&complete, 1)?, |record| {
         if let Some(Value::String(manifest)) = record.get_mut("manifest") {
-            manifest.push_str(&format!(
-                "---\n# Source: demo/templates/exec.yaml\n{role}\n"
-            ));
+            *manifest = format!("{manifest}---\n# Source: demo/templates/exec.yaml\n{role}\n");
         }
     })?;
     fixture.api.state().insert(&first, earlier);

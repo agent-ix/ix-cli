@@ -51,10 +51,33 @@ impl Lab {
             .args(["create", "cluster", "--wait", "180s", "--name", &lab.name])
             .arg("--kubeconfig")
             .arg(lab.path("kubeconfig")))?;
-        fs::write(lab.path("objects.json"), objects().to_string())?;
-        let objects = lab.path("objects.json");
-        lab.kubectl(&["apply", "-f", objects.to_str().ok_or("no path")?])?;
+        for namespace in ["system", "auth"] {
+            lab.kubectl(&["create", "namespace", namespace])?;
+        }
+        fs::create_dir_all(lab.path("chart/templates"))?;
+        fs::write(
+            lab.path("chart/Chart.yaml"),
+            "apiVersion: v2\nname: auth\nversion: 1.0.0\n",
+        )?;
+        let documents: Vec<String> = objects().iter().map(Value::to_string).collect();
+        fs::write(
+            lab.path("chart/templates/operator.yaml"),
+            documents.join("\n---\n"),
+        )?;
+        lab.helm(&["install"], &[])?;
         Ok(lab)
+    }
+
+    /// Run one Helm command on the release `auth`.
+    fn helm(&self, command: &[&str], flags: &[&str]) -> Test<String> {
+        run(Command::new("helm")
+            .args(command)
+            .arg("auth")
+            .arg(self.path("chart"))
+            .args(["-n", "auth", "--kubeconfig"])
+            .arg(self.path("kubeconfig"))
+            .args(flags)
+            .env("HOME", self.path("home")))
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -156,7 +179,7 @@ fn token(secret: &Value) -> Test<String> {
 }
 
 /// The operator objects of the auth chart that a rotation and an issuance need.
-fn objects() -> Value {
+fn objects() -> [Value; 6] {
     let rbac = "rbac.authorization.k8s.io/v1";
     let named = |name: &str, namespace: &str| json!({"name": name, "namespace": namespace});
     let binding = |name: &str, namespace: &str| {
@@ -171,45 +194,43 @@ fn objects() -> Value {
             "apiGroups": [""], "resources": [resource], "resourceNames": [name], "verbs": verbs,
         })
     };
-    json!({"apiVersion": "v1", "kind": "List", "items": [
-        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "system"}},
-        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "auth"}},
-        {
+    [
+        json!({
             "apiVersion": "v1", "kind": "ServiceAccount",
             "metadata": {
                 "name": "ix-cli-admin", "namespace": "system",
                 "labels": {"app.kubernetes.io/name": "identity"},
                 "annotations": {"agent-ix.org/purpose": "operator"},
             },
-        },
-        {
+        }),
+        json!({
             "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/service-account-token",
             "metadata": {
                 "name": "ix-cli-admin-token", "namespace": "system",
                 "labels": {"app.kubernetes.io/name": "identity"},
                 "annotations": {"kubernetes.io/service-account.name": "ix-cli-admin"},
             },
-        },
-        {
+        }),
+        json!({
             "apiVersion": rbac, "kind": "Role",
             "metadata": named("ix-cli-operator-token", "system"),
             "rules": [rule("serviceaccounts/token", "ix-cli-admin", &["create"])],
-        },
+        }),
         binding("ix-cli-operator-token", "system"),
-        {
+        json!({
             "apiVersion": rbac, "kind": "Role",
             "metadata": named("ix-cli-operator-proxy", "auth"),
             "rules": [
                 rule("services/proxy", "http:auth-service:80", &["create"]),
                 rule("services/proxy", "http:identity:80", &["get", "create", "patch", "delete"]),
             ],
-        },
+        }),
         binding("ix-cli-operator-proxy", "auth"),
-    ]})
+    ]
 }
 
 #[test]
-#[ignore = "needs Docker, kind and kubectl; creates one disposable cluster"]
+#[ignore = "needs Docker, kind, kubectl and Helm; creates one disposable cluster"]
 #[trace(
     "FR-045-AC-2",
     "FR-045-AC-3",
@@ -219,7 +240,8 @@ fn objects() -> Value {
     "FR-045-AC-9",
     "FR-045-AC-10",
     "FR-045-AC-14",
-    "FR-045-AC-18"
+    "FR-045-AC-18",
+    "FR-045-AC-19"
 )]
 fn a_rotation_revokes_every_earlier_operator_credential() -> Test {
     let _turn = host_turn()?;
@@ -290,5 +312,19 @@ fn a_rotation_revokes_every_earlier_operator_credential() -> Test {
     }
     let bound_uid = "/metadata/annotations/kubernetes.io~1service-account.uid";
     assert_eq!(field(&kept, bound_uid)?, new_uid);
+
+    // The state after a rotation that stopped between the deletion and the creation.
+    lab.kubectl(&["delete", "serviceaccount", "ix-cli-admin", "-n", "system"])?;
+    let reply = lab.ix(&administrator, &rotate)?;
+    assert_eq!(reply.status.code(), Some(1), "{}", text(&reply));
+    assert!(
+        text(&reply).contains("helm upgrade auth"),
+        "{}",
+        text(&reply)
+    );
+    lab.helm(&["upgrade"], &["--reuse-values"])?;
+    let reply = lab.ix(&administrator, &rotate)?;
+    assert!(reply.status.success(), "{}", text(&reply));
+    assert_eq!(user(&issued)?.as_deref(), Ok(OPERATOR));
     Ok(())
 }

@@ -169,9 +169,19 @@ Without `--reissue`, run `kubeconfig issue` afterwards.
 
 Kubernetes can accept a revoked token for a few more seconds.
 
-If the command stops with an error, its message says whether the earlier
-kubeconfigs are already invalid and what to run next. Deploy the `auth` release
-again only if the message says so.
+If the command fails after it deleted the old account, its message says that the
+earlier kubeconfigs are invalid and what to run next.
+
+### Operator account missing
+
+A rotation that was cut off can leave the cluster without the account
+`system/ix-cli-admin`. Restore it with Helm, because `ix` leaves an unchanged
+release as it is. Use the chart version that `helm list -n auth` shows:
+
+```bash
+helm upgrade auth <chart> -n auth --reuse-values
+ix local auth kubeconfig rotate --reissue --output ~/.kube/ix-local.yaml
+```
 
 ## Upgrade an `auth` release with the pod exec role
 
@@ -187,16 +197,29 @@ helm get manifest auth -n auth | grep identity-admin-exec
 No output means that you can skip this section. Otherwise upgrade the release
 once with Helm. Do not uninstall it, and do not delete the role by hand:
 
-1. Get an `auth` chart that contains the scoped operator objects. Upgrade the
-   release with your own values:
+1. Get an `auth` chart that contains the scoped operator profile, and enable the
+   profile in your values. It is off by default, and without it the upgrade
+   removes the operator account. This command must print at least one line:
+
+   ```bash
+   helm template auth <chart> -n auth -f <values> | grep ix-cli-operator-proxy
+   ```
+
+2. Upgrade the release with the same values. If the upgrade fails, correct the
+   cause and run it again. Continue when `helm status auth -n auth` shows
+   `deployed`:
 
    ```bash
    helm upgrade auth <chart> -n auth -f <values>
    ```
 
-2. If the upgrade fails, correct the cause and run it again. Continue when
-   `helm status auth -n auth` shows `deployed`.
-3. Check that Helm removed the old role and its binding. Both commands must
+3. Check that the operator account exists:
+
+   ```bash
+   kubectl get serviceaccount -n system ix-cli-admin
+   ```
+
+   Then check that Helm removed the old role and its binding. Both commands must
    report `NotFound`:
 
    ```bash

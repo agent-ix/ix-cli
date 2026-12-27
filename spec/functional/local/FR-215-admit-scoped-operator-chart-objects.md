@@ -48,7 +48,7 @@ An `auth` release can record the earlier Role `auth/identity-admin-exec` and Rol
 
 The supported route is one upgrade with Helm itself, under an elevated context:
 
-1. Upgrade the release `auth` in the namespace `auth` to a chart that renders the complete profile. Keep the release. Helm removes the two earlier objects and adds the profile.
+1. Upgrade the release `auth` in the namespace `auth` to a chart, with values that render the complete profile. A chart can leave the profile off by default, and Helm then also removes the operator ServiceAccount. Keep the release. Helm removes the two earlier objects and adds the profile.
 2. Repeat a failed upgrade with Helm until the new revision is deployed. Until then the older revision decides.
 3. Restart `deployment/identity` in `auth`. The upgrade enables the operator contract in a ConfigMap, which a running pod does not read again. Until the restart the operator exchange answers 503.
 4. Replace the operator ServiceAccount with [`ix local auth kubeconfig rotate`](./FR-045-auth-kubeconfig-rotate.md), because the ServiceAccount and its earlier tokens survive the upgrade.

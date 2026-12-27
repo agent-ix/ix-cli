@@ -28,8 +28,10 @@ struct World {
     /// Reads of the old Secret before the controller removes it, or never.
     removed_after: Option<u32>,
     fills: bool,
-    /// The write that gets no reply, and whether it takes effect.
+    /// The write without a usable reply, and whether it takes effect.
     lost: Option<(ApiMethod, &'static str, bool)>,
+    /// The error status in place of the lost reply.
+    status: Option<u16>,
     /// The collection where another writer is first.
     occupied: Option<&'static str>,
     /// Cancels the invocation when the account is deleted.
@@ -69,6 +71,7 @@ impl World {
             removed_after: Some(2),
             fills: true,
             lost: None,
+            status: None,
             occupied: None,
             cancel: None,
         }
@@ -81,7 +84,7 @@ impl World {
             .lost
             .filter(|(method, path, _)| *method == call.method && call.path == *path);
         if matches!(is_lost, Some((_, _, false))) {
-            return None;
+            return self.status.map(|status| (status, "{}".to_owned()));
         }
         let object = |object: &Option<Value>| match object {
             Some(object) => (200, object.to_string()),
@@ -126,7 +129,11 @@ impl World {
             }
             _ => return review(call, |namespace| (profile_rules(namespace), false)),
         };
-        if is_lost.is_some() { None } else { Some(reply) }
+        if is_lost.is_some() {
+            self.status.map(|status| (status, "{}".to_owned()))
+        } else {
+            Some(reply)
+        }
     }
 
     /// Remove a Secret of a deleted account, and fill one of a live account.
@@ -540,18 +547,61 @@ fn a_reissue_follows_the_rotation_and_reports_its_own_failure() -> Test {
 #[trace("FR-045-AC-17")]
 fn a_lost_reply_never_repeats_a_write() -> Test {
     const LIVE: &str = "/api/v1/namespaces/system/serviceaccounts/ix-cli-admin";
-    let done = Site::new(|world| world.lost = Some((ApiMethod::Delete, LIVE, true)))?;
-    done.rotate(None)??;
-    assert_eq!(done.writes().len(), 3);
+    for status in [None, Some(500), Some(504)] {
+        let done = Site::new(|world| {
+            world.lost = Some((ApiMethod::Delete, LIVE, true));
+            world.status = status;
+        })?;
+        done.rotate(None)??;
+        assert_eq!(done.writes().len(), 3, "{status:?}");
 
-    for (lost, writes) in [
-        ((ApiMethod::Delete, LIVE, false), 1),
-        ((ApiMethod::Post, ACCOUNTS, true), 2),
-        ((ApiMethod::Post, SECRETS, true), 3),
+        for (lost, writes) in [
+            ((ApiMethod::Delete, LIVE, false), 1),
+            ((ApiMethod::Post, ACCOUNTS, true), 2),
+            ((ApiMethod::Post, SECRETS, true), 3),
+        ] {
+            let site = Site::new(|world| {
+                world.lost = Some(lost);
+                world.status = status;
+            })?;
+            let failure = site.refused()?;
+            assert_eq!(failure.code, Code::Unresolved, "{status:?} {lost:?}");
+            assert!(!failure.message.contains("Nothing was changed"));
+            assert_eq!(site.writes().len(), writes, "{status:?} {lost:?}");
+        }
+    }
+
+    // A refusal of the API server proves that nothing was deleted.
+    let site = Site::new(|world| {
+        world.lost = Some((ApiMethod::Delete, LIVE, false));
+        world.status = Some(422);
+    })?;
+    let failure = site.refused()?;
+    assert_eq!(failure.code, Code::Failed);
+    assert!(failure.message.contains("Nothing was changed"));
+    assert!(site.world().account.is_some());
+    Ok(())
+}
+
+#[test]
+#[trace("FR-045-AC-19")]
+fn a_missing_account_names_the_upgrade_that_restores_it() -> Test {
+    for site in [
+        Site::new(|world| world.account = None)?,
+        Site::new(|world| world.removed_after = None)?,
+        Site::new(|world| {
+            world.lost = Some((ApiMethod::Post, ACCOUNTS, false));
+            world.status = Some(403);
+        })?,
     ] {
-        let site = Site::new(|world| world.lost = Some(lost))?;
-        assert_eq!(site.refused()?.code, Code::Unresolved, "{lost:?}");
-        assert_eq!(site.writes().len(), writes, "{lost:?}");
+        let failure = site.refused()?;
+        assert!(site.world().account.is_none());
+        assert!(
+            failure
+                .message
+                .contains("`helm upgrade auth <chart> -n auth --reuse-values`"),
+            "{failure:?}"
+        );
     }
     Ok(())
 }
