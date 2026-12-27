@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::release::SourceAvailability;
@@ -158,7 +159,8 @@ pub struct Record {
 
 impl Record {
     pub(crate) fn file(&self) -> String {
-        format!("ix-{}-{}.json", self.version, self.target)
+        let stem = stem(&self.version, &self.target, !self.catalog.is_empty());
+        format!("{stem}.json")
     }
 
     /// Reads every record in `directory`, in target order.
@@ -217,6 +219,14 @@ impl Record {
             .collect::<Result<_>>()?;
         Ok(Contents { binary, catalog })
     }
+}
+
+/// File name of an archive and its record without the extension. The two downloads of
+/// one platform differ, so one release can hold both.
+#[implements("FR-214-AC-16")]
+pub(crate) fn stem(version: &str, target: &str, standard: bool) -> String {
+    let name = if standard { "ix-standard" } else { "ix" };
+    format!("{name}-{version}-{target}")
 }
 
 /// What a checked archive holds besides the license.

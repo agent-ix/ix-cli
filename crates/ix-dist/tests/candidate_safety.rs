@@ -81,7 +81,8 @@ impl Fixture {
 
     fn save_record(&self, record: &Record) -> Result<(), std::io::Error> {
         fs::write(
-            self.candidate.join(format!("ix-1.0.0-{HOST_TARGET}.json")),
+            self.candidate
+                .join(format!("ix-standard-1.0.0-{HOST_TARGET}.json")),
             serde_json::to_vec(record).expect("serialize candidate record"),
         )
     }
@@ -179,7 +180,7 @@ fn write_candidate(
 ) -> Result<Record, Box<dyn std::error::Error>> {
     let binary_bytes = fs::read(binary)?;
     let index_sha = hex::encode(Sha256::digest(INDEX));
-    let archive_file = format!("ix-1.0.0-{HOST_TARGET}.tar.gz");
+    let archive_file = format!("ix-standard-1.0.0-{HOST_TARGET}.tar.gz");
     let mut archive = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
     append_bytes(&mut archive, "ix", &binary_bytes, 0o755)?;
     append_bytes(&mut archive, "ix-catalog/ix-index.json", INDEX, 0o400)?;
@@ -228,7 +229,7 @@ fn write_candidate(
         },
     };
     fs::write(
-        directory.join(format!("ix-1.0.0-{HOST_TARGET}.json")),
+        directory.join(format!("ix-standard-1.0.0-{HOST_TARGET}.json")),
         serde_json::to_vec(&record)?,
     )?;
     Ok(record)

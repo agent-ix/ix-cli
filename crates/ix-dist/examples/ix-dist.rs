@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use ix_dist::release::{self, Decision};
+use ix_marketplace::NativeFetcher;
 
 /// Package, stage and publish native ix candidates.
 #[derive(Parser)]
@@ -18,6 +19,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Operation {
+    /// Copy the starter set from the official catalog, for the standard downloads
+    Catalog {
+        /// Existing empty directory for the index and its packages
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Archive a built binary with a record of its source
     Archive {
         #[arg(long, default_value = "target/release/ix")]
@@ -69,6 +76,13 @@ enum Operation {
 fn main() -> ExitCode {
     let repository = PathBuf::from(".");
     let result = match Cli::parse().command {
+        Operation::Catalog { dir } => {
+            ix_dist::bundled_catalog(&NativeFetcher::new(), &dir).map(|packages| {
+                let lines = packages.iter();
+                let lines = lines.map(|file| format!("{}  {}", file.sha256, file.file));
+                lines.collect::<Vec<_>>().join("\n")
+            })
+        }
         Operation::Archive {
             binary,
             dir,

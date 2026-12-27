@@ -20,21 +20,65 @@ env:
   IX_CONFIG_ROOT: ${{ github.workspace }}/dist/state
 
 jobs:
+  catalog:
+    name: Copy the starter set
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    # Without the set there are no standard downloads. The rest of the candidate does not
+    # need it, and release.yml takes the npm packages of a successful run only.
+    continue-on-error: true
+    outputs:
+      made: ${{ steps.made.outputs.made }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup default 1.98.1
+
+      - name: Copy the starter set from the official catalog
+        shell: bash
+        run: |
+          mkdir -p dist/catalog
+          cargo run --locked -p ix-dist --example ix-dist -- catalog --dir dist/catalog
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: catalog
+          path: dist/catalog/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Report the copy
+        id: made
+        shell: bash
+        run: echo "made=true" >> "$GITHUB_OUTPUT"
+
   archive:
     name: Archive ${{ matrix.target }}
+    needs: catalog
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: true
       matrix:
         # A Linux binary needs the glibc of its runner or newer, so use the oldest runner.
+        # Quire and Quoin have no package for Intel Macs, so that platform has no starter set.
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
+            starter: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
+            starter: true
           - target: aarch64-apple-darwin
             runner: macos-15
+            starter: true
           - target: x86_64-apple-darwin
             runner: macos-15-intel
     steps:
@@ -72,9 +116,36 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - uses: actions/download-artifact@v4
+        if: matrix.starter && needs.catalog.outputs.made == 'true'
+        with:
+          name: catalog
+          path: dist/catalog
+
+      # The catalog has hundreds of megabytes, so the tool runs optimized here.
+      - name: Archive the same binary with the starter set
+        if: matrix.starter && needs.catalog.outputs.made == 'true'
+        shell: bash
+        run: |
+          mkdir -p dist/standard
+          cargo run --release --locked -p ix-dist --example ix-dist -- \
+            archive --dir dist/standard --catalog dist/catalog
+          cargo run --release --locked -p ix-dist --example ix-dist -- \
+            install --dir dist/standard --root dist/standard-root
+          dist/standard-root/bin/ix search starter --offline
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.starter && needs.catalog.outputs.made == 'true'
+        with:
+          name: standard-${{ matrix.target }}
+          path: dist/standard/
+          if-no-files-found: error
+          retention-days: 14
+
   assemble:
     name: Assemble the npm packages
     needs: archive
+    if: ${{ !cancelled() && needs.archive.result == 'success' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:

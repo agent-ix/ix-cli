@@ -711,7 +711,7 @@ fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one()
 }
 
 #[test]
-#[trace("FR-214-AC-4", "FR-214-AC-8")]
+#[trace("FR-214-AC-4", "FR-214-AC-8", "FR-214-AC-16")]
 fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> TestResult {
     let fixture = Fixture::new()?;
     let catalog = fixture.path("catalog");
@@ -733,6 +733,10 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
     let record = archive(&repository, &binary, Some(&catalog), &output)?;
     let names: Vec<_> = record.catalog.iter().map(|file| &*file.file).collect();
     assert_eq!(names, ["ix-index.json", "packages/flow.tar"]);
+    let target = &record.target;
+    let standard_name = format!("ix-standard-1.0.0-{target}.tar.gz");
+    assert_eq!(record.archive.file, standard_name);
+    assert!(output.join(&standard_name).is_file());
     install(&output, &fixture.path("root"))?;
     assemble(&repository, &output, PREVIOUS)?;
     let installed = fixture.path("root/bin/ix").canonicalize()?;
@@ -754,6 +758,9 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
 
     let (small, small_record) = fixture.archived("small", FORMATS, 1)?;
     assert_eq!(small_record.catalog.len(), 0);
+    let small_name = format!("ix-1.0.0-{target}.tar.gz");
+    assert_eq!(small_record.archive.file, small_name);
+    assert!(small.join(&small_name).is_file());
     let standard_root = fixture.path("root");
     let standard_link = fs::read_link(standard_root.join("bin/ix"))?;
     let Err(mismatch) = install(&small, &standard_root) else {

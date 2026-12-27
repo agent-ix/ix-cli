@@ -49,7 +49,8 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
         .get("jobs")
         .and_then(Value::as_object)
         .ok_or("no jobs")?;
-    assert_eq!(jobs.keys().collect::<Vec<_>>(), ["archive", "assemble"]);
+    let names: BTreeSet<_> = jobs.keys().map(String::as_str).collect();
+    assert_eq!(names, ["archive", "assemble", "catalog"].into());
     for (name, job) in jobs {
         for wider in ["permissions", "secrets", "uses", "environment"] {
             assert_eq!(job.get(wider), None, "{name} has {wider}");
@@ -94,13 +95,83 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
     let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.1");
     assert!(packages.contains(&step), "{packages}");
 
+    let starter = commands(jobs.get("catalog").ok_or("no catalog job")?)?;
     for effect in ["publish", "gh ", "git ", "curl", "npm "] {
+        assert!(!starter.contains(effect), "{effect}\n{starter}");
         assert!(!native.contains(effect), "{effect}\n{native}");
         assert!(!packages.contains(effect), "{effect}\n{packages}");
     }
     for credential in ["secrets.", "github.token", "GITHUB_TOKEN", "id-token"] {
         assert!(!WORKFLOW.contains(credential), "{credential}");
     }
+    Ok(())
+}
+
+#[trace("FR-214-AC-16")]
+#[test]
+fn a_failed_copy_of_the_starter_set_stops_only_the_standard_downloads() -> Result<(), Box<dyn Error>>
+{
+    let workflow: Value = yaml_serde::from_str(WORKFLOW)?;
+    let job = |name: &str| {
+        workflow
+            .pointer(&format!("/jobs/{name}"))
+            .ok_or("no such job")
+    };
+    let (catalog, archive, assemble) = (job("catalog")?, job("archive")?, job("assemble")?);
+    let native = commands(archive)?;
+    let platforms = archive
+        .pointer("/strategy/matrix/include")
+        .and_then(Value::as_array)
+        .ok_or("no platforms")?;
+
+    // One copy of the starter set goes into the standard download of each platform.
+    assert_eq!(archive.get("needs"), Some(&json!("catalog")));
+    let starter = commands(catalog)?;
+    let step = "cargo run --locked -p ix-dist --example ix-dist -- catalog --dir dist/catalog";
+    assert!(starter.contains(step), "{starter}");
+    // A failed copy fails neither the run nor another job, and its last step has no output.
+    let copy = |member: &str| catalog.get(member);
+    assert_eq!(copy("continue-on-error"), Some(&json!(true)));
+    let made = json!({"made": "${{ steps.made.outputs.made }}"});
+    assert_eq!(copy("outputs"), Some(&made));
+    let last = copy("steps")
+        .and_then(Value::as_array)
+        .and_then(|steps| steps.last());
+    let last = last.ok_or("no steps")?;
+    assert_eq!(last.get("id"), Some(&json!("made")));
+    assert_eq!(last.get("if"), None);
+    assert_eq!(archive.get("if"), Some(&json!("${{ !cancelled() }}")));
+    assert_eq!(
+        assemble.get("if"),
+        Some(&json!(
+            "${{ !cancelled() && needs.archive.result == 'success' }}"
+        ))
+    );
+    let optimized = "cargo run --release --locked -p ix-dist --example ix-dist --";
+    for step in [
+        "archive --dir dist/standard --catalog dist/catalog",
+        "install --dir dist/standard --root dist/standard-root",
+    ] {
+        assert!(native.contains(&format!("{optimized} {step}")), "{native}");
+    }
+    let without: Vec<_> = platforms
+        .iter()
+        .filter(|platform| platform.get("starter") != Some(&json!(true)))
+        .filter_map(|platform| platform.get("target").and_then(Value::as_str))
+        .collect();
+    assert_eq!(without, ["x86_64-apple-darwin"]);
+    let steps = archive.get("steps").and_then(Value::as_array);
+    let conditional = steps
+        .into_iter()
+        .flatten()
+        .filter(|step| {
+            step.get("if")
+                == Some(&json!(
+                    "matrix.starter && needs.catalog.outputs.made == 'true'"
+                ))
+        })
+        .count();
+    assert_eq!(conditional, 3);
     Ok(())
 }
 

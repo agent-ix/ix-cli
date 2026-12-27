@@ -18,6 +18,8 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 ## Behavior
 
 - With `--catalog DIR`, the archive also holds every file of that directory under `ix-catalog/`, beside the binary. This is the standard download. Without it, the archive holds `ix` alone, which is the small download. The record names each catalog file with its digest. The directory holds `ix-index.json` and only regular files and directories, else the tool shall refuse and write nothing. All platforms of one candidate carry the same catalog. Installation and the npm platform package keep `ix-catalog` beside the binary, where [FR-187](../catalog/FR-187-starter-bundle.md) reads it.
+- `ix-dist catalog --dir DIR` shall make that directory from the [official catalog](../catalog/FR-186-official-catalog.md). It holds the newest listed release of `agent-ix/starter` that is not a pre-release and every release that the resolver of [FR-085](../catalog/FR-085-resolve-marketplace-dependencies.md) selects for it on each platform of that release, with the packages of all their platforms from the GitHub releases that the catalog names. The copy therefore holds what `ix install agent-ix/starter` selects. Its index has these entries unchanged and the publishers and withdrawals of the catalog. If a package differs from its listed digest, if that starter release does not resolve on one of its platforms, for example because a member is withdrawn or has no package there, or if `DIR` is not empty, then the tool shall refuse. The index is written last, so a refused copy has none and cannot become a download.
+- The small download is `ix-<version>-<target>.tar.gz` and the standard one `ix-standard-<version>-<target>.tar.gz`, each with a `.json` record of the same name, so one release can hold both.
 - Each catalog file is at most 512 MiB unpacked. A catalog file above this limit is refused before the archive or record is written.
 - The `ix-dist` tool is internal to this repository. Only its `publish` command starts a registry command.
 - When it archives a binary, the tool shall ask that binary for its version, source revision, source state and state formats, on the platform that runs it. It shall read `Cargo.lock`, the license and the optional modules' manifests from that revision in Git. If the source state is not clean or the revision is absent, then the tool shall refuse and write nothing.
@@ -39,7 +41,14 @@ It builds each platform of the candidate on a runner of that platform, archives
 the binary, and installs the archive into an empty staging root. It then
 assembles the four archives of the one dispatched commit into the platform
 packages, the launcher package and `candidate.json`, and keeps them as workflow
-artifacts. The assembling checkout holds the release tags, because the manifest
+artifacts. The assembled packages come from the small downloads. The workflow also
+copies the starter set once and archives the same binary with it on each platform
+that has packages of the whole set, which today is every platform except macOS on
+Intel. It installs each of these standard downloads into an empty root too and keeps
+them as separate artifacts. If the starter set cannot be copied, then the run shall
+make no standard download, show the failed copy, and still succeed with the small
+downloads and the npm packages, because [publication](#publication-on-npm) needs a
+successful run. The assembling checkout holds the release tags, because the manifest
 records the revision of the previous one. The workflow has read access to the repository contents only. It
 creates no tag or release and publishes no package.
 
@@ -115,6 +124,7 @@ forward only.
 | FR-214-AC-13 | Assembly with an approval records the link, and npm accepts the packages for publication. An approval that is not an `https` URL, a version that is a pre-release or not above 0.10.3, a checkout at another revision and a changed tracked file are each refused, and no package is written. | Test |
 | FR-214-AC-14 | Publication uploads the platform packages and then the launcher, each to npmjs under `next`. A repeated publication uploads only what npmjs lacks. A candidate without an approval, a changed package, other contents under the same version and an unreadable registry each end with no upload. `--check` uploads nothing. A failed upload ends the publication before the launcher. | Test |
 | FR-214-AC-15 | The npm release workflow has manual dispatch as its only trigger, runs only on `main` and publishes only when that input is selected, which is off by default. It uses archives of a successful native release run on `main` and the commit of that run. It has read access to contents and runs, an identity token and no secret. It moves no dist-tag and creates no tag or release. | Test |
+| FR-214-AC-16 | From an official catalog with two starter releases and a module outside them, the catalog command copies the newer starter release and the releases that resolve with it, with every package and unchanged metadata. A bundle member without a version requirement is copied too, and a newer pre-release of the starter is not. A missing member, a requirement that no listed release satisfies, a member without a package for one platform of the starter, an advisory or blocked release, a missing or changed package and a directory with a file are refused, and no index is written. An archive with a catalog is named `ix-standard-<version>-<target>.tar.gz` and one without `ix-<version>-<target>.tar.gz`. The workflow puts one copy into the standard download of each platform that has the whole set. A failed copy fails neither the run nor the small downloads and the npm packages, and makes no standard download. | Test |
 
 ## Dependencies
 
