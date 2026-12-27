@@ -12,16 +12,16 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, ArtifactLimits, CommitPhase, ContributionBinding, FailurePoint, Installer,
-    LifecycleCause, LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, Publication,
-    ReceiptAction, ReceiptId, TrustId, Uninterrupted,
+    ArtifactAccess, ArtifactLimits, ContributionBinding, FailurePoint, Installer, LifecycleCause,
+    LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, ModuleCandidate, Publication,
+    ReceiptAction, ReceiptId, Uninterrupted,
 };
 use ix_marketplace::{ArtifactDigest, InstallScope};
 use ix_trace_rs::trace;
 use serde_json::json;
 use tar::EntryType;
 
-use super::boundaries::{declaration, outside_lifecycle};
+use super::boundaries::{LocalLink, declaration, outside_lifecycle};
 use super::fixture::{
     ENTRYPOINT, Fixture, FixtureAdmission, Manifest, Package, add, files, operation, receipt_action,
 };
@@ -76,26 +76,7 @@ fn raw_archive(members: &[Member<'_>]) -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
-fn install_bounded(
-    fixture: &Fixture,
-    package: &Package,
-    limits: ArtifactLimits,
-) -> Result<CommitPhase, LifecycleCode> {
-    let installer = Installer::new(
-        fixture.catalog.scope.clone(),
-        &fixture.catalog,
-        &fixture.trust,
-        Some(&fixture.admission),
-        &fixture.reservations,
-        limits,
-    )
-    .unwrap();
-    add(&installer, fixture.lock(&[package]), true, &Uninterrupted)
-        .map(|publication| publication.phase)
-        .map_err(|error| error.code())
-}
-
-/// Requires a refused install that keeps the prior generation and every file outside the store.
+/// Requires a refused extraction that preserves the prior generation and all outside files.
 fn refused_unchanged(
     fixture: &Fixture,
     package: &Package,
@@ -105,8 +86,12 @@ fn refused_unchanged(
 ) {
     let generation = fixture.installer().scope_plan().unwrap().generation();
     let before = outside_lifecycle(fixture);
-    let outcome = install_bounded(fixture, package, limits);
+    let staging = archive_staging(fixture);
+    let outcome = ModuleCandidate::open(&staging, &package.path, limits)
+        .map(|_| ())
+        .map_err(|error| error.code());
     assert_eq!(outcome, Err(code), "{case}");
+    assert_eq!(fs::read_dir(staging).unwrap().count(), 0, "{case}");
     assert_eq!(outside_lifecycle(fixture), before, "{case}");
     let after = fixture.installer().scope_plan().unwrap().generation();
     assert_eq!(after, generation, "{case}");
@@ -184,11 +169,18 @@ fn withdrawal_follows_the_receipt_after_refresh_and_source_removal() {
 /// A scope with one active module and an unpublished tool release.
 fn installed_prior() -> (Fixture, Package) {
     let fixture = Fixture::new();
-    let prior = fixture.publish("prior", "1.0.0", Manifest::command("prior"));
+    let prior = LocalLink::new(&fixture, "prior", "1.0.0", Manifest::command("prior"));
     let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let lock = fixture.lock(&[&prior]);
-    add(&fixture.installer(), lock, true, &Uninterrupted).unwrap();
+    prior
+        .install(&fixture.catalog, &fixture.installer(), true, &Uninterrupted)
+        .unwrap();
     (fixture, tool)
+}
+
+fn archive_staging(fixture: &Fixture) -> PathBuf {
+    let staging = fixture.root.join("module-lifecycle/v1/archive-staging");
+    fs::create_dir_all(&staging).unwrap();
+    staging
 }
 
 #[test]
@@ -248,14 +240,14 @@ fn unsafe_archives_preserve_everything_outside_staging() {
 
 #[test]
 #[trace("FR-061-AC-4")]
-fn a_package_of_128_mib_installs_with_the_default_limits_and_a_larger_one_does_not() {
+fn a_package_of_128_mib_stages_with_the_default_limits_and_a_larger_one_does_not() {
     const LIMIT: usize = 128 * 1024 * 1024;
     const BLOCK: usize = 512;
     let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
     let overhead = raw_archive(&[file("manifest.json", &manifest), file("payload", b"")]).len();
     let mut payload = vec![0; LIMIT - overhead];
     for (size, expected) in [
-        (LIMIT, Ok(CommitPhase::Active)),
+        (LIMIT, Ok(u64::try_from(LIMIT - overhead).unwrap())),
         (LIMIT + BLOCK, Err(LifecycleCode::ArtifactLimitExceeded)),
     ] {
         payload.resize(size - overhead, 0);
@@ -266,7 +258,17 @@ fn a_package_of_128_mib_installs_with_the_default_limits_and_a_larger_one_does_n
             .publish("tool", "1.0.0", Manifest::command("tool"))
             .with_archive(&bytes);
         assert_eq!(
-            install_bounded(&fixture, &package, ArtifactLimits::default()),
+            ModuleCandidate::open(
+                &archive_staging(&fixture),
+                &package.path,
+                ArtifactLimits::default(),
+            )
+            .map(
+                |candidate| fs::metadata(candidate.content().join("payload"))
+                    .unwrap()
+                    .len()
+            )
+            .map_err(|error| error.code()),
             expected,
             "{size}"
         );
@@ -318,14 +320,15 @@ fn archives_over_any_limit_are_refused_and_exact_limits_are_accepted() {
         );
     }
 
-    // Limits also bound retained content, so the exact case uses a scope with no other module.
-    let fresh = Fixture::new();
-    let accepted = fresh
-        .publish("tool", "1.0.0", Manifest::command("tool"))
-        .with_archive(&bytes);
+    let staging = archive_staging(&fixture);
+    let accepted = ModuleCandidate::open(&staging, &package.path, exact).unwrap();
     assert_eq!(
-        install_bounded(&fresh, &accepted, exact),
-        Ok(CommitPhase::Active)
+        fs::read(accepted.content().join("manifest.json")).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        fs::read(accepted.content().join("payload")).unwrap(),
+        payload
     );
 }
 
@@ -403,9 +406,11 @@ fn an_untrusted_source_or_publisher_publishes_nothing() {
 #[trace("FR-062-AC-8")]
 fn a_user_route_blocks_projects_and_independent_projects_may_share_one() {
     let fixture = Fixture::new();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let tool = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
     let user = fixture.installer();
-    let owner = add(&user, fixture.lock(&[&tool]), true, &Uninterrupted).unwrap();
+    let owner = tool
+        .install(&fixture.catalog, &user, true, &Uninterrupted)
+        .unwrap();
     let catalogs = [fixture.project("left"), fixture.project("right")];
     let projects = catalogs
         .each_ref()
@@ -417,19 +422,21 @@ fn a_user_route_blocks_projects_and_independent_projects_may_share_one() {
     };
 
     for (catalog, project) in catalogs.iter().zip(&projects) {
-        conflict(add(project, catalog.lock(&[&tool]), true, &Uninterrupted));
+        conflict(tool.install(catalog, project, true, &Uninterrupted));
         assert_eq!(project.bindings().unwrap(), [] as [ContributionBinding; 0]);
         assert_eq!(user.bindings().unwrap().len(), 1);
     }
 
     receipt_action(&user, ReceiptAction::Uninstall, &owner.receipts).unwrap();
     for (catalog, project) in catalogs.iter().zip(&projects) {
-        let active = add(project, catalog.lock(&[&tool]), true, &Uninterrupted).unwrap();
+        let active = tool
+            .install(catalog, project, true, &Uninterrupted)
+            .unwrap();
         let bindings = project.bindings().unwrap();
         assert_eq!(bindings.len(), 1);
         assert_eq!(active.receipts, [bindings.first().unwrap().receipt]);
     }
-    conflict(add(&user, fixture.lock(&[&tool]), true, &Uninterrupted));
+    conflict(tool.install(&fixture.catalog, &user, true, &Uninterrupted));
     assert_eq!(user.bindings().unwrap(), [] as [ContributionBinding; 0]);
 }
 
@@ -488,22 +495,26 @@ fn activation_refusals_name_their_cause_and_preserve_the_active_set() {
 fn an_enrolled_scope_without_its_reference_is_invalid() {
     for last_receipt_removed in [false, true] {
         let fixture = Fixture::new();
-        let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-        let helper = fixture.publish("helper", "1.0.0", Manifest::command("helper"));
+        let tool = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+        let helper = LocalLink::new(&fixture, "helper", "1.0.0", Manifest::command("helper"));
         let installer = fixture.installer();
-        let published = add(&installer, fixture.lock(&[&tool]), true, &Uninterrupted).unwrap();
+        let published = tool
+            .install(&fixture.catalog, &installer, true, &Uninterrupted)
+            .unwrap();
         let binding = installer.bindings().unwrap().into_iter().next().unwrap();
         if last_receipt_removed {
             receipt_action(&installer, ReceiptAction::Uninstall, &published.receipts).unwrap();
             assert!(installer.list().unwrap().is_empty());
         }
         let reference = fixture.scope_directory().join("current.json");
-        let bytes = fs::read(&reference).unwrap();
+        let mut before = files(&fixture.root);
+        let bytes = before.remove(&reference).unwrap();
+        let (candidate, lock) = helper.capture(&fixture.catalog, &installer).unwrap();
+        let plan = installer.plan(lock, true, Some(&candidate)).unwrap();
+        let approval = plan.authorize(|_| true).unwrap();
         fs::remove_file(&reference).unwrap();
 
-        let before = files(&fixture.root);
         let reopened = fixture.installer();
-        let lock = fixture.lock(&[&helper]);
         assert_eq!(
             [
                 reopened.list().err().map(|error| error.code()),
@@ -513,7 +524,14 @@ fn an_enrolled_scope_without_its_reference_is_invalid() {
                     .repair(&Uninterrupted)
                     .err()
                     .map(|error| error.code()),
-                add(&reopened, lock, true, &Uninterrupted)
+                reopened
+                    .install(
+                        &plan,
+                        &approval,
+                        Some(candidate),
+                        ArtifactAccess::Offline,
+                        &Uninterrupted
+                    )
                     .err()
                     .map(|error| error.code()),
             ],
@@ -525,7 +543,9 @@ fn an_enrolled_scope_without_its_reference_is_invalid() {
         let project = catalog.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
         assert!(project.list().unwrap().is_empty());
         fs::write(&reference, bytes).unwrap();
-        add(&project, catalog.lock(&[&helper]), true, &Uninterrupted).unwrap();
+        helper
+            .install(&catalog, &project, true, &Uninterrupted)
+            .unwrap();
         assert_eq!(project.list().unwrap().len(), 1);
         assert_eq!(
             installer.list().unwrap().len(),
@@ -583,14 +603,18 @@ fn replacing_a_module_switches_every_binding_and_invalidates_its_grants() {
             declaration("element", "template"),
         ]))
     };
-    let first = fixture.publish("tool", "1.0.0", contributions());
-    let second = fixture.publish("tool", "2.0.0", contributions());
-    let other = fixture.publish("other", "1.0.0", Manifest::command("other"));
+    let first = LocalLink::new(&fixture, "tool", "1.0.0", contributions());
+    let second = LocalLink::new(&fixture, "tool", "2.0.0", contributions());
+    let other = LocalLink::new(&fixture, "other", "1.0.0", Manifest::command("other"));
     let installer = fixture.installer();
     let lookups = Cell::new(0);
     let selected = || ["alpha", "beta", "template"].map(|name| bound(&installer, "tool", name));
-    add(&installer, fixture.lock(&[&other]), true, &Uninterrupted).unwrap();
-    add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    other
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
+    first
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let unaffected = bound(&installer, "other", "other");
     let [old_alpha, old_beta, old_template] = selected();
     assert_eq!(old_alpha.activation, old_beta.activation);
@@ -606,7 +630,9 @@ fn replacing_a_module_switches_every_binding_and_invalidates_its_grants() {
     }
     assert_eq!(lookups.get(), 3);
 
-    add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    second
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let [alpha, beta, template] = selected();
     assert_eq!(alpha.activation, beta.activation);
     assert_eq!(alpha.activation, template.activation);
@@ -638,9 +664,10 @@ fn replacing_a_module_switches_every_binding_and_invalidates_its_grants() {
 #[test]
 fn revoking_one_grant_denies_the_next_request_and_keeps_the_artifact_eligible() {
     let fixture = Fixture::new();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let tool = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
-    add(&installer, fixture.lock(&[&tool]), true, &Uninterrupted).unwrap();
+    tool.install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let binding = bound(&installer, "tool", "tool");
     fixture.trust.grant("session", &binding, "read");
     assert_eq!(
@@ -737,8 +764,8 @@ fn a_superseded_binding_reaches_no_consumer_and_no_provider() {
             declaration("server", "docs"),
         ]))
     };
-    let first = fixture.publish("tool", "1.0.0", contributions());
-    let second = fixture.publish("tool", "2.0.0", contributions());
+    let first = LocalLink::new(&fixture, "tool", "1.0.0", contributions());
+    let second = LocalLink::new(&fixture, "tool", "2.0.0", contributions());
     let installer = fixture.installer();
     let selected = || ["run", "development", "docs"].map(|name| bound(&installer, "tool", name));
     let starts = Cell::new(0);
@@ -756,7 +783,9 @@ fn a_superseded_binding_reaches_no_consumer_and_no_provider() {
     };
     let lookups = Cell::new(0);
 
-    let initial = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    let initial = first
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let cached = selected();
     let [command, ..] = &cached;
     fixture.trust.grant("session", command, "read");
@@ -766,7 +795,9 @@ fn a_superseded_binding_reaches_no_consumer_and_no_provider() {
     }
     assert_eq!((starts.get(), lookups.get()), (3, 1));
 
-    add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    second
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let current = selected();
     let stale = || {
         for (old, new) in cached.iter().zip(&current) {
@@ -889,17 +920,12 @@ fn install_approval_covers_the_exact_dependency_closure_and_scope() {
 #[trace("FR-115-AC-5")]
 fn receipt_plans_present_each_artifact_and_the_activation_that_ends() {
     let fixture = Fixture::new();
-    let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
-    let third = fixture.publish("tool", "3.0.0", Manifest::command("tool"));
+    let first = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+    let second = LocalLink::new(&fixture, "tool", "2.0.0", Manifest::command("tool"));
+    let third = LocalLink::new(&fixture, "tool", "3.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
-    let install = |package, activate| -> ReceiptId {
-        let publication = add(
-            &installer,
-            fixture.lock(&[package]),
-            activate,
-            &Uninterrupted,
-        );
+    let install = |link: &LocalLink, activate| -> ReceiptId {
+        let publication = link.install(&fixture.catalog, &installer, activate, &Uninterrupted);
         *publication.unwrap().receipts.first().unwrap()
     };
     let inactive = install(&first, false);
@@ -1009,13 +1035,21 @@ fn snapshot_digests_cover_paths_bytes_and_executable_flags_only() {
 #[trace("FR-119-AC-2")]
 fn listing_reports_revoked_trust_and_damaged_content_for_the_selected_receipt() {
     let fixture = Fixture::new();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let other = fixture.publish("other", "1.0.0", Manifest::command("other"));
+    let tool = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+    let other = LocalLink::new(&fixture, "other", "1.0.0", Manifest::command("other"));
+    fs::set_permissions(
+        tool.directory.join(ENTRYPOINT),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
     let writer = fixture.installer();
-    add(&writer, fixture.lock(&[&tool]), true, &Uninterrupted).unwrap();
+    tool.install(&fixture.catalog, &writer, true, &Uninterrupted)
+        .unwrap();
     let content = fixture.installed_manifest();
     let entrypoint = content.with_file_name(ENTRYPOINT);
-    add(&writer, fixture.lock(&[&other]), true, &Uninterrupted).unwrap();
+    other
+        .install(&fixture.catalog, &writer, true, &Uninterrupted)
+        .unwrap();
     let sources = [fixture.catalog.source.clone()];
     let provider = Recording {
         inner: LocalArtifacts::new(&sources),
@@ -1045,19 +1079,22 @@ fn listing_reports_revoked_trust_and_damaged_content_for_the_selected_receipt() 
     let expected = |tool| [("other".to_owned(), None), ("tool".to_owned(), tool)];
     assert_eq!(reasons(), expected(None));
 
-    fixture.trust.authorize_module("tool", None);
-    assert_eq!(reasons(), expected(Some(LifecycleCode::TrustDenied)));
-    fixture.trust.authorize_module("tool", Some(TrustId(1)));
-    assert_eq!(reasons(), expected(None));
-
     // Losing the executable flag changes the retained content as much as losing a file.
     let mode = fs::metadata(&entrypoint).unwrap().permissions();
     fs::set_permissions(&entrypoint, fs::Permissions::from_mode(0o400)).unwrap();
     assert_eq!(reasons(), expected(Some(LifecycleCode::ArtifactMismatch)));
     fs::set_permissions(&entrypoint, mode).unwrap();
     assert_eq!(reasons(), expected(None));
+    let manifest = fs::read(&content).unwrap();
     fs::remove_file(&content).unwrap();
     assert_eq!(reasons(), expected(Some(LifecycleCode::ArtifactMismatch)));
+    fs::write(&content, manifest).unwrap();
+    assert_eq!(reasons(), expected(None));
+
+    fixture
+        .trust
+        .revoke(&tool.directory.canonicalize().unwrap());
+    assert_eq!(reasons(), expected(Some(LifecycleCode::TrustDenied)));
     assert!(provider.releases.borrow().is_empty());
     assert_eq!(provider.opens.get(), 0);
 }
