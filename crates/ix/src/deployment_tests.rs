@@ -1211,7 +1211,7 @@ fn up_refuses_a_name_that_a_marketplace_server_shares_before_an_effect() -> Test
     let mut fixture = Fixture::new()?;
     cataloged(
         &mut fixture,
-        &["service/first@1.0.0#apps", "service/second@1.0.0#apps"],
+        &["service/first@1.0.0#apps", "app/suite@1.0.0#apps"],
     )?;
     advertise(&mut fixture, "tools", &["first", "search"])?;
     let refused = |fixture: &Fixture, name: &str| -> Result<HostError, Box<dyn Error>> {
@@ -1235,13 +1235,13 @@ fn up_refuses_a_name_that_a_marketplace_server_shares_before_an_effect() -> Test
     assert_eq!(code(&refused(&fixture, "absent")?), None);
 
     // A chart that no server shares still deploys.
-    let (exit, stdout, stderr) = fixture.deploy(&["second"])?;
+    let (exit, stdout, stderr) = fixture.deploy(&["suite"])?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
     fixture.api.take_writes();
 
     advertise(&mut fixture, "broken", &[])?;
     fs::write(fixture.root.path().join("broken/ix-index.json"), "{")?;
-    let error = refused(&fixture, "second")?;
+    let error = refused(&fixture, "suite")?;
     assert_eq!(code(&error), Some(DiscoveryErrorCode::IncompleteCatalog));
     place(&error.to_string(), "broken")?;
     Ok(())
