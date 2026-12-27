@@ -31,6 +31,9 @@ These differences apply to every route and are not repeated in the rows:
   many failures to stdout.
 - An invalid argument exits 3 and a refusal exits 2. npm exits 1 or 2.
 
+The [mismatch record](./compatibility.md#mismatch-record) has the replayed exit
+status and output streams of both hosts for each route.
+
 | Route | Result | Criterion | Difference |
 |-------|--------|-----------|------------|
 | `ix config doctor` | differs | FR-077-AC-3, FR-204-AC-4 | Lists the layers and the origin of every setting. npm lists one line for each file. Names on stderr each stored `true` that npm may have saved for `false`. |

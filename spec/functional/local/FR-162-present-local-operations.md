@@ -9,6 +9,8 @@ relationships:
     type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-129"
     type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-092"
+    type: requires
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-054"
     type: derives_from
 ---
@@ -72,6 +74,14 @@ With `--json`, it writes a `deployables` array whose rows contain `name`,
 refreshes it when asked. An empty selection writes an empty array. The
 response contains neither registry credentials nor cluster inventory.
 
+Both commands also show the servers that the registered marketplace sources
+advertise, as [FR-092](./FR-092-select-discovered-servers.md) discovers them. The
+text has a second table with the server, module, source, version and metadata
+age. The JSON has a `servers` array whose rows contain `name`, `module`, `source`,
+`version`, `origin` and `age_seconds`. An advertised server has no role, category
+or tag, so a filtered view has none. A source that cannot be read adds a
+diagnostic and makes the exit code that of a partial result.
+
 `ix local refresh` reads the registry again and shows the catalog changes. A new
 deployable shows its version. A changed deployable shows its former and its
 present version. Without a change, show the number of known deployables. A failed
@@ -119,6 +129,7 @@ registry read or a pull Secret.
 | FR-162-AC-11 | `ix local refresh --json` returns the total number of deployables even when only one chart has changed. Its message includes the chart version change shown by the text report. | Test |
 | FR-162-AC-12 | `ix local cluster create --json` creates the exact selected kind cluster and confirms API readiness. Repeating it on the ready cluster reports `already_exists`. An unready existing cluster reports `present_unready` with a failed exit. No default applications are installed. | Test |
 | FR-162-AC-13 | `ix local release remove RELEASE --namespace NAMESPACE --json` removes only that exact Helm release, including a pending revision identified for recovery. Other releases, including catalog children and namesakes in another namespace, are unchanged. A repeated removal reports `absent`. | Test |
+| FR-162-AC-14 | An unfiltered text and JSON catalog has each advertised server. A role filter omits servers. With one unreadable source the other rows remain, the diagnostic names the failure and the exit code is that of a partial result. | Test |
 
 ## Dependencies
 

@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::connector::{NAMESPACE, RELEASE, Rollout};
 use crate::controller::Tunnel;
 use crate::events::{OperationEvents, TunnelEvent, TunnelOperation};
-use crate::provider::Ingress;
-use crate::state::Exposure;
-use crate::{Authority, Error, ErrorCode, Hostname, InstalledRelease, LegacyEntry};
+use crate::projection::Projection;
+use crate::provider::{Ingress, with_ingresses};
+use crate::state::{Exposure, Record};
+use crate::{Authority, Classification, Error, ErrorCode, Hostname, InstalledRelease, LegacyEntry};
 
 /// Observed state of the connector Deployment.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -177,6 +178,9 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
     }
 
     /// Observe the connector and exposures, emitting only a final typed report.
+    ///
+    /// # Errors
+    /// Fails for the same reasons as [`Self::status`].
     pub fn status_with_events(
         &self,
         sink: &mut dyn EventSink<TunnelEvent>,
@@ -202,11 +206,12 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
             Rollout::Ready => Workload::Ready,
             Rollout::Failed => Workload::Failed,
         };
-        let (ingresses, ingress_unreadable) = match self.provider.ingresses() {
-            Ok(ingresses) => (ingresses, false),
+        let readable = match self.provider.ingresses() {
+            Ok(ingresses) => Some(ingresses),
             Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
-            Err(_) => (Vec::new(), true),
+            Err(_) => None,
         };
+        let ingresses = readable.as_deref().unwrap_or_default();
         let mut hosts = BTreeSet::new();
         let mut pending = Vec::new();
         let mut exposures = Vec::new();
@@ -221,99 +226,20 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
             }
             let (name, namespace) = (record.key.name.as_str(), record.key.namespace.as_str());
             let release = format!("{namespace}/{name}");
-            let (projections, kind) = match &record.exposure {
-                Exposure::Active(intent) => (vec![&intent.projection], None),
-                Exposure::Applying { prior, proposed } => (
-                    prior
-                        .iter()
-                        .map(|intent| &intent.projection)
-                        .chain([&proposed.projection])
-                        .collect(),
-                    Some(PendingKind::Application),
-                ),
-                Exposure::Removing { projection } => {
-                    (projection.iter().collect(), Some(PendingKind::Removal))
-                }
-            };
-            pending.extend(kind.map(|kind| PendingExposure {
-                release: release.clone(),
-                kind,
-            }));
-            let exposure = match &record.exposure {
-                Exposure::Applying { .. } => ExposureState::Pending {
-                    kind: PendingKind::Application,
-                },
-                Exposure::Removing { .. } => ExposureState::Pending {
-                    kind: PendingKind::Removal,
-                },
-                Exposure::Active(intent) => {
-                    let release_record = releases.iter().find(|candidate| {
-                        candidate.name.as_str() == name && candidate.namespace.as_str() == namespace
-                    });
-                    if ingress_unreadable {
-                        ExposureState::Unknown {
-                            reason: ExposureUnknownReason::Ingress,
-                        }
-                    } else if let Some(release_record) = release_record {
-                        match self
-                            .provider
-                            .view_values(release_record, intent.projection.entry.as_deref())
-                        {
-                            Ok(view) => {
-                                let view =
-                                    self.provider
-                                        .with_ingresses(view, release_record, &ingresses);
-                                let values_match = view.holds_all(&intent.projection.parts);
-                                let observed =
-                                    view.classify(Some(&intent.projection), &intent.projection);
-                                if observed == crate::Classification::Proposed {
-                                    ExposureState::Proven
-                                } else {
-                                    let missing_hosts = intent
-                                        .projection
-                                        .hosts()
-                                        .filter(|host| !view.served.contains(host.as_str()))
-                                        .map(|host| host.as_str().to_owned())
-                                        .collect();
-                                    ExposureState::Drifted {
-                                        missing_hosts,
-                                        values_match,
-                                    }
-                                }
-                            }
-                            Err(error) if error.code() == ErrorCode::Interrupted => {
-                                return Err(error);
-                            }
-                            Err(_) => ExposureState::Unknown {
-                                reason: ExposureUnknownReason::ReleaseValues,
-                            },
-                        }
-                    } else {
-                        let served = served(&ingresses, name, namespace).collect::<BTreeSet<_>>();
-                        let missing_hosts = intent
-                            .projection
-                            .hosts()
-                            .filter(|host| !served.contains(host.as_str()))
-                            .map(|host| host.as_str().to_owned())
-                            .collect();
-                        ExposureState::Drifted {
-                            missing_hosts,
-                            values_match: false,
-                        }
-                    }
-                }
-            };
+            let exposure = self.observe(record, &releases, readable.as_deref())?;
+            if let ExposureState::Pending { kind } = exposure {
+                pending.push(PendingExposure {
+                    release: release.clone(),
+                    kind,
+                });
+            }
             exposures.push(ExposureStatus {
                 release: release.clone(),
                 exposure,
             });
-            let recorded: BTreeSet<&str> = projections
-                .into_iter()
-                .flat_map(crate::Projection::hosts)
-                .map(Hostname::as_str)
-                .collect();
+            let recorded = recorded_hosts(&record.exposure);
             hosts.extend(
-                served(&ingresses, name, namespace)
+                served(ingresses, name, namespace)
                     .filter(|host| recorded.contains(host.as_str()))
                     .map(|host| ObservedHost {
                         host,
@@ -330,32 +256,10 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
                 .iter()
                 .filter(|release| release.name.as_str() == name)
             {
-                hosts.extend(self.legacy_hosts(&ingresses, release, entry));
+                hosts.extend(self.legacy_hosts(ingresses, release, entry));
             }
         }
-        let summary = if exposures
-            .iter()
-            .any(|row| matches!(row.exposure, ExposureState::Unknown { .. }))
-        {
-            StatusSummary::Error {
-                code: "tunnel_exposure_unknown".to_owned(),
-            }
-        } else if installed
-            && workload == Workload::Ready
-            && exposures
-                .iter()
-                .all(|row| matches!(row.exposure, ExposureState::Proven))
-        {
-            StatusSummary::Success
-        } else {
-            StatusSummary::Warning {
-                code: if installed && workload == Workload::Ready {
-                    "tunnel_exposure_unproven".to_owned()
-                } else {
-                    "tunnel_not_ready".to_owned()
-                },
-            }
-        };
+        let summary = summarize(installed && workload == Workload::Ready, &exposures);
         Ok(TunnelStatus {
             installed,
             workload,
@@ -367,6 +271,66 @@ impl<E: Executor, A: Authority> Tunnel<'_, E, A> {
             deferred_credential: state.cleanup(self.identity).is_some(),
             summary,
         })
+    }
+
+    /// Compare one record with the current release. `ingresses` is `None` if they are unreadable.
+    fn observe(
+        &self,
+        record: &Record,
+        releases: &[InstalledRelease],
+        ingresses: Option<&[Ingress]>,
+    ) -> Result<ExposureState, Error> {
+        let projection = match &record.exposure {
+            Exposure::Active(intent) => &intent.projection,
+            Exposure::Applying { .. } => {
+                return Ok(ExposureState::Pending {
+                    kind: PendingKind::Application,
+                });
+            }
+            Exposure::Removing { .. } => {
+                return Ok(ExposureState::Pending {
+                    kind: PendingKind::Removal,
+                });
+            }
+        };
+        let Some(ingresses) = ingresses else {
+            return Ok(ExposureState::Unknown {
+                reason: ExposureUnknownReason::Ingress,
+            });
+        };
+        let drifted = |served: &BTreeSet<String>, values_match| ExposureState::Drifted {
+            missing_hosts: projection
+                .hosts()
+                .filter(|host| !served.contains(host.as_str()))
+                .map(|host| host.as_str().to_owned())
+                .collect(),
+            values_match,
+        };
+        let (name, namespace) = (record.key.name.as_str(), record.key.namespace.as_str());
+        let Some(release) = releases.iter().find(|release| {
+            release.name.as_str() == name && release.namespace.as_str() == namespace
+        }) else {
+            return Ok(drifted(
+                &served(ingresses, name, namespace).collect(),
+                false,
+            ));
+        };
+        let view = match self
+            .provider
+            .view_values(release, projection.entry.as_deref())
+        {
+            Ok(view) => with_ingresses(view, release, ingresses),
+            Err(error) if error.code() == ErrorCode::Interrupted => return Err(error),
+            Err(_) => {
+                return Ok(ExposureState::Unknown {
+                    reason: ExposureUnknownReason::ReleaseValues,
+                });
+            }
+        };
+        if view.classify(Some(projection), projection) == Classification::Proposed {
+            return Ok(ExposureState::Proven);
+        }
+        Ok(drifted(&view.served, view.holds_all(&projection.parts)))
     }
 
     /// Served hosts of a release that an unresolved legacy entry of the same name explains.
@@ -397,4 +361,44 @@ fn served<'i>(
         .iter()
         .filter(move |ingress| ingress.is_owned(name, namespace))
         .flat_map(Ingress::hosts)
+}
+
+/// Hosts that a record explains, including those of a change without a confirmed outcome.
+fn recorded_hosts(exposure: &Exposure) -> BTreeSet<&str> {
+    let projections = match exposure {
+        Exposure::Active(intent) => vec![&intent.projection],
+        Exposure::Applying { prior, proposed } => prior
+            .iter()
+            .chain([proposed])
+            .map(|intent| &intent.projection)
+            .collect(),
+        Exposure::Removing { projection } => projection.iter().collect(),
+    };
+    projections
+        .into_iter()
+        .flat_map(Projection::hosts)
+        .map(Hostname::as_str)
+        .collect()
+}
+
+fn summarize(ready: bool, exposures: &[ExposureStatus]) -> StatusSummary {
+    let mut states = exposures.iter().map(|row| &row.exposure);
+    if states
+        .clone()
+        .any(|state| matches!(state, ExposureState::Unknown { .. }))
+    {
+        StatusSummary::Error {
+            code: "tunnel_exposure_unknown".to_owned(),
+        }
+    } else if !ready {
+        StatusSummary::Warning {
+            code: "tunnel_not_ready".to_owned(),
+        }
+    } else if states.all(|state| matches!(state, ExposureState::Proven)) {
+        StatusSummary::Success
+    } else {
+        StatusSummary::Warning {
+            code: "tunnel_exposure_unproven".to_owned(),
+        }
+    }
 }
