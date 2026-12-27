@@ -1714,6 +1714,7 @@ dependencies = [
  "hex",
  "ix-cluster",
  "ix-discovery",
+ "ix-lifecycle",
  "ix-marketplace",
  "ix-module",
  "ix-secrets",
