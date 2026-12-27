@@ -26,17 +26,19 @@ HTTPS endpoint, a Git repository over HTTPS at a full commit ID, or an absolute
 local JSON file. A Git registration reads the root `ix-index.json` from that
 commit. Source IDs are unique within a request. An input URL must have a host
 and must exclude credentials, query parameters and fragments. Locator text
-uses at most 4096 bytes. Network reads have
-a 30-second deadline, authenticate TLS peer identity and refuse redirects. The
-only exception is a package in a GitHub release, under
+uses at most 4096 bytes. A network read has a
+deadline of 30 seconds for an index and 20 minutes for a package. Network reads
+authenticate TLS peer identity and refuse redirects. The only exception is a package in a GitHub release, under
 [FR-116](./FR-116-locate-locked-artifacts.md). The
 HTTPS transport uses only explicit source-bound authorization supplied by its
 caller. It ignores ambient authentication and proxy settings. A Git read uses
 an isolated temporary repository and prohibits ambient credentials, repository
 checkout and execution of publisher content. The Git adapter stops acquisition
-if the staging pack grows past 192 MiB: the 128 MiB of the largest package and
+if the staging pack grows past 576 MiB: the 512 MiB of the largest package and
 64 MiB for the other files of the commit. The limit is the same for a read of
-the index, because each read acquires the whole commit, with the packages in it.
+the index, because each read acquires the whole commit, with the packages in it. The index
+deadline covers that whole acquisition, so a Git source should keep large packages
+in a GitHub release, under [FR-116](./FR-116-locate-locked-artifacts.md).
 Git acquisition requires Git 2.38 or newer with HTTPS and the selected object
 format available. A missing or unrecognized executable, older version, or
 unsupported repository object format returns `catalog_git_unavailable`. A
