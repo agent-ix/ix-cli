@@ -19,6 +19,15 @@ use super::error::ExecutionError;
 use super::supervise::Supervised;
 use crate::ModuleOrigin;
 
+/// Why an installed root cannot run.
+#[derive(Clone)]
+pub(crate) enum Ineligibility {
+    /// Current authority or state denies the module.
+    Denied(BrokerFailure),
+    /// The catalog withdrew the release. The text is the operator's notice.
+    Withdrawn(String),
+}
+
 /// Active command roots, roots that cannot run, and mediated operations.
 ///
 /// Reading the registry starts no process and confers no authority.
@@ -27,7 +36,7 @@ pub struct ModuleRegistry<'a> {
     reserved: BTreeSet<String>,
     assignments: BTreeMap<String, ModuleId>,
     commands: BTreeMap<String, ModuleCommand<'a>>,
-    ineligible: BTreeMap<String, BrokerFailure>,
+    ineligible: BTreeMap<String, Ineligibility>,
     unavailable: Option<BrokerFailure>,
     operations: Vec<&'a dyn OperationProvider>,
 }
@@ -103,6 +112,14 @@ impl<'a> ModuleRegistry<'a> {
         root: &str,
         reason: BrokerFailure,
     ) -> Result<(), ExecutionError> {
+        self.exclude(root, Ineligibility::Denied(reason))
+    }
+
+    pub(crate) fn exclude(
+        &mut self,
+        root: &str,
+        reason: Ineligibility,
+    ) -> Result<(), ExecutionError> {
         self.claim(root)?;
         self.ineligible.insert(root.to_owned(), reason);
         Ok(())
@@ -124,14 +141,21 @@ impl<'a> ModuleRegistry<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Denied`] for an ineligible root.
+    /// Returns [`ExecutionError::Withdrawn`] for a root of a withdrawn release and
+    /// [`ExecutionError::Denied`] for any other ineligible root.
+    #[implements("FR-203-AC-2", "FR-203-AC-5")]
     pub fn command(&self, root: &str) -> Result<Option<ModuleCommand<'a>>, ExecutionError> {
         if let Some(command) = self.commands.get(root) {
             return Ok(Some(*command));
         }
-        match self.ineligible.get(root).copied().or(self.unavailable) {
-            Some(reason) => Err(ExecutionError::Denied(reason)),
-            None => Ok(None),
+        match (self.ineligible.get(root), self.unavailable.as_ref()) {
+            (Some(Ineligibility::Withdrawn(notice)), _) => {
+                Err(ExecutionError::Withdrawn(notice.clone()))
+            }
+            (Some(Ineligibility::Denied(reason)), _) | (None, Some(reason)) => {
+                Err(ExecutionError::Denied(*reason))
+            }
+            (None, None) => Ok(None),
         }
     }
 

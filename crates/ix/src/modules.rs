@@ -74,6 +74,7 @@ impl ModuleError {
         match &self.failure {
             Failure::Execution(error) => match error.code() {
                 ExecutionErrorCode::Denied(reason) => denial_reason(reason),
+                ExecutionErrorCode::Withdrawn => "release_withdrawn",
                 ExecutionErrorCode::Protocol(_) => "protocol_error",
                 ExecutionErrorCode::InvocationTooLarge => "invalid_invocation",
                 ExecutionErrorCode::Spawn | ExecutionErrorCode::Wait => "provider_failed",
@@ -97,7 +98,7 @@ impl ModuleError {
                     | BrokerFailure::StateInvalid
                     | BrokerFailure::StorageUnavailable,
                 ) => Outcome::Internal,
-                ExecutionErrorCode::Denied(_) => Outcome::Refused,
+                ExecutionErrorCode::Denied(_) | ExecutionErrorCode::Withdrawn => Outcome::Refused,
                 ExecutionErrorCode::InvocationTooLarge => Outcome::Invalid,
                 _ => Outcome::Internal,
             },
