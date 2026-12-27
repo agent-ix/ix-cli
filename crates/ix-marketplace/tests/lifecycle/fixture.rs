@@ -331,9 +331,18 @@ impl Package {
     }
 
     pub(super) fn linked_with(digest: &ArtifactDigest, manifest: Manifest) -> Self {
+        Self::linked_release(digest, "linked", "1.0.0", manifest)
+    }
+
+    pub(super) fn linked_release(
+        digest: &ArtifactDigest,
+        name: &str,
+        version: &str,
+        manifest: Manifest,
+    ) -> Self {
         Self {
-            name: "linked".to_owned(),
-            version: "1.0.0".to_owned(),
+            name: name.to_owned(),
+            version: version.to_owned(),
             digest: digest.clone(),
             path: PathBuf::new(),
             manifest,

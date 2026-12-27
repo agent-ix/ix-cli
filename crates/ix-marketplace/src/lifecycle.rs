@@ -58,3 +58,13 @@ pub use update::{
     ModuleMove, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, Replaced, Resolve,
     UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };
+
+#[cfg(all(test, unix))]
+pub(crate) fn verify_package_for_test(
+    staging: &std::path::Path,
+    input: Box<dyn std::io::Read>,
+    expected: &crate::ArtifactDigest,
+    limits: ArtifactLimits,
+) -> model::Result<()> {
+    artifact::Stage::package(staging, input, expected, limits).map(drop)
+}
