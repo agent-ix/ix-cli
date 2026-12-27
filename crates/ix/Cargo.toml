@@ -10,7 +10,7 @@ publish = false
 
 [features]
 default = []
-catalog-writer = ["ix-marketplace/catalog-writer-draft"]
+catalog-writer = ["ix-deploy/catalog-writer", "ix-marketplace/catalog-writer-draft"]
 
 [dependencies]
 base64 = "0.22.1"
@@ -57,7 +57,6 @@ ix-cli-kit.workspace = true
 [dev-dependencies]
 clap = { version = "4.6.10", default-features = false, features = ["derive"] }
 ix-deploy = { path = "../ix-deploy", features = ["synthetic"] }
-ix-dist = { path = "../ix-dist" }
 ix-auth = { path = "../ix-auth" }
 aws-lc-rs = { version = "1.20.0", default-features = false }
 flate2 = "1.1.11"
@@ -67,6 +66,8 @@ tar = "0.4.46"
 yaml_serde = "0.10.7"
 
 [target.'cfg(unix)'.dev-dependencies]
+# Unix-only crate. Kept here so the Windows integration tests compile.
+ix-dist = { path = "../ix-dist" }
 nix = { version = "0.31", default-features = false, features = ["fs", "poll", "process", "signal", "term"] }
 signal-hook = { version = "0.3.18", default-features = false }
 
@@ -95,10 +96,6 @@ path = "../ix-auth/examples/ix-auth-logout.rs"
 [[example]]
 name = "packaged-ix-auth-whoami"
 path = "../ix-auth/examples/ix-auth-whoami.rs"
-
-[[example]]
-name = "packaged-ix-flow-adapter"
-path = "../ix-flow-adapter/examples/ix-flow-adapter.rs"
 
 [lints]
 workspace = true

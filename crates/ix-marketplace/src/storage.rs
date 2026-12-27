@@ -141,21 +141,23 @@ impl CatalogCache {
         Ok(())
     }
 
-    #[implements("FR-203-AC-3", "FR-203-AC-7", "FR-203-AC-8")]
+    #[implements("FR-203-AC-3", "FR-203-AC-7", "FR-203-AC-8", "FR-060-AC-10")]
     fn merge_decisions(
         &self,
         source: &SnapshotSource,
         index: &mut CatalogIndex,
         publish: impl FnOnce() -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
-        if !index.withdrawals().is_empty() {
+        if !crate::lifecycle::window::CATALOG_WRITER && !index.withdrawals().is_empty() {
             return Err(crate::withdrawal::rollback_refusal());
         }
         let _publication = crate::lifecycle::window::catalog_publication(&self.registry)
             .map_err(|error| catalog_publication_failure(&error))?;
         let binding = source.registration()?;
         let registry = crate::CatalogSources::new(&self.registry);
-        if !self.registry.try_exists().map_err(|e| write_failed(&e))? {
+        if index.withdrawals().is_empty()
+            && !self.registry.try_exists().map_err(|e| write_failed(&e))?
+        {
             return publish();
         }
         create_private_dir(&self.registry)?;
@@ -173,7 +175,7 @@ impl CatalogCache {
         {
             return Err(cache_invalid());
         }
-        let decisions = crate::withdrawal::retained(&self.registry, &binding, index)?;
+        let decisions = crate::withdrawal::record(&self.registry, &binding, index)?;
         publish()?;
         index.apply_withdrawals(decisions);
         Ok(())

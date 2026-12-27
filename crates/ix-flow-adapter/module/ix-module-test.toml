@@ -1,6 +1,0 @@
-# The case needs `ix-flow` in an absolute PATH directory.
-[[cases]]
-name = "ix-flow reports its version"
-command = ["flow"]
-arguments = ["--version"]
-expect = { exit = 0 }

@@ -202,8 +202,16 @@ cover the exact scoped selection, lock, digests and provenance presented.
 The approval prompt shows the source ID and the full registration fingerprint,
 including when the same ID is registered at a different location. It does not
 print the private endpoint or credential reference.
-Publication of new withdrawal decisions remains refused pending a compatible
-decision-ledger and recovery design.
+
+The draft also publishes new withdrawal decisions. It writes them to the existing
+decision ledger of the exact registration before it publishes the catalog
+snapshot, so the ledger is never older than the published snapshot. An
+interrupted refresh can therefore apply a decision early, including a `lifted`
+one, but cannot lose one. The pinned reader ignores the ledger. A root with a
+recorded decision is therefore ineligible for a switch back to `rust-v0.1.0`,
+including after the decision is lifted. Recovery from a mistaken decision is a `lifted` record with a higher
+revision under [FR-203](../catalog/FR-203-withdrawn-releases.md). The default
+build continues to refuse the whole refresh.
 
 Generation v2 is a known format in every build. The default build does not
 support it. It shall refuse to list, use, repair or change a scope whose
@@ -227,6 +235,7 @@ nothing while one of them is a valid v2.
 | FR-060-AC-7 | Each incompatible install, update, grant expansion or withdrawal refresh returns `rollback_incompatible` with zero persisted changes. Repeat with a retained receipt that would lose an assignment, an environment grant or a registration. The refusal precedes publication in every scope. | Test |
 | FR-060-AC-8 | In a retained generation, a duplicate field, a partial extension, a mismatched link and party, a wrong-length registration or a broken dependency binding produces `state_invalid`. No operation uses that generation or changes the state to repair it. | Test |
 | FR-060-AC-9 | Read, repair and change a scope whose selected generation is a valid v2 with the default build. Each operation returns `rollback_incompatible` and changes no byte. A v2 generation with an undeclared field and a generation of version 3 return `state_invalid`. Remove the authority lock, keep a valid v2 in one scope, and damage another scope, an enrollment or the pointer of the same scope. Repair of the lock returns `rollback_incompatible` and creates no lock. | Test |
+| FR-060-AC-10 | With the draft writer, refresh a catalog that withdraws an installed release. The ledger of that registration holds the decision, the release is blocked offline, and the native switch guard returns `rollback_incompatible`. It still does after a higher `lifted` revision. The default build refuses the same refresh and writes no ledger or snapshot. | Test |
 
 ## Dependencies
 

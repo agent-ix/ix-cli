@@ -18,7 +18,7 @@ use super::engine::{ActiveModule, ArtifactPin, Installer};
 use super::inputs::{ModuleSecrets, require_inputs};
 use super::model::{ContributionBinding, LifecycleCode, LifecycleError, Result};
 use crate::execution::{
-    ExecutionError, ModuleRegistry, OperationGrant, RetainedArtifact, RouteAuthority,
+    ExecutionError, Ineligibility, ModuleRegistry, OperationGrant, RetainedArtifact, RouteAuthority,
 };
 use crate::{ContributionKind, InstallScope, ModuleOrigin};
 
@@ -56,7 +56,7 @@ impl ModuleHost {
 pub struct InstalledModules {
     assignments: Vec<crate::RootAssignment>,
     modules: Vec<InstalledModule>,
-    ineligible: Vec<(String, BrokerFailure)>,
+    ineligible: Vec<(String, Ineligibility)>,
     unavailable: Option<BrokerFailure>,
 }
 
@@ -116,14 +116,12 @@ impl InstalledModules {
             .iter()
             .filter(|key| key.kind == ContributionKind::Command);
         let admitted = module.content.and_then(|content| {
-            host.admission
-                .module_from(
-                    &host.reserved_roots,
-                    &module.artifact,
-                    &content,
-                    module.party,
-                )
-                .map_err(|error| error.code())
+            host.admission.module_from(
+                &host.reserved_roots,
+                &module.artifact,
+                &content,
+                module.party,
+            )
         });
         match admitted {
             Ok(admitted) => {
@@ -153,9 +151,9 @@ impl InstalledModules {
                     .collect();
                 self.modules.push(InstalledModule { admitted, routes });
             }
-            Err(code) => self
+            Err(error) => self
                 .ineligible
-                .extend(roots.map(|key| (key.name.as_str().to_owned(), denial(code)))),
+                .extend(roots.map(|key| (key.name.as_str().to_owned(), ineligibility(&error)))),
         }
     }
 
@@ -197,7 +195,7 @@ impl InstalledModules {
         for (root, reason) in &self.ineligible {
             // A newer host may own a root that an older receipt declares.
             if !registry.reserved_roots().contains(root) {
-                registry.register_ineligible(root, *reason)?;
+                registry.exclude(root, reason.clone())?;
             }
         }
         if let Some(reason) = self.unavailable {
@@ -279,6 +277,14 @@ impl RouteAuthority for InstalledRoute {
 }
 
 impl RetainedArtifact for ArtifactPin {}
+
+#[implements("FR-203-AC-2", "FR-203-AC-5")]
+fn ineligibility(error: &LifecycleError) -> Ineligibility {
+    match error.code() {
+        LifecycleCode::ReleaseWithdrawn => Ineligibility::Withdrawn(error.to_string()),
+        code => Ineligibility::Denied(denial(code)),
+    }
+}
 
 #[expect(clippy::needless_pass_by_value, reason = "used as an error adapter")]
 fn refused(error: LifecycleError) -> BrokerFailure {

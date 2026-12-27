@@ -170,6 +170,7 @@ fn artifact(target: &str, digit: char) -> PlatformArtifact {
 fn release(dependencies: Vec<DependencyRequirement>) -> CatalogRelease {
     CatalogRelease {
         host: None,
+        packages: None,
         artifacts: vec![artifact("linux/x86_64", 'a')],
         dependencies,
         contributions: vec![declaration(ContributionKind::Command, "run")],

@@ -43,7 +43,7 @@ pub(crate) fn selected(path: &[&str]) -> bool {
         ["modules" | "install" | "link" | "rollback" | "uninstall"]
             | [
                 "modules",
-                "authority" | "grant" | "pin" | "repair" | "revoke" | "unpin"
+                "authority" | "grant" | "lock" | "pin" | "repair" | "revoke" | "unpin"
             ]
     )
 }
@@ -65,6 +65,7 @@ pub(crate) fn run(
         ["modules"] if args.get_flag("outdated") => {
             return crate::module_updates::outdated(args, fetcher, output);
         }
+        ["modules", "lock"] => return crate::module_lock::run(args, fetcher, output),
         ["modules", "pin"] => return crate::module_updates::pin(args, true, output),
         ["modules", "unpin"] => return crate::module_updates::pin(args, false, output),
         _ => {}
@@ -343,7 +344,7 @@ fn catalog_install_report(
     }
 }
 
-const fn artifact_access(offline: bool) -> ArtifactAccess {
+pub(crate) const fn artifact_access(offline: bool) -> ArtifactAccess {
     if offline {
         ArtifactAccess::Offline
     } else {
@@ -363,8 +364,8 @@ fn receipt_ids(args: &ArgMatches) -> Result<Vec<ReceiptId>, HostError> {
         .collect()
 }
 
-/// Resolve `[publisher/]name[@requirement]` from the configured catalogs.
-fn resolve(
+/// Resolve each `[publisher/]name[@requirement]` together from the configured catalogs.
+pub(crate) fn resolve(
     args: &ArgMatches,
     scope: &InstallScope,
     platform: &TargetPlatform,
@@ -372,9 +373,13 @@ fn resolve(
     access: ArtifactAccess,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ResolutionLock, HostError> {
-    let request = args
-        .get_one::<String>("module")
-        .and_then(|value| module_request(value))
+    let requests = args
+        .get_many::<String>("module")
+        .into_iter()
+        .flatten()
+        .map(|value| module_request(value))
+        .collect::<Option<Vec<_>>>()
+        .filter(|requests| !requests.is_empty())
         .ok_or(HostError::InvalidInvocation(
             "Expected a module as [publisher/]name[@version].",
         ))?;
@@ -389,7 +394,7 @@ fn resolve(
         ResolutionRequest {
             scope,
             platform,
-            roots: &[request],
+            roots: &requests,
             pins: &[],
         },
         mode,

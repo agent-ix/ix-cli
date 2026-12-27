@@ -28,6 +28,8 @@ commit. Source IDs are unique within a request. An input URL must have a host
 and must exclude credentials, query parameters and fragments. Locator text
 uses at most 4096 bytes. Network reads have
 a 30-second deadline, authenticate TLS peer identity and refuse redirects. The
+only exception is a package in a GitHub release, under
+[FR-116](./FR-116-locate-locked-artifacts.md). The
 HTTPS transport uses only explicit source-bound authorization supplied by its
 caller. It ignores ambient authentication and proxy settings. A Git read uses
 an isolated temporary repository and prohibits ambient credentials, repository

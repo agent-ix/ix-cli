@@ -385,7 +385,7 @@ impl<'a> Selection<'a> {
             ["module", _] => Observed::ModuleAuthoring,
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
             ["install" | "link" | "uninstall" | "rollback" | "modules"]
-            | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
+            | ["modules", "lock" | "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
             ["local", "release", "remove"]
             | [
                 "local",

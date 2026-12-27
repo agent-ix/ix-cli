@@ -4,19 +4,23 @@
 //! Local, pre-window catalog evidence only. Keep the real catalog and the
 //! synthetic two-reporter exercise separate. Never substitute the current host.
 
+use std::os::unix::fs::PermissionsExt as _;
+
+use sha2::{Digest, Sha256};
+
 use super::{
-    Command, Digest, Distribution, Error, Path, PathBuf, Sha256, Test, Value, approval, fs,
-    success, trace,
+    Command, Distribution, Error, Path, PathBuf, Test, Value, approval, fs, success, trace,
 };
 
-pub(super) const RUNNER_SHA: &str =
-    "c48023195b99247c0807b675fdb8dddd7c3878a2db6696adabafe9a829cce1f3";
+const RUNNER_SHA: &str = "c48023195b99247c0807b675fdb8dddd7c3878a2db6696adabafe9a829cce1f3";
+const FLOW_REVISION: &str = "81c0e8d630799e1813d2014f6e19e9c01cb8b3f6";
 const REVIEWED_HOST: &str = "db77890bc777b808e392ce7de83f141b8191bee7";
 
 pub(super) fn inputs() -> Result<PathBuf, Box<dyn Error>> {
-    let root = PathBuf::from(std::env::var_os("IX_TEST_STARTER").ok_or(
-        "set IX_TEST_STARTER to the local AGE-2377 evidence directory containing ix and ix-flow",
-    )?);
+    let root = PathBuf::from(
+        std::env::var_os("IX_TEST_STARTER")
+            .ok_or("set IX_TEST_STARTER to the local AGE-2377 evidence directory containing ix")?,
+    );
     if !root.is_absolute() {
         return Err("IX_TEST_STARTER must be absolute".into());
     }
@@ -39,6 +43,27 @@ pub(super) fn qualify_host(host: &Path) -> Test {
     assert_eq!(
         identity.get("source_state").and_then(Value::as_str),
         Some("clean")
+    );
+    Ok(())
+}
+
+/// The `flow` package of the recorded sets starts an `ix-flow` from `PATH`, so the replay
+/// puts their locked runner there. The sets are no evidence for FR-173.
+fn stage_runner(source: &Path, destination: &Path) -> Test {
+    let expected = fs::read(source)?;
+    assert_eq!(
+        hex::encode(Sha256::digest(&expected)),
+        RUNNER_SHA,
+        "expected locked ix-flow at {FLOW_REVISION}"
+    );
+    let mode = fs::metadata(source)?.permissions().mode();
+    assert_ne!(mode & 0o111, 0);
+    let size = fs::copy(source, destination)?;
+    assert_eq!(fs::read(destination)?, expected);
+    assert_eq!(fs::metadata(destination)?.permissions().mode(), mode);
+    eprintln!(
+        "bin/ix-flow linux/x86_64 {FLOW_REVISION} {size} bytes sha256:{}",
+        hex::encode(Sha256::digest(&expected))
     );
     Ok(())
 }
@@ -132,11 +157,12 @@ impl Generation {
 }
 
 #[test]
-#[trace("FR-187-AC-1", "FR-187-AC-3", "FR-173-AC-1")]
+#[trace("FR-187-AC-3")]
 #[ignore = "pre-window replay only: supply IX_TEST_STARTER/{ix,ix-flow,a/ix-catalog,b/ix-catalog} with the exact inputs from AGE-2377"]
 fn native_catalog_sets_restore_the_reviewed_commands() -> Test {
     let root = inputs()?;
     let site = Distribution::new(Some(&root))?;
+    stage_runner(&root.join("ix-flow"), &site.bin.join("ix-flow"))?;
     A.stage(&root, &site)?;
     success(
         site.command(&["install", "agent-ix/starter", "--offline"])

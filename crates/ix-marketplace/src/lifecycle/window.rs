@@ -15,7 +15,7 @@ use super::model::{LifecycleCode, LifecycleError, Result, storage};
 use super::store::{RetainedGeneration, Store};
 use crate::InstallScope;
 
-pub(super) const CATALOG_WRITER: bool = cfg!(feature = "catalog-writer-draft");
+pub(crate) const CATALOG_WRITER: bool = cfg!(feature = "catalog-writer-draft");
 
 /// Held from the first compatibility read until the active link is replaced.
 #[must_use = "hold publication exclusion through the switch"]
@@ -200,7 +200,7 @@ fn inspect(root: &Path, mode: Mode, validate_manifest: ManifestCheck) -> Result<
     };
     let decisions = crate::withdrawal::decisions(&root.join("marketplace"))
         .map_err(|_| super::model::invalid())?;
-    if decisions.values().any(|items| !items.is_empty()) {
+    if (switching || !CATALOG_WRITER) && decisions.values().any(|items| !items.is_empty()) {
         return Err(refusal());
     }
     Ok(Evidence {

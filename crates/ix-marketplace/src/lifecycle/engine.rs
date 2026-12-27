@@ -1806,8 +1806,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                         .collect(),
                     content: self
                         .check_activation(&snapshot, activation, authority.as_ref())
-                        .and_then(|()| self.store.verify(&receipt.seal, self.limits))
-                        .map_err(|error| error.code()),
+                        .and_then(|()| self.store.verify(&receipt.seal, self.limits)),
                 })
             })
             .collect()
@@ -2166,7 +2165,7 @@ pub(super) struct ActiveModule {
     pub(super) activation: ActivationId,
     pub(super) contributions: Vec<ContributionKey>,
     /// Verified content directory, or the reason that denies use.
-    pub(super) content: std::result::Result<PathBuf, LifecycleCode>,
+    pub(super) content: Result<PathBuf>,
 }
 
 pub(super) fn locked_node(receipt: &Receipt, scope: &InstallScope) -> Result<LockedArtifact> {
