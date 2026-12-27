@@ -86,7 +86,9 @@ pub(super) fn load(dir: &std::path::Path, uid: u32) -> Result<Option<Policy>, De
                     .get("global.imageRegistry")
                     .is_none_or(|v| v.trim().is_empty())
                 || r.settings.keys().any(|key| {
-                    key.starts_with("ix-service.image.") || key.starts_with("global.hostMounts")
+                    key == "global.imageTag"
+                        || key.starts_with("ix-service.image.")
+                        || key.starts_with("global.hostMounts")
                 })
         })
     {

@@ -475,7 +475,7 @@ impl Inputs {
                 sites.insert(name.clone(), site);
             }
         }
-        Ok(servers.plan(
+        let plan = servers.plan(
             installer,
             cluster,
             &sites,
@@ -498,7 +498,16 @@ impl Inputs {
                 excluded_children: &BTreeSet::new(),
                 advertised_versions: &BTreeMap::new(),
             },
-        )?)
+        )?;
+        if selected.rule.is_some()
+            && plan
+                .releases()
+                .iter()
+                .any(|release| Some(release.key().namespace()) != selected.namespace.as_ref())
+        {
+            return Err(managed::denied().into());
+        }
+        Ok(plan)
     }
 
     /// Select, acquire and plan image charts. Remote reads need `registry`.

@@ -133,6 +133,20 @@ fn policy_child() -> Test {
     let (result, _, _) = request(&fixture, &options)?;
     assert_eq!(result.is_ok(), approved, "{result:?}");
     if approved {
+        {
+            let calls = locked(&fixture.host.calls);
+            let templates: Vec<_> = calls.iter().filter(|c| c.contains(" template ")).collect();
+            assert_eq!(templates.len(), 2, "{calls:?}");
+            for call in templates {
+                assert!(
+                    call.contains("features.manualExport=false")
+                        && call.contains("ix-service.image.tag=v1")
+                        && call.contains("--namespace apps")
+                        && !call.contains("global.hostMounts"),
+                    "{call}"
+                );
+            }
+        }
         let args = fixture.parse(&["local", "up", "--profile", PROFILE])?;
         let selection = Selected::deployment(&fixture, &args)?;
         let rule = selection.rule.ok_or("no rule")?;
