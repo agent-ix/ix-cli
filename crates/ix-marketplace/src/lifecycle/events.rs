@@ -109,6 +109,12 @@ impl InstallReport {
             publication,
         }
     }
+
+    /// Returns the durable publication for human-readable rendering.
+    #[must_use]
+    pub const fn publication(&self) -> &Publication {
+        &self.publication
+    }
 }
 
 /// Credential-free terminal data for one module operation.
