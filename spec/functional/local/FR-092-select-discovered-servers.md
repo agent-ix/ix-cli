@@ -64,7 +64,10 @@ source beside the charts, with the cache policy of the command.
 reference, before any effect. It reads the snapshots offline for a preview and
 with `--offline`, fetches them again with `--refresh`, and otherwise fetches only
 a missing one. A name that means one server is refused with `module_inactive`
-and the `--server` selection that deploys it after an installation. The qualified
+and the `--server` selection that deploys it after an installation. All advertised
+versions of one contribution are one server here, because `--server` selects the
+installed version. An [unpublished official index](../catalog/FR-186-official-catalog.md)
+is skipped with its note. The qualified
 selections are `oci://ghcr.io/<organization>/<repository>` for a chart and
 `--server <publisher>/<module>:<name>` for an installed server. `ix local init`
 deploys charts that the configuration names and `ix local halt` selects releases,
@@ -78,7 +81,7 @@ so both use only chart metadata.
 | FR-092-AC-2 | A current activation fixture normalizes a server and a chart with equivalent metadata into the common model and retains the exact artifact, scope and lease on the marketplace result. Missing or stale activation and any scope or identity mismatch produce a typed refusal. | Test |
 | FR-092-AC-3 | Two nested charts with one name and a marketplace server with that name produce an ambiguous unqualified selection with zero activation or dispatch calls. Each fully qualified selector returns its own origin independent of input order. An unknown selector returns a typed missing error. Separate fixtures refuse selection when a source filter omits a collision, a query omits a same-named offer, or a required source fails. A qualified selection from a covered source succeeds. | Test |
 | FR-092-AC-4 | With a chart and a registered source that advertises a server, the host catalog returns both, in text and JSON, and the server row has its name, module, source, version and provenance. | Test |
-| FR-092-AC-5 | `ix local up` refuses a name that a chart and a server share, a name of a server only, and every short name while a source has no readable snapshot, each with its own code and without a write. A chart whose name no server shares deploys. | Test |
+| FR-092-AC-5 | `ix local up` refuses a name that a chart and a server share, a name of a server only, and every short name while a source has no readable snapshot, each with its own code and without a write. A server with two advertised versions is still one server. A chart whose name no server shares deploys. A private chart that shares its name with a server deploys with its `oci://` selection. | Test |
 
 ## Dependencies
 
