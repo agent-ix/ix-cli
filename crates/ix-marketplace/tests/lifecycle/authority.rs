@@ -24,6 +24,8 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
 use super::canonical::{TOOL, admission};
+#[cfg(not(feature = "catalog-writer-draft"))]
+use super::fixture::files;
 use super::fixture::{Catalog, Fixture, in_child, operation, run_child};
 
 const AUDIENCE: &str = "https://catalog.example";
@@ -613,6 +615,69 @@ fn repair_restores_a_lost_lock_and_the_next_revocation_applies() {
     assert_eq!(start(&installer, &binding), Ok(()));
     assert_eq!(store.revoke(&selection).unwrap().trust.len(), 1);
     assert_eq!(start(&installer, &binding), Err(LifecycleCode::TrustDenied));
+}
+
+/// Damage hides neither a catalog generation in another scope nor one beside it.
+#[cfg(not(feature = "catalog-writer-draft"))]
+#[test]
+#[trace("FR-060-AC-9", "FR-130-AC-7")]
+fn repair_beside_damage_restores_no_lock_while_a_catalog_generation_is_retained() {
+    let fixture = Fixture::new();
+    let user = &fixture.catalog;
+    let project = fixture.project("project");
+    let store = AuthorityStore::new(&user.scope);
+    activate_trusted(&fixture, user, &store, "tool", "1.0.0");
+    activate_trusted(&fixture, &project, &store, "other", "1.0.0");
+    let lifecycle = fixture.root.join("module-lifecycle/v1");
+    let entries = |directory: &Path| -> Vec<PathBuf> {
+        let mut paths: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let scopes = entries(&lifecycle.join("scopes"));
+    let enrollments = entries(&lifecycle.join("enrolled"));
+    assert_eq!((scopes.len(), enrollments.len()), (2, 2));
+    let lock = record(&fixture.root).with_extension("lock");
+
+    let mut damaged: Vec<_> = scopes
+        .iter()
+        .map(|scope| scope.join("current.json"))
+        .collect();
+    damaged.extend(enrollments);
+    // The scan order follows a digest, so each scope takes both roles.
+    for scope in &scopes {
+        let pointer: Value =
+            serde_json::from_slice(&fs::read(scope.join("current.json")).unwrap()).unwrap();
+        let id = pointer.get("id").unwrap();
+        let generation = scope.join(format!("generations/{id}.json"));
+        let supported = fs::read(&generation).unwrap();
+        let mut document: Value = serde_json::from_slice(&supported).unwrap();
+        *document.get_mut("version").unwrap() = json!(2);
+        let catalog = document.to_string();
+
+        for path in &damaged {
+            let intact = fs::read(path).unwrap();
+            fs::write(path, b"{}").unwrap();
+            fs::write(&generation, &catalog).unwrap();
+            fs::remove_file(&lock).unwrap();
+            let state = files(&fixture.root);
+            assert_eq!(
+                store.repair().map_err(|error| error.code()),
+                Err(LifecycleCode::RollbackIncompatible),
+                "{}",
+                path.display()
+            );
+            assert_eq!(files(&fixture.root), state);
+
+            // The same damage alone does not hold back the lock.
+            fs::write(&generation, &supported).unwrap();
+            assert!(store.repair().unwrap(), "{}", path.display());
+            fs::write(path, intact).unwrap();
+        }
+    }
 }
 
 #[test]
