@@ -999,6 +999,24 @@ fn flow_receives_only_the_settings_of_its_program() {
 
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn signet_receives_only_the_settings_of_its_program() {
+    const LISTED: [&str; 3] = ["SIGNET_HOME", "SIGNET_KEYGEN", "SIGNET_VERIFIER_POLICY"];
+    const WITHHELD: [&str; 2] = ["SIGNET_UNLISTED", "SSH_AUTH_SOCK"];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/signet", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, "agent-ix/signet", &["signet"]);
+    let received = site.received("signet", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
     /// Settings of both tools: every program, and one name for each other kind and prefix.
     const SHARED: [&str; 19] = [

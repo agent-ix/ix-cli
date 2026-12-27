@@ -21,7 +21,9 @@ variables listed for that module in addition to the
 
 Without this, `ix board` and `ix relay` lose credentials and session identity
 that `ix-board` and `agent-msg` read when run by name, `ix quire` finds
-other modules than `quire`, and `ix flow` opens other runs than `ix-flow`.
+other modules than `quire`, `ix flow` opens other runs than `ix-flow`, and
+`ix signet` uses another state directory, `ssh-keygen` or verifier policy than
+`signet`.
 
 | Module | Purpose | Additional variables |
 |---|---|---|
@@ -32,6 +34,7 @@ other modules than `quire`, and `ix flow` opens other runs than `ix-flow`.
 | `agent-ix/relay` | Board queries, Herdr and SSH | `LINEAR_API_KEY`, `IX_BOARD_*`, `HERDR_SERVER`, `HERDR_SOCKET_PATH`, `SSH_AUTH_SOCK` |
 | `agent-ix/relay` | Proxy | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms |
 | `agent-ix/flow` | Directories of runs and settings, Node program for custom checks | `IX_FLOW_STATE_DIR`, `IX_FLOW_CONFIG_ROOT`, `IX_FLOW_NODE` |
+| `agent-ix/signet` | State directory, `ssh-keygen` program, verifier policy file | `SIGNET_HOME`, `SIGNET_KEYGEN`, `SIGNET_VERIFIER_POLICY` |
 | `agent-ix/quire` | Module and schema roots, self-test programs | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUIRE_SELFTEST_CACHE_DIR` |
 | `agent-ix/quire` | `quire validate` can start `quoin` | Every variable of `agent-ix/quoin` |
 | `agent-ix/quoin` | Module and schema roots | `IX_HOME`, `IX_FILAMENT_MODULES_PATH`, `IX_SCHEMA_PATH`, `QUOIN_MODULE_PATHS`, `QUOIN_SEMANTIC_ROOT` |
