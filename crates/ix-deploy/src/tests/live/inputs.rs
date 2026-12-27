@@ -369,7 +369,8 @@ fn a_stalled_workload_keeps_its_sibling_row_and_resumes_without_helm() -> Test {
     );
     assert!(matches!(
         fixture.events.0.last(),
-        Some(DeployEvent::Finished(_, outcome)) if !outcome.succeeded()
+        Some(DeployEvent::Finished(DeployCompletion::Apply(Ok(reports))))
+            if reports.iter().any(|report| !report.outcome.succeeded())
     ));
 
     let mut state = fixture.api.state();
