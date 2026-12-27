@@ -356,7 +356,10 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
 }
 
 #[test]
-#[ignore = "needs an approved withdrawal ledger, because every build refuses to record a withdrawal that rust-v0.1.0 ignores"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install from a catalog and record its withdrawals"
+)]
 #[trace(
     "FR-203-AC-1",
     "FR-203-AC-2",
@@ -364,7 +367,8 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
     "FR-203-AC-4",
     "FR-203-AC-5",
     "FR-203-AC-6",
-    "FR-203-AC-8"
+    "FR-203-AC-8",
+    "FR-060-AC-10"
 )]
 fn withdrawal_changes_command_admission_without_replacing_the_installed_binary() {
     let site = Site::new();

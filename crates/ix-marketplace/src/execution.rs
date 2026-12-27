@@ -21,6 +21,7 @@ pub use authority::{RetainedArtifact, RouteAuthority};
 pub use broker::{OperationCompletion, OperationGrant, OperationProvider, PreparedOperation};
 pub use environment::child_environment;
 pub use error::{ExecutionError, ExecutionErrorCode, denial_reason};
+pub(crate) use registry::Ineligibility;
 pub use registry::{ModuleCommand, ModuleRegistry, ModuleRoute};
 pub use structured::{ModuleEvent, StructuredOutcome};
 pub use supervise::{ChildScope, Deferral, Interruption, Interrupts, Supervision};
