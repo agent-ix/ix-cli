@@ -5,7 +5,10 @@
 
 use std::fs;
 
-use ix_marketplace::lifecycle::{LifecycleCode, ReceiptAction, Uninterrupted, rollback_guard};
+use ix_marketplace::lifecycle::{
+    CanonicalAdmission, LifecycleCode, ReceiptAction, ReceiptApproval, ReceiptPlan, Uninterrupted,
+    rollback_guard,
+};
 use ix_trace_rs::trace;
 use serde_json::json;
 
@@ -13,11 +16,39 @@ use super::canonical;
 use super::fixture::{Fixture, files};
 
 #[test]
-#[trace("FR-208-AC-5", "FR-060-AC-7", "FR-214-AC-11")]
+#[trace("FR-208-AC-5", "FR-060-AC-7", "FR-060-AC-9", "FR-214-AC-11")]
 fn history_outside_the_reader_window_cannot_be_published_or_silently_erased() {
     // Check the header and the extra field independently. A strict field
     // reader alone cannot reject an otherwise valid unsupported version.
-    for (version, extended) in [(1, true), (2, false), (2, true)] {
+    for (version, extended) in [(1, true), (2, true), (3, false), (3, true)] {
+        let history = AlteredHistory::new(version, extended);
+        assert_eq!(history.switch, LifecycleCode::StateInvalid);
+        history.assert_refused(LifecycleCode::StateInvalid);
+    }
+}
+
+/// The format of the draft catalog writer is known, and blocks a switch in every build.
+#[test]
+#[trace("FR-060-AC-9", "FR-214-AC-11")]
+fn history_in_the_draft_catalog_format_blocks_a_switch() {
+    let history = AlteredHistory::new(2, false);
+    assert_eq!(history.switch, LifecycleCode::RollbackIncompatible);
+    #[cfg(not(feature = "catalog-writer-draft"))]
+    history.assert_refused(LifecycleCode::RollbackIncompatible);
+}
+
+/// A linked receipt whose generation another writer changed after approval of its removal.
+struct AlteredHistory {
+    site: Fixture,
+    adapter: CanonicalAdmission,
+    remove: ReceiptPlan,
+    approval: ReceiptApproval,
+    /// The refusal of a switch that was prepared before the change.
+    switch: LifecycleCode,
+}
+
+impl AlteredHistory {
+    fn new(version: u8, extended: bool) -> Self {
         let site = Fixture::new();
         canonical::native_link(&site);
         let scope = site.scope_directory();
@@ -35,8 +66,8 @@ fn history_outside_the_reader_window_cannot_be_published_or_silently_erased() {
             .receipt_plan(ReceiptAction::Uninstall, &[id])
             .unwrap();
         let approval = remove.authorize(|_| true).unwrap();
-        // Change only the disposable generation. The approved writer remains
-        // v1. Both a disguised extension and a next-format generation must fail.
+        drop(installer);
+        // Change only the disposable generation.
         let witness = rollback_guard(&site.root).unwrap();
         generation["version"] = json!(version);
         if extended {
@@ -44,28 +75,31 @@ fn history_outside_the_reader_window_cannot_be_published_or_silently_erased() {
         }
         fs::write(&file, serde_json::to_vec(&generation).unwrap()).unwrap();
         let proposed = files(&site.root);
-        assert_eq!(
-            witness.confirm().unwrap_err().code(),
-            LifecycleCode::StateInvalid
-        );
+        let switch = witness.confirm().unwrap_err().code();
         drop(witness);
         assert_eq!(files(&site.root), proposed);
-        let fresh = canonical::installer(&site, &adapter);
-        assert_eq!(
-            fresh.list().unwrap_err().code(),
-            LifecycleCode::StateInvalid
-        );
-        assert_eq!(
-            fresh.repair(&Uninterrupted).unwrap_err().code(),
-            LifecycleCode::StateInvalid
-        );
+        Self {
+            site,
+            adapter,
+            remove,
+            approval,
+            switch,
+        }
+    }
+
+    /// Requires that reading, repair and removal are refused and change nothing.
+    fn assert_refused(&self, code: LifecycleCode) {
+        let proposed = files(&self.site.root);
+        let fresh = canonical::installer(&self.site, &self.adapter);
+        assert_eq!(fresh.list().unwrap_err().code(), code);
+        assert_eq!(fresh.repair(&Uninterrupted).unwrap_err().code(), code);
         assert_eq!(
             fresh
-                .uninstall(&remove, &approval, &Uninterrupted)
+                .uninstall(&self.remove, &self.approval, &Uninterrupted)
                 .unwrap_err()
                 .code(),
-            LifecycleCode::StateInvalid
+            code
         );
-        assert_eq!(files(&site.root), proposed);
+        assert_eq!(files(&self.site.root), proposed);
     }
 }

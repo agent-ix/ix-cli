@@ -342,7 +342,7 @@ impl Store {
         Ok(snapshot)
     }
 
-    #[implements("FR-060-AC-4", "FR-063-AC-5", "FR-119-AC-3")]
+    #[implements("FR-060-AC-4", "FR-060-AC-9", "FR-063-AC-5", "FR-119-AC-3")]
     pub(super) fn snapshot(&self, gate_exists: bool) -> Result<Snapshot> {
         if !gate_exists {
             return Ok(Snapshot::empty(&self.scope));

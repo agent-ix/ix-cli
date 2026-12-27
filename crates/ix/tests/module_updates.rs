@@ -53,6 +53,15 @@ impl Site {
         Ok(())
     }
 
+    /// Write one version of `agent-ix/<name>` as a directory that an operator can link.
+    fn linkable(&self, name: &str, version: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let directory = self.0.path().join(format!("linked-{name}"));
+        fs::create_dir_all(directory.join("bin"))?;
+        fs::write(directory.join(MANIFEST_FILE), manifest(name, version, "*"))?;
+        fs::write(directory.join("bin/run"), "#!/bin/sh\n")?;
+        Ok(directory)
+    }
+
     /// Take one version of `agent-ix/<name>` out of the catalog.
     fn withdraw(&self, name: &str, version: &str) -> Test {
         let path = self.0.path().join("ix-index.json");
@@ -191,6 +200,10 @@ fn versions(rows: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 #[trace("FR-188-AC-5")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only catalog modules have updates"
+)]
 fn a_module_that_needs_a_newer_host_does_not_hold_back_the_others() -> Test {
     let site = Site::new()?;
     site.publish("alpha", "1.0.0", "*", &[])?;
@@ -230,6 +243,10 @@ fn a_module_that_needs_a_newer_host_does_not_hold_back_the_others() -> Test {
 
 #[trace("FR-188-AC-5")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only catalog modules have updates"
+)]
 fn a_new_dependency_that_needs_a_newer_host_holds_the_module_that_needs_it() -> Test {
     let site = Site::new()?;
     for name in ["alpha", "beta"] {
@@ -254,6 +271,10 @@ fn a_new_dependency_that_needs_a_newer_host_holds_the_module_that_needs_it() -> 
 
 #[trace("FR-188-AC-1")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only catalog modules have updates"
+)]
 fn a_listed_version_that_needs_a_newer_host_says_so() -> Test {
     let site = Site::new()?;
     for name in ["alpha", "beta", "gamma"] {
@@ -293,6 +314,10 @@ fn a_listed_version_that_needs_a_newer_host_says_so() -> Test {
 
 #[trace("FR-188-AC-1", "FR-188-AC-3", "FR-188-AC-4")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only catalog modules have updates"
+)]
 fn outdated_modules_are_listed_and_change_only_with_approval() -> Test {
     let site = Site::new()?;
     for name in ["alpha", "beta"] {
@@ -322,6 +347,10 @@ fn outdated_modules_are_listed_and_change_only_with_approval() -> Test {
 
 #[trace("FR-188-AC-4")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only catalog modules have updates"
+)]
 fn modules_that_need_a_pinned_withdrawn_version_stay_and_the_others_update() -> Test {
     let site = Site::new()?;
     for version in ["1.0.0", "1.1.0"] {
@@ -371,6 +400,10 @@ agent-ix/solo 1.0.0 -> 1.1.0
 
 #[trace("FR-188-AC-2", "FR-187-AC-3")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only catalog modules have updates"
+)]
 fn one_approval_moves_the_set_and_the_printed_rollback_restores_it() -> Test {
     for scope in [&[][..], &["--project"]] {
         let site = Site::new()?;
@@ -410,6 +443,10 @@ fn one_approval_moves_the_set_and_the_printed_rollback_restores_it() -> Test {
 
 #[trace("FR-187-AC-3")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install a module with its members or dependencies"
+)]
 fn one_uninstall_removes_a_member_with_its_bundle() -> Test {
     let site = Site::new()?;
     site.publish_set("1.0.0")?;
@@ -431,6 +468,10 @@ fn one_uninstall_removes_a_member_with_its_bundle() -> Test {
 
 #[trace("FR-187-AC-3")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install a module with its members or dependencies"
+)]
 fn a_module_with_its_own_commands_still_keeps_what_it_needs() -> Test {
     let site = Site::new()?;
     site.publish("alpha", "1.0.0", "*", &[])?;
@@ -448,49 +489,75 @@ fn a_module_with_its_own_commands_still_keeps_what_it_needs() -> Test {
     Ok(())
 }
 
-#[trace("FR-187-AC-2")]
+#[trace("FR-187-AC-2", "FR-060-AC-7")]
 #[test]
-fn an_approval_in_advance_covers_one_catalog_release_and_no_directory() -> Test {
+fn an_approval_in_advance_covers_neither_a_directory_nor_an_unbound_catalog_plan() -> Test {
     let site = Site::new()?;
     site.publish("alpha", "1.0.0", "*", &[])?;
-    let directory = site.0.path().join("linked");
-    fs::create_dir_all(directory.join("bin"))?;
-    fs::write(
-        directory.join(MANIFEST_FILE),
-        manifest("alpha", "1.0.0", "*"),
-    )?;
-    fs::write(directory.join("bin/run"), "#!/bin/sh\n")?;
+    let directory = site.linkable("alpha", "1.0.0")?;
     let directory = directory.to_str().ok_or("path")?;
-    let unattended = |args: &[&str], release: &str| {
-        site.command(args)
+    let install = ["install", "agent-ix/alpha"];
+    // The setting names a release. A catalog plan also needs approval of its registration.
+    let catalog = if cfg!(feature = "catalog-writer") {
+        "approval_required"
+    } else {
+        "rollback_incompatible"
+    };
+    for (args, release, kind) in [
+        (&install[..], "agent-ix/alpha@1.0.1", catalog),
+        (&install, "agent-ix/beta@1.0.0", catalog),
+        (&install, "agent-ix/alpha@1.0.0", catalog),
+        (
+            &["link", directory],
+            "agent-ix/alpha@1.0.0",
+            "approval_required",
+        ),
+    ] {
+        let refused = site
+            .command(&[&["--diagnostics-format=json"], args].concat())
+            .env("IX_APPROVED_RELEASE", release)
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(!refused.status.success(), "{args:?} {release}: {refused:?}");
+        let diagnostics = String::from_utf8(refused.stderr)?;
+        let last: Value = serde_json::from_str(diagnostics.lines().last().ok_or("no error")?)?;
+        assert_eq!(last.get("kind"), Some(&json!(kind)), "{args:?} {release}");
+        assert_eq!(site.active()?, BTreeMap::new(), "{args:?} {release}");
+    }
+
+    // The directory is refused for its missing approval, not for its content.
+    site.approve(&["link", directory]);
+    assert_eq!(site.active()?, versions(&[("alpha", "1.0.0")]));
+    Ok(())
+}
+
+#[trace("FR-187-AC-2")]
+#[test]
+#[ignore = "needs a supported catalog window, because FR-060 refuses a catalog plan approved by version alone"]
+fn an_approval_in_advance_installs_the_exact_catalog_release() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    let unattended = |release: &str| {
+        site.command(&["install", "agent-ix/alpha"])
             .env("IX_APPROVED_RELEASE", release)
             .stdin(Stdio::null())
             .output()
     };
-    let install = ["install", "agent-ix/alpha"];
-    for (args, release) in [
-        (&install[..], "agent-ix/alpha@1.0.1"),
-        (&install, "agent-ix/beta@1.0.0"),
-        (&install, "agent-ix/alpha"),
-        (&["link", directory], "agent-ix/alpha@1.0.0"),
-    ] {
-        let refused = unattended(args, release)?;
-        assert!(!refused.status.success(), "{args:?} {release}: {refused:?}");
-        assert_eq!(site.active()?, BTreeMap::new(), "{args:?} {release}");
-    }
-    let installed = unattended(&install, "agent-ix/alpha@1.0.0")?;
+    let malformed = unattended("agent-ix/alpha")?;
+    assert!(!malformed.status.success(), "{malformed:?}");
+    assert_eq!(site.active()?, BTreeMap::new());
+    let installed = unattended("agent-ix/alpha@1.0.0")?;
     assert!(installed.status.success(), "{installed:?}");
     assert_eq!(site.active()?, versions(&[("alpha", "1.0.0")]));
-
-    // The directory is refused for its missing approval, not for its content.
-    let linked = Site::new()?;
-    linked.approve(&["link", directory]);
-    assert_eq!(linked.active()?, versions(&[("alpha", "1.0.0")]));
     Ok(())
 }
 
 #[trace("FR-187-AC-1", "FR-186-AC-6")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install the bundled starter set"
+)]
 fn the_bundled_starter_set_installs_without_a_network() -> Test {
     let site = Site::new()?;
     let distribution = site.0.path().join("distribution");
@@ -527,25 +594,26 @@ fn the_bundled_starter_set_installs_without_a_network() -> Test {
         &exact.each_ref().map(|item| &**item),
     )?;
 
-    let run = |args: &[&str]| -> Result<Output, Box<dyn Error>> {
-        let state = site.0.path().join("fresh");
-        fs::create_dir_all(&state)?;
-        Ok(Command::new(&host)
+    let state = site.0.path().join("fresh");
+    fs::create_dir_all(&state)?;
+    let command = |args: &[&str]| {
+        let mut command = Command::new(&host);
+        command
             .current_dir(site.0.path().join("project"))
             .env_remove("IX_CONFIG_ROOT")
             .env("IX_UPDATE_CHECK", "false")
             .env("IX_OFFICIAL_CATALOG", "on")
-            .env("IX_APPROVED_RELEASE", "agent-ix/starter@1.0.0")
             .arg("--config-root")
-            .arg(state)
+            .arg(&state)
             .args(args)
-            .stdin(Stdio::null())
-            .output()?)
+            .stdin(Stdio::null());
+        command
     };
+    let run = |args: &[&str]| command(args).output();
     let found = run(&["search", "starter", "--offline", "--json"])?;
     let rows: Value = serde_json::from_slice(&found.stdout)?;
     assert_eq!(rows.pointer("/0/origin"), Some(&json!("bundled")));
-    let installed = run(&["install", "agent-ix/starter", "--offline"])?;
+    let installed = answer(command(&["install", "agent-ix/starter", "--offline"]), "y");
     assert!(installed.status.success(), "{installed:?}");
     for name in tools {
         let answer = run(&[name, "--version"])?;
@@ -571,8 +639,8 @@ fn a_standalone_program_is_reported_and_left_unchanged() -> Test {
         program.display()
     );
     for (name, reported) in [("quoin", true), ("quire", false)] {
-        site.publish(name, "1.0.0", "*", &[])?;
-        let mut command = site.command(&["install", &format!("agent-ix/{name}")]);
+        let directory = site.linkable(name, "1.0.0")?;
+        let mut command = site.command(&["link", directory.to_str().ok_or("path")?]);
         command.env("PATH", &tools);
         let output = answer(command, "y");
         assert!(output.status.success(), "{output:?}");
@@ -587,6 +655,10 @@ fn a_standalone_program_is_reported_and_left_unchanged() -> Test {
 
 #[trace("FR-188-AC-6")]
 #[test]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer, because only catalog modules have updates"
+)]
 fn the_notice_uses_the_cached_catalog_and_only_an_interactive_terminal() -> Test {
     let site = Site::new()?;
     site.publish("alpha", "1.0.0", "*", &[])?;

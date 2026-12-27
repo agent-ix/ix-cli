@@ -3,8 +3,8 @@
 
 //! Author, publish, install and run synthetic modules through a local marketplace.
 //!
-//! The installer writes executables that this process then starts. The file holds
-//! one test, so no other thread can fork while an executable is open for writing.
+//! The installer writes executables that this process then starts. Each build runs
+//! one test of this file, so no other thread can fork while an executable is open for writing.
 
 #![cfg(unix)]
 #![allow(
@@ -26,10 +26,12 @@ use ix_marketplace::execution::{
     ChildScope, Interrupts, ModuleRegistry, OperationGrant, RetainedArtifact, RouteAuthority,
     StructuredOutcome, Supervision, child_environment,
 };
+#[cfg(not(feature = "catalog-writer"))]
+use ix_marketplace::lifecycle::CanonicalAdmission;
 use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactPin,
     ArtifactRequest, Authority, AuthorityRead, ContributionBinding, Installer, LifecycleCode,
-    LifecycleError, LocalArtifacts, TrustId, Uninterrupted,
+    LifecycleError, LocalArtifacts, RegisteredApproval, TrustId, Uninterrupted,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogCache, CatalogSource, CatalogSources, ContributionKind, InstallScope,
@@ -101,6 +103,14 @@ impl Authority for Trust {
 }
 
 impl AuthorityRead for Trust {
+    fn registered_authorization(
+        &self,
+        _request: ArtifactRequest<'_>,
+        _approval: &RegisteredApproval,
+    ) -> Result<TrustId, LifecycleError> {
+        Ok(TrustId(1))
+    }
+
     fn authorization(&self, _request: ArtifactRequest<'_>) -> Result<TrustId, LifecycleError> {
         Ok(TrustId(1))
     }
@@ -213,12 +223,7 @@ impl Consumer {
         .into_lock()
     }
 
-    /// Installs `lock` offline, then passes the installer to `inspect`.
-    fn install<T>(
-        &self,
-        lock: ResolutionLock,
-        inspect: impl FnOnce(&Installer<'_, ContractAdmission>, Result<(), LifecycleError>) -> T,
-    ) -> T {
+    fn with_installer<T>(&self, run: impl FnOnce(&Installer<'_, ContractAdmission>) -> T) -> T {
         let artifacts = LocalArtifacts::new(&self.sources);
         let reservations: BTreeSet<String> = BTreeSet::new();
         let installer = Installer::new(
@@ -230,18 +235,58 @@ impl Consumer {
             ArtifactLimits::default(),
         )
         .expect("installer");
-        let plan = installer.plan(lock, true, None).expect("plan");
-        let approval = plan.authorize(|_| true).expect("approval");
-        let outcome = installer
-            .install(
-                &plan,
-                &approval,
-                None,
-                ArtifactAccess::Offline,
-                &Uninterrupted,
-            )
-            .map(|_| ());
-        inspect(&installer, outcome)
+        run(&installer)
+    }
+
+    /// Installs `lock` offline, then passes the installer to `inspect`.
+    fn install<T>(
+        &self,
+        lock: ResolutionLock,
+        inspect: impl FnOnce(&Installer<'_, ContractAdmission>, Result<(), LifecycleError>) -> T,
+    ) -> T {
+        self.with_installer(|installer| {
+            let plan = installer.plan(lock, true, None).expect("plan");
+            let approval = plan.authorize(|_| true).expect("approval");
+            let outcome = installer
+                .install(
+                    &plan,
+                    &approval,
+                    None,
+                    ArtifactAccess::Offline,
+                    &Uninterrupted,
+                )
+                .map(|_| ());
+            inspect(installer, outcome)
+        })
+    }
+
+    /// Links the directory of an author.
+    #[cfg(not(feature = "catalog-writer"))]
+    fn link(&self, directory: &Path) {
+        let admission = CanonicalAdmission::new(
+            Version::parse(env!("CARGO_PKG_VERSION")).expect("host version"),
+            TargetPlatform::try_new(&running_platform()).expect("platform"),
+            BTreeSet::new(),
+        );
+        self.with_installer(|installer| {
+            let link = installer
+                .capture_link(directory, &Uninterrupted)
+                .expect("captured directory");
+            let lock = admission
+                .link_lock(&self.scope(), &link, None)
+                .expect("link lock");
+            let plan = installer.plan(lock, true, Some(&link)).expect("plan");
+            let approval = plan.authorize(|_| true).expect("approval");
+            installer
+                .install(
+                    &plan,
+                    &approval,
+                    Some(link),
+                    ArtifactAccess::Offline,
+                    &Uninterrupted,
+                )
+                .expect("link");
+        });
     }
 
     fn refused(&self, lock: ResolutionLock, code: LifecycleCode) {
@@ -295,11 +340,12 @@ fn ask(installer: &Installer<'_, ContractAdmission>) -> String {
     }
 }
 
-#[trace("FR-138-AC-2", "FR-138-AC-5", "FR-052-AC-5")]
-#[test]
-fn authored_modules_install_from_a_local_marketplace_and_changed_packages_do_not() {
-    let workspace = Workspace::new();
-    let mut packages = BTreeMap::new();
+/// The author's directory and the package of each module.
+type Authored = BTreeMap<&'static str, (PathBuf, PathBuf)>;
+
+/// Validates, tests and packages both modules, and finds them in a local marketplace.
+fn publish(workspace: &Workspace) -> Authored {
+    let mut authored = BTreeMap::new();
     for (name, module) in [
         ("demo", workspace.executable("demo", CASES)),
         ("api", workspace.declarative("api")),
@@ -308,9 +354,7 @@ fn authored_modules_install_from_a_local_marketplace_and_changed_packages_do_not
         success(&workspace.module("test", &module, &[]));
         let report = result(&workspace.package(&module, &[]));
         let package = report["package"].as_str().expect("package path");
-        packages.insert(name, PathBuf::from(package));
-        // The consumer sees only the published directory.
-        fs::remove_dir_all(module).expect("remove the author's directory");
+        authored.insert(name, (module, PathBuf::from(package)));
     }
     let index = workspace.path("out/ix-index.json");
     let location = index.canonicalize().expect("index path");
@@ -330,35 +374,77 @@ fn authored_modules_install_from_a_local_marketplace_and_changed_packages_do_not
         assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
         assert_eq!(rows[0]["name"], name);
     }
+    authored
+}
+
+/// Requires that both modules are active and that the executable answers.
+fn assert_active(installer: &Installer<'_, ContractAdmission>) {
+    let active: Vec<_> = installer
+        .list()
+        .expect("listing")
+        .iter()
+        .map(|row| (row.artifact.module.to_string(), row.activation.is_some()))
+        .collect();
+    assert_eq!(active.len(), 2, "{active:?}");
+    assert!(active.contains(&("acme/demo".to_owned(), true)));
+    assert!(active.contains(&("acme/api".to_owned(), true)));
+    let kinds: BTreeSet<_> = installer
+        .bindings()
+        .expect("bindings")
+        .iter()
+        .map(|binding| binding.contribution.kind)
+        .collect();
+    assert!(kinds.contains(&ContributionKind::Server));
+    assert!(ask(installer).contains("12345678901234567890123"));
+}
+
+/// Only one of the two tests runs in a build, as the module comment requires.
+#[cfg(not(feature = "catalog-writer"))]
+#[trace("FR-052-AC-5", "FR-060-AC-7")]
+#[test]
+fn authored_modules_run_from_links_and_their_packages_are_refused() {
+    let workspace = Workspace::new();
+    let authored = publish(&workspace);
+    let published = tree(&workspace.out());
+    let consumer = Consumer::new(&workspace, "installed");
+    let lock = consumer.resolve(&["demo", "api"]);
+    consumer.refused(lock, LifecycleCode::RollbackIncompatible);
+    for (directory, _) in authored.values() {
+        consumer.link(directory);
+        fs::remove_dir_all(directory).expect("remove the author's directory");
+    }
+    consumer.with_installer(assert_active);
+    assert_eq!(tree(&workspace.out()), published);
+    assert!(!workspace.path("started").exists());
+}
+
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install the published packages"
+)]
+#[trace("FR-138-AC-2", "FR-138-AC-5", "FR-052-AC-5")]
+#[test]
+fn authored_modules_install_from_a_local_marketplace_and_changed_packages_do_not() {
+    let workspace = Workspace::new();
+    let authored = publish(&workspace);
+    // The consumer sees only the published directory.
+    for (directory, _) in authored.values() {
+        fs::remove_dir_all(directory).expect("remove the author's directory");
+    }
+    let index = workspace.path("out/ix-index.json");
 
     let published = tree(&workspace.out());
     let consumer = Consumer::new(&workspace, "installed");
     let lock = consumer.resolve(&["demo", "api"]);
     consumer.install(lock, |installer, installed| {
         installed.expect("installation");
-        let active: Vec<_> = installer
-            .list()
-            .expect("listing")
-            .iter()
-            .map(|row| (row.artifact.module.to_string(), row.activation.is_some()))
-            .collect();
-        assert_eq!(active.len(), 2, "{active:?}");
-        assert!(active.contains(&("acme/demo".to_owned(), true)));
-        assert!(active.contains(&("acme/api".to_owned(), true)));
-        let kinds: BTreeSet<_> = installer
-            .bindings()
-            .expect("bindings")
-            .iter()
-            .map(|binding| binding.contribution.kind)
-            .collect();
-        assert!(kinds.contains(&ContributionKind::Server));
-        assert!(ask(installer).contains("12345678901234567890123"));
+        assert_active(installer);
     });
     assert_eq!(tree(&workspace.out()), published);
 
     let changed = Consumer::new(&workspace, "changed");
     let lock = changed.resolve(&["demo"]);
-    let package = packages.get("demo").expect("package");
+    let (_, package) = authored.get("demo").expect("package");
     let original = fs::read(package).expect("package bytes");
     let mut bytes = original.clone();
     *bytes.last_mut().expect("package byte") ^= 1;
