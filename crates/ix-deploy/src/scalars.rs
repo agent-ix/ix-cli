@@ -62,13 +62,15 @@ fn rewrite_with(text: &str, output: &mut String, form: impl Fn(&str, String) -> 
         let Some(value) = converted(&scalar) else {
             continue;
         };
-        let Some(start) = offset(span.start.index()) else {
+        // The span also covers an anchor before the scalar.
+        let Some((from, to)) = offset(span.start.index()).zip(offset(span.end.index())) else {
             continue;
         };
-        let end = start + scalar.len();
-        if text.get(start..end) != Some(&*scalar) {
+        let Some(before) = text.get(from..to).and_then(|node| node.rfind(&*scalar)) else {
             continue;
-        }
+        };
+        let start = from + before;
+        let end = start + scalar.len();
         output.push_str(text.get(copied..start).unwrap_or_default());
         output.push_str(&form(&scalar, value));
         copied = end;
