@@ -378,7 +378,8 @@ fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
             assert_eq!(
                 outcome(&report.rows, "docs"),
                 Some(&RowOutcome::Pending(expected)),
-                "{fault:?}"
+                "{fault:?}, replacement={replacement}, rows={:?}",
+                report.rows
             );
             assert!(report.is_incomplete());
             let deployment =
