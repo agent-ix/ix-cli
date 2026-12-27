@@ -569,7 +569,7 @@ mod unix {
                 kubeconfig: None,
                 timeout: Duration::from_secs(1),
             };
-            let removed = |program| {
+            let removed = |program: Program| {
                 command(OsStr::new(program.name()), &request(program), false)
                     .get_envs()
                     .filter(|(_, value)| value.is_none())
