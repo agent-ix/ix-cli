@@ -8,10 +8,11 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 
-use crate::preflight::{admit_switch, incompatible, installed as installed_record};
+use crate::preflight::{
+    admit_switch, candidate_identity, incompatible, installed as installed_record,
+};
 use ix_trace_rs::implements;
 
-use crate::archive::identity;
 use crate::record::{BINARY, Platform};
 use crate::{Code, Error, Record, Result, digest, read};
 
@@ -82,7 +83,7 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
         }
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
             .map_err(Error::storage(&binary))?;
-        let found = identity(&binary)?;
+        let found = candidate_identity(&binary)?;
         if (&found.version, &found.revision, &found.state_formats)
             != (&record.version, &record.revision, &record.state_formats)
             || found.source_state != "clean"

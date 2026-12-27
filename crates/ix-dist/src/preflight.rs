@@ -4,15 +4,19 @@
 //! Proof for the rollback window, from the exact two builds and the operator root.
 
 use std::collections::BTreeMap;
-
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{RollbackGuard, rollback_guard};
 use ix_trace_rs::implements;
+#[cfg(test)]
+use ix_trace_rs::trace;
 
-use crate::archive::identity;
+use crate::archive::Identity;
 use crate::record::Platform;
 use crate::staging::RECORD;
 use crate::{Code, Error, Record, Result, digest, read};
@@ -24,6 +28,8 @@ const STATE_READS: [&[&str]; 4] = [
     &["modules"],
     &["modules", "authority"],
 ];
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_IDENTITY_BYTES: u64 = 1024 * 1024;
 
 pub(super) fn incompatible(error: impl std::fmt::Display) -> Error {
     Error::new(
@@ -85,7 +91,7 @@ fn bound_record(binary: &Path) -> Result<Record> {
 
 pub(super) fn installed(binary: &Path) -> Result<Record> {
     let record = bound_record(binary)?;
-    let report = identity(binary).map_err(incompatible)?;
+    let report = candidate_identity(binary)?;
     if report.version != record.version
         || report.revision != record.revision
         || report.source_state != "clean"
@@ -96,6 +102,23 @@ pub(super) fn installed(binary: &Path) -> Result<Record> {
         ));
     }
     Ok(record)
+}
+
+/// Runs an identity query with an isolated home and a fixed deadline.
+pub(super) fn candidate_identity(binary: &Path) -> Result<Identity> {
+    let home = tempfile::tempdir().map_err(Error::storage(binary))?;
+    let mut command = Command::new(binary);
+    command
+        .args(["version", "--json"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("IX_CONFIG_ROOT", home.path().join("config"))
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let output = run_bounded_output(command, PROBE_TIMEOUT, MAX_IDENTITY_BYTES)
+        .map_err(|error| incompatible(format!("{} identity query: {error}", binary.display())))?;
+    serde_json::from_slice(&output).map_err(incompatible)
 }
 
 /// Keep the identity of *both* probed releases along with the publication exclusion.
@@ -126,7 +149,7 @@ fn confirm_record(path: &Path, earlier: &Record) -> Result<()> {
 
 #[cfg(test)]
 #[test]
-#[ix_trace_rs::trace("FR-214-AC-11")]
+#[trace("FR-214-AC-11")]
 fn publication_rejects_a_replaced_binary_or_record()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -220,21 +243,99 @@ pub(super) fn admit_switch(previous: Option<&Path>, target: &Path) -> Result<Swi
 
 fn probe(binary: &Path) -> Result<()> {
     for args in STATE_READS {
-        let result = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .args(args)
             .env("IX_UPDATE_CHECK", "false")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(incompatible)?;
-        if !result.success() {
-            return Err(incompatible(format!(
-                "{} fails ix {}",
+            .stderr(Stdio::null());
+        run_bounded(command, PROBE_TIMEOUT).map_err(|error| {
+            incompatible(format!(
+                "{} ix {}: {error}",
                 binary.display(),
                 args.join(" ")
-            )));
-        }
+            ))
+        })?;
     }
     Ok(())
 }
+
+fn run_bounded(mut command: Command, timeout: Duration) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    let status = wait_bounded(&mut child, timeout)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "candidate exited with {status}"
+        )))
+    }
+}
+
+fn run_bounded_output(mut command: Command, timeout: Duration, limit: u64) -> io::Result<Vec<u8>> {
+    command.stdout(Stdio::piped());
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "candidate output was not captured",
+        )
+    })?;
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut limited = (&mut stdout).take(limit.saturating_add(1));
+        limited.read_to_end(&mut bytes)?;
+        drop(limited);
+        if u64::try_from(bytes.len()).is_ok_and(|length| length > limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "candidate identity output exceeds the size limit",
+            ));
+        }
+        Ok(bytes)
+    });
+    let status = wait_bounded(&mut child, timeout);
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let output = reader
+        .join()
+        .map_err(|_| io::Error::other("candidate output reader panicked"))??;
+    let status = status?;
+    if status.success() {
+        Ok(output)
+    } else {
+        Err(io::Error::other(format!("candidate exited with {status}")))
+    }
+}
+
+fn wait_bounded(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let began = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if began.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "candidate probe timed out",
+                ));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "preflight_tests.rs"]
+mod tests;
