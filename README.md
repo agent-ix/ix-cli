@@ -73,8 +73,8 @@ export KUBECONFIG=~/.kube/ix-local.yaml
 
 This binds your shell to the `system:serviceaccount:system:ix-cli-admin`
 ServiceAccount. User, invitation and tenant commands run under that narrow
-grant. `kubeconfig issue`, `reset-admin` and `config` still need the
-cluster-admin kubeconfig.
+grant. `kubeconfig issue`, `kubeconfig rotate`, `reset-admin` and `config` still
+need the cluster-admin kubeconfig.
 
 Normative reference: `auth/spec/functional/FR-008-bootstrap-invite-process.md`
 §Operator Privilege Lifecycle.

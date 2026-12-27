@@ -8,6 +8,7 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::synthetic::with_record;
 
 const REVIEWER: &str = "auth-service-operator-234d8e2970ba";
 
@@ -355,6 +356,91 @@ fn a_foreign_operator_object_survives_the_plan() -> Test {
             text(state.get(&path), "/metadata/labels/owner"),
             Some("other")
         );
+    }
+    Ok(())
+}
+
+/// The recorded revision `number`, which Helm deployed without the intent of IX.
+fn deployed_by_helm(secret: &Value, number: u32) -> Result<Value, Box<dyn std::error::Error>> {
+    let mut secret = with_record(secret, |record| record["version"] = json!(number))?;
+    secret["metadata"]["name"] = json!(format!("sh.helm.release.v1.auth.v{number}"));
+    if let Some(labels) = secret["metadata"]["labels"].as_object_mut() {
+        labels.remove("ix.agent-ix.org/intent");
+        labels.insert("version".to_owned(), json!(number.to_string()));
+    }
+    Ok(secret)
+}
+
+#[test]
+#[trace("FR-215-AC-6")]
+fn a_release_with_the_exec_role_needs_one_upgrade_with_helm() -> Test {
+    const REVISIONS: &str = "/api/v1/namespaces/auth/secrets/sh.helm.release.v1.auth";
+    const ROLE: &str =
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/auth/roles/identity-admin-exec";
+    let role = json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+        "metadata": {
+            "name": "identity-admin-exec", "namespace": "auth",
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {
+                "meta.helm.sh/release-name": "auth", "meta.helm.sh/release-namespace": "auth",
+            },
+        },
+        "rules": [{"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["create"]}],
+    });
+    let (first, second) = (format!("{REVISIONS}.v1"), format!("{REVISIONS}.v2"));
+    let mut fixture = Fixture::new(None)?;
+    checkout(&fixture, "auth", "auth", &profile())?;
+    fixture.apply(&["auth"])?;
+    let complete = fixture
+        .api
+        .state()
+        .get(&first)
+        .cloned()
+        .ok_or("no revision")?;
+    let earlier = with_record(&deployed_by_helm(&complete, 1)?, |record| {
+        if let Some(Value::String(manifest)) = record.get_mut("manifest") {
+            manifest.push_str(&format!(
+                "---\n# Source: demo/templates/exec.yaml\n{role}\n"
+            ));
+        }
+    })?;
+    fixture.api.state().insert(&first, earlier);
+    fixture.api.state().insert(ROLE, role);
+    fixture.api.take_writes();
+
+    for present in [true, false] {
+        if !present {
+            fixture.api.state().remove(ROLE);
+        }
+        let applied = fixture.apply(&["auth"]);
+        assert!(
+            applied
+                .as_ref()
+                .map_or(true, |reports| outcomes(reports) == [Outcome::Failed]),
+            "{present}: {applied:?}"
+        );
+        let halted = fixture.halt(&[("auth", "auth")], false);
+        assert!(
+            halted.as_ref().map_or(true, |report| !report.succeeded()),
+            "{present}: {halted:?}"
+        );
+        assert_eq!(fixture.api.take_writes(), [] as [String; 0], "{present}");
+    }
+
+    {
+        let mut state = fixture.api.state();
+        let past = with_state(state.get(&first).ok_or("no revision")?, "superseded")?;
+        state.insert(&first, past);
+        state.insert(&second, deployed_by_helm(&complete, 2)?);
+    }
+    assert_eq!(outcomes(&fixture.apply(&["auth"])?), [Outcome::Converged]);
+    assert_eq!(outcomes(&fixture.apply(&["auth"])?), [Outcome::Unchanged]);
+    let report = fixture.halt(&[("auth", "auth")], false)?;
+    assert!(report.succeeded(), "{report:?}");
+    let state = fixture.api.state();
+    for path in paths() {
+        assert!(state.get(&path).is_none(), "{path}");
     }
     Ok(())
 }
