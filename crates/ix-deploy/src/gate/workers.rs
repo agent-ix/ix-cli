@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const MAX_CONNECTIONS: usize = 16;
 const REQUEST_LIMIT: Duration = Duration::from_secs(60);
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(10);
+const OVERLOAD_REPLY: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
 #[derive(Default)]
 pub(super) struct Connections {
@@ -40,6 +42,14 @@ impl Connections {
             .enumerate()
             .find(|(_, item)| item.is_none())
         else {
+            drop(sockets);
+            // Refuse before reading a request or starting a worker. A slow
+            // client must not block the listener or the worker-slot lock.
+            let mut stream = stream;
+            if stream.set_nonblocking(true).is_ok() {
+                let _ = stream.write_all(OVERLOAD_REPLY);
+                let _ = stream.shutdown(Shutdown::Write);
+            }
             return Ok(None);
         };
         stream.set_nonblocking(false)?;
