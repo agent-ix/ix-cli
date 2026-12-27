@@ -88,6 +88,67 @@ fn another_image_restarts_its_workload_without_a_helm_revision() -> Test {
 }
 
 #[test]
+#[trace("FR-106-AC-3", "FR-110-AC-5", "FR-054-AC-3")]
+fn each_supported_workload_kind_restarts_after_another_image_and_after_an_upgrade() -> Test {
+    let kinds = [
+        ("Deployment", "deployments", "demo"),
+        ("DaemonSet", "daemonsets", "agent"),
+        ("StatefulSet", "statefulsets", "store"),
+    ];
+    let manifests = kinds.map(|(kind, _, name)| {
+        workload(name, "demo:dev").replace("kind: Deployment", &format!("kind: {kind}"))
+    });
+    let paths =
+        kinds.map(|(_, plural, name)| format!("/apis/apps/v1/namespaces/apps/{plural}/{name}"));
+    let mut fixture = Fixture::new(None)?;
+    let chart = |fixture: &Fixture, config: &str| {
+        let mut templates = vec![("config", config)];
+        templates.extend(
+            kinds
+                .iter()
+                .zip(&manifests)
+                .map(|((_, _, name), text)| (*name, text.as_str())),
+        );
+        fixture.chart("demo", &templates)
+    };
+    chart(&fixture, CONFIG)?;
+    write(&fixture.root.path().join("dev/demo/Makefile"), MAKEFILE)?;
+    assert_eq!(outcomes(&fixture.apply(&["demo"])?), [Outcome::Converged]);
+    for path in &paths {
+        let state = fixture.api.state();
+        assert!(state.get(path).is_some(), "{path}");
+        assert_eq!(text(state.get(path), RESTARTED), None, "{path}");
+    }
+    fixture.api.take_writes();
+
+    // Another image under the same tag restarts every workload and nothing else.
+    *fixture.host.build.get_mut().map_err(|_| "poisoned")? = '2';
+    let reports = fixture.apply(&["demo"])?;
+    assert_eq!(outcomes(&reports), [Outcome::Converged]);
+    assert_eq!(reports.first().and_then(|report| report.revision), Some(1));
+    let mut writes = fixture.api.take_writes();
+    writes.sort();
+    let mut expected = paths.each_ref().map(|path| format!("PATCH {path}"));
+    expected.sort();
+    assert_eq!(writes, expected);
+
+    // An upgrade that leaves the workloads equal requires its own restart of each one.
+    chart(&fixture, &CONFIG.replace("first", "second"))?;
+    let reports = fixture.apply(&["demo"])?;
+    assert_eq!(outcomes(&reports), [Outcome::Converged]);
+    assert_eq!(reports.first().and_then(|report| report.revision), Some(2));
+    let state = fixture.api.state();
+    for path in &paths {
+        assert!(
+            text(state.get(path), RESTARTED).is_some_and(|value| value.starts_with("2.")),
+            "{path}"
+        );
+    }
+    assert_eq!(state.unguarded, [] as [String; 0]);
+    Ok(())
+}
+
+#[test]
 #[trace("FR-106-AC-3")]
 fn a_makefile_that_changed_after_its_capture_starts_no_build() -> Test {
     let mut fixture = Fixture::new(None)?;

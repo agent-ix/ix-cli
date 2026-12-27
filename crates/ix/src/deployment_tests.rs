@@ -1456,6 +1456,54 @@ fn an_image_umbrella_shows_its_children_and_pulls_with_the_stored_token() -> Tes
 }
 
 #[test]
+#[trace("FR-108-AC-1")]
+fn an_image_umbrella_selected_by_name_gets_its_site_file_before_computed_settings() -> Test {
+    const SITE: &str = "global:\n  region: site\nfirst:\n  mode: site\n";
+    let mut fixture = Fixture::new()?;
+    cataloged(&mut fixture, &["app/suite@1.0.0#apps"])?;
+    let upgrades = |fixture: &Fixture| {
+        let calls = std::mem::take(&mut *locked(&fixture.host.calls));
+        let values = std::mem::take(&mut *locked(&fixture.host.values));
+        let upgrades = calls
+            .into_iter()
+            .filter(|call| call.starts_with("Helm upgrade "))
+            .collect::<Vec<_>>();
+        (upgrades, values)
+    };
+
+    // Without a site file no call carries values.
+    let (exit, stdout, stderr) = fixture.deploy(&["suite", "--tag", "v9"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    let (calls, values) = upgrades(&fixture);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls.iter().all(|call| !call.contains("--values")),
+        "{calls:?}"
+    );
+    assert_eq!(values, [] as [String; 0]);
+
+    let site = fixture.root.path().join("config/values.d");
+    fs::create_dir_all(&site)?;
+    fs::write(site.join("suite.yaml"), SITE)?;
+    let (exit, stdout, stderr) = fixture.deploy(&["suite", "--tag", "v9"])?;
+    assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
+    let (calls, values) = upgrades(&fixture);
+    let [call] = calls.as_slice() else {
+        return Err(format!("not one upgrade: {calls:?}").into());
+    };
+    assert_eq!(call.matches("--values").count(), 1, "{call}");
+    assert!(
+        place(call, "--values")? < place(call, "--set-string")?,
+        "{call}"
+    );
+    place(call, "global.imageTag=v9")?;
+    // Every render and the upgrade read the operator's whole file.
+    assert!(!values.is_empty());
+    assert!(values.iter().all(|text| text == SITE), "{values:?}");
+    Ok(())
+}
+
+#[test]
 #[trace("FR-161-AC-7")]
 fn a_halt_finds_a_release_only_in_its_selected_namespace() -> Test {
     let mut fixture = Fixture::new()?;
