@@ -81,9 +81,16 @@ fn bound(
 }
 
 /// Whether Kubernetes sets the policy `Always` for an image that states none.
+///
+/// The tag decides, also beside a digest. Only a digest without a tag has a fixed content.
 fn pulls_by_default(image: &str) -> bool {
     let name = image.rsplit('/').next().unwrap_or(image);
-    !name.contains('@') && name.split_once(':').is_none_or(|(_, tag)| tag == "latest")
+    let (tagged, digest) = name
+        .split_once('@')
+        .map_or((name, None), |(tagged, digest)| (tagged, Some(digest)));
+    tagged
+        .split_once(':')
+        .map_or(digest.is_none(), |(_, tag)| tag == "latest")
 }
 
 struct Rendered {
@@ -257,7 +264,9 @@ impl RenderScope {
             .collect()
     }
 
-    pub(crate) const fn registry_pull(&self) -> bool {
+    /// Whether a rendered pod pulls with the managed registry Secret, which needs a token.
+    #[must_use]
+    pub const fn registry_pull(&self) -> bool {
         self.registry_pull
     }
 

@@ -716,6 +716,18 @@ fn an_interrupted_init_resumes_and_a_covered_certificate_is_not_reissued() -> Te
     let issued = pair.certificates(name)?;
     pair.ix(name, &["local", "cluster", "refresh-cert", "--if-needed"])?;
     assert_eq!(pair.certificates(name)?, issued);
-    pair.ix(name, &["local", "cluster", "refresh-cert"])?;
+
+    // One more LAN suffix leaves both certificates without coverage, so both are reissued.
+    run(pair
+        .route(name, &["local", "cluster", "refresh-cert"])
+        .env("IX_INTERNAL_BASE_DOMAINS", format!("{DOMAIN},second.test")))?;
+    let reissued = pair.certificates(name)?;
+    assert!(
+        reissued
+            .iter()
+            .zip(&issued)
+            .all(|(now, before)| now != before),
+        "{issued:?} {reissued:?}"
+    );
     Ok(())
 }

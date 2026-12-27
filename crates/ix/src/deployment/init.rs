@@ -120,6 +120,25 @@ impl Settings {
     }
 }
 
+/// Refuse a release that needs the managed pull Secret when no token can fill it.
+///
+/// The deployment writes that Secret, so without this check it would fail after the
+/// infrastructure changed.
+#[implements("FR-066-AC-8")]
+fn require_pull_token(
+    rendered: &[RenderScope],
+    token: &dyn Fn() -> Result<Option<SecretValue>, DeployError>,
+) -> Result<(), HostError> {
+    if rendered.iter().any(RenderScope::registry_pull) && token()?.is_none() {
+        return Err(unavailable(
+            "A selected release pulls with the Secret ghcr-creds, and no registry token is \
+             available. Set IX_GHCR_TOKEN, or run ix secrets set local.ghcr-token.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Local manifest that the operator names for an offline init.
 #[implements("FR-066-AC-8")]
 fn manifest(args: &ArgMatches, name: &str) -> Result<Option<ManifestSource>, Error> {
@@ -405,9 +424,10 @@ where
         Ok(Prepared { defaults, identity })
     }
 
-    /// Require everything that the selected releases would otherwise read from a registry.
+    /// Require everything that the selected releases would otherwise lack without a registry.
     #[implements("FR-066-AC-8")]
     fn require_local(&self, rendered: &[RenderScope]) -> Result<(), HostError> {
+        require_pull_token(rendered, self.providers.token)?;
         let mut images = BTreeSet::new();
         for scope in rendered {
             images.extend(scope.cached_images()?);

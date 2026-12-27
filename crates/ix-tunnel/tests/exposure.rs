@@ -292,7 +292,7 @@ fn refused_routes_keep_the_active_exposure() -> TestResult {
 }
 
 #[test]
-#[trace("FR-121-AC-3", "FR-129-AC-4")]
+#[trace("FR-121-AC-3", "FR-129-AC-4", "FR-129-AC-5")]
 fn a_domain_change_moves_only_admitted_derived_hosts() -> TestResult {
     let world = World::new()?;
     world.cluster.install(APPS, "docs", Release::service());
@@ -314,6 +314,10 @@ fn a_domain_change_moves_only_admitted_derived_hosts() -> TestResult {
         outcome(&report.rows, "blog"),
         Some(&host("news.example.dev"))
     );
+    let recorded = world.state()?;
+    let preview = world.run(|tunnel, keys| tunnel.preview_deployment(&keys.key(APPS, "docs")))?;
+    assert_eq!(code(&preview), Some(ErrorCode::Unadmitted));
+    assert_eq!(world.state()?, recorded);
     let deployment =
         world.run(|tunnel, keys| tunnel.prepare_deployment(&keys.key(APPS, "docs")))?;
     assert_eq!(code(&deployment), Some(ErrorCode::Unadmitted));
@@ -342,7 +346,7 @@ fn a_domain_change_moves_only_admitted_derived_hosts() -> TestResult {
 }
 
 #[test]
-#[trace("FR-127-AC-3", "FR-127-AC-4", "FR-055-AC-4")]
+#[trace("FR-127-AC-3", "FR-127-AC-4", "FR-055-AC-4", "FR-129-AC-5")]
 fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
     let cases = [
         (HelmFault::Refused, Classification::Prior),
@@ -382,8 +386,15 @@ fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
                 report.rows
             );
             assert!(report.is_incomplete());
+            // A preview decides as the deployment does, and does not settle the application.
+            let recorded = world.state()?;
+            let preview =
+                world.run(|tunnel, keys| tunnel.preview_deployment(&keys.key(APPS, "docs")))?;
+            assert_eq!(world.state()?, recorded, "{fault:?}");
             let deployment =
                 world.run(|tunnel, keys| tunnel.prepare_deployment(&keys.key(APPS, "docs")))?;
+            assert_eq!(code(&preview), code(&deployment), "{fault:?}");
+            assert_eq!(preview.ok(), deployment.as_ref().ok().cloned(), "{fault:?}");
             let settlement_is_proven = expected == Classification::Proposed
                 || (expected == Classification::Prior && replacement);
             if settlement_is_proven {

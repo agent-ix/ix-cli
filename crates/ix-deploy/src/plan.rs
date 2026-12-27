@@ -184,6 +184,16 @@ impl DesiredRelease {
         self.refresh_dependencies
     }
 
+    /// Text that the last values layer with this path gives, unless it is empty.
+    #[must_use]
+    pub fn value_text(&self, path: &[&str]) -> Option<&str> {
+        self.layers
+            .iter()
+            .rev()
+            .find_map(|layer| layer.text(path))
+            .filter(|text| !text.is_empty())
+    }
+
     /// Credential declarations scoped to the selected workload namespace.
     #[must_use]
     pub fn secret_contracts(&self) -> &[SecretContract] {

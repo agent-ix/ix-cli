@@ -18,7 +18,9 @@ use clap::ArgMatches;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use ix_cli_kit::streams::DiagnosticsFormat;
-use ix_cluster::{Cluster, Context, DeploymentContext, Environment, KubernetesApi, Target};
+use ix_cluster::{
+    Cluster, Context, DeploymentContext, Environment, HostPorts, KubernetesApi, Target,
+};
 use ix_deploy::synthetic::{Api, Host, with_state};
 use ix_deploy::{DeployErrorCode, HaltTarget, ReleaseKey};
 use ix_discovery::{
@@ -386,7 +388,7 @@ impl Fixture {
         self.reached.load(Ordering::Relaxed)
     }
 
-    fn checkout(&self, name: &str, templates: &[&str]) -> Test {
+    pub(super) fn checkout(&self, name: &str, templates: &[&str]) -> Test {
         let helm = self.root.path().join("dev").join(name).join("helm");
         let write = |path: &Path, text: String| -> Test {
             fs::create_dir_all(path.parent().ok_or("no parent")?)?;
@@ -424,7 +426,7 @@ impl Fixture {
         Ok(parsed)
     }
 
-    fn inputs(&self, args: &ArgMatches) -> Result<Inputs, HostError> {
+    pub(super) fn inputs(&self, args: &ArgMatches) -> Result<Inputs, HostError> {
         let mut inputs = Inputs::resolve(args)?;
         inputs.development_root = self.root.path().join("dev");
         inputs.hosts = vec!["example.test".to_owned()];
@@ -1325,6 +1327,53 @@ fn a_preview_compares_with_the_recorded_exposure_and_records_nothing() -> Test {
     fixture.tunnel.failing = Some("preview first");
     let refused = preview(&fixture, PreviewMode::Plan)?;
     assert!(matches!(refused, Err(HostError::Tunnel(_))));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-184-AC-6")]
+fn identity_without_a_public_address_names_the_published_port() -> Test {
+    let fixture = Fixture::new()?;
+    fixture.checkout("identity", &[CONFIG])?;
+    fixture.checkout("other", &[CONFIG])?;
+    let args = fixture.parse(&["local", "up", "identity", "other", "--from-source"])?;
+    let selected = Selected::deployment(&fixture, &args)?;
+    let mut inputs = fixture.inputs(&args)?;
+    inputs.settings.remove("global.publicBaseUrl");
+    let domain = inputs.settings.get("global.internalBaseDomain");
+    let expected = format!("http://identity.{}:8080", domain.ok_or("no base domain")?);
+    let chosen = HostPorts::resolve(Some("8080"), Some("8443"))?;
+    let addresses = |inputs: &Inputs| -> Result<Vec<_>, HostError> {
+        let plan = inputs.source_plan(&selected, "example".to_owned())?;
+        Ok(["identity", "other"]
+            .iter()
+            .map(|name| {
+                plan.releases()
+                    .iter()
+                    .find(|release| release.key().name().as_str() == *name)
+                    .and_then(|release| release.value_text(&["global", "publicBaseUrl"]))
+                    .map(str::to_owned)
+            })
+            .collect())
+    };
+    let on_chosen = inputs.on_ports(chosen);
+    assert_eq!(addresses(&on_chosen)?, [Some(expected), None]);
+    assert_eq!(addresses(&inputs)?, [None, None]);
+
+    // An address of the operator stays, from the settings or from the site values.
+    let mut configured = inputs.clone();
+    let public = "https://cloud.example.dev".to_owned();
+    configured
+        .settings
+        .insert("global.publicBaseUrl".to_owned(), public.clone());
+    assert_eq!(addresses(&configured.on_ports(chosen))?, [None, None]);
+    let site = on_chosen.values_root.join("values.d");
+    fs::create_dir_all(&site)?;
+    fs::write(
+        site.join("identity.yaml"),
+        format!("global:\n  publicBaseUrl: {public}\n"),
+    )?;
+    assert_eq!(addresses(&on_chosen)?, [Some(public), None]);
     Ok(())
 }
 

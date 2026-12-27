@@ -245,16 +245,22 @@ fn a_render_names_its_images_unless_a_pod_reads_the_registry_on_every_start() ->
     let named = images(
         r#"{"containers": [{"image": "ghcr.io:443/a/api:1"}],
             "initContainers": [{"image": "b:latest", "imagePullPolicy": "IfNotPresent"},
-                {"image": "c@sha256:0a"}]}"#,
+                {"image": "c@sha256:0a"}, {"image": "d:1@sha256:0a"}]}"#,
     )??;
     assert_eq!(
         named.iter().map(String::as_str).collect::<Vec<_>>(),
-        ["b:latest", "c@sha256:0a", "ghcr.io:443/a/api:1"]
+        [
+            "b:latest",
+            "c@sha256:0a",
+            "d:1@sha256:0a",
+            "ghcr.io:443/a/api:1"
+        ]
     );
     for pulled in [
         r#"{"image": "api:1", "imagePullPolicy": "Always"}"#,
         r#"{"image": "ghcr.io:443/a/api"}"#,
         r#"{"image": "api:latest"}"#,
+        r#"{"image": "ghcr.io:443/a/api:latest@sha256:0a"}"#,
     ] {
         let refused = images(&format!(r#"{{"containers": [{pulled}]}}"#))?
             .err()

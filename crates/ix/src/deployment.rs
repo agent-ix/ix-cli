@@ -353,6 +353,8 @@ struct Inputs {
     values_root: PathBuf,
     /// Own host data directory of the selected cluster, or `None` when it uses the shared data.
     data_root: Option<PathBuf>,
+    /// Host ports on which the selected cluster answers.
+    published: HostPorts,
     development_root: PathBuf,
     profile: String,
     settings: BTreeMap<String, String>,
@@ -419,6 +421,7 @@ impl Inputs {
             settings: helm_values(&ingress, &mounts),
             values_root: values_root(roots.user(), target.name(), data_root.is_some()),
             data_root,
+            published: HostPorts::default(),
             roots,
             development_root,
             profile,
@@ -432,13 +435,47 @@ impl Inputs {
     /// The inputs for a cluster that publishes HTTP and HTTPS on these host ports.
     #[implements("FR-184-AC-6")]
     fn on_ports(&self, ports: HostPorts) -> Self {
-        let mut inputs = self.clone();
+        let mut inputs = Self {
+            published: ports,
+            ..self.clone()
+        };
         if let Some(base) = inputs.settings.get_mut("global.publicBaseUrl")
             && let Some(address) = published_address(base, &self.hosts, ports)
         {
             *base = address;
         }
         inputs
+    }
+
+    /// Name the published HTTP port in the default address of identity.
+    ///
+    /// Without a configured public address, the identity chart uses `http://` and its own
+    /// host, so its links would reach port 80 of another cluster.
+    #[implements("FR-184-AC-6")]
+    fn address_identity(&self, mut plan: Plan) -> Result<Plan, HostError> {
+        const ADDRESS: &str = "global.publicBaseUrl";
+        let Some(domain) = self
+            .settings
+            .get("global.internalBaseDomain")
+            .filter(|_| self.published.http() != 80 && !self.settings.contains_key(ADDRESS))
+        else {
+            return Ok(plan);
+        };
+        let address = format!("http://identity.{domain}:{}", self.published.http());
+        let values = serde_json::json!({"global": {"publicBaseUrl": address}});
+        let unaddressed = plan
+            .releases()
+            .iter()
+            .filter(|release| {
+                matches!(release.key().name().as_str(), "auth" | "identity")
+                    && release.value_text(&["global", "publicBaseUrl"]).is_none()
+            })
+            .map(|release| release.key().clone())
+            .collect::<Vec<_>>();
+        for key in unaddressed {
+            plan.add_values(&key, &values)?;
+        }
+        Ok(plan)
     }
 
     fn source_plan(&self, selected: &Selected<'_>, cluster: String) -> Result<Plan, HostError> {
@@ -448,7 +485,7 @@ impl Inputs {
             .map(|name| ReleaseName::try_new(name))
             .collect::<Result<Vec<_>, _>>()?;
         let configured_tag = env::var("IX_IMAGE_TAG").unwrap_or_else(|_| "latest".to_owned());
-        Ok(plan_source(SourceRequest {
+        self.address_identity(plan_source(SourceRequest {
             cluster,
             development_root: &self.development_root,
             config_root: &self.values_root,
@@ -645,7 +682,7 @@ impl Inputs {
                 anonymous_public: *anonymous_public,
             })
             .collect();
-        Ok(plan_image(
+        self.address_identity(plan_image(
             cluster,
             packages,
             &ImageOptions {
@@ -996,8 +1033,8 @@ fn values_root(config: &Path, name: &str, owns_data: bool) -> PathBuf {
 
 /// A public address of the cluster itself with the host port that answers it.
 ///
-/// `None` keeps an address that already names a port, is on the default port of its scheme or
-/// belongs to another host, such as a tunnel.
+/// `None` keeps an address that names any port, whose scheme is published on its default port
+/// or that belongs to another host, such as a tunnel.
 #[implements("FR-184-AC-6")]
 fn published_address(base: &str, hosts: &[String], ports: HostPorts) -> Option<String> {
     let mut url = url::Url::parse(base).ok()?;
@@ -1011,7 +1048,7 @@ fn published_address(base: &str, hosts: &[String], ports: HostPorts) -> Option<S
         "http" => ports.http(),
         _ => return None,
     };
-    if !is_local || url.port().is_some() || url.port_or_known_default() == Some(port) {
+    if !is_local || names_port(base) || url.port_or_known_default() == Some(port) {
         return None;
     }
     url.set_port(Some(port)).ok()?;
@@ -1020,6 +1057,15 @@ fn published_address(base: &str, hosts: &[String], ports: HostPorts) -> Option<S
         address.pop();
     }
     Some(address)
+}
+
+/// Whether an address names a port. A parsed URL no longer shows the default one.
+fn names_port(address: &str) -> bool {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    // The colons of an IPv6 host are inside its brackets.
+    host.rsplit(']').next().unwrap_or(host).contains(':')
 }
 
 /// Cluster that keeps the shared host data and site values.
@@ -1094,6 +1140,8 @@ mod cluster_data_tests {
         }
         for kept in [
             "https://identity.dev.ix:9443",
+            "https://identity.dev.ix:443",
+            "http://identity.dev.ix:80/app",
             "https://cloud.example.dev",
             "https://notdev.ix",
         ] {

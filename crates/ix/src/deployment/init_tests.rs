@@ -809,6 +809,44 @@ fn offline_init_needs_local_manifests_and_a_running_cluster() -> Test {
     Ok(())
 }
 
+#[test]
+#[trace("FR-066-AC-8")]
+fn a_release_with_the_pull_secret_needs_a_token_before_the_cluster_changes() -> Test {
+    let fixture = Fixture::new()?;
+    let private = WORKLOAD
+        .replace(
+            "      containers:",
+            "      imagePullSecrets:\n        - name: ghcr-creds\n      containers:",
+        )
+        .replace("image: NAME:1", "image: ghcr.io/agent-ix/NAME:1");
+    fixture.checkout("private", &[&private])?;
+    fixture.checkout("public", &[WORKLOAD])?;
+    let rendered = |name: &str| -> Result<Vec<RenderScope>, Box<dyn StdError>> {
+        let args = fixture.parse(&["local", "up", name, "--from-source"])?;
+        let selected = Selected::deployment(&fixture, &args)?;
+        let plan = fixture
+            .inputs(&args)?
+            .source_plan(&selected, "example".to_owned())?;
+        let helm = Helm::new(&fixture.host);
+        Ok(plan
+            .releases()
+            .iter()
+            .map(|release| helm.render(release, RenderMode::Install))
+            .collect::<Result<_, _>>()?)
+    };
+    let private = rendered("private")?;
+    let refused = require_pull_token(&private, &|| Ok(None)).err();
+    let refused = refused.ok_or("a missing token was accepted")?.to_string();
+    for part in ["ghcr-creds", "IX_GHCR_TOKEN"] {
+        place(&refused, part)?;
+    }
+    require_pull_token(&private, &|| Ok(Some(SecretValue::new(TOKEN))))?;
+    // A release without the Secret reads no credential store.
+    let unread = || Err(unavailable("The token was read."));
+    require_pull_token(&rendered("public")?, &unread)?;
+    Ok(())
+}
+
 /// Scripted person at the terminal.
 struct Person {
     answer: Cell<Option<Result<Option<&'static str>, HostError>>>,
