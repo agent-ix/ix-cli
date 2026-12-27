@@ -1021,13 +1021,12 @@ fn the_host_takes_assignments_only_from_the_private_agent_ix_index() -> io::Resu
 
     let (report, assignments) =
         read("https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/other/ix-index.json");
-    assert!(report.rows.is_empty());
+    assert_eq!((report.rows.len(), assignments.len()), (0, 0));
     let codes: Vec<_> = report
         .failures
         .iter()
         .map(|failure| failure.error.code())
         .collect();
     assert_eq!(codes, [CatalogErrorCode::IndexInvalid]);
-    assert!(assignments.is_empty());
     Ok(())
 }
