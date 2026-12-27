@@ -198,6 +198,7 @@ struct RemoteError {
     _candidates: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
 enum Menu {
     Seed,
     Recover,
