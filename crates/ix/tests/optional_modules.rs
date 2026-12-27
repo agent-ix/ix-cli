@@ -39,7 +39,7 @@ use ix_trace_rs::trace;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
-use approval::answer;
+use approval::{answer, watch};
 use login_service::{Behavior, LoginService};
 
 const IX: &str = env!("CARGO_BIN_EXE_ix");
@@ -478,6 +478,18 @@ fn failure(output: &Output, code: &str) {
     assert!(text(&output.stderr).contains(&expected), "{output:?}");
 }
 
+/// Install a module from a catalog, with approval in a build that asks for it.
+///
+/// The default build refuses every catalog install before it asks.
+fn catalog_install(site: &Site, id: &str) -> Output {
+    let command = site.command(&["install", id]);
+    if cfg!(feature = "catalog-writer") {
+        answer(command, "y")
+    } else {
+        watch(command)
+    }
+}
+
 /// Requires the refusal of a catalog module that claims a reserved root.
 ///
 /// The default build refuses every catalog install before it reads the manifest.
@@ -625,8 +637,7 @@ fn only_the_assigned_module_may_declare_an_optional_root() {
         "agent-ix/wrong-board",
         "agent-ix/wrong-relay",
     ] {
-        let output = answer(site.command(&["install", id]), "y");
-        refused_catalog_install(&output);
+        refused_catalog_install(&catalog_install(&site, id));
     }
     assert_eq!(site.receipts(), []);
     for (root, module) in ROOTS {
@@ -861,8 +872,7 @@ fn team_tools_require_an_assigned_source_and_forward_native_arguments() {
                 .split_whitespace()
                 .any(|word| word == root)
         );
-        let refused = answer(site.command(&["install", id]), "y");
-        refused_catalog_install(&refused);
+        refused_catalog_install(&catalog_install(&site, id));
         assert_eq!(site.receipts(), []);
 
         let linked = Site::new();
@@ -987,7 +997,7 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         let id = format!("agent-ix/{root}");
         // An operator can register any source as `agent-ix`. The default build
         // installs nothing from it.
-        let installed = answer(site.command(&["install", &id]), "y");
+        let installed = catalog_install(&site, &id);
         if cfg!(feature = "catalog-writer") {
             success(&installed);
             assert_eq!(site.received(root, &set), common, "{root}");
