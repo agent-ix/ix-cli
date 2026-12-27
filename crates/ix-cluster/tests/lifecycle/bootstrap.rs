@@ -562,3 +562,75 @@ fn refused_credentials_or_deployment_preflight_make_no_changes()
     }
     Ok(())
 }
+
+/// Run init with an apply that fails with `text`, and return the diagnostic.
+fn refused_apply(source: Option<&str>, text: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let fixture = fresh();
+    fixture.state.borrow_mut().apply_error = Some(text.to_owned());
+    let mut config = bootstrap_config(tmp.path())?;
+    if let Some(manifest) = source {
+        let path = tmp.path().join("cert-manager.yaml");
+        fs::write(&path, manifest)?;
+        config.cert_manager = ManifestSource::admitted_local(path);
+    }
+    let error = fixture
+        .cluster(tmp.path())?
+        .init(
+            &BootstrapRequest::default(),
+            &config,
+            BootstrapCapabilities {
+                credentials: &mut Broker::available(),
+                services: &mut Services::default(),
+            },
+            |_| {},
+        )
+        .err()
+        .ok_or("a refused apply must fail init")?;
+    assert_eq!(error.code(), ErrorCode::Provider);
+    Ok(error.to_string())
+}
+
+#[test]
+#[trace("FR-065-AC-6")]
+fn a_failed_apply_reports_the_redacted_text_of_kubectl() -> Result<(), Box<dyn std::error::Error>> {
+    let download = "error: unable to read URL \"https://github.com/cert-manager/cert-manager/releases/download/v1.14.5/cert-manager.yaml\", server reported 504 Gateway Timeout, status code=504";
+    assert_eq!(
+        refused_apply(None, &format!("{download}\n"))?,
+        format!("Kubernetes request failed (status 1): {download}")
+    );
+
+    // "aHVudGVyMjI=" is the base64 form of "hunter22", and "cGxhaW4vdmFsdWU=" of "plain/value".
+    let manifest = "kind: ConfigMap\ndata: {mode: visible-setting}\n---\nkind: List\nitems:\n- kind: Secret\n  data: {k: aHVudGVyMjI=}\n  stringData: {p: plain/value}\n";
+    let refusal = refused_apply(
+        Some(manifest),
+        "Warning: visible-setting \u{1b}[31mis old\n\
+         rejected hunter22 aHVudGVyMjI= plain/value plain\\/value plain%2Fvalue cGxhaW4vdmFsdWU=\n\
+         principal test-admin is known\n\
+         {\"data\":{\"other\":\"live-object\"}}\n\
+         Object: &{map[data:map[tls.key:live-object]]}\n\
+         Authorization: Bearer unknown-token\n\
+         Get \"https://robot:unknown-pass@charts.example.test/a?sig=unknown-sig\": EOF\n",
+    )?;
+    assert_eq!(
+        refusal,
+        "Kubernetes request failed (status 1): Warning: visible-setting [31mis old \
+         rejected [redacted] [redacted] [redacted] [redacted] [redacted] [redacted] \
+         principal [redacted] is known [redacted] [redacted] Authorization:[redacted] \
+         Get \"https://[redacted]@charts.example.test/a?[redacted]\": EOF"
+    );
+
+    let long = refused_apply(None, &format!("{} the cause", "é".repeat(3000)))?;
+    let text = long
+        .strip_prefix("Kubernetes request failed (status 1): ...")
+        .ok_or("a shortened text")?;
+    assert!(text.ends_with("é the cause"));
+    assert_eq!(text.chars().count(), 2048);
+
+    // The values of this manifest are unknown, so the text could hold one.
+    assert_eq!(
+        refused_apply(Some("kind: Secret\nstringData: {p: unknown"), "bad unknown")?,
+        "Kubernetes request failed (status 1)."
+    );
+    Ok(())
+}

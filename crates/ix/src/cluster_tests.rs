@@ -165,6 +165,7 @@ fn reply(code: i32, stdout: impl Into<Vec<u8>>) -> CommandResult {
     CommandResult {
         code: Some(code),
         stdout: stdout.into(),
+        stderr: Vec::new(),
     }
 }
 

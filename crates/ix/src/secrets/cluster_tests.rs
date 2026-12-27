@@ -43,6 +43,7 @@ impl Executor for RecordingExecutor {
         Ok(CommandResult {
             code: Some(0),
             stdout: stdout.to_vec(),
+            stderr: Vec::new(),
         })
     }
 
