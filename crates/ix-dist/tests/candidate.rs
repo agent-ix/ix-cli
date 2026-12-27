@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ix_dist::{Code, Record, archive, assemble, install, rollback};
 use ix_trace_rs::trace;
+use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
@@ -405,6 +406,57 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
     );
     let kept = Command::new(fixture.path("prefix/bin/ix")).output()?;
     assert_eq!(kept.stdout, b"earlier\n");
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-7", "FR-205-AC-2")]
+fn four_platforms_assemble_behind_one_launcher() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    let platforms = [
+        ("aarch64-apple-darwin", "darwin", "arm64"),
+        ("aarch64-unknown-linux-gnu", "linux", "arm64"),
+        ("x86_64-apple-darwin", "darwin", "x64"),
+        ("x86_64-unknown-linux-gnu", "linux", "x64"),
+    ];
+    for (target, ..) in platforms {
+        let mut other = record.clone();
+        target.clone_into(&mut other.target);
+        fs::write(
+            directory.join(format!("ix-1.0.0-{target}.json")),
+            serde_json::to_vec(&other)?,
+        )?;
+    }
+    let candidate = assemble(&fixture.path("repo"), &directory, "rust-v0.1.0")?;
+    assert_eq!(candidate.platforms.len(), 4);
+    assert_eq!(candidate.npm.len(), 5);
+
+    let manifest = |file: &str| -> Result<Value, Box<dyn Error>> {
+        let output = Command::new("tar")
+            .arg("-xzOf")
+            .arg(directory.join(file))
+            .arg("package/package.json")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let mut dependencies = Map::new();
+    for (_, os, cpu) in platforms {
+        let platform = manifest(&format!("agent-ix-ix-{os}-{cpu}-1.0.0.tgz"))?;
+        let name = format!("@agent-ix/ix-{os}-{cpu}");
+        assert_eq!(platform.get("name"), Some(&json!(name)));
+        assert_eq!(platform.get("os"), Some(&json!([os])));
+        assert_eq!(platform.get("cpu"), Some(&json!([cpu])));
+        dependencies.insert(name, json!("1.0.0"));
+    }
+    let launcher = manifest("agent-ix-ix-1.0.0.tgz")?;
+    assert_eq!(launcher.get("os"), Some(&json!(["darwin", "linux"])));
+    assert_eq!(launcher.get("cpu"), Some(&json!(["arm64", "x64"])));
+    assert_eq!(
+        launcher.get("optionalDependencies"),
+        Some(&Value::Object(dependencies))
+    );
     Ok(())
 }
 
