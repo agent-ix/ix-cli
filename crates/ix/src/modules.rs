@@ -167,6 +167,21 @@ pub(crate) fn select<'a>(
     };
     let metadata = route.metadata();
     let help = leaf(metadata, &route.command_path());
+    // A passthrough route without declarations only reserves the two exact help tokens.
+    // Clap can parse the first character of a native flag as grouped `-h` before it
+    // notices that the rest of that argument belongs to the executable.
+    if route.mode() == DispatchMode::Passthrough && metadata.arguments.is_empty() {
+        if matches!(
+            rest.first().and_then(|arg| arg.to_str()),
+            Some("-h" | "--help")
+        ) {
+            return Ok(ModuleSelection::Help(Box::new(help)));
+        }
+        return Ok(ModuleSelection::Run(ModuleInvocation::Passthrough {
+            route,
+            args: rest.to_vec(),
+        }));
+    }
     let parsed = validator(metadata)
         .try_get_matches_from(rest)
         .map_err(|error| error.kind());

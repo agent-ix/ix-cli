@@ -158,6 +158,10 @@ impl Interrupts {
         self.deadline.set(Some(Instant::now() + limit));
     }
 
+    pub(super) fn has_deadline(&self) -> bool {
+        self.deadline.get().is_some()
+    }
+
     /// Return the first reason for which a child was asked to stop.
     #[must_use]
     pub fn interruption(&self) -> Option<Interruption> {
@@ -182,6 +186,11 @@ impl Interrupts {
 
     /// Record that `signal` ends this invocation, so the host must exit soon.
     pub(super) fn leave(&self, signal: i32) {
+        // A fixture limit stops the group but does not signal the host. The
+        // failure report may have to wait for its reader after the child exits.
+        if self.interruption.get() == Some(Interruption::TimeLimit) {
+            return;
+        }
         self.leaving.store(
             usize::try_from(signal).unwrap_or_default(),
             Ordering::SeqCst,

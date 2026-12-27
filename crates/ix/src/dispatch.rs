@@ -242,6 +242,17 @@ impl VersionFormat {
 pub(crate) struct Selection<'a>(Operation<'a>);
 
 impl<'a> Selection<'a> {
+    pub(crate) const fn uses_configured_theme(&self) -> bool {
+        matches!(
+            self.0,
+            Operation::Builtin(_)
+                | Operation::Module {
+                    invocation: ModuleInvocation::Structured { .. },
+                    ..
+                }
+        )
+    }
+
     /// The arguments of a built-in command after which doubtful settings are reported.
     ///
     /// A doctor always reports them. Another command does so where a person reads stderr.
