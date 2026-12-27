@@ -284,6 +284,19 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         _lock: lock,
     };
 
+    if transaction.record.phase == Phase::PreparingCopy {
+        if executable_revision(executable).as_deref()
+            == Some(&transaction.record.former_revision)
+        {
+            transaction.cleanup()?;
+            return Ok(Some(Recovery::FormerRevision));
+        }
+        return Err(JournalError::Unreadable {
+            path: executable.to_owned(),
+            reason: "the executable changed before its recovery copy was prepared".into(),
+        });
+    }
+
     if executable_revision(executable).as_deref() == Some(&transaction.record.former_revision) {
         transaction.cleanup()?;
         return Ok(Some(Recovery::FormerRevision));
