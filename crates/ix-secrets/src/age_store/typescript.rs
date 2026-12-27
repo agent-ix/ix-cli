@@ -119,7 +119,9 @@ fn shim_packages(program: &Path, target: &Path) -> Vec<PathBuf> {
 }
 
 fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = open_regular(path)?;
+    // A linked checkout can have a linked manifest. Resolve it first, then require
+    // the resolved path to open as a regular file without following a replacement link.
+    let file = open_regular(&path.canonicalize()?)?;
     if file.metadata()?.len() > limit {
         return Err(ErrorKind::FileTooLarge.into());
     }

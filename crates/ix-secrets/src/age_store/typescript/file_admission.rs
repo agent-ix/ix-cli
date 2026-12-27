@@ -23,13 +23,22 @@ fn nonregular_package_manifests_preserve_the_conservative_fallback() -> io::Resu
         matches!(read_bounded(&path, MAX_MANIFEST), Err(error) if error.kind() == ErrorKind::InvalidData)
     );
     assert!(matches!(manifest(&package), Some(Package::TypeScript)));
-    fs::remove_file(&path)?;
+    Ok(())
+}
 
-    let other = scratch.path().join("other.json");
-    fs::write(&other, br#"{"name":"@agent-ix/ix"}"#)?;
-    symlink(&other, &path)?;
-    assert!(read_bounded(&path, MAX_MANIFEST).is_err());
-    assert!(matches!(manifest(&package), Some(Package::TypeScript)));
+#[test]
+#[trace("FR-204-AC-6")]
+fn a_linked_manifest_in_an_ordinary_checkout_still_identifies_the_package() -> io::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let checkout = scratch.path().join("checkout");
+    fs::create_dir(&checkout)?;
+    let target = scratch.path().join("real.json");
+    symlink(&target, checkout.join(MANIFEST))?;
+
+    fs::write(&target, br#"{"name":"@agent-ix/ix","oclif":{}}"#)?;
+    assert!(matches!(manifest(&checkout), Some(Package::TypeScript)));
+    fs::write(&target, br#"{"name":"@agent-ix/ix"}"#)?;
+    assert!(matches!(manifest(&checkout), Some(Package::Rust)));
     Ok(())
 }
 
