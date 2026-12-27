@@ -402,7 +402,7 @@ fn assembled_masked_provisioning_authorizes_only_the_registered_request() -> io:
 }
 
 #[test]
-#[trace("FR-060-AC-7", "FR-115-AC-2")]
+#[trace("FR-060-AC-7")]
 fn an_assembled_catalog_install_refuses_before_network_with_or_without_credentials() -> io::Result<()>
 {
     let fixture = Fixture::new()?;
