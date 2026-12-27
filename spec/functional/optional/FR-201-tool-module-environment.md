@@ -78,6 +78,10 @@ content-rights check refuses, and without it the check passes over them.
 npm package of `ix-flow` sets them for its own program, and they would replace the
 program or the version of the module.
 
+The host passes on the value that it received. The one value that it chooses is
+`IX_FILAMENT_MODULES_PATH` of `agent-ix/quire`, under the conditions of
+[FR-187](../catalog/FR-187-starter-bundle.md#specification-modules).
+
 The list belongs to the host's assignment. A manifest cannot extend it. The
 list of a private module comes with its assignment under
 [FR-200](./FR-200-reserve-tool-roots.md#assignments-from-a-private-source).
