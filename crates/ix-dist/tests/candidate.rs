@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use ix_dist::{Code, Record, archive, assemble, install, rollback};
+use ix_dist::release::{Decision, SourceAvailability};
+use ix_dist::{Code, Record, archive, assemble, assemble_approved, install, rollback};
 use ix_trace_rs::trace;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -625,7 +626,7 @@ fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one()
         candidate.previous.revision,
         fixture.git(&["rev-parse", PREVIOUS])?
     );
-    assert!(candidate.source_availability.starts_with("pending"));
+    assert_eq!(candidate.source_availability, SourceAvailability::Pending);
     assert_eq!(candidate.platforms, std::slice::from_ref(&record));
     let staged = install(&directory, &fixture.path("root"))?;
     assert_eq!(staged, record);
@@ -818,5 +819,62 @@ fn an_oversized_catalog_artifact_is_refused_before_output() -> TestResult {
     };
     assert_eq!(refused.code(), Code::Inputs);
     assert_eq!(files(&output)?, 0);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-13", "FR-057-AC-4")]
+fn only_an_approved_release_of_this_checkout_may_be_published() -> TestResult {
+    const DECISION: &str = "https://tracker.example.test/decision";
+    let fixture = Fixture::new()?;
+    let repository = fixture.path("repo");
+    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    for link in ["", "yes", "http://example.test/", "https://", "https://a b"] {
+        assert_eq!(
+            code(link.parse::<Decision>()),
+            Some(Code::Approval),
+            "{link}"
+        );
+    }
+    let approve = || assemble_approved(&repository, &directory, PREVIOUS, DECISION.parse()?);
+    let refused = |reason: &str| -> TestResult {
+        assert_eq!(code(approve()), Some(Code::Approval), "{reason}");
+        assert_eq!(files(&directory)?, 2, "{reason}");
+        Ok(())
+    };
+
+    let entry = |version: &str| directory.join(format!("ix-{version}-{}.json", record.target));
+    let recorded = fs::read(entry(&record.version))?;
+    fs::remove_file(entry(&record.version))?;
+    for version in ["0.1.1", "0.10.3", "1.0.0-rc.1"] {
+        let mut other = record.clone();
+        version.clone_into(&mut other.version);
+        fs::write(entry(version), serde_json::to_vec(&other)?)?;
+        refused(version)?;
+        fs::remove_file(entry(version))?;
+    }
+    fs::write(entry(&record.version), recorded)?;
+
+    fs::write(repository.join("LICENSE"), "changed")?;
+    refused("a changed file")?;
+    fixture.commit("later")?;
+    refused("another commit")?;
+    fixture.git(&["checkout", "-q", &record.revision])?;
+
+    let candidate = approve()?;
+    assert_eq!(
+        serde_json::to_value(&candidate.source_availability)?,
+        json!({"approved": DECISION})
+    );
+    fs::create_dir(fixture.path("home"))?;
+    for package in &candidate.npm {
+        let package = directory.join(&package.file).display().to_string();
+        // npm refuses a private package even in a dry run.
+        let output = npm(
+            &fixture,
+            &["publish", "--dry-run", "--tag", "next", &package],
+        )?;
+        assert!(output.status.success(), "{output:?}");
+    }
     Ok(())
 }
