@@ -111,8 +111,10 @@ already marks it if the catalog states the requirement. Run `ix update`, then tr
 again. After an update, `ix` prints the `ix rollback` command that restores the
 earlier versions.
 
-Every install from a marketplace asks for approval in a terminal. `ix link` always asks
-too.
+Installing from a catalog always needs an approval at a terminal, because you
+approve the exact files and their source. The variable `IX_APPROVED_RELEASE` names
+only a version and does not replace this approval. An install without a terminal is
+refused and changes nothing. `ix link` also always asks.
 
 ### Lock exact versions
 

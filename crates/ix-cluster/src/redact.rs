@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Remove secrets from saved diagnostics (FR-185).
+//! Remove secrets from diagnostics (FR-185, FR-065).
 
 use std::ops::Range;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ix_trace_rs::implements;
+use serde::Deserialize as _;
 
 const MASK: &str = "[redacted]";
 const KEYWORDS: [&str; 7] = [
@@ -23,60 +24,150 @@ const KEYWORDS: [&str; 7] = [
 /// A shorter value is masked only where it is a word of its own.
 const WHOLE_WORD_BELOW: usize = 4;
 
+/// Longest provider text in one diagnostic, in characters.
+const MAX_DIAGNOSTIC: usize = 2048;
+
 struct Value {
     bytes: Vec<u8>,
     short: bool,
 }
 
-/// The values to remove from every saved text, grouped by their first byte.
-pub(super) struct Redactor(Vec<Vec<Value>>);
+/// The values to remove from a text, grouped by their first byte.
+pub struct Redactor(Vec<Vec<Value>>);
 
 impl Redactor {
     /// Take every value of `kubectl get secrets -A -o json`, encoded and decoded.
-    pub(super) fn from_secrets(listing: &[u8]) -> Option<Self> {
+    ///
+    /// Returns nothing for a text that is not such a listing.
+    #[must_use]
+    pub fn from_secrets(listing: &[u8]) -> Option<Self> {
         let listing: serde_json::Value = serde_json::from_slice(listing).ok()?;
-        let mut values = std::iter::repeat_with(Vec::new)
-            .take(256)
-            .collect::<Vec<_>>();
-        let mut add = |value: &str| {
-            let bytes = value.as_bytes();
-            if let Some(group) = bytes
-                .first()
-                .and_then(|first| values.get_mut(usize::from(*first)))
-            {
-                group.push(Value {
-                    bytes: bytes.to_vec(),
-                    short: value.chars().count() < WHOLE_WORD_BELOW,
-                });
-            }
-        };
+        let mut known = Self::empty();
         for item in listing.get("items")?.as_array()? {
-            let Some(data) = item.get("data").and_then(serde_json::Value::as_object) else {
-                continue;
-            };
-            for encoded in data.values().filter_map(serde_json::Value::as_str) {
-                add(encoded);
-                let Some(text) = STANDARD
-                    .decode(encoded)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                else {
-                    continue;
-                };
-                add(text.trim());
-                // A short line of a longer value, such as a brace, is no secret.
-                text.lines()
-                    .map(str::trim)
-                    .filter(|line| line.len() >= WHOLE_WORD_BELOW)
-                    .for_each(&mut add);
+            known.add_secret(item);
+        }
+        Some(known)
+    }
+
+    /// Take the Secret values of a submitted manifest and the credentials of a kubeconfig user.
+    ///
+    /// Returns nothing if the manifest cannot be read, because its values are then unknown.
+    pub(crate) fn from_request(manifest: &[u8], user: &serde_json::Value) -> Option<Self> {
+        let mut known = Self::empty();
+        if !manifest.is_empty() {
+            for document in yaml_serde::Deserializer::from_slice(manifest) {
+                if let Some(object) = Option::<serde_json::Value>::deserialize(document).ok()? {
+                    known.add_manifest(&object);
+                }
             }
         }
-        Some(Self(values))
+        for name in ["token", "password"] {
+            if let Some(credential) = user.get(name).and_then(serde_json::Value::as_str) {
+                known.add_text(credential);
+            }
+        }
+        if let Some(key) = user
+            .get("client-key-data")
+            .and_then(serde_json::Value::as_str)
+        {
+            known.add_encoded(key);
+        }
+        Some(known)
+    }
+
+    fn empty() -> Self {
+        Self(std::iter::repeat_with(Vec::new).take(256).collect())
+    }
+
+    fn add_manifest(&mut self, object: &serde_json::Value) {
+        if object.get("kind").and_then(serde_json::Value::as_str) == Some("Secret") {
+            self.add_secret(object);
+        }
+        let items = object.get("items").and_then(serde_json::Value::as_array);
+        for item in items.into_iter().flatten() {
+            self.add_manifest(item);
+        }
+    }
+
+    fn add_secret(&mut self, secret: &serde_json::Value) {
+        let values = |member: &str| {
+            let map = secret.get(member).and_then(serde_json::Value::as_object);
+            map.into_iter()
+                .flat_map(serde_json::Map::values)
+                .filter_map(serde_json::Value::as_str)
+        };
+        values("data").for_each(|encoded| self.add_encoded(encoded));
+        for text in values("stringData") {
+            // The API server returns this value encoded.
+            self.add(&STANDARD.encode(text));
+            self.add_text(text);
+        }
+    }
+
+    fn add_encoded(&mut self, encoded: &str) {
+        self.add(encoded);
+        let decoded = STANDARD.decode(encoded).ok();
+        if let Some(text) = decoded.and_then(|bytes| String::from_utf8(bytes).ok()) {
+            self.add_text(&text);
+        }
+    }
+
+    fn add_text(&mut self, text: &str) {
+        self.add(text.trim());
+        // A short line of a longer value, such as a brace, is no secret.
+        text.lines()
+            .map(str::trim)
+            .filter(|line| line.len() >= WHOLE_WORD_BELOW)
+            .for_each(|line| self.add(line));
+    }
+
+    fn add(&mut self, value: &str) {
+        let bytes = value.as_bytes();
+        if let Some(group) = bytes
+            .first()
+            .and_then(|first| self.0.get_mut(usize::from(*first)))
+        {
+            group.push(Value {
+                bytes: bytes.to_vec(),
+                short: value.chars().count() < WHOLE_WORD_BELOW,
+            });
+        }
+    }
+
+    /// Put the error text of `kubectl` on one line without secrets.
+    #[implements("FR-065-AC-6")]
+    pub(crate) fn diagnostic(&self, text: &str) -> String {
+        let line = self
+            .clean(text)
+            .lines()
+            .map(|line| {
+                let start = line.trim_start();
+                if start.starts_with('{') || start.starts_with("Object:") {
+                    MASK.to_owned()
+                } else {
+                    mask_urls(line)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let line = line
+            .split(|character: char| character.is_whitespace() || character.is_control())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let excess = line.chars().count().saturating_sub(MAX_DIAGNOSTIC);
+        if excess == 0 {
+            line
+        } else {
+            let end: String = line.chars().skip(excess).collect();
+            format!("...{end}")
+        }
     }
 
     /// Mask known values and the rest of any line that assigns a credential.
     #[implements("FR-185-AC-5")]
-    pub(super) fn clean(&self, text: &str) -> String {
+    #[must_use]
+    pub fn clean(&self, text: &str) -> String {
         let mut found = Vec::new();
         self.find(&Decoded::verbatim(text), &mut found);
         if text.contains('\\') {
@@ -239,6 +330,40 @@ fn mask(text: &str, mut found: Vec<Range<usize>>) -> String {
     }
     masked.extend(source.get(copied..).unwrap_or_default());
     String::from_utf8_lossy(&masked).into_owned()
+}
+
+/// Mask the user information and the query of every URL in a line.
+fn mask_urls(line: &str) -> String {
+    let mut masked = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once("://") {
+        masked.push_str(before);
+        masked.push_str("://");
+        let end = after
+            .find(|character: char| character.is_whitespace() || "\"'`<>".contains(character))
+            .unwrap_or(after.len());
+        let (url, tail) = after.split_at(end);
+        let (address, query) = match url.split_once('?') {
+            Some((address, _)) => (address, true),
+            None => (url, false),
+        };
+        // An unescaped `/` in a password would end the authority early.
+        match address.rsplit_once('@') {
+            Some((_, host)) => {
+                masked.push_str(MASK);
+                masked.push('@');
+                masked.push_str(host);
+            }
+            None => masked.push_str(address),
+        }
+        if query {
+            masked.push('?');
+            masked.push_str(MASK);
+        }
+        rest = tail;
+    }
+    masked.push_str(rest);
+    masked
 }
 
 fn mask_assignment(line: &str) -> String {

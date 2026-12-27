@@ -506,10 +506,9 @@ fn show(
         lines.push((line(&row.key), result));
         notes.extend(row.kept.iter().map(|object| {
             format!(
-                "Kept {} {}/{}. It has another owner or the policy keep.",
+                "Kept {} {}. It has another owner or the policy keep.",
                 object.kind(),
-                object.namespace(),
-                object.name()
+                object.qualified_name()
             )
         }));
     }

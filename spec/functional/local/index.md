@@ -91,4 +91,5 @@ description: "Index of artifacts in this directory."
 * [FR-210 Report the state of each local release](./FR-210-report-release-state.md)
 * [FR-211 Resolve the identity bootstrap state before a write](./FR-211-resolve-identity-bootstrap-state.md)
 * [FR-212 Report recorded exposures that are not proven](./FR-212-report-unproven-exposures.md)
+* [FR-215 Admit the scoped operator objects of the auth chart](./FR-215-admit-scoped-operator-chart-objects.md)
 * [auth: ix local auth — Command Suite & Namespace Contract](./auth.md)

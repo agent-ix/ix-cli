@@ -551,7 +551,7 @@ fn describe_grants(report: &mut String, plan: &InstallPlan, module: &ix_marketpl
     }
 }
 
-/// The release approved in advance for unattended machines.
+/// The release that the setting names. It never approves a catalog plan (FR-060).
 #[implements("FR-187-AC-2")]
 fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
     let Some(value) = std::env::var_os(APPROVED_RELEASE_VARIABLE) else {
