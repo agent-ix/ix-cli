@@ -20,6 +20,9 @@ use semver::Version;
 use super::fixture::{ENTRYPOINT, Fixture, Manifest, Package, STARTED, add, archive_of, files};
 
 const MANIFEST: &str = "ix-module.toml";
+#[path = "retained_scopes.rs"]
+mod retained_scopes;
+
 const TOOL: &str = r#"
 manifest_version = 1
 id = "fixture/tool"
@@ -39,7 +42,7 @@ help = "Run the tool"
 executable = { entrypoint = "bin/run", mode = "structured" }
 "#;
 
-fn admission(reserved_storage: &[&str]) -> CanonicalAdmission {
+pub(super) fn admission(reserved_storage: &[&str]) -> CanonicalAdmission {
     CanonicalAdmission::new(
         Version::new(1, 2, 0),
         TargetPlatform::try_new("linux/x86_64").unwrap(),
@@ -272,7 +275,7 @@ pub(super) fn native_link(site: &Fixture) {
         .unwrap();
 }
 
-fn installer<'a>(
+pub(super) fn installer<'a>(
     fixture: &'a Fixture,
     admission: &'a CanonicalAdmission,
 ) -> Installer<'a, CanonicalAdmission> {

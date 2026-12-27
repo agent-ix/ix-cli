@@ -5,8 +5,16 @@
 //!
 //! A lease holds the shared lock on `authority.lock`. Every change takes it
 //! exclusively before any other lifecycle lock, then holds the root publication
-//! guard until its write is durable. A lease whose lock file was lost authorizes
-//! nothing, and [`AuthorityStore::repair`] restores the file.
+//! guard until its write is durable. The state root needs stable file identity,
+//! shared and exclusive locks, atomic replacement, and durable file and directory
+//! sync. Quiesce all readers and writers before restoring any part of the root.
+//!
+//! A live lease refuses a new start if its lock or record has changed. An
+//! operation already started may finish. A fresh reader requires valid current
+//! authority. [`AuthorityStore::repair`] can restore a missing lock after
+//! validating state. It cannot restore approval or establish the freshness of
+//! an internally consistent v1 backup. Establish freshness independently
+//! before putting a restored root back into service.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -611,6 +619,11 @@ impl Authority for AuthorityStore {
 }
 
 impl AuthorityRead for AuthorityLease {
+    #[implements("FR-130-AC-8", "FR-064-AC-5")]
+    fn confirm_current(&self) -> Result<()> {
+        self.confirm()
+    }
+
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId> {
         self.confirm()?;
         if request.scope.state_root() != self.record.root {

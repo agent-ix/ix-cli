@@ -72,6 +72,29 @@ fn exact_package_and_one_extra_transport_byte_are_distinguished_before_publicati
 
 #[test]
 #[trace("FR-061-AC-4", "FR-118-AC-1")]
+fn one_member_uses_its_own_ceiling_with_space_left_in_the_tree() {
+    const MEMBER: u64 = 128 * 1024 * 1024;
+    let site = Fixture::new();
+    let installer = site.installer();
+    let source = site.link_dir("member");
+    let file = File::create(source.join("member.dat")).unwrap();
+    file.set_len(MEMBER).unwrap();
+    let captured = installer.capture_link(&source, &Uninterrupted).unwrap();
+    let admitted = captured.captured_content().join("member.dat");
+    assert_eq!(fs::metadata(&admitted).unwrap().len(), MEMBER);
+    file.set_len(MEMBER + 1).unwrap();
+    let failure = installer
+        .capture_link(&source, &Uninterrupted)
+        .err()
+        .unwrap();
+    assert_eq!(failure.code(), LifecycleCode::ArtifactLimitExceeded);
+    assert_eq!(fs::metadata(admitted).unwrap().len(), MEMBER);
+    assert!(installer.list().unwrap().is_empty());
+    assert!(!source.join(fixture::STARTED).exists());
+}
+
+#[test]
+#[trace("FR-061-AC-4", "FR-118-AC-1")]
 fn captured_links_bound_expanded_bytes_and_entry_count_independently() {
     let limits = ArtifactLimits::default();
     assert_eq!(
@@ -86,9 +109,16 @@ fn captured_links_bound_expanded_bytes_and_entry_count_independently() {
         let executable = source.join(fixture::ENTRYPOINT).metadata().unwrap().len();
         let payload = File::create(source.join("payload.txt")).unwrap();
         if expanded {
-            payload
-                .set_len(limits.expanded_bytes - manifest - executable)
+            // Leave both members strictly below 128 MiB even after adding
+            // the overflow byte. Only the expanded-tree limit can fire.
+            let left = limits.expanded_bytes / 2 - manifest;
+            let right = limits.expanded_bytes - manifest - executable - left;
+            assert!(left < 128 * 1024 * 1024 && right + 1 < 128 * 1024 * 1024);
+            File::create(source.join("other.dat"))
+                .unwrap()
+                .set_len(left)
                 .unwrap();
+            payload.set_len(right).unwrap();
         } else {
             // manifest, payload, bin and its entrypoint count towards the same limit.
             for index in 4..limits.entries {

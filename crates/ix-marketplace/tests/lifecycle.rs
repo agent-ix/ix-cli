@@ -19,6 +19,8 @@ mod fixture;
 mod guards;
 #[path = "lifecycle/history.rs"]
 mod history;
+#[path = "lifecycle/history_checkpoint.rs"]
+mod history_checkpoint;
 #[path = "lifecycle/interruption.rs"]
 mod interruption;
 #[path = "lifecycle/invariants.rs"]

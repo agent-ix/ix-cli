@@ -34,7 +34,7 @@ pub(super) fn may_reclaim(
 }
 
 // FR-061-AC-3. A decision for identical bytes from a different origin is insufficient.
-pub(super) fn trusted<P: Eq, I: Eq, O: Eq, Id>(
+pub(super) fn trusted<P: Eq + Copy, I: Eq + Copy, O: Eq + Copy, Id>(
     mut decisions: impl Iterator<Item = (P, I, O, Id)>,
     project: P,
     artifact: I,
@@ -46,7 +46,7 @@ pub(super) fn trusted<P: Eq, I: Eq, O: Eq, Id>(
 }
 
 // FR-130-AC-3. Bind the route to its command contribution and exact activation.
-pub(super) fn grants<R: Eq + ?Sized, B: Eq>(
+pub(super) fn grants<R: Eq + ?Sized, B: Eq + Copy>(
     state_root: &R,
     authority_root: &R,
     contribution: Option<&str>,
@@ -62,12 +62,12 @@ pub(super) fn grants<R: Eq + ?Sized, B: Eq>(
 
 // FR-062-AC-1. The plan seal covers the complete selection and predecessor.
 // Receipt operations additionally bind the action supplied by the caller.
-pub(super) fn approved<P: Eq, S: Eq>(seal: &P, plan: &P, planned: S, requested: S) -> bool {
+pub(super) fn approved<P: Eq, S: Eq + Copy>(seal: &P, plan: &P, planned: S, requested: S) -> bool {
     seal == plan && planned == requested
 }
 
 // FR-063-AC-5. Unchanged activations may survive publication of a later generation.
-pub(super) fn valid_activation<S: Eq>(
+pub(super) fn valid_activation<S: Eq + Copy>(
     scope: S,
     expected: S,
     generation: u64,
