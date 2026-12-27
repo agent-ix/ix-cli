@@ -175,9 +175,10 @@ again only if the message says so.
 
 ## Upgrade an `auth` release with the pod exec role
 
-An early build of the `auth` chart let the operator run commands in the identity
-pod. `ix` refuses to upgrade or halt a release that records that role. To check
-for it, use the cluster administrator kubeconfig:
+An early build of the `auth` chart created a role for pod exec. The role matched
+no pod, so it gave the operator no access. `ix` still refuses to upgrade or halt
+a release that records it. To check for it, use the cluster administrator
+kubeconfig:
 
 ```bash
 helm get manifest auth -n auth | grep identity-admin-exec
@@ -203,7 +204,15 @@ once with Helm. Do not uninstall it, and do not delete the role by hand:
    kubectl get rolebinding -n auth ix-cli-admin-exec
    ```
 
-4. Replace the operator credential, because the old one survives the upgrade:
+4. Restart the identity service. Helm changes its configuration but not its pod,
+   and operator commands fail with status 503 until it restarts:
+
+   ```bash
+   kubectl rollout restart deployment/identity -n auth
+   kubectl rollout status deployment/identity -n auth
+   ```
+
+5. Replace the operator credential, because the old one survives the upgrade:
 
    ```bash
    ix local auth kubeconfig rotate --reissue --output ~/.kube/ix-local.yaml

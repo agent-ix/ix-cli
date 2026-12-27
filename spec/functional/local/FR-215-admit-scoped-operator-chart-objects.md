@@ -44,13 +44,14 @@ IX admits the profile by these objects and not by a chart version. A chart with 
 
 ### Replace a release with the earlier pod exec role
 
-An `auth` release can record the earlier Role `auth/identity-admin-exec` and RoleBinding `auth/ix-cli-admin-exec`. IX reads the objects of a release from its deployed Helm revision, so it shall refuse to upgrade or halt such a release. The refusal stays after a manual deletion of the two objects, because the revision still names them.
+An `auth` release can record the earlier Role `auth/identity-admin-exec` and RoleBinding `auth/ix-cli-admin-exec`. The Role names its pods with a pattern, which RBAC treats as a literal name, so it matches no pod and grants no access. IX reads the objects of a release from its deployed Helm revision, so it shall refuse to upgrade or halt such a release. The refusal stays after a manual deletion of the two objects, because the revision still names them.
 
 The supported route is one upgrade with Helm itself, under an elevated context:
 
 1. Upgrade the release `auth` in the namespace `auth` to a chart that renders the complete profile. Keep the release. Helm removes the two earlier objects and adds the profile.
 2. Repeat a failed upgrade with Helm until the new revision is deployed. Until then the older revision decides.
-3. Replace the operator ServiceAccount with [`ix local auth kubeconfig rotate`](./FR-045-auth-kubeconfig-rotate.md), because the ServiceAccount and its earlier tokens survive the upgrade.
+3. Restart `deployment/identity` in `auth`. The upgrade enables the operator contract in a ConfigMap, which a running pod does not read again. Until the restart the operator exchange answers 503.
+4. Replace the operator ServiceAccount with [`ix local auth kubeconfig rotate`](./FR-045-auth-kubeconfig-rotate.md), because the ServiceAccount and its earlier tokens survive the upgrade.
 
 When the deployed revision renders the complete profile, IX shall upgrade and halt the release as usual, also when an older revision names the earlier objects. IX has no admission for the earlier role and does not convert the release.
 
