@@ -13,6 +13,7 @@ use ix_deploy::{
     CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployPhase, DeployProgress,
     ObjectKey, Outcome, Plan, ReleaseKey, ReleaseName, RenderScope, Rollout, RolloutDetail,
 };
+use ix_lifecycle::EventSink;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
 use ix_ui::{
@@ -342,17 +343,32 @@ fn snapshot_rows<'r>(rows: &'r [Row], details: &'r [Option<String>]) -> Vec<Phas
 }
 
 /// Event receiver of a console that also serves credential questions.
-pub(super) struct Events<'c, 't, W: Write>(pub(super) &'c RefCell<Console<'t, W>>);
+pub(super) struct Events<'c, 't, 's, W: Write> {
+    console: &'c RefCell<Console<'t, W>>,
+    sink: Option<&'s mut dyn EventSink<DeployEvent>>,
+}
 
-impl<W: Write> DeployProgress for Events<'_, '_, W> {
+impl<'c, 't, 's, W: Write> Events<'c, 't, 's, W> {
+    pub(super) fn new(
+        console: &'c RefCell<Console<'t, W>>,
+        sink: Option<&'s mut dyn EventSink<DeployEvent>>,
+    ) -> Self {
+        Self { console, sink }
+    }
+}
+
+impl<W: Write> DeployProgress for Events<'_, '_, '_, W> {
     fn event(&mut self, event: DeployEvent) {
-        let mut console = self.0.borrow_mut();
+        if let Some(sink) = &mut self.sink {
+            sink.emit(event.clone());
+        }
+        let mut console = self.console.borrow_mut();
         console.apply(event);
         console.draw();
     }
 
     fn tick(&mut self) {
-        self.0.borrow_mut().draw();
+        self.console.borrow_mut().draw();
     }
 }
 

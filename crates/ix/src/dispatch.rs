@@ -139,7 +139,8 @@ impl Providers for BaseDistribution<'_> {
         "FR-077-AC-1",
         "FR-077-AC-2",
         "FR-077-AC-3",
-        "FR-207-AC-1"
+        "FR-207-AC-1",
+        "FR-207-AC-2"
     )]
     fn builtin(
         &self,
@@ -161,9 +162,37 @@ impl Providers for BaseDistribution<'_> {
                 let mut events = crate::events::AppEvents::default();
                 crate::deployment::init_observed(&Process, args, output, &mut events)
             }
-            ["local", "up"] => crate::deployment::run(&Process, args, output),
-            ["local", "halt"] => crate::deployment::halt(&Process, args, output),
-            ["local", "release", "remove"] => crate::deployment::remove(&Process, args, output),
+            ["local", "up"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result =
+                    crate::deployment::run_observed(&Process, args, output, &mut events);
+                let preview =
+                    args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run");
+                if !preview && result.is_ok() && events.deployment_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Deployment did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
+            ["local", "halt"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result =
+                    crate::deployment::halt_observed(&Process, args, output, &mut events);
+                let _completion = events.deployment_completion();
+                result
+            }
+            ["local", "release", "remove"] => {
+                let mut events = crate::events::AppEvents::default();
+                let result =
+                    crate::deployment::remove_observed(&Process, args, output, &mut events);
+                if result.is_ok() && events.deployment_completion().is_none() {
+                    return Err(HostError::InvalidInvocation(
+                        "Release removal did not emit a terminal event.",
+                    ));
+                }
+                result
+            }
             ["local", "list"] if args.get_flag("json") => {
                 cluster::run(ClusterRoute::Status, args, output)
             }

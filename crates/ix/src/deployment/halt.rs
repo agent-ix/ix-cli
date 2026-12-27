@@ -13,13 +13,14 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::Executor;
 use ix_deploy::{
-    DeployError, HaltOutcome, HaltReport, HaltTarget, LiveOptions, LiveParts, LiveSession,
-    ReleaseKey, ReleaseName, bundled_releases,
+    DeployError, DeployEvent, HaltOutcome, HaltReport, HaltTarget, LiveOptions, LiveParts,
+    LiveSession, ReleaseKey, ReleaseName, bundled_releases,
 };
 use ix_discovery::{
     Chart, ChartSource, DeployableRole, DiscoveryErrorCode, DiscoveryMode, Namespace,
     PublicChartSource,
 };
+use ix_lifecycle::EventSink;
 use ix_trace_rs::implements;
 use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
@@ -45,7 +46,16 @@ pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    perform(systems, args, output).map(|(exit, _)| exit)
+    run_observed(systems, args, output, &mut |_| {})
+}
+
+pub(crate) fn run_observed(
+    systems: &impl Systems,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
+) -> Result<ExitCode, HostError> {
+    perform(systems, args, output, events).map(|(exit, _)| exit)
 }
 
 /// Remove exactly the release keyed by name and namespace, without catalog selection.
@@ -54,6 +64,15 @@ pub(crate) fn remove(
     systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    remove_observed(systems, args, output, &mut |_| {})
+}
+
+pub(crate) fn remove_observed(
+    systems: &impl Systems,
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<ExitCode, HostError> {
     let release = args
         .get_one::<String>("release")
@@ -81,7 +100,7 @@ pub(crate) fn remove(
             environment: &|_| None,
             token: &|| Ok(None),
         };
-        let mut progress = Events(&console);
+        let mut progress = Events::new(&console, Some(events));
         let removed = LiveSession::new(
             LiveParts {
                 executor,
@@ -127,6 +146,7 @@ pub(super) fn perform(
     systems: &impl Systems,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(ExitCode, HaltReport), HostError> {
     let mut selected = Selected::named(args)?;
     let complete = selected.is_complete()?;
@@ -173,7 +193,7 @@ pub(super) fn perform(
             installer: None,
             interactive: false,
         };
-        halt(&providers, &selection, options, output)
+        halt(&providers, &selection, options, output, events)
     })
 }
 
@@ -396,6 +416,7 @@ pub(super) fn halt<E: Executor + Sync>(
     selection: &Selection,
     options: LiveOptions,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(ExitCode, HaltReport), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
@@ -413,7 +434,7 @@ pub(super) fn halt<E: Executor + Sync>(
             environment: providers.environment,
             token: providers.token,
         };
-        let mut progress = Events(&console);
+        let mut progress = Events::new(&console, Some(events));
         LiveSession::new(
             LiveParts {
                 executor,

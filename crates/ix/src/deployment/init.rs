@@ -428,6 +428,7 @@ where
                 terminal: &mut terminal,
                 command_failed: false,
             },
+            &mut |_| {},
         )?;
         self.observed.borrow_mut().releases.push_str(&report(
             &result.plan,
