@@ -16,7 +16,7 @@ use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
     InstallPlan, Installer, LifecycleCause, LifecycleCode, LifecycleError, LocalArtifacts,
     ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, ReceiptId, Resolve,
-    Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
+    ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogError, InstallScope, Marketplace, ModuleId, ModuleName, ModuleRequest,
@@ -395,7 +395,7 @@ pub(crate) fn update(
         &reservations,
         ArtifactLimits::default(),
     )?;
-    let before = installer.list()?;
+    let (baseline, before) = installer.list_snapshot()?;
     if let UpdateSelection::One(module) = &selection
         && !before
             .iter()
@@ -438,6 +438,7 @@ pub(crate) fn update(
     let change = Change {
         installer: &installer,
         authority: &authority,
+        baseline: &baseline,
         before: &before,
         statuses: &statuses,
         selection: &selection,
@@ -471,6 +472,7 @@ pub(crate) fn update(
 struct Change<'a> {
     installer: &'a Installer<'a, CanonicalAdmission>,
     authority: &'a AuthorityStore,
+    baseline: &'a ScopePlan,
     before: &'a [ModuleListing],
     statuses: &'a [ModuleStatus],
     selection: &'a UpdateSelection,
@@ -499,7 +501,9 @@ impl Change<'_> {
                 }
                 UpdatePlanning::Ready(update) => *update,
             };
-            let plan = self.installer.plan(update.lock.clone(), true, None)?;
+            let plan = self
+                .installer
+                .plan_update(self.baseline, update.lock.clone())?;
             let approval = if !approved.is_empty() && covered(&plan, &approved, self.before) {
                 plan.authorize(|_| true)?
             } else {
