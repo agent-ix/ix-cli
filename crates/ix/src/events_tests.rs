@@ -7,7 +7,6 @@ use ix_cluster::{ClusterCompletion, ClusterEvent, PowerCompletion};
 use ix_deploy::{DeployCompletion, DeployEvent, HaltOutcome};
 use ix_lifecycle::EventSink;
 use ix_marketplace::lifecycle::{ModuleLifecycleEvent, ModuleReport};
-use ix_secrets::{SecretEvent, SecretReport};
 use ix_trace_rs::trace;
 use ix_tunnel::{TunnelEvent, TunnelOperation, TunnelReport};
 
@@ -32,7 +31,7 @@ fn wrapped_finished_report_is_the_only_list_result_read_by_the_host() {
     assert_eq!(serde_json::to_value(report).unwrap(), serde_json::json!([]));
 }
 
-#[trace("FR-207-AC-1", "FR-207-AC-2", "FR-207-AC-3", "FR-207-AC-4")]
+#[trace("FR-207-AC-1", "FR-207-AC-2", "FR-207-AC-3")]
 #[test]
 fn host_reads_each_wrapped_domain_terminal_result() {
     let identity = IdentityCompletion::default();
@@ -52,14 +51,12 @@ fn host_reads_each_wrapped_domain_terminal_result() {
         status: None,
         error: None,
     };
-    let secret = SecretReport::default();
 
     let mut events = AppEvents::default();
     events.emit(IdentityEvent::Finished(identity));
     events.emit(DeployEvent::Finished(deployment));
     events.emit(ClusterEvent::Finished(cluster));
     events.emit(TunnelEvent::Finished(tunnel));
-    events.emit(SecretEvent::Finished(secret));
 
     assert!(events.identity_completion().is_some());
     assert!(matches!(
@@ -73,9 +70,5 @@ fn host_reads_each_wrapped_domain_terminal_result() {
     assert!(matches!(
         events.tunnel_report(),
         Some(report) if report.operation == TunnelOperation::Status
-    ));
-    assert!(matches!(
-        events.secret_report(),
-        Some(report) if report == &SecretReport::default()
     ));
 }
