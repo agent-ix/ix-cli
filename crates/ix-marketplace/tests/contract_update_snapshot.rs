@@ -39,7 +39,7 @@ fn select(site: &Fixture, directory: &str) -> ReceiptId {
 }
 
 #[test]
-#[trace("FR-062-AC-3", "FR-188-AC-2", "FR-188-AC-5")]
+#[trace("FR-062-AC-3")]
 fn resolution_and_fallback_cannot_rebase_the_selection_onto_another_writer() {
     let site = Fixture::new();
     let first = select(&site, "first");

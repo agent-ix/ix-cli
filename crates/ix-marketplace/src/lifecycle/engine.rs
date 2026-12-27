@@ -490,7 +490,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     /// # Errors
     /// Returns `scope_changed` if the selection belongs to another scope or
     /// generation, or propagates the normal install planning error.
-    #[implements("FR-062-AC-3", "FR-188-AC-2", "FR-188-AC-5")]
+    #[implements("FR-062-AC-3")]
     pub fn plan_update(&self, baseline: &ScopePlan, lock: ResolutionLock) -> Result<InstallPlan> {
         self.plan_against(lock, true, None, Some(baseline))
     }
@@ -1431,7 +1431,7 @@ impl<'a, A: Admission> Installer<'a, A> {
     ///
     /// # Errors
     /// Returns the same state and publication errors as [`Self::list`].
-    #[implements("FR-062-AC-3", "FR-188-AC-2")]
+    #[implements("FR-062-AC-3")]
     pub fn list_snapshot(&self) -> Result<(ScopePlan, Vec<ModuleListing>)> {
         let authority = self.authority.read();
         let gate = self.store.read_guard()?;
