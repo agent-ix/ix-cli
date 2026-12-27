@@ -524,3 +524,47 @@ fn two_catalog_servers_with_one_name_are_refused_before_helm() -> Test {
     }
     Ok(())
 }
+
+#[test]
+#[trace("FR-181-AC-11")]
+fn linked_profile_recovers_across_host_restarts() -> Test {
+    let site = Site::new()?;
+    let source = site.stack_source("1.0.0", "layer: original\n")?;
+    let profile = format!("{STACK}:development");
+    let args = ["--profile", &profile, "--plan"];
+    site.link(&source, &["--inactive"])?;
+    let installed = site.receipts()?;
+    let [original] = installed.as_slice() else {
+        return Err("expected one inactive receipt".into());
+    };
+    // Every invocation starts another host against the same state.
+    for _ in 0..2 {
+        assert_eq!(site.refused(&args)?.0, "module_inactive");
+    }
+    let check = |expected: &str| -> Test {
+        assert_eq!(names(&site.preview(&args)?), ["api", "store"]);
+        let values = site.0.path("values");
+        assert!(fs::read_to_string(&values)?.contains(expected));
+        fs::remove_file(values)?;
+        Ok(())
+    };
+    site.approve(&["rollback", original]);
+    check("layer: original")?;
+    site.link(&site.stack_source("1.1.0", "layer: upgraded\n")?, &[])?;
+    check("layer: upgraded")?;
+    let all = site.receipts()?;
+    assert_eq!(all.len(), 2);
+    assert!(!site.run(&["rollback", original])?.status.success());
+    check("layer: upgraded")?;
+    site.approve(&["rollback", original]);
+    check("layer: original")?;
+    let removal: Vec<_> = ["uninstall"]
+        .into_iter()
+        .chain(all.iter().map(String::as_str))
+        .collect();
+    site.approve(&removal);
+    assert!(site.receipts()?.is_empty());
+    assert_eq!(site.refused(&args)?.0, "receipt_missing");
+    assert_only_reads(&site.0.calls()?);
+    Ok(())
+}
