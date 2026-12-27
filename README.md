@@ -4,6 +4,16 @@
 
 The Agent IX command-line tool (`ix`). Optional modules add command groups to it.
 
+## Install
+
+```sh
+npm install -g @agent-ix/ix
+ix doctor
+```
+
+There are binaries for Linux and macOS, on x64 and arm64. On another platform, use the
+last TypeScript version, `@agent-ix/ix@0.10.3`.
+
 ## OpenShell
 
 Run an OpenShell sandbox with Docker using the [local setup guide](docs/openshell.md).

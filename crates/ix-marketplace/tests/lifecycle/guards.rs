@@ -267,8 +267,8 @@ fn unsafe_archives_preserve_everything_outside_staging() {
 
 #[test]
 #[trace("FR-061-AC-4")]
-fn a_package_of_128_mib_meets_the_default_limit_and_a_larger_one_does_not() {
-    const LIMIT: usize = 128 * 1024 * 1024;
+fn a_package_of_512_mib_meets_the_default_limit_and_a_larger_one_does_not() {
+    const LIMIT: usize = 512 * 1024 * 1024;
     let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
     let overhead = raw_archive(&[file("manifest.json", &manifest), file("payload", b"")]).len();
     let payload = vec![0; LIMIT - overhead];

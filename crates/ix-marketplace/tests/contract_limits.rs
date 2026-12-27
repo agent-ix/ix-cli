@@ -22,7 +22,7 @@ use ix_trace_rs::trace;
 fn exact_package_and_one_extra_transport_byte_are_distinguished_before_publication() {
     let fixture = Fixture::new();
     let limits = ArtifactLimits::default();
-    assert_eq!(limits.package_bytes, 128 * 1024 * 1024);
+    assert_eq!(limits.package_bytes, 512 * 1024 * 1024);
     let path = fixture.root.with_file_name("candidate.tar");
     let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
     // Two 512-byte headers, one padded manifest block and the two end blocks.
@@ -72,23 +72,27 @@ fn exact_package_and_one_extra_transport_byte_are_distinguished_before_publicati
 
 #[test]
 #[trace("FR-061-AC-4", "FR-118-AC-1")]
-fn one_member_uses_its_own_ceiling_with_space_left_in_the_tree() {
-    const MEMBER: u64 = 128 * 1024 * 1024;
+fn one_file_can_use_the_whole_limit_that_the_other_files_leave() {
     let site = Fixture::new();
     let installer = site.installer();
     let source = site.link_dir("member");
+    let others: u64 = ["manifest.json", "payload.txt", fixture::ENTRYPOINT]
+        .map(|name| source.join(name).metadata().unwrap().len())
+        .iter()
+        .sum();
+    let member = ArtifactLimits::default().expanded_bytes - others;
     let file = File::create(source.join("member.dat")).unwrap();
-    file.set_len(MEMBER).unwrap();
+    file.set_len(member).unwrap();
     let captured = installer.capture_link(&source, &Uninterrupted).unwrap();
     let admitted = captured.captured_content().join("member.dat");
-    assert_eq!(fs::metadata(&admitted).unwrap().len(), MEMBER);
-    file.set_len(MEMBER + 1).unwrap();
+    assert_eq!(fs::metadata(&admitted).unwrap().len(), member);
+    file.set_len(member + 1).unwrap();
     let failure = installer
         .capture_link(&source, &Uninterrupted)
         .err()
         .unwrap();
     assert_eq!(failure.code(), LifecycleCode::ArtifactLimitExceeded);
-    assert_eq!(fs::metadata(admitted).unwrap().len(), MEMBER);
+    assert_eq!(fs::metadata(admitted).unwrap().len(), member);
     assert!(installer.list().unwrap().is_empty());
     assert!(!source.join(fixture::STARTED).exists());
 }
@@ -99,7 +103,7 @@ fn captured_links_bound_expanded_bytes_and_entry_count_independently() {
     let limits = ArtifactLimits::default();
     assert_eq!(
         (limits.expanded_bytes, limits.entries),
-        (256 * 1024 * 1024, 16_384)
+        (512 * 1024 * 1024, 16_384)
     );
     for expanded in [true, false] {
         let fixture = Fixture::new();
@@ -109,11 +113,9 @@ fn captured_links_bound_expanded_bytes_and_entry_count_independently() {
         let executable = source.join(fixture::ENTRYPOINT).metadata().unwrap().len();
         let payload = File::create(source.join("payload.txt")).unwrap();
         if expanded {
-            // Leave both members strictly below 128 MiB even after adding
-            // the overflow byte. Only the expanded-tree limit can fire.
+            // Each member is about half of the limit, so only their sum can pass it.
             let left = limits.expanded_bytes / 2 - manifest;
             let right = limits.expanded_bytes - manifest - executable - left;
-            assert!(left < 128 * 1024 * 1024 && right + 1 < 128 * 1024 * 1024);
             File::create(source.join("other.dat"))
                 .unwrap()
                 .set_len(left)

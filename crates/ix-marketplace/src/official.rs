@@ -20,6 +20,9 @@ pub const OFFICIAL_PUBLISHER: &str = "agent-ix";
 /// Location of the official index, generated into the public `agent-plugins` repository.
 pub const OFFICIAL_INDEX_URL: &str =
     "https://raw.githubusercontent.com/agent-ix/agent-plugins/HEAD/ix-index.json";
+/// Location of the Agent IX index that a customer signs in to. The repository is private.
+pub const PRIVATE_INDEX_URL: &str =
+    "https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/ix-index.json";
 
 /// Who vouches for a module (FR-202).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -73,7 +76,6 @@ impl ArtifactIdentity {
 
 impl CatalogSource {
     /// Classify a listed publisher using the distribution's exact private endpoint set.
-    /// The public distribution supplies an empty set.
     #[must_use]
     #[implements("FR-202-AC-3", "FR-202-AC-4", "FR-202-AC-5")]
     pub fn module_origin(
@@ -96,6 +98,15 @@ impl CatalogSource {
             }
             _ => ModuleOrigin::Community,
         }
+    }
+
+    /// Returns the private index endpoints that the IX distribution names as its own.
+    ///
+    /// # Errors
+    /// Returns `catalog_source_invalid` if a compiled-in value violates the source grammar.
+    #[implements("FR-202-AC-6")]
+    pub fn private_endpoints() -> Result<Vec<HttpsEndpoint>, CatalogError> {
+        Ok(vec![HttpsEndpoint::try_new(PRIVATE_INDEX_URL)?])
     }
 
     /// Returns the registration the IX distribution supplies to discovery.
