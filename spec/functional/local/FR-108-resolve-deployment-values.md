@@ -31,7 +31,11 @@ values and read every selected file before obtaining charts or running effects.
 Accept an absent file. Reject unreadable files and YAML that does not decode to
 a mapping. A YAML input that IX decodes from a values file, a packaged chart or a
 rendered chart may expand, with every alias resolved, to at most 100,000 nodes and
-8 MiB of text. Refuse a larger one before building it. Perform Helm chart and
+8 MiB of text. Refuse a larger one before building it. Read an unquoted scalar of
+a values file or a rendered chart the way Helm and Kubernetes read it: `yes`, `no`,
+`on`, `off`, `y` and `n` are booleans, `0755` is octal, an underscore separates
+digits, and `1.0` is the integer 1. A quoted scalar stays a string in the file that
+Helm receives. Perform Helm chart and
 schema validation using the final values before mutation.
 
 Choose the source app overlay from `values-<profile>.yaml`, `values-local.yaml`
@@ -58,6 +62,7 @@ scope of a tunnel override.
 | FR-108-AC-1 | Distinct sentinel values in chart defaults, explicit profile defaults, source repository overlay, site values and IX overrides yield the expected rendered value at each layer. Source child projections include `global` and their own mapping, and absent site values add no values file. | Test |
 | FR-108-AC-2 | A malformed site file on the second requested release reports its path before either chart is acquired. A mapping that violates the chart's value schema refuses the whole plan before mutation. Reports display only the applied site path. | Test |
 | FR-108-AC-3 | Source, service image and umbrella image fixtures preserve the specified tag keys, `Always` policy, ingress domains, mounts and auth-service scope. A delimiter in a string override is rejected or remains literal and cannot change a second key. An umbrella with a bound tunnel intent changes only its entry chart's ingress values. | Test |
+| FR-108-AC-4 | A site value `off`, `0755`, `1_000` or `1.0` reaches the chart as `false`, 493, 1000 or 1, and the same text in quotes reaches it as a string. | Test |
 
 ## Dependencies
 
