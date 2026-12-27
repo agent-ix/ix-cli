@@ -256,7 +256,6 @@ impl Fixture {
         before
             .keys()
             .chain(after.keys())
-            .filter(|path| !path.ends_with(".ix-update.lock"))
             .filter(|path| before.get(*path) != after.get(*path))
             .cloned()
             .collect()
@@ -272,7 +271,7 @@ impl Fixture {
         fs::read_dir(self.path("cargo/bin"))
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_name() != "ix" && entry.file_name() != ".ix-update.lock")
+            .filter(|entry| entry.file_name() != "ix")
             .count()
     }
 
@@ -644,6 +643,35 @@ fn an_interrupted_update_keeps_or_restores_the_previous_binary() {
     }
 }
 
+#[trace("FR-213-AC-2", "FR-213-AC-7")]
+#[test]
+fn a_killed_update_printed_its_copy_and_its_recovery_reports_the_rollback() {
+    let fixture = Fixture::new();
+    fixture.cargo("kill -KILL \"$PPID\"");
+    let output = fixture.ix(&["update"]);
+    assert!(!output.status.success() && output.stderr.is_empty());
+    let copy = Path::new(stdout(&output).lines().last().unwrap().trim());
+    assert!(is_previous(copy), "{output:?}");
+
+    // Name another former commit, as if the present binary were a rejected candidate.
+    let journal = fixture.path("cargo/bin/.ix-update-journal.json");
+    let text_before = fs::read_to_string(&journal).unwrap();
+    fs::write(&journal, text_before.replace(INSTALLED, OTHER)).unwrap();
+    fixture.receipt("cargo", "", NEXT);
+    let record = failure(
+        &fixture.ix(&["update"]),
+        Outcome::Internal,
+        "update_rolled_back",
+    );
+    assert_eq!(
+        text(&record, "remedy"),
+        format!("cargo install --git {REPOSITORY} --rev {OTHER} --locked --force ix")
+    );
+    assert!(fixture.keeps_installed_binary());
+    assert!(!journal.exists());
+    assert_eq!(fixture.calls("cargo"), [CARGO_CALL]);
+}
+
 #[trace("FR-142-AC-1")]
 #[test]
 fn a_notice_reads_the_source_once_per_interval() {
@@ -986,6 +1014,11 @@ fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
 fn the_doctor_reports_the_owner_and_the_update_policy() {
     let fixture = with_tools();
     fixture.write("config/ix/config.d/update.yaml", "autoInstall: true\n");
+    fs::set_permissions(
+        fixture.path("config/ix/config.d"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     fixture.cache(NEXT, now());
     for (selector, revision, owner, policy) in [
         ("", INSTALLED, "Cargo, in", "every 24 hours"),
@@ -993,13 +1026,13 @@ fn the_doctor_reports_the_owner_and_the_update_policy() {
             "?branch=next",
             INSTALLED,
             "pinned to branch next",
-            "inactive for a pinned installation",
+            "on, but inactive for a pinned installation",
         ),
         (
             "",
             OTHER,
             "unconfirmed, because",
-            "inactive without a confirmed owner",
+            "on, but inactive without a confirmed owner",
         ),
     ] {
         fixture.receipt("cargo", selector, revision);
@@ -1020,11 +1053,6 @@ fn the_doctor_reports_the_owner_and_the_update_policy() {
 
     fixture.receipt("cargo", "", INSTALLED);
     fixture.write("config/ix/config.d/update.yaml", "autoInstall: sometimes\n");
-    fs::set_permissions(
-        fixture.path("config/ix/config.d"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     let output = fixture.ix(&["doctor", "update"]);
     let record = failure(&output, Outcome::Partial, "config_invalid");
     assert_eq!(text(&record, "subject"), "update");

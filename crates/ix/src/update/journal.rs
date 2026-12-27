@@ -96,11 +96,13 @@ pub(super) struct Inspection {
     pub(super) in_progress: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Recovery {
     FormerRevision,
     VerifiedCandidate,
-    RolledBack,
+    RolledBack(GitRevision),
+    /// The updater stopped before it could change the executable.
+    Unchanged,
 }
 
 struct UpdateLock {
@@ -311,20 +313,14 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         _lock: lock,
     };
 
-    if transaction.record.phase == Phase::PreparingCopy {
-        if executable_revision(executable).as_deref() == Some(&transaction.record.former_revision) {
-            transaction.cleanup()?;
-            return Ok(Some(Recovery::FormerRevision));
-        }
-        return Err(JournalError::Unreadable {
-            path: executable.to_owned(),
-            reason: "the executable changed before its recovery copy was prepared".into(),
-        });
-    }
-
     if executable_revision(executable).as_deref() == Some(&transaction.record.former_revision) {
         transaction.cleanup()?;
         return Ok(Some(Recovery::FormerRevision));
+    }
+    if transaction.record.phase == Phase::PreparingCopy {
+        // The updater had not touched the executable, and the copy can be partial.
+        transaction.cleanup()?;
+        return Ok(Some(Recovery::Unchanged));
     }
     if verified_candidate(executable) {
         transaction.cleanup()?;
@@ -333,8 +329,14 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
     if !regular_file(&transaction.record.copy)? {
         return Err(JournalError::CopyMissing(transaction.record.copy.clone()));
     }
+    let former = GitRevision::try_new(&transaction.record.former_revision).map_err(|error| {
+        JournalError::Unreadable {
+            path: transaction.journal_path.clone(),
+            reason: error.to_string(),
+        }
+    })?;
     transaction.restore()?;
-    Ok(Some(Recovery::RolledBack))
+    Ok(Some(Recovery::RolledBack(former)))
 }
 
 fn verified_candidate(executable: &Path) -> bool {

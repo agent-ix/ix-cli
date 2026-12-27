@@ -159,7 +159,10 @@ fn installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
 }
 
 #[test]
-#[ignore = "needs an approved catalog writer for the external stack and services closure after the pinned rust-v0.1.0 reader window"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer for the external stack and services closure after the pinned rust-v0.1.0 reader window"
+)]
 #[trace("FR-181-AC-1", "FR-056-AC-2", "FR-052-AC-5")]
 fn catalog_installation_and_listing_touch_no_cluster_and_no_operator_file() -> Test {
     install_and_list(true)
@@ -231,7 +234,10 @@ fn a_profile_preview_layers_defaults_below_the_operators_values() -> Test {
 }
 
 #[test]
-#[ignore = "needs an approved catalog writer for pinned cross-module profile receipts after the rust-v0.1.0 reader window"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer for pinned cross-module profile receipts after the rust-v0.1.0 reader window"
+)]
 #[trace("FR-180-AC-1", "FR-181-AC-2", "FR-181-AC-3", "FR-181-AC-4")]
 fn a_catalog_profile_preview_layers_defaults_for_other_modules() -> Test {
     check_profile_preview(true)
@@ -387,7 +393,10 @@ fn an_invalid_definition_is_neither_installed_nor_packaged() -> Test {
 }
 
 #[test]
-#[ignore = "needs an approved catalog writer so ix install can reach invalid deployment definition admission"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer so ix install can reach invalid deployment definition admission"
+)]
 #[trace("FR-180-AC-4")]
 fn catalog_install_reaches_invalid_deployment_definition_admission() -> Test {
     reject_invalid_definition(true)
@@ -510,7 +519,10 @@ fn a_module_chart_gets_no_deployment_credential() -> Test {
 }
 
 #[test]
-#[ignore = "needs an approved catalog writer to install distinct modules with one server name under a pinned external closure"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install distinct modules with one server name under a pinned external closure"
+)]
 #[trace("FR-181-AC-2")]
 fn two_catalog_servers_with_one_name_are_refused_before_helm() -> Test {
     let site = Site::new()?;

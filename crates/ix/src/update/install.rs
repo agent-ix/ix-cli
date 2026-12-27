@@ -49,6 +49,8 @@ pub(crate) enum Rejection {
     Report,
     #[error("the new binary reports another commit than Cargo's receipt")]
     Revision,
+    #[error("an earlier update was interrupted before it was verified")]
+    Interrupted,
 }
 
 /// A refused or failed update.
@@ -158,6 +160,9 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
 }
 
 /// Update through Cargo and return the verified commit.
+///
+/// `announce` reports the recovery copy before Cargo starts. If it fails, then Cargo
+/// does not start.
 #[implements(
     "FR-140-AC-3",
     "FR-140-AC-5",
@@ -168,13 +173,21 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
     "FR-141-AC-5",
     "FR-141-AC-6",
     "FR-141-AC-7",
-    "FR-047-AC-13"
+    "FR-047-AC-13",
+    "FR-213-AC-7"
 )]
-pub(crate) fn install(install: &CargoInstall) -> Result<GitRevision, UpdateError> {
+pub(crate) fn install(
+    install: &CargoInstall,
+    announce: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<GitRevision, UpdateError> {
     // The private copy must be removed or restored even if the operator interrupts Cargo.
     let _deferral = Deferral::start().map_err(UpdateError::Backup)?;
     let mut transaction =
         Transaction::begin(&install.executable, &install.revision).map_err(preparation_error)?;
+    if let Err(error) = announce(transaction.copy_path()) {
+        transaction.cleanup()?;
+        return Err(UpdateError::Backup(error));
+    }
     transaction
         .set_phase(Phase::Installing)
         .map_err(preparation_error)?;

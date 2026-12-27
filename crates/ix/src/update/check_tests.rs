@@ -17,6 +17,7 @@ use crate::update::{CachedCandidate, cached_candidate_from, due_candidate_at};
 
 const INSTALLED: &str = "1111111111111111111111111111111111111111";
 const CANDIDATE: &str = "2222222222222222222222222222222222222222";
+const FRESH: &str = "3333333333333333333333333333333333333333";
 
 fn revision(value: &str) -> GitRevision {
     GitRevision::try_new(value).unwrap()
@@ -30,9 +31,9 @@ fn install(root: &Path) -> CargoInstall {
     }
 }
 
-#[trace("FR-213-AC-5")]
+#[trace("FR-213-AC-5", "FR-142-AC-4")]
 #[test]
-fn malformed_oversized_and_future_cache_states_are_unreadable_and_silent_automatically() {
+fn unreadable_cache_states_are_reported_offline_and_replaced_by_an_automatic_lookup() {
     let directory = tempfile::tempdir().unwrap();
     let install = install(directory.path());
     let cache = CheckCache(directory.path().join("cache"));
@@ -62,21 +63,20 @@ fn malformed_oversized_and_future_cache_states_are_unreadable_and_silent_automat
         assert_eq!(
             due_candidate_at(&cache, &install, 3600, Ok(100), |_| {
                 calls.set(calls.get() + 1);
-                Ok(revision(CANDIDATE))
+                Ok(revision(FRESH))
             }),
-            None,
+            Some((revision(FRESH), true)),
             "case {index}"
         );
-        assert_eq!(calls.get(), 0, "case {index} contacted the source");
+        assert_eq!(calls.get(), 1, "case {index}");
         assert_eq!(
-            fs::read(&path).unwrap(),
-            if index == 2 {
-                serde_json::to_vec(&future).unwrap()
-            } else if index == 0 {
-                b"not-json".to_vec()
-            } else {
-                vec![b' '; 4097]
-            }
+            cache.read(&install.revision, 100),
+            Ok(Some(CheckRecord::new(
+                install.revision.clone(),
+                Some(revision(FRESH)),
+                100
+            ))),
+            "case {index}"
         );
     }
 }

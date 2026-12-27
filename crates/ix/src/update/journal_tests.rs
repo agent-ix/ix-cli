@@ -252,7 +252,7 @@ fn candidate_without_matching_receipt_is_replaced_byte_for_byte() {
 
     assert_eq!(
         recover(&fixture.executable).unwrap(),
-        Some(Recovery::RolledBack)
+        Some(Recovery::RolledBack(GitRevision::try_new(FORMER).unwrap()))
     );
     assert_eq!(
         fs::read(&fixture.executable).unwrap(),
@@ -261,6 +261,30 @@ fn candidate_without_matching_receipt_is_replaced_byte_for_byte() {
     assert!(!copy.exists());
     assert!(!fixture.journal().exists());
     assert!(super::super::owner::read_receipt(&fixture.root).is_err());
+}
+
+#[trace("FR-213-AC-2")]
+#[test]
+fn an_executable_replaced_while_the_copy_was_prepared_is_kept() {
+    let fixture = Fixture::new();
+    let mut transaction = fixture.begin();
+    let copy = transaction.copy_path().to_owned();
+    transaction.set_phase(Phase::PreparingCopy).unwrap();
+    fs::write(&copy, b"partial").unwrap();
+    fs::write(&fixture.executable, &fixture.candidate_binary).unwrap();
+    drop(transaction);
+
+    assert_eq!(
+        recover(&fixture.executable).unwrap(),
+        Some(Recovery::Unchanged)
+    );
+    assert_eq!(
+        fs::read(&fixture.executable).unwrap(),
+        fixture.candidate_binary
+    );
+    assert!(!copy.exists());
+    assert!(!fixture.journal().exists());
+    assert_eq!(recover(&fixture.executable).unwrap(), None);
 }
 
 #[trace("FR-213-AC-1")]
