@@ -180,6 +180,14 @@ impl Lab {
     fn create() -> Test<Self> {
         let lab = Self::without_target()?;
         lab.cluster(&lab.target, &[])?;
+        // A slow download would use the time that a workload has to become ready.
+        run(Command::new("docker").args([
+            "exec",
+            &format!("{}-control-plane", lab.target),
+            "crictl",
+            "pull",
+            "docker.io/library/busybox:1.36",
+        ]))?;
         Ok(lab)
     }
 

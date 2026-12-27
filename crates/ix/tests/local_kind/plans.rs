@@ -27,7 +27,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: {{ .Chart.Name }}, namespace: {{ .Release.Namespace }}}
 spec:
-  progressDeadlineSeconds: 15
+  progressDeadlineSeconds: 60
   selector: {matchLabels: {app: {{ .Chart.Name }}}}
   template:
     metadata: {labels: {app: {{ .Chart.Name }}}}
