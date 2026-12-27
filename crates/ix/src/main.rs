@@ -21,6 +21,7 @@ mod identity;
 mod installed;
 mod lifecycle;
 mod marketplace;
+mod module_lock;
 #[cfg(all(test, unix))]
 mod module_tests;
 mod module_updates;

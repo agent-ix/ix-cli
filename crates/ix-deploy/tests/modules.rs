@@ -279,7 +279,10 @@ fn linked_profiles_and_bundles_keep_pinned_plans_and_refusals() -> Test {
 }
 
 #[test]
-#[ignore = "requires an approved writer and compatible reader for external catalog dependency receipts"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer for external catalog dependency receipts"
+)]
 #[trace(
     "FR-181-AC-2",
     "FR-181-AC-3",
@@ -315,6 +318,7 @@ fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
 }
 
 #[test]
+#[cfg(not(feature = "catalog-writer"))]
 #[trace("FR-060-AC-7")]
 fn external_profile_install_refuses_without_authority_or_receipts() -> Test {
     let modules = Modules::new()?;

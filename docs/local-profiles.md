@@ -6,14 +6,16 @@ installed module and are deployed only when you ask for them.
 
 ## Use a profile
 
+Install the module from its directory:
+
 ```bash
-ix install example/stack
+ix link ./stack
 ix local up --profile example/stack:development --plan
 ix local up --profile example/stack:development --diff
 ix local up --profile example/stack:development
 ```
 
-`ix install` changes no cluster and none of your files. `--plan` lists the
+`ix link` changes no cluster and none of your files. `--plan` lists the
 servers of the profile, and `--diff` compares them with the selected cluster.
 Neither one deploys anything. Without them, `ix local up` deploys the servers.
 

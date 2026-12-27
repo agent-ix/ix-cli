@@ -102,7 +102,7 @@ ix local up --profile example/sandbox:offline --plan
 Review the artifact digest before approving the link. Substitute the receipt
 printed by `ix modules`. Rollback activates a retained receipt. Inspect the
 namespace and release in the plan before any deployment. See the
-[profile guide](local-profiles.md) for catalog installation and apply.
+[profile guide](local-profiles.md) for the commands that deploy it.
 
 For an upgrade, validate the next directory, link it and preview again.
 Restore the original selection with `ix rollback ORIGINAL_RECEIPT`.

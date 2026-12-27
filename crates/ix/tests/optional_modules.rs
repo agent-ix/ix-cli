@@ -331,7 +331,10 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
 }
 
 #[test]
-#[ignore = "needs an approved withdrawal ledger, because every build refuses to record a withdrawal that rust-v0.1.0 ignores"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install from a catalog and record its withdrawals"
+)]
 #[trace(
     "FR-203-AC-1",
     "FR-203-AC-2",
