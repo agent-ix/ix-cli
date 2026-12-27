@@ -725,6 +725,60 @@ fn destructive_confirmation_input_defaults_to_decline_and_skips_pipes() -> io::R
 }
 
 #[test]
+#[trace("FR-048-AC-13")]
+fn a_machine_result_leaves_a_plain_confirmation_on_the_terminal() -> io::Result<()> {
+    const CONFIRM: Prompt<'_> = Prompt {
+        message: "Install and trust the listed artifacts?",
+        hint: None,
+        kind: PromptKind::Confirm(false),
+    };
+    let surface = |capabilities| Renderer::new(capabilities, Theme::Dark, None);
+    let terminal = surface(Capabilities::new(80, true, false, true));
+    for (key, expected, shown) in [
+        (Key::Char('y'), PromptAnswer::Confirmed, "Yes"),
+        (Key::Enter, PromptAnswer::Declined, "No"),
+        (Key::Cancel, PromptAnswer::Cancelled, "«cancelled»"),
+    ] {
+        // The first key answers nothing and must draw nothing.
+        let mut keys = [Key::Up, key].into_iter();
+        let mut screen = Vec::new();
+        let answer = terminal.prompt(&mut screen, true, CONFIRM, || {
+            keys.next()
+                .ok_or_else(|| io::Error::other("ran out of fixture keys"))
+        })?;
+        assert!(answer == expected, "{shown}");
+        assert_eq!(
+            String::from_utf8_lossy(&screen),
+            format!("? {}\r\n › (y/N)\r\n › {shown}\r\n", CONFIRM.message)
+        );
+    }
+
+    let text = Prompt {
+        kind: PromptKind::Text { masked: false },
+        ..CONFIRM
+    };
+    let pipe = surface(Capabilities::new(80, false, false, true));
+    let mut untouched = Vec::new();
+    for (renderer, input_terminal, prompt) in [
+        (terminal, false, CONFIRM),
+        (terminal, true, text),
+        (pipe, true, CONFIRM),
+    ] {
+        let answer = renderer.prompt(&mut untouched, input_terminal, prompt, || {
+            Err(io::Error::other("unexpected read"))
+        })?;
+        assert!(answer == PromptAnswer::Cancelled);
+    }
+    let interactive = surface(Capabilities::new(80, true, false, false));
+    let mut session =
+        TerminalSession::new(&mut untouched, interactive, DiagnosticsFormat::Json, true)
+            .with_machine_result();
+    assert!(session.prompt(CONFIRM)? == PromptAnswer::Cancelled);
+    assert_eq!(untouched, b"");
+    Ok(())
+}
+
+#[test]
 #[trace("FR-048-AC-10")]
 fn prompt_focus_and_mask_preserve_layout_and_redaction() -> io::Result<()> {
     let choices = [

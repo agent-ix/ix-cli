@@ -221,7 +221,7 @@ fn a_catalog_install_reports_json_after_an_approval_on_the_terminal() -> Test {
         assert!(refused.stdout.is_empty(), "{refused:?}");
         let screen = String::from_utf8(refused.stderr)?;
         assert_eq!(screen.matches(QUESTION).count(), questions, "{screen}");
-        assert!(screen.contains("The operator did not approve this change."));
+        assert!(screen.contains("Explicit approval of the exact scoped module plan is required."));
         assert!(site.active()?.is_empty());
     }
 

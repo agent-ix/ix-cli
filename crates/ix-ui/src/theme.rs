@@ -9,6 +9,8 @@ use std::io::{IsTerminal, Stderr, Stdout};
 use ix_cli_kit::streams::ColorChoice;
 use ix_trace_rs::implements;
 
+use crate::PromptKind;
+
 #[cfg(not(unix))]
 use console_columns as terminal_columns;
 #[cfg(unix)]
@@ -39,6 +41,7 @@ pub enum Background {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capabilities {
     columns: usize,
+    terminal: bool,
     interactive: bool,
     colored: bool,
     pub(crate) cursor_visible: bool,
@@ -56,6 +59,7 @@ impl Capabilities {
         let interactive = terminal && !machine;
         Self {
             columns: columns.max(2),
+            terminal,
             interactive,
             colored: ColorChoice::Auto.decide(interactive, no_color),
             cursor_visible: true,
@@ -100,6 +104,14 @@ impl Capabilities {
     #[must_use]
     pub const fn interactive(self) -> bool {
         self.interactive
+    }
+
+    /// Whether this surface can ask the question of a prompt.
+    ///
+    /// Next to a machine result, a terminal still takes a confirmation in plain text.
+    #[implements("FR-048-AC-13")]
+    pub(crate) const fn asks(self, kind: PromptKind<'_>) -> bool {
+        self.interactive || (self.terminal && matches!(kind, PromptKind::Confirm(_)))
     }
 
     /// Available columns, in display cells.
