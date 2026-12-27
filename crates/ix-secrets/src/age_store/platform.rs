@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::address::valid_component;
+use crate::events::{AgeStoreState, Observation};
 use crate::{DeleteStatus, Presence, SecretValue, SecretsError, SecretsErrorCode as Code};
 
 use super::format::{self, MAX_BLOB, MAX_IDENTITY, Secrets};
@@ -115,6 +116,7 @@ pub(super) fn set(
     request: &SecretFile<'_>,
     value: &SecretValue,
     cancelled: &dyn Fn() -> bool,
+    observation: &mut Observation<'_>,
 ) -> Result<(), SecretsError> {
     fs::check_cancelled(cancelled)?;
     let target = layout(request.store)?;
@@ -133,7 +135,15 @@ pub(super) fn set(
             request.name.to_owned(),
             Zeroizing::new(value.expose_secret().to_owned()),
         );
-        return replace_blob(&blobs, &name, &values, &identity, cancelled);
+        return replace_blob(
+            &blobs,
+            &name,
+            &values,
+            &identity,
+            cancelled,
+            request.store,
+            observation,
+        );
     }
 
     let identity = Identity::generate();
@@ -144,9 +154,11 @@ pub(super) fn set(
     );
     let (stage, blobs) = prepare_stage(&parent, target, &identity)?;
     fs::write(&blobs, &name, &format::encrypt(&values, &identity)?)?;
-    publish_store(&parent, target, &stage, &blobs, cancelled, || {
+    observation.store(request.store, AgeStoreState::Absent, AgeStoreState::Staged);
+    let result = publish_store(&parent, target, &stage, &blobs, cancelled, || {
         rustix::fs::fsync(&parent)
-    })
+    });
+    observation.committed(request.store, AgeStoreState::Staged, result)
 }
 
 #[implements("FR-081-AC-2", "FR-081-AC-4")]
@@ -154,6 +166,7 @@ pub(super) fn delete(
     root: &Path,
     request: &SecretFile<'_>,
     cancelled: &dyn Fn() -> bool,
+    observation: &mut Observation<'_>,
 ) -> Result<DeleteStatus, SecretsError> {
     let target = layout(request.store)?;
     let Some(parent) = state_parent(root, false)? else {
@@ -176,15 +189,31 @@ pub(super) fn delete(
     if values.0.is_empty() {
         fs::check_cancelled(cancelled)?;
         fs::remove_file(&blobs, &name)?;
-        fs::sync_after_publish(&blobs)?;
+        observation.committed(
+            request.store,
+            AgeStoreState::Published,
+            fs::sync_after_publish(&blobs),
+        )?;
     } else {
-        replace_blob(&blobs, &name, &values, &identity, cancelled)?;
+        replace_blob(
+            &blobs,
+            &name,
+            &values,
+            &identity,
+            cancelled,
+            request.store,
+            observation,
+        )?;
     }
     Ok(DeleteStatus::Deleted)
 }
 
 #[implements("FR-081-AC-2", "FR-081-AC-3", "FR-081-AC-4")]
-pub(super) fn import(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), SecretsError> {
+pub(super) fn import(
+    root: &Path,
+    cancelled: &dyn Fn() -> bool,
+    observation: &mut Observation<'_>,
+) -> Result<(), SecretsError> {
     fs::check_cancelled(cancelled)?;
     let source = fs::root(root, false)?.ok_or(Code::AgeSourceMissing)?;
     let parent = state_parent(root, true)?.ok_or(Code::AgeWriteFailed)?;
@@ -198,6 +227,7 @@ pub(super) fn import(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), Se
         let values = format::decrypt(ciphertext, old_identity)?;
         fs::write(&blobs, name, &format::encrypt(&values, &fresh_identity)?)
     })?;
+    observation.store(Store::Legacy, AgeStoreState::Absent, AgeStoreState::Staged);
 
     let recheck = || {
         let latest = fs::root(root, false)?.ok_or(Code::AgeSourceChanged)?;
@@ -208,9 +238,10 @@ pub(super) fn import(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<(), Se
         Err(error) if error.code() == Code::AgeInterrupted => return Err(error),
         _ => return Err(Code::AgeSourceChanged.into()),
     }
-    publish_store(&parent, &LEGACY, &stage, &blobs, cancelled, || {
+    let result = publish_store(&parent, &LEGACY, &stage, &blobs, cancelled, || {
         rustix::fs::fsync(&parent)
-    })
+    });
+    observation.committed(Store::Legacy, AgeStoreState::Staged, result)
 }
 
 #[derive(Eq, PartialEq)]
@@ -339,15 +370,22 @@ fn replace_blob(
     values: &Secrets,
     identity: &Identity,
     cancelled: &dyn Fn() -> bool,
+    store: Store,
+    observation: &mut Observation<'_>,
 ) -> Result<(), SecretsError> {
     let binary = format::encrypt(values, identity)?;
     if fs::file(blobs, PENDING_BLOB, Code::AgeWriteFailed)?.is_some() {
         fs::remove_file(blobs, PENDING_BLOB)?;
     }
     fs::write(blobs, PENDING_BLOB, &binary)?;
+    observation.store(store, AgeStoreState::Published, AgeStoreState::Replacing);
     fs::check_cancelled(cancelled)?;
     fs::replace(blobs, PENDING_BLOB, name)?;
-    fs::sync_after_publish(blobs)
+    observation.committed(
+        store,
+        AgeStoreState::Replacing,
+        fs::sync_after_publish(blobs),
+    )
 }
 
 fn prepare_stage(

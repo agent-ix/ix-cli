@@ -17,7 +17,7 @@ use ix_marketplace::lifecycle::{
     Admission, AdmissionContext, Admitted, ArtifactAccess, ArtifactLimits, ArtifactOrigin,
     ArtifactProvider, ArtifactRequest, Authority, AuthorityRead, ContributionBinding, FailurePoint,
     Installer, LifecycleCode, LifecycleControl, LifecycleError, LocalArtifacts, Publication,
-    ReceiptAction, ReceiptId, TrustId, Uninterrupted,
+    ReceiptAction, ReceiptId, RegisteredApproval, TrustId, Uninterrupted,
 };
 use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogRelease, CatalogSource,
@@ -331,9 +331,18 @@ impl Package {
     }
 
     pub(super) fn linked_with(digest: &ArtifactDigest, manifest: Manifest) -> Self {
+        Self::linked_release(digest, "linked", "1.0.0", manifest)
+    }
+
+    pub(super) fn linked_release(
+        digest: &ArtifactDigest,
+        name: &str,
+        version: &str,
+        manifest: Manifest,
+    ) -> Self {
         Self {
-            name: "linked".to_owned(),
-            version: "1.0.0".to_owned(),
+            name: name.to_owned(),
+            version: version.to_owned(),
             digest: digest.clone(),
             path: PathBuf::new(),
             manifest,
@@ -474,6 +483,7 @@ impl Trust {
     }
 
     /// Restricts catalog trust to one exact source and publisher.
+    #[cfg(feature = "catalog-writer-draft")]
     pub(super) fn trust_only(&self, source: &str, publisher: &str) {
         self.0.write().unwrap().provenance = Some((source.to_owned(), publisher.to_owned()));
     }
@@ -505,6 +515,14 @@ impl Authority for Trust {
 struct TrustRead<'a>(RwLockReadGuard<'a, TrustState>);
 
 impl AuthorityRead for TrustRead<'_> {
+    fn registered_authorization(
+        &self,
+        request: ArtifactRequest<'_>,
+        _approval: &RegisteredApproval,
+    ) -> Result<TrustId, LifecycleError> {
+        self.authorization(request)
+    }
+
     fn grant(
         &self,
         binding: &ContributionBinding,

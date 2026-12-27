@@ -15,6 +15,8 @@ use super::model::{LifecycleCode, LifecycleError, Result, storage};
 use super::store::{RetainedGeneration, Store};
 use crate::InstallScope;
 
+pub(super) const CATALOG_WRITER: bool = cfg!(feature = "catalog-writer-draft");
+
 /// Held from the first compatibility read until the active link is replaced.
 #[must_use = "hold publication exclusion through the switch"]
 #[derive(Debug)]
@@ -178,6 +180,13 @@ fn inspect(root: &Path, mode: Mode, validate_manifest: ManifestCheck) -> Result<
     }
     let scope = InstallScope::user(root).map_err(|_| storage())?;
     let authority = AuthorityStore::new(&scope).window(mode != Mode::RestoreLock)?;
+    if (switching || !CATALOG_WRITER)
+        && authority
+            .as_ref()
+            .is_some_and(AuthorityRecord::requires_new_reader)
+    {
+        return Err(refusal());
+    }
     let generations =
         Store::new(scope.clone())?.window(switching, authority.as_ref(), validate_manifest)?;
     let decisions = crate::withdrawal::decisions(&root.join("marketplace"))

@@ -1,0 +1,11 @@
+[package]
+name = "ix-marketplace-verification"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Import only the pure production code. Kani does not need a TLS or storage backend.
+[workspace]
+
+[lib]
+path = "lifecycle_kani.rs"

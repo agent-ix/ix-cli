@@ -17,10 +17,20 @@ mod deployments;
 mod fixture;
 #[path = "lifecycle/guards.rs"]
 mod guards;
+#[path = "lifecycle/history.rs"]
+mod history;
+#[path = "lifecycle/history_checkpoint.rs"]
+mod history_checkpoint;
 #[path = "lifecycle/interruption.rs"]
 mod interruption;
 #[path = "lifecycle/invariants.rs"]
 mod invariants;
+#[path = "lifecycle/recovery_link.rs"]
+mod recovery_link;
+#[path = "lifecycle/recovery_marker.rs"]
+mod recovery_marker;
+#[path = "lifecycle/reopened_authority.rs"]
+mod reopened_authority;
 #[path = "lifecycle/review_regressions.rs"]
 mod review_regressions;
 
@@ -37,6 +47,7 @@ use ix_trace_rs::trace;
 use serde_json::json;
 
 use fixture::{Fault, Fixture, Manifest, Package, add, in_child, receipt_action, run_child};
+use recovery_link::LinkRelease;
 
 #[test]
 #[trace("FR-060-AC-8", "FR-214-AC-11")]
@@ -147,6 +158,8 @@ fn receipt_window_reads_link_shapes_without_rewriting_them() {
     "FR-203-AC-8"
 )]
 fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
+    use ix_marketplace::lifecycle::{ArtifactOrigin, ArtifactProvider, ArtifactRequest};
+
     let fixture = Fixture::new();
     let (path, mut snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();
@@ -165,7 +178,15 @@ fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
     assert_eq!(row.assignments, Vec::new());
     assert_eq!(installer.bindings().unwrap(), Vec::new());
     assert_eq!(fixture::files(&fixture.root), before);
-    receipt_fields(&mut snapshot).insert("registration".to_owned(), json!(vec![1; 32]));
+    let registration = fixture
+        .catalog
+        .registration(ArtifactRequest {
+            scope: &fixture.catalog.scope,
+            identity: &row.artifact,
+            origin: &ArtifactOrigin::Catalog,
+        })
+        .unwrap();
+    receipt_fields(&mut snapshot).insert("registration".to_owned(), json!(registration));
     receipt_fields(&mut snapshot).insert("review".to_owned(), json!(null));
     fs::write(&path, snapshot.to_string()).unwrap();
     assert_eq!(installer.bindings().unwrap().len(), 1);
@@ -343,6 +364,7 @@ fn receipt_window_private_approval_binds_the_exact_environment() {
     assert_eq!(installer.bindings().unwrap(), Vec::new());
 }
 
+#[cfg(not(feature = "catalog-writer-draft"))]
 #[test]
 #[trace("FR-060-AC-7")]
 fn receipt_window_denies_catalog_install_before_the_first_write() {
@@ -426,6 +448,7 @@ fn approval_refuses_a_changed_review_with_the_same_digest() {
     assert!(installer.list().unwrap().is_empty());
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
 fn offline_local_install_verifies_raw_bytes_and_rejects_unsafe_packages() {
@@ -508,12 +531,16 @@ fn offline_local_install_verifies_raw_bytes_and_rejects_unsafe_packages() {
 )]
 fn exact_approval_upgrade_rollback_and_removal() {
     let fixture = Fixture::new();
-    let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+    let first = LinkRelease::publish(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+    let second = LinkRelease::publish(&fixture, "tool", "2.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
-    let v1 = installer.plan(fixture.lock(&[&first]), true, None).unwrap();
+    let (first_lock, first_capture) = first.capture(&installer, &fixture.catalog).unwrap();
+    let (second_lock, second_capture) = second.capture(&installer, &fixture.catalog).unwrap();
+    let v1 = installer
+        .plan(first_lock, true, Some(&first_capture))
+        .unwrap();
     let v2 = installer
-        .plan(fixture.lock(&[&second]), true, None)
+        .plan(second_lock, true, Some(&second_capture))
         .unwrap();
     let first_approval = v1.authorize(|_| true).unwrap();
     assert_eq!(
@@ -521,7 +548,7 @@ fn exact_approval_upgrade_rollback_and_removal() {
             .install(
                 &v2,
                 &first_approval,
-                None,
+                Some(second_capture),
                 ArtifactAccess::Offline,
                 &Uninterrupted
             )
@@ -534,19 +561,23 @@ fn exact_approval_upgrade_rollback_and_removal() {
         .install(
             &v1,
             &first_approval,
-            None,
+            Some(first_capture),
             ArtifactAccess::Offline,
             &Uninterrupted,
         )
         .unwrap();
     let bound = installer.bindings().unwrap().into_iter().next().unwrap();
-    let upgraded = add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    let upgraded = second
+        .install(&installer, &fixture.catalog, true, &Uninterrupted)
+        .unwrap();
     assert_eq!(installer.list().unwrap().len(), 2);
     assert_eq!(
         installer.authorize(&bound).err().unwrap().code(),
         LifecycleCode::ActivationStale
     );
-    let retry = add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    let retry = second
+        .install(&installer, &fixture.catalog, true, &Uninterrupted)
+        .unwrap();
     assert_eq!(retry.phase, CommitPhase::Unchanged);
     assert_eq!(retry.generation, upgraded.generation);
     let backed = receipt_action(&installer, ReceiptAction::Rollback, &initial.receipts).unwrap();
@@ -609,12 +640,16 @@ fn interrupted_publication_and_retirement_have_distinct_reopen_outcomes() {
         ),
     ] {
         let fixture = Fixture::new();
-        let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-        let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+        let first = LinkRelease::publish(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+        let second = LinkRelease::publish(&fixture, "tool", "2.0.0", Manifest::command("tool"));
         let installer = fixture.installer();
-        add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+        first
+            .install(&installer, &fixture.catalog, true, &Uninterrupted)
+            .unwrap();
         let original = installer.bindings().unwrap().into_iter().next().unwrap();
-        let outcome = add(&installer, fixture.lock(&[&second]), true, &Fault(fault)).unwrap_err();
+        let outcome = second
+            .install(&installer, &fixture.catalog, true, &Fault(fault))
+            .unwrap_err();
         assert_eq!(outcome.code(), error);
         let reopened = fixture.installer();
         let unpublished = matches!(fault, FailurePoint::Staged | FailurePoint::Prepared);
@@ -674,42 +709,49 @@ impl LifecycleControl for Cancel {
 #[trace("FR-062-AC-3", "FR-063-AC-4")]
 fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundaries() {
     let fixture = Fixture::new();
-    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let left = &LinkRelease::publish(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+    let right = &LinkRelease::publish(&fixture, "tool", "2.0.0", Manifest::command("tool"));
     let barrier = Barrier::new(2);
     let codes = std::thread::scope(|threads| {
-        let run = || {
+        let run = |release: &LinkRelease<'_>| {
             let installer = fixture.installer();
-            let plan = installer
-                .plan(fixture.lock(&[&package]), true, None)
-                .unwrap();
+            let (lock, candidate) = release.capture(&installer, &fixture.catalog).unwrap();
+            let plan = installer.plan(lock, true, Some(&candidate)).unwrap();
             barrier.wait();
             installer
                 .install(
                     &plan,
                     &plan.authorize(|_| true).unwrap(),
-                    None,
+                    Some(candidate),
                     ArtifactAccess::Offline,
                     &Uninterrupted,
                 )
                 .map(|_| ())
                 .map_err(|error| error.code())
         };
-        let left = threads.spawn(run);
-        let right = threads.spawn(run);
+        let left = threads.spawn(move || run(left));
+        let right = threads.spawn(move || run(right));
         [left.join().unwrap(), right.join().unwrap()]
     });
-    assert!(codes.contains(&Ok(())));
-    assert!(codes.contains(&Err(LifecycleCode::ScopeChanged)));
+    assert!(codes.contains(&Ok(())), "{codes:?}");
+    assert!(
+        codes.contains(&Err(LifecycleCode::ScopeChanged)),
+        "{codes:?}"
+    );
 
-    let next = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+    let next = LinkRelease::publish(&fixture, "tool", "3.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
+    let rows = installer.list().unwrap();
+    assert_eq!(rows.len(), 1);
+    let winner = if codes[0].is_ok() { 1 } else { 2 };
+    assert_eq!(rows.first().unwrap().artifact.version.major, winner);
     let first = installer.bindings().unwrap().into_iter().next().unwrap();
     let control = Cancel {
         when: FailurePoint::Installed,
         cancelled: Cell::new(false),
     };
     assert_eq!(
-        add(&installer, fixture.lock(&[&next]), true, &control)
+        next.install(&installer, &fixture.catalog, true, &control)
             .unwrap_err()
             .code(),
         LifecycleCode::OperationCancelled
@@ -722,12 +764,20 @@ fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundar
         when: FailurePoint::Activated,
         cancelled: Cell::new(false),
     };
-    let activated = add(&installer, fixture.lock(&[&next]), true, &control).unwrap();
+    let activated = next
+        .install(&installer, &fixture.catalog, true, &control)
+        .unwrap();
     assert_eq!(activated.phase, CommitPhase::Active);
-    let retry = add(&installer, fixture.lock(&[&next]), true, &Uninterrupted).unwrap();
+    let binding = installer.bindings().unwrap().into_iter().next().unwrap();
+    assert_ne!(binding.activation, first.activation);
+    let retry = next
+        .install(&installer, &fixture.catalog, true, &Uninterrupted)
+        .unwrap();
     assert_eq!(retry.generation, activated.generation);
+    assert_eq!(installer.bindings().unwrap(), [binding]);
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-062-AC-6", "FR-117-AC-6")]
 fn resolver_emitted_member_only_edge_binds_the_retained_receipt() {
@@ -818,19 +868,17 @@ fn local_links_capture_bytes_and_track_provenance_independently() {
 #[trace("FR-062-AC-8", "FR-060-AC-2")]
 fn project_route_ownership_is_checked_by_user_writers_outside_the_project() {
     let fixture = Fixture::new();
-    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let package = LinkRelease::publish(&fixture, "tool", "1.0.0", Manifest::command("tool"));
     let scoped_fixture = fixture.project("project");
     let installer =
         scoped_fixture.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
-    let project_receipt = add(
-        &installer,
-        scoped_fixture.lock(&[&package]),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
+    let project_receipt = package
+        .install(&installer, &scoped_fixture, true, &Uninterrupted)
+        .unwrap();
     let user = fixture.installer();
-    let refusal = add(&user, fixture.lock(&[&package]), true, &Uninterrupted).unwrap_err();
+    let refusal = package
+        .install(&user, &fixture.catalog, true, &Uninterrupted)
+        .unwrap_err();
     assert_eq!(refusal.code(), LifecycleCode::ActivationRejected);
     assert_eq!(refusal.cause(), Some(LifecycleCause::RouteConflict));
     assert_eq!(user.bindings().unwrap(), [] as [ContributionBinding; 0]);
@@ -889,17 +937,20 @@ fn reclamation_preserves_staging_and_live_objects() {
 fn fresh_process_recovers_either_surviving_reference() {
     for use_predecessor in [true, false] {
         let fixture = Fixture::new();
-        let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-        let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
+        let first = LinkRelease::publish(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+        let second = LinkRelease::publish(&fixture, "tool", "2.0.0", Manifest::command("tool"));
         let installer = fixture.installer();
-        let previous = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
-        let interruption = add(
-            &installer,
-            fixture.lock(&[&second]),
-            true,
-            &Fault(FailurePoint::ReferenceSync),
-        )
-        .unwrap_err();
+        let previous = first
+            .install(&installer, &fixture.catalog, true, &Uninterrupted)
+            .unwrap();
+        let interruption = second
+            .install(
+                &installer,
+                &fixture.catalog,
+                true,
+                &Fault(FailurePoint::ReferenceSync),
+            )
+            .unwrap_err();
         assert_eq!(interruption.code(), LifecycleCode::PublicationUncertain);
         let scope = fixture.scope_directory();
         let reference = scope.join("current.json");

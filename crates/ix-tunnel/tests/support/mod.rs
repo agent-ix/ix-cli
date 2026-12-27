@@ -65,7 +65,7 @@ pub(crate) struct Secret {
 }
 
 /// One recorded provider call with everything that left the process.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Call {
     pub(crate) program: Program,
     pub(crate) args: Vec<String>,
@@ -1159,6 +1159,15 @@ impl Executor for Fixture {
             return Ok(match fault {
                 ReadFault::Denied => reply(1, ""),
                 ReadFault::Malformed => reply(0, "[{\"name\": 1}]"),
+            });
+        }
+        if request.program == Program::Helm
+            && parts.starts_with(&["get", "values"])
+            && let Some(fault) = self.read_faults.borrow().get("values")
+        {
+            return Ok(match fault {
+                ReadFault::Denied => reply(1, ""),
+                ReadFault::Malformed => reply(0, "{\"broken\":"),
             });
         }
         let result = match request.program {

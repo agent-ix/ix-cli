@@ -5,17 +5,25 @@
 //!
 //! A lease holds the shared lock on `authority.lock`. Every change takes it
 //! exclusively before any other lifecycle lock, then holds the root publication
-//! guard until its write is durable. A lease whose lock file was lost authorizes
-//! nothing, and [`AuthorityStore::repair`] restores the file.
+//! guard until its write is durable. The state root needs stable file identity,
+//! shared and exclusive locks, atomic replacement, and durable file and directory
+//! sync. Quiesce all readers and writers before restoring any part of the root.
+//!
+//! A live lease refuses a new start if its lock or record has changed. An
+//! operation already started may finish. A fresh reader requires valid current
+//! authority. [`AuthorityStore::repair`] can restore a missing lock after
+//! validating state. It cannot restore approval or establish the freshness of
+//! an internally consistent v1 backup. Establish freshness independently
+//! before putting a restored root back into service.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use ix_module::protocol::Operation;
 use ix_trace_rs::implements;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::model::{
     ActivationId, ArtifactOrigin, ArtifactRequest, Authority, AuthorityRead, ContributionBinding,
@@ -31,7 +39,15 @@ use crate::{
     InstallScope, ModuleId, PublisherId,
 };
 
-pub(crate) const FORMAT: u8 = 1;
+use super::{InstallApproval, InstallPlan};
+
+const LEGACY_FORMAT: u8 = 1;
+const REGISTERED_FORMAT: u8 = 2;
+pub(crate) const FORMAT: u8 = if super::window::CATALOG_WRITER {
+    REGISTERED_FORMAT
+} else {
+    LEGACY_FORMAT
+};
 const MAX_AUDIENCE_BYTES: usize = 2_048;
 
 /// Operator-issued grant serial.
@@ -55,6 +71,20 @@ pub struct TrustDecision {
     pub artifact: ArtifactIdentity,
     /// Catalog or linked provenance covered by the decision.
     pub origin: ArtifactOrigin,
+}
+
+/// Catalog provenance and privileges covered by one exact operator trust decision.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredApproval {
+    /// Binding of the exact configured source, including its location.
+    pub registration: [u8; 32],
+    /// Provenance classification recorded in the approved plan.
+    pub party: crate::ModuleOrigin,
+    /// Review of the exact selected version, if recorded.
+    pub review: Option<crate::ReviewRecord>,
+    /// Privileges approved for this exact artifact.
+    pub assignments: Vec<crate::RootAssignment>,
 }
 
 /// Everything that one operation grant is bound to.
@@ -145,17 +175,61 @@ pub(super) struct AuthorityRecord {
     serial: u64,
     trust: Vec<TrustDecision>,
     grants: Vec<GrantDecision>,
+    #[serde(
+        default,
+        deserialize_with = "registered_decisions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    registrations: Option<BTreeMap<TrustId, RegisteredApproval>>,
+}
+
+fn registered_decisions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<BTreeMap<TrustId, RegisteredApproval>>, D::Error> {
+    struct UniqueDecisions;
+
+    impl<'de> de::Visitor<'de> for UniqueDecisions {
+        type Value = BTreeMap<TrustId, RegisteredApproval>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("catalog approvals keyed by unique trust IDs")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(
+            self,
+            mut entries: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut decisions = BTreeMap::new();
+            while let Some((id, approval)) = entries.next_entry()? {
+                if decisions.insert(id, approval).is_some() {
+                    return Err(de::Error::custom("duplicate catalog approval trust ID"));
+                }
+            }
+            Ok(decisions)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueDecisions).map(Some)
 }
 
 impl AuthorityRecord {
     fn empty(root: &Path) -> Self {
         Self {
-            version: FORMAT,
+            version: LEGACY_FORMAT,
             root: root.to_owned(),
             serial: 0,
             trust: Vec::new(),
             grants: Vec::new(),
+            registrations: None,
         }
+    }
+
+    pub(super) fn requires_new_reader(&self) -> bool {
+        self.version == REGISTERED_FORMAT
+    }
+
+    fn registration(&self, id: TrustId) -> Option<&RegisteredApproval> {
+        self.registrations.as_ref()?.get(&id)
     }
 
     fn validate(&self, root: &Path) -> Result<()> {
@@ -165,7 +239,33 @@ impl AuthorityRecord {
             .iter()
             .map(|item| item.id.0)
             .chain(self.grants.iter().map(|item| item.id.0));
-        if self.version != FORMAT
+        let formats_valid = match (self.version, &self.registrations) {
+            (LEGACY_FORMAT, None) => true,
+            (REGISTERED_FORMAT, Some(bindings)) if super::window::CATALOG_WRITER => {
+                bindings.iter().all(|(id, approval)| {
+                    self.trust.iter().any(|decision| {
+                        decision.id == *id
+                            && decision.origin == ArtifactOrigin::Catalog
+                            && approval.party != crate::ModuleOrigin::Linked
+                            && (approval.party != crate::ModuleOrigin::FirstParty
+                                || decision.artifact.module.publisher()
+                                    == crate::OFFICIAL_PUBLISHER)
+                            && (approval.assignments.is_empty()
+                                || approval.party == crate::ModuleOrigin::FirstParty
+                                    && approval
+                                        .assignments
+                                        .iter()
+                                        .all(|grant| grant.module == decision.artifact.module))
+                            && approval
+                                .review
+                                .as_ref()
+                                .is_none_or(|review| review.validate().is_ok())
+                    })
+                })
+            }
+            _ => false,
+        };
+        if !formats_valid
             || self.root != root
             || !issued.all(|id| id != 0 && id <= self.serial && ids.insert(id))
             || !self.grants.iter().all(|item| valid_binding(&item.binding))
@@ -192,11 +292,21 @@ impl AuthorityRecord {
         switching: bool,
     ) -> Result<()> {
         for receipt in &generation.receipts {
-            self.check_reference(scope, receipt, receipt.verification)?;
+            self.check_reference(
+                scope,
+                receipt,
+                receipt.verification,
+                generation.requires_new_reader(),
+            )?;
         }
         for activation in &generation.active {
             for (id, trust) in &activation.trust {
-                self.check_reference(scope, generation.receipt(*id).ok_or_else(invalid)?, *trust)?;
+                self.check_reference(
+                    scope,
+                    generation.receipt(*id).ok_or_else(invalid)?,
+                    *trust,
+                    generation.requires_new_reader(),
+                )?;
             }
             for grant in self
                 .grants
@@ -219,6 +329,7 @@ impl AuthorityRecord {
         scope: &InstallScope,
         receipt: &super::model::Receipt,
         id: TrustId,
+        require_registration: bool,
     ) -> Result<()> {
         if id.0 > self.serial
             || self.grants.iter().any(|entry| entry.id.0 == id.0)
@@ -226,7 +337,8 @@ impl AuthorityRecord {
                 entry.id == id
                     && (entry.project.as_deref() != scope.project_root()
                         || entry.artifact != receipt.artifact
-                        || entry.origin != receipt.origin)
+                        || entry.origin != receipt.origin
+                        || (require_registration && !self.reference_matches_approval(id, receipt)))
             })
         {
             return Err(invalid());
@@ -234,20 +346,68 @@ impl AuthorityRecord {
         Ok(())
     }
 
+    fn reference_matches_approval(&self, id: TrustId, receipt: &super::model::Receipt) -> bool {
+        match self.registration(id) {
+            Some(approval) => {
+                receipt.registration == Some(approval.registration)
+                    && receipt.party == approval.party
+                    && receipt.review == approval.review
+                    && receipt.assignments == approval.assignments
+            }
+            None => receipt.origin != ArtifactOrigin::Catalog,
+        }
+    }
+
     fn issue(&mut self) -> Result<u64> {
         self.serial = self.serial.checked_add(1).ok_or_else(invalid)?;
         Ok(self.serial)
     }
 
-    fn trusted(&self, request: ArtifactRequest<'_>) -> Option<TrustId> {
-        self.trust
-            .iter()
-            .find(|item| {
-                item.project.as_deref() == request.scope.project_root()
-                    && item.artifact == *request.identity
-                    && item.origin == *request.origin
-            })
-            .map(|item| item.id)
+    fn trusted(
+        &self,
+        request: ArtifactRequest<'_>,
+        approval: Option<&RegisteredApproval>,
+    ) -> Option<TrustId> {
+        super::invariants::trusted(
+            self.trust
+                .iter()
+                .filter(|item| self.registration(item.id) == approval)
+                .map(|item| {
+                    (
+                        item.project.as_deref(),
+                        &item.artifact,
+                        &item.origin,
+                        item.id,
+                    )
+                }),
+            request.scope.project_root(),
+            request.identity,
+            request.origin,
+        )
+    }
+
+    fn remember(
+        &mut self,
+        request: ArtifactRequest<'_>,
+        approval: Option<RegisteredApproval>,
+    ) -> Result<TrustId> {
+        if let Some(id) = self.trusted(request, approval.as_ref()) {
+            return Ok(id);
+        }
+        let id = TrustId(self.issue()?);
+        self.trust.push(TrustDecision {
+            id,
+            project: request.scope.project_root().map(Path::to_owned),
+            artifact: request.identity.clone(),
+            origin: request.origin.clone(),
+        });
+        if let Some(binding) = approval {
+            self.version = REGISTERED_FORMAT;
+            self.registrations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(id, binding);
+        }
+        Ok(id)
     }
 }
 
@@ -358,7 +518,7 @@ impl AuthorityStore {
         guard.lock_shared().map_err(|_| storage())?;
         Ok(AuthorityLease {
             record: self.load()?,
-            lock: Some((guard, self.lock())),
+            lock: Some((guard, self.clone())),
         })
     }
 
@@ -482,19 +642,27 @@ impl AuthorityStore {
         self.change(|record| {
             requests
                 .iter()
-                .map(|request| {
-                    if let Some(id) = record.trusted(*request) {
-                        return Ok(id);
-                    }
-                    let id = TrustId(record.issue()?);
-                    record.trust.push(TrustDecision {
-                        id,
-                        project: request.scope.project_root().map(Path::to_owned),
-                        artifact: request.identity.clone(),
-                        origin: request.origin.clone(),
-                    });
-                    Ok(id)
-                })
+                .map(|request| record.remember(*request, None))
+                .collect()
+        })
+    }
+
+    /// Records trust for the exact approved install plan and its bound provenance.
+    ///
+    /// # Errors
+    /// Refuses approval for a different plan, state root, or supported writer.
+    pub fn trust_install(
+        &self,
+        plan: &InstallPlan,
+        approval: &InstallApproval,
+    ) -> Result<Vec<TrustId>> {
+        if plan.scope().scope().state_root() != self.root {
+            return Err(super::engine::approval_required());
+        }
+        let requests = plan.approved_catalog_requests(approval)?;
+        self.change(|record| {
+            requests
+                .map(|(request, approval)| record.remember(request, approval))
                 .collect()
         })
     }
@@ -557,7 +725,7 @@ impl AuthorityStore {
             return Ok(AuthorityListing::default());
         }
         self.change(|record| {
-            Ok(AuthorityListing {
+            let removed = AuthorityListing {
                 trust: record
                     .trust
                     .extract_if(.., |item| selection.trust(item))
@@ -566,7 +734,13 @@ impl AuthorityStore {
                     .grants
                     .extract_if(.., |item| selection.grant(item))
                     .collect(),
-            })
+            };
+            if let Some(registrations) = &mut record.registrations {
+                for decision in &removed.trust {
+                    registrations.remove(&decision.id);
+                }
+            }
+            Ok(removed)
         })
     }
 }
@@ -577,20 +751,25 @@ fn exists(path: &Path) -> Result<bool> {
 
 struct AuthorityLease {
     record: AuthorityRecord,
-    /// The held lock and its path, or `None` without a record.
-    lock: Option<(File, PathBuf)>,
+    /// The held lock and the root whose decisions were observed.
+    lock: Option<(File, AuthorityStore)>,
 }
 
 impl AuthorityLease {
-    /// Refuses a lease whose lock no longer excludes a change.
+    /// Refuse an earlier decision if the record changed under the same lock.
     ///
     /// The caller holds a scope gate, which repair of the lock waits for.
-    #[implements("FR-130-AC-8")]
+    #[implements("FR-130-AC-4", "FR-130-AC-8", "FR-064-AC-6")]
     fn confirm(&self) -> Result<()> {
-        match &self.lock {
-            Some((guard, path)) if !is_current(guard, path)? => Err(lock_missing()),
-            _ => Ok(()),
+        if let Some((guard, store)) = &self.lock {
+            if !is_current(guard, &store.lock())? {
+                return Err(lock_missing());
+            }
+            if store.load()? != self.record {
+                return Err(invalid());
+            }
         }
+        Ok(())
     }
 }
 
@@ -601,12 +780,33 @@ impl Authority for AuthorityStore {
 }
 
 impl AuthorityRead for AuthorityLease {
+    #[implements("FR-130-AC-8", "FR-064-AC-5")]
+    fn confirm_current(&self) -> Result<()> {
+        self.confirm()
+    }
+
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId> {
         self.confirm()?;
         if request.scope.state_root() != self.record.root {
             return Err(untrusted());
         }
-        self.record.trusted(request).ok_or_else(untrusted)
+        self.record.trusted(request, None).ok_or_else(untrusted)
+    }
+
+    fn registered_authorization(
+        &self,
+        request: ArtifactRequest<'_>,
+        approval: &RegisteredApproval,
+    ) -> Result<TrustId> {
+        self.confirm()?;
+        if request.scope.state_root() != self.record.root
+            || *request.origin != ArtifactOrigin::Catalog
+        {
+            return Err(untrusted());
+        }
+        self.record
+            .trusted(request, Some(approval))
+            .ok_or_else(untrusted)
     }
 
     #[implements("FR-130-AC-3", "FR-064-AC-6")]
@@ -622,16 +822,29 @@ impl AuthorityRead for AuthorityLease {
             .iter()
             .map(|item| &item.binding)
             .find(|item| {
-                binding.scope.state_root() == self.record.root
-                    && binding.contribution.kind == ContributionKind::Command
-                    && command.first().map(String::as_str)
-                        == Some(binding.contribution.name.as_str())
-                    && item.project.as_deref() == binding.scope.project_root()
-                    && item.module == binding.module
-                    && item.receipt == binding.receipt
-                    && item.activation == binding.activation
-                    && item.command == command
-                    && item.operation == *operation
+                super::invariants::grants(
+                    binding.scope.state_root(),
+                    self.record.root.as_path(),
+                    (binding.contribution.kind == ContributionKind::Command)
+                        .then_some(binding.contribution.name.as_str()),
+                    command,
+                    (
+                        binding.scope.project_root(),
+                        &binding.module,
+                        &binding.receipt,
+                        &binding.activation,
+                        command,
+                        operation,
+                    ),
+                    (
+                        item.project.as_deref(),
+                        &item.module,
+                        &item.receipt,
+                        &item.activation,
+                        item.command.as_slice(),
+                        &item.operation,
+                    ),
+                )
             })
             .map(|item| OperationGrant {
                 operation: item.operation.clone(),
@@ -683,9 +896,127 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(20);
 
+    #[trace("FR-060-AC-3", "FR-060-AC-4", "FR-214-AC-11")]
+    #[test]
+    fn authority_registration_wire_rejects_null_and_repeated_ids() {
+        let temporary = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(temporary.path()).unwrap();
+        let authority = AuthorityStore::new(&scope);
+        let identity = artifact("reader");
+        let origin = ArtifactOrigin::Link {
+            directory: temporary.path().to_owned(),
+        };
+        authority
+            .trust(&[ArtifactRequest {
+                scope: &scope,
+                identity: &identity,
+                origin: &origin,
+            }])
+            .unwrap();
+        let file = authority.record();
+        let legacy = fs::read(&file).unwrap();
+        let mut version_one: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        version_one["registrations"] = serde_json::Value::Null;
+        fs::write(&file, serde_json::to_vec(&version_one).unwrap()).unwrap();
+        assert_eq!(
+            authority.load().unwrap_err().code(),
+            LifecycleCode::StateInvalid
+        );
+
+        let approval = json!({
+            "registration": vec![0; 32],
+            "party": "community",
+            "review": null,
+            "assignments": [],
+        });
+        let duplicate = format!(r#"{{"1":{approval},"1":{approval}}}"#);
+        let mut deserializer = serde_json::Deserializer::from_str(&duplicate);
+        let error = registered_decisions(&mut deserializer).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate catalog approval trust ID")
+        );
+        fs::write(&file, legacy).unwrap();
+        assert!(
+            !super::super::window::rollback_guard(scope.state_root())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "catalog-writer-draft")]
+    #[trace("FR-060-AC-6", "FR-214-AC-11")]
+    #[test]
+    fn draft_trust_binds_exact_provenance_and_blocks_v1_rollback_even_after_revocation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(temporary.path()).unwrap();
+        let authority = AuthorityStore::new(&scope);
+        let mut identity = artifact("reader");
+        identity.source = CatalogSourceId::try_new("fixture").unwrap();
+        let request = ArtifactRequest {
+            scope: &scope,
+            identity: &identity,
+            origin: &ArtifactOrigin::Catalog,
+        };
+        let approved = RegisteredApproval {
+            registration: [1; 32],
+            party: crate::ModuleOrigin::Community,
+            review: None,
+            assignments: Vec::new(),
+        };
+        let renamed = RegisteredApproval {
+            registration: [2; 32],
+            ..approved.clone()
+        };
+        let id = authority
+            .change(|record| record.remember(request, Some(approved.clone())))
+            .unwrap();
+        {
+            let reader = authority.read().unwrap();
+            assert_eq!(
+                reader.registered_authorization(request, &approved).unwrap(),
+                id
+            );
+            assert_eq!(
+                reader
+                    .registered_authorization(request, &renamed)
+                    .unwrap_err()
+                    .code(),
+                LifecycleCode::TrustDenied
+            );
+            assert_eq!(
+                reader.authorization(request).unwrap_err().code(),
+                LifecycleCode::TrustDenied
+            );
+        }
+        let file = authority.record();
+        let before = fs::read(&file).unwrap();
+        assert_eq!(
+            super::super::window::rollback_guard(scope.state_root())
+                .unwrap_err()
+                .code(),
+            LifecycleCode::RollbackIncompatible
+        );
+        assert_eq!(fs::read(&file).unwrap(), before);
+        authority
+            .revoke(&Revocation::Artifact(identity.digest))
+            .unwrap();
+        assert!(authority.listing().unwrap().is_empty());
+        let record = authority.load().unwrap();
+        assert!(record.requires_new_reader());
+        assert!(record.registrations.unwrap().is_empty());
+        assert_eq!(
+            super::super::window::rollback_guard(scope.state_root())
+                .unwrap_err()
+                .code(),
+            LifecycleCode::RollbackIncompatible
+        );
+    }
+
     fn artifact(name: &str) -> ArtifactIdentity {
         serde_json::from_value(json!({
-            "source": "fixture", "module": format!("fixture/{name}"), "version": "1.0.0",
+            "source": "local-link", "module": format!("fixture/{name}"), "version": "1.0.0",
             "platform": "linux/x86_64", "digest": format!("sha256:{}", "a".repeat(64)),
         }))
         .unwrap()
@@ -698,10 +1029,13 @@ mod tests {
         let scope = InstallScope::user(temporary.path()).unwrap();
         let store = AuthorityStore::new(&scope);
         let tool = artifact("tool");
+        let origin = ArtifactOrigin::Link {
+            directory: temporary.path().to_owned(),
+        };
         let request = ArtifactRequest {
             scope: &scope,
             identity: &tool,
-            origin: &ArtifactOrigin::Catalog,
+            origin: &origin,
         };
         let refused = || {
             let lease = store.read().unwrap();
@@ -714,7 +1048,7 @@ mod tests {
                 id,
                 project: Some(temporary.path().join("project")),
                 artifact: artifact("other"),
-                origin: ArtifactOrigin::Catalog,
+                origin: origin.clone(),
             });
             Ok(id)
         };

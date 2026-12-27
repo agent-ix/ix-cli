@@ -24,6 +24,9 @@ use tempfile::TempDir;
 
 const SCHEMAS: [Namespace; 2] = [CORE, LOCAL];
 
+#[path = "support/private_fs.rs"]
+mod private_fs;
+
 struct Fixture(TempDir);
 
 impl Fixture {
@@ -60,15 +63,54 @@ fn empty_env(_name: &str) -> Option<OsString> {
 }
 
 fn write_private(path: &Path, yaml: &str) -> std::io::Result<()> {
-    fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
-    let mut options = File::options();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    std::io::Write::write_all(&mut options.open(path)?, yaml.as_bytes())
+    private_fs::write(path, yaml.as_bytes(), false)
+}
+
+#[cfg(unix)]
+#[trace("FR-075-AC-3", "FR-077-AC-3")]
+#[test]
+fn group_writable_settings_directory_reports_the_chmod_remedy() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new()?;
+    let settings = "concurrency:\n  dockerPull: 9\n";
+    let file = fixture.yaml("user/config.d/local.yaml", settings)?;
+    let directory = fixture.path("user/config.d");
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o775))?;
+    let store = fixture.store(true)?;
+
+    let error = store
+        .snapshot("local", &empty_env, &[])
+        .err()
+        .expect("an unsafe directory must not silently yield defaults");
+    assert!(matches!(
+        &error,
+        ConfigError::UnsafeDirectoryPermissions(path) if path == &directory
+    ));
+    assert_eq!(error.code(), ErrorCode::UnsafePermissions);
+    let message = error.to_string();
+    assert!(message.contains(directory.to_str().expect("fixture directory")));
+    assert!(message.contains("chmod 755"));
+    assert!(message.contains("chmod 700"));
+    let report = store.diagnostic_snapshot("local", &empty_env, &[])?;
+    assert!(matches!(
+        &report.files()[0].state,
+        FileState::Invalid(ConfigError::UnsafeDirectoryPermissions(path)) if path == &directory
+    ));
+    assert_eq!(
+        fs::metadata(&directory)?.permissions().mode() & 0o777,
+        0o775
+    );
+    assert_eq!(fs::read_to_string(&file)?, settings);
+
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+    let repaired = store.snapshot("local", &empty_env, &[])?;
+    assert_eq!(repaired.get("concurrency.dockerPull"), Some(&json!(9)));
+    assert_eq!(
+        repaired.origins("concurrency.dockerPull"),
+        BTreeSet::from([Origin::User])
+    );
+    Ok(())
 }
 
 #[trace("FR-075-AC-1")]

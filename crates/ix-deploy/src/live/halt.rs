@@ -15,13 +15,14 @@ use serde_json::{Value, json};
 
 use super::{DeployEvent, LiveSession, is_owned, metadata, recorded};
 use crate::error::{conflict, unavailable};
-use crate::gate::{Admission, Operation};
+use crate::gate::{self, Admission, Operation};
 use crate::kube::object_version;
 use crate::plan::{UNREADABLE, refusal};
 use crate::revision::{self, Revision, RevisionState};
 use crate::{
-    DeployError, DeployErrorCode, Effect, EffectKind, EffectOwner, ObjectKey, ObjectObservation,
-    ReleaseKey, RenderMode, RenderScope, WritePrecondition, admit_effects,
+    DeployCompletion, DeployError, DeployErrorCode, DeployState, Effect, EffectKind, EffectOwner,
+    ObjectKey, ObjectObservation, ReleaseKey, RenderMode, RenderScope, WritePrecondition,
+    admit_effects,
 };
 
 const CLAIM_LIMIT: Duration = Duration::from_secs(120);
@@ -50,7 +51,7 @@ pub enum HaltOutcome {
 }
 
 /// Result for one selected release.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct HaltRow {
     /// Selected release.
     pub key: ReleaseKey,
@@ -67,7 +68,7 @@ pub struct HaltRow {
 }
 
 /// Result of a halt.
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct HaltReport {
     /// One row for each selected release in halt order.
     pub releases: Vec<HaltRow>,
@@ -98,10 +99,21 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     /// Refuses uncertain release history or an unconfirmed uninstall.
     #[implements("FR-162-AC-13")]
     pub fn remove_release(&mut self, key: &ReleaseKey) -> Result<HaltOutcome, DeployError> {
-        crate::gate::require_supported_platform()?;
-        self.check_helm()?;
-        self.check_interrupted()?;
-        self.uninstall(key, None, &mut Vec::new())
+        let result = gate::require_supported_platform()
+            .and_then(|()| self.check_helm())
+            .and_then(|()| self.check_interrupted())
+            .and_then(|()| self.uninstall(key, None, None, &mut Vec::new()));
+        let state = match &result {
+            Ok(HaltOutcome::Removed) => ReleaseState::Halted {},
+            Ok(HaltOutcome::Absent) => ReleaseState::Absent {},
+            Ok(HaltOutcome::Failed) | Err(_) => UNREADABLE,
+        };
+        self.observe_halt(key, state);
+        self.progress
+            .event(DeployEvent::Finished(DeployCompletion::Remove(
+                result.as_ref().copied().map_err(DeployError::code),
+            )));
+        result
     }
 
     /// Remove the selected releases in order and, when requested, their volume claims.
@@ -114,14 +126,27 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         releases: &[HaltTarget],
         delete_claims: bool,
     ) -> Result<HaltReport, DeployError> {
-        crate::gate::require_supported_platform()?;
+        let result = self.halt_releases(releases, delete_claims);
+        self.progress
+            .event(DeployEvent::Finished(DeployCompletion::Halt(
+                result.as_ref().cloned().map_err(DeployError::code),
+            )));
+        result
+    }
+
+    fn halt_releases(
+        &mut self,
+        releases: &[HaltTarget],
+        delete_claims: bool,
+    ) -> Result<HaltReport, DeployError> {
+        gate::require_supported_platform()?;
         self.check_helm()?;
         let mut report = HaltReport::default();
         for target in releases {
             let mut kept = Vec::new();
             let result = self
                 .check_interrupted()
-                .and_then(|()| self.uninstall(&target.key, Some(&target.chart), &mut kept));
+                .and_then(|()| self.uninstall(&target.key, Some(&target.chart), None, &mut kept));
             let (outcome, error) = match result {
                 Ok(outcome) => (outcome, None),
                 Err(error) => (HaltOutcome::Failed, Some(error)),
@@ -131,6 +156,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 HaltOutcome::Absent => ReleaseState::Absent {},
                 HaltOutcome::Failed => self.remaining(target),
             };
+            self.observe_halt(&target.key, state);
             report.releases.push(HaltRow {
                 key: target.key.clone(),
                 outcome,
@@ -163,6 +189,12 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         Ok(report)
     }
 
+    fn observe_halt(&mut self, key: &ReleaseKey, state: ReleaseState) {
+        if let Some(previous) = self.event_states.remove(key) {
+            self.transition(key, Some(previous), DeployState::Observed(state));
+        }
+    }
+
     /// The state of a release whose halt failed. A halt selects no intent.
     #[implements("FR-210-AC-3")]
     fn remaining(&self, HaltTarget { key, chart }: &HaltTarget) -> ReleaseState {
@@ -182,14 +214,24 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     }
 
     #[implements("FR-161-AC-3", "FR-161-AC-8")]
-    fn uninstall(
+    pub(super) fn uninstall(
         &mut self,
         key: &ReleaseKey,
         expected_chart: Option<&str>,
+        expected_tunnel: Option<&super::TunnelRevision>,
         kept: &mut Vec<ObjectKey>,
     ) -> Result<HaltOutcome, DeployError> {
-        crate::gate::require_supported_platform()?;
+        gate::require_supported_platform()?;
         let revisions = self.revisions(key)?;
+        if let Some(expected) = expected_tunnel
+            && !revisions
+                .last()
+                .is_some_and(|revision| expected.matches(revision))
+        {
+            return Err(conflict(
+                "The observed tunnel release revision changed before admission.",
+            ));
+        }
         let Some(last) = revisions.last() else {
             return Ok(HaltOutcome::Absent);
         };
@@ -199,7 +241,6 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         if revision::current(chart, &revisions).err() == Some(ReleaseUnknown::ForeignOwner) {
             return Err(refusal(key, ReleaseUnknown::ForeignOwner));
         }
-        self.progress.event(DeployEvent::Halting(key.clone()));
         let scope = recorded(key, last, RenderMode::Uninstall)?;
         let hooks = recorded_hooks(key, last)?;
         let observed = self.observe_objects(key, scope.objects(), &hooks)?;
@@ -274,6 +315,8 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 operation: Operation::Uninstall,
             },
             args.to_vec(),
+            None,
+            DeployState::Halting,
         )?;
         if self.revisions(key)?.is_empty() {
             Ok(HaltOutcome::Removed)
@@ -323,7 +366,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         Ok(())
     }
 
-    fn check_interrupted(&self) -> Result<(), DeployError> {
+    pub(super) fn check_interrupted(&self) -> Result<(), DeployError> {
         self.executor.check_cancelled().map_err(|_| interrupted())
     }
 

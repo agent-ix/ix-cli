@@ -48,7 +48,7 @@ The host SHALL construct a `TenantGrant` only when the subject, tenant, scopes a
 
 Lookup returns `account_state` as `pending` or `claimed` with the user and tenant. A user outside the granted tenant and an unknown user produce the same `user_not_found` reply. `tenant add` therefore names the user directly, because lookup cannot return someone who is not yet a member. The host discards any session token in an acceptance reply. The single membership write scope covers add, set-default and remove within the granted tenant.
 
-`rotate-password` uses the same transport. It sends the password grant to `/api/v1/token` on auth-service. It then sends the returned rotate token in the operator header to `POST /users/me/password` on identity. Neither request uses the exchange. `config email test` has no operation in this contract and keeps its typed refusal.
+`rotate-password` uses the same transport. It sends the password grant to `/api/v1/token` on auth-service. It then sends the returned rotate token in the operator header to `POST /users/me/password` on identity. Neither request uses the exchange. `config email test` is outside this routine operator contract. It requires the elevated settings principal and uses a revision-matched ready identity pod and a one-shot loopback port-forward under [FR-103](./FR-103-reconcile-local-identity-configuration.md). It SHALL NOT use an operator grant or public ingress. The endpoint remains an integration and fixture contract until a backend release supplies it.
 
 ### Reply shapes
 

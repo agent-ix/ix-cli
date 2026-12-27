@@ -654,9 +654,20 @@ impl Plan {
         "FR-111-AC-1",
         "FR-111-AC-3",
         "FR-113-AC-1",
+        "FR-120-AC-3",
         "FR-210-AC-2"
     )]
     pub fn apply(
+        &self,
+        provider: &mut impl ApplySession,
+        continue_on_error: bool,
+    ) -> Result<Vec<ApplyReport>, DeployError> {
+        let result = self.apply_releases(provider, continue_on_error);
+        provider.operation_finished(result.as_deref().map_err(DeployError::code));
+        result
+    }
+
+    fn apply_releases(
         &self,
         provider: &mut impl ApplySession,
         continue_on_error: bool,
@@ -738,6 +749,7 @@ impl Plan {
                 )));
             }
         }
+        provider.preflight_complete()?;
         let mut outcomes = BTreeMap::new();
         let mut reports = Vec::with_capacity(self.releases.len());
         let mut stopped = false;
@@ -1081,6 +1093,14 @@ pub trait ApplySession {
         ))
     }
 
+    /// Finish read-only admission before a provider performs deployment prerequisites.
+    ///
+    /// # Errors
+    /// Returns a typed refusal before the first release effect.
+    fn preflight_complete(&mut self) -> Result<(), DeployError> {
+        Ok(())
+    }
+
     /// Observe one release under the same cluster guard.
     ///
     /// # Errors
@@ -1111,6 +1131,9 @@ pub trait ApplySession {
 
     /// Receive the final report of each planned release in order.
     fn finished(&mut self, _report: &ApplyReport) {}
+
+    /// Receive the terminal report or the stable code of a whole-plan refusal.
+    fn operation_finished(&mut self, _result: Result<&[ApplyReport], DeployErrorCode>) {}
 
     /// Verify remaining workload effects for one confirmed Helm revision.
     ///
@@ -1171,7 +1194,7 @@ impl Outcome {
 }
 
 /// Redacted result for one planned release.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ApplyReport {
     /// Release selected by the validated plan.
     pub key: ReleaseKey,

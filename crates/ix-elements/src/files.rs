@@ -30,17 +30,24 @@ pub(crate) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     File::open(path)?
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len()).map_or(true, |length| length > MAX_FILE_BYTES) {
+    check_size(bytes.len())?;
+    Ok(Some(bytes))
+}
+
+/// A replacement must fit the same bound as the file the next invocation opens.
+fn check_size(size: usize) -> io::Result<()> {
+    if u64::try_from(size).map_or(true, |length| length > MAX_FILE_BYTES) {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             "the file exceeds 1 MiB",
         ));
     }
-    Ok(Some(bytes))
+    Ok(())
 }
 
 /// Replaces `path` atomically. Its parent directory must exist.
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    check_size(bytes.len())?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;

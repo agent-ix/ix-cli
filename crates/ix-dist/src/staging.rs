@@ -43,7 +43,8 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
     let contents = record.contents(candidate)?;
 
     let revisions = root.join("revisions");
-    fs::create_dir_all(&revisions).map_err(Error::storage(&revisions))?;
+    ensure_owned_directory(root)?;
+    ensure_owned_directory(&revisions)?;
     let directory = revisions.join(&record.revision);
     let mut temporary = None;
     if directory.exists() {
@@ -95,7 +96,7 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
         fs::write(pending.join(RECORD), json).map_err(Error::storage(&pending))?;
         temporary = Some(stage);
     }
-    activate(root, &record.revision, temporary.as_ref())?;
+    activate(root, &record.revision, temporary.as_ref(), true)?;
     Ok(record.clone())
 }
 
@@ -109,19 +110,24 @@ pub fn rollback(root: &Path, revision: &str) -> Result<()> {
         let message = format!("{revision} is not installed in {}", root.display());
         return Err(Error::new(Code::Storage, message));
     }
-    activate(root, revision, None)
+    activate(root, revision, None, false)
 }
 
-fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) -> Result<()> {
+fn activate(
+    root: &Path,
+    revision: &str,
+    pending: Option<&tempfile::TempDir>,
+    first_install_allowed: bool,
+) -> Result<()> {
     // Serialize staging operations independently of operator publications.
     let directory = root.join("bin");
-    fs::create_dir_all(&directory).map_err(Error::storage(&directory))?;
+    ensure_owned_directory(&directory)?;
     let link = root.join("bin").join(BINARY);
     let relative = |revision: &str| Path::new("../revisions").join(revision).join(BINARY);
     let installed = root.join("revisions").join(revision);
     let incoming = pending.map(|stage| stage.path().join(revision));
     let binary = incoming.as_deref().unwrap_or(&installed).join(BINARY);
-    let current = match fs::read_link(&link) {
+    let (current, expected_selector) = match fs::read_link(&link) {
         Ok(current) => {
             let active = revision_of_link(&current)?;
             if active == revision {
@@ -131,13 +137,17 @@ fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) ->
                 installed_record(&binary)?;
                 return Ok(());
             }
-            Some(current)
+            (Some(current.clone()), Some(current))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if pending.is_none() || existing_installation(root)? {
-                return Err(incompatible("an installed revision has no active selector"));
+            if !first_install_allowed {
+                return Err(incompatible("native rollback requires an active revision"));
             }
-            None
+            // A revision can already be published if a prior first install stopped before
+            // its selector rename. The requested target was fully verified above, so an
+            // absent selector remains a first-install activation even when orphan revisions
+            // are present; managed state compatibility is still checked by admit_switch.
+            (None, None)
         }
         Err(error) => return Err(Error::storage(&link)(error)),
     };
@@ -151,11 +161,25 @@ fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) ->
     let staged = stage.path().join(BINARY);
     symlink(relative(revision), &staged).map_err(Error::storage(&staged))?;
     proof.confirm()?;
-    confirm_selector(&link, current.as_deref())?;
+    confirm_selector(&link, expected_selector.as_deref())?;
     if let Some(incoming) = incoming {
         fs::rename(&incoming, &installed).map_err(Error::storage(&installed))?;
     }
     fs::rename(&staged, &link).map_err(Error::storage(&link))
+}
+
+/// Creates a staging directory and refuses a file or symlink at its boundary.
+fn ensure_owned_directory(path: &Path) -> Result<()> {
+    fs::create_dir_all(path).map_err(Error::storage(path))?;
+    let metadata = fs::symlink_metadata(path).map_err(Error::storage(path))?;
+    if metadata.file_type().is_dir() {
+        Ok(())
+    } else {
+        Err(Error::new(
+            Code::Storage,
+            format!("{} is not an owned directory", path.display()),
+        ))
+    }
 }
 
 fn confirm_selector(link: &Path, current: Option<&Path>) -> Result<()> {
@@ -164,16 +188,6 @@ fn confirm_selector(link: &Path, current: Option<&Path>) -> Result<()> {
         (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => Err(incompatible("the active selector changed during preflight")),
     }
-}
-
-fn existing_installation(root: &Path) -> Result<bool> {
-    for entry in root.join("revisions").read_dir().map_err(incompatible)? {
-        let name = entry.map_err(incompatible)?.file_name();
-        if name.to_str().is_some_and(valid_revision) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Reads the relative link shape that `activate` itself emits.

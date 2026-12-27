@@ -23,6 +23,8 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+#[path = "lifecycle/events.rs"]
+mod events;
 #[path = "lifecycle/bootstrap.rs"]
 mod bootstrap;
 #[path = "lifecycle/power_and_teardown.rs"]

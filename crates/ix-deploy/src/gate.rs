@@ -7,58 +7,49 @@ mod http;
 mod narrow;
 mod policy;
 mod protobuf;
+#[cfg(test)]
+#[path = "gate/request_tests.rs"]
+mod request_tests;
+mod workers;
 
-use std::path::Path;
-
-#[cfg(unix)]
 use std::fmt::Write as _;
-#[cfg(unix)]
-use std::fs::{OpenOptions, Permissions};
-#[cfg(unix)]
 use std::io::{self, Write as _};
-#[cfg(unix)]
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-#[cfg(unix)]
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
 use std::sync::{Mutex, PoisonError};
-#[cfg(unix)]
 use std::thread;
+use std::time::{Duration, Instant};
 
-use ix_cluster::KubernetesApi;
+use ix_cluster::{ApiReply, ApiRequest, Error, ErrorCode, KubernetesApi};
 use ix_trace_rs::implements;
-#[cfg(unix)]
 use serde_json::json;
-#[cfg(unix)]
 use tempfile::TempDir;
-#[cfg(unix)]
 use zeroize::Zeroizing;
 
-#[cfg(unix)]
 use policy::Policy;
 pub(crate) use policy::{Admission, Operation, Verdict};
 #[cfg(test)]
 pub(crate) use protobuf::decode;
+use workers::{Connection, Connections, Stop};
 
 use crate::DeployError;
 use crate::error::unavailable;
 
-/// Check whether a guarded Helm command can protect its invocation kubeconfig.
-#[cfg(unix)]
-pub(crate) fn require_supported_platform() -> Result<(), DeployError> {
-    Ok(())
-}
-
-/// Refuse before any live operation mutates cluster state when the temporary
-/// kubeconfig cannot be kept private on this platform.
-#[cfg(not(unix))]
+/// Refuse a guarded Helm command on a platform where its temporary kubeconfig cannot be
+/// kept private to the owner.
+///
+/// # Errors
+/// Fails on every platform without Unix file modes.
 #[implements("FR-160-AC-10")]
 pub(crate) fn require_supported_platform() -> Result<(), DeployError> {
-    Err(unavailable(
-        "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
-    ))
+    if cfg!(unix) {
+        Ok(())
+    } else {
+        Err(unavailable(
+            "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
+        ))
+    }
 }
 
 /// Run one command against an endpoint that forwards only its admitted requests.
@@ -67,8 +58,8 @@ pub(crate) fn require_supported_platform() -> Result<(), DeployError> {
 /// endpoint ended when this returns.
 ///
 /// # Errors
-/// Fails before the command starts when the endpoint cannot be created.
-#[cfg(unix)]
+/// Fails before the command starts when the platform is unsupported or the endpoint
+/// cannot be created.
 #[implements("FR-160-AC-1", "FR-160-AC-7")]
 pub(crate) fn run<T>(
     api: &dyn KubernetesApi,
@@ -76,80 +67,46 @@ pub(crate) fn run<T>(
     context: &str,
     command: impl FnOnce(&Path) -> T,
 ) -> Result<(T, Verdict), DeployError> {
+    require_supported_platform()?;
     let failure = || unavailable("Cannot open the guarded Helm endpoint.");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| failure())?;
+    listener.set_nonblocking(true).map_err(|_| failure())?;
     let address = listener.local_addr().map_err(|_| failure())?;
     let token = token().ok_or_else(failure)?;
     let config = kubeconfig(address, context, &token).map_err(|_| failure())?;
-    let policy = Mutex::new(Policy::new(api, admission));
-    let stopped = AtomicBool::new(false);
+    let connections = Connections::default();
+    let policy = Mutex::new(Policy::new(
+        RequestApi::new(api, connections.stopped(), Instant::now()),
+        admission,
+    ));
     let result = thread::scope(|scope| {
-        let _stop = Stop {
-            flag: &stopped,
-            address,
-        };
-        scope.spawn(|| {
-            for connection in listener.incoming() {
-                if stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(connection) = connection {
-                    let (policy, token) = (&policy, token.as_str());
-                    scope.spawn(move || {
-                        // A broken client connection has no reader for a diagnostic.
-                        let _ = serve(connection, policy, api, token);
-                    });
-                }
-            }
+        let live = &connections;
+        let (policy, token) = (&policy, token.as_str());
+        let accept = scope.spawn(move || {
+            workers::accept(&listener, live, |connection| {
+                scope.spawn(move || {
+                    // A broken client connection has no reader for a diagnostic.
+                    let _ = serve(connection, policy, api, token);
+                });
+            });
         });
+        let _stop = Stop::new(&connections, accept.thread());
         command(&config.path().join(CONFIG))
     });
     let policy = policy.into_inner().unwrap_or_else(PoisonError::into_inner);
     Ok((result, policy.verdict()))
 }
 
-/// Refuse to expose credential-bearing Helm configuration when the platform's
-/// temporary-file API cannot establish the owner-only permissions used by the gate.
-#[cfg(not(unix))]
-#[implements("FR-160-AC-10")]
-pub(crate) fn run<T>(
-    _api: &dyn KubernetesApi,
-    _admission: Admission<'_>,
-    _context: &str,
-    _command: impl FnOnce(&Path) -> T,
-) -> Result<(T, Verdict), DeployError> {
-    require_supported_platform()?;
-    Err(unavailable(
-        "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
-    ))
-}
-
-/// Ends the accept loop, also when the command panics.
-#[cfg(unix)]
-struct Stop<'a> {
-    flag: &'a AtomicBool,
-    address: SocketAddr,
-}
-
-#[cfg(unix)]
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        self.flag.store(true, Ordering::Release);
-        // The accept loop reads the flag after each connection.
-        let _ = TcpStream::connect(self.address);
-    }
-}
-
-#[cfg(unix)]
-fn serve(
-    mut connection: TcpStream,
-    policy: &Mutex<Policy<'_>>,
-    api: &dyn KubernetesApi,
+fn serve<'a>(
+    mut connection: Connection<'a>,
+    policy: &Mutex<Policy<'a>>,
+    api: &'a dyn KubernetesApi,
     token: &str,
 ) -> io::Result<()> {
     let answer = match http::Request::read(&mut connection)? {
         Some(mut request) => {
             if request.redeem(token) {
+                let api = RequestApi::new(api, connection.stopped(), connection.deadline());
                 policy::answer(policy, api, &request)
             } else {
                 policy::Answer::refused(401, "The request has no invocation token.")
@@ -161,7 +118,46 @@ fn serve(
     connection.flush()
 }
 
-#[cfg(unix)]
+/// Once shutdown starts, no subsequent retry may reach the API. An already issued
+/// request has a short transport budget and still settles before the guard is released.
+#[derive(Clone, Copy)]
+struct RequestApi<'a> {
+    api: &'a dyn KubernetesApi,
+    stopped: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl<'a> RequestApi<'a> {
+    const fn new(api: &'a dyn KubernetesApi, stopped: &'a AtomicBool, deadline: Instant) -> Self {
+        Self {
+            api,
+            stopped,
+            deadline,
+        }
+    }
+}
+
+impl KubernetesApi for RequestApi<'_> {
+    fn send(&self, request: ApiRequest<'_>) -> Result<ApiReply, Error> {
+        const UPSTREAM_LIMIT: Duration = Duration::from_secs(10);
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(Error::new(
+                ErrorCode::Interrupted,
+                "The Helm endpoint has stopped.",
+            ));
+        }
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "The Helm request deadline elapsed.",
+            ));
+        }
+        self.api
+            .send_until(request, self.deadline.min(now + UPSTREAM_LIMIT))
+    }
+}
+
 fn token() -> Option<Zeroizing<String>> {
     let mut bytes = Zeroizing::new([0_u8; 32]);
     aws_lc_rs::rand::fill(bytes.as_mut_slice()).ok()?;
@@ -173,7 +169,6 @@ fn token() -> Option<Zeroizing<String>> {
 }
 
 /// File name of the kubeconfig in its private directory.
-#[cfg(unix)]
 const CONFIG: &str = "config";
 
 /// Name the endpoint with the token as its base path.
@@ -181,12 +176,8 @@ const CONFIG: &str = "config";
 /// Kubernetes clients send user credentials only to a TLS server, but they keep the base
 /// path of a plain one in every request.
 /// The directory also takes the discovery cache of Helm and ends with the command.
-#[cfg(unix)]
 fn kubeconfig(address: SocketAddr, context: &str, token: &str) -> io::Result<TempDir> {
     const NAME: &str = "ix";
-    let directory = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
     let config = json!({
         "apiVersion": "v1",
         "kind": "Config",
@@ -195,12 +186,30 @@ fn kubeconfig(address: SocketAddr, context: &str, token: &str) -> io::Result<Tem
         "contexts": [{"name": context, "context": {"cluster": NAME, "user": NAME}}],
         "users": [{"name": NAME, "user": {}}],
     });
+    private_directory(&config.to_string())
+}
+
+/// Write the kubeconfig as an owner-only file in an owner-only temporary directory.
+#[cfg(unix)]
+fn private_directory(config: &str) -> io::Result<TempDir> {
+    use std::fs::{OpenOptions, Permissions};
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let directory = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(directory.path().join(CONFIG))?;
-    file.write_all(config.to_string().as_bytes())?;
+    file.write_all(config.as_bytes())?;
     file.flush()?;
     Ok(directory)
+}
+
+/// Write nothing where the file system API cannot restrict access to the owner.
+#[cfg(not(unix))]
+fn private_directory(_config: &str) -> io::Result<TempDir> {
+    Err(io::ErrorKind::Unsupported.into())
 }

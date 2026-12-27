@@ -1,5 +1,10 @@
 # Manage users in the local cluster
 
+The first Rust release has no configured live identity backend. Its `ix local
+auth` command group is unavailable. The contracts and examples below describe
+the intended local integration and do not indicate that auth is live in that
+release.
+
 `ix local auth` manages users, invitations, passwords and tenant membership in
 the identity service of your local cluster. Run the commands on the computer
 that has the kubeconfig of that cluster.

@@ -291,9 +291,27 @@ impl<'a, E: Executor> Provider<'a, E> {
         release: &InstalledRelease,
         entry: Option<&str>,
     ) -> Result<ReleaseView, Error> {
-        let values = self.values(release, release.revision)?;
-        let mut view = decode_values(&values, release, entry)?;
+        let view = self.view_values(release, entry)?;
         let ingresses = self.ingresses()?;
+        Ok(self.with_ingresses(view, release, &ingresses))
+    }
+
+    pub(crate) fn view_values(
+        &self,
+        release: &InstalledRelease,
+        entry: Option<&str>,
+    ) -> Result<ReleaseView, Error> {
+        let values = self.values(release, release.revision)?;
+        decode_values(&values, release, entry)
+    }
+
+    #[implements("FR-212-AC-1", "FR-212-AC-2")]
+    pub(crate) fn with_ingresses(
+        &self,
+        mut view: ReleaseView,
+        release: &InstalledRelease,
+        ingresses: &[Ingress],
+    ) -> ReleaseView {
         let owned = |ingress: &Ingress| ingress.is_owned_by(release);
         let main = ingresses
             .iter()
@@ -315,7 +333,7 @@ impl<'a, E: Executor> Provider<'a, E> {
                 same_release: owned(ingress),
             })
             .collect();
-        Ok(view)
+        view
     }
 
     /// Change only the given values of a release at its installed chart version.

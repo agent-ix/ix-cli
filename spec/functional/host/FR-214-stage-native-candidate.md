@@ -76,6 +76,26 @@ The evidence shall identify which binary wrote each state and which binaries
 can read and enforce it. Native rebuild and platform rollout retain their
 independent release gates.
 
+### Draft format checkpoint
+
+A private catalog writer qualification build reports authority and module
+generation format 2. The native staging path for the pinned window retains
+its audited ceiling of 1, including on an empty root. It refuses to stage or
+switch an unapproved v2 writer through that path. A root after its first
+v2 authority write or generation publication is ineligible for a switch back
+to `rust-v0.1.0`. An inspected retained v2 generation blocks the switch even
+if another generation is selected. The refusal preserves the active link and
+all state. A clean v1-only root with ordinary linked receipts remains subject
+to the existing rollback checks.
+
+Before this draft can become a supported candidate, approve a new rollback
+reader and recovery plan, bind its exact revision and format capability, and
+qualify the positive and negative cases of AC-9 through AC-11 with real
+binaries. Include a partially completed catalog approval, exact registered
+dependency closure, grant and trust revocations, and a damaged or refused
+publication. Retain the v1 backup and qualification fixtures independently
+of the disposable draft writer root.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |

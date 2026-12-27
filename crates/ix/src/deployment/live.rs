@@ -4,6 +4,7 @@
 //! Live deployment under one cluster guard (FR-109 through FR-113 and FR-162).
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -15,10 +16,11 @@ use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
 use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, ReleaseState};
 use ix_deploy::{
-    ApplyReport, DeployError, Helm, LiveOptions, LiveParts, LiveSession, ModuleReceipts, Outcome,
-    Plan,
+    ApplyReport, DeployError, DeployEvent, Helm, LiveOptions, LiveParts, LiveSession,
+    ModuleReceipts, Outcome, Plan,
 };
 use ix_discovery::{ChartSource, PublicChartSource};
+use ix_lifecycle::EventSink;
 use ix_marketplace::lifecycle::{CanonicalAdmission, Installer};
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
@@ -65,12 +67,13 @@ pub(super) fn run(
     selected: &Selected<'_>,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let request = Request {
         certificates: certificate_timeout()?,
         options: options(inputs.watchers)?,
         continue_on_error: args.get_flag("continue-on-error"),
-        json: args.get_flag("json"),
+        presentation: Presentation::up(args),
     };
     let session = invocation_session(args)?;
     let tokens = RegistryTokens::new(&session, legacy_ghcr_value);
@@ -103,6 +106,7 @@ pub(super) fn run(
                 &charts,
                 &request,
                 output,
+                events,
             )
         })
     };
@@ -113,16 +117,35 @@ pub(super) fn run(
     }
 }
 
+/// Init owns its final report. Up emits either a text result or machine-readable outcomes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Presentation {
+    Init,
+    Text,
+    Json,
+}
+
+impl Presentation {
+    pub(super) fn up(args: &ArgMatches) -> Self {
+        if args.get_flag("json") {
+            Self::Json
+        } else {
+            Self::Text
+        }
+    }
+}
+
 /// Bounds and presentation of one deployment.
 pub(super) struct Request {
     pub(super) certificates: Duration,
     pub(super) options: LiveOptions,
     pub(super) continue_on_error: bool,
-    pub(super) json: bool,
+    pub(super) presentation: Presentation,
 }
 
 /// Plan, apply and report the selected releases on one bound cluster.
 #[implements(
+    "FR-046-AC-7",
     "FR-105-AC-1",
     "FR-109-AC-2",
     "FR-129-AC-3",
@@ -136,6 +159,7 @@ pub(super) fn deploy<E: Executor + Sync>(
     charts: &(impl ChartSource + PublicChartSource),
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
@@ -150,14 +174,15 @@ pub(super) fn deploy<E: Executor + Sync>(
         inputs.live_plan(selected, bound.identity().to_string(), charts)?
     };
     let plan = Helm::new(executor).resolve_dependencies(plan)?;
-    if let Some(error) = cluster.refresh_for_deployment(&inputs.hosts, request.certificates)? {
-        warn(
-            output,
-            Record::warning(
-                "cluster_certificates",
-                &format!("The cluster certificates are not verified: {error}"),
-            ),
-        )?;
+    // Capture the prepared inputs before Helm can mutate the cluster. Reports
+    // identify releases by key, independent of the order in which they finish.
+    let mut site_files = BTreeMap::new();
+    if request.presentation == Presentation::Text {
+        for row in plan.preview(None)? {
+            if let Some(path) = row.site_path {
+                site_files.insert(row.key, path);
+            }
+        }
     }
     let guard = cluster.guard_deployment(&bound)?;
     let title = format!("ix local up · {}", selected.title());
@@ -165,19 +190,40 @@ pub(super) fn deploy<E: Executor + Sync>(
         plan,
         reports,
         mut complete,
-    } = converge((providers, routes), &guard, plan, title, request, output)?;
-    let mut text = if request.json {
+    } = converge(
+        (providers, routes),
+        &guard,
+        plan,
+        Some(&inputs.hosts),
+        title,
+        request,
+        output,
+        events,
+    )?;
+    let mut text = if request.presentation == Presentation::Json {
         let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
             .map_err(HostError::OutputEncoding)?;
         json.push('\n');
         json
     } else {
-        report(&plan, &reports, inputs, &bound, output.renderer)
+        // Several source children can share one site file. Report it only for a
+        // confirmed release, outside the progress frame that redraws on a TTY.
+        let sites = reports
+            .iter()
+            .filter(|report| report.outcome.succeeded())
+            .filter_map(|report| site_files.get(&report.key))
+            .collect::<BTreeSet<_>>();
+        let mut result = String::new();
+        for path in sites {
+            let _ = writeln!(result, "Site values: {}", path.display());
+        }
+        result.push_str(&report(&plan, &reports, inputs, &bound, output.renderer));
+        result
     };
     if complete && selected.expose {
         for release in plan.releases() {
             match routes.expose(&bound, release.key()) {
-                Ok(host) if request.json => drop(host),
+                Ok(host) if request.presentation == Presentation::Json => drop(host),
                 Ok(host) => {
                     let _ = writeln!(
                         text,
@@ -217,14 +263,25 @@ pub(super) fn converge<E: Executor + Sync>(
     (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
     guard: &DeploymentGuard<'_>,
     mut plan: Plan,
+    certificate_hosts: Option<&[String]>,
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<Converged, HostError> {
     let mut exposures = Exposures::new(routes, guard.deployment());
-    let applied = exposures
-        .prepare(&mut plan)
-        .and_then(|()| apply(providers, guard, plan, title, request, output));
+    let applied = exposures.prepare(&mut plan).and_then(|()| {
+        apply(
+            providers,
+            guard,
+            plan,
+            certificate_hosts,
+            title,
+            request,
+            output,
+            events,
+        )
+    });
     let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
     for (key, error) in &unconfirmed {
         let message = format!(
@@ -260,16 +317,18 @@ fn apply<E: Executor + Sync>(
     providers: &Providers<'_, '_, E>,
     guard: &DeploymentGuard<'_>,
     plan: Plan,
+    certificate_hosts: Option<&[String]>,
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<(Plan, Vec<ApplyReport>), HostError> {
     let api = (providers.api)(guard.context())?;
     let plan = Helm::new(providers.executor).prepare_apply(&*api, plan)?;
     let console = RefCell::new(Console::deployment(
         output.terminal.progress(),
         title,
-        preflight(&plan)?,
+        preflight(&plan, request.presentation)?,
         &plan,
     )?);
     let applied = {
@@ -279,7 +338,7 @@ fn apply<E: Executor + Sync>(
             environment: providers.environment,
             token: providers.token,
         };
-        let mut progress = Events(&console);
+        let mut progress = Events::new(&console, Some(events));
         let mut session = LiveSession::new(
             LiveParts {
                 executor: providers.executor,
@@ -291,12 +350,21 @@ fn apply<E: Executor + Sync>(
                 receipts: providers
                     .installer
                     .map(|installer| installer as &dyn ModuleReceipts),
+                certificate_hosts,
+                certificate_timeout: request.certificates,
             },
             request.options,
         );
-        plan.apply(&mut session, request.continue_on_error)
+        let applied = plan.apply(&mut session, request.continue_on_error);
+        (applied, session.take_certificate_warning())
     };
-    let console = console.into_inner();
+    let (applied, certificate_warning) = applied;
+    let mut console = console.into_inner();
+    if let Some(error) = certificate_warning {
+        console
+            .certificate_warning(&error)
+            .map_err(HostError::OutputWrite)?;
+    }
     let reports = match applied {
         Ok(reports) => reports,
         Err(error) => {
@@ -331,14 +399,15 @@ fn apply<E: Executor + Sync>(
     Ok((plan, reports))
 }
 
-fn preflight(plan: &Plan) -> Result<Vec<String>, DeployError> {
+fn preflight(plan: &Plan, presentation: Presentation) -> Result<Vec<String>, DeployError> {
     let mut lines = Vec::new();
     for row in plan.preview(None)? {
         lines.push(format!("Chart: {}", row.provenance));
-        lines.extend(
-            row.site_path
-                .map(|path| format!("Site values: {}", path.display())),
-        );
+        if presentation == Presentation::Init
+            && let Some(path) = row.site_path
+        {
+            lines.push(format!("Site values: {}", path.display()));
+        }
     }
     Ok(lines)
 }

@@ -190,7 +190,6 @@ enum Command {
         selector: String,
         action: Membership,
     },
-    TestEmail,
 }
 
 pub(super) struct Request(Command);
@@ -310,10 +309,6 @@ impl Request {
                     _ => return Err(Failure::invalid("Unknown membership operation.")),
                 },
             },
-            ["config", "email", "test"] => {
-                email(required(args, "to")?)?;
-                Command::TestEmail
-            }
             _ => return Err(Failure::invalid("Unknown local identity operation.")),
         }))
     }
@@ -344,7 +339,7 @@ impl Command {
                 Membership::SetDefault(_) => ScopedOperation::Promote,
                 Membership::Remove(_) => ScopedOperation::Remove,
             },
-            Self::Claim { .. } | Self::Rotate { .. } | Self::TestEmail => return None,
+            Self::Claim { .. } | Self::Rotate { .. } => return None,
         })
     }
 
@@ -435,6 +430,48 @@ enum Exchange<'a> {
         email: &'a str,
         password: &'a SecretValue,
     },
+}
+
+impl Exchange<'_> {
+    fn effect(&self) -> super::events::ExchangeEffect {
+        use super::events::ExchangeEffect;
+
+        match self {
+            Self::Invite { .. } => ExchangeEffect::Invitation,
+            Self::ObserveCreation { .. } => ExchangeEffect::CreationReadback,
+            Self::Revoke { .. } => ExchangeEffect::Revocation,
+            Self::Claim { .. } => ExchangeEffect::Claim,
+            Self::Reset { .. } => ExchangeEffect::Reset,
+            Self::PasswordGrant { .. } => ExchangeEffect::PasswordGrant,
+            Self::Rotate { .. } => ExchangeEffect::Rotation,
+            Self::Lookup { .. } => ExchangeEffect::AccountLookup,
+            Self::Membership { .. } => ExchangeEffect::Membership,
+            Self::Vault { .. } => ExchangeEffect::Vault,
+        }
+    }
+}
+
+struct ObservedTransport<'a, 'sink, T> {
+    transport: T,
+    events: &'a mut super::events::Events<'sink>,
+}
+
+impl<T: Transport> Transport for ObservedTransport<'_, '_, T> {
+    fn actor(&self) -> Option<&ScopedActor> {
+        self.transport.actor()
+    }
+
+    fn admit(&mut self, request: &Command) -> Result<Authority, Failure> {
+        self.transport.admit(request)
+    }
+
+    #[implements("FR-207-AC-4")]
+    fn exchange(&mut self, request: Exchange<'_>) -> Result<Reply, Failure> {
+        let effect = request.effect();
+        let result = self.transport.exchange(request);
+        self.events.exchange(effect, &result);
+        result
+    }
 }
 
 /// Add names a person who is not yet a member; every other change names a resolved ID.
@@ -570,19 +607,17 @@ fn run_with(
     }
 }
 
-impl Request {
-    /// Whether any admitted provider contract has this operation.
-    pub(super) const fn has_provider(&self) -> bool {
-        !matches!(self.0, Command::TestEmail)
-    }
-}
-
 pub(super) fn run(
     request: Request,
     client: &kube::Client<'_, impl Executor>,
     read: impl FnOnce() -> Result<Zeroizing<String>, Failure>,
+    events: &mut super::events::Events<'_>,
 ) -> Result<Report, Failure> {
-    run_with(request, &mut scoped::Scoped::new(client), read)
+    let mut transport = ObservedTransport {
+        transport: scoped::Scoped::new(client),
+        events,
+    };
+    run_with(request, &mut transport, read)
 }
 
 fn read_password(

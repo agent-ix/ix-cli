@@ -11,6 +11,17 @@ use std::process::{Command, Stdio};
 use ix_trace_rs::implements;
 use tempfile::TempDir;
 
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    )
+))]
+mod publication_tests;
+
 use crate::builtin::{BuiltinRepository, ELEMENT_TOPIC};
 use crate::template::{TemplateCheckout, inspect, sets_delimiter};
 use crate::tools::run_visible;
@@ -226,15 +237,32 @@ fn portable_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
 }
 
-/// Claims the destination with an exclusive directory, which `rename` can replace only
-/// while it is empty.
-#[cfg(unix)]
+/// A single no-replace move exposes the complete project, with no empty claim
+/// for an interrupted process to leave at the final name.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
 fn publish_directory(staged: &Path, destination: &Path) -> io::Result<()> {
-    fs::create_dir(destination)?;
-    fs::rename(staged, destination).inspect_err(|_| {
-        // Removes only an empty directory, so another writer's files stay.
-        let _ = fs::remove_dir(destination);
-    })
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// Refuse publication when an exclusive directory rename is unavailable.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))
+))]
+fn publish_directory(_staged: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Renaming a directory fails on this platform when the destination exists.

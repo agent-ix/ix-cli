@@ -8,11 +8,19 @@
 //! the real client.
 
 #[cfg(unix)]
+mod events;
+#[cfg(unix)]
 mod halt;
 #[cfg(unix)]
 mod inputs;
 #[cfg(unix)]
+mod preflight;
+#[cfg(unix)]
+mod restart_identity;
+#[cfg(unix)]
 mod state;
+#[cfg(unix)]
+mod tunnel;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -135,6 +143,8 @@ impl Fixture {
                 credentials: &mut self.sources,
                 progress: &mut self.events,
                 receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
             },
             LiveOptions {
                 watchers: NonZeroUsize::new(4).ok_or("no watcher")?,

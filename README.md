@@ -22,6 +22,10 @@ For the full usage guide — authoring walkthroughs, command reference,
 end-to-end example, concepts, and the `WorkflowPlugin` contract — see
 the [ix-agent-skills README](../ix-agent-skills/README.md).
 
+## OpenShell
+
+Run an OpenShell sandbox with Docker using the [local setup guide](docs/openshell.md).
+
 ## Site values
 
 `ix local up <app>` applies an optional operator-owned values file from
@@ -50,8 +54,9 @@ release candidate, see [docs/release-candidates.md](docs/release-candidates.md).
 
 ## Optional modules
 
-`ix login`, `ix logout`, `ix whoami` and `ix flow` are optional modules. See
-[docs/optional-modules.md](docs/optional-modules.md).
+`ix flow` is available as an optional module. The `agent-ix/auth` module's
+`login`, `logout` and `whoami` commands are unavailable in the first Rust
+release. See [docs/optional-modules.md](docs/optional-modules.md).
 
 ## Module recovery
 
@@ -65,16 +70,18 @@ record stays on your computer. See [docs/telemetry.md](docs/telemetry.md).
 
 ## Local auth
 
-`ix local auth` manages the identity service on your local `ix-local`
-cluster: admin seed, user invites, password resets, and the
-operator-scoped kubeconfig that backs every subsequent admin operation.
+The first Rust release does not include a configured live identity backend.
+Its `ix local auth` command group is unavailable. The command and provider
+contract remain documented for integration work.
 
-See [`docs/auth.md`](docs/auth.md) for the commands and for recovery.
+See [`docs/auth.md`](docs/auth.md) for the planned commands and recovery
+contract.
 
-### Operator privilege lifecycle
+### Planned operator privilege lifecycle
 
-After `ix local init` finishes seeding the admin user, **downgrade from
-cluster-admin to the operator-scoped kubeconfig**:
+For a later release with a configured identity backend, after `ix local init`
+seeds the admin user, **downgrade from cluster-admin to the operator-scoped
+kubeconfig**:
 
 ```bash
 ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml

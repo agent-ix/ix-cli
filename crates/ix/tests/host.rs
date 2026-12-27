@@ -308,12 +308,17 @@ fn renders_offline_help_completion_and_version() {
     assert_eq!(field(&json, "version"), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(field(&json, "revision"), Some(env!("IX_SOURCE_REVISION")));
     assert_eq!(field(&json, "source_state"), Some(env!("IX_SOURCE_STATE")));
+    let module_format = if cfg!(feature = "catalog-writer") {
+        2
+    } else {
+        1
+    };
     assert_eq!(
         json.get("state_formats"),
         Some(&serde_json::json!({
             "catalog-sources": 1,
-            "module-authority": 1,
-            "module-generations": 1,
+            "module-authority": module_format,
+            "module-generations": module_format,
             "tunnel-exposures": 1,
         }))
     );

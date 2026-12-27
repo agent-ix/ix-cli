@@ -44,6 +44,21 @@ impl Default for ArtifactLimits {
     }
 }
 
+impl ArtifactLimits {
+    /// A single linked file or expanded archive member must fit the member
+    /// budget even when plenty of total expanded space remains.
+    #[implements("FR-061-AC-4")]
+    fn expanded_after(self, used: u64, member: u64) -> Result<u64> {
+        super::invariants::expanded_size(
+            used,
+            member,
+            crate::fetch::MAX_PACKAGE_BYTES,
+            self.expanded_bytes,
+        )
+        .ok_or_else(too_large)
+    }
+}
+
 /// Exact artifact reads from explicitly configured local catalog indexes.
 pub struct LocalArtifacts<'a> {
     sources: &'a [CatalogSource],
@@ -259,6 +274,7 @@ pub(super) struct Stage {
 }
 
 impl Stage {
+    #[implements("FR-063-AC-7", "FR-063-AC-11")]
     fn owned(staging: &Path) -> Result<(TempDir, File)> {
         let directory = tempfile::Builder::new()
             .prefix("candidate-")
@@ -266,6 +282,11 @@ impl Stage {
             .map_err(storage_failure)?;
         let marker = NamedTempFile::new_in(directory.path()).map_err(storage_failure)?;
         marker.as_file().lock().map_err(storage_failure)?;
+        let stamp = super::store::stage_owner(directory.path(), marker.as_file())?;
+        marker
+            .as_file()
+            .write_all(&stamp)
+            .map_err(storage_failure)?;
         let owner = marker
             .persist(directory.path().join("owner.lock"))
             .map_err(|error| storage_failure(error.error))?;
@@ -339,16 +360,7 @@ impl Stage {
 }
 
 pub(super) fn validate_member(name: &str) -> Result<()> {
-    if name.len() > 1024
-        || name.split('/').count() > 64
-        || !name.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && !part.ends_with('.')
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        })
-    {
+    if !super::invariants::valid_member(name.as_bytes()) {
         return Err(unsafe_artifact());
     }
     Ok(())
@@ -388,10 +400,7 @@ fn extract(root: &Path, bytes: &[u8], limits: ArtifactLimits) -> Result<()> {
             fs::create_dir_all(&target).map_err(materialize_failure)?;
         } else {
             let size = entry.size();
-            expanded = expanded
-                .checked_add(size)
-                .filter(|sum| *sum <= limits.expanded_bytes)
-                .ok_or_else(too_large)?;
+            expanded = limits.expanded_after(expanded, size)?;
             let execute = entry.header().mode().map_err(|_| unsafe_artifact())? & 0o111 != 0;
             copy_member(&mut entry, &target, size, execute)?;
         }
@@ -501,10 +510,7 @@ pub(super) fn enumerate(root: &Path, limits: ArtifactLimits) -> Result<Vec<Membe
                 return Err(unsafe_artifact());
             }
             let size = if directory { 0 } else { metadata.len() };
-            expanded = expanded
-                .checked_add(size)
-                .filter(|size| *size <= limits.expanded_bytes)
-                .ok_or_else(too_large)?;
+            expanded = limits.expanded_after(expanded, size)?;
             member_list.push(Member {
                 name,
                 directory,

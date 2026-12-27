@@ -1584,7 +1584,9 @@ dependencies = [
  "ix-config",
  "ix-deploy",
  "ix-discovery",
+ "ix-dist",
  "ix-elements",
+ "ix-lifecycle",
  "ix-marketplace",
  "ix-module",
  "ix-programs",
@@ -1642,6 +1644,7 @@ dependencies = [
  "ix-marketplace",
  "ix-module",
  "ix-trace-rs 0.1.2",
+ "rustix",
  "semver",
  "serde",
  "tempfile",
@@ -1667,6 +1670,7 @@ name = "ix-cluster"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ix-lifecycle",
  "ix-trace-rs 0.1.2",
  "jiff",
  "reqwest",
@@ -1713,6 +1717,7 @@ dependencies = [
  "hex",
  "ix-cluster",
  "ix-discovery",
+ "ix-lifecycle",
  "ix-marketplace",
  "ix-module",
  "ix-secrets",
@@ -1777,6 +1782,7 @@ dependencies = [
  "ix-marketplace",
  "ix-module",
  "ix-trace-rs 0.1.2",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
@@ -1799,10 +1805,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ix-lifecycle"
+version = "0.1.0"
+
+[[package]]
 name = "ix-marketplace"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "ix-lifecycle",
  "ix-module",
  "ix-trace-rs 0.1.2",
  "jiff",
@@ -1854,6 +1865,7 @@ dependencies = [
  "exacl",
  "hex",
  "ix-cli-kit",
+ "ix-lifecycle",
  "ix-programs",
  "ix-trace-rs 0.1.2",
  "keyring",
@@ -1906,6 +1918,7 @@ dependencies = [
  "ix-config",
  "ix-deploy",
  "ix-discovery",
+ "ix-lifecycle",
  "ix-secrets",
  "ix-trace-rs 0.1.2",
  "serde",
