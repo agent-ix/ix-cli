@@ -810,8 +810,8 @@ fn the_real_npm_updates_and_a_rejected_version_is_restored() {
     }
 }
 
-/// npm before 11.20 fails if the directory that it moved aside is still there. This proves
-/// that the host derives the same name. A newer npm removes the directory itself.
+/// npm 11.6 fails if the directory that it moved aside is still there. This proves
+/// that the host derives the same name. npm 11.20 removes the directory itself.
 #[trace("FR-205-AC-8")]
 #[test]
 fn the_real_npm_updates_after_a_stopped_npm_left_its_directory() {
