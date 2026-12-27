@@ -586,7 +586,7 @@ routes = [
     }
 
     #[cfg(unix)]
-    #[trace("FR-116-AC-3", "FR-061-AC-2", "FR-061-AC-3")]
+    #[trace("FR-116-AC-3")]
     #[test]
     fn remote_package_verification_accepts_only_locked_bytes_from_the_registered_origin() {
         let listener = loopback();
