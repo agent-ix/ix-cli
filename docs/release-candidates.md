@@ -64,6 +64,17 @@ This adds one npm package per platform, the `@agent-ix/ix` launcher package and
 `candidate.json`. The npm packages contain the archived binaries. Archives from
 different commits are refused.
 
+## Build all four platforms on GitHub
+
+The workflow [Native release candidate](../.github/workflows/release-native.yml)
+does both steps for one commit. It starts only when you run it by hand. Each
+platform builds on its own runner, installs its archive into an empty directory and
+starts the binary. The last job assembles the npm packages. Download the artifact
+`candidate` from the run. It holds the small downloads, the npm packages and
+`candidate.json`.
+
+The workflow publishes nothing and has no credential to do so.
+
 ## Try the candidate
 
 Install into a separate directory:
