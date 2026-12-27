@@ -384,7 +384,12 @@ fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
             assert!(report.is_incomplete());
             let deployment =
                 world.run(|tunnel, keys| tunnel.prepare_deployment(&keys.key(APPS, "docs")))?;
-            assert_eq!(code(&deployment), Some(ErrorCode::Pending));
+            assert_eq!(
+                code(&deployment),
+                Some(ErrorCode::Pending),
+                "{fault:?}, replacement={replacement}, overlay={}",
+                deployment.as_ref().is_ok_and(Option::is_some)
+            );
             world.cluster.fail_read("helm", ReadFault::Denied);
             assert!(world.expose(&selector("docs"), wanted)?.is_err());
             world.cluster.clear_faults();
