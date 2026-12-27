@@ -202,6 +202,16 @@ The owner of the package moves `latest`:
 npm dist-tag add @agent-ix/ix@<version> latest --@agent-ix:registry=https://registry.npmjs.org/
 ```
 
-From then on `npm install -g @agent-ix/ix`, `npm update -g` and `ix update` install the
-Rust `ix`. The platform packages need no tag, because the launcher names their exact
+From then on, users of the TypeScript `ix` 0.10.3 switch with one of these commands:
+
+```sh
+npm install -g @agent-ix/ix@latest
+ix update --registry https://registry.npmjs.org/
+```
+
+`npm update -g` switches them too. A plain `ix update` in 0.10.3 looks in another registry,
+fails and keeps 0.10.3. The [switch guide](switch-from-npm.md) has the details. In the Rust
+`ix`, a plain `ix update` installs the new version.
+
+The platform packages need no tag, because the launcher names their exact
 version. Correct a defect with a higher version, published and tagged in the same way.
