@@ -109,6 +109,8 @@ struct LostReply {
 const PENDING: Option<ReleaseDegraded> = Some(ReleaseDegraded::WorkloadPending);
 
 struct Session {
+    /// Whether the platform can run a guarded Helm command.
+    supported: bool,
     guarded: bool,
     releases: BTreeMap<ReleaseKey, ReleaseObservation>,
     reply: Option<LostReply>,
@@ -128,6 +130,7 @@ impl Session {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let log = Log::default();
         Ok(Self {
+            supported: true,
             guarded: true,
             releases: BTreeMap::new(),
             reply: None,
@@ -172,6 +175,14 @@ impl Session {
 impl ApplySession for Session {
     fn context(&self) -> &'static str {
         "guarded-context"
+    }
+
+    fn apply_available(&self) -> Result<(), DeployError> {
+        if self.supported {
+            Ok(())
+        } else {
+            Err(failure(DeployErrorCode::Unavailable))
+        }
     }
 
     fn preflight(
@@ -566,6 +577,28 @@ fn the_state_after_a_lost_reply_is_the_next_observation() -> Test {
         );
         assert_reports_agree(&reports)?;
     }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-160-AC-10")]
+fn an_unsupported_platform_fails_every_release_before_a_lookup_or_effect() -> Test {
+    let root = TempDir::new()?;
+    project(root.path(), "one")?;
+    project(root.path(), "two")?;
+    let plan = rendered(
+        source(root.path(), &["one", "two"], None)?,
+        RenderMode::Install,
+    )?;
+    let mut session = Session::new()?;
+    session.supported = false;
+    let reports = plan.apply(&mut session, true)?;
+    assert_eq!(outcomes(&reports), [Outcome::Failed; 2]);
+    for report in &reports {
+        assert_eq!(report.diagnostic, Some("deploy_unavailable"));
+        assert!(!report.helm_started);
+    }
+    assert_eq!(session.take_log(), [] as [String; 0]);
     Ok(())
 }
 
