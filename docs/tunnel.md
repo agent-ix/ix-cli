@@ -72,8 +72,16 @@ routes:
     entry: portal-web        # umbrella charts only
 ```
 
-- `connector` is the OCI manifest digest of a `cloudflared` chart that reads its
-  token from a Secret and forwards only `routing.hosts`.
+- `connector` pins a `cloudflared` chart that reads its token from a Secret and
+  forwards only `routing.hosts`. The chart of Agent IX does this from version
+  1.0.0. Its organization is `agent-ix` and its repository is
+  `helm-charts/cloudflared`. After `helm registry login ghcr.io`, this command
+  prints the `digest`:
+
+  ```sh
+  helm pull oci://ghcr.io/agent-ix/helm-charts/cloudflared --version 1.0.0
+  ```
+
 - `edge` is your statement about Cloudflare: it publishes exactly these hosts,
   without a wildcard, and leaves the `Host` header unchanged. IX cannot check it.
 - `routes` lists every public host. For a derived name, use
