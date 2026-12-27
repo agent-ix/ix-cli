@@ -44,6 +44,20 @@ impl Default for ArtifactLimits {
     }
 }
 
+impl ArtifactLimits {
+    /// A single linked file or expanded archive member must fit the member
+    /// budget even when plenty of total expanded space remains.
+    #[implements("FR-061-AC-4")]
+    fn expanded_after(self, used: u64, member: u64) -> Result<u64> {
+        if member > crate::fetch::MAX_PACKAGE_BYTES {
+            return Err(too_large());
+        }
+        used.checked_add(member)
+            .filter(|total| *total <= self.expanded_bytes)
+            .ok_or_else(too_large)
+    }
+}
+
 /// Exact artifact reads from explicitly configured local catalog indexes.
 pub struct LocalArtifacts<'a> {
     sources: &'a [CatalogSource],
@@ -385,10 +399,7 @@ fn extract(root: &Path, bytes: &[u8], limits: ArtifactLimits) -> Result<()> {
             fs::create_dir_all(&target).map_err(materialize_failure)?;
         } else {
             let size = entry.size();
-            expanded = expanded
-                .checked_add(size)
-                .filter(|sum| *sum <= limits.expanded_bytes)
-                .ok_or_else(too_large)?;
+            expanded = limits.expanded_after(expanded, size)?;
             let execute = entry.header().mode().map_err(|_| unsafe_artifact())? & 0o111 != 0;
             copy_member(&mut entry, &target, size, execute)?;
         }
@@ -498,10 +509,7 @@ pub(super) fn enumerate(root: &Path, limits: ArtifactLimits) -> Result<Vec<Membe
                 return Err(unsafe_artifact());
             }
             let size = if directory { 0 } else { metadata.len() };
-            expanded = expanded
-                .checked_add(size)
-                .filter(|size| *size <= limits.expanded_bytes)
-                .ok_or_else(too_large)?;
+            expanded = limits.expanded_after(expanded, size)?;
             member_list.push(Member {
                 name,
                 directory,
