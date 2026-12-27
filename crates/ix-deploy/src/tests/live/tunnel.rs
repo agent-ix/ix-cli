@@ -63,7 +63,7 @@ fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
                 )
                 .is_err()
         );
-        assert!(fixture.api.take_writes().is_empty());
+        assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
     }
     let api = fixture.api.clone();
     fixture.session(|session, _, _| {
@@ -72,7 +72,7 @@ fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
             object["metadata"]["annotations"] = json!({"changed": "same-secret"});
         });
         assert!(session.remove_tunnel_release(&key, &expected).is_err());
-        assert!(api.take_writes().is_empty());
+        assert_eq!(api.take_writes(), [] as [String; 0]);
 
         let expected = session.observe_tunnel_revision(&key, 1, "demo", "1.2.3")?;
         {
@@ -83,7 +83,7 @@ fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
             state.insert(&storage, original);
         }
         assert!(session.remove_tunnel_release(&key, &expected).is_err());
-        assert!(api.take_writes().is_empty());
+        assert_eq!(api.take_writes(), [] as [String; 0]);
         Ok(())
     })?;
     let report = fixture.session(|session, _, _| {
@@ -91,7 +91,7 @@ fn tunnel_halt_requires_exact_revision_chart_name_and_version() -> Test {
         session.remove_tunnel_release(&key, &expected)
     })?;
     assert_eq!(report, HaltOutcome::Removed);
-    assert!(fixture.api.state().unguarded.is_empty());
+    assert_eq!(fixture.api.state().unguarded, [] as [String; 0]);
     Ok(())
 }
 

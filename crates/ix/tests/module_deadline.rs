@@ -101,7 +101,7 @@ expect = {{ exit = 0 }}
         result.status.code(),
         Some(i32::from(Outcome::Refused.code()))
     );
-    assert!(result.stdout.is_empty());
+    assert_eq!(result.stdout, b"");
     assert!(!later.exists());
     let record: serde_json::Value =
         serde_json::from_str(diagnostics.lines().last().unwrap()).unwrap();

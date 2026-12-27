@@ -202,7 +202,7 @@ impl Site<'_> {
         let before = snapshot(&self.home)?;
         let refusal = operation()?;
         assert_eq!(refusal.status.code(), Some(1), "{refusal:?}");
-        assert!(refusal.stdout.is_empty());
+        assert_eq!(refusal.stdout, b"");
         assert!(
             String::from_utf8_lossy(&refusal.stderr).contains("rollback_incompatible"),
             "{refusal:?}"
@@ -246,7 +246,7 @@ impl Site<'_> {
             Some(i32::from(ix_cli_kit::Outcome::Refused.code())),
             "{output:?}"
         );
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, b"");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("rollback_incompatible"),
             "{output:?}"

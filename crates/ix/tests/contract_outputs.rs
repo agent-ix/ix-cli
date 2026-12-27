@@ -82,7 +82,7 @@ impl Site {
         let diagnostic: Diagnostic = diagnostic(&output.stderr)?;
         assert_eq!(diagnostic.kind, kind, "{args:?}");
         assert_eq!(diagnostic.severity, Severity::Error);
-        assert!(!diagnostic.message.trim().is_empty());
+        assert_ne!(diagnostic.message.trim(), "");
         Ok(())
     }
 
@@ -163,7 +163,7 @@ fn failed_installs_have_no_success_payload_or_publication() -> Test {
     let before: Publication = site.report(&repair)?;
     assert_eq!(before.phase, CommitPhase::Unchanged);
     assert_eq!(before.generation, 0);
-    assert!(before.receipts.is_empty());
+    assert_eq!(before.receipts, [] as [ReceiptId; 0]);
     #[cfg(not(feature = "catalog-writer"))]
     for install in [
         &["install", "--json", "--offline", "acme/probe"][..],
@@ -172,7 +172,7 @@ fn failed_installs_have_no_success_payload_or_publication() -> Test {
         site.rejected(install, Outcome::Refused, "rollback_incompatible")?;
     }
     let denied = site.invoke(&["link", "--json", "probe"], Outcome::Refused)?;
-    assert!(denied.stdout.is_empty());
+    assert_eq!(denied.stdout, b"");
     let mut lines = denied.stderr.split_inclusive(|b| *b == b'\n');
     let plan: Diagnostic = diagnostic(lines.next().ok_or("missing install plan")?)?;
     assert_eq!(plan.kind, "module_install_plan");
@@ -185,7 +185,7 @@ fn failed_installs_have_no_success_payload_or_publication() -> Test {
     let after: Publication = site.report(&repair)?;
     assert_eq!(after.generation, before.generation);
     assert_eq!(after.phase, CommitPhase::Unchanged);
-    assert!(after.receipts.is_empty());
+    assert_eq!(after.receipts, [] as [ReceiptId; 0]);
     let empty = site.report::<Vec<Listing>>(&["modules", "--json"])?;
     assert!(empty.is_empty());
     let authority: Authority = site.report(&["modules", "authority", "--json"])?;
@@ -338,7 +338,7 @@ fn all_status_spellings_keep_the_typed_partial_report_on_stdout() -> Test {
             report.apps,
             ix_cluster::Observed::Unreadable { .. }
         ));
-        assert!(!report.cluster.reasons.is_empty());
+        assert_ne!(report.cluster.reasons, [] as [ix_cluster::ClusterReason; 0]);
     }
     Ok(())
 }
@@ -635,7 +635,10 @@ fn module_pin_changes_are_json_for_an_installed_module() -> Test {
         return Err("expected one trust decision".into());
     };
     assert_eq!(decision.artifact, row.artifact);
-    assert!(authority.grants.is_empty());
+    assert_eq!(
+        authority.grants,
+        [] as [ix_marketplace::lifecycle::GrantDecision; 0]
+    );
     for verb in ["pin", "unpin"] {
         let event: PinChange = site.report(&["modules", verb, "acme/probe", "--json"])?;
         assert_eq!(event.module, row.artifact.module);
@@ -684,7 +687,7 @@ fn builtin_aliases_return_the_same_wire_records_as_the_canonical_routes() -> Tes
             let report: ix_cluster::LocalReport = decode(&full.stdout)?;
             assert_eq!(report.schema_version, ix_cluster::REPORT_SCHEMA_VERSION);
         } else {
-            assert!(full.stdout.is_empty());
+            assert_eq!(full.stdout, b"");
             let error = diagnostic(&full.stderr)?;
             assert_eq!(error.severity, Severity::Error);
             assert_ne!(error.kind, "invalid_invocation");

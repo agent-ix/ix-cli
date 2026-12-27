@@ -210,7 +210,7 @@ fn policy_child() -> Test {
         assert!(up_profile(&fixture)?.0.is_err());
         fs::remove_file(site)?;
     }
-    assert!(fixture.api.take_writes().is_empty());
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
     let (status, stdout, stderr) = up_profile(&fixture)?;
     assert_eq!(status.is_ok(), approved, "{status:?} {stdout} {stderr}");
     assert_eq!(fixture.api.take_writes().is_empty(), !approved);
@@ -266,6 +266,6 @@ fn managed_profile_refuses_app_release_outside_workload_namespace() -> Test {
             .iter()
             .all(|c| !c.starts_with("Helm "))
     );
-    assert!(fixture.api.take_writes().is_empty());
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
     Ok(())
 }

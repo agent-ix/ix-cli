@@ -244,7 +244,7 @@ impl Lab {
     fn down(&mut self) -> Test {
         self.own_node()?;
         self.ix(&["cluster", "down", "--yes"])?;
-        assert!(self.nodes()?.is_empty());
+        assert_eq!(self.nodes()?, "");
         self.cluster = Cluster::Absent;
         Ok(())
     }
