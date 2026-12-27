@@ -93,9 +93,13 @@ absolute `PATH` entries. A registry that npm is configured to use for the
   through this launcher and Node.js, so the launcher has to work as well.
 - A restore puts the former package directory and its link back. The former
   version is then confirmed again, and a later `ix update` can retry.
-- npm moves the former package and link to names that start with `.ix-` and
-  reuses these names. It fails if it finds a directory there. When an update
-  ends, the host shall therefore remove what npm left under these names.
+- npm moves the former package and link aside, each to a name `.ix-<hash>` that
+  it derives from the path. It uses the same names again and fails if it finds a
+  directory there. When an update ends, the host shall therefore remove two
+  entries. One is the directory in the scope directory with the exact name for
+  the package. The other is the symbolic link in `<prefix>/bin` with the exact
+  name for `<prefix>/bin/ix`, if it leads to the launcher of this package. Both
+  places can hold files of the operator, so every other entry stays.
 - The command that returns to the previous version names that exact version,
   the prefix and npmjs as the registry of the scope. It records no pin.
 
@@ -114,7 +118,7 @@ installation is checked only when the operator asks.
 | FR-205-AC-5 | On an unsupported platform, installing over the last TypeScript version fails and that version still runs. | Test |
 | FR-205-AC-6 | With no fitting binary, the launcher starts no process, exits with the Refused status, and names the platform and the install command for the last TypeScript version. | Test |
 | FR-205-AC-7 | The release notes and the package README give both switch commands and the registry setting of the scope, say that a plain `ix update` from the TypeScript version does not switch, and name the last TypeScript version for unsupported platforms. | Inspection |
-| FR-205-AC-8 | An npm that fails, an unreadable registry and a package whose binary or launcher cannot run or that reports another version each leave the former version complete and running. No copy, no journal and no directory that npm moved aside remain, and a later update succeeds. | Test |
+| FR-205-AC-8 | An npm that fails, an unreadable registry and a package whose binary or launcher cannot run or that reports another version each leave the former version complete and running. No copy, no journal and no directory that npm moved aside remain, and a later update succeeds. Entries of the operator with similar names stay, in the scope directory and in `<prefix>/bin`. | Test |
 
 ## Dependencies
 
