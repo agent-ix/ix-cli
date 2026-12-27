@@ -139,7 +139,8 @@ impl Machine {
             environment: &environment,
             interactive: false,
         };
-        let ran = Streams::capture(|output| host.start(self, output));
+        let mut events = |_: crate::identity::IdentityEvent| {};
+        let ran = Streams::capture(|output| host.start(self, output, &mut events));
         assert!(!ran.1.contains(TOKEN) && !ran.2.contains(TOKEN));
         Ok(ran)
     }
