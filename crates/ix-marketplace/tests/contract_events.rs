@@ -3,7 +3,7 @@
 
 //! Publication evidence from real private linked receipts.
 
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
 #[allow(dead_code, reason = "only the linked provider is exercised here")]

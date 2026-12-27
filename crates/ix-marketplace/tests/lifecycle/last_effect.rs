@@ -6,7 +6,10 @@
 use super::{
     AuthorityStore, Fixture, LifecycleCode, Revocation, admission, approved, files, governed,
 };
-use ix_marketplace::lifecycle::{ArtifactAccess, FailurePoint, LifecycleControl, Uninterrupted};
+use ix_marketplace::lifecycle::{
+    ArtifactAccess, ContributionBinding, FailurePoint, GrantDecision, LifecycleControl,
+    Uninterrupted,
+};
 use ix_trace_rs::trace;
 use std::fs;
 use std::path::PathBuf;
@@ -55,7 +58,7 @@ fn loss_of_the_authority_lock_at_the_prepared_boundary_cannot_publish_a_receipt(
         plan.scope().generation()
     );
     assert!(current.list().unwrap().is_empty());
-    assert!(current.bindings().unwrap().is_empty());
+    assert_eq!(current.bindings().unwrap(), [] as [ContributionBinding; 0]);
 }
 
 #[test]
@@ -93,7 +96,7 @@ fn swapping_the_lock_after_admission_refuses_both_ready_effects() {
                 "{lock:?} {name}"
             );
         }
-        assert!(effects.is_empty());
+        assert_eq!(effects, [] as [&str; 0]);
         assert_eq!(files(&site.root), prior);
     }
 }
@@ -166,5 +169,5 @@ fn a_preflight_observing_revocation_cannot_certify_a_restored_older_authority() 
     // Only an intact, witnessed record is eligible for the handoff.
     fs::write(&path, &withdrawn).unwrap();
     checkpoint.confirm().unwrap();
-    assert!(store.listing().unwrap().grants.is_empty());
+    assert_eq!(store.listing().unwrap().grants, [] as [GrantDecision; 0]);
 }

@@ -4,7 +4,7 @@
 //! A process can witness displacement even though the v1 generation omits that history.
 //! Keep the FR-208-AC-1/2 new-writer claims open until the rollback reader can admit them.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
 #[allow(

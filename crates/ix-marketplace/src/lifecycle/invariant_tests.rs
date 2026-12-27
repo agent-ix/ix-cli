@@ -20,6 +20,10 @@ fn member_bounds_include_separators_and_the_final_segment() {
 
 #[test]
 #[trace("FR-063-AC-6", "FR-063-AC-7", "FR-063-AC-11")]
+#[expect(
+    clippy::panic,
+    reason = "the lock must not be read when ownership already decides"
+)]
 fn cleanup_requires_ownership_unreachability_and_a_free_lock() {
     assert!(!may_reclaim(false, false, || panic!("foreign lock")));
     assert!(!may_reclaim(true, true, || panic!("live lock")));

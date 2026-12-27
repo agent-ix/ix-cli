@@ -4,7 +4,7 @@
 //! Installer authority, private state boundaries and exact retained contributions.
 
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
 #[allow(
@@ -18,8 +18,8 @@ use std::os::unix::fs::symlink;
 
 use fixture::{Fixture, Package};
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, FailurePoint, LifecycleCode, LifecycleControl, Publication, ReceiptAction,
-    Uninterrupted,
+    ArtifactAccess, ContributionBinding, FailurePoint, LifecycleCode, LifecycleControl,
+    Publication, ReceiptAction, Uninterrupted,
 };
 use ix_trace_rs::trace;
 
@@ -213,7 +213,10 @@ fn a_grant_for_a_different_snapshot_or_action_cannot_authorize_identical_routes(
     );
     assert_eq!(before, installer.scope_plan().unwrap());
     assert!(installer.list().unwrap().is_empty());
-    assert!(installer.bindings().unwrap().is_empty());
+    assert_eq!(
+        installer.bindings().unwrap(),
+        [] as [ContributionBinding; 0]
+    );
     assert!(!fixture.root.join("module-lifecycle/v1/content").exists());
 }
 

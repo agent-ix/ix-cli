@@ -4,7 +4,7 @@
 //! Refusals at the persisted V1 readers, starting from real operator records.
 
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
 #[allow(dead_code, reason = "this target only uses the V1 record producers")]

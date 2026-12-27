@@ -1165,6 +1165,7 @@ fn confirm_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "test failures need the source error")]
 mod tests {
     use ix_module::manifest::ModuleManifest;
     use ix_trace_rs::trace;
@@ -1176,18 +1177,8 @@ mod tests {
         ArtifactIdentity, CatalogSourceId, LockedArtifact, ResolutionLock, TargetPlatform,
     };
 
-    #[test]
-    #[trace("FR-060-AC-4", "FR-060-AC-7", "FR-214-AC-11")]
-    fn catalog_receipts_require_the_new_reader_even_after_removal() {
-        let root = tempfile::tempdir().unwrap();
-        let scope = InstallScope::user(root.path()).unwrap();
-        let store = Store::new(scope.clone()).unwrap();
-        store.initialize(&Uninterrupted).unwrap();
-        store.enroll(&Uninterrupted).unwrap();
-        let mut snapshot = store.snapshot(true).unwrap();
-        let genesis = snapshot.id;
-        assert!(!snapshot.requires_new_reader());
-
+    /// A receipt of a module that a catalog selected.
+    fn catalog_receipt(scope: &InstallScope, id: ReceiptId) -> Receipt {
         let manifest = ModuleManifest::parse(
             r#"
 manifest_version = 1
@@ -1218,7 +1209,7 @@ executable = { entrypoint = "bin/run", mode = "structured" }
             digest: digest.clone(),
         };
         let lock = ResolutionLock::from_selection(
-            &scope,
+            scope,
             &platform,
             vec![identity.module.clone()],
             vec![LockedArtifact {
@@ -1228,14 +1219,8 @@ executable = { entrypoint = "bin/run", mode = "structured" }
             }],
         )
         .unwrap();
-        snapshot.id = store.allocate(genesis).unwrap();
-        let receipt = ReceiptId {
-            scope: scope_key(&scope).unwrap(),
-            generation: snapshot.id,
-            index: 0,
-        };
-        snapshot.receipts.push(Receipt {
-            id: receipt,
+        Receipt {
+            id,
             enriched: true,
             party: identity.origin(),
             review: None,
@@ -1248,7 +1233,28 @@ executable = { entrypoint = "bin/run", mode = "structured" }
             manifest: to_raw_value(&manifest).unwrap(),
             lock: to_raw_value(&lock).unwrap(),
             dependencies: Vec::new(),
-        });
+        }
+    }
+
+    #[test]
+    #[trace("FR-060-AC-4", "FR-060-AC-7", "FR-214-AC-11")]
+    fn catalog_receipts_require_the_new_reader_even_after_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(root.path()).unwrap();
+        let store = Store::new(scope.clone()).unwrap();
+        store.initialize(&Uninterrupted).unwrap();
+        store.enroll(&Uninterrupted).unwrap();
+        let mut snapshot = store.snapshot(true).unwrap();
+        let genesis = snapshot.id;
+        assert!(!snapshot.requires_new_reader());
+
+        snapshot.id = store.allocate(genesis).unwrap();
+        let receipt = ReceiptId {
+            scope: scope_key(&scope).unwrap(),
+            generation: snapshot.id,
+            index: 0,
+        };
+        snapshot.receipts.push(catalog_receipt(&scope, receipt));
         assert_eq!(
             store.write_generation(&snapshot).unwrap_err().code(),
             LifecycleCode::RollbackIncompatible

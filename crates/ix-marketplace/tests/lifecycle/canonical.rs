@@ -357,13 +357,12 @@ members = [
     }
     #[cfg(feature = "catalog-writer-draft")]
     {
-        let installed = install_link(&installer, lock, link).unwrap();
+        let report = install_link(&installer, lock, link).unwrap();
         let rows = installer.list().unwrap();
         assert_eq!(rows.len(), selected.len());
         assert!(
-            rows.iter().all(|row| {
-                row.activation.is_some() && installed.receipts.contains(&row.receipt)
-            })
+            rows.iter()
+                .all(|row| { row.activation.is_some() && report.receipts.contains(&row.receipt) })
         );
     }
     assert!(!directory.join(ENTRYPOINT).with_file_name(STARTED).exists());

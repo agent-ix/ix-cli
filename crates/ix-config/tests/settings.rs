@@ -94,8 +94,9 @@ fn group_writable_settings_directory_reports_the_chmod_remedy() -> Result<(), Bo
     assert!(message.contains("chmod 700"));
     let report = store.diagnostic_snapshot("local", &empty_env, &[])?;
     assert!(matches!(
-        &report.files()[0].state,
-        FileState::Invalid(ConfigError::UnsafeDirectoryPermissions(path)) if path == &directory
+        report.files().first().map(|file| &file.state),
+        Some(FileState::Invalid(ConfigError::UnsafeDirectoryPermissions(path)))
+            if path == &directory
     ));
     assert_eq!(
         fs::metadata(&directory)?.permissions().mode() & 0o777,

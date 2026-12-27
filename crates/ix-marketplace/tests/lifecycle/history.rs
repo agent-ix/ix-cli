@@ -118,8 +118,14 @@ fn rollback_never_exposes_a_mixed_selection_or_invents_v1_history() {
         let approval = plan.authorize(|_| true).unwrap();
         assert!(installer.rollback(&plan, &approval, &Fault(point)).is_err());
         let fresh = site.installer().list();
-        if matches!(point, FailurePoint::ReferenceSync | FailurePoint::RetireRemove) {
-            assert_eq!(fresh.unwrap_err().code(), LifecycleCode::PublicationUncertain);
+        if matches!(
+            point,
+            FailurePoint::ReferenceSync | FailurePoint::RetireRemove
+        ) {
+            assert_eq!(
+                fresh.unwrap_err().code(),
+                LifecycleCode::PublicationUncertain
+            );
             continue;
         }
         let visible = fresh.unwrap();

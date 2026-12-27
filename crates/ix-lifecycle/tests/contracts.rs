@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
+//! Transitions, event sinks and the system clock through the public API.
+
 use ix_lifecycle::{Clock, EventSink, SystemClock, Transition};
 
 #[test]

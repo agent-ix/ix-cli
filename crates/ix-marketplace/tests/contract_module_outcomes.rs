@@ -4,7 +4,7 @@
 //! Module effects after selection, refusal and reopening, through the real scope store.
 
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
 #[allow(
@@ -223,7 +223,7 @@ fn uninstall_names_the_removed_receipt_exactly_once_and_retry_is_inert() {
         .unwrap();
     assert_eq!(retry.phase, CommitPhase::Unchanged);
     assert_eq!(retry.generation, result.generation);
-    assert!(retry.receipts.is_empty());
+    assert_eq!(retry.receipts, [] as [ReceiptId; 0]);
     assert!(
         matches!(events.as_slice(), [Event::Finished(ModuleReport::Published(report))] if report.phase == CommitPhase::Unchanged)
     );

@@ -1315,7 +1315,7 @@ fn a_private_chart_that_shares_its_name_with_a_server_deploys_by_its_repository(
     );
     let (exit, stdout, stderr) = fixture.deploy(&[SUITE])?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
-    assert!(!fixture.api.take_writes().is_empty());
+    assert_ne!(fixture.api.take_writes(), [] as [String; 0]);
 
     // The stored bytes of the pin serve the same selection without the registry.
     fixture.registry.fail();

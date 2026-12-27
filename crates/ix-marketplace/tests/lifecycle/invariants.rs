@@ -3,8 +3,6 @@
 
 //! Rollback refusals and generated operation sequences on real storage (IT-006).
 
-#![allow(clippy::indexing_slicing)]
-
 use std::fs;
 #[cfg(feature = "catalog-writer-draft")]
 use std::{
