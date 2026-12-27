@@ -356,6 +356,7 @@ impl Providers for TunnelRoutes<'_> {
             output,
             (&bound, self.cluster),
             self.profile,
+            &mut |_| {},
         )
     }
 }

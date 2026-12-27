@@ -462,6 +462,7 @@ impl Fixture {
                     &self.registry,
                     &request,
                     output,
+                    &mut crate::events::AppEvents::default(),
                 )
                 .map(|(exit, _)| exit)
             })

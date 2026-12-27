@@ -20,6 +20,7 @@ use ix_cluster::{
     UnhealthyPod,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
+use ix_lifecycle::EventSink;
 use ix_trace_rs::implements;
 use ix_ui::{
     Alignment, Column, Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind, Table,
@@ -123,11 +124,12 @@ pub(crate) const fn cluster_row(name: &str) -> ListingRow<'_> {
     ListingRow::Info("Cluster", name)
 }
 
-#[implements("FR-047-AC-14", "FR-071-AC-1", "FR-069-AC-1")]
-pub(crate) fn run(
+#[implements("FR-047-AC-14", "FR-071-AC-1", "FR-069-AC-1", "FR-207-AC-3")]
+pub(crate) fn run_observed<S: EventSink<ix_cluster::ClusterEvent>>(
     route: Route,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    events: &mut S,
 ) -> Result<ExitCode, HostError> {
     if matches!(route, Route::Down) && !args.get_flag("yes") && !has_prompt(args) {
         return Err(Error::new(
@@ -146,21 +148,23 @@ pub(crate) fn run(
         target,
         ambient.environment(),
         &executor,
+        events,
     )
 }
 
 #[implements("FR-204-AC-3")]
-fn run_on<E: Executor>(
+fn run_on<E: Executor, S: EventSink<ix_cluster::ClusterEvent>>(
     route: Route,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     target: Target,
     environment: Environment<'_>,
     executor: &E,
+    events: &mut S,
 ) -> Result<ExitCode, HostError> {
     let name = target.name().to_owned();
     match Cluster::connect(executor, target, environment) {
-        Ok(bound) => perform(route, args, output, &bound, executor),
+        Ok(bound) => perform(route, args, output, &bound, executor, events),
         Err(error) if matches!(route, Route::Status) && error.code() != ErrorCode::Interrupted => {
             write_status(args, output, &LocalReport::unverified(name, error.code()))
         }
@@ -194,20 +198,23 @@ fn status_exit(complete: bool, written: ExitCode) -> ExitCode {
 
 /// Run one lifecycle route against an already bound cluster.
 #[implements("FR-068-AC-5", "FR-065-AC-5")]
-fn perform<E: Executor>(
+fn perform<E: Executor, S: EventSink<ix_cluster::ClusterEvent>>(
     route: Route,
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     bound: &Cluster<'_, E>,
     executor: &E,
+    events: &mut S,
 ) -> Result<ExitCode, HostError> {
     match route {
         Route::Create => {
             render_creation(output, args, bound.target().name(), bound.create_ready()?)
         }
-        Route::Status if args.get_flag("json") => write_status(args, output, &bound.inventory()?),
+        Route::Status if args.get_flag("json") => {
+            write_status(args, output, &bound.inventory_with_events(events)?)
+        }
         // The text shows no app, so it needs no read of them.
-        Route::Status => render_status(output, &bound.status()?),
+        Route::Status => render_status(output, &bound.status_with_events(events)?),
         Route::Start => {
             let local = snapshot(args)?;
             let auto_start = local
@@ -217,11 +224,11 @@ fn perform<E: Executor>(
             let roots = crate::config::invocation_roots(args)?;
             let mut tunnel = AutoStart::new(roots, executor, &credentials);
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
-            let outcome = bound.power(Power::Start, hook);
+            let outcome = bound.power_with_events(Power::Start, hook, events);
             render_power(output, route, bound.target().name(), outcome)
         }
         Route::Stop => {
-            let outcome = bound.power(Power::Stop, None);
+            let outcome = bound.power_with_events(Power::Stop, None, events);
             render_power(output, route, bound.target().name(), outcome)
         }
         Route::Down => {
