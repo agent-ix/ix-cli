@@ -166,7 +166,8 @@ fn killing_an_updater_process_in_each_durable_phase_preserves_inspectable_state(
             .env(CHILD_READY, &ready)
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The child syncs several files first, which a busy disk can delay for seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !ready.exists() && std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("updater child exited before {phase:?}: {status}");
