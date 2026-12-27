@@ -36,6 +36,37 @@ pub(crate) struct Provider<'a, E: Executor> {
     context: &'a Context,
 }
 
+/// Add the served hosts and the neighboring host rules to the values of a release.
+#[implements("FR-212-AC-1", "FR-212-AC-2")]
+pub(crate) fn with_ingresses(
+    mut view: ReleaseView,
+    release: &InstalledRelease,
+    ingresses: &[Ingress],
+) -> ReleaseView {
+    let owned = |ingress: &Ingress| ingress.is_owned_by(release);
+    let main = ingresses
+        .iter()
+        .find(|ingress| owned(ingress) && ingress.metadata.name == view.label);
+    view.served = main.map(Ingress::hosts).unwrap_or_default();
+    let companion = format!("{}-api-", view.label);
+    view.neighbors = ingresses
+        .iter()
+        .filter(|ingress| {
+            // API gateway routes of the entry repeat exactly the entry's own hosts.
+            !(owned(ingress)
+                && (ingress.metadata.name == view.label
+                    || (ingress.metadata.name.starts_with(&companion)
+                        && ingress.hosts() == view.served)))
+        })
+        .map(|ingress| Rules {
+            hosts: ingress.hosts(),
+            catch_all: ingress.catches_all(),
+            same_release: owned(ingress),
+        })
+        .collect();
+    view
+}
+
 pub(crate) fn args<const N: usize>(parts: [&str; N]) -> Vec<OsString> {
     parts.into_iter().map(OsString::from).collect()
 }
@@ -293,7 +324,7 @@ impl<'a, E: Executor> Provider<'a, E> {
     ) -> Result<ReleaseView, Error> {
         let view = self.view_values(release, entry)?;
         let ingresses = self.ingresses()?;
-        Ok(self.with_ingresses(view, release, &ingresses))
+        Ok(with_ingresses(view, release, &ingresses))
     }
 
     pub(crate) fn view_values(
@@ -303,37 +334,6 @@ impl<'a, E: Executor> Provider<'a, E> {
     ) -> Result<ReleaseView, Error> {
         let values = self.values(release, release.revision)?;
         decode_values(&values, release, entry)
-    }
-
-    #[implements("FR-212-AC-1", "FR-212-AC-2")]
-    pub(crate) fn with_ingresses(
-        &self,
-        mut view: ReleaseView,
-        release: &InstalledRelease,
-        ingresses: &[Ingress],
-    ) -> ReleaseView {
-        let owned = |ingress: &Ingress| ingress.is_owned_by(release);
-        let main = ingresses
-            .iter()
-            .find(|ingress| owned(ingress) && ingress.metadata.name == view.label);
-        view.served = main.map(Ingress::hosts).unwrap_or_default();
-        let companion = format!("{}-api-", view.label);
-        view.neighbors = ingresses
-            .iter()
-            .filter(|ingress| {
-                // API gateway routes of the entry repeat exactly the entry's own hosts.
-                !(owned(ingress)
-                    && (ingress.metadata.name == view.label
-                        || (ingress.metadata.name.starts_with(&companion)
-                            && ingress.hosts() == view.served)))
-            })
-            .map(|ingress| Rules {
-                hosts: ingress.hosts(),
-                catch_all: ingress.catches_all(),
-                same_release: owned(ingress),
-            })
-            .collect();
-        view
     }
 
     /// Change only the given values of a release at its installed chart version.

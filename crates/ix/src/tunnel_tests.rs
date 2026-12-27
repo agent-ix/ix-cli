@@ -821,7 +821,7 @@ fn a_tunnel_result_without_its_exact_terminal_event_is_refused() {
     use ix_lifecycle::EventSink as _;
 
     let finished = |error: Option<&str>| {
-        ix_tunnel::TunnelEvent::Finished(ix_tunnel::TunnelReport {
+        ix_tunnel::TunnelEvent::Finished(Box::new(ix_tunnel::TunnelReport {
             operation: ix_tunnel::TunnelOperation::Expose,
             release: None,
             exposure: None,
@@ -830,7 +830,7 @@ fn a_tunnel_result_without_its_exact_terminal_event_is_refused() {
             outcome: None,
             status: None,
             error: error.map(str::to_owned),
-        })
+        }))
     };
     let report = |events: Vec<ix_tunnel::TunnelEvent>| {
         let mut recorded = AppEvents::default();

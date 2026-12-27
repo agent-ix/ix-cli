@@ -16,6 +16,7 @@ use ix_tunnel::{
     ExposureLifecycleState as State, TunnelEvent, TunnelOperation, TunnelOutcome, TunnelReport,
 };
 use std::io::{self, Write};
+use std::path::Path;
 use support::{HelmFault, Release, TestResult};
 use world::{World, legacy, selector};
 
@@ -32,20 +33,23 @@ fn expose_and_unexpose_emit_evidenced_ordered_transitions_and_finished() -> Test
     })??;
     assert_eq!(exposed.host.as_str(), "docs.example.dev");
     assert_eq!(events.len(), 3);
-    assert!(matches!(&events[0], TunnelEvent::Exposure(transition)
-        if transition.from == State::Unexposed && transition.to == State::Applying));
-    assert!(matches!(&events[1], TunnelEvent::Exposure(transition)
-        if transition.from == State::Applying && transition.to == State::Active));
     assert!(
-        matches!(events.last(), Some(TunnelEvent::Finished(TunnelReport {
-        operation: TunnelOperation::Expose,
-        exposure: Some(State::Active),
-        outcome: Some(TunnelOutcome::Applied),
-        host: Some(host),
-        error: None,
-        ..
-    })) if host == "docs.example.dev")
+        matches!(events.first(), Some(TunnelEvent::Exposure(transition))
+        if transition.from == State::Unexposed && transition.to == State::Applying)
     );
+    assert!(
+        matches!(events.get(1), Some(TunnelEvent::Exposure(transition))
+        if transition.from == State::Applying && transition.to == State::Active)
+    );
+    assert!(matches!(events.last(), Some(TunnelEvent::Finished(report))
+        if matches!(&**report, TunnelReport {
+            operation: TunnelOperation::Expose,
+            exposure: Some(State::Active),
+            outcome: Some(TunnelOutcome::Applied),
+            host: Some(host),
+            error: None,
+            ..
+        } if host == "docs.example.dev")));
 
     events.clear();
     let removed = world.run(|tunnel, _| {
@@ -55,14 +59,15 @@ fn expose_and_unexpose_emit_evidenced_ordered_transitions_and_finished() -> Test
     assert!(matches!(events.as_slice(), [
         TunnelEvent::Exposure(first),
         TunnelEvent::Exposure(second),
-        TunnelEvent::Finished(TunnelReport {
+        TunnelEvent::Finished(report),
+    ] if first.from == State::Active && first.to == State::Removing
+        && second.from == State::Removing && second.to == State::Unexposed
+        && matches!(&**report, TunnelReport {
             operation: TunnelOperation::Unexpose,
             exposure: Some(State::Unexposed),
             error: None,
             ..
-        }),
-    ] if first.from == State::Active && first.to == State::Removing
-        && second.from == State::Removing && second.to == State::Unexposed));
+        })));
     Ok(())
 }
 
@@ -111,7 +116,9 @@ fn closed_event_consumer_does_not_change_provider_requests_or_result() -> TestRe
                     .map(|arg| {
                         if arg.ends_with("/chart") {
                             "<fixture-chart>".to_owned()
-                        } else if arg.contains("/ix-tunnel-") && arg.ends_with(".json") {
+                        } else if arg.contains("/ix-tunnel-")
+                            && Path::new(&arg).extension() == Some("json".as_ref())
+                        {
                             "<fixture-values>".to_owned()
                         } else {
                             arg
@@ -122,7 +129,10 @@ fn closed_event_consumer_does_not_change_provider_requests_or_result() -> TestRe
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(normalize(&with_closed_consumer), normalize(&without_consumer));
+    assert_eq!(
+        normalize(&with_closed_consumer),
+        normalize(&without_consumer)
+    );
     assert_eq!(with_closed_consumer.state()?, without_consumer.state()?);
     Ok(())
 }
@@ -141,14 +151,14 @@ fn failed_write_finishes_with_the_persisted_pending_state_and_error_code() -> Te
     assert!(world.exposure()?.get("applying").is_some());
     assert!(matches!(events.as_slice(), [
         TunnelEvent::Exposure(transition),
-        TunnelEvent::Finished(TunnelReport {
+        TunnelEvent::Finished(report),
+    ] if transition.from == State::Unexposed && transition.to == State::Applying
+        && matches!(&**report, TunnelReport {
             operation: TunnelOperation::Expose,
             exposure: Some(State::Applying),
             error: Some(code),
             ..
-        }),
-    ] if transition.from == State::Unexposed && transition.to == State::Applying
-        && code == "tunnel_provider_failed"));
+        } if code == "tunnel_provider_failed")));
     Ok(())
 }
 
@@ -169,12 +179,12 @@ fn a_persisted_active_record_is_not_echoed_without_live_proof() -> TestResult {
     assert!(result.is_err());
     assert!(matches!(
         events.last(),
-        Some(TunnelEvent::Finished(TunnelReport {
+        Some(TunnelEvent::Finished(report)) if matches!(&**report, TunnelReport {
             operation: TunnelOperation::Expose,
             exposure: None,
             error: Some(_),
             ..
-        }))
+        })
     ));
     Ok(())
 }
@@ -190,10 +200,14 @@ fn a_drifted_active_record_transitions_from_the_observed_state() -> TestResult {
     world.run(|tunnel, _| {
         tunnel.expose_with_events(&selector("docs"), None, &mut |event| events.push(event))
     })??;
-    assert!(matches!(&events[0], TunnelEvent::Exposure(transition)
-        if transition.from == State::Drifted && transition.to == State::Applying));
-    assert!(matches!(&events[1], TunnelEvent::Exposure(transition)
-        if transition.from == State::Applying && transition.to == State::Active));
+    assert!(
+        matches!(events.first(), Some(TunnelEvent::Exposure(transition))
+        if transition.from == State::Drifted && transition.to == State::Applying)
+    );
+    assert!(
+        matches!(events.get(1), Some(TunnelEvent::Exposure(transition))
+        if transition.from == State::Applying && transition.to == State::Active)
+    );
     Ok(())
 }
 
@@ -221,8 +235,10 @@ fn unexpose_of_a_legacy_route_starts_from_unexposed() -> TestResult {
             events.push(event);
         })
     })??;
-    assert!(matches!(&events[0], TunnelEvent::Exposure(transition)
-        if transition.from == State::Unexposed && transition.to == State::Removing));
+    assert!(
+        matches!(events.first(), Some(TunnelEvent::Exposure(transition))
+        if transition.from == State::Unexposed && transition.to == State::Removing)
+    );
     Ok(())
 }
 

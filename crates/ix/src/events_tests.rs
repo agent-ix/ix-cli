@@ -58,7 +58,7 @@ fn host_reads_each_wrapped_domain_terminal_result() {
     events.emit(IdentityEvent::Finished(identity));
     events.emit(DeployEvent::Finished(deployment));
     events.emit(ClusterEvent::Finished(cluster));
-    events.emit(TunnelEvent::Finished(tunnel));
+    events.emit(TunnelEvent::Finished(Box::new(tunnel)));
     events.emit(SecretEvent::Finished(secret));
 
     assert!(events.identity_completion().is_some());
