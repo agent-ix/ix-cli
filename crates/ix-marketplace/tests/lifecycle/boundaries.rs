@@ -11,18 +11,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, CommitPhase, ContributionBinding, FailurePoint, GenerationId, LifecycleCode,
-    LifecycleControl, LinkCandidate, Publication, ReceiptAction, TrustId, Uninterrupted,
+    ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, CommitPhase,
+    ContributionBinding, FailurePoint, GenerationId, Installer, LifecycleCode, LifecycleControl,
+    LifecycleError, LinkCandidate, LocalArtifacts, Publication, ReceiptAction, Uninterrupted,
 };
 use ix_marketplace::{
-    CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogSource, Marketplace,
-    MetadataOrigin, ResolutionLock, SearchMode, SearchReport, SearchRequest,
+    CatalogCache, CatalogError, CatalogFetcher, CatalogSource, Marketplace, MetadataOrigin,
+    ResolutionLock, SearchMode, SearchReport, SearchRequest,
 };
+#[cfg(feature = "catalog-writer-draft")]
+use ix_marketplace::{CatalogErrorCode, lifecycle::TrustId};
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
+#[cfg(feature = "catalog-writer-draft")]
+use super::fixture::add;
 use super::fixture::{
-    ENTRYPOINT, Fault, Fixture, Manifest, Package, STARTED, add, files, receipt_action,
+    Catalog, ENTRYPOINT, Fault, Fixture, FixtureAdmission, Manifest, Package, STARTED, files,
+    receipt_action,
 };
 
 pub(super) fn declaration(kind: &str, name: &str) -> Value {
@@ -46,13 +52,67 @@ fn payload(fixture: &Fixture, binding: &ContributionBinding) -> String {
     text
 }
 
+pub(super) struct LocalLink {
+    pub(super) directory: PathBuf,
+    name: String,
+    version: String,
+    manifest: Manifest,
+}
+
+impl LocalLink {
+    pub(super) fn new(fixture: &Fixture, name: &str, version: &str, manifest: Manifest) -> Self {
+        Self {
+            directory: fixture.link_dir_with(&format!("{name}-{version}"), &manifest),
+            name: name.to_owned(),
+            version: version.to_owned(),
+            manifest,
+        }
+    }
+
+    pub(super) fn capture(
+        &self,
+        catalog: &Catalog,
+        installer: &Installer<'_, FixtureAdmission>,
+    ) -> Result<(LinkCandidate, ResolutionLock), LifecycleError> {
+        let link = installer.capture_link(&self.directory, &Uninterrupted)?;
+        let package = Package::linked_release(
+            link.digest(),
+            &self.name,
+            &self.version,
+            self.manifest.clone(),
+        );
+        Ok((link, catalog.lock(&[&package])))
+    }
+
+    pub(super) fn install(
+        &self,
+        catalog: &Catalog,
+        installer: &Installer<'_, FixtureAdmission>,
+        activate: bool,
+        control: &dyn LifecycleControl,
+    ) -> Result<Publication, LifecycleError> {
+        let (link, lock) = self.capture(catalog, installer)?;
+        let plan = installer.plan(lock, activate, Some(&link))?;
+        let approval = plan.authorize(|_| true)?;
+        installer.install(
+            &plan,
+            &approval,
+            Some(link),
+            ArtifactAccess::Offline,
+            control,
+        )
+    }
+}
+
 #[test]
 #[trace("FR-060-AC-4")]
 fn altered_persisted_records_are_invalid_and_authorize_nothing() {
     let fixture = Fixture::new();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
+    let tool = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
-    let published = add(&installer, fixture.lock(&[&tool]), true, &Uninterrupted).unwrap();
+    let published = tool
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let binding = installer.bindings().unwrap().into_iter().next().unwrap();
 
     let generation = generation_path(&fixture, published.generation);
@@ -179,14 +239,34 @@ fn offline_discovery_uses_cached_metadata_and_cannot_replace_a_missing_dependenc
     let lock = fixture.catalog.resolve("profile");
     fs::remove_file(&tool.path).unwrap();
     assert!(profile.path.is_file());
-    let installer = fixture.installer();
-    assert_eq!(
-        add(&installer, lock, true, &Uninterrupted)
-            .unwrap_err()
-            .code(),
-        LifecycleCode::OfflineArtifactMissing
-    );
-    assert!(installer.list().unwrap().is_empty());
+    let sources = [fixture.catalog.source.clone()];
+    let provider = LocalArtifacts::new(&sources);
+    for (module, expected) in [
+        ("profile", Ok(())),
+        ("tool", Err(LifecycleCode::OfflineArtifactMissing)),
+    ] {
+        let dependency = lock
+            .artifacts()
+            .iter()
+            .find(|node| node.identity().module.name() == module)
+            .unwrap();
+        assert_eq!(
+            provider
+                .open(
+                    ArtifactRequest {
+                        scope: &fixture.catalog.scope,
+                        identity: dependency.identity(),
+                        origin: &ArtifactOrigin::Catalog,
+                    },
+                    ArtifactAccess::Offline,
+                )
+                .map(|_| ())
+                .map_err(|error| error.code()),
+            expected,
+            "{module}"
+        );
+    }
+    assert!(fixture.installer().list().unwrap().is_empty());
     assert_eq!(fetches.get(), 1);
 }
 
@@ -292,7 +372,8 @@ impl LifecycleControl for ReadBeforeActivation<'_> {
 #[trace("FR-062-AC-2")]
 fn readers_see_the_old_active_set_until_routes_and_data_switch_together() {
     let fixture = Fixture::new();
-    let first = fixture.publish(
+    let first = LocalLink::new(
+        &fixture,
         "tool",
         "1.0.0",
         Manifest::declaring(json!([
@@ -300,7 +381,8 @@ fn readers_see_the_old_active_set_until_routes_and_data_switch_together() {
             declaration("element", "template"),
         ])),
     );
-    let second = fixture.publish(
+    let second = LocalLink::new(
+        &fixture,
         "tool",
         "2.0.0",
         Manifest::declaring(json!([
@@ -309,7 +391,9 @@ fn readers_see_the_old_active_set_until_routes_and_data_switch_together() {
         ])),
     );
     let installer = fixture.installer();
-    add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    first
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let previous = installer.bindings().unwrap();
     assert_eq!(previous.len(), 2);
 
@@ -318,7 +402,9 @@ fn readers_see_the_old_active_set_until_routes_and_data_switch_together() {
         previous: &previous,
         observed: Cell::new(false),
     };
-    let result = add(&installer, fixture.lock(&[&second]), true, &control).unwrap();
+    let result = second
+        .install(&fixture.catalog, &installer, true, &control)
+        .unwrap();
     assert!(control.observed.get());
 
     let reader = fixture.installer();
@@ -351,8 +437,9 @@ pub(super) fn outside_lifecycle(fixture: &Fixture) -> BTreeMap<PathBuf, Vec<u8>>
 #[trace("FR-062-AC-7")]
 fn lifecycle_operations_start_nothing_and_preserve_unrelated_state() {
     let fixture = Fixture::new();
-    let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let second = fixture.publish(
+    let first = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+    let second = LocalLink::new(
+        &fixture,
         "tool",
         "2.0.0",
         Manifest::declaring(json!([
@@ -360,7 +447,7 @@ fn lifecycle_operations_start_nothing_and_preserve_unrelated_state() {
             declaration("server", "tool"),
         ])),
     );
-    let third = fixture.publish("tool", "3.0.0", Manifest::command("tool"));
+    let third = LocalLink::new(&fixture, "tool", "3.0.0", Manifest::command("tool"));
     let link = fixture.link_dir("one");
     for sentinel in ["state/plugins/legacy.json", "downstream/.ix/project.json"] {
         let path = fixture.root.with_file_name(sentinel);
@@ -371,23 +458,28 @@ fn lifecycle_operations_start_nothing_and_preserve_unrelated_state() {
     assert!(before.keys().any(|path| path.ends_with("legacy.json")));
 
     let installer = fixture.installer();
-    let initial = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    let initial = first
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     let key = installer.bindings().unwrap().into_iter().next().unwrap();
-    let upgraded = add(&installer, fixture.lock(&[&second]), true, &Uninterrupted).unwrap();
+    let upgraded = second
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
     assert_eq!(installer.list().unwrap().len(), 2);
     let captured = installer.capture_link(&link, &Uninterrupted).unwrap();
     install_link(&fixture, captured, true);
     receipt_action(&installer, ReceiptAction::Rollback, &initial.receipts).unwrap();
     receipt_action(&installer, ReceiptAction::Uninstall, &upgraded.receipts).unwrap();
     assert_eq!(
-        add(
-            &installer,
-            fixture.lock(&[&third]),
-            false,
-            &Fault(FailurePoint::ReferenceSync),
-        )
-        .unwrap_err()
-        .code(),
+        third
+            .install(
+                &fixture.catalog,
+                &installer,
+                false,
+                &Fault(FailurePoint::ReferenceSync),
+            )
+            .unwrap_err()
+            .code(),
         LifecycleCode::PublicationUncertain
     );
     installer.repair(&Uninterrupted).unwrap();
@@ -414,6 +506,7 @@ fn lifecycle_operations_start_nothing_and_preserve_unrelated_state() {
     assert_eq!(outside_lifecycle(&fixture).len(), before.len() + 1);
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-117-AC-1")]
 fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
@@ -489,6 +582,7 @@ fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
     );
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-118-AC-3")]
 fn linked_external_members_need_an_exact_selection_and_local_trust() {

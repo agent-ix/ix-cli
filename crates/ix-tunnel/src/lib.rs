@@ -14,6 +14,7 @@ mod authority;
 mod connector;
 mod controller;
 mod error;
+mod events;
 mod host;
 mod profile;
 mod projection;
@@ -32,6 +33,10 @@ pub use controller::{
     UnexposeOutcome,
 };
 pub use error::{Error, ErrorCode};
+pub use events::{
+    ConnectorState, ExposureLifecycleState, TunnelEvent, TunnelOperation, TunnelOutcome,
+    TunnelReport,
+};
 pub use host::{DesiredHost, Hostname, TunnelDomain};
 pub use profile::ProfileAuthority;
 pub use projection::{Classification, Projection, RoutePart};
@@ -39,4 +44,7 @@ pub use release::{FailedRevision, InstalledRelease, LegacyScope, ReleaseKey};
 pub use settings::{LegacyEntry, Settings};
 pub use state::VERSION as STATE_VERSION;
 pub use state::{SecretIdentity, StateStore};
-pub use status::{ObservedHost, PendingExposure, PendingKind, StatusReport, Workload};
+pub use status::{
+    ExposureState, ExposureStatus, ExposureUnknownReason, ObservedHost, PendingExposure,
+    PendingKind, StatusReport, StatusSummary, TunnelStatus, Workload,
+};

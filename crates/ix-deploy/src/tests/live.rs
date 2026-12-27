@@ -7,9 +7,13 @@
 //! path of a Helm 3 or Helm 4 binary to run the ignored test, which repeats them with
 //! the real client.
 
+mod events;
 mod halt;
 mod inputs;
+mod preflight;
+mod restart_identity;
 mod state;
+mod tunnel;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -132,6 +136,8 @@ impl Fixture {
                 credentials: &mut self.sources,
                 progress: &mut self.events,
                 receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
             },
             LiveOptions {
                 watchers: NonZeroUsize::new(4).ok_or("no watcher")?,

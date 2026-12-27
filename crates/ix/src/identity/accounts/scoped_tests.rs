@@ -133,9 +133,12 @@ fn invoke(host: &Host, api: &Fake, argv: &[&str], input: &str) -> Outcome<Result
         leaf = args;
     }
     let request = Request::parse(&route, leaf)?;
-    Ok(run(request, &client, || {
-        Ok(Zeroizing::new(input.to_owned()))
-    }))
+    Ok(run(
+        request,
+        &client,
+        || Ok(Zeroizing::new(input.to_owned())),
+        &mut crate::identity::events::Events::new(&mut |_| {}),
+    ))
 }
 
 fn identity_calls(api: &Fake) -> Vec<Call> {

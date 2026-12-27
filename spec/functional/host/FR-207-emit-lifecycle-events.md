@@ -21,6 +21,12 @@ Each domain crate shall define a closed event enum. An event for a state change 
 
 The last event of an operation shall be `Finished` with the shared report of the operation. An operation that ends with an error shall emit `Finished` with the partial report and the error code.
 
+The module report has four variants. `Installed` carries the catalog plan
+and the resulting publication. `Published` carries a publication for other
+module changes. `Listed` carries the exact listing rows. `Failed` carries the
+stable code and the last durable publication, when one exists. The host reads
+these values from the event for both human and JSON output.
+
 The host shall wrap domain events in `AppEvent`. The console, the JSON encoder and the telemetry projection shall read `AppEvent` only. If a consumer fails, then the operation shall continue with the same effects and the same outcome.
 
 An event shall not contain a credential or raw provider output. The host shall bound and sanitize text from a module before it renders that text.

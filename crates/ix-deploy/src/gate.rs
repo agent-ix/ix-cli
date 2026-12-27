@@ -7,18 +7,23 @@ mod http;
 mod narrow;
 mod policy;
 mod protobuf;
+#[cfg(test)]
+#[path = "gate/request_tests.rs"]
+mod request_tests;
+mod workers;
 
 use std::fmt::Write as _;
 use std::fs::{OpenOptions, Permissions};
 use std::io::{self, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use ix_cluster::KubernetesApi;
+use ix_cluster::{ApiReply, ApiRequest, Error, ErrorCode, KubernetesApi};
 use ix_trace_rs::implements;
 use serde_json::json;
 use tempfile::TempDir;
@@ -28,6 +33,7 @@ use policy::Policy;
 pub(crate) use policy::{Admission, Operation, Verdict};
 #[cfg(test)]
 pub(crate) use protobuf::decode;
+use workers::{Connection, Connections, Stop};
 
 use crate::DeployError;
 use crate::error::unavailable;
@@ -48,59 +54,43 @@ pub(crate) fn run<T>(
 ) -> Result<(T, Verdict), DeployError> {
     let failure = || unavailable("Cannot open the guarded Helm endpoint.");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| failure())?;
+    listener.set_nonblocking(true).map_err(|_| failure())?;
     let address = listener.local_addr().map_err(|_| failure())?;
     let token = token().ok_or_else(failure)?;
     let config = kubeconfig(address, context, &token).map_err(|_| failure())?;
-    let policy = Mutex::new(Policy::new(api, admission));
-    let stopped = AtomicBool::new(false);
+    let connections = Connections::default();
+    let policy = Mutex::new(Policy::new(
+        RequestApi::new(api, connections.stopped(), Instant::now()),
+        admission,
+    ));
     let result = thread::scope(|scope| {
-        let _stop = Stop {
-            flag: &stopped,
-            address,
-        };
-        scope.spawn(|| {
-            for connection in listener.incoming() {
-                if stopped.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(connection) = connection {
-                    let (policy, token) = (&policy, token.as_str());
-                    scope.spawn(move || {
-                        // A broken client connection has no reader for a diagnostic.
-                        let _ = serve(connection, policy, api, token);
-                    });
-                }
-            }
+        let live = &connections;
+        let (policy, token) = (&policy, token.as_str());
+        let accept = scope.spawn(move || {
+            workers::accept(&listener, live, |connection| {
+                scope.spawn(move || {
+                    // A broken client connection has no reader for a diagnostic.
+                    let _ = serve(connection, policy, api, token);
+                });
+            });
         });
+        let _stop = Stop::new(&connections, accept.thread());
         command(&config.path().join(CONFIG))
     });
     let policy = policy.into_inner().unwrap_or_else(PoisonError::into_inner);
     Ok((result, policy.verdict()))
 }
 
-/// Ends the accept loop, also when the command panics.
-struct Stop<'a> {
-    flag: &'a AtomicBool,
-    address: SocketAddr,
-}
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        self.flag.store(true, Ordering::Release);
-        // The accept loop reads the flag after each connection.
-        let _ = TcpStream::connect(self.address);
-    }
-}
-
-fn serve(
-    mut connection: TcpStream,
-    policy: &Mutex<Policy<'_>>,
-    api: &dyn KubernetesApi,
+fn serve<'a>(
+    mut connection: Connection<'a>,
+    policy: &Mutex<Policy<'a>>,
+    api: &'a dyn KubernetesApi,
     token: &str,
 ) -> io::Result<()> {
     let answer = match http::Request::read(&mut connection)? {
         Some(mut request) => {
             if request.redeem(token) {
+                let api = RequestApi::new(api, connection.stopped(), connection.deadline());
                 policy::answer(policy, api, &request)
             } else {
                 policy::Answer::refused(401, "The request has no invocation token.")
@@ -110,6 +100,46 @@ fn serve(
     };
     http::respond(&mut connection, answer)?;
     connection.flush()
+}
+
+/// Once shutdown starts, no subsequent retry may reach the API. An already issued
+/// request has a short transport budget and still settles before the guard is released.
+#[derive(Clone, Copy)]
+struct RequestApi<'a> {
+    api: &'a dyn KubernetesApi,
+    stopped: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl<'a> RequestApi<'a> {
+    const fn new(api: &'a dyn KubernetesApi, stopped: &'a AtomicBool, deadline: Instant) -> Self {
+        Self {
+            api,
+            stopped,
+            deadline,
+        }
+    }
+}
+
+impl KubernetesApi for RequestApi<'_> {
+    fn send(&self, request: ApiRequest<'_>) -> Result<ApiReply, Error> {
+        const UPSTREAM_LIMIT: Duration = Duration::from_secs(10);
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(Error::new(
+                ErrorCode::Interrupted,
+                "The Helm endpoint has stopped.",
+            ));
+        }
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "The Helm request deadline elapsed.",
+            ));
+        }
+        self.api
+            .send_until(request, self.deadline.min(now + UPSTREAM_LIMIT))
+    }
 }
 
 fn token() -> Option<Zeroizing<String>> {

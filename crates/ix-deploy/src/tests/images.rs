@@ -20,6 +20,8 @@ use ix_marketplace::{
 use ix_trace_rs::trace;
 use tempfile::TempDir;
 
+mod public_credentials;
+
 use super::*;
 
 pub(super) fn sha256(bytes: &[u8]) -> Result<ArtifactDigest, CatalogError> {
@@ -112,6 +114,7 @@ impl Package {
             manifest: &self.manifest,
             archive: &self.archive,
             site: None,
+            anonymous_public: false,
         }
     }
 }

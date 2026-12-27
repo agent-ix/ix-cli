@@ -256,6 +256,7 @@ impl Fixture {
         before
             .keys()
             .chain(after.keys())
+            .filter(|path| !path.ends_with(".ix-update.lock"))
             .filter(|path| before.get(*path) != after.get(*path))
             .cloned()
             .collect()
@@ -268,7 +269,11 @@ impl Fixture {
     }
 
     fn private_copies(&self) -> usize {
-        fs::read_dir(self.path("cargo/bin")).unwrap().count() - 1
+        fs::read_dir(self.path("cargo/bin"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name() != "ix" && entry.file_name() != ".ix-update.lock")
+            .count()
     }
 
     fn npm_is_untouched(&self) -> bool {
@@ -811,6 +816,11 @@ fn only_the_operator_enables_automatic_installation() {
     fixture.cache(NEXT, now());
     // A cached candidate authorizes nothing.
     fixture.write(DEFAULT_UPDATE, opt_in);
+    fs::set_permissions(
+        fixture.path("config/ix/config.d"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     let (_, terminal) = fixture.terminal(ELIGIBLE, &[]);
     assert!(terminal.contains("is available"), "{terminal}");
     assert_eq!(fixture.calls("cargo"), [""; 0]);
@@ -983,13 +993,13 @@ fn the_doctor_reports_the_owner_and_the_update_policy() {
             "?branch=next",
             INSTALLED,
             "pinned to branch next",
-            "on, but inactive for a pinned installation",
+            "inactive for a pinned installation",
         ),
         (
             "",
             OTHER,
             "unconfirmed, because",
-            "on, but inactive without a confirmed owner",
+            "inactive without a confirmed owner",
         ),
     ] {
         fixture.receipt("cargo", selector, revision);
@@ -1010,6 +1020,11 @@ fn the_doctor_reports_the_owner_and_the_update_policy() {
 
     fixture.receipt("cargo", "", INSTALLED);
     fixture.write("config/ix/config.d/update.yaml", "autoInstall: sometimes\n");
+    fs::set_permissions(
+        fixture.path("config/ix/config.d"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     let output = fixture.ix(&["doctor", "update"]);
     let record = failure(&output, Outcome::Partial, "config_invalid");
     assert_eq!(text(&record, "subject"), "update");

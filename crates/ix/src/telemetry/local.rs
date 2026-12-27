@@ -272,8 +272,23 @@ fn create_file(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
         SAFE_OPEN | OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
         USER_FILE,
     )?;
-    platform::verify_file(&fd)?;
-    verify_file(&fs::fstat(&fd)?, true)?;
+    let result = (|| {
+        platform::verify_file(&fd)?;
+        verify_file(&fs::fstat(&fd)?, false)?;
+        fs::fchmod(&fd, USER_FILE)?;
+        verify_file(&fs::fstat(&fd)?, true)
+    })();
+    if result.is_err()
+        && let (Ok(open), Ok(named)) = (
+            fs::fstat(&fd),
+            fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW),
+        )
+        && open.st_dev == named.st_dev
+        && open.st_ino == named.st_ino
+    {
+        let _ = fs::unlinkat(parent, name, AtFlags::empty());
+    }
+    result?;
     Ok(fd)
 }
 
@@ -439,3 +454,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "local/creation_tests.rs"]
+mod creation_tests;

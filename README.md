@@ -22,6 +22,10 @@ For the full usage guide — authoring walkthroughs, command reference,
 end-to-end example, concepts, and the `WorkflowPlugin` contract — see
 the [ix-agent-skills README](../ix-agent-skills/README.md).
 
+## OpenShell
+
+Run an OpenShell sandbox with Docker using the [local setup guide](docs/openshell.md).
+
 ## Site values
 
 `ix local up <app>` applies an optional operator-owned values file from

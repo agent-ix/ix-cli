@@ -9,22 +9,23 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::ArgMatches;
-use ix_cluster::Power;
+use ix_cluster::{CommandRequest, Executor, Power, Program};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL};
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Keyring, Presence, SecretValue,
     SecretsError, SecretsErrorCode, Session, SystemKeyring,
 };
 use ix_trace_rs::trace;
-use ix_tunnel::{Authority as _, ChartOrigin, ConnectorChart, ErrorCode};
+use ix_tunnel::{Authority as _, ChartOrigin, ConnectorChart, Error, ErrorCode, InstalledRelease};
 use tempfile::TempDir;
 
-use super::{AutoStart, HostError, Request, SetupInput, Vault, perform};
+use super::{AutoStart, ConnectorReleaseRemover, HostError, Request, SetupInput, Vault, perform};
 use crate::dispatch::{BuiltinRoute, InvocationOutput, Providers};
 use crate::terminal::Terminal;
 
@@ -32,6 +33,9 @@ use crate::terminal::Terminal;
 mod support;
 
 use support::{Fixture, Profile, REGISTRY_SENTINEL, Release, RolloutState, TOKEN_SENTINEL};
+
+#[path = "tunnel_fr212_tests.rs"]
+mod fr212;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// Token and registry credential of a start.
@@ -349,6 +353,11 @@ impl Providers for TunnelRoutes<'_> {
             registry: Some(SecretValue::new(REGISTRY_SENTINEL)),
         };
         let bound = self.cluster.bind(self.locks)?;
+        let target = bound.deployment_context()?;
+        let mut connector_removal = SyntheticConnectorRemoval {
+            cluster: self.cluster,
+            expected: None,
+        };
         perform(
             &request,
             Some(&credentials),
@@ -356,7 +365,90 @@ impl Providers for TunnelRoutes<'_> {
             output,
             (&bound, self.cluster),
             self.profile,
+            &target,
+            &mut connector_removal,
+            &mut |_| {},
         )
+    }
+}
+
+struct SyntheticConnectorRemoval<'a> {
+    cluster: &'a Fixture,
+    expected: Option<(String, String, u64, String)>,
+}
+
+impl ConnectorReleaseRemover for SyntheticConnectorRemoval<'_> {
+    fn observe(&mut self, release: &InstalledRelease) -> Result<(), Error> {
+        if !release
+            .chart
+            .strip_prefix("cloudflared-")
+            .is_some_and(|version| !version.is_empty())
+        {
+            return Err(Error::new(
+                ErrorCode::Unadmitted,
+                "Invalid connector chart.",
+            ));
+        }
+        if self.expected.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unresolved,
+                "A synthetic connector revision is already pending.",
+            ));
+        }
+        self.expected = Some((
+            release.name.as_str().to_owned(),
+            release.namespace.as_str().to_owned(),
+            release.revision,
+            release.chart.clone(),
+        ));
+        Ok(())
+    }
+
+    fn remove(&mut self, release: &InstalledRelease) -> Result<(), Error> {
+        let expected = self.expected.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "No synthetic connector observation exists.",
+            )
+        })?;
+        if expected
+            != (
+                release.name.as_str().to_owned(),
+                release.namespace.as_str().to_owned(),
+                release.revision,
+                release.chart.clone(),
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "The synthetic connector release changed after observation.",
+            ));
+        }
+        let args = [
+            OsString::from("uninstall"),
+            OsString::from(release.name.as_str()),
+            OsString::from("--namespace"),
+            OsString::from(release.namespace.as_str()),
+            OsString::from("--cascade"),
+            OsString::from("foreground"),
+            OsString::from("--wait"),
+        ];
+        let result = self.cluster.execute(CommandRequest {
+            program: Program::Helm,
+            args: &args,
+            input: &[],
+            docker_host: None,
+            kubeconfig: None,
+            timeout: Duration::from_secs(30),
+        })?;
+        if result.code == Some(0) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::Provider,
+                "The synthetic Helm uninstall was not confirmed.",
+            ))
+        }
     }
 }
 
@@ -438,7 +530,13 @@ impl World {
 }
 
 #[test]
-#[trace("FR-125-AC-2", "FR-129-AC-2", "FR-129-AC-3", "FR-065-AC-5")]
+#[trace(
+    "FR-125-AC-2",
+    "FR-129-AC-2",
+    "FR-129-AC-3",
+    "FR-065-AC-5",
+    "FR-160-AC-4"
+)]
 fn routes_report_the_confirmed_result() -> TestResult {
     let world = World::new()?;
     world.cluster.install("apps", "docs", Release::service());
@@ -582,7 +680,7 @@ fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
         }],
     });
     let directory = world.root.path().join("ix/tunnel");
-    std::fs::create_dir(&directory)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let path = directory.join("routing-profile.yaml");
     std::fs::write(&path, profile.to_string())?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;

@@ -3,6 +3,9 @@
 
 //! Cross-process scope enrollment, immutable generations and durable reference recovery.
 
+mod cleanup;
+pub(super) use cleanup::stage_owner;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,13 +15,22 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
 use super::artifact::{ArtifactLimits, Stage, hash_key, mismatch, seal_tree, sync_dir};
+use super::events::{ScopePhase, scope};
+use super::invariants::{ObservedReference, observed_reference};
 use super::model::{
-    Activation, CommitPhase, FailurePoint, GenerationId, LifecycleCode, LifecycleControl,
-    LifecycleError, Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
+    Activation, ArtifactOrigin, CommitPhase, FailurePoint, GenerationId, LifecycleCode,
+    LifecycleControl, LifecycleError, Publication, Receipt, ReceiptId, Result, TrustId, invalid,
+    storage,
 };
 use crate::{ArtifactDigest, InstallScope};
 
-pub(crate) const FORMAT: u8 = 1;
+const FORMAT: u8 = 1;
+const CATALOG_GENERATION_FORMAT: u8 = 2;
+pub(crate) const GENERATION_FORMAT: u8 = if super::window::CATALOG_WRITER {
+    CATALOG_GENERATION_FORMAT
+} else {
+    FORMAT
+};
 const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
 const ROOT_LOCK: &str = "root.lock";
 const PUBLICATION_LOCK: &str = "publication.lock";
@@ -68,6 +80,31 @@ impl Snapshot {
     pub(super) fn receipt(&self, id: ReceiptId) -> Option<&Receipt> {
         self.receipts.iter().find(|receipt| receipt.id == id)
     }
+
+    pub(super) fn requires_new_reader(&self) -> bool {
+        self.version == CATALOG_GENERATION_FORMAT
+    }
+
+    /// Mark creation of a new catalog receipt before its install or activation commits.
+    pub(super) fn mark_catalog_write(&mut self) {
+        self.version = CATALOG_GENERATION_FORMAT;
+    }
+
+    fn validate_generation(&self, scope: &InstallScope, id: GenerationId) -> Result<()> {
+        if !matches!(self.version, FORMAT | CATALOG_GENERATION_FORMAT)
+            || self.id != id
+            || self.scope != ScopeRecord::from(scope)
+            || (id.0 == 0
+                && (self.version != FORMAT || !self.receipts.is_empty() || !self.active.is_empty()))
+            || (self.requires_new_reader()
+                && self.receipts.iter().any(|receipt| {
+                    receipt.enriched != matches!(receipt.origin, ArtifactOrigin::Catalog)
+                }))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,6 +116,19 @@ struct Intent {
     successor: GenerationId,
     phase: CommitPhase,
     receipts: Vec<ReceiptId>,
+}
+
+impl Intent {
+    fn observed(&self, scope: &InstallScope, current: GenerationId) -> Result<ObservedReference> {
+        observed_reference(
+            (self.version, &self.scope),
+            (FORMAT, &ScopeRecord::from(scope)),
+            self.predecessor,
+            self.successor,
+            current,
+        )
+        .ok_or_else(invalid)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -249,6 +299,14 @@ impl Store {
         }
     }
 
+    /// A replacement at the same name does not exclude the writer that owns it.
+    pub(super) fn confirm_reader(&self, guard: &File) -> Result<()> {
+        if !is_current(guard, &self.directory.join(PUBLICATION_LOCK))? {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     fn publication_guard(&self) -> Result<File> {
         exclusive(&self.directory.join(PUBLICATION_LOCK))
     }
@@ -277,12 +335,9 @@ impl Store {
 
     fn generation(&self, id: GenerationId) -> Result<Snapshot> {
         let snapshot: Snapshot = read(&self.generation_path(id))?.ok_or_else(invalid)?;
-        if snapshot.version != FORMAT
-            || snapshot.id != id
-            || snapshot.scope != ScopeRecord::from(&self.scope)
-            || (id.0 == 0 && (!snapshot.receipts.is_empty() || !snapshot.active.is_empty()))
-        {
-            return Err(invalid());
+        snapshot.validate_generation(&self.scope, id)?;
+        if snapshot.requires_new_reader() && !super::window::CATALOG_WRITER {
+            return Err(super::window::refusal());
         }
         Ok(snapshot)
     }
@@ -339,6 +394,13 @@ impl Store {
                 .checkpoint(FailurePoint::EnrollmentSync)
                 .map_err(|_| storage())?;
             confirm_path(&self.enrollment)?;
+            if !enrolled {
+                control.record(scope(
+                    scope_key(&self.scope)?,
+                    ScopePhase::NeverEnrolled,
+                    ScopePhase::Settled(snapshot.id),
+                ));
+            }
         }
         Ok(())
     }
@@ -363,13 +425,21 @@ impl Store {
     }
 
     fn write_generation(&self, snapshot: &Snapshot) -> Result<()> {
-        if snapshot.receipts.iter().any(|receipt| {
-            receipt.enriched
-                || receipt.registration.is_some()
-                || receipt.review.is_some()
-                || !receipt.assignments.is_empty()
-        }) {
+        snapshot.validate_generation(&self.scope, snapshot.id)?;
+        if (snapshot.requires_new_reader() && !super::window::CATALOG_WRITER)
+            || snapshot.receipts.iter().any(|receipt| {
+                receipt.require_evidence().is_err()
+                    || (receipt.enriched && !snapshot.requires_new_reader())
+                    || (!receipt.enriched
+                        && (receipt.registration.is_some()
+                            || receipt.review.is_some()
+                            || !receipt.assignments.is_empty()))
+            })
+        {
             return Err(super::window::refusal());
+        }
+        if snapshot.requires_new_reader() {
+            super::engine::validate_snapshot(snapshot, &self.scope)?;
         }
         let path = self.generation_path(snapshot.id);
         if path.try_exists().map_err(|_| storage())? {
@@ -384,6 +454,7 @@ impl Store {
         predecessor: GenerationId,
         candidate: &Snapshot,
         publication: Publication,
+        authority: Option<&dyn super::model::AuthorityRead>,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
         self.write_generation(candidate)?;
@@ -405,17 +476,40 @@ impl Store {
             phase: publication.phase,
             receipts: publication.receipts.clone(),
         };
+        let key = scope_key(&self.scope)?;
+        // After a displaced lock, the original reader can no longer order this
+        // publication against revocation. Removal requires no execution trust.
+        if let Some(lease) = authority {
+            lease.confirm_current()?;
+        }
         write(&self.marker(), &intent).map_err(|_| uncertain())?;
-        replace(
+        let publishing = ScopePhase::Publishing(candidate.id);
+        control.record(scope(key, ScopePhase::Settled(predecessor), publishing));
+        let result = replace(
             &self.pointer(),
             &Pointer {
                 version: FORMAT,
                 id: candidate.id,
             },
         )
-        .map_err(|_| uncertain())?;
-        self.confirm(control)?;
-        self.retire(control, &publication, true)?;
+        .map_err(|_| uncertain())
+        .and_then(|()| self.confirm(control))
+        .and_then(|()| self.retire(control, &publication, true));
+        match &result {
+            Ok(()) => control.record(scope(key, publishing, ScopePhase::Settled(candidate.id))),
+            Err(error)
+                if error.code() == LifecycleCode::RetirementUnconfirmed
+                    && matches!(self.marker().try_exists(), Ok(false)) =>
+            {
+                control.record(scope(
+                    key,
+                    publishing,
+                    ScopePhase::RetirementPending(candidate.id),
+                ));
+            }
+            Err(_) => control.record(scope(key, publishing, ScopePhase::Uncertain)),
+        }
+        result?;
         Ok(publication)
     }
 
@@ -490,18 +584,14 @@ impl Store {
         let _gate = self.publication_guard()?;
         let id = self.authoritative()?.ok_or_else(invalid)?;
         let intent: Option<Intent> = read(&self.marker())?;
-        if let Some(intent) = &intent
-            && (intent.version != FORMAT
-                || intent.scope != ScopeRecord::from(&self.scope)
-                || intent.predecessor >= intent.successor
-                || (id != intent.predecessor && id != intent.successor))
-        {
-            return Err(invalid());
-        }
+        let reference = intent
+            .as_ref()
+            .map(|marker| marker.observed(&self.scope, id))
+            .transpose()?;
         validate(&self.generation(id)?)?;
         let committed = intent
             .as_ref()
-            .filter(|marker| marker.successor == id)
+            .filter(|_| reference == Some(ObservedReference::Successor))
             .map_or_else(
                 || Publication {
                     generation: id,
@@ -517,7 +607,14 @@ impl Store {
         if intent.is_some() {
             self.confirm(control)?;
         }
+        let previous = if intent.is_some() {
+            ScopePhase::Uncertain
+        } else {
+            ScopePhase::Observed(id)
+        };
+        let key = scope_key(&self.scope)?;
         self.retire(control, &committed, intent.is_some())?;
+        control.record(scope(key, previous, ScopePhase::Settled(id)));
         Ok(Publication {
             phase: CommitPhase::Repaired,
             ..committed
@@ -595,13 +692,7 @@ impl Store {
         for store in self.enrolled()? {
             let current = store.authoritative()?.ok_or_else(invalid)?;
             if let Some(marker) = read::<Intent>(&store.marker())? {
-                if marker.version != FORMAT
-                    || marker.scope != ScopeRecord::from(&store.scope)
-                    || marker.predecessor >= marker.successor
-                    || (current != marker.predecessor && current != marker.successor)
-                {
-                    return Err(invalid());
-                }
+                marker.observed(&store.scope, current)?;
                 if switching {
                     return Err(uncertain());
                 }
@@ -619,13 +710,8 @@ impl Store {
                     continue;
                 }
                 let (snapshot, contents) = read_record::<Snapshot>(&path)?.ok_or_else(invalid)?;
-                if snapshot.scope != ScopeRecord::from(&store.scope)
-                    || snapshot.version != FORMAT
-                    || path != store.generation_path(snapshot.id)
-                    || snapshot.id > serial.id
-                    || (snapshot.id.0 == 0
-                        && (!snapshot.receipts.is_empty() || !snapshot.active.is_empty()))
-                {
+                snapshot.validate_generation(&store.scope, snapshot.id)?;
+                if path != store.generation_path(snapshot.id) || snapshot.id > serial.id {
                     return Err(invalid());
                 }
                 super::engine::validate_snapshot(&snapshot, &store.scope)?;
@@ -636,10 +722,12 @@ impl Store {
                     authority.validate_generation(&snapshot, &store.scope, switching)?;
                 }
                 found |= snapshot.id == current;
-                incompatible |= snapshot
-                    .receipts
-                    .iter()
-                    .any(|receipt| receipt.enriched || receipt.require_evidence().is_err());
+                incompatible |= (snapshot.requires_new_reader()
+                    && (switching || !super::window::CATALOG_WRITER))
+                    || snapshot.receipts.iter().any(|receipt| {
+                        (snapshot.version == FORMAT && receipt.enriched)
+                            || receipt.require_evidence().is_err()
+                    });
                 if switching {
                     evidence.push(RetainedGeneration {
                         path,
@@ -660,6 +748,7 @@ impl Store {
         Ok(evidence)
     }
 
+    #[implements("FR-063-AC-11", "FR-063-AC-5")]
     fn checked_root(&self) -> Result<()> {
         let mut path = self.root.as_path();
         while path != self.scope.state_root() {
@@ -671,10 +760,15 @@ impl Store {
             }
             path = path.parent().ok_or_else(storage)?;
         }
-        Ok(())
+        cleanup::check_directory(self.scope.state_root())?;
+        for name in ["staging", "content", "pins", "enrolled", "scopes"] {
+            cleanup::check_directory(&self.root.join(name))?;
+        }
+        cleanup::check_directory(&self.directory)?;
+        cleanup::check_directory(&self.directory.join("generations"))
     }
 
-    #[implements("FR-063-AC-6", "FR-063-AC-7")]
+    #[implements("FR-063-AC-6", "FR-063-AC-7", "FR-063-AC-11")]
     pub(super) fn reclaim(
         &self,
         validate: impl Fn(&Snapshot, &InstallScope) -> Result<()>,
@@ -684,16 +778,15 @@ impl Store {
             return Ok(());
         }
         let _root = self.root_guard()?;
+        self.checked_root()?;
         let staging = self.root.join("staging");
         for path in children(&staging)? {
             if path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("candidate-"))
-                && let Ok(owner) = open_read(&path.join("owner.lock"))
-                && owner.try_lock().is_ok()
             {
-                remove_tree(&path)?;
+                cleanup::abandoned(&path)?;
             }
         }
         if !self
@@ -728,12 +821,11 @@ impl Store {
             let Some(key) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if !reachable.contains(key)
-                && let Ok(pin) = open_read(&self.root.join("pins").join(key))
-                && pin.try_lock().is_ok()
-            {
-                remove_tree(&path)?;
-            }
+            cleanup::retired(
+                &path,
+                &self.root.join("pins").join(key),
+                reachable.contains(key),
+            )?;
         }
         drop(writers);
         Ok(())
@@ -762,6 +854,11 @@ impl Store {
                 return self.confirm_content(&stage.seal, control);
             }
             pin_guard.try_lock().map_err(|_| mismatch())?;
+            let tree = open_tree(&target)?;
+            tree.try_lock().map_err(|_| mismatch())?;
+            if !is_current(&tree, &target)? {
+                return Err(mismatch());
+            }
             fs::rename(&target, stage.directory.path().join("damaged")).map_err(|_| storage())?;
         }
         if seal_tree(&stage.content(), limits)? != stage.seal {
@@ -795,10 +892,23 @@ impl Store {
         &self,
         seal: &ArtifactDigest,
         limits: ArtifactLimits,
-    ) -> Result<(File, PathBuf)> {
+    ) -> Result<(ContentGuard, PathBuf)> {
         let pin = open_read(&self.pin_path(seal)).map_err(|_| mismatch())?;
         pin.lock_shared().map_err(|_| storage())?;
-        Ok((pin, self.verify(seal, limits)?))
+        let path = self.content(seal);
+        let tree = open_tree(&path).map_err(|_| mismatch())?;
+        tree.lock_shared().map_err(|_| storage())?;
+        self.verify(seal, limits)?;
+        if !is_current(&tree, &path)? || !is_current(&pin, &self.pin_path(seal))? {
+            return Err(mismatch());
+        }
+        Ok((
+            ContentGuard {
+                _pin: pin,
+                _tree: tree,
+            },
+            path,
+        ))
     }
 
     fn pin_path(&self, seal: &ArtifactDigest) -> PathBuf {
@@ -806,6 +916,30 @@ impl Store {
             .join("pins")
             .join(seal.as_str().trim_start_matches("sha256:"))
     }
+}
+
+/// The tree itself remains locked even if the named pin is displaced.
+pub(super) struct ContentGuard {
+    _pin: File,
+    _tree: File,
+}
+
+#[cfg(unix)]
+fn open_tree(path: &Path) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| storage())
+}
+
+#[cfg(not(unix))]
+fn open_tree(_: &Path) -> Result<File> {
+    Err(storage())
 }
 
 /// Whether only the owner may access a record.
@@ -831,14 +965,6 @@ fn children(directory: &Path) -> Result<Vec<PathBuf>> {
     reader
         .map(|entry| entry.map(|entry| entry.path()).map_err(|_| storage()))
         .collect()
-}
-
-fn remove_tree(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => sync_dir(path.parent().ok_or_else(storage)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(storage()),
-    }
 }
 
 fn uncertain() -> LifecycleError {
@@ -982,4 +1108,143 @@ fn confirm_path(path: &Path) -> Result<()> {
         .and_then(|file| file.sync_all())
         .map_err(|_| storage())?;
     sync_dir(path.parent().ok_or_else(storage)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use ix_module::manifest::ModuleManifest;
+    use ix_trace_rs::trace;
+    use serde_json::value::to_raw_value;
+
+    use super::*;
+    use crate::lifecycle::{Uninterrupted, rollback_guard};
+    use crate::{
+        ArtifactIdentity, CatalogSourceId, LockedArtifact, ResolutionLock, TargetPlatform,
+    };
+
+    #[test]
+    #[trace("FR-060-AC-4", "FR-060-AC-7", "FR-214-AC-11")]
+    fn catalog_receipts_require_the_new_reader_even_after_removal() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = InstallScope::user(root.path()).unwrap();
+        let store = Store::new(scope.clone()).unwrap();
+        store.initialize(&Uninterrupted).unwrap();
+        store.enroll(&Uninterrupted).unwrap();
+        let mut snapshot = store.snapshot(true).unwrap();
+        let genesis = snapshot.id;
+        assert!(!snapshot.requires_new_reader());
+
+        let manifest = ModuleManifest::parse(
+            r#"
+manifest_version = 1
+id = "fixture/tool"
+version = "1.0.0"
+[compatibility]
+host = "^1.0"
+protocols = [1]
+platforms = ["linux/x86_64"]
+
+[[commands]]
+root = "tool"
+
+[[commands.routes]]
+path = []
+help = "Run the tool"
+executable = { entrypoint = "bin/run", mode = "structured" }
+"#,
+        )
+        .unwrap();
+        let platform = TargetPlatform::try_new("linux/x86_64").unwrap();
+        let digest = ArtifactDigest::try_new(&format!("sha256:{}", "1".repeat(64))).unwrap();
+        let identity = ArtifactIdentity {
+            source: CatalogSourceId::try_new("fixture").unwrap(),
+            module: manifest.id.clone(),
+            version: manifest.version.clone(),
+            platform: platform.clone(),
+            digest: digest.clone(),
+        };
+        let lock = ResolutionLock::from_selection(
+            &scope,
+            &platform,
+            vec![identity.module.clone()],
+            vec![LockedArtifact {
+                artifact: identity.clone(),
+                dependencies: Vec::new(),
+                contributions: crate::manifest_contributions(&manifest).unwrap(),
+            }],
+        )
+        .unwrap();
+        snapshot.id = store.allocate(genesis).unwrap();
+        let receipt = ReceiptId {
+            scope: scope_key(&scope).unwrap(),
+            generation: snapshot.id,
+            index: 0,
+        };
+        snapshot.receipts.push(Receipt {
+            id: receipt,
+            enriched: true,
+            party: identity.origin(),
+            review: None,
+            assignments: Vec::new(),
+            registration: Some([7; 32]),
+            artifact: identity,
+            origin: ArtifactOrigin::Catalog,
+            verification: TrustId(1),
+            seal: digest,
+            manifest: to_raw_value(&manifest).unwrap(),
+            lock: to_raw_value(&lock).unwrap(),
+            dependencies: Vec::new(),
+        });
+        assert_eq!(
+            store.write_generation(&snapshot).unwrap_err().code(),
+            LifecycleCode::RollbackIncompatible
+        );
+        snapshot.mark_catalog_write();
+        if !super::super::window::CATALOG_WRITER {
+            assert_eq!(
+                store.write_generation(&snapshot).unwrap_err().code(),
+                LifecycleCode::RollbackIncompatible
+            );
+            // A draft generation created by a different binary is readable
+            // only when that binary opted into the new reader.
+            write(&store.generation_path(snapshot.id), &snapshot).unwrap();
+            assert_eq!(
+                store.generation(snapshot.id).unwrap_err().code(),
+                LifecycleCode::RollbackIncompatible
+            );
+            return;
+        }
+        let installed = Publication {
+            generation: snapshot.id,
+            phase: CommitPhase::Installed,
+            receipts: vec![receipt],
+        };
+        store
+            .commit(genesis, &snapshot, installed, None, &Uninterrupted)
+            .unwrap();
+        let mut retained = store.snapshot(true).unwrap();
+        assert!(retained.requires_new_reader());
+        assert_eq!(
+            retained.receipt(receipt).unwrap().registration,
+            Some([7; 32])
+        );
+        let predecessor = retained.id;
+        retained.id = store.allocate(predecessor).unwrap();
+        retained.receipts.clear();
+        let removed = Publication {
+            generation: retained.id,
+            phase: CommitPhase::Removed,
+            receipts: vec![receipt],
+        };
+        store
+            .commit(predecessor, &retained, removed, None, &Uninterrupted)
+            .unwrap();
+        let reopened = store.snapshot(true).unwrap();
+        assert!(reopened.requires_new_reader());
+        assert!(reopened.receipts.is_empty());
+        assert_eq!(
+            rollback_guard(root.path()).unwrap_err().code(),
+            LifecycleCode::RollbackIncompatible
+        );
+    }
 }

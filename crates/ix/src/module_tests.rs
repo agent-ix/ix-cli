@@ -7,6 +7,7 @@
 //! `module-fixture` example, which `cargo test -p ix` builds.
 
 mod installed;
+mod flow_help;
 #[path = "../tests/support/package.rs"]
 pub(crate) mod package;
 #[cfg(target_os = "linux")]
@@ -324,6 +325,10 @@ struct Host {
 impl Host {
     fn new(manifest: &str, id: &str) -> Result<Self> {
         let artifact = Artifact::new(manifest)?;
+        Self::with_artifact(artifact, id)
+    }
+
+    fn with_artifact(artifact: Artifact, id: &str) -> Result<Self> {
         let module = artifact.admit(id)??;
         Ok(Self {
             authority: Authority {

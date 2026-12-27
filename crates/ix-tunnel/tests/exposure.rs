@@ -378,17 +378,32 @@ fn uncertain_applications_are_classified_before_any_retry() -> TestResult {
             assert_eq!(
                 outcome(&report.rows, "docs"),
                 Some(&RowOutcome::Pending(expected)),
-                "{fault:?}"
+                "{fault:?}, replacement={replacement}, rows={:?}",
+                report.rows
             );
             assert!(report.is_incomplete());
             let deployment =
                 world.run(|tunnel, keys| tunnel.prepare_deployment(&keys.key(APPS, "docs")))?;
-            assert_eq!(code(&deployment), Some(ErrorCode::Pending));
+            let settlement_is_proven = expected == Classification::Proposed
+                || (expected == Classification::Prior && replacement);
+            if settlement_is_proven {
+                assert!(
+                    deployment.as_ref().is_ok_and(Option::is_some),
+                    "{fault:?}, replacement={replacement}"
+                );
+            } else {
+                assert_eq!(
+                    code(&deployment),
+                    Some(ErrorCode::Pending),
+                    "{fault:?}, replacement={replacement}"
+                );
+            }
+            let after_prepare = world.exposure()?;
             world.cluster.fail_read("helm", ReadFault::Denied);
             assert!(world.expose(&selector("docs"), wanted)?.is_err());
             world.cluster.clear_faults();
             assert_eq!(world.route_writes(), [] as [Value; 0]);
-            assert_eq!(world.exposure()?, pending);
+            assert_eq!(world.exposure()?, after_prepare);
 
             let retry = world.expose(&selector("docs"), wanted)?;
             match expected {

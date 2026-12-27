@@ -35,6 +35,15 @@ pub(super) fn incompatible(error: impl std::fmt::Display) -> Error {
 /// This is the only supported rollback reader. It predates format reporting.
 pub(crate) const READER: &str = "c012d02de7b8696d8886e9439b9b6e83f3d8943f";
 
+fn pinned_formats() -> BTreeMap<String, u8> {
+    BTreeMap::from([
+        ("catalog-sources".to_owned(), 1),
+        ("module-generations".to_owned(), 1),
+        ("module-authority".to_owned(), 1),
+        ("tunnel-exposures".to_owned(), 1),
+    ])
+}
+
 /// The release owner builds the staging tool from the candidate's clean source.
 #[implements("FR-214-AC-11", "FR-057-AC-2")]
 fn supported(record: &Record) -> Result<BTreeMap<String, u8>> {
@@ -45,12 +54,7 @@ fn supported(record: &Record) -> Result<BTreeMap<String, u8>> {
         .collect::<BTreeMap<_, _>>();
     // The v0 reader did not issue a map. Its audited ceiling must not grow
     // automatically when any writer in this workspace advances its format.
-    let expected = BTreeMap::from([
-        ("catalog-sources".to_owned(), 1),
-        ("module-generations".to_owned(), 1),
-        ("module-authority".to_owned(), 1),
-        ("tunnel-exposures".to_owned(), 1),
-    ]);
+    let expected = pinned_formats();
     if record.revision == READER && record.version == "0.1.0" && record.state_formats.is_empty() {
         return Ok(expected);
     }
@@ -85,6 +89,16 @@ fn bound_record(binary: &Path) -> Result<Record> {
 
 pub(super) fn installed(binary: &Path) -> Result<Record> {
     let record = bound_record(binary)?;
+    let ceiling = pinned_formats();
+    if record
+        .state_formats
+        .iter()
+        .any(|(name, version)| ceiling.get(name).is_none_or(|maximum| version > maximum))
+    {
+        return Err(incompatible(
+            "declared state formats exceed the pinned rollback reader",
+        ));
+    }
     let report = identity(binary).map_err(incompatible)?;
     if report.version != record.version
         || report.revision != record.revision

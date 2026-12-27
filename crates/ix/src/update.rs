@@ -5,6 +5,7 @@
 
 pub(crate) mod check;
 mod install;
+mod journal;
 pub(crate) mod owner;
 
 use std::io::Write;
@@ -14,7 +15,7 @@ use std::time::Duration;
 use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_config::ConfigRoots;
-use ix_marketplace::{GitRevision, NativeFetcher};
+use ix_marketplace::{CatalogError, GitRevision, NativeFetcher};
 use ix_trace_rs::implements;
 use ix_ui::{DiagnosticFields, FrameStatus, Record, Severity};
 
@@ -22,10 +23,28 @@ use crate::LONG_VERSION;
 use crate::config::{invocation_roots, print_listing, process_env};
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
-use check::{CheckCache, CheckRecord, Policy, now};
+use check::{CacheError, CheckCache, CheckRecord, ClockError, Policy, now};
 pub(crate) use install::UpdateError;
 use install::{RELEASES, install_command, reinstall_command};
 use owner::{CargoInstall, Owner};
+
+#[derive(Debug)]
+pub(crate) struct RecoveryStatus {
+    pub(crate) phase: &'static str,
+    pub(crate) copy: std::path::PathBuf,
+    pub(crate) in_progress: bool,
+}
+
+/// Read-only recovery status used by `ix doctor`.
+pub(crate) fn recovery_status() -> Result<Option<RecoveryStatus>, UpdateError> {
+    Ok(
+        install::inspect_current()?.map(|inspection| RecoveryStatus {
+            phase: inspection.phase.as_str(),
+            copy: inspection.copy,
+            in_progress: inspection.in_progress,
+        }),
+    )
+}
 
 /// Limit for a head read that the operator asked for.
 const EXPLICIT_LIMIT: Duration = Duration::from_secs(30);
@@ -51,6 +70,18 @@ pub(crate) fn run(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let offline = check::offline(args);
+    if args.get_flag("check") {
+        if let Some(inspection) = install::inspect_current()? {
+            return report_recovery_inspection(
+                output,
+                inspection.phase.as_str(),
+                &inspection.copy,
+                inspection.in_progress,
+            );
+        }
+    } else if let Some(recovery) = install::recover_current()? {
+        return report_recovery(output, recovery);
+    }
     let mut rows = vec![("Installed".to_owned(), format!("ix {LONG_VERSION}"))];
     let install = match owner::current() {
         Owner::Cargo(install) => install,
@@ -99,6 +130,48 @@ pub(crate) fn run(
     )
 }
 
+fn report_recovery_inspection(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    phase: &str,
+    copy: &std::path::Path,
+    in_progress: bool,
+) -> Result<ExitCode, HostError> {
+    let state = if in_progress {
+        "in progress"
+    } else {
+        "interrupted"
+    };
+    let rows = vec![
+        ("Update state".into(), state.into()),
+        ("Update phase".into(), phase.into()),
+        ("Recovery copy".into(), copy.display().to_string()),
+    ];
+    print_listing(
+        output,
+        TITLE,
+        FrameStatus::Failed,
+        &rows,
+        Some("No files were changed. Run `ix update` to recover when no update is running."),
+    )
+}
+
+fn report_recovery(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    recovery: install::Recovery,
+) -> Result<ExitCode, HostError> {
+    let summary = match recovery {
+        install::Recovery::FormerRevision => {
+            "The former IX was already restored; recovery is complete."
+        }
+        install::Recovery::VerifiedCandidate => {
+            "The verified candidate is installed; recovery is complete."
+        }
+        install::Recovery::RolledBack => "The previous IX was restored; recovery is complete.",
+    };
+    let rows = vec![("Update recovery".into(), summary.into())];
+    print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary))
+}
+
 fn manual(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     rows: &[(String, String)],
@@ -123,24 +196,70 @@ fn cached_check(
     mut rows: Rows,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
-    let row = cached_candidate(roots, install)
-        .unwrap_or_else(|| "no cached check for this commit".to_owned());
+    let (row, status, summary, outcome) = match cached_candidate(roots, install) {
+        CachedCandidate::Available(candidate) => (
+            candidate,
+            FrameStatus::Passed,
+            "Offline. The source was not contacted.",
+            None,
+        ),
+        CachedCandidate::Missing => (
+            "no cached check for this commit".to_owned(),
+            FrameStatus::Passed,
+            "Offline. The source was not contacted.",
+            None,
+        ),
+        CachedCandidate::Unreadable => (
+            "unreadable".to_owned(),
+            FrameStatus::Failed,
+            "The cached update check is unreadable.",
+            Some(Outcome::Partial),
+        ),
+        CachedCandidate::ClockUnavailable => (
+            "clock unusable".to_owned(),
+            FrameStatus::Failed,
+            "The system clock is before the Unix epoch.",
+            Some(Outcome::Partial),
+        ),
+    };
     rows.push(("Cached candidate".into(), row));
-    print_listing(
-        output,
-        TITLE,
-        FrameStatus::Passed,
-        &rows,
-        Some("Offline. The source was not contacted."),
-    )
+    print_listing(output, TITLE, status, &rows, Some(summary))?;
+    Ok(match outcome {
+        Some(result) => result.into(),
+        None => ExitCode::SUCCESS,
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CachedCandidate {
+    Available(String),
+    Missing,
+    Unreadable,
+    ClockUnavailable,
 }
 
 /// Describe the cached candidate and its age.
-pub(crate) fn cached_candidate(roots: &ConfigRoots, install: &CargoInstall) -> Option<String> {
-    let now = now();
-    let record = CheckCache::new(roots).read(&install.revision, now)?;
-    let candidate = record.candidate.as_ref()?;
-    Some(format!(
+pub(crate) fn cached_candidate(roots: &ConfigRoots, install: &CargoInstall) -> CachedCandidate {
+    cached_candidate_from(&CheckCache::new(roots), install, now())
+}
+
+fn cached_candidate_from(
+    cache: &CheckCache,
+    install: &CargoInstall,
+    now: Result<u64, ClockError>,
+) -> CachedCandidate {
+    let Ok(now) = now else {
+        return CachedCandidate::ClockUnavailable;
+    };
+    let record = match cache.read(&install.revision, now) {
+        Ok(Some(record)) => record,
+        Ok(None) => return CachedCandidate::Missing,
+        Err(CacheError::Unreadable) => return CachedCandidate::Unreadable,
+    };
+    let Some(candidate) = record.candidate.as_ref() else {
+        return CachedCandidate::Missing;
+    };
+    CachedCandidate::Available(format!(
         "{} (checked {} minutes ago)",
         candidate.as_str(),
         record.age(now) / 60
@@ -261,8 +380,23 @@ fn due_candidate(
     install: &CargoInstall,
     interval: u64,
 ) -> Option<(GitRevision, bool)> {
-    let now = now();
-    let record = cache.read(&install.revision, now);
+    due_candidate_at(cache, install, interval, now(), check::head)
+}
+
+fn due_candidate_at(
+    cache: &CheckCache,
+    install: &CargoInstall,
+    interval: u64,
+    now: Result<u64, ClockError>,
+    mut read_head: impl FnMut(Duration) -> Result<GitRevision, CatalogError>,
+) -> Option<(GitRevision, bool)> {
+    let now = now.ok()?;
+    let record = match cache.read(&install.revision, now) {
+        Ok(record) => record,
+        // An unusable advisory record is equivalent to no record. A fresh
+        // lookup can replace it with a valid attempt record.
+        Err(CacheError::Unreadable) => None,
+    };
     let (candidate, live) = match record {
         Some(record) if record.age(now) < interval => (record.candidate, false),
         prior => {
@@ -270,7 +404,7 @@ fn due_candidate(
             let attempt = |candidate| CheckRecord::new(install.revision.clone(), candidate, now);
             // Without a record of the attempt, every later command would repeat it.
             cache.publish(&attempt(prior.clone())).ok()?;
-            match check::head(AUTOMATIC_LIMIT) {
+            match read_head(AUTOMATIC_LIMIT) {
                 Ok(head) => {
                     let _ = cache.publish(&attempt(Some(head.clone())));
                     (Some(head), true)

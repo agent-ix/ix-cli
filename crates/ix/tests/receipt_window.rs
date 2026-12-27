@@ -306,6 +306,7 @@ fn catalog_install_and_durable_withdrawal_refuse_before_approval_or_publication(
     let refresh = ["marketplace", "refresh", "--source", "fixture"];
     let fetched = site.run(&refresh)?;
     assert!(fetched.status.success(), "{fetched:?}");
+    #[cfg(not(feature = "catalog-writer"))]
     for args in [&["install", DEMO][..], &["install", DEMO, "--project"]] {
         site.refuse(args, "rollback_incompatible")?;
     }
@@ -323,6 +324,7 @@ fn catalog_install_and_durable_withdrawal_refuse_before_approval_or_publication(
 }
 
 #[test]
+#[cfg(not(feature = "catalog-writer"))]
 #[trace("FR-060-AC-7", "FR-057-AC-2")]
 fn missing_root_is_not_created_when_catalog_selection_is_incompatible() -> Test {
     let mut site = Site::new()?;

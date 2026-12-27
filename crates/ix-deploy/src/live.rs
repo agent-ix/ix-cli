@@ -4,6 +4,8 @@
 //! Guarded live provider for one bound cluster (FR-109 through FR-113, FR-160 and FR-162).
 
 mod halt;
+mod tunnel;
+pub use tunnel::TunnelRevision;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +13,7 @@ use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -22,6 +25,7 @@ use ix_cluster::{
     ReleaseDegraded, ReleaseState,
 };
 use ix_discovery::Namespace;
+use ix_lifecycle::{EventSink, Transition};
 use ix_marketplace::ArtifactDigest;
 use ix_marketplace::lifecycle::ReceiptLease;
 use ix_trace_rs::implements;
@@ -39,11 +43,11 @@ use crate::revision::{self, IMAGE_LABEL, INTENT_LABEL, Revision, RevisionState};
 use crate::rollout::{self, RolloutDetail};
 use crate::source_image;
 use crate::{
-    ApplyReport, ApplySession, Change, CredentialRequirement, CredentialSource, DeployError,
-    DeployErrorCode, DesiredRelease, EffectOwner, EffectSet, HelmUpgrade, ImageChange, Intent,
-    ModulePlanError, ModuleReceipts, ObjectKey, ObjectObservation, Outcome, Plan, PreparedImage,
-    ReleaseKey, ReleaseName, ReleaseObservation, RenderMode, RenderScope, RestartEvidence, Rollout,
-    WorkloadReport, plan_helm_effects, reconcile_workloads,
+    ApplyReport, ApplySession, Change, CredentialRequirement, CredentialSource, DeployCompletion,
+    DeployError, DeployErrorCode, DeployState, DesiredRelease, EffectOwner, EffectSet, HelmUpgrade,
+    ImageChange, Intent, ModulePlanError, ModuleReceipts, ObjectKey, ObjectObservation, Outcome,
+    Plan, PreparedImage, ReleaseKey, ReleaseName, ReleaseObservation, ReleaseSubject, RenderMode,
+    RenderScope, RestartEvidence, Rollout, WorkloadReport, plan_helm_effects, reconcile_workloads,
 };
 
 /// Longest time for one Helm command with all its hooks.
@@ -68,6 +72,8 @@ pub enum DeployPhase {
 /// One observed step of a live operation.
 #[derive(Clone, Debug)]
 pub enum DeployEvent {
+    /// One evidenced state transition on the guarded cluster.
+    State(Transition<ReleaseSubject, Option<DeployState>>),
     /// A release entered a phase.
     Phase(ReleaseKey, DeployPhase),
     /// A workload changed its observed state.
@@ -84,7 +90,9 @@ pub enum DeployEvent {
         state: ReleaseState,
     },
     /// A release reached its final outcome.
-    Finished(ReleaseKey, Outcome),
+    ReleaseFinished(ReleaseKey, Outcome),
+    /// One apply or halt reached its final result.
+    Finished(DeployCompletion),
     /// A halt started with the uninstall of this release.
     Halting(ReleaseKey),
 }
@@ -96,6 +104,12 @@ pub trait DeployProgress {
 
     /// Refresh the presentation while a long operation runs.
     fn tick(&mut self) {}
+}
+
+impl EventSink<DeployEvent> for dyn DeployProgress + '_ {
+    fn emit(&mut self, event: DeployEvent) {
+        self.event(event);
+    }
 }
 
 /// Limits of one live operation.
@@ -121,8 +135,13 @@ pub struct LiveSession<'a, 'c, E: Executor> {
     /// Verified image identity of each source release.
     images: BTreeMap<ReleaseKey, String>,
     receipts: Option<&'a dyn ModuleReceipts>,
+    certificate_hosts: Option<&'a [String]>,
+    certificate_timeout: Duration,
+    certificate_warning: Option<String>,
     /// Current receipts of the module releases, until the first Helm command ran.
     leases: Vec<ReceiptLease<'a>>,
+    /// Operations actually dispatched since the preceding observation.
+    event_states: BTreeMap<ReleaseKey, DeployState>,
 }
 
 /// Verified objects that a [`LiveSession`] borrows for one operation.
@@ -141,6 +160,10 @@ pub struct LiveParts<'a, 'c, E: Executor> {
     pub progress: &'a mut dyn DeployProgress,
     /// Receipt authority of the scope that planned the module releases.
     pub receipts: Option<&'a dyn ModuleReceipts>,
+    /// Captured SAN host set for automatic certificate refresh after apply preflight.
+    pub certificate_hosts: Option<&'a [String]>,
+    /// Bound on the automatic certificate refresh.
+    pub certificate_timeout: Duration,
 }
 
 impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
@@ -155,6 +178,8 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             credentials,
             progress,
             receipts,
+            certificate_hosts,
+            certificate_timeout,
         } = parts;
         Self {
             executor,
@@ -168,7 +193,28 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             images: BTreeMap::new(),
             receipts,
             leases: Vec::new(),
+            certificate_hosts,
+            certificate_timeout,
+            certificate_warning: None,
+            event_states: BTreeMap::new(),
         }
+    }
+
+    /// Take the sanitized warning from an automatic certificate refresh, if it failed.
+    #[must_use]
+    pub fn take_certificate_warning(&mut self) -> Option<String> {
+        self.certificate_warning.take()
+    }
+
+    fn transition(&mut self, release: &ReleaseKey, from: Option<DeployState>, to: DeployState) {
+        self.progress.emit(DeployEvent::State(Transition::new(
+            ReleaseSubject {
+                cluster: self.guard.deployment().identity().clone(),
+                release: release.clone(),
+            },
+            from,
+            Some(to),
+        )));
     }
 
     /// Authorize the receipts of every module release again, before any effect.
@@ -241,15 +287,36 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
         &mut self,
         admission: Admission<'_>,
         mut args: Vec<OsString>,
+        previous: Option<DeployState>,
+        active: DeployState,
     ) -> Result<Verdict, DeployError> {
         args.extend(["--timeout", HOOK_LIMIT].map(OsString::from));
         let (executor, kube) = (self.executor, self.kube);
         let context = self.guard.context().name();
-        let (result, verdict) = supervised(self.progress, |_| {
+        let key = admission.release.clone();
+        let transition = Transition::new(
+            ReleaseSubject {
+                cluster: self.guard.deployment().identity().clone(),
+                release: key.clone(),
+            },
+            previous,
+            Some(active),
+        );
+        let dispatched = AtomicBool::new(false);
+        let gated = supervised(self.progress, |events| {
             gate::run(kube.api(), admission, context, |config| {
+                dispatched.store(true, Ordering::Relaxed);
+                let _ = events.send(DeployEvent::State(transition));
+                if active == DeployState::Halting {
+                    let _ = events.send(DeployEvent::Halting(key.clone()));
+                }
                 run_helm(executor, &args, config, HELM_LIMIT)
             })
-        })?;
+        });
+        if dispatched.into_inner() {
+            self.event_states.insert(key, active);
+        }
+        let (result, verdict) = gated?;
         match result {
             Err(error) if error.code().uncertain() => Err(error),
             _ if verdict.refused => Err(conflict(
@@ -505,7 +572,7 @@ fn metadata<'v>(object: &'v Value, group: &str, name: &str) -> Option<&'v str> {
 }
 
 /// Whether an object carries the marks that Helm gives the objects of this release.
-fn is_owned(release: &ReleaseKey, object: &Value) -> bool {
+pub(super) fn is_owned(release: &ReleaseKey, object: &Value) -> bool {
     metadata(object, "labels", "app.kubernetes.io/managed-by") == Some("Helm")
         && metadata(object, "annotations", "meta.helm.sh/release-name")
             == Some(release.name().as_str())
@@ -680,6 +747,32 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         self.credentials.available(self.kube, requirement)
     }
 
+    #[implements("FR-120-AC-3")]
+    fn preflight_complete(&mut self) -> Result<(), DeployError> {
+        let Some(hosts) = self.certificate_hosts else {
+            return Ok(());
+        };
+        match self.cluster.refresh_for_deployment_under_guard(
+            self.guard,
+            hosts,
+            self.certificate_timeout,
+        ) {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => {
+                self.certificate_warning = Some(error.to_string());
+                Ok(())
+            }
+            Err(error) if error.code() == ErrorCode::Interrupted => Err(DeployError::new(
+                DeployErrorCode::Interrupted,
+                error.to_string(),
+            )),
+            Err(error) => {
+                self.certificate_warning = Some(error.to_string());
+                Ok(())
+            }
+        }
+    }
+
     #[implements("FR-110-AC-1", "FR-110-AC-2", "FR-110-AC-6")]
     fn observe(&mut self, release: &DesiredRelease) -> Result<ReleaseObservation, DeployError> {
         let revisions = self.revisions(release.key())?;
@@ -732,11 +825,6 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         command: &HelmUpgrade,
     ) -> Result<(), DeployError> {
         let key = release.key();
-        self.progress
-            .event(DeployEvent::Phase(key.clone(), DeployPhase::Secrets));
-        self.ensure_namespace(key.namespace())?;
-        self.ensure_namespace(&release.workload_namespace)?;
-        self.write_secrets(release)?;
         let revisions = self.revisions(key)?;
         let unchanged = match expected {
             ReleaseObservation::Absent => revisions.is_empty() && change == Change::Install,
@@ -753,6 +841,11 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         }
         let intent = release.intent()?;
         let admitted = self.admit(release, &revisions)?;
+        self.progress
+            .event(DeployEvent::Phase(key.clone(), DeployPhase::Secrets));
+        self.ensure_namespace(key.namespace())?;
+        self.ensure_namespace(&release.workload_namespace)?;
+        self.write_secrets(release)?;
         let mut labels = format!("{INTENT_LABEL}={}", revision::intent_label(intent));
         if let Some(image) = self.images.get(key) {
             labels = format!("{labels},{IMAGE_LABEL}={image}");
@@ -775,6 +868,12 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
                 operation: Operation::Apply { intent },
             },
             args,
+            Some(DeployState::Observed(expected.state(intent))),
+            if change == Change::Install {
+                DeployState::Creating
+            } else {
+                DeployState::Updating
+            },
         );
         // The operation has started, so another change of the scope may proceed.
         self.leases.clear();
@@ -814,6 +913,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
                 limit: options.rollout,
                 events,
                 reported: Mutex::default(),
+                restart_eligible: Mutex::default(),
             };
             reconcile_workloads(&watcher, scope, image.is_some(), options.watchers)
         });
@@ -827,8 +927,24 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
     }
 
     fn finished(&mut self, report: &ApplyReport) {
+        if let Some(previous) = self.event_states.remove(&report.key) {
+            self.transition(
+                &report.key,
+                Some(previous),
+                DeployState::Observed(report.state),
+            );
+        }
+        self.progress.event(DeployEvent::ReleaseFinished(
+            report.key.clone(),
+            report.outcome,
+        ));
+    }
+
+    fn operation_finished(&mut self, result: Result<&[ApplyReport], DeployErrorCode>) {
         self.progress
-            .event(DeployEvent::Finished(report.key.clone(), report.outcome));
+            .emit(DeployEvent::Finished(DeployCompletion::Apply(
+                result.map(<[_]>::to_vec),
+            )));
     }
 }
 

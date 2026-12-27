@@ -127,6 +127,7 @@ impl SyntheticKind {
                 lock_root,
             },
             self,
+            &mut |_| {},
         )
     }
 
