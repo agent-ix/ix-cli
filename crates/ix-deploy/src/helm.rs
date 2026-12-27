@@ -259,6 +259,7 @@ impl<'a, E: Executor> Helm<'a, E> {
         let output = self.read(&args, config.path().as_os_str())?;
         let mut scope = RenderScope::new(release.binding(), mode);
         scope.collect(&output)?;
+        scope.require_whole_profile()?;
         Ok(scope)
     }
 

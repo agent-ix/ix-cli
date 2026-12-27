@@ -62,7 +62,7 @@ fn source_override_and_value_order_through_real_helm_argument_builder() -> Test 
     assert_eq!(
         scope
             .objects()
-            .map(|object| object.namespace().as_str())
+            .filter_map(|object| Some(object.namespace()?.as_str()))
             .collect::<Vec<_>>(),
         ["preview"]
     );
@@ -767,7 +767,7 @@ fn source_secret_references_order_releases_and_reserve_helm_storage() -> Test {
     assert!(
         plan.secret_destinations(&BTreeSet::new())?
             .iter()
-            .all(|secret| secret.key.namespace() == &preview)
+            .all(|secret| secret.key.namespace() == Some(&preview))
     );
     write(
         &root.path().join("dev/producer/helm/ix-local.secrets.yaml"),
