@@ -10,7 +10,7 @@ use super::*;
 fn power_events_follow_observed_members_and_status_finishes_without_transitions()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = TempDir::new()?;
-    let fixture = Fixture::new();
+    let fixture = status::ready();
     let cluster = fixture.cluster(root.path())?;
     let mut events = Vec::new();
     let stopped = cluster.power_with_events(Power::Stop, None, &mut |event| events.push(event))?;
@@ -61,7 +61,7 @@ fn power_events_follow_observed_members_and_status_finishes_without_transitions(
             && report.code.is_none()
     ));
     let expected_writes = fixture.writes();
-    let silent = Fixture::new();
+    let silent = status::ready();
     let silent_cluster = silent.cluster(root.path())?;
     let (writer, reader) = std::sync::mpsc::channel();
     drop(reader);
@@ -71,6 +71,31 @@ fn power_events_follow_observed_members_and_status_finishes_without_transitions(
         })?;
     }
     assert_eq!(silent.writes(), expected_writes);
+    Ok(())
+}
+
+#[test]
+#[trace("FR-207-AC-2")]
+fn an_unready_node_prevents_a_ready_event_even_when_the_api_answers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let fixture = status::ready();
+    fixture.state.borrow_mut().lists.insert(
+        "nodes",
+        json!({"items": [
+            status::node(CONTROL, true), status::node(WORKER, false),
+        ]}),
+    );
+    let cluster = fixture.cluster(root.path())?;
+    let mut events = Vec::new();
+    let report = cluster.power_with_events(Power::Start, None, &mut |event| events.push(event))?;
+    assert_eq!(report.api_ready, Some(true));
+    assert!(!events.iter().any(|event| matches!(
+        event, ClusterEvent::State(transition) if transition.to == Some(PowerState::Ready)
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event, ClusterEvent::State(transition) if transition.to == Some(PowerState::Degraded)
+    )));
     Ok(())
 }
 
