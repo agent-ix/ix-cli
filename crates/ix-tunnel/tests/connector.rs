@@ -16,7 +16,10 @@ use base64::engine::general_purpose::STANDARD;
 use ix_cluster::Program;
 use ix_secrets::SecretValue;
 use ix_trace_rs::trace;
-use ix_tunnel::{ChartOrigin, ConnectorOutcome, Credentials, DeferredCleanup, ErrorCode, Workload};
+use ix_tunnel::{
+    ChartOrigin, ConnectorOutcome, Credentials, DeferredCleanup, ErrorCode, ExposureState,
+    ExposureUnknownReason, StatusSummary, Workload,
+};
 use serde_json::{Value, json};
 use support::{
     APP_SENTINEL, ChartRender, Fence, HelmFault, REGISTRY_SENTINEL, ReadFault, Release,
@@ -618,6 +621,8 @@ fn status_lists_only_hosts_with_a_known_origin() -> TestResult {
 fn failed_observations_are_not_absence() -> TestResult {
     let world = World::new()?;
     world.up()??;
+    world.cluster.install("apps", "docs", Release::service());
+    world.expose(&selector("docs"), None)??;
     world.cluster.reset_calls();
     world.status()??;
     let asked = world
@@ -634,11 +639,25 @@ fn failed_observations_are_not_absence() -> TestResult {
                 ReadFault::Denied => ErrorCode::Provider,
                 ReadFault::Malformed => ErrorCode::Protocol,
             };
-            assert_eq!(
-                code(&world.status()?),
-                Some(expected),
-                "{resource} {fault:?}"
-            );
+            let status = world.status()?;
+            if resource == "ingresses" {
+                let status = status?;
+                assert_eq!(
+                    status.summary,
+                    StatusSummary::Error {
+                        code: "tunnel_exposure_unknown".to_owned(),
+                    },
+                    "{resource} {fault:?}"
+                );
+                assert!(status.exposures.iter().any(|exposure| matches!(
+                    &exposure.exposure,
+                    ExposureState::Unknown {
+                        reason: ExposureUnknownReason::Ingress
+                    }
+                )));
+            } else {
+                assert_eq!(code(&status), Some(expected), "{resource} {fault:?}");
+            }
             world.cluster.clear_faults();
         }
     }
