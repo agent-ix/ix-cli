@@ -39,6 +39,22 @@ want to support.
 | macOS, Apple silicon | `aarch64-apple-darwin` | macOS arm64 |
 | macOS, Intel | `x86_64-apple-darwin` | macOS x86_64 |
 
+One Apple silicon Mac with Rosetta and Docker can build all four. The tool names
+the platform that it was built for, so build it for the same target as `ix`:
+
+```sh
+rustup target add x86_64-apple-darwin
+cargo build --locked --release --target x86_64-apple-darwin \
+  -p ix -p ix-dist --bins --example ix-dist
+target/x86_64-apple-darwin/release/examples/ix-dist archive \
+  --binary target/x86_64-apple-darwin/release/ix --dir dist/candidate
+```
+
+For Linux, run the two commands from [Build the archives](#build-the-archives) in
+an `ubuntu:22.04` container with `--platform linux/arm64` or `--platform
+linux/amd64`. The plain image has neither Rust, Git, Node.js nor a C compiler, so
+install them in the container first. Those binaries need glibc 2.34 or newer.
+
 ## Make the npm packages
 
 Choose the platforms to assemble together. npm checks the operating system and

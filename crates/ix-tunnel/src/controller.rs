@@ -172,6 +172,9 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     /// Expose one release and emit typed lifecycle events into `sink`.
     ///
     /// The sink owns consumer failures. They do not change provider effects or the result.
+    ///
+    /// # Errors
+    /// Fails for the same reasons as [`Self::expose`].
     pub fn expose_with_events(
         &self,
         selector: &Selector,
@@ -281,6 +284,9 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
     /// Withdraw one release route and emit typed lifecycle events into `sink`.
     ///
     /// The sink owns consumer failures. They do not change provider effects or the result.
+    ///
+    /// # Errors
+    /// Fails for the same reasons as [`Self::unexpose`].
     pub fn unexpose_with_events(
         &self,
         selector: &Selector,
@@ -841,7 +847,7 @@ impl<'a, E: Executor, A: Authority> Tunnel<'a, E, A> {
         self.provider.upgrade(release, &chart.path, &overlay)?;
         let current = self.installed(&self.provider.releases()?, &applying.key)?;
         self.confirm(&applying, current.as_ref(), prior.as_ref(), &proposed)?;
-        if let Some(events) = events.as_deref_mut() {
+        if let Some(events) = events {
             events.exposure(
                 &key,
                 ExposureLifecycleState::Applying,
