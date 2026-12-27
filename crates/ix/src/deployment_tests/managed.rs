@@ -187,3 +187,44 @@ fn policy_child() -> Test {
     assert_eq!(fixture.api.take_writes().is_empty(), !approved);
     Ok(())
 }
+
+#[test]
+#[trace("FR-181-AC-13")]
+fn managed_profile_refuses_app_release_outside_workload_namespace() -> Test {
+    let fixture = Fixture::new()?;
+    let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    for (path, text) in [
+        (
+            "api/Chart.yaml",
+            "apiVersion: v2\nname: api\nversion: 1.0.0\nannotations:\n  org.agent-ix.deployable: app\n  org.agent-ix.namespace: foreign\n  org.agent-ix.tags: core\ndependencies:\n  - name: child\n    version: 1.0.0\n",
+        ),
+        (
+            "api/charts/child/Chart.yaml",
+            "apiVersion: v2\nname: child\nversion: 1.0.0\n",
+        ),
+        ("api/charts/child/templates/main.yaml", CONFIG),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(text.len().try_into()?);
+        header.set_mode(0o600);
+        header.set_cksum();
+        archive.append_data(&mut header, path, text.as_bytes())?;
+    }
+    let (_, digest) = install_profile_with(&fixture, Some(archive.into_inner()?.finish()?))?;
+    let dir = fixture.root.path().join("managed");
+    fs::create_dir(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    let file = dir.join("local-up.toml");
+    fs::write(&file, policy(&digest))?;
+    fs::set_permissions(file, fs::Permissions::from_mode(0o644))?;
+    let (status, _, _) = request(&fixture, &["--profile", PROFILE, "--plan"])?;
+    let error = status.expect_err("foreign release was admitted");
+    assert!(error.to_string().contains("machine policy"), "{error}");
+    assert!(
+        locked(&fixture.host.calls)
+            .iter()
+            .all(|c| !c.starts_with("Helm "))
+    );
+    assert!(fixture.api.take_writes().is_empty());
+    Ok(())
+}

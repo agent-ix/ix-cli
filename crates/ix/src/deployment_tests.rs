@@ -1711,11 +1711,23 @@ fn the_status_operation_needs_a_proved_cluster_state() -> Result<(), Box<dyn Err
 ///
 /// Returns the scope and the artifact of its server `api`.
 fn install_profile(fixture: &Fixture) -> Result<(InstallScope, ArtifactDigest), Box<dyn Error>> {
+    install_profile_with(fixture, None)
+}
+
+fn install_profile_with(
+    fixture: &Fixture,
+    api: Option<Vec<u8>>,
+) -> Result<(InstallScope, ArtifactDigest), Box<dyn Error>> {
     let state = fixture.root.path().join("config");
     fs::create_dir(&state)?;
     let scope = InstallScope::user(&state)?;
     let source = fixture.root.path().join("profile");
     stack::linked_stack(&source, "1.0.0", stack::API_DEFAULTS)?;
+    if let Some(bytes) = api {
+        let file = source.join("charts/api.tgz");
+        fs::remove_file(&file)?;
+        fs::write(file, bytes)?;
+    }
     let (artifacts, authority) = (LocalArtifacts::new(&[]), AuthorityStore::new(&scope));
     let (admission, reserved) = (
         crate::installed::admission()?,
