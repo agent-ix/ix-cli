@@ -213,10 +213,15 @@ impl Fixture {
     }
 
     fn write(&self, location: &str, contents: &str) {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
         let path = self.path(location);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // IX refuses settings in a directory that the umask left writable to others.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
         let mut file = File::options()
             .create(true)
             .truncate(true)
@@ -844,11 +849,6 @@ fn only_the_operator_enables_automatic_installation() {
     fixture.cache(NEXT, now());
     // A cached candidate authorizes nothing.
     fixture.write(DEFAULT_UPDATE, opt_in);
-    fs::set_permissions(
-        fixture.path("config/ix/config.d"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     let (_, terminal) = fixture.terminal(ELIGIBLE, &[]);
     assert!(terminal.contains("is available"), "{terminal}");
     assert_eq!(fixture.calls("cargo"), [""; 0]);
@@ -1014,11 +1014,6 @@ fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
 fn the_doctor_reports_the_owner_and_the_update_policy() {
     let fixture = with_tools();
     fixture.write("config/ix/config.d/update.yaml", "autoInstall: true\n");
-    fs::set_permissions(
-        fixture.path("config/ix/config.d"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     fixture.cache(NEXT, now());
     for (selector, revision, owner, policy) in [
         ("", INSTALLED, "Cargo, in", "every 24 hours"),
