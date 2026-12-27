@@ -1564,7 +1564,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "ix"
-version = "0.1.1"
+version = "0.12.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1758,12 +1758,14 @@ dependencies = [
 name = "ix-dist"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clap",
  "flate2",
  "hex",
  "ix-config",
  "ix-marketplace",
  "ix-trace-rs 0.1.2",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.11.3",

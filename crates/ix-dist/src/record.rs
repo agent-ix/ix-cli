@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::release::SourceAvailability;
 use crate::{Code, Error, Result, digest, read, unpack};
 
 /// Name of the binary in an archive.
@@ -258,7 +259,7 @@ pub struct Previous {
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
     /// State of the owner's source-availability decision.
-    pub source_availability: String,
+    pub source_availability: SourceAvailability,
     /// Release before this one.
     pub previous: Previous,
     /// Platforms.
