@@ -1,0 +1,60 @@
+---
+id: FR-215
+title: "Admit the scoped operator objects of the auth chart"
+type: FR
+relationships:
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-112"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-150"
+    type: requires
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-151"
+    type: requires
+---
+
+# Admit the scoped operator objects of the auth chart
+
+## Description
+
+When the `auth` release renders the `ix-operator/1` profile, IX shall admit exactly the objects of that profile beside the workload namespace of the release.
+
+## Behavior
+
+This is the specific local deployment capability that [FR-112](./FR-112-admit-deployment-effects.md) requires for an additional namespace and for a cluster-scoped object. It belongs only to the release `auth` in the namespace `auth`. A release of an installed module never holds it, also under that name.
+
+The capability is this closed set of objects:
+
+| Scope | Object | Authority |
+|---|---|---|
+| `system` | ServiceAccount `ix-cli-admin` | None |
+| `system` | Secret `ix-cli-admin-token` | Type `kubernetes.io/service-account-token` for `ix-cli-admin`, without data |
+| `system` | Role and RoleBinding `ix-cli-operator-token` | The `serviceaccounts/token` rule of [FR-150](./FR-150-verify-operator-kubernetes-profile.md), bound to `system/ix-cli-admin` |
+| `auth` | Role and RoleBinding `ix-cli-operator-proxy` | The two `services/proxy` rules of FR-150, bound to `system/ix-cli-admin` |
+| `auth` | ServiceAccount `auth-service-operator-exchange` | Mounts its token |
+| Cluster | ClusterRole and ClusterRoleBinding `auth-service-operator-234d8e2970ba` | `create` on `tokenreviews` in `authentication.k8s.io`, bound to `auth/auth-service-operator-exchange` |
+
+The suffix of the cluster-scoped name is the first 12 hexadecimal digits of the SHA-256 digest of `auth/auth`, the namespace and name of the release.
+
+IX shall compare every top-level field of such an object except its identity and metadata. The order of a list has no meaning in this comparison. The metadata may hold only the name, the namespace of a namespaced object, and labels and annotations below `app.kubernetes.io/` or `agent-ix.org/`. The token Secret also carries the annotation that names its ServiceAccount. An object of the profile is therefore never a Helm hook, never survives a halt through a resource policy and never joins an aggregated ClusterRole.
+
+If a listed object differs, then IX shall refuse the plan. If a render contains some objects of the profile but not all of them, then IX shall refuse the plan. Every other Role, RoleBinding, ClusterRole, ClusterRoleBinding and foreign namespace stays refused. Each refusal happens before the first write.
+
+The admitted objects follow the same ownership, precondition, prune, request and halt rules as every other object of the release. Before Helm runs, IX shall create each admitted namespace that is absent.
+
+IX admits the profile by these objects and not by a chart version. A chart with the earlier pod exec role is refused. Admission of the chart does not enable a sign-in route: the routine routes still require the contract reply of [FR-152](./FR-152-admit-scoped-identity-provider.md).
+
+## Acceptance Criteria
+
+| ID | Criteria | Verification |
+|---|---|---|
+| FR-215-AC-1 | The release `auth/auth` with the complete profile installs every listed object under its exact scope through the gated Helm path. A second apply makes no write. A halt removes every listed object. | Test |
+| FR-215-AC-2 | A listed object with an added or changed rule, subject, role reference, Secret type, Secret data, hook, resource policy or aggregation label refuses the plan with zero writes. | Test |
+| FR-215-AC-3 | A render without any one listed object, and with the others, refuses the plan with zero writes. | Test |
+| FR-215-AC-4 | The complete profile under another release name or namespace, and under a module release named `auth/auth`, is refused. An unlisted Role, ClusterRole or `system` object in the release `auth/auth` is refused. The earlier pod exec role is refused. | Test |
+| FR-215-AC-5 | An existing listed object that another owner created survives, and the plan makes zero writes. | Test |
+
+## Dependencies
+
+- [Deployment effects](./FR-112-admit-deployment-effects.md) define the general admission and ownership rules.
+- [Helm request gate](./FR-160-gate-helm-api-requests.md) applies the admission to each request.
+- [Operator profile](./FR-150-verify-operator-kubernetes-profile.md) verifies the resulting rights at issuance.
+- [ADR-003](../../architecture/ADR-003-scoped-operator-identity.md) records the transport and the separation.
