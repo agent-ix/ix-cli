@@ -580,22 +580,29 @@ fn an_approval_in_advance_covers_neither_a_directory_nor_an_unbound_catalog_plan
 
 #[trace("FR-187-AC-2")]
 #[test]
-#[ignore = "needs a supported catalog window, because FR-060 refuses a catalog plan approved by version alone"]
-fn an_approval_in_advance_installs_the_exact_catalog_release() -> Test {
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "a default build refuses a catalog install before it reads the setting"
+)]
+fn a_malformed_unattended_setting_is_refused() -> Test {
     let site = Site::new()?;
     site.publish("alpha", "1.0.0", "*", &[])?;
-    let unattended = |release: &str| {
-        site.command(&["install", "agent-ix/alpha"])
-            .env("IX_APPROVED_RELEASE", release)
+    for malformed in ["", "agent-ix/alpha", "agent-ix/alpha@*"] {
+        let refused = site
+            .command(&["--diagnostics-format=json", "install", "agent-ix/alpha"])
+            .env("IX_APPROVED_RELEASE", malformed)
             .stdin(Stdio::null())
-            .output()
-    };
-    let malformed = unattended("agent-ix/alpha")?;
-    assert!(!malformed.status.success(), "{malformed:?}");
-    assert_eq!(site.active()?, BTreeMap::new());
-    let installed = unattended("agent-ix/alpha@1.0.0")?;
-    assert!(installed.status.success(), "{installed:?}");
-    assert_eq!(site.active()?, versions(&[("alpha", "1.0.0")]));
+            .output()?;
+        assert!(!refused.status.success(), "{malformed:?}: {refused:?}");
+        let diagnostics = String::from_utf8(refused.stderr)?;
+        let last: Value = serde_json::from_str(diagnostics.lines().last().ok_or("no error")?)?;
+        assert_eq!(
+            last.get("kind"),
+            Some(&json!("catalog_selection_invalid")),
+            "{malformed:?}"
+        );
+        assert_eq!(site.active()?, BTreeMap::new(), "{malformed:?}");
+    }
     Ok(())
 }
 

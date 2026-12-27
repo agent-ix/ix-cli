@@ -7,7 +7,8 @@ type: reference
 This compatibility baseline records the npm `ix` command surface at `091ba35d93d3d7b74d9e5813a2f8df3a31171c9c`. Use the observed arguments, streams, exits and state changes to verify the Rust migration.
 
 This inventory is the migration baseline. It does not describe first-release
-availability. The first Rust release has no configured live identity backend,
+availability. The [parity report](./parity-report.md) gives the result of each
+route in the Rust host. The first Rust release has no configured live identity backend,
 so `ix local auth` and the optional `agent-ix/auth` module are unavailable.
 
 The built binary exposes 63 command paths. The [parity plan](https://linear.app/agent-ix/document/ix-command-parity-baseline-and-migration-decisions-850b35e80c96) lists 59 of them. The same Vite build also emits `login`, `logout`, `update` and `whoami`. The [argv fixture](../tests/compatibility/argv.tsv) records each command's usage and complete help flag spellings, including short forms and required options. `--config-root` and `--no-project-config` appear in every help result. Their effects depend on how each command enters `BaseCommand`.
@@ -123,16 +124,7 @@ Most rows move a failure from stdout to stderr. These change the exit status fro
 - `logout` and `whoami` without the optional `agent-ix/auth` module.
 - `elements new` without Git.
 
-Other suites give the rest of the parity evidence:
-
-| Evidence | Suite |
-| --- | --- |
-| Isolated cluster | [Local cluster run](#local-cluster-run) |
-| Terminal prompts | The teardown replay and [terminal_theme.rs](../crates/ix/tests/terminal_theme.rs) |
-| Migration of npm state | The shared state replays and [takeover.rs](../crates/ix/tests/takeover.rs) |
-| Offline use | [marketplace.rs](../crates/ix/tests/marketplace.rs) and [optional_modules.rs](../crates/ix/tests/optional_modules.rs) |
-| Synthetic programs | [module_roundtrip.rs](../crates/ix/tests/module_roundtrip.rs) |
-| Startup time | The replay prints the median of ten runs of both hosts with `--nocapture` |
+The [parity report](./parity-report.md) describes the other differences of each command and gives the results of the cluster, terminal, migration, offline and synthetic program suites. The replay prints the median startup time of ten runs of both hosts with `--nocapture`.
 
 ## Settings the npm `ix` stored as true
 

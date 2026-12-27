@@ -31,6 +31,16 @@ When a release owner packages a built `ix` binary, the candidate tool shall prod
 - An installed revision identifies its complete candidate, including whether its archive carries a catalog. A different candidate for an already installed revision is refused without changing the record, catalog files or active link.
 - When the root already has an active binary, the tool shall first run read-only state commands with both binaries. If the new target fails one that the active binary passes, or supports only an older version of a state format, then the tool shall refuse the switch and change neither the link nor the state. This applies to installation and to rollback.
 
+### Native release workflow
+
+The workflow `release-native.yml` shall start only when a person dispatches it.
+It builds each platform of the candidate on a runner of that platform, archives
+the binary, and installs the archive into an empty staging root. It then
+assembles the four archives of the one dispatched commit into the platform
+packages, the launcher package and `candidate.json`, and keeps them as workflow
+artifacts. The workflow has read access to the repository contents only. It
+creates no tag or release and publishes no package.
+
 ### Proving the switch safe
 
 The staging tool shall retain the format comparison and the read-only probes
@@ -111,6 +121,7 @@ of the disposable draft writer root.
 | FR-214-AC-9 | With `rust-v0.1.0` pinned, upgrade an ordinary trusted link, change its operation approval and exercise its command and grant. Roll back after each change. The pinned reader selects the updated receipt and activation and honors only their current grants. Revoke the grant, then the linked artifact's trust. Revoked grants yield `capability_denied` with zero broker effects. Revoked trust yields `trust_denied` with zero launches. Both use Refused and leave stdout empty. A link that needs a dependency without an enforceable source binding is refused before any write or launch. When a separately approved rollback reader can enforce such bindings, upgrade a linked module and its dependency together and repeat the grant cases after rollback with the exact new closure. Revoking dependency trust then yields `trust_denied` with Refused, empty stdout and zero launches. | Test |
 | FR-214-AC-10 | Reproduce both historical failures in isolation. The original reader rejects the enriched generation from `83bf2a1`. The broken reader at `83bf2a1` rejects the original receipt. Both switches preserve the link and state. The repaired reader reopens both valid fixtures without rewriting either, retains exact receipt and activation IDs and enforces the recorded review, approved variables and withdrawal decisions on enriched input. A blocked command exits Refused with a diagnostic on stderr, empty stdout and zero launches. On the original fixture during the window the repaired host commits a representable linked install and refuses an incompatible mutation with `rollback_incompatible` before any persistent change. | Test |
 | FR-214-AC-11 | Compare host JSON, archive record and manifest with actual changes to receipts, active bindings and trust. A mismatched declaration, an ignored block despite successful probes, or a changed generation between preflight and link replacement cannot authorize the switch. | Test |
+| FR-214-AC-12 | The native release workflow has manual dispatch as its only trigger and `contents: read` as its only permission. It builds, archives and installs every platform that the candidate tool admits, each once, and assembles them together. It has no secret, and no step publishes, tags or creates a release. | Test |
 
 ## Dependencies
 
