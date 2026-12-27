@@ -20,6 +20,9 @@ use semver::Version;
 use super::fixture::{ENTRYPOINT, Fixture, Manifest, Package, STARTED, add, archive_of, files};
 
 const MANIFEST: &str = "ix-module.toml";
+#[path = "retained_scopes.rs"]
+mod retained_scopes;
+
 const TOOL: &str = r#"
 manifest_version = 1
 id = "fixture/tool"
