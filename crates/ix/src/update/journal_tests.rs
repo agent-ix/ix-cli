@@ -327,6 +327,30 @@ fn an_interrupted_cleanup_of_a_partial_copy_is_repeated_and_never_restores_it() 
     }
 }
 
+#[trace("FR-213-AC-2")]
+#[test]
+fn an_interrupted_final_cleanup_never_restores_its_copy() {
+    let fixture = Fixture::new();
+    let mut transaction = fixture.begin();
+    let copy = transaction.copy_path().to_owned();
+    transaction.set_phase(Phase::Cleaning).unwrap();
+    fs::write(&copy, b"partial").unwrap();
+    fs::write(&fixture.executable, &fixture.candidate_binary).unwrap();
+    fs::remove_file(fixture.root.join(".crates.toml")).unwrap();
+    drop(transaction);
+
+    assert_eq!(
+        recover(&fixture.executable).unwrap(),
+        Some(Recovery::Finished)
+    );
+    assert_eq!(
+        fs::read(&fixture.executable).unwrap(),
+        fixture.candidate_binary
+    );
+    assert!(!copy.exists());
+    assert!(!fixture.journal().exists());
+}
+
 #[trace("FR-213-AC-1")]
 #[test]
 fn failed_restore_leaves_the_journal_and_recovery_copy() {

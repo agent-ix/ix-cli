@@ -37,6 +37,8 @@ const TYPESCRIPT: &str = "0.10.3";
 const REGISTRY: &str = "--@agent-ix:registry=https://registry.npmjs.org/";
 const VIEW: &str =
     "view @agent-ix/ix@latest version --@agent-ix:registry=https://registry.npmjs.org/";
+/// A directory that npm moved aside. The names differ only in their hash.
+const RETIRED: &str = "prefix/lib/node_modules/@agent-ix/.ix-16ZfOgpT";
 const LAUNCHER: &str = include_str!("../../ix-dist/npm/ix.js");
 
 fn platform() -> String {
@@ -59,6 +61,11 @@ fn replacement(version: &str) -> String {
         "source_state": "clean",
     });
     format!("echo '{report}'")
+}
+
+fn program(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap();
+    ix_programs::find_program(name, &path).expect("Node.js and npm on PATH")
 }
 
 /// Write an executable from another process, so that no test holds a write handle of it.
@@ -95,6 +102,8 @@ impl Fixture {
             .mode(0o700)
             .create(fixture.path("config/ix/secrets.d"))
             .unwrap();
+        // The launcher needs Node.js.
+        symlink(program("node"), fixture.path("prefix/bin/node")).unwrap();
         fixture
     }
 
@@ -122,7 +131,12 @@ impl Fixture {
         ] {
             fs::write(
                 directory.join("package.json"),
-                json!({"name": name, "version": version}).to_string(),
+                json!({
+                    "name": name,
+                    "version": version,
+                    "optionalDependencies": {platform(): version},
+                })
+                .to_string(),
             )
             .unwrap();
         }
@@ -288,7 +302,7 @@ fn an_update_installs_the_exact_newer_version_into_the_same_prefix() {
         .output()
         .unwrap();
     let report = succeeded(&output);
-    let back = format!("npm install -g --prefix {prefix} {PACKAGE}@{INSTALLED}");
+    let back = format!("npm install -g --prefix {prefix} {REGISTRY} {PACKAGE}@{INSTALLED}");
     for expected in ["Recovery copy:", "IX is updated.", NEXT, &back] {
         assert!(report.contains(expected), "{expected}: {report}");
     }
@@ -361,6 +375,8 @@ fn a_copy_that_npm_did_not_install_globally_starts_no_package_manager() {
 #[test]
 fn a_failed_update_keeps_the_former_version_complete() {
     let fixture = Fixture::new();
+    // npm uses such a name for another package.
+    fs::create_dir(fixture.path("prefix/lib/node_modules/@agent-ix/.ix-local-16ZfOgpT")).unwrap();
     fixture.npm("", "");
     let before = fixture.snapshot();
     failure(
@@ -380,7 +396,30 @@ fn a_failed_update_keeps_the_former_version_complete() {
         "{replace}\n/bin/rm -rf '{}/node_modules'",
         fixture.installed().display()
     );
+    let broken_launcher = format!(
+        "{replace}\necho 'process.exit(2)' > '{}/bin/ix.js'",
+        fixture.installed().display()
+    );
+    let retire = format!(
+        "/bin/mv '{}' '{}'\n/bin/mv '{}' '{}'\nexit 1",
+        fixture.installed().display(),
+        fixture.path(RETIRED).display(),
+        fixture.path("prefix/bin/ix").display(),
+        fixture.path("prefix/bin/.ix-Zk3xQ81b").display(),
+    );
     for (name, body, npm, kind) in [
+        (
+            "the launcher cannot run",
+            replacement(NEXT),
+            broken_launcher,
+            "update_rolled_back",
+        ),
+        (
+            "npm stops after it moved the package aside",
+            replacement(NEXT),
+            retire,
+            "update_rolled_back",
+        ),
         (
             "npm fails",
             replacement(NEXT),
@@ -427,6 +466,38 @@ fn a_failed_update_keeps_the_former_version_complete() {
         assert!(fixture.is_unchanged_since(&before), "{name}");
         assert!(succeeded(&fixture.ix(&["update", "--check"])).contains("npm, in"));
     }
+    fixture.stage(NEXT, &replacement(NEXT));
+    fixture.npm(NEXT, &fixture.replace());
+    assert!(succeeded(&fixture.ix(&["update"])).contains("IX is updated."));
+}
+
+#[trace("FR-205-AC-8", "FR-213-AC-2")]
+#[test]
+fn an_interrupted_cleanup_never_replaces_the_package_with_a_partial_copy() {
+    let fixture = Fixture::new();
+    // The removal of the copy had already deleted its platform package.
+    let modules = fixture.path("prefix/lib/node_modules");
+    let copy = modules.join(".ix-previous-partial");
+    fs::create_dir(&copy).unwrap();
+    fs::write(copy.join("package.json"), "{}").unwrap();
+    let journal = modules.join(".ix-update-journal.json");
+    let record = json!({
+        "format": 1,
+        "phase": "cleaning",
+        "executable": Fixture::binary(&fixture.installed()),
+        "copy": &copy,
+        "former_revision": "1".repeat(40),
+    });
+    fs::write(&journal, record.to_string()).unwrap();
+    fs::remove_file(fixture.path("prefix/bin/ix")).unwrap();
+    let mut expected = fixture.snapshot();
+    expected.retain(|path, _| !path.starts_with(&copy) && *path != journal);
+
+    let report = succeeded(&fixture.ix(&["update"]));
+
+    assert!(report.contains("The update had already ended"), "{report}");
+    assert!(fixture.is_unchanged_since(&expected));
+    assert_eq!(fixture.calls(), [""; 0]);
 }
 
 #[trace("FR-205-AC-8", "FR-213-AC-1", "FR-213-AC-2")]
@@ -441,8 +512,9 @@ fn the_next_update_restores_a_package_that_npm_left_incomplete() {
         NEXT,
         &format!(
             "echo '{{\"name\":\"{PACKAGE}\",\"version\":\"{NEXT}\"}}' > '{}/package.json'\n\
-             : > '{}'\nexec /bin/sleep 60",
+             /bin/mkdir '{}'\n: > '{}'\nexec /bin/sleep 60",
             installed.display(),
+            fixture.path(RETIRED).display(),
             ready.display()
         ),
     );
@@ -611,10 +683,6 @@ fn release(version: &str, binary: &[u8]) -> [Served; 2] {
 impl Fixture {
     /// Let the installed ix start the real npm, with `registry` in the place of npmjs.
     fn real_npm(&self, registry: &str) {
-        let program = |name| {
-            let path = std::env::var_os("PATH").unwrap();
-            ix_programs::find_program(name, &path).expect("Node.js and npm on PATH")
-        };
         for name in ["node", "sh", "env", "tar"] {
             let link = self.path("tools").join(name);
             if !link.exists() {
@@ -686,6 +754,54 @@ fn the_real_npm_updates_and_a_rejected_version_is_restored() {
         let modules = fixture.path("prefix/lib/node_modules");
         assert_eq!(fs::read_dir(modules).unwrap().count(), 1, "only the scope");
     }
+}
+
+/// The real npm fails with `ENOTEMPTY` if the directory that it moved aside is still there.
+#[trace("FR-205-AC-8")]
+#[test]
+fn the_real_npm_updates_after_it_was_stopped_between_two_steps() {
+    const RETIRE: &str = "const fs = require('node:fs');\
+        const path = require('node:path');\
+        const { createHash } = require('node:crypto');\
+        for (const from of process.argv.slice(1)) {\
+          const hash = createHash('sha1').update(from).digest('base64')\
+            .replace(/[^a-zA-Z0-9]+/g, '').slice(0, 8);\
+          fs.renameSync(from, path.join(path.dirname(from), `.ix-${hash}`));\
+        }";
+    let fixture = Fixture::empty();
+    let next = format!("#!/bin/sh\n{}\n", replacement(NEXT));
+    let packages = release(INSTALLED, &fs::read(BIN).unwrap())
+        .into_iter()
+        .chain(release(NEXT, next.as_bytes()))
+        .collect();
+    fixture.real_npm(&registry(packages, Vec::new()));
+    let exact = format!("{PACKAGE}@{INSTALLED}");
+    succeeded(&fixture.launched("tools/npm", &["install", "-g", REGISTRY, &exact]));
+
+    let real = fixture.path("tools/npm");
+    let stopped = fixture.path("tools/real-npm");
+    fs::rename(&real, &stopped).unwrap();
+    let retire = fixture.path("tmp/retire.js");
+    fs::write(&retire, RETIRE).unwrap();
+    fixture.executable(
+        &real,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = install ] || exec '{}' \"$@\"\n\
+             node -e \"$(/bin/cat '{}')\" '{}' '{}'\nexit 1\n",
+            stopped.display(),
+            retire.display(),
+            fixture.installed().display(),
+            fixture.path("prefix/bin/ix").display(),
+        ),
+    );
+    let output = fixture.launched("prefix/bin/ix", &["update"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(fixture.version(), INSTALLED);
+
+    fs::rename(&stopped, &real).unwrap();
+    let output = fixture.launched("prefix/bin/ix", &["update"]);
+    assert!(succeeded(&output).contains("IX is updated."), "{output:?}");
+    assert_eq!(fixture.version(), NEXT);
 }
 
 /// Read the manifest in a package that `ix-dist assemble` made.

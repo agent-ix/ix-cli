@@ -106,6 +106,8 @@ pub(crate) enum Recovery {
     RolledBack(GitRevision),
     /// The updater stopped before it could change the executable.
     Unchanged,
+    /// Only the cleanup remained, and the installation can't be verified now.
+    Finished,
 }
 
 /// What the package manager replaces, and the directory with the journal and the copy.
@@ -250,9 +252,14 @@ impl Transaction {
         &self.record.copy
     }
 
+    /// Remove what the update left, and the journal last.
     pub(super) fn cleanup(mut self) -> Result<(), JournalError> {
         self.set_phase(Phase::Cleaning)?;
         remove_if_present(&self.record.copy)?;
+        if let Some(package) = npm::global_package(&self.record.executable) {
+            npm::remove_retired(package).map_err(|error| JournalError::io(package, error))?;
+            remove_staging(&self.record.executable)?;
+        }
         sync_parent(&self.record.copy)?;
         remove_if_present(&self.journal_path)?;
         sync_parent(&self.journal_path)
@@ -276,11 +283,7 @@ impl Transaction {
             return Err(JournalError::CopyMissing(self.record.copy.clone()));
         }
         replace_from_copy(&self.record.copy, &self.record.executable)?;
-        self.set_phase(Phase::Cleaning)?;
-        remove_if_present(&self.record.copy)?;
-        sync_parent(&self.record.copy)?;
-        remove_if_present(&self.journal_path)?;
-        sync_parent(&self.journal_path)
+        self.cleanup()
     }
 }
 
@@ -356,12 +359,10 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         _lock: lock,
     };
 
-    let present = version_report(executable);
-    let is_former = present.as_ref().is_some_and(|report| {
-        report.revision == transaction.record.former_revision
-            && npm::global_package(executable)
-                .is_none_or(|_| is_npm_installation(executable, report))
-    });
+    let present = present(executable);
+    let is_former = present
+        .as_ref()
+        .is_some_and(|present| present.revision == transaction.record.former_revision);
     if transaction.record.phase == Phase::PreparingCopy {
         // The updater had not touched the executable, and the copy can be partial.
         transaction.discard_preparation()?;
@@ -375,9 +376,14 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         transaction.cleanup()?;
         return Ok(Some(Recovery::FormerRevision));
     }
-    if present.is_some_and(|report| verified_candidate(executable, &report)) {
+    if present.is_some_and(|present| present.verified) {
         transaction.cleanup()?;
         return Ok(Some(Recovery::VerifiedCandidate));
+    }
+    if transaction.record.phase == Phase::Cleaning {
+        // The installation was already verified or restored, and the copy can be incomplete.
+        transaction.cleanup()?;
+        return Ok(Some(Recovery::Finished));
     }
     if !usable_copy(&transaction.record)? {
         return Err(JournalError::CopyMissing(transaction.record.copy.clone()));
@@ -392,29 +398,34 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
     Ok(Some(Recovery::RolledBack(former)))
 }
 
-fn is_npm_installation(executable: &Path, report: &VersionReport) -> bool {
-    GitRevision::try_new(&report.revision)
-        .is_ok_and(|revision| npm::prove(executable, &report.version, revision).is_ok())
+/// An installation that starts.
+struct Present {
+    revision: String,
+    /// Whether the files of its owner agree with it.
+    verified: bool,
 }
 
-fn verified_candidate(executable: &Path, report: &VersionReport) -> bool {
+fn present(executable: &Path) -> Option<Present> {
     if npm::global_package(executable).is_some() {
-        return is_npm_installation(executable, report);
+        let install = npm::verify(executable, VERIFY_LIMIT).ok()?;
+        return Some(Present {
+            revision: install.revision.as_str().to_owned(),
+            verified: true,
+        });
     }
-    let Some(root) = executable.parent().and_then(Path::parent) else {
-        return false;
-    };
-    let Ok(receipt) = read_receipt(root) else {
-        return false;
-    };
-    receipt.pin.is_none() && report.revision == receipt.revision.as_str()
-}
-
-fn version_report(executable: &Path) -> Option<VersionReport> {
     let output = version_output(executable, &["version", "--json"], VERIFY_LIMIT).ok()?;
     let report: VersionReport = serde_json::from_str(&output).ok()?;
     GitRevision::try_new(&report.revision).ok()?;
-    Some(report)
+    let revision = report.revision.into_owned();
+    let receipt = executable
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|root| read_receipt(root).ok());
+    Some(Present {
+        verified: receipt
+            .is_some_and(|receipt| receipt.pin.is_none() && receipt.revision.as_str() == revision),
+        revision,
+    })
 }
 
 fn read_if_present(path: &Path, executable: &Path) -> Result<Option<Journal>, JournalError> {
@@ -581,6 +592,23 @@ fn replace_package(copy: &Path, package: &Path, directory: &Path) -> io::Result<
     }
     npm::restore_link(package)?;
     File::open(directory)?.sync_all()
+}
+
+/// Remove the staging directories of restores that were stopped.
+fn remove_staging(executable: &Path) -> Result<(), JournalError> {
+    let directory = Site::of(executable)?.directory;
+    let failed = |error| JournalError::io(directory, error);
+    for entry in fs::read_dir(directory).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(STAGING_PREFIX))
+        {
+            remove_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn sidecar(executable: &Path, name: &str) -> Result<PathBuf, JournalError> {

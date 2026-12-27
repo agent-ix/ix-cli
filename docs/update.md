@@ -16,10 +16,10 @@ ix doctor                    # check the installation and its external tools
 
 `ix update` installs the version behind the `latest` tag on
 `https://registry.npmjs.org/` if it is newer than yours. It uses the npm of the same
-prefix, and ignores another registry that npm has for the `@agent-ix` scope. An
+prefix, or else the first one on `PATH`. It ignores another registry that npm has for the `@agent-ix` scope. An
 installation in a project directory is not updated.
 
-`ix` keeps a copy of the package until the new version runs. If it does not run, `ix`
+`ix` keeps a copy of the package until the new `ix` command runs. If it does not run, `ix`
 restores the copy and returns `update_rolled_back`. After an update, the report
 shows the command that returns to the previous version.
 
@@ -52,9 +52,9 @@ previous commit. That command pins the installation.
 ## Notices and automatic installation
 
 After a successful command in a terminal, a Cargo installation of `ix` can report a newer
-commit. An npm installation checks only when you run `ix update --check`. It reads
-the repository at most once per `updateCheck.intervalHours` and caches the result.
-Scripts, CI and `--offline` commands get no check and no notice.
+commit. It reads the repository at most once per `updateCheck.intervalHours` and caches
+the result. Scripts, CI and `--offline` commands get no check and no notice. An npm
+installation checks only when you run `ix update --check`.
 
 | Setting | Default | Effect |
 |---|---|---|

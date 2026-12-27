@@ -15,6 +15,13 @@ or, from version 0.10.3:
 ix update --registry https://registry.npmjs.org/
 ```
 
+If npm has another registry for the `@agent-ix` scope, for example GitHub Packages, both
+commands use that registry, which can lack this version. Name npmjs once instead:
+
+```sh
+npm install -g --@agent-ix:registry=https://registry.npmjs.org/ @agent-ix/ix@latest
+```
+
 A plain `ix update` in version 0.10.3 does not switch. It fails and keeps version
 0.10.3.
 

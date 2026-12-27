@@ -51,7 +51,7 @@ pub(crate) enum Rejection {
     Report,
     #[error("the new binary reports another commit than Cargo's receipt")]
     Revision,
-    #[error("the new binary reports another version than its npm package")]
+    #[error("the new binary reports another version than the requested one")]
     Version,
     #[error("an earlier update was interrupted before it was verified")]
     Interrupted,
@@ -231,8 +231,8 @@ pub(crate) fn install_npm(
         announce,
         Manager {
             run: || install.install(version),
-            unchanged: |_: &Path| verify_npm(install, &install.version).is_ok(),
-            verify: || verify_npm(install, version),
+            unchanged: |_: &Path| verify_npm(&install.executable, &install.version).is_ok(),
+            verify: || verify_npm(&install.executable, version),
         },
     )
 }
@@ -358,6 +358,9 @@ pub(crate) fn recover_current() -> Result<Option<&'static str>, UpdateError> {
         Some(Recovery::Unchanged) => {
             Some("The interrupted update had not changed IX; recovery is complete.")
         }
+        Some(Recovery::Finished) => Some(
+            "The update had already ended; its recovery copy is removed. Run `ix doctor update` to check the installation.",
+        ),
         Some(Recovery::RolledBack(previous)) => {
             return Err(UpdateError::RolledBack {
                 reason: Rejection::Interrupted,
@@ -380,7 +383,9 @@ fn verify(install: &CargoInstall) -> Result<GitRevision, Rejection> {
     if receipt.pin.is_some() {
         return Err(Rejection::Pinned);
     }
-    let report = version_report(&install.executable)?;
+    let output = version_output(&install.executable, &["version", "--json"], VERIFY_LIMIT)
+        .map_err(Rejection::Probe)?;
+    let report: VersionReport = serde_json::from_str(&output).map_err(|_| Rejection::Report)?;
     if report.revision != receipt.revision.as_str() {
         return Err(Rejection::Revision);
     }
@@ -388,19 +393,10 @@ fn verify(install: &CargoInstall) -> Result<GitRevision, Rejection> {
 }
 
 /// Verify that npm installed `version` as a complete global package.
-fn verify_npm(install: &NpmInstall, version: &Version) -> Result<(), Rejection> {
-    let report = version_report(&install.executable)?;
-    if report.version != version.to_string() {
-        return Err(Rejection::Version);
+fn verify_npm(executable: &Path, version: &Version) -> Result<(), Rejection> {
+    if npm::verify(executable, VERIFY_LIMIT)?.version == *version {
+        Ok(())
+    } else {
+        Err(Rejection::Version)
     }
-    let revision = GitRevision::try_new(&report.revision).map_err(|_| Rejection::Report)?;
-    npm::prove(&install.executable, &report.version, revision)
-        .map(drop)
-        .map_err(Rejection::Receipt)
-}
-
-fn version_report(executable: &Path) -> Result<VersionReport, Rejection> {
-    let output = version_output(executable, &["version", "--json"], VERIFY_LIMIT)
-        .map_err(Rejection::Probe)?;
-    serde_json::from_str(&output).map_err(|_| Rejection::Report)
 }
