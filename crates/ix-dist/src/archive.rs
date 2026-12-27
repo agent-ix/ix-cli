@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
-use crate::record::{BINARY, CATALOG, INDEX, Platform};
+use crate::record::{BINARY, CATALOG, INDEX, Platform, stem};
 use crate::{
     Artifact, Code, Error, Inputs, Inventory, MAX_ARCHIVE_MEMBER, OptionalModule, Record, Result,
     digest, pack, publish, read, read_bounded,
@@ -189,7 +189,10 @@ pub fn archive(
     let packed = pack(&files).map_err(Error::storage(output))?;
     let record = Record {
         archive: Artifact {
-            file: format!("ix-{}-{}.tar.gz", identity.version, platform.target),
+            file: format!(
+                "{}.tar.gz",
+                stem(&identity.version, platform.target, !catalog.is_empty())
+            ),
             sha256: digest(&packed),
         },
         target: platform.target.to_owned(),

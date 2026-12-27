@@ -35,8 +35,8 @@ pub use declarations::{
 };
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
-    CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MINIMUM_GIT, NativeFetcher,
-    PackageFetcher, read_repository_head,
+    CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MAX_PACKAGE_BYTES, MINIMUM_GIT,
+    NativeFetcher, PackageFetcher, read_repository_head,
 };
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};

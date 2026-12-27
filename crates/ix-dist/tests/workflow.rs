@@ -32,7 +32,7 @@ fn commands(job: &Value) -> Result<String, Box<dyn Error>> {
     Ok(scripts.join("\n"))
 }
 
-#[trace("FR-214-AC-12")]
+#[trace("FR-214-AC-12", "FR-214-AC-16")]
 #[test]
 fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<(), Box<dyn Error>>
 {
@@ -49,7 +49,8 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
         .get("jobs")
         .and_then(Value::as_object)
         .ok_or("no jobs")?;
-    assert_eq!(jobs.keys().collect::<Vec<_>>(), ["archive", "assemble"]);
+    let names: BTreeSet<_> = jobs.keys().map(String::as_str).collect();
+    assert_eq!(names, ["archive", "assemble", "catalog"].into());
     for (name, job) in jobs {
         for wider in ["permissions", "secrets", "uses", "environment"] {
             assert_eq!(job.get(wider), None, "{name} has {wider}");
@@ -94,7 +95,33 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
     let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.1");
     assert!(packages.contains(&step), "{packages}");
 
+    // One copy of the starter set goes into the standard download of each platform.
+    assert_eq!(archive.get("needs"), Some(&json!("catalog")));
+    let starter = commands(jobs.get("catalog").ok_or("no catalog job")?)?;
+    assert!(starter.contains(&format!("{tool} catalog --dir dist/catalog")));
+    let optimized = "cargo run --release --locked -p ix-dist --example ix-dist --";
+    for step in [
+        "archive --dir dist/standard --catalog dist/catalog",
+        "install --dir dist/standard --root dist/standard-root",
+    ] {
+        assert!(native.contains(&format!("{optimized} {step}")), "{native}");
+    }
+    let without: Vec<_> = platforms
+        .iter()
+        .filter(|platform| platform.get("starter") != Some(&json!(true)))
+        .filter_map(|platform| platform.get("target").and_then(Value::as_str))
+        .collect();
+    assert_eq!(without, ["x86_64-apple-darwin"]);
+    let steps = archive.get("steps").and_then(Value::as_array);
+    let conditional = steps
+        .into_iter()
+        .flatten()
+        .filter(|step| step.get("if") == Some(&json!("matrix.starter")))
+        .count();
+    assert_eq!(conditional, 3);
+
     for effect in ["publish", "gh ", "git ", "curl", "npm "] {
+        assert!(!starter.contains(effect), "{effect}\n{starter}");
         assert!(!native.contains(effect), "{effect}\n{native}");
         assert!(!packages.contains(effect), "{effect}\n{packages}");
     }

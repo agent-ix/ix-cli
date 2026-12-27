@@ -17,6 +17,7 @@ use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
 mod archive;
+mod catalog;
 mod npm;
 mod preflight;
 mod record;
@@ -24,6 +25,7 @@ pub mod release;
 mod staging;
 
 pub use archive::archive;
+pub use catalog::bundled_catalog;
 pub use npm::{assemble, assemble_approved};
 pub use record::{
     Artifact, Candidate, Inputs, Inventory, OptionalModule, Previous, Record, targets,

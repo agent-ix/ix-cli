@@ -17,15 +17,26 @@ cargo build --locked --release -p ix
 cargo run --locked -p ix-dist --example ix-dist -- archive --dir dist/candidate
 ```
 
-This is the small download, with `ix` alone. For the standard download, add
-`--catalog <directory>`. The directory holds `ix-index.json` and the module
-packages that it names, and `ix` reads them from `ix-catalog` beside itself, so
-`ix install agent-ix/starter --offline` works. Use one directory per kind of
-download, because both have the same file names.
+This is the small download, with `ix` alone. The standard download also has the
+starter set: IX Flow, Quire and Quoin. Copy the set from the official catalog, then
+archive the same binary with it:
 
-This writes `ix-<version>-<target>.tar.gz` and a `.json` record. The record has
-the source commit, the digests, the exact Git dependencies and the commands of
-the binary. A binary from modified files is refused.
+```sh
+mkdir -p dist/catalog dist/standard
+cargo run --locked -p ix-dist --example ix-dist -- catalog --dir dist/catalog
+cargo run --release --locked -p ix-dist --example ix-dist -- \
+  archive --dir dist/standard --catalog dist/catalog
+```
+
+`ix` reads the set from `ix-catalog` beside itself, so
+`ix install agent-ix/starter --offline` works. The set has the packages of all its
+platforms. Quire and Quoin have none for Intel Macs, so make no standard download
+there. Use one directory per kind of download, because a directory can have only one
+archive per platform.
+
+This writes `ix-<version>-<target>.tar.gz`, or `ix-standard-<version>-<target>.tar.gz`,
+and a `.json` record. The record has the source commit, the digests, the exact Git
+dependencies and the commands of the binary. A binary from modified files is refused.
 
 A Linux binary needs the glibc version of the computer that built it, or newer.
 The record names that version as `glibc`. Build on the oldest system that you
@@ -87,7 +98,9 @@ does both steps for one commit. It starts only when you run it by hand. Each
 platform builds on its own runner, installs its archive into an empty directory and
 starts the binary. The last job assembles the npm packages. Download the artifact
 `candidate` from the run. It holds the small downloads, the npm packages and
-`candidate.json`.
+`candidate.json`. The artifacts `standard-<target>` hold the standard downloads.
+To publish both kinds, attach their archives and records to the GitHub release of the
+version.
 
 The workflow publishes nothing and has no credential to do so.
 
