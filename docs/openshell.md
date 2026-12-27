@@ -7,6 +7,9 @@ description: Run an OpenShell sandbox on an Ubuntu workstation with Docker.
 
 Install NVIDIA OpenShell on an Ubuntu workstation with Docker Engine 28 or
 later and Snap. Run the commands as the user who will run the gateway.
+Use Docker Engine from distribution or Docker packages. The Docker Snap is
+incompatible with this gateway. Clear any OPENSHELL_GATEWAY_ENDPOINT or
+OPENSHELL_GATEWAY_INSECURE overrides first.
 The commands below follow the OpenShell 0.1.9 Snap installation.
 
 ## Set up OpenShell
@@ -24,16 +27,18 @@ systemctl --user is-active snap.openshell.user-gateway.service
 
 ```sh
 openshell gateway add https://127.0.0.1:17670 --local --name openshell
-openshell status
+openshell status --gateway openshell
 ```
 
-The service should report `active`. The gateway listens on
+Check that the registered gateway points to the loopback address below before
+creating a sandbox. The service should report `active`. The gateway listens on
 `127.0.0.1:17670` and starts Docker containers for the sandboxes.
 
 3. Verify a sandbox.
 
 ```sh
-openshell sandbox create --name openshell-smoke --no-keep -- \
+openshell sandbox create --gateway openshell --no-auto-providers \
+  --name openshell-smoke --no-keep -- \
   /bin/sh -c 'printf "openshell-ok\n"'
 ```
 
@@ -58,7 +63,7 @@ If the Docker plug is disconnected, connect it and restart the gateway.
 sudo snap connect openshell:docker :docker
 systemctl --user reset-failed snap.openshell.user-gateway.service
 systemctl --user restart snap.openshell.user-gateway.service
-openshell status
+openshell status --gateway openshell
 ```
 
 ## Evaluate on Kubernetes
