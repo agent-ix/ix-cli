@@ -43,7 +43,8 @@ pub use engine::{
     ReceiptAction, ReceiptApproval, ReceiptEffect, ReceiptLease, ReceiptPlan, ScopePlan,
 };
 pub use events::{
-    ModuleLifecycleEvent, ModulePhase, ModuleReport, ModuleSubject, Observed, ScopePhase,
+    InstallReport, ModuleLifecycleEvent, ModulePhase, ModuleReport, ModuleSubject, Observed,
+    ScopePhase,
 };
 pub use inputs::{ModuleSecrets, NoModuleSecrets, module_config_file};
 pub use installed::{InstalledModules, ModuleHost};

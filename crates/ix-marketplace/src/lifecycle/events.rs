@@ -18,7 +18,7 @@ use super::{
     LifecycleCode, LifecycleControl, LinkCandidate, ModuleListing, Publication, ReceiptApproval,
     ReceiptId, ReceiptPlan,
 };
-use crate::ArtifactIdentity;
+use crate::{ArtifactIdentity, CatalogSourceId, ModuleId, ModuleOrigin, ReviewRecord};
 
 /// A locked artifact, qualified by its receipt once one has been issued.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,10 +67,56 @@ pub enum ScopePhase {
     Uncertain,
 }
 
+/// Successful catalog installation and the provenance shown in its approved plan.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstallReport {
+    plan: Vec<InstallProvenance>,
+    #[serde(flatten)]
+    publication: Publication,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct InstallProvenance {
+    module: ModuleId,
+    version: semver::Version,
+    publisher: String,
+    source: CatalogSourceId,
+    party: ModuleOrigin,
+    review: Option<ReviewRecord>,
+}
+
+impl InstallReport {
+    /// Projects the approved selection and the resulting durable publication.
+    #[must_use]
+    #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4", "FR-202-AC-5")]
+    pub fn new(plan: &InstallPlan, publication: Publication) -> Self {
+        let provenance = plan
+            .requests()
+            .map(|request| {
+                let identity = request.identity;
+                InstallProvenance {
+                    module: identity.module.clone(),
+                    version: identity.version.clone(),
+                    publisher: identity.module.publisher().to_owned(),
+                    source: identity.source.clone(),
+                    party: plan.party(identity),
+                    review: plan.review(&identity.module).cloned(),
+                }
+            })
+            .collect();
+        Self {
+            plan: provenance,
+            publication,
+        }
+    }
+}
+
 /// Credential-free terminal data for one module operation.
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum ModuleReport {
+    /// Installation with the exact catalog plan's public provenance.
+    Installed(InstallReport),
     /// The same publication returned by the writer.
     Published(Publication),
     /// A status read from a single authoritative snapshot.
@@ -209,6 +255,7 @@ impl<A: Admission> Observed<'_, '_, A> {
         &mut self,
         control: &dyn LifecycleControl,
         run: impl FnOnce(&Installer<'_, A>, &dyn LifecycleControl) -> Result<Publication>,
+        success: impl FnOnce(Publication) -> ModuleReport,
     ) -> Result<Publication> {
         let observer = Observer {
             control,
@@ -216,7 +263,7 @@ impl<A: Admission> Observed<'_, '_, A> {
             sink: RefCell::new(self.sink),
         };
         let result = run(self.installer, &observer);
-        self.finish(result, ModuleReport::Published)
+        self.finish(result, success)
     }
 
     fn finish<T: Clone>(
@@ -247,9 +294,16 @@ impl<A: Admission> Observed<'_, '_, A> {
         access: ArtifactAccess,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.publish(control, |installer, observer| {
-            installer.install(plan, approval, link, access, observer)
-        })
+        self.publish(
+            control,
+            |installer, observer| installer.install(plan, approval, link, access, observer),
+            |publication| match plan.origin() {
+                super::ArtifactOrigin::Catalog => {
+                    ModuleReport::Installed(InstallReport::new(plan, publication))
+                }
+                super::ArtifactOrigin::Link { .. } => ModuleReport::Published(publication),
+            },
+        )
     }
 
     /// Runs [`Installer::rollback`] with revalidated receipt authority.
@@ -262,9 +316,11 @@ impl<A: Admission> Observed<'_, '_, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.publish(control, |installer, observer| {
-            installer.rollback(plan, approval, observer)
-        })
+        self.publish(
+            control,
+            |installer, observer| installer.rollback(plan, approval, observer),
+            ModuleReport::Published,
+        )
     }
 
     /// Runs [`Installer::uninstall`] for an approved selection.
@@ -277,9 +333,11 @@ impl<A: Admission> Observed<'_, '_, A> {
         approval: &ReceiptApproval,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
-        self.publish(control, |installer, observer| {
-            installer.uninstall(plan, approval, observer)
-        })
+        self.publish(
+            control,
+            |installer, observer| installer.uninstall(plan, approval, observer),
+            ModuleReport::Published,
+        )
     }
 
     /// Runs [`Installer::repair`] against only the observed reference.
@@ -287,7 +345,11 @@ impl<A: Admission> Observed<'_, '_, A> {
     /// # Errors
     /// Preserves the original repair error.
     pub fn repair(&mut self, control: &dyn LifecycleControl) -> Result<Publication> {
-        self.publish(control, |installer, observer| installer.repair(observer))
+        self.publish(
+            control,
+            |installer, observer| installer.repair(observer),
+            ModuleReport::Published,
+        )
     }
 
     /// Reports [`Installer::list`] without replaying transitions.
