@@ -1917,6 +1917,7 @@ dependencies = [
  "ix-config",
  "ix-deploy",
  "ix-discovery",
+ "ix-lifecycle",
  "ix-secrets",
  "ix-trace-rs 0.1.2",
  "serde",
