@@ -257,7 +257,7 @@ fn perform<S: Systems>(
             }
         }
         Kind::Up => {
-            let selected = Selected::deployment(args)?;
+            let selected = Selected::deployment(systems, args)?;
             let inputs = Inputs::resolve(args)?;
             let (exit, reports) =
                 live::run(systems, &inputs, &selected, args, output, &mut |_| {})?;

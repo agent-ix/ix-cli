@@ -8,6 +8,7 @@ mod exposure;
 mod halt;
 mod init;
 mod live;
+mod managed;
 mod operations;
 mod progress;
 
@@ -58,6 +59,7 @@ use catalog::{Catalog, OfflineCharts};
     reason = "each flag is an independent command option"
 )]
 struct Selected<'a> {
+    rule: Option<managed::Rule>,
     names: Vec<String>,
     /// Installed profile, bundle or server in place of names.
     module: Option<(ModuleId, ContributionKey)>,
@@ -76,6 +78,7 @@ impl<'a> Selected<'a> {
     fn releases(names: Vec<String>) -> Self {
         Self {
             names,
+            rule: None,
             module: None,
             from_source: false,
             namespace: None,
@@ -103,8 +106,8 @@ impl<'a> Selected<'a> {
         })
     }
 
-    fn deployment(args: &'a ArgMatches) -> Result<Self, HostError> {
-        Ok(Self {
+    fn deployment(systems: &impl Systems, args: &'a ArgMatches) -> Result<Self, HostError> {
+        let mut selected = Self {
             module: module_selection(args)?,
             tags: Tags {
                 include: collected(args, "include-tag"),
@@ -116,7 +119,11 @@ impl<'a> Selected<'a> {
             offline: args.get_flag("offline"),
             expose: args.get_flag("expose"),
             ..Self::named(args)?
-        })
+        };
+        if let Some(policy) = systems.up_policy()? {
+            policy.enforce(&mut selected, args.get_flag("project"))?;
+        }
+        Ok(selected)
     }
 
     /// The selection as the operator wrote it.
@@ -140,6 +147,9 @@ impl<'a> Selected<'a> {
 
 /// Systems outside the host that a local operation reaches.
 pub(crate) trait Systems {
+    fn up_policy(&self) -> Result<Option<managed::Policy>, DeployError> {
+        managed::system()
+    }
     type Executor: Executor + Sync;
     type Charts<'a>: ChartSource + PublicChartSource
     where
@@ -207,7 +217,7 @@ pub(crate) fn run_observed(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<ExitCode, HostError> {
-    let selected = Selected::deployment(args)?;
+    let selected = Selected::deployment(systems, args)?;
     if selected.is_complete()? {
         return Err(if selected.from_source {
             unavailable("Source deployment requires explicitly named checkouts.")
@@ -453,9 +463,15 @@ impl Inputs {
         installer: &Installer<'_, CanonicalAdmission>,
     ) -> Result<Plan, HostError> {
         let servers = ModuleServers::select(installer, module, contribution)?;
+        if let Some(rule) = &selected.rule {
+            rule.verify(&servers, &self.settings)?;
+        }
         let mut sites = BTreeMap::new();
         for name in servers.names() {
             if let Some(site) = site_values(&self.roots, name)? {
+                if selected.rule.is_some() {
+                    return Err(managed::denied().into());
+                }
                 sites.insert(name.clone(), site);
             }
         }
@@ -466,9 +482,19 @@ impl Inputs {
             &|metadata| selected.tags.matches(&metadata.tags),
             &ImageOptions {
                 namespace: selected.namespace.clone(),
-                image_tag: selected.image_tag,
-                settings: &self.settings,
-                auth_audience: self.auth_audience.as_deref(),
+                image_tag: selected
+                    .rule
+                    .as_ref()
+                    .map(|r| r.tag.as_str())
+                    .or(selected.image_tag),
+                settings: selected
+                    .rule
+                    .as_ref()
+                    .map_or(&self.settings, |r| &r.settings),
+                auth_audience: self
+                    .auth_audience
+                    .as_deref()
+                    .filter(|_| selected.rule.is_none()),
                 excluded_children: &BTreeSet::new(),
                 advertised_versions: &BTreeMap::new(),
             },

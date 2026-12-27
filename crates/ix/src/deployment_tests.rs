@@ -310,6 +310,7 @@ impl Routes for TunnelDouble {
 
 /// One operator host with source checkouts, a cluster and a chart registry.
 pub(super) struct Fixture {
+    policy_dir: Option<std::path::PathBuf>,
     pub(super) root: TempDir,
     pub(super) host: Host,
     pub(super) api: Api,
@@ -322,6 +323,16 @@ pub(super) struct Fixture {
 }
 
 impl Systems for Fixture {
+    fn up_policy(&self) -> Result<Option<super::managed::Policy>, ix_deploy::DeployError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = self.root.path().metadata().unwrap().uid();
+        super::managed::load(
+            self.policy_dir
+                .as_deref()
+                .unwrap_or(&self.root.path().join("managed")),
+            uid,
+        )
+    }
     type Executor = Host;
     type Charts<'a> = &'a Registry;
 
@@ -351,6 +362,7 @@ impl Fixture {
     pub(super) fn new() -> Result<Self, Box<dyn Error>> {
         Ok(Self {
             root: TempDir::new()?,
+            policy_dir: None,
             host: Host::new(None),
             api: Api::new(),
             registry: Registry::default(),
@@ -434,7 +446,7 @@ impl Fixture {
 
     fn deploy(&self, options: &[&str]) -> Ran {
         let args = self.parse(&[&["local", "up"], options].concat())?;
-        let selected = Selected::deployment(&args)?;
+        let selected = Selected::deployment(self, &args)?;
         let inputs = self.inputs(&args)?;
         let request = Request {
             certificates: Duration::from_secs(1),
@@ -1801,3 +1813,6 @@ fn a_started_profile_deployment_completes_before_its_trust_ends() -> Test {
     assert!(up_profile(&fixture)?.0.is_err());
     Ok(())
 }
+
+#[path = "deployment_tests/managed.rs"]
+mod managed;

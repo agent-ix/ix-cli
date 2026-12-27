@@ -146,7 +146,25 @@ impl ModuleServers {
         Ok(Self { selection, servers })
     }
 
-    /// Release names of the servers, for reading the operator's values before any chart.
+    /// Digest of a profile whose servers all belong to its own exact receipt.
+    /// An external member needs separate authority and has no single digest.
+    #[must_use]
+    #[implements("FR-181-AC-12")]
+    pub fn profile_digest(&self) -> Option<&ix_marketplace::ArtifactDigest> {
+        if self.selection.contribution.kind != ContributionKind::Profile
+            || !self.servers.iter().all(|(_, member)| {
+                member.binding.receipt == self.selection.receipt
+                    && member.binding.module == self.selection.module
+            })
+        {
+            return None;
+        }
+        self.servers
+            .first()
+            .map(|(_, member)| &member.artifact.digest)
+    }
+
+    /// Release names of the servers, for reading the operator’s values before any chart.
     pub fn names(&self) -> impl Iterator<Item = &ReleaseName> {
         self.servers.iter().map(|(name, _)| name)
     }
