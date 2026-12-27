@@ -88,12 +88,16 @@ absolute `PATH` entries. A registry that npm is configured to use for the
 
 - npm replaces the whole package directory. The private copy is therefore that
   directory, and it lies with the journal in `<prefix>/lib/node_modules`.
-- The replacement is verified when the new binary reports the requested version
-  and the npm installation is confirmed for it.
+- The replacement is verified when `<prefix>/bin/ix` reports the requested version
+  and the npm installation is confirmed for it. The operator starts the binary
+  through this launcher and Node.js, so the launcher has to work as well.
 - A restore puts the former package directory and its link back. The former
   version is then confirmed again, and a later `ix update` can retry.
-- The command that returns to the previous version names that exact version and
-  the prefix. It records no pin.
+- npm moves the former package and link to names that start with `.ix-` and
+  reuses these names. It fails if it finds a directory there. When an update
+  ends, the host shall therefore remove what npm left under these names.
+- The command that returns to the previous version names that exact version,
+  the prefix and npmjs as the registry of the scope. It records no pin.
 
 Notices and automatic installation under
 [FR-142](./FR-142-cached-update-notices.md) apply to a Cargo installation. An npm
@@ -109,8 +113,8 @@ installation is checked only when the operator asks.
 | FR-205-AC-4 | Installing the last TypeScript version restores it, with settings, secrets and clusters usable and the age store writable by it. | Test |
 | FR-205-AC-5 | On an unsupported platform, installing over the last TypeScript version fails and that version still runs. | Test |
 | FR-205-AC-6 | With no fitting binary, the launcher starts no process, exits with the Refused status, and names the platform and the install command for the last TypeScript version. | Test |
-| FR-205-AC-7 | The release notes and the package README give both switch commands, say that a plain `ix update` from the TypeScript version does not switch, and name the last TypeScript version for unsupported platforms. | Inspection |
-| FR-205-AC-8 | An npm that fails, an unreadable registry and a package whose binary cannot run or reports another version each leave the former version complete and running. No copy and no journal remain. | Test |
+| FR-205-AC-7 | The release notes and the package README give both switch commands and the registry setting of the scope, say that a plain `ix update` from the TypeScript version does not switch, and name the last TypeScript version for unsupported platforms. | Inspection |
+| FR-205-AC-8 | An npm that fails, an unreadable registry and a package whose binary or launcher cannot run or that reports another version each leave the former version complete and running. No copy, no journal and no directory that npm moved aside remain, and a later update succeeds. | Test |
 
 ## Dependencies
 
