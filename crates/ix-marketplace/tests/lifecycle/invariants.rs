@@ -5,11 +5,11 @@
 
 #![allow(clippy::indexing_slicing)]
 
+use std::fs;
 #[cfg(feature = "catalog-writer-draft")]
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    fs,
 };
 
 use ix_marketplace::lifecycle::{CommitPhase, LifecycleCode, ReceiptAction, Uninterrupted};
@@ -23,7 +23,8 @@ use proptest::prelude::*;
 #[cfg(feature = "catalog-writer-draft")]
 use proptest::test_runner::{RngSeed, TestCaseError, TestRunner};
 #[cfg(feature = "catalog-writer-draft")]
-use serde_json::{Value, json};
+use serde_json::Value;
+use serde_json::json;
 
 use super::fixture::{Fixture, Manifest, receipt_action};
 #[cfg(feature = "catalog-writer-draft")]

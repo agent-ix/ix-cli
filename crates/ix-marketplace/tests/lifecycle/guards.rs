@@ -12,13 +12,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-#[cfg(feature = "catalog-writer-draft")]
-use ix_marketplace::lifecycle::LifecycleControl;
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, ArtifactLimits, ContributionBinding, FailurePoint, Installer, LifecycleCause,
-    LifecycleCode, LifecycleError, LocalArtifacts, ModuleCandidate, Publication, ReceiptAction,
-    ReceiptId, Uninterrupted,
+    ArtifactAccess, ArtifactLimits, ContributionBinding, Installer, LifecycleCause, LifecycleCode,
+    LifecycleError, LocalArtifacts, ModuleCandidate, Publication, ReceiptAction, ReceiptId,
+    Uninterrupted,
 };
+#[cfg(feature = "catalog-writer-draft")]
+use ix_marketplace::lifecycle::{FailurePoint, LifecycleControl};
 use ix_marketplace::{ArtifactDigest, InstallScope};
 use ix_trace_rs::trace;
 use serde_json::json;
