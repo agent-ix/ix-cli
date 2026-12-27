@@ -1183,6 +1183,7 @@ fn confirm_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use ix_module::manifest::ModuleManifest;
     use ix_trace_rs::trace;

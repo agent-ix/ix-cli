@@ -14,7 +14,7 @@ use ix_marketplace::lifecycle::{
 };
 use ix_marketplace::{
     CatalogCache, CatalogError, CatalogErrorCode, CatalogFetcher, CatalogSource, PackageFetcher,
-    PackageLocation, ResolutionLock,
+    PackageLocation, PackageRelease, ResolutionLock,
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
@@ -214,6 +214,15 @@ impl PackageFetcher for Unreachable {
         _limit: usize,
     ) -> Result<Vec<u8>, CatalogError> {
         self.fetch(source)
+    }
+
+    fn fetch_release_asset(
+        &self,
+        _release: &PackageRelease,
+        _name: &PackageLocation,
+        _limit: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        panic!("no fixture package is in a GitHub release")
     }
 }
 
