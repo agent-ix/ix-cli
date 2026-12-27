@@ -134,8 +134,9 @@ fn a_linked_state_directory_cannot_supply_approval_or_receive_a_write() -> Test 
 #[trace("FR-183-AC-1", "FR-126-AC-3")]
 fn a_second_name_is_never_an_independent_owner_record() -> Test {
     let home = tempfile::tempdir()?;
-    let original = home.path().join("original");
-    let linked = home.path().join("approval");
+    let directory = home.path().join("authority");
+    let original = directory.join("original");
+    let linked = directory.join("approval");
     seed(&original, b"existing")?;
     fs::hard_link(&original, &linked)?;
     let authority = OwnerFile::new(linked.clone());

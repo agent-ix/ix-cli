@@ -61,14 +61,17 @@ impl Fixture {
 }
 
 fn file(path: &Path, value: &str) -> std::io::Result<PathBuf> {
-    fs::create_dir_all(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let mut directories = fs::DirBuilder::new();
+    directories.recursive(true);
     let mut options = fs::File::options();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        directories.mode(0o700);
         options.mode(0o600);
     }
+    directories.create(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
     std::io::Write::write_all(&mut options.open(path)?, value.as_bytes())?;
     Ok(path.into())
 }
