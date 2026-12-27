@@ -36,7 +36,7 @@ const TEST_NAME: &str = "macos_keychain_npm_rust_interop";
 const PRIVATE_HOME: &str = "IX_TEST_KEYCHAIN_HOME";
 /// Protects nothing: the Keychain holds synthetic items and is deleted after the run.
 const PASSWORD: &str = "disposable";
-const NAPI: &str = r#"
+const NAPI: &str = r"
 const [modulePath, service, account, op, value] = process.argv.slice(1);
 const { Entry } = require(modulePath);
 const entry = new Entry(service, account);
@@ -47,7 +47,7 @@ try {
 } catch (error) {
   process.stdout.write(JSON.stringify({ code: error.code ?? null, message: error.message }));
 }
-"#;
+";
 
 /// The user-domain default Keychain and search list selected by one `HOME`.
 #[derive(Debug, PartialEq, Eq)]
@@ -256,7 +256,9 @@ impl Fixture {
         let node = absolute_fixture("IX_TEST_KEYCHAIN_NODE")?;
         let npm = absolute_fixture("IX_TEST_NPM_KEYRING_MODULE")?;
         let metadata: Value = serde_json::from_slice(&std::fs::read(npm.join("package.json"))?)?;
-        if metadata["name"] != "@napi-rs/keyring" || metadata["version"] != "1.3.0" {
+        if metadata.get("name").and_then(Value::as_str) != Some("@napi-rs/keyring")
+            || metadata.get("version").and_then(Value::as_str) != Some("1.3.0")
+        {
             return Err(io::Error::other(
                 "The fixture requires the locked @napi-rs/keyring 1.3.0.",
             )
@@ -380,7 +382,8 @@ impl Fixture {
         SystemKeyring.set(&address, &SecretValue::new("test-from-rust"))?;
         let updated = self.npm(account, "get", "")?;
         assert_eq!(
-            updated["result"], "test-from-rust",
+            updated.get("result").and_then(Value::as_str),
+            Some("test-from-rust"),
             "NAPI read after Rust update: {updated}"
         );
         self.verify_scope()?;
@@ -407,7 +410,8 @@ impl Fixture {
             Some("test-sibling")
         );
         assert_eq!(
-            read_control["result"], "test-tool-control",
+            read_control.get("result").and_then(Value::as_str),
+            Some("test-tool-control"),
             "npm/Rust roundtrip passed; NAPI explicit Keychain control: {read_control}"
         );
         Ok(())
