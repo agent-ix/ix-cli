@@ -54,6 +54,11 @@ fn a_successfully_admitted_up_refreshes_through_the_held_context() -> Test {
     assert_eq!(exit?, ExitCode::SUCCESS, "{stderr}");
     let reads = certificate_reads(&fixture);
     assert!(!reads.is_empty(), "the guarded refresh was not reached");
-    assert!(reads.iter().all(|call| call.contains("--kubeconfig")));
+    assert!(
+        reads
+            .iter()
+            .all(|call| call.starts_with("Kubectl --context kind-example get certificate")),
+        "unexpected refresh reads: {reads:?}"
+    );
     Ok(())
 }
