@@ -6,6 +6,7 @@
 
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -413,33 +414,54 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
 #[trace("FR-214-AC-7", "FR-205-AC-2")]
 fn four_platforms_assemble_behind_one_launcher() -> TestResult {
     let fixture = Fixture::new()?;
-    let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
+    let directory = fixture.path("candidate");
+    fs::create_dir(&directory)?;
     let platforms = [
         ("aarch64-apple-darwin", "darwin", "arm64"),
         ("aarch64-unknown-linux-gnu", "linux", "arm64"),
         ("x86_64-apple-darwin", "darwin", "x64"),
         ("x86_64-unknown-linux-gnu", "linux", "x64"),
     ];
-    for (target, ..) in platforms {
-        let mut other = record.clone();
-        target.clone_into(&mut other.target);
+    let mut binaries = BTreeMap::new();
+    for (reads, (target, os, cpu)) in (1..).zip(platforms) {
+        // Each platform has another binary, archived here under the name of that platform.
+        let (built, mut record) = fixture.archived(target, FORMATS, reads)?;
+        let archive = format!("ix-1.0.0-{target}.tar.gz");
+        fs::rename(built.join(&record.archive.file), directory.join(&archive))?;
+        record.archive.file = archive;
+        target.clone_into(&mut record.target);
         fs::write(
             directory.join(format!("ix-1.0.0-{target}.json")),
-            serde_json::to_vec(&other)?,
+            serde_json::to_vec(&record)?,
         )?;
+        let package = format!("agent-ix-ix-{os}-{cpu}-1.0.0.tgz");
+        binaries.insert(record.binary_sha256, (record.archive.file, package));
     }
+    assert_eq!(binaries.len(), 4, "every platform has its own binary");
     let candidate = assemble(&fixture.path("repo"), &directory, "rust-v0.1.0")?;
     assert_eq!(candidate.platforms.len(), 4);
     assert_eq!(candidate.npm.len(), 5);
 
-    let manifest = |file: &str| -> Result<Value, Box<dyn Error>> {
+    let member = |file: &str, name: &str| -> Result<Vec<u8>, Box<dyn Error>> {
         let output = Command::new("tar")
             .arg("-xzOf")
             .arg(directory.join(file))
-            .arg("package/package.json")
+            .arg(name)
             .output()?;
         assert!(output.status.success(), "{output:?}");
-        Ok(serde_json::from_slice(&output.stdout)?)
+        Ok(output.stdout)
+    };
+    for (recorded, (archive, package)) in &binaries {
+        for (file, name) in [(archive, "ix"), (package, "package/bin/ix")] {
+            let digest = hex::encode(Sha256::digest(member(file, name)?));
+            assert_eq!(&digest, recorded, "{file}");
+        }
+    }
+    let manifest = |file: &str| -> Result<Value, Box<dyn Error>> {
+        Ok(serde_json::from_slice(&member(
+            file,
+            "package/package.json",
+        )?)?)
     };
     let mut dependencies = Map::new();
     for (_, os, cpu) in platforms {
