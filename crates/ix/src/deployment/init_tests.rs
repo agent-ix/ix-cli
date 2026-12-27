@@ -824,7 +824,7 @@ fn a_release_with_the_pull_secret_needs_a_token_before_the_cluster_changes() -> 
     fixture.checkout("public", &[WORKLOAD])?;
     let rendered = |name: &str| -> Result<Vec<RenderScope>, Box<dyn StdError>> {
         let args = fixture.parse(&["local", "up", name, "--from-source"])?;
-        let selected = Selected::deployment(&fixture, &args)?;
+        let selected = Streams::capture(|output| Selected::deployment(&fixture, &args, output)).0?;
         let plan = fixture
             .inputs(&args)?
             .source_plan(&selected, "example".to_owned())?;

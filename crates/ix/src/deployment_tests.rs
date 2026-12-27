@@ -1528,7 +1528,7 @@ fn a_preview_compares_with_the_recorded_exposure_and_records_nothing() -> Test {
     fixture.checkout("second", &[CONFIG])?;
     let preview = |fixture: &Fixture, mode: PreviewMode| {
         let args = fixture.parse(&["local", "up", "first", "second", "--from-source"])?;
-        let selected = Selected::deployment(fixture, &args)?;
+        let selected = Streams::capture(|output| Selected::deployment(fixture, &args, output)).0?;
         let inputs = fixture.inputs(&args)?;
         let rows = fixture.connect(|executor, cluster| {
             let bound = cluster.deployment_context()?;
@@ -1564,7 +1564,7 @@ fn identity_without_a_public_address_names_the_published_port() -> Test {
     fixture.checkout("identity", &[CONFIG])?;
     fixture.checkout("other", &[CONFIG])?;
     let args = fixture.parse(&["local", "up", "identity", "other", "--from-source"])?;
-    let selected = Selected::deployment(&fixture, &args)?;
+    let selected = Streams::capture(|output| Selected::deployment(&fixture, &args, output)).0?;
     let mut inputs = fixture.inputs(&args)?;
     inputs.settings.remove("global.publicBaseUrl");
     let domain = inputs.settings.get("global.internalBaseDomain");
