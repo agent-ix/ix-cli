@@ -96,7 +96,7 @@ pub fn install(candidate: &Path, root: &Path) -> Result<Record> {
         fs::write(pending.join(RECORD), json).map_err(Error::storage(&pending))?;
         temporary = Some(stage);
     }
-    activate(root, &record.revision, temporary.as_ref())?;
+    activate(root, &record.revision, temporary.as_ref(), true)?;
     Ok(record.clone())
 }
 
@@ -110,10 +110,15 @@ pub fn rollback(root: &Path, revision: &str) -> Result<()> {
         let message = format!("{revision} is not installed in {}", root.display());
         return Err(Error::new(Code::Storage, message));
     }
-    activate(root, revision, None)
+    activate(root, revision, None, false)
 }
 
-fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) -> Result<()> {
+fn activate(
+    root: &Path,
+    revision: &str,
+    pending: Option<&tempfile::TempDir>,
+    first_install_allowed: bool,
+) -> Result<()> {
     // Serialize staging operations independently of operator publications.
     let directory = root.join("bin");
     ensure_owned_directory(&directory)?;
@@ -135,6 +140,9 @@ fn activate(root: &Path, revision: &str, pending: Option<&tempfile::TempDir>) ->
             (Some(current.clone()), Some(current))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !first_install_allowed {
+                return Err(incompatible("native rollback requires an active revision"));
+            }
             // A revision can already be published if a prior first install stopped before
             // its selector rename. The requested target was fully verified above, so an
             // absent selector remains a first-install activation even when orphan revisions
