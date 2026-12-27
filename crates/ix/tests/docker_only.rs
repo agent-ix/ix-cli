@@ -34,6 +34,8 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use ix_marketplace::CatalogSources;
 use ix_programs::find_program;
@@ -160,6 +162,20 @@ impl Machine {
     }
 }
 
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // Docker on a busy host can fail to stop a node that it stops a moment later.
+        for _ in 0..5 {
+            let cleaned = self.ix(&["local", "ephemeral", "cleanup"]).status();
+            if cleaned.is_ok_and(|status| status.success()) {
+                return;
+            }
+            thread::sleep(Duration::from_secs(15));
+        }
+        eprintln!("delete the throwaway test cluster by hand");
+    }
+}
+
 #[test]
 #[ignore = "needs Docker, network access and IX_REDIS_CHART; creates one throwaway cluster"]
 #[trace("FR-216-AC-7", "FR-185-AC-1")]
@@ -178,12 +194,11 @@ fn a_service_runs_where_docker_is_the_only_cluster_program() -> Test {
         ])
         .args(["--", "/bin/sh", "-c", CHECK])
         .output()?;
-    let cleaned = machine.ix(&["local", "ephemeral", "cleanup"]).output()?;
     eprintln!("{}", text(&output));
     if !output.status.success() {
-        return Err(machine.wrote("logs/pods.txt").unwrap_or_default().into());
+        let pods = machine.wrote("logs/pods.txt").unwrap_or_default();
+        return Err(format!("the run ended with {}\n{pods}", output.status).into());
     }
-    assert!(cleaned.status.success(), "{}", text(&cleaned));
 
     let programs = machine.wrote("programs")?;
     eprintln!("programs of the command:\n{programs}");
@@ -208,6 +223,8 @@ fn a_service_runs_where_docker_is_the_only_cluster_program() -> Test {
         nodes.status.success() && nodes.stdout.is_empty(),
         "{nodes:?}"
     );
-    assert!(!machine.path("home/.ix/clusters").join(name).exists());
+    for place in ["home/.ix/clusters", "home/.cache/ix/ephemeral"] {
+        assert!(!machine.path(place).join(name).exists(), "{place}");
+    }
     Ok(())
 }
