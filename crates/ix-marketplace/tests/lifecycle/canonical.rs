@@ -23,7 +23,7 @@ const MANIFEST: &str = "ix-module.toml";
 #[path = "retained_scopes.rs"]
 mod retained_scopes;
 
-const TOOL: &str = r#"
+pub(super) const TOOL: &str = r#"
 manifest_version = 1
 id = "fixture/tool"
 version = "1.0.0"
