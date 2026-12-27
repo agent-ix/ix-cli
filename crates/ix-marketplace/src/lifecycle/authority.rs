@@ -721,7 +721,7 @@ mod tests {
 
     fn artifact(name: &str) -> ArtifactIdentity {
         serde_json::from_value(json!({
-            "source": "fixture", "module": format!("fixture/{name}"), "version": "1.0.0",
+            "source": "local-link", "module": format!("fixture/{name}"), "version": "1.0.0",
             "platform": "linux/x86_64", "digest": format!("sha256:{}", "a".repeat(64)),
         }))
         .unwrap()
@@ -734,10 +734,13 @@ mod tests {
         let scope = InstallScope::user(temporary.path()).unwrap();
         let store = AuthorityStore::new(&scope);
         let tool = artifact("tool");
+        let origin = ArtifactOrigin::Link {
+            directory: temporary.path().to_owned(),
+        };
         let request = ArtifactRequest {
             scope: &scope,
             identity: &tool,
-            origin: &ArtifactOrigin::Catalog,
+            origin: &origin,
         };
         let refused = || {
             let lease = store.read().unwrap();
@@ -750,7 +753,7 @@ mod tests {
                 id,
                 project: Some(temporary.path().join("project")),
                 artifact: artifact("other"),
-                origin: ArtifactOrigin::Catalog,
+                origin: origin.clone(),
             });
             Ok(id)
         };
