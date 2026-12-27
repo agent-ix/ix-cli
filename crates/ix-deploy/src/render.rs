@@ -420,8 +420,7 @@ impl RenderScope {
         if document.trim().is_empty() {
             return Ok(());
         }
-        let input: yaml_serde::Value =
-            crate::values::decode(document.as_bytes()).ok_or_else(malformed)?;
+        let input = crate::values::decode_for_helm(document.as_bytes()).ok_or_else(malformed)?;
         if input.is_null() {
             return Ok(());
         }

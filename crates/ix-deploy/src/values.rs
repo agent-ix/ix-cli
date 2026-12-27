@@ -19,6 +19,7 @@ use yaml_serde::{Mapping, Value};
 
 use crate::DeployError;
 use crate::error::invalid;
+use crate::scalars::{for_helm, from_helm};
 
 pub(crate) const MAX_INPUT: u64 = MAX_DEPLOYMENT_INPUT_BYTES as u64;
 
@@ -36,7 +37,7 @@ impl Values {
     /// Refuses malformed values, duplicate keys, non-mapping documents and aliases that
     /// expand past the limit.
     pub fn parse(bytes: &[u8]) -> Result<Self, DeployError> {
-        match decode(bytes) {
+        match decode_for_helm(bytes) {
             Some(Value::Mapping(mapping)) => Ok(Self(mapping)),
             _ => Err(invalid(
                 "Helm values must be a YAML mapping within the expansion limit.",
@@ -74,8 +75,10 @@ impl Values {
 
     pub(crate) fn yaml(&self) -> Result<Vec<u8>, DeployError> {
         yaml_serde::to_string(&self.0)
+            .ok()
+            .and_then(|text| for_helm(&text))
             .map(String::into_bytes)
-            .map_err(|_| invalid("Helm values cannot be encoded."))
+            .ok_or_else(|| invalid("Helm values cannot be encoded."))
     }
 }
 
@@ -170,6 +173,12 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
         .deserialize(yaml_serde::Deserializer::from_slice(bytes))
         .ok()?;
     yaml_serde::from_slice(bytes).ok()
+}
+
+/// Decode one document of a chart or a values file with the scalar rules of Helm.
+#[implements("FR-108-AC-4", "FR-160-AC-11")]
+pub(crate) fn decode_for_helm(bytes: &[u8]) -> Option<Value> {
+    decode(from_helm(std::str::from_utf8(bytes).ok()?)?.as_bytes())
 }
 
 /// What an expanded document may still hold. Visiting it builds nothing.

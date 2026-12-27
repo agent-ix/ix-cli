@@ -25,6 +25,7 @@ mod plan;
 mod render;
 mod revision;
 mod rollout;
+mod scalars;
 mod source;
 mod source_image;
 mod values;

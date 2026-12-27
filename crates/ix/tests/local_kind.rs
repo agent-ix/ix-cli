@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! IT-003 on real Docker and kind: source deployment, halt, power and teardown.
+//! IT-003 on real Docker and kind: the lifecycle of a local environment.
 //!
-//! The run creates two clusters with unique names and deletes them when it ends.
-//! It never reads the operator's kubeconfig or configuration. Another run lets the
-//! throwaway command create and delete its own clusters. The two runs take turns, so
-//! that a host never carries the clusters of both.
+//! Most tests create two clusters with unique names and delete them when they end.
+//! No test reads the operator's kubeconfig or configuration. Another test lets the
+//! throwaway command create and delete its own clusters. The tests take turns, so
+//! that a host never carries the clusters of two.
 
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
@@ -18,8 +18,12 @@
     reason = "failed fixture IO fails the test"
 )]
 mod approval;
+#[path = "local_kind/bootstrap.rs"]
+mod bootstrap;
 #[path = "support/package.rs"]
 mod package;
+#[path = "local_kind/published.rs"]
+mod published;
 #[path = "local_kind/rotation.rs"]
 mod rotation;
 #[path = "local_kind/shorthand.rs"]
@@ -27,11 +31,16 @@ mod shorthand;
 #[path = "support/stack.rs"]
 #[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
 mod stack;
+#[path = "local_kind/teardown.rs"]
+mod teardown;
+#[path = "local_kind/terminal.rs"]
+mod terminal;
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -165,24 +174,48 @@ struct Lab {
 
 impl Lab {
     fn create() -> Test<Self> {
+        let lab = Self::without_target()?;
+        lab.cluster(&lab.target, &[])?;
+        Ok(lab)
+    }
+
+    /// Create only the sentinel, for a test that creates its own target.
+    fn without_target() -> Test<Self> {
         let id = std::process::id();
         let lab = Self {
             root: TempDir::new()?,
             target: format!("ix-it-{id}-target"),
             sentinel: format!("ix-it-{id}-sentinel"),
         };
-        // The target is created last, so the sentinel is never current by accident.
-        for name in [&lab.sentinel, &lab.target] {
-            run(Command::new("kind")
-                .args(["create", "cluster", "--wait", "180s", "--name", name])
-                .arg("--kubeconfig")
-                .arg(lab.kubeconfig()))?;
-        }
+        lab.cluster(&lab.sentinel, &[])?;
         lab.chart("store", "data", STORE)?;
         lab.chart("api", "apps", API)?;
         fs::write(lab.path("dev/store/ix-local.secrets.yaml"), CONTRACT)?;
         fs::create_dir(lab.path("home"))?;
         Ok(lab)
+    }
+
+    /// Create one cluster, which becomes the current context.
+    fn cluster(&self, name: &str, flags: &[&str]) -> Test {
+        run(Command::new("kind")
+            .args(["create", "cluster", "--wait", "180s", "--name", name])
+            .args(flags)
+            .arg("--kubeconfig")
+            .arg(self.kubeconfig()))?;
+        Ok(())
+    }
+
+    /// Write one operator file below the user root. ix refuses one that others can read.
+    fn operator_file(&self, name: &str, text: &str) -> Test {
+        let file = self.path("config/ix").join(name);
+        let directory = file.parent().ok_or("a file without a directory")?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        fs::write(&file, text)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        Ok(())
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -208,7 +241,12 @@ impl Lab {
     }
 
     fn ix_with(&self, kubeconfig: &Path, args: &[&str]) -> Test<Output> {
-        Ok(Command::new(env!("CARGO_BIN_EXE_ix"))
+        Ok(self.command(args).env("KUBECONFIG", kubeconfig).output()?)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+        command
             .args(args)
             .current_dir(self.root.path())
             .env("HOME", self.path("home"))
@@ -216,13 +254,53 @@ impl Lab {
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_DATA_HOME", self.path("share"))
-            .env("KUBECONFIG", kubeconfig)
+            .env("KUBECONFIG", self.kubeconfig())
             .env("IX_DEV_DIR", self.path("dev"))
             .env("IX_KIND_CLUSTER_NAME", &self.target)
+            .env("IX_OFFICIAL_CATALOG", "off")
             .env("NO_COLOR", "1")
             .env_remove("DOCKER_CONTEXT")
-            .env_remove("IX_CONFIG_ROOT")
-            .output()?)
+            .env_remove("IX_CONFIG_ROOT");
+        command
+    }
+
+    /// Put a shell script in front of one provider, and return the `PATH` that finds it.
+    ///
+    /// The script ends with the real program, so every effect stays real. The variable
+    /// `lab` names the directory of the test.
+    fn shim(&self, program: &str, script: &str) -> Test<OsString> {
+        let path = std::env::var_os("PATH").ok_or("no PATH")?;
+        let real = std::env::split_paths(&path)
+            .map(|directory| directory.join(program))
+            .find(|file| file.is_file())
+            .ok_or("the provider is not on PATH")?;
+        let bin = self.path("shims").join(program);
+        fs::create_dir_all(&bin)?;
+        let file = bin.join(program);
+        fs::write(
+            &file,
+            format!(
+                "#!/bin/sh\nlab='{}'\n{script}\nexec '{}' \"$@\"\n",
+                self.root.path().display(),
+                real.display()
+            ),
+        )?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+        Ok(std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&path)),
+        )?)
+    }
+
+    /// Wait until a condition holds that a running program brings about.
+    fn until(&self, what: &str, holds: impl Fn(&Self) -> Test<bool>) -> Test {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !holds(self)? {
+            if Instant::now() >= deadline {
+                return Err(format!("{what} did not happen in time").into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
     }
 
     /// Run one route that succeeds and return its standard output.

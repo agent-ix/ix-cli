@@ -206,14 +206,27 @@ The replay uses a temporary home, isolated XDG roots and the `age-file` backend.
 
 ## Local cluster run
 
-The [kind suite](../crates/ix/tests/local_kind.rs) runs source deployment, halt,
-power and teardown of [IT-003](../spec/integration/IT-003-local-environment-lifecycle.md)
-against two disposable clusters that it creates and deletes. It needs Docker, `kind`, `kubectl`
-and Helm on `PATH`.
+The [kind suite](../crates/ix/tests/local_kind.rs) runs scenarios of
+[IT-003](../spec/integration/IT-003-local-environment-lifecycle.md) against real
+clusters. Each test creates its clusters, uses them alone and deletes them. The
+suite needs Linux, network access, and Docker, `kind`, `kubectl`, Helm and
+`openssl` on `PATH`.
+The nodes of two clusters use many inotify instances. Set
+`fs.inotify.max_user_instances` to 512, because with the usual 128 a node can
+exit at its start.
 
 ```sh
 cargo test --locked -p ix --test local_kind -- --ignored
 ```
+
+Other tests cover source deployment, halt, power and credential rotation. These
+tests cover whole scenarios:
+
+| Scenario | Test |
+|---|---|
+| SC-01, SC-07 | `an_interrupted_init_and_an_interrupted_refresh_are_finished_by_a_retry` |
+| SC-08 | `only_an_exact_confirmation_or_the_bypass_deletes_the_target` |
+| SC-09 | `an_init_that_cannot_finish_creates_no_cluster_and_skip_auth_seeds_nobody` |
 
 ## Examples
 

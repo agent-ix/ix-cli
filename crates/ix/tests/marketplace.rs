@@ -802,6 +802,73 @@ fn a_source_list_release_installs_from_its_github_release_and_runs() {
     }
 }
 
+#[cfg(unix)]
+#[trace("FR-116-AC-5", "FR-116-AC-7", "FR-186-AC-7")]
+#[test]
+fn a_release_of_another_publisher_installs_from_its_listed_repository_and_runs() {
+    let published = tempdir().expect("published directory");
+    let release = published.path().join("release");
+    fs::create_dir(&release).expect("release directory");
+    publish_as(&release, "acme", "hello");
+    let index: Value =
+        serde_json::from_slice(&fs::read(release.join(INDEX_FILENAME)).expect("packaged index"))
+            .expect("JSON");
+    let entry = &index["entries"][0];
+    let list = published.path().join("catalog.json");
+    let write = |entry_packages: Option<Value>| {
+        let mut module = json!({
+            "name": "hello", "group": "Community", "description": "Greets.",
+            "ix": {"module": "hello", "publisher": "acme", "published": {
+                "version": entry["version"], "release": entry["release"],
+                "review": {"reviewer": "A. Reviewer", "date": "2027-01-15"},
+            }},
+        });
+        if let Some(packages) = entry_packages {
+            module["packages"] = packages;
+        }
+        let source = json!({
+            "plugins": [], "modules": [module],
+            "publishers": [
+                {"name": "acme", "repository": "https://github.com/acme-org/ix-modules"},
+            ],
+        });
+        fs::write(&list, source.to_string()).expect("source list");
+        let config = tempdir().expect("user root");
+        ix(
+            config.path(),
+            [
+                OsStr::new("marketplace"),
+                OsStr::new("index"),
+                list.as_os_str(),
+                OsStr::new("--output-dir"),
+                published.path().as_os_str(),
+                OsStr::new("--from-source-list"),
+            ],
+        )
+    };
+    // The entry cannot choose the repository, also when it names the listed one.
+    let packages = json!({"repository": "acme-org/ix-modules", "tag": "v1.0.0"});
+    let refused = write(Some(packages));
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!published.path().join(INDEX_FILENAME).exists());
+    success(&write(None));
+
+    let root = tempdir().expect("user root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    let fetcher = Recorded {
+        published: Some(Published(published.path().to_owned())),
+        packages: Mutex::default(),
+    };
+    install_online(root.path(), &cache, &fetcher, &["acme/hello"]).expect("install");
+    assert_eq!(
+        *fetcher.packages.lock().expect("package requests"),
+        ["acme-org/ix-modules@v1.0.0/hello-1.0.0.tar"]
+    );
+    let output = ix_with(root.path(), "on", ["hello"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"schemas= token=\n");
+}
+
 /// An index that names a real GitHub release, read over the native transport.
 struct Live(NativeFetcher<'static>);
 
