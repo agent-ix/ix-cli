@@ -378,7 +378,7 @@ impl<'a> Selection<'a> {
         };
         matches!(
             *invocation.route.0,
-            ["local" | "tunnel" | "auth", ..] | ["config", "get"]
+            ["local" | "tunnel", ..] | ["config", "get"]
         )
         .then_some(invocation.args)
     }
