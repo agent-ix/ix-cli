@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ix_marketplace::GitRevision;
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -227,6 +228,18 @@ impl Transaction {
         sync_parent(&self.journal_path)
     }
 
+    /// Remove a copy that can be partial.
+    ///
+    /// The journal keeps `preparing_copy` until it is removed. A recovery that is
+    /// interrupted here is then repeated, and never restores that copy.
+    #[implements("FR-213-AC-2")]
+    fn discard_preparation(self) -> Result<(), JournalError> {
+        remove_if_present(&self.record.copy)?;
+        sync_parent(&self.record.copy)?;
+        remove_if_present(&self.journal_path)?;
+        sync_parent(&self.journal_path)
+    }
+
     pub(super) fn restore(mut self) -> Result<(), JournalError> {
         self.set_phase(Phase::Restoring)?;
         if !regular_file(&self.record.copy)? {
@@ -313,14 +326,20 @@ pub(super) fn recover(executable: &Path) -> Result<Option<Recovery>, JournalErro
         _lock: lock,
     };
 
-    if executable_revision(executable).as_deref() == Some(&transaction.record.former_revision) {
-        transaction.cleanup()?;
-        return Ok(Some(Recovery::FormerRevision));
-    }
+    let is_former = executable_revision(executable).as_deref()
+        == Some(transaction.record.former_revision.as_str());
     if transaction.record.phase == Phase::PreparingCopy {
         // The updater had not touched the executable, and the copy can be partial.
+        transaction.discard_preparation()?;
+        return Ok(Some(if is_former {
+            Recovery::FormerRevision
+        } else {
+            Recovery::Unchanged
+        }));
+    }
+    if is_former {
         transaction.cleanup()?;
-        return Ok(Some(Recovery::Unchanged));
+        return Ok(Some(Recovery::FormerRevision));
     }
     if verified_candidate(executable) {
         transaction.cleanup()?;

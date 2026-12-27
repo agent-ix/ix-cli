@@ -458,11 +458,6 @@ fn perform<E: Executor>(
                     "Tunnel expose terminal event disagrees with its result.",
                 ));
             }
-            if exposed.outcome == ExposeOutcome::Unchanged && events.as_slice().len() != 1 {
-                return Err(HostError::InvalidInvocation(
-                    "Unchanged tunnel exposure emitted lifecycle transitions.",
-                ));
-            }
             let summary = match exposed.outcome {
                 ExposeOutcome::Applied => {
                     "The release routes this host. Cloudflare DNS and edge routing are separate."

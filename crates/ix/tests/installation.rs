@@ -677,6 +677,29 @@ fn a_killed_update_printed_its_copy_and_its_recovery_reports_the_rollback() {
     assert_eq!(fixture.calls("cargo"), [CARGO_CALL]);
 }
 
+#[trace("FR-213-AC-8")]
+#[test]
+fn an_update_that_cannot_print_its_copy_starts_no_manager() {
+    let fixture = Fixture::new();
+    let before = fixture.snapshot();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = fixture
+        .command()
+        .args(["--diagnostics-format=json", "update"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let record = failure(&output, Outcome::Internal, "update_failed");
+    assert!(
+        text(&record, "remedy").contains("standard output"),
+        "{record}"
+    );
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
+    assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
+    assert!(fixture.keeps_installed_binary());
+}
+
 #[trace("FR-142-AC-1")]
 #[test]
 fn a_notice_reads_the_source_once_per_interval() {
@@ -866,7 +889,7 @@ fn only_the_operator_enables_automatic_installation() {
     assert_eq!(fixture.calls("cargo"), [CARGO_CALL]);
 }
 
-#[trace("FR-142-AC-6")]
+#[trace("FR-142-AC-6", "FR-213-AC-8")]
 #[test]
 fn a_failed_automatic_installation_is_one_warning() {
     let fixture = Fixture::new();
@@ -880,6 +903,11 @@ fn a_failed_automatic_installation_is_one_warning() {
         1,
         "{terminal}"
     );
+    let unwrapped = terminal.split_whitespace().collect::<String>();
+    let copy = fixture.path("cargo/bin/.ix-previous-");
+    let printed = unwrapped.find(&format!("Therecoverycopyis{}", copy.display()));
+    let rejected = unwrapped.find("Theupdatewasrejected");
+    assert!(printed.is_some() && printed < rejected, "{terminal}");
     assert!(fixture.keeps_installed_binary());
 }
 

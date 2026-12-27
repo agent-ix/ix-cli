@@ -48,6 +48,7 @@ If the update cache is malformed, oversized or future-dated, then an explicit of
 | FR-213-AC-5 | A malformed, an oversized and a future-dated cache are each reported as unreadable by `ix update --check --offline`. An eligible command with the same cache shows nothing from its contents and makes one lookup, which replaces the record. | Test |
 | FR-213-AC-6 | With a wall clock before the epoch, an eligible command makes zero source calls, and `ix update --check --offline` reports the clock as unusable. | Test |
 | FR-213-AC-7 | Replace the executable with one that cannot start, kill the updater, and move the copy whose path was printed over it. The next `ix update` removes the journal and makes zero manager calls. | Test |
+| FR-213-AC-8 | An explicit update whose stdout is closed returns `update_failed` with a remedy that names the output. It makes zero manager calls and leaves no copy and no journal. An automatic installation prints the path of the copy as a diagnostic before its result. | Test |
 
 ## Dependencies
 
