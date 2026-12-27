@@ -124,6 +124,9 @@ const QUOIN_SETTINGS: &[&str] = &[
     "RUST_TEST_NOCAPTURE",
 ];
 
+/// Settings that the program of the `agent-ix/signet` module reads.
+const SIGNET_SETTINGS: &[&str] = &["SIGNET_HOME", "SIGNET_KEYGEN", "SIGNET_VERIFIER_POLICY"];
+
 /// Settings of a tool module. Neither an operator catalog nor a manifest can obtain them.
 #[implements("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
@@ -136,6 +139,7 @@ fn tool_settings(module: &ModuleId, origin: ModuleOrigin) -> Vec<&'static str> {
         FLOW => FLOW_SETTINGS.to_vec(),
         "quire" => [QUIRE_SETTINGS, QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
         "quoin" => [QUOIN_SETTINGS, PROXY_SETTINGS].concat(),
+        "signet" => SIGNET_SETTINGS.to_vec(),
         _ => Vec::new(),
     }
 }
