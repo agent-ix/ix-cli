@@ -16,6 +16,8 @@
     reason = "failed fixture IO fails the test"
 )]
 mod approval;
+#[path = "support/charts.rs"]
+mod charts;
 #[path = "support/package.rs"]
 mod package;
 #[path = "support/stack.rs"]
@@ -35,11 +37,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ix_cluster::{LocalReport, Observed};
 use ix_discovery::{
-    Chart, ChartCache, ChartSource, DiscoveryError, DiscoveryMode, GhcrOrganization,
+    Chart, ChartCache, ChartPackages, ChartSource, DiscoveryError, DiscoveryMode, GhcrOrganization,
 };
 use ix_marketplace::CatalogSources;
 use ix_trace_rs::trace;
 use tempfile::TempDir;
+
+use charts::Published;
 
 type Test<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -729,5 +733,121 @@ fn an_interrupted_init_resumes_and_a_covered_certificate_is_not_reissued() -> Te
             .all(|(now, before)| now != before),
         "{issued:?} {reissued:?}"
     );
+    Ok(())
+}
+
+/// The pinned releases that init installs.
+const RELEASES: [(&str, &str); 2] = [
+    (
+        "manager.yaml",
+        "https://github.com/jetstack/cert-manager/releases/download/v1.14.5/cert-manager.yaml",
+    ),
+    (
+        "ingress.yaml",
+        "https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.15.1/deploy/static/provider/kind/deploy.yaml",
+    ),
+];
+
+#[test]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
+#[trace("FR-066-AC-6", "FR-066-AC-8")]
+fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let pair = Pair::create()?;
+    let name = &pair.names[0];
+    let node = format!("{name}-control-plane");
+    let port = https_port(&pair.ix(name, &["local", "init", "--skip-auth"])?)?;
+    let kubectl = |args: &[&str]| {
+        run(Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(pair.kubeconfig())
+            .args(["--context", &format!("kind-{name}")])
+            .args(args))
+    };
+
+    // Everything that a network supplied is now local: two manifests and one default chart.
+    for (file, url) in RELEASES {
+        let release = run(Command::new("curl").args(["--fail", "--silent", "--location", url]))?;
+        let cached = release.replace("imagePullPolicy: IfNotPresent", "imagePullPolicy: Never");
+        assert_ne!(cached, release);
+        fs::write(pair.operator.path(file), cached)?;
+    }
+    let published = Published::new(
+        "web",
+        &[
+            ("Chart.yaml", "apiVersion: v2\nname: web\nversion: 1.0.0\n"),
+            ("values.yaml", "marker: offline\n"),
+            ("templates/all.yaml", &WEB.replace("NAME", "web")),
+        ],
+    )?;
+    let pin = &published.chart.pin;
+    let cache = pair.operator.path("state/cache/deployments");
+    ChartPackages::new(cache.join("charts")).package(Some(&published), pin.clone())?;
+    ChartCache::new(cache.join("metadata")).load(
+        &published,
+        &pin.organization,
+        DiscoveryMode::Refresh,
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    )?;
+
+    // The cluster lost its ingress controller, and neither side has a network.
+    let deployments = ["get", "deployments", "-A", "-o", "name"];
+    kubectl(&[
+        "delete",
+        "deployment",
+        "ingress-nginx-controller",
+        "-n",
+        "ingress-nginx",
+    ])?;
+    let damaged = kubectl(&deployments)?;
+    let inside = |args: &[&str]| run(Command::new("docker").args(["exec", &node]).args(args));
+    let gateway = inside(&["ip", "route", "show", "default"])?;
+    let gateway = gateway
+        .split_whitespace()
+        .nth(2)
+        .ok_or("the node has no default route")?;
+    inside(&["ip", "route", "del", "default"])?;
+    let offline = || {
+        let mut command = pair.route(name, &["local", "init", "--skip-auth", "--offline"]);
+        for (flag, (file, _)) in ["--cert-manager-manifest", "--ingress-manifest"]
+            .iter()
+            .zip(RELEASES)
+        {
+            command.arg(flag).arg(pair.operator.path(file));
+        }
+        for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            command.env(proxy, "http://127.0.0.1:9");
+        }
+        command
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .env_remove("IX_GHCR_TOKEN");
+        command
+    };
+
+    let refused = offline().output()?;
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("busybox:1.36"),
+        "{}",
+        text(&refused)
+    );
+    assert_eq!(kubectl(&deployments)?, damaged);
+
+    inside(&["ip", "route", "add", "default", "via", gateway])?;
+    inside(&["crictl", "pull", "busybox:1.36"])?;
+    inside(&["ip", "route", "del", "default"])?;
+    run(&mut offline())?;
+    let policies = kubectl(&[
+        "get",
+        "deployments",
+        "-A",
+        "-l",
+        "app.kubernetes.io/instance in (cert-manager, ingress-nginx)",
+        "-o",
+        "jsonpath={range .items[*]}{.spec.template.spec.containers[*].imagePullPolicy} {end}",
+    ])?;
+    assert_eq!(policies.trim(), ["Never"; 4].join(" "));
+    assert!(page("web", &port)?.starts_with("offline"));
     Ok(())
 }

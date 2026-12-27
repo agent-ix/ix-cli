@@ -13,6 +13,8 @@
     reason = "the terminal driver stops the test on a broken terminal"
 )]
 mod approval;
+#[path = "support/charts.rs"]
+mod charts;
 #[path = "support/package.rs"]
 mod package;
 #[path = "deployment/profiles.rs"]
@@ -21,7 +23,6 @@ mod profiles;
 mod stack;
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -34,15 +35,12 @@ use ix_cluster::{
     Cancellation, Cluster, CommandRequest, Environment, ErrorCode, Executor as _, Program,
     SystemExecutor, Target,
 };
-use ix_discovery::{
-    Chart, ChartArtifact, ChartCache, ChartPackages, ChartPin, ChartRepository, ChartSource,
-    ChartTag, DeployableRole, DeploymentMetadata, DiscoveryError, DiscoveryMode, GhcrOrganization,
-    Namespace, PublicChartSource,
-};
-use ix_marketplace::ArtifactDigest;
+use ix_discovery::{ChartCache, ChartPackages, DiscoveryMode};
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+use charts::Published;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
@@ -212,91 +210,6 @@ fn refused(output: &Output, code: i32) -> Result<String, Box<dyn std::error::Err
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned())
-}
-
-fn sha256(bytes: &[u8]) -> Result<ArtifactDigest, Box<dyn std::error::Error>> {
-    let mut value = "sha256:".to_owned();
-    for byte in aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes).as_ref() {
-        write!(value, "{byte:02x}")?;
-    }
-    Ok(ArtifactDigest::try_new(&value)?)
-}
-
-/// One published service chart, for seeding the host cache through its own store.
-struct Published {
-    chart: Chart,
-    manifest: Vec<u8>,
-    package: Vec<u8>,
-}
-
-impl Published {
-    fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let chart = b"name: demo\n";
-        let compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        let mut archive = tar::Builder::new(compressed);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(chart.len() as u64);
-        header.set_mode(0o600);
-        header.set_cksum();
-        archive.append_data(&mut header, "demo/Chart.yaml", &chart[..])?;
-        let package = archive.into_inner()?.finish()?;
-        let manifest = json!({
-            "schemaVersion": 2,
-            "config": {"mediaType": "application/vnd.cncf.helm.config.v1+json"},
-            "layers": [{
-                "mediaType": "application/vnd.cncf.helm.chart.content.v1.tar+gzip",
-                "digest": sha256(&package)?.as_str(),
-                "size": package.len(),
-            }],
-            "annotations": {
-                "org.agent-ix.deployable": "service",
-                "org.agent-ix.namespace": "apps",
-            },
-        })
-        .to_string()
-        .into_bytes();
-        Ok(Self {
-            chart: Chart {
-                pin: ChartPin {
-                    organization: GhcrOrganization::try_new("agent-ix")?,
-                    repository: ChartRepository::try_new("charts/demo")?,
-                    version: ChartTag::try_new("1.0.0")?,
-                    digest: sha256(&manifest)?,
-                },
-                metadata: DeploymentMetadata {
-                    role: DeployableRole::Service,
-                    namespace: Namespace::try_new("apps")?,
-                    title: None,
-                    category: None,
-                    tags: vec![],
-                    source: None,
-                    entry: None,
-                },
-            },
-            manifest,
-            package,
-        })
-    }
-}
-
-impl ChartSource for Published {
-    fn discover(&self, _: &GhcrOrganization) -> Result<Vec<Chart>, DiscoveryError> {
-        Ok(vec![self.chart.clone()])
-    }
-}
-
-impl PublicChartSource for Published {
-    fn public_chart(
-        &self,
-        _: &GhcrOrganization,
-        _: &ChartRepository,
-    ) -> Result<Chart, DiscoveryError> {
-        Ok(self.chart.clone())
-    }
-
-    fn public_artifact(&self, pin: &ChartPin) -> Result<ChartArtifact, DiscoveryError> {
-        ChartArtifact::verify(pin, self.manifest.clone(), self.package.clone())
-    }
 }
 
 /// Flags in one recorded Helm call that a supported Helm major refuses.
@@ -542,7 +455,7 @@ fn offline_image_previews_use_only_verified_stored_packages() -> Test {
     }
     assert!(!host.calls()?.contains("helm "));
 
-    let published = Published::new()?;
+    let published = Published::new("demo", &[("Chart.yaml", "name: demo\n")])?;
     let pin = &published.chart.pin;
     let cache = host.path("config/cache/deployments");
     let store = ChartPackages::new(cache.join("charts"));

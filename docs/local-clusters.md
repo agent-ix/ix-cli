@@ -32,9 +32,9 @@ The kubeconfig context of `trial` is `kind-trial`. Its host data is in
 that was created on the shared data keeps it.
 
 If `domain.publicBaseUrl` is an address of the cluster, such as
-`https://identity.dev.ix`, login and invitation links get the HTTPS port of `trial`. An address that already names a
-port stays as it is. Without the setting, the links use `http://identity.dev.ix` with the
-HTTP port of `trial`.
+`https://identity.dev.ix`, login and invitation links get the HTTPS port of `trial`. An
+address that already names a port stays as it is. Without the setting, the links use
+`http://identity.dev.ix` with the HTTP port of `trial`.
 
 ## Repair a cluster without a network
 
@@ -46,10 +46,9 @@ The cluster must be running and hold every image. In both files, each container 
 `imagePullPolicy: Never`. `ix` checks the files, the cached charts and the images on
 each node, and changes nothing if one is missing.
 
-`ix` also changes nothing if the cluster has an admission webhook, because a webhook can
-change the images of a pod. cert-manager and ingress-nginx install webhooks. So this
-command works only before they are installed, for example after an init that stopped
-early.
+`ix` also changes nothing if the cluster has an admission policy, or a webhook that can
+receive a pod, because these can change the images of a pod. The webhooks of
+cert-manager and ingress-nginx receive only their own objects, so they do not stop it.
 
 ## State of a cluster
 
