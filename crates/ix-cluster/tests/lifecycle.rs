@@ -23,10 +23,10 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-#[path = "lifecycle/events.rs"]
-mod events;
 #[path = "lifecycle/bootstrap.rs"]
 mod bootstrap;
+#[path = "lifecycle/events.rs"]
+mod events;
 #[path = "lifecycle/power_and_teardown.rs"]
 mod power_and_teardown;
 #[path = "lifecycle/status.rs"]
@@ -133,6 +133,8 @@ struct State {
     admission_fault: Option<AdmissionFault>,
     fail_export: bool,
     fail_pods: bool,
+    /// Error text with which every apply fails.
+    apply_error: Option<String>,
     /// Kubernetes lists by resource. Null refuses the read.
     lists: BTreeMap<&'static str, Value>,
     cancel_after_leaf: bool,
@@ -177,6 +179,7 @@ impl Fixture {
                 admission_fault: None,
                 fail_export: false,
                 fail_pods: false,
+                apply_error: None,
                 lists: BTreeMap::new(),
                 cancel_after_leaf: false,
                 leaf_fault: None,
@@ -248,6 +251,7 @@ fn ok(bytes: impl Into<Vec<u8>>) -> CommandResult {
     CommandResult {
         code: Some(0),
         stdout: bytes.into(),
+        stderr: Vec::new(),
     }
 }
 
@@ -255,6 +259,7 @@ fn failed() -> CommandResult {
     CommandResult {
         code: Some(1),
         stdout: Vec::new(),
+        stderr: Vec::new(),
     }
 }
 
@@ -555,6 +560,12 @@ fn kube(state: &mut State, args: &[&str], input: &[u8]) -> Result<CommandResult,
         } else {
             json_result(list)
         };
+    }
+    if let (["apply", "-f", ..], Some(text)) = (args, &state.apply_error) {
+        return Ok(CommandResult {
+            stderr: text.clone().into_bytes(),
+            ..failed()
+        });
     }
     match args {
         ["get", "--raw=/apis/admissionregistration.k8s.io"] => json_result(&json!({

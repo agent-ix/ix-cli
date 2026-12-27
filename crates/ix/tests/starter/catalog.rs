@@ -157,7 +157,7 @@ impl Generation {
 }
 
 #[test]
-#[trace("FR-187-AC-2", "FR-187-AC-3")]
+#[trace("FR-187-AC-3")]
 #[ignore = "pre-window replay only: supply IX_TEST_STARTER/{ix,ix-flow,a/ix-catalog,b/ix-catalog} with the exact inputs from AGE-2377"]
 fn native_catalog_sets_restore_the_reviewed_commands() -> Test {
     let root = inputs()?;

@@ -64,12 +64,15 @@ pub struct CommandRequest<'a> {
     pub timeout: Duration,
 }
 
-/// Provider exit status and bounded standard output. Stderr is withheld.
+/// Provider exit status and bounded output.
 pub struct CommandResult {
     /// Zero if the provider confirmed success.
     pub code: Option<i32>,
     /// Output for protocol decoding, which may contain protected material.
     pub stdout: Vec<u8>,
+    /// Error text of `kubectl`, which may contain protected material. Empty for every other
+    /// provider, whose error text is withheld.
+    pub stderr: Vec<u8>,
 }
 
 /// Privately captured output for a structured identity-management command.
@@ -221,15 +224,17 @@ impl Drop for SystemExecutor {
 }
 
 impl Executor for SystemExecutor {
-    #[implements("FR-065-AC-4")]
+    #[implements("FR-065-AC-4", "FR-065-AC-6")]
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
         self.check_cancelled()?;
         #[cfg(unix)]
         {
-            let mut capture = unix::execute(&self.cancelled, request, false)?;
+            let capture_errors = request.program == Program::Kubectl;
+            let mut capture = unix::execute(&self.cancelled, request, capture_errors)?;
             Ok(CommandResult {
                 code: capture.code,
                 stdout: std::mem::take(&mut *capture.stdout),
+                stderr: std::mem::take(&mut *capture.stderr),
             })
         }
         #[cfg(not(unix))]
@@ -512,10 +517,13 @@ mod unix {
 
     #[cfg(test)]
     mod tests {
+        use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::process::CommandExt as _;
         use std::thread;
 
         use ix_trace_rs::trace;
+
+        use crate::{Executor as _, SystemExecutor};
 
         use super::{
             Cancellation, Command, CommandRequest, Duration, ErrorCode, Program, Stdio, command,
@@ -545,6 +553,61 @@ mod unix {
                 ["GNUMAKEFLAGS", "MAKEFILES", "MAKEFLAGS", "MFLAGS"]
             );
             assert_eq!(removed(Program::Kind), [] as [String; 0]);
+        }
+
+        const PROVIDER_ERRORS: &str = "process::unix::tests::provider_errors_fixture";
+
+        #[test]
+        #[ignore = "spawned only by the test of the provider error text"]
+        fn provider_errors_fixture() {
+            if !std::env::args().any(|argument| argument == PROVIDER_ERRORS) {
+                return;
+            }
+            for (program, expected) in [
+                (Program::Kubectl, b"refused by kubectl\n".as_slice()),
+                (Program::Kind, b""),
+                (Program::Docker, b""),
+                (Program::Helm, b""),
+            ] {
+                let result = SystemExecutor::new(Cancellation::default()).execute(CommandRequest {
+                    program,
+                    args: &[],
+                    input: &[],
+                    docker_host: None,
+                    kubeconfig: None,
+                    timeout: Duration::from_secs(10),
+                });
+                let result = result.map(|result| (result.code, result.stdout, result.stderr));
+                assert_eq!(
+                    result.map_err(|error| error.code()),
+                    Ok((Some(3), b"reply\n".to_vec(), expected.to_vec())),
+                    "{program:?}"
+                );
+            }
+        }
+
+        #[test]
+        #[trace("FR-065-AC-6")]
+        fn only_the_error_text_of_kubectl_is_kept() -> Result<(), Box<dyn std::error::Error>> {
+            let programs = tempfile::tempdir()?;
+            for name in ["kubectl", "kind", "docker", "helm"] {
+                let path = programs.path().join(name);
+                std::fs::write(
+                    &path,
+                    format!("#!/bin/sh\necho reply\necho refused by {name} >&2\nexit 3\n"),
+                )?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+            }
+            let output = Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", PROVIDER_ERRORS])
+                .env("PATH", programs.path())
+                .output()?;
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && report.contains("1 passed"),
+                "{report}"
+            );
+            Ok(())
         }
 
         #[test]

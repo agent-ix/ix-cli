@@ -245,9 +245,8 @@ fn is_registry_pull(requirement: &CredentialRequirement) -> bool {
 
 fn missing(object: &ObjectKey, key: &str) -> DeployError {
     unavailable(format!(
-        "Required key {key} of Secret {}/{} has no available source.",
-        object.namespace(),
-        object.name()
+        "Required key {key} of Secret {} has no available source.",
+        object.qualified_name()
     ))
 }
 
@@ -362,9 +361,8 @@ fn observe(kube: Kube<'_>, destination: &SecretDestination) -> Result<Observed, 
         .and_then(|annotations| annotations.get(OWNER));
     if recorded.and_then(Value::as_str) != Some(&*expected) {
         return Err(conflict(format!(
-            "Secret {}/{} has another owner. To let IX manage its declared keys, set its annotation {OWNER} to {expected}.",
-            key.namespace(),
-            key.name()
+            "Secret {} has another owner. To let IX manage its declared keys, set its annotation {OWNER} to {expected}.",
+            key.qualified_name()
         )));
     }
     Ok(Observed {
@@ -470,7 +468,7 @@ impl ConditionalApi for SecretApi<'_> {
                         "kind": "Secret",
                         "metadata": {
                             "name": key.name(),
-                            "namespace": key.namespace().as_str(),
+                            "namespace": key.namespace().map(ix_discovery::Namespace::as_str),
                             "labels": {"app.kubernetes.io/managed-by": "ix"},
                             "annotations": {OWNER: self.owner},
                         },

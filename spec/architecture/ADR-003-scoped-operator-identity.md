@@ -32,7 +32,7 @@ Three Kubernetes facts constrain the transport:
 
 **Separation.** The routine operator principal holds no pod exec, port-forward, Secret read or configuration right. Administrator seed and recovery, kubeconfig issuance and settings each need a separately selected elevated context. [FR-150](../functional/local/FR-150-verify-operator-kubernetes-profile.md)
 
-**Compatibility.** The host admits a provider by its reported contract version. It does not infer capability from a chart version.
+**Compatibility.** The host admits a provider by its reported contract version. It does not infer capability from a chart version. The deployer admits the chart by the same principle: it compares the rendered operator objects with one closed set and refuses every other access object. [FR-215](../functional/local/FR-215-admit-scoped-operator-chart-objects.md)
 
 ## Consequences
 

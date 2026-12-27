@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Agent-IX
+
+//! The workflow that builds a candidate, read as data. Nothing here starts it.
+
+use std::collections::BTreeSet;
+use std::error::Error;
+
+use ix_trace_rs::trace;
+use serde_json::{Value, json};
+
+const WORKFLOW: &str = include_str!("../../../.github/workflows/release-native.yml");
+
+/// Every shell command of a job, with the line continuations and folds removed.
+fn commands(job: &Value) -> Result<String, Box<dyn Error>> {
+    let steps = job
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or("no steps")?;
+    let scripts: Vec<_> = steps
+        .iter()
+        .filter_map(|step| step.get("run").and_then(Value::as_str))
+        .map(|script| {
+            let words: Vec<_> = script
+                .split_whitespace()
+                .filter(|word| *word != "\\")
+                .collect();
+            words.join(" ")
+        })
+        .collect();
+    Ok(scripts.join("\n"))
+}
+
+#[trace("FR-214-AC-12")]
+#[test]
+fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<(), Box<dyn Error>>
+{
+    let workflow: Value = yaml_serde::from_str(WORKFLOW)?;
+    assert_eq!(
+        workflow.get("on"),
+        Some(&json!({"workflow_dispatch": null}))
+    );
+    assert_eq!(
+        workflow.get("permissions"),
+        Some(&json!({"contents": "read"}))
+    );
+    let jobs = workflow
+        .get("jobs")
+        .and_then(Value::as_object)
+        .ok_or("no jobs")?;
+    assert_eq!(jobs.keys().collect::<Vec<_>>(), ["archive", "assemble"]);
+    for (name, job) in jobs {
+        for wider in ["permissions", "secrets", "uses", "environment"] {
+            assert_eq!(job.get(wider), None, "{name} has {wider}");
+        }
+    }
+
+    let archive = jobs.get("archive").ok_or("no archive job")?;
+    let platforms = archive
+        .pointer("/strategy/matrix/include")
+        .and_then(Value::as_array)
+        .ok_or("no platforms")?;
+    let built: Vec<_> = platforms
+        .iter()
+        .filter_map(|platform| platform.get("target").and_then(Value::as_str))
+        .collect();
+    assert_eq!(built.len(), platforms.len());
+    assert_eq!(built.len(), built.iter().collect::<BTreeSet<_>>().len());
+    assert_eq!(
+        built.iter().copied().collect::<BTreeSet<_>>(),
+        ix_dist::targets().into_iter().collect()
+    );
+    // A runner of another platform would build another target under this name.
+    assert!(commands(archive)?.contains(r#"= "${{ matrix.target }}""#));
+
+    let tool = "cargo run --locked -p ix-dist --example ix-dist --";
+    let native = commands(archive)?;
+    for step in [
+        "cargo build --locked --release -p ix",
+        &format!("{tool} archive --dir dist/candidate"),
+        &format!("{tool} install --dir dist/candidate --root dist/root"),
+    ] {
+        assert!(native.contains(step), "{step}\n{native}");
+    }
+    let assemble = jobs.get("assemble").ok_or("no assemble job")?;
+    assert_eq!(assemble.get("needs"), Some(&json!("archive")));
+    let packages = commands(assemble)?;
+    let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.0");
+    assert!(packages.contains(&step), "{packages}");
+
+    for effect in ["publish", "gh ", "git ", "curl", "npm "] {
+        assert!(!native.contains(effect), "{effect}\n{native}");
+        assert!(!packages.contains(effect), "{effect}\n{packages}");
+    }
+    for credential in ["secrets.", "github.token", "GITHUB_TOKEN", "id-token"] {
+        assert!(!WORKFLOW.contains(credential), "{credential}");
+    }
+    Ok(())
+}

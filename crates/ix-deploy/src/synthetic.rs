@@ -139,6 +139,7 @@ impl Host {
             return Ok(CommandResult {
                 code: output.status.code(),
                 stdout: output.stdout,
+                stderr: Vec::new(),
             });
         }
         let config = Path::new(config.unwrap_or_default());
@@ -152,6 +153,7 @@ impl Host {
         Ok(CommandResult {
             code: Some(i32::from(result.is_err())),
             stdout: result.unwrap_or_default().into_bytes(),
+            stderr: Vec::new(),
         })
     }
 
@@ -230,6 +232,7 @@ impl Executor for Host {
         Ok(CommandResult {
             code: Some(i32::from(reply.is_none())),
             stdout: reply.unwrap_or_default().into_bytes(),
+            stderr: Vec::new(),
         })
     }
 

@@ -58,6 +58,12 @@ const PLATFORMS: [Platform; 4] = [
     },
 ];
 
+/// The Rust targets that a candidate can hold, in the order of the documentation.
+#[must_use]
+pub fn targets() -> [&'static str; 4] {
+    PLATFORMS.map(|platform| platform.target)
+}
+
 impl Platform {
     /// The platform that runs this tool, and so the binary that it asks.
     pub(crate) fn host() -> Result<Self> {

@@ -205,6 +205,7 @@ impl Executor for Host {
             Ok(CommandResult {
                 code: Some(0),
                 stdout,
+                stderr: Vec::new(),
             })
         };
         match (request.program, args.as_slice()) {

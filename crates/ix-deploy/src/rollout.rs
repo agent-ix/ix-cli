@@ -76,7 +76,9 @@ pub(crate) fn observe(
         Some(selector) if !is_finished(live) => selector,
         _ => return Ok(rollout(live, &[])),
     };
-    let namespace = workload.namespace();
+    let Some(namespace) = workload.namespace() else {
+        return Ok(rollout(live, &[]));
+    };
     let sets = if workload.kind() == "Deployment" {
         let path = format!("/apis/apps/v1/namespaces/{namespace}/replicasets");
         kube.list(&path, Some(&selector))?
