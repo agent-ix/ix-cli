@@ -101,14 +101,14 @@ These differences apply to every route and are not repeated in the rows:
 
 ## Startup time
 
-Median of ten runs of each command on one Linux x64 computer that was also
+Median of ten runs of each command in the compatibility replay, on one Linux x64 computer that was also
 running builds. The other load makes single runs vary. The Rust host is a debug
 build. The npm host runs on Node.js.
 
 | Command | npm | Rust |
 |---------|-----|------|
-| `ix --version` | 358 ms | 3.5 ms |
-| `ix config get theme` | 664 ms | 4.0 ms |
+| `ix --version` | 241 ms | 3.7 ms |
+| `ix config get theme` | 638 ms | 5.2 ms |
 
 ## Results by kind
 
@@ -119,8 +119,10 @@ Each row gives the revision that was tested. All runs were on Linux x64.
 |------|--------|----------|-------|
 | Isolated cluster | passed | `0de47fd7` | `source_releases_live_through_up_power_halt_and_teardown`, `shorthand_down_halts_releases_without_deleting_the_cluster` |
 | Isolated cluster | passed | `10fceaf6` | `a_throwaway_environment_deploys_runs_and_leaves_nothing` (built with the catalog writer, from the working tree before this commit) |
-| PTY | passed | `0de47fd7` | `terminal_teardown_rejects_a_mismatched_name`, `a_terminal_takeover_needs_the_operators_confirmation`, `masked_set_keeps_input_off_the_terminal_and_rejects_invalid_mutations` |
-| Migration | passed | `0de47fd7` | `each_host_reads_the_state_that_the_other_one_wrote`, `the_npm_binary_and_the_host_share_one_home_across_the_switch`, `the_published_typescript_release_switches_to_the_rust_package_and_back` |
+| PTY | passed | `902b41d5` | `terminal_teardown_rejects_a_mismatched_name` |
+| PTY | passed | `0de47fd7` | `a_terminal_takeover_needs_the_operators_confirmation`, `masked_set_keeps_input_off_the_terminal_and_rejects_invalid_mutations` |
+| Migration | passed | `902b41d5` | `each_host_reads_the_state_that_the_other_one_wrote`, `legacy_tap_state_and_listing` |
+| Migration | passed | `0de47fd7` | `the_npm_binary_and_the_host_share_one_home_across_the_switch`, `the_published_typescript_release_switches_to_the_rust_package_and_back` |
 | Offline | passed | `0de47fd7` | `offline_modes_use_only_the_cached_check`, `offline_image_previews_use_only_verified_stored_packages`, `init_scaffolds_a_tap_element_online_and_from_cache` |
 | Synthetic executable | passed | `0de47fd7` | `an_update_calls_cargo_once_and_reports_the_return_command`, `tools_receive_no_outer_repository_and_the_renderer_no_token` |
 
