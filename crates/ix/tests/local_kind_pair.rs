@@ -831,7 +831,12 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
         .split_whitespace()
         .nth(2)
         .ok_or("the node has no default route")?;
-    inside(&["ip", "route", "del", "default"])?;
+    // A dead gateway, because the Service addresses of the cluster also need a default route.
+    let subnet = gateway.split('.').take(2).collect::<Vec<_>>().join(".");
+    let dead = format!("{subnet}.255.250");
+    let route = |via: &str| inside(&["ip", "route", "replace", "default", "via", via, "onlink"]);
+    route(&dead)?;
+    assert!(inside(&["crictl", "pull", "busybox:1.35"]).is_err());
     let offline = || {
         let mut command = pair.route(name, &["local", "init", "--skip-auth", "--offline"]);
         for (flag, (file, _)) in ["--cert-manager-manifest", "--ingress-manifest"]
@@ -859,9 +864,9 @@ fn an_offline_init_repairs_a_cluster_without_a_network() -> Test {
     );
     assert_eq!(kubectl(&deployments)?, damaged);
 
-    inside(&["ip", "route", "add", "default", "via", gateway])?;
+    route(gateway)?;
     inside(&["crictl", "pull", "busybox:1.36"])?;
-    inside(&["ip", "route", "del", "default"])?;
+    route(&dead)?;
     run(&mut offline())?;
     let policies = kubectl(&[
         "get",

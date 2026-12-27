@@ -20,6 +20,7 @@ use ix_cluster::{
     PhaseResult, PodPhase, Power, Program, PromptReply, Question, RefreshMode, Target, TunnelHook,
 };
 use ix_trace_rs::trace;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
