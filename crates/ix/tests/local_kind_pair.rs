@@ -887,7 +887,7 @@ data:
     #!/bin/sh
     # python -m identity.cli init-admin --output json --email ADDRESS
     test "$2 $3" = "identity.cli init-admin" || exit 64
-    if ! mkdir /state/admin; then
+    if ! mkdir /state/admin 2> /dev/null; then
       echo '{"error":"admin_exists"}' >&2
       exit 2
     fi
