@@ -3,31 +3,31 @@
 
 //! The catalog that the standard download carries, copied from the official one.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use ix_marketplace::{
-    CatalogEntry, CatalogError, CatalogIndex, CatalogSource, DependencyRequirement,
-    MAX_PACKAGE_BYTES, ModuleId, PackageFetcher, Withdrawal, WithdrawalStatus, write_index,
+    CatalogCache, CatalogEntry, CatalogError, CatalogFetcher, CatalogIndex, CatalogSource,
+    InstallScope, MAX_PACKAGE_BYTES, Marketplace, ModuleId, ModuleRequest, PackageFetcher,
+    ResolutionRequest, SearchMode, write_index,
 };
 use ix_trace_rs::implements;
+use semver::VersionReq;
 
 use crate::{Artifact, Code, Error, Result, digest, publish};
 
 /// Name of the starter bundle, whose publisher operates the official catalog (FR-187).
 const STARTER: &str = "starter";
 
-/// A published release with its qualified module.
-type Listing<'a> = (ModuleId, &'a CatalogEntry);
-
-/// Copies the newest release of `agent-ix/starter` and the releases that it requires, with their
-/// packages for every platform, from the official catalog into the empty `output`.
+/// Copies the newest full release of `agent-ix/starter` and the releases that `ix` selects with
+/// it, with their packages for every platform, from the official catalog into the empty `output`.
 ///
 /// The index is written last. After a refusal the directory has none, so [`crate::archive`]
 /// refuses it too.
 ///
 /// # Errors
-/// Refuses a directory with files, a set that the catalog does not list completely or
-/// that has a withdrawn release, and a package that differs from its digest.
+/// Refuses a directory with files, a release that does not resolve on one of its platforms, and
+/// a package that cannot be fetched or differs from its digest.
 #[implements("FR-214-AC-16")]
 pub fn bundled_catalog(fetcher: &impl PackageFetcher, output: &Path) -> Result<Vec<Artifact>> {
     let mut present = output.read_dir().map_err(Error::storage(output))?;
@@ -39,18 +39,21 @@ pub fn bundled_catalog(fetcher: &impl PackageFetcher, output: &Path) -> Result<V
     let bytes = fetcher.fetch(&source)?;
     let published = CatalogIndex::decode(&bytes)?;
     published.permitted_by(&source)?;
-    let selected = select(&published)?;
+    let selected = select(&source, &published, bytes)?;
 
     let limit = usize::try_from(MAX_PACKAGE_BYTES)
         .map_err(|_| Error::new(Code::Platform, "this platform cannot hold a package"))?;
     let mut packages = Vec::new();
-    for (module, entry) in &selected {
+    for entry in &selected {
         let Some(release) = entry.release() else {
             continue;
         };
         for artifact in &release.artifacts {
             let (Some(assets), Some(location)) = (&release.packages, &artifact.location) else {
-                let message = format!("the catalog names no GitHub release for {module}");
+                let message = format!(
+                    "the catalog names no GitHub release for {}",
+                    entry.name().as_str()
+                );
                 return Err(Error::new(Code::Inputs, message));
             };
             let package = fetcher.fetch_release_asset(assets, location, limit)?;
@@ -64,7 +67,7 @@ pub fn bundled_catalog(fetcher: &impl PackageFetcher, output: &Path) -> Result<V
             packages.push(Artifact { file, sha256 });
         }
     }
-    let entries = selected.into_iter().map(|(_, entry)| entry.clone());
+    let entries = selected.into_iter().cloned();
     let index = CatalogIndex::try_with_declarations(
         published.publisher().clone(),
         entries.collect(),
@@ -74,72 +77,72 @@ pub fn bundled_catalog(fetcher: &impl PackageFetcher, output: &Path) -> Result<V
     Ok(packages)
 }
 
-/// The bundle and exactly the releases that it requires, if the set is complete.
-fn select(index: &CatalogIndex) -> Result<Vec<Listing<'_>>> {
-    let bundle = qualified(index.publisher().as_str(), STARTER)?;
-    let incomplete = |message: String| Err(Error::new(Code::Inputs, message));
-    let mut releases: Vec<Listing<'_>> = Vec::new();
-    for (publisher, entry) in index.published_entries() {
-        if entry.release().is_some() {
-            let module = qualified(publisher.as_str(), entry.name().as_str())?;
-            releases.push((module, entry));
-        }
-    }
-    let newest = releases
+/// The newest full release of the bundle and what `ix install` selects with it on its platforms.
+fn select<'a>(
+    source: &CatalogSource,
+    index: &'a CatalogIndex,
+    bytes: Vec<u8>,
+) -> Result<Vec<&'a CatalogEntry>> {
+    let publisher = index.publisher();
+    let entries: Vec<_> = index.published_entries().collect();
+    let bundles = entries
         .iter()
-        .filter(|(module, _)| *module == bundle)
-        .max_by_key(|(_, entry)| entry.version());
-    let Some(newest) = newest else {
-        return incomplete(format!("the official catalog has no release of {bundle}"));
+        .filter(|(owner, entry)| *owner == publisher && entry.name().as_str() == STARTER);
+    let newest = bundles
+        .filter(|(_, entry)| VersionReq::STAR.matches(entry.version()))
+        .filter_map(|(_, entry)| entry.release().map(|release| (*entry, release)))
+        .max_by_key(|(entry, _)| entry.version());
+    let Some((starter, release)) = newest else {
+        let message = format!("the official catalog has no release of {publisher}/{STARTER}");
+        return Err(Error::new(Code::Inputs, message));
     };
-    let mut selected = vec![newest.clone()];
-    for requirement in requirements(newest) {
-        let mut matching = releases
-            .iter()
-            .filter(|listing| satisfies(requirement, listing));
-        let (Some(member), None) = (matching.next(), matching.next()) else {
-            return incomplete(format!(
-                "{bundle} does not require exactly one listed release of {}",
-                requirement.module
-            ));
+    let exact = VersionReq::parse(&format!("={}", starter.version()))
+        .map_err(|error| Error::new(Code::Inputs, error.to_string()))?;
+    let roots = [ModuleRequest {
+        name: starter.name().clone(),
+        publisher: Some(publisher.clone()),
+        version: exact,
+        source: None,
+    }];
+
+    let state = tempfile::tempdir().map_err(Error::storage(Path::new(STARTER)))?;
+    let scope = InstallScope::user(state.path())?;
+    let cache = CatalogCache::new(state.path().join("catalogs"));
+    let marketplace = Marketplace::try_new([source.clone()], cache, Fetched(bytes))?;
+    let mut selected = BTreeSet::new();
+    for artifact in &release.artifacts {
+        let request = ResolutionRequest {
+            scope: &scope,
+            platform: &artifact.platform,
+            roots: &roots,
+            pins: &[],
         };
-        selected.push(member.clone());
-    }
-    let withdrawals = index.declarations().withdrawals;
-    for listing in &selected {
-        let (module, entry) = listing;
-        for requirement in requirements(listing) {
-            if !selected.iter().any(|other| satisfies(requirement, other)) {
-                return incomplete(format!(
-                    "{module} needs {} {}, which {bundle} does not contain",
-                    requirement.module, requirement.version
-                ));
-            }
-        }
-        let withdrawn = |withdrawal: &Withdrawal| {
-            withdrawal.module == *module
-                && withdrawal.version == *entry.version()
-                && withdrawal.status != WithdrawalStatus::Lifted
-        };
-        if withdrawals.iter().any(withdrawn) {
-            return incomplete(format!("{module} {} is withdrawn", entry.version()));
+        let resolution = marketplace
+            .resolve(request, SearchMode::CacheFirst, 0)
+            .map_err(|error| {
+                let platform = artifact.platform.as_str();
+                let message = format!("{STARTER} {} on {platform}: ", starter.version());
+                Error::new(Code::Inputs, message + &Error::from(error).to_string())
+            })?;
+        for locked in resolution.into_lock().artifacts() {
+            let identity = locked.identity();
+            selected.insert((identity.module.clone(), identity.version.clone()));
         }
     }
-    Ok(selected)
+    let chosen = entries.into_iter().filter(|(owner, entry)| {
+        ModuleId::try_new(owner.as_str(), entry.name().as_str())
+            .is_ok_and(|module| selected.contains(&(module, entry.version().clone())))
+    });
+    Ok(chosen.map(|(_, entry)| entry).collect())
 }
 
-fn qualified(publisher: &str, name: &str) -> Result<ModuleId> {
-    ModuleId::try_new(publisher, name).map_err(|error| Error::new(Code::Inputs, error.to_string()))
-}
+/// The index that was read once, so the selection and the copy see the same catalog.
+struct Fetched(Vec<u8>);
 
-fn requirements<'a>((_, entry): &Listing<'a>) -> &'a [DependencyRequirement] {
-    entry
-        .release()
-        .map_or(&[], |release| release.dependencies.as_slice())
-}
-
-fn satisfies(requirement: &DependencyRequirement, (module, entry): &Listing<'_>) -> bool {
-    *module == requirement.module && requirement.version.matches(entry.version())
+impl CatalogFetcher for Fetched {
+    fn fetch(&self, _: &CatalogSource) -> std::result::Result<Vec<u8>, CatalogError> {
+        Ok(self.0.clone())
+    }
 }
 
 impl From<CatalogError> for Error {

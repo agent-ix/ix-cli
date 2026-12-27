@@ -37,7 +37,7 @@ pub use staging::{install, rollback};
 pub enum Code {
     /// The binary did not give a usable identity, or was not built from a clean commit.
     Identity,
-    /// An input of the build is absent from its commit.
+    /// An input is absent or unusable: a file of the commit, or a part of the official catalog.
     Inputs,
     /// Two records, or a record and its bytes, disagree.
     Mismatch,

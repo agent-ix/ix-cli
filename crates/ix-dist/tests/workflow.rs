@@ -32,7 +32,7 @@ fn commands(job: &Value) -> Result<String, Box<dyn Error>> {
     Ok(scripts.join("\n"))
 }
 
-#[trace("FR-214-AC-12", "FR-214-AC-16")]
+#[trace("FR-214-AC-12")]
 #[test]
 fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<(), Box<dyn Error>>
 {
@@ -95,10 +95,58 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
     let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.1");
     assert!(packages.contains(&step), "{packages}");
 
+    let starter = commands(jobs.get("catalog").ok_or("no catalog job")?)?;
+    for effect in ["publish", "gh ", "git ", "curl", "npm "] {
+        assert!(!starter.contains(effect), "{effect}\n{starter}");
+        assert!(!native.contains(effect), "{effect}\n{native}");
+        assert!(!packages.contains(effect), "{effect}\n{packages}");
+    }
+    for credential in ["secrets.", "github.token", "GITHUB_TOKEN", "id-token"] {
+        assert!(!WORKFLOW.contains(credential), "{credential}");
+    }
+    Ok(())
+}
+
+#[trace("FR-214-AC-16")]
+#[test]
+fn a_failed_copy_of_the_starter_set_stops_only_the_standard_downloads() -> Result<(), Box<dyn Error>>
+{
+    let workflow: Value = yaml_serde::from_str(WORKFLOW)?;
+    let job = |name: &str| {
+        workflow
+            .pointer(&format!("/jobs/{name}"))
+            .ok_or("no such job")
+    };
+    let (catalog, archive, assemble) = (job("catalog")?, job("archive")?, job("assemble")?);
+    let native = commands(archive)?;
+    let platforms = archive
+        .pointer("/strategy/matrix/include")
+        .and_then(Value::as_array)
+        .ok_or("no platforms")?;
+
     // One copy of the starter set goes into the standard download of each platform.
     assert_eq!(archive.get("needs"), Some(&json!("catalog")));
-    let starter = commands(jobs.get("catalog").ok_or("no catalog job")?)?;
-    assert!(starter.contains(&format!("{tool} catalog --dir dist/catalog")));
+    let starter = commands(catalog)?;
+    let step = "cargo run --locked -p ix-dist --example ix-dist -- catalog --dir dist/catalog";
+    assert!(starter.contains(step), "{starter}");
+    // A failed copy fails neither the run nor another job, and its last step has no output.
+    let copy = |member: &str| catalog.get(member);
+    assert_eq!(copy("continue-on-error"), Some(&json!(true)));
+    let made = json!({"made": "${{ steps.made.outputs.made }}"});
+    assert_eq!(copy("outputs"), Some(&made));
+    let last = copy("steps")
+        .and_then(Value::as_array)
+        .and_then(|steps| steps.last());
+    let last = last.ok_or("no steps")?;
+    assert_eq!(last.get("id"), Some(&json!("made")));
+    assert_eq!(last.get("if"), None);
+    assert_eq!(archive.get("if"), Some(&json!("${{ !cancelled() }}")));
+    assert_eq!(
+        assemble.get("if"),
+        Some(&json!(
+            "${{ !cancelled() && needs.archive.result == 'success' }}"
+        ))
+    );
     let optimized = "cargo run --release --locked -p ix-dist --example ix-dist --";
     for step in [
         "archive --dir dist/standard --catalog dist/catalog",
@@ -116,18 +164,14 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
     let conditional = steps
         .into_iter()
         .flatten()
-        .filter(|step| step.get("if") == Some(&json!("matrix.starter")))
+        .filter(|step| {
+            step.get("if")
+                == Some(&json!(
+                    "matrix.starter && needs.catalog.outputs.made == 'true'"
+                ))
+        })
         .count();
     assert_eq!(conditional, 3);
-
-    for effect in ["publish", "gh ", "git ", "curl", "npm "] {
-        assert!(!starter.contains(effect), "{effect}\n{starter}");
-        assert!(!native.contains(effect), "{effect}\n{native}");
-        assert!(!packages.contains(effect), "{effect}\n{packages}");
-    }
-    for credential in ["secrets.", "github.token", "GITHUB_TOKEN", "id-token"] {
-        assert!(!WORKFLOW.contains(credential), "{credential}");
-    }
     Ok(())
 }
 

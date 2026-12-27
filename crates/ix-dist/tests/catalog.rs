@@ -54,8 +54,12 @@ impl Official {
     }
 
     fn list(&mut self, name: &str, version: &str, needs: &[(&str, &str)]) {
+        self.list_on(&PLATFORMS, name, version, needs);
+    }
+
+    fn list_on(&mut self, on: &[&str], name: &str, version: &str, needs: &[(&str, &str)]) {
         let mut artifacts = Vec::new();
-        for platform in PLATFORMS {
+        for platform in on {
             let file = format!("{name}-{version}-{}.tar", platform.replace('/', "-"));
             let bytes = format!("package {file}").into_bytes();
             artifacts.push(json!({
@@ -83,6 +87,24 @@ impl Official {
         if let Some(entries) = self.index.get_mut("entries").and_then(Value::as_array_mut) {
             entries.push(entry);
         }
+    }
+
+    /// Turns the last listed release into a bundle of one command of `member`.
+    fn bundle(&mut self, member: &str) -> TestResult {
+        let entries = self.index.get_mut("entries").and_then(Value::as_array_mut);
+        let last = entries.and_then(|entries| entries.last_mut());
+        let entry = last.ok_or("no entries")?;
+        let name = entry.get("name").cloned().ok_or("no name")?;
+        *entry.get_mut("contributions").ok_or("no kinds")? = json!(["bundle"]);
+        *entry
+            .pointer_mut("/release/contributions")
+            .ok_or("no contributions")? = json!([{
+            "key": {"kind": "bundle", "name": name},
+            "members": [{
+                "module": format!("agent-ix/{member}"), "kind": "command", "name": member,
+            }],
+        }]);
+        Ok(())
     }
 
     fn unlist(&mut self, name: &str) {
@@ -147,6 +169,14 @@ impl PackageFetcher for Official {
     }
 }
 
+fn listed(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let index = CatalogIndex::read_file(&directory.join("ix-index.json"))?;
+    let entries = index.entries().iter();
+    Ok(entries
+        .map(|entry| format!("{} {}", entry.name().as_str(), entry.version()))
+        .collect())
+}
+
 fn names(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let mut names = Vec::new();
     for entry in fs::read_dir(directory)? {
@@ -165,13 +195,8 @@ fn the_bundled_catalog_is_the_newest_starter_set_and_nothing_else() -> TestResul
     let packages = bundled_catalog(&official, directory.path())?;
 
     let index = CatalogIndex::read_file(&directory.path().join("ix-index.json"))?;
-    let listed: Vec<_> = index
-        .entries()
-        .iter()
-        .map(|entry| format!("{} {}", entry.name().as_str(), entry.version()))
-        .collect();
     assert_eq!(
-        listed,
+        listed(directory.path())?,
         [
             "flow 0.4.1",
             "quire 0.60.0",
@@ -202,6 +227,27 @@ fn the_bundled_catalog_is_the_newest_starter_set_and_nothing_else() -> TestResul
 
 #[test]
 #[trace("FR-214-AC-16")]
+fn the_bundled_catalog_is_what_an_install_of_the_starter_selects() -> TestResult {
+    // The bundle names a command of `signet` and gives no version for that module.
+    let mut official = Official::new();
+    official.list("starter", "0.11.0", &[("flow", "=0.4.1")]);
+    official.bundle("signet")?;
+    let directory = tempfile::tempdir()?;
+    bundled_catalog(&official, directory.path())?;
+    let expected = ["flow 0.4.1", "signet 0.1.0", "starter 0.11.0"];
+    assert_eq!(listed(directory.path())?, expected);
+
+    // `ix install agent-ix/starter` selects no pre-release.
+    let mut official = Official::new();
+    official.list("starter", "1.0.0-rc.1", &[("flow", "=0.4.1")]);
+    let directory = tempfile::tempdir()?;
+    bundled_catalog(&official, directory.path())?;
+    assert!(listed(directory.path())?.contains(&"starter 0.10.0".to_owned()));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-214-AC-16")]
 fn an_incomplete_withdrawn_or_changed_set_gives_no_catalog() -> TestResult {
     let refused = |official: &Official| -> Result<Option<Code>, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
@@ -216,19 +262,25 @@ fn an_incomplete_withdrawn_or_changed_set_gives_no_catalog() -> TestResult {
         assert!(official.requested.borrow().is_empty(), "{missing}");
     }
 
-    // The newest bundle leaves out a module that one of its members needs.
+    // The newest bundle pins a release that one of its members does not accept.
     let mut official = Official::new();
     official.list(
         "starter",
         "0.11.0",
-        &[("quire", "=0.60.0"), ("quoin", "=0.54.1")],
+        &[("quire", "<0.60.0"), ("quoin", "=0.54.1")],
     );
     assert_eq!(refused(&official)?, Some(Code::Inputs));
-    // Two listed releases satisfy the requirement, so the set is not exact.
+    // The bundle names a command of a module that is not listed.
     let mut official = Official::new();
-    let rest = [("quire", "=0.60.0"), ("quoin", "=0.54.1")];
-    official.list("starter", "0.11.0", &[&[("flow", "*")][..], &rest].concat());
+    official.list("starter", "0.11.0", &[("flow", "=0.4.1")]);
+    official.bundle("relay")?;
     assert_eq!(refused(&official)?, Some(Code::Inputs));
+    // One platform of the bundle has no package of a member.
+    let mut official = Official::new();
+    official.list_on(&["linux/x86_64"], "flow", "0.5.0", &[]);
+    official.list("starter", "0.11.0", &[("flow", "=0.5.0")]);
+    assert_eq!(refused(&official)?, Some(Code::Inputs));
+    assert!(official.requested.borrow().is_empty());
 
     for (status, expected) in [
         ("advisory", Some(Code::Inputs)),
