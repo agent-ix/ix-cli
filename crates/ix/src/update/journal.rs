@@ -26,7 +26,8 @@ const JOURNAL: &str = ".ix-update-journal.json";
 #[cfg(not(unix))]
 const LOCK: &str = ".ix-update.lock";
 const COPY_PREFIX: &str = ".ix-previous-";
-const STAGING_PREFIX: &str = ".ix-restore-";
+/// Added to the unique name of the copy for the directory in which a restore works.
+const STAGING_SUFFIX: &str = ".restore";
 const VERIFY_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -258,7 +259,7 @@ impl Transaction {
         remove_if_present(&self.record.copy)?;
         if let Some(package) = npm::global_package(&self.record.executable) {
             npm::remove_retired(package).map_err(|error| JournalError::io(package, error))?;
-            remove_staging(&self.record.executable)?;
+            remove_if_present(&staging(&self.record.copy))?;
         }
         sync_parent(&self.record.copy)?;
         remove_if_present(&self.journal_path)?;
@@ -576,39 +577,33 @@ fn replace_from_copy(copy: &Path, executable: &Path) -> Result<(), JournalError>
     sync_parent(executable)
 }
 
-/// Put a copy of the package directory in place. `copy` stays until the caller removes it.
+/// The directory in which a restore of the package from `copy` works.
+fn staging(copy: &Path) -> PathBuf {
+    let mut path = copy.as_os_str().to_owned();
+    path.push(STAGING_SUFFIX);
+    path.into()
+}
+
+/// Put a copy of the package directory in place.
+///
+/// `copy` and the staging directory stay until the caller removes them.
 fn replace_package(copy: &Path, package: &Path, directory: &Path) -> io::Result<()> {
-    let staging = tempfile::Builder::new()
-        .prefix(STAGING_PREFIX)
-        .tempdir_in(directory)?;
-    let restored = staging.path().join("restored");
+    let staging = staging(copy);
+    match fs::remove_dir_all(&staging) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => fs::create_dir(&staging)?,
+    }
+    let restored = staging.join("restored");
     copy_synced(copy, &restored)?;
     if let Some(scope) = package.parent() {
         fs::create_dir_all(scope)?;
     }
-    match fs::rename(package, staging.path().join("rejected")) {
+    match fs::rename(package, staging.join("rejected")) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => fs::rename(&restored, package)?,
     }
     npm::restore_link(package)?;
     File::open(directory)?.sync_all()
-}
-
-/// Remove the staging directories of restores that were stopped.
-fn remove_staging(executable: &Path) -> Result<(), JournalError> {
-    let directory = Site::of(executable)?.directory;
-    let failed = |error| JournalError::io(directory, error);
-    for entry in fs::read_dir(directory).map_err(failed)? {
-        let entry = entry.map_err(failed)?;
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(STAGING_PREFIX))
-        {
-            remove_if_present(&entry.path())?;
-        }
-    }
-    Ok(())
 }
 
 fn sidecar(executable: &Path, name: &str) -> Result<PathBuf, JournalError> {

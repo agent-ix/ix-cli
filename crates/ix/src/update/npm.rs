@@ -3,19 +3,22 @@
 
 //! The global npm installation of the running binary and its updates (FR-205).
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ix_cli_kit::self_update::SelfUpdateError;
 use ix_marketplace::GitRevision;
 use ix_programs::find_program;
 use ix_trace_rs::implements;
 use semver::Version;
 use serde::Deserialize;
+use sha1::{Digest as _, Sha1};
 
 use super::install::Rejection;
 use super::owner::{Unconfirmed, read_text};
@@ -27,9 +30,8 @@ const PACKAGE: &str = "@agent-ix/ix";
 /// The scope's registry wins over `--registry` in npm, so the scope is set.
 const REGISTRY: &str = "--@agent-ix:registry=https://registry.npmjs.org/";
 const LAUNCHER: &str = "bin/ix.js";
-/// npm moves `ix` to this prefix and eight characters while it installs another version.
-const RETIRED_PREFIX: &str = ".ix-";
-const RETIRED_SUFFIX: usize = 8;
+/// Characters of the hash in the name that npm gives to a path that it moves aside.
+const RETIRED_HASH: usize = 8;
 
 /// A global `@agent-ix/ix` whose platform package holds the running binary.
 #[derive(Debug)]
@@ -140,37 +142,38 @@ pub(super) fn verify(executable: &Path, limit: Duration) -> Result<NpmInstall, R
 
 /// Remove the former package and link that a stopped npm moved aside.
 ///
-/// npm uses the same names again and fails if it finds a directory there.
+/// npm uses the same names again and fails if it finds a directory there. Other
+/// entries stay, because the operator can have files in both places.
 #[implements("FR-205-AC-8")]
 pub(super) fn remove_retired(package: &Path) -> io::Result<()> {
-    let links = package.ancestors().nth(4).map(|prefix| prefix.join("bin"));
-    for directory in package.parent().into_iter().chain(links.as_deref()) {
-        let entries = match fs::read_dir(directory) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            entries => entries?,
-        };
-        for entry in entries {
-            let entry = entry?;
-            if !is_retired(&entry.file_name()) {
-                continue;
-            }
-            if entry.file_type()?.is_dir() {
-                fs::remove_dir_all(entry.path())?;
-            } else {
-                fs::remove_file(entry.path())?;
-            }
-        }
+    if let Some(former) = retired(package)
+        && fs::symlink_metadata(&former).is_ok_and(|metadata| metadata.is_dir())
+    {
+        fs::remove_dir_all(former)?;
+    }
+    let link = package
+        .ancestors()
+        .nth(4)
+        .and_then(|prefix| retired(&prefix.join("bin/ix")));
+    if let Some(link) = link
+        && fs::symlink_metadata(&link).is_ok_and(|metadata| metadata.is_symlink())
+        && fs::canonicalize(&link).ok() == Some(package.join(LAUNCHER))
+    {
+        fs::remove_file(link)?;
     }
     Ok(())
 }
 
-/// Whether npm gives this name to a former `ix`. Another package has a longer name.
-fn is_retired(name: &OsStr) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(RETIRED_PREFIX))
-        .is_some_and(|hash| {
-            hash.len() == RETIRED_SUFFIX && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
+/// The path to which npm moves `path` aside. This is `retirePath` of `@npmcli/arborist`.
+fn retired(path: &Path) -> Option<PathBuf> {
+    let hash: String = STANDARD
+        .encode(Sha1::digest(path.to_str()?))
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(RETIRED_HASH)
+        .collect();
+    let name = path.file_name()?.to_str()?;
+    Some(path.with_file_name(format!(".{name}-{hash}")))
 }
 
 /// Restore the link to the launcher of `package` if npm left it missing or elsewhere.

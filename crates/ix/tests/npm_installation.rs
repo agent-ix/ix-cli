@@ -37,8 +37,6 @@ const TYPESCRIPT: &str = "0.10.3";
 const REGISTRY: &str = "--@agent-ix:registry=https://registry.npmjs.org/";
 const VIEW: &str =
     "view @agent-ix/ix@latest version --@agent-ix:registry=https://registry.npmjs.org/";
-/// A directory that npm moved aside. The names differ only in their hash.
-const RETIRED: &str = "prefix/lib/node_modules/@agent-ix/.ix-16ZfOgpT";
 const LAUNCHER: &str = include_str!("../../ix-dist/npm/ix.js");
 
 fn platform() -> String {
@@ -66,6 +64,23 @@ fn replacement(version: &str) -> String {
 fn program(name: &str) -> PathBuf {
     let path = std::env::var_os("PATH").unwrap();
     ix_programs::find_program(name, &path).expect("Node.js and npm on PATH")
+}
+
+/// The path to which npm moves `path` aside, computed with the statements of npm.
+fn retired(path: &Path) -> PathBuf {
+    const RETIRE: &str = "const { createHash } = require('node:crypto');\
+        const { dirname, basename, resolve } = require('node:path');\
+        const from = process.argv[1];\
+        const hash = createHash('sha1').update(from).digest('base64')\
+          .replace(/[^a-zA-Z0-9]+/g, '').slice(0, 8);\
+        process.stdout.write(resolve(dirname(from), `.${basename(from)}-${hash}`));";
+    let output = Command::new(program("node"))
+        .args(["-e", RETIRE])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().into()
 }
 
 /// Write an executable from another process, so that no test holds a write handle of it.
@@ -375,8 +390,6 @@ fn a_copy_that_npm_did_not_install_globally_starts_no_package_manager() {
 #[test]
 fn a_failed_update_keeps_the_former_version_complete() {
     let fixture = Fixture::new();
-    // npm uses such a name for another package.
-    fs::create_dir(fixture.path("prefix/lib/node_modules/@agent-ix/.ix-local-16ZfOgpT")).unwrap();
     fixture.npm("", "");
     let before = fixture.snapshot();
     failure(
@@ -403,9 +416,9 @@ fn a_failed_update_keeps_the_former_version_complete() {
     let retire = format!(
         "/bin/mv '{}' '{}'\n/bin/mv '{}' '{}'\nexit 1",
         fixture.installed().display(),
-        fixture.path(RETIRED).display(),
+        retired(&fixture.installed()).display(),
         fixture.path("prefix/bin/ix").display(),
-        fixture.path("prefix/bin/.ix-Zk3xQ81b").display(),
+        retired(&fixture.path("prefix/bin/ix")).display(),
     );
     for (name, body, npm, kind) in [
         (
@@ -471,6 +484,47 @@ fn a_failed_update_keeps_the_former_version_complete() {
     assert!(succeeded(&fixture.ix(&["update"])).contains("IX is updated."));
 }
 
+#[trace("FR-205-AC-8")]
+#[test]
+fn an_update_keeps_entries_that_only_look_like_those_of_npm() {
+    let fixture = Fixture::new();
+    let scope = "prefix/lib/node_modules/@agent-ix";
+    fs::write(fixture.path("home/notes"), "notes").unwrap();
+    let mut kept = Vec::new();
+    for directory in [scope, "prefix/lib/node_modules", "prefix/bin"] {
+        let entry = |name: &str| fixture.path(directory).join(name);
+        fs::write(entry(".ix-20261227"), "notes").unwrap();
+        fs::write(entry(".ix-previous"), "notes").unwrap();
+        for name in [".ix-original", ".ix-restore-notes", ".ix-local-16ZfOgpT"] {
+            fs::create_dir(entry(name)).unwrap();
+            fs::write(entry(name).join("notes"), "notes").unwrap();
+        }
+        symlink(fixture.path("home"), entry(".ix-homelink")).unwrap();
+        kept.extend([".ix-20261227", ".ix-previous", ".ix-original/notes"].map(entry));
+        kept.extend([".ix-restore-notes/notes", ".ix-homelink/notes"].map(entry));
+    }
+    // Even the exact name of npm is kept in `bin` if it is not a link to this launcher.
+    let link = retired(&fixture.path("prefix/bin/ix"));
+    symlink(fixture.path("home/notes"), &link).unwrap();
+    kept.push(link);
+
+    let before = fixture.snapshot();
+    let remove = format!("/bin/rm -rf '{}'\nexit 1", fixture.installed().display());
+    for (npm, kind) in [("exit 1", "update_failed"), (&remove, "update_rolled_back")] {
+        fixture.npm(NEXT, npm);
+        let npm = fixture.path("prefix/bin/npm");
+        let mut expected = before.clone();
+        expected.insert(npm.clone(), fs::read(npm).unwrap());
+        failure(&fixture.ix(&["update"]), Outcome::Internal, kind);
+        assert!(fixture.is_unchanged_since(&expected), "{kind}");
+    }
+    fixture.npm(NEXT, &fixture.replace());
+    assert!(succeeded(&fixture.ix(&["update"])).contains("IX is updated."));
+    for path in kept {
+        assert_eq!(fs::read(&path).unwrap(), b"notes", "{path:?}");
+    }
+}
+
 #[trace("FR-205-AC-8", "FR-213-AC-2")]
 #[test]
 fn an_interrupted_cleanup_never_replaces_the_package_with_a_partial_copy() {
@@ -514,7 +568,7 @@ fn the_next_update_restores_a_package_that_npm_left_incomplete() {
             "echo '{{\"name\":\"{PACKAGE}\",\"version\":\"{NEXT}\"}}' > '{}/package.json'\n\
              /bin/mkdir '{}'\n: > '{}'\nexec /bin/sleep 60",
             installed.display(),
-            fixture.path(RETIRED).display(),
+            retired(&installed).display(),
             ready.display()
         ),
     );
@@ -756,18 +810,11 @@ fn the_real_npm_updates_and_a_rejected_version_is_restored() {
     }
 }
 
-/// The real npm fails with `ENOTEMPTY` if the directory that it moved aside is still there.
+/// The real npm fails if the directory that it moved aside is still there. This proves
+/// that the host derives the same name.
 #[trace("FR-205-AC-8")]
 #[test]
-fn the_real_npm_updates_after_it_was_stopped_between_two_steps() {
-    const RETIRE: &str = "const fs = require('node:fs');\
-        const path = require('node:path');\
-        const { createHash } = require('node:crypto');\
-        for (const from of process.argv.slice(1)) {\
-          const hash = createHash('sha1').update(from).digest('base64')\
-            .replace(/[^a-zA-Z0-9]+/g, '').slice(0, 8);\
-          fs.renameSync(from, path.join(path.dirname(from), `.ix-${hash}`));\
-        }";
+fn the_real_npm_updates_after_a_stopped_npm_left_its_directory() {
     let fixture = Fixture::empty();
     let next = format!("#!/bin/sh\n{}\n", replacement(NEXT));
     let packages = release(INSTALLED, &fs::read(BIN).unwrap())
@@ -778,27 +825,16 @@ fn the_real_npm_updates_after_it_was_stopped_between_two_steps() {
     let exact = format!("{PACKAGE}@{INSTALLED}");
     succeeded(&fixture.launched("tools/npm", &["install", "-g", REGISTRY, &exact]));
 
-    let real = fixture.path("tools/npm");
-    let stopped = fixture.path("tools/real-npm");
-    fs::rename(&real, &stopped).unwrap();
-    let retire = fixture.path("tmp/retire.js");
-    fs::write(&retire, RETIRE).unwrap();
-    fixture.executable(
-        &real,
-        &format!(
-            "#!/bin/sh\n[ \"$1\" = install ] || exec '{}' \"$@\"\n\
-             node -e \"$(/bin/cat '{}')\" '{}' '{}'\nexit 1\n",
-            stopped.display(),
-            retire.display(),
-            fixture.installed().display(),
-            fixture.path("prefix/bin/ix").display(),
-        ),
-    );
+    let left = retired(&fixture.installed());
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join("package.json"), "{}").unwrap();
     let output = fixture.launched("prefix/bin/ix", &["update"]);
     assert!(!output.status.success(), "{output:?}");
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostics.contains("ENOTEMPTY"), "{diagnostics}");
+    assert!(!left.exists());
     assert_eq!(fixture.version(), INSTALLED);
 
-    fs::rename(&stopped, &real).unwrap();
     let output = fixture.launched("prefix/bin/ix", &["update"]);
     assert!(succeeded(&output).contains("IX is updated."), "{output:?}");
     assert_eq!(fixture.version(), NEXT);
