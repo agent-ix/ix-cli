@@ -172,8 +172,8 @@ impl Site {
                 "annotations":{"kubernetes.io/service-account.name":"ix-cli-admin"}},
             "data":{"token":STANDARD.encode(ISSUED)},
         });
-        let namespaces = json!({"items":["apps", "auth", "system"]
-            .map(|name| json!({"metadata":{"name":name}}))});
+        let namespaces = ["apps", "auth", "system"].map(|name| json!({"metadata":{"name":name}}));
+        let namespaces = json!({ "items": namespaces });
         let site = self.root.path().display();
         let kubectl = format!(
             r#"echo "$*" >> '{site}/steps'

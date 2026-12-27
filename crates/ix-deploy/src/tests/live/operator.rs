@@ -12,6 +12,10 @@ use super::*;
 const REVIEWER: &str = "auth-service-operator-234d8e2970ba";
 
 /// File name and body of each object that the scoped identity and auth-service charts render.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one literal holds the whole rendered profile"
+)]
 fn profile() -> Vec<(&'static str, Value)> {
     let rbac = "rbac.authorization.k8s.io/v1";
     let binding = |kind: &str, role: &str, name: &str, subject: (&str, &str)| {
@@ -265,13 +269,13 @@ fn a_changed_operator_object_refuses_the_plan() -> Test {
         );
     }
     let mut objects = profile();
-    objects.iter_mut().for_each(|(name, object)| {
+    for (name, object) in &mut objects {
         if *name == "proxy-role"
             && let Some(rules) = object["rules"].as_array_mut()
         {
             rules.push(json!({"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}));
         }
-    });
+    }
     let cause = refusal("auth", "auth", &objects)?;
     assert!(cause.contains("changes an object"), "{cause}");
     Ok(())

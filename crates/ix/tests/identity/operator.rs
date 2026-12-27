@@ -34,7 +34,7 @@ struct Provider {
     /// Scopes that the configuration grants to the operator in `TENANT`.
     granted: BTreeSet<&'static str>,
     memberships: Memberships,
-    /// Scopes and tenant of each exchanged token.
+    /// Scopes of each exchanged token. Each one names `TENANT`.
     tokens: BTreeMap<String, BTreeSet<String>>,
     /// Operator requests that Kubernetes denied.
     forbidden: Vec<String>,
