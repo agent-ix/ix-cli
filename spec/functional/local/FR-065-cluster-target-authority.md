@@ -53,7 +53,7 @@ Every command that changes or deletes the state of a cluster SHALL name that clu
 
 When cancellation reaches the controller, the controller SHALL stop scheduling effects, bound and reap started child work through the host, and distinguish observed outcomes from effects whose result is unknown. The controller SHALL retain completed external work and reread affected state on the next invocation. User refusal at a confirmation prompt follows the route's own cancellation contract.
 
-When a `kubectl` call fails, the diagnostic SHALL carry the error text of `kubectl` after the failed action and exit status, on one line without control characters. When it prepares this text, the controller SHALL replace each of these with `[redacted]`:
+When a `kubectl` request to the selected cluster fails and ends an init or a certificate refresh, the lifecycle controller SHALL report the error text of `kubectl` after the failed action and exit status, on one line without control characters. Other routes, including identity and tunnel routes, keep their own diagnostics. When it prepares this text, the controller SHALL replace each of these with `[redacted]`:
 
 - every value of a Secret in the submitted manifest, in its encoded, decoded, JSON-escaped and percent-encoded forms
 - the token, password and private key of the selected principal
