@@ -2,12 +2,12 @@
 // Copyright (C) 2026 Agent-IX
 
 //! FR-187 through a staged Linux distribution. Each tool module contains its own program.
-//! Run the default starter test against the current pinned host.
+//! The synthetic set runs on the current host with the `catalog-writer` feature.
 //!
-//! The two ignored catalog exercises need reviewed local inputs. Set
-//! `IX_TEST_STARTER` to a directory with the clean db77890 ix binary (`ix`)
-//! and, for native sets, the locked runner (`ix-flow`), `a/ix-catalog`
-//! and `b/ix-catalog` from the AGE-2377 operator run. No downloads.
+//! The ignored replay of recorded catalogs needs reviewed local inputs. Set
+//! `IX_TEST_STARTER` to a directory with the clean db77890 ix binary (`ix`),
+//! the locked runner (`ix-flow`), `a/ix-catalog` and `b/ix-catalog` from the
+//! AGE-2377 operator run. No downloads.
 //! Live acceptance and source pins: AGE-2377 comment 43508eee.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -174,9 +174,12 @@ impl Distribution {
 
 #[trace("FR-187-AC-1", "FR-187-AC-3", "FR-187-AC-4", "FR-173-AC-4")]
 #[test]
-#[ignore = "requires IX_TEST_STARTER with the reviewed pre-window host"]
+#[cfg_attr(
+    not(feature = "catalog-writer"),
+    ignore = "needs an approved catalog writer to install from the official source"
+)]
 fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
-    let site = Distribution::new(Some(&catalog::inputs()?))?;
+    let site = Distribution::new(None)?;
     let standalone = reporter(site.root.path(), "standalone")?;
     for name in ["quire", "quoin"] {
         let path = site.bin.join(name);
@@ -192,11 +195,7 @@ fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
         .output()?;
     assert!(!refused.status.success());
     site.active(&[], "1.0.0")?;
-    let installed = success(
-        site.command(&install)
-            .env("IX_APPROVED_RELEASE", "agent-ix/starter@1.0.0")
-            .output()?,
-    );
+    let installed = success(approval::answer(site.command(&install), "y"));
     // Terminal wrapping can split a long path even in the middle of a component.
     let plan = String::from_utf8(installed.stderr)?
         .split_whitespace()
