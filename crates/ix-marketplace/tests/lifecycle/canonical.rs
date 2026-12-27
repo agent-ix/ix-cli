@@ -7,18 +7,20 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use ix_marketplace::execution::{ModuleRegistry, child_environment};
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, InstalledModules,
-    Installer, LifecycleCause, LifecycleCode, LifecycleError, LinkCandidate, ModuleHost,
-    NoModuleSecrets, Publication, Uninterrupted,
+    ArtifactAccess, ArtifactLimits, CanonicalAdmission, Installer, LifecycleCause, LifecycleCode,
+    LifecycleError, LinkCandidate, Publication, Uninterrupted,
 };
 use ix_marketplace::{ResolutionLock, TargetPlatform};
 use ix_module::manifest::ManifestErrorCode;
 use ix_trace_rs::trace;
 use semver::Version;
 
-use super::fixture::{ENTRYPOINT, Fixture, Manifest, Package, STARTED, add, archive_of, files};
+use super::fixture::{ENTRYPOINT, Fixture, Manifest, Package, STARTED, archive_of, files};
+
+#[cfg(feature = "catalog-writer-draft")]
+#[path = "canonical_private_catalog.rs"]
+mod private_catalog;
 
 const MANIFEST: &str = "ix-module.toml";
 #[path = "retained_scopes.rs"]
@@ -54,205 +56,18 @@ pub(super) fn admission(reserved_storage: &[&str]) -> CanonicalAdmission {
     )
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-200-AC-4", "FR-200-AC-7", "FR-201-AC-3")]
 fn command_variables_follow_the_approved_receipt_between_refreshes() {
-    let mut site = Fixture::new();
-    let package = publish(&site, MANIFEST, TOOL);
-    let lock = site.lock(&[&package]);
-    let source = site.catalog.source.id().clone();
-    let binding = |variable: &str| {
-        (
-            source.clone(),
-            serde_json::from_value::<ix_marketplace::RootAssignment>(serde_json::json!({
-                "root": "tool", "module": "fixture/tool", "environment": [variable],
-            }))
-            .unwrap(),
-        )
-    };
-    site.catalog.assignments = vec![binding("METER_*")];
-    let first = installer(&site, &admission(&[]))
-        .plan(lock.clone(), true, None)
-        .unwrap();
-    assert_eq!(
-        first
-            .assignments()
-            .first()
-            .unwrap()
-            .environment
-            .first()
-            .unwrap()
-            .as_str(),
-        "METER_*"
-    );
-    let trust = AuthorityStore::new(&site.catalog.scope);
-    trust.trust(&first.requests().collect::<Vec<_>>()).unwrap();
-    let consent = first.authorize(|_| true).unwrap();
-    let adapter = admission(&[]);
-    let installed = governed(&site, &adapter, &trust)
-        .install(
-            &first,
-            &consent,
-            None,
-            ArtifactAccess::Offline,
-            &Uninterrupted,
-        )
-        .unwrap();
-    site.catalog
-        .assignments
-        .first_mut()
-        .unwrap()
-        .1
-        .environment
-        .push("EXTRA".to_owned().try_into().unwrap());
-    let changed = installer(&site, &adapter)
-        .plan(lock.clone(), true, None)
-        .unwrap();
-    assert_eq!(changed.assignments().first().unwrap().environment.len(), 2);
-    assert!(changed.authorize(|_| false).is_err());
-    let stale = governed(&site, &adapter, &trust)
-        .install(
-            &first,
-            &consent,
-            None,
-            ArtifactAccess::Offline,
-            &Uninterrupted,
-        )
-        .unwrap_err();
-    assert_eq!(stale.code(), LifecycleCode::ApprovalRequired);
-    let before = installer(&site, &adapter).list().unwrap();
-    assert_eq!(before.len(), 1);
-    assert_eq!(before.first().unwrap().assignments, first.assignments());
-    assert_eq!(
-        before.first().unwrap().receipt,
-        *installed.receipts.first().unwrap()
-    );
-    assert_eq!(visible_variables(&site), vec!["METER_HOME"]);
-    let updated = add(
-        &governed(&site, &adapter, &trust),
-        lock.clone(),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
-    assert_ne!(updated.receipts, installed.receipts);
-    site.catalog.assignments.clear();
-    let rows = installer(&site, &adapter).list().unwrap();
-    let running = rows.iter().find(|item| item.activation.is_some()).unwrap();
-    assert_eq!(running.receipt, *updated.receipts.first().unwrap());
-    assert_eq!(running.assignments, changed.assignments());
-    assert_eq!(visible_variables(&site), vec!["METER_HOME", "EXTRA"]);
-    refuse_wrong_module(&site, &adapter);
+    private_catalog::command_variables_follow_the_approved_receipt();
 }
 
-fn refuse_wrong_module(site: &Fixture, adapter: &CanonicalAdmission) {
-    let other = (
-        site.catalog.source.id().clone(),
-        serde_json::from_value(serde_json::json!({
-            "root":"tool","module":"fixture/other","environment":["NO_ACCESS"],
-        }))
-        .unwrap(),
-    );
-    let clean = Fixture::new();
-    let package = publish(&clean, MANIFEST, TOOL);
-    let clean_lock = clean.lock(&[&package]);
-    let mut another = clean;
-    another.catalog.assignments = vec![other];
-    let denied = installer(&another, adapter)
-        .plan(clean_lock, true, None)
-        .unwrap_err();
-    assert!(installer(&another, adapter).list().unwrap().is_empty());
-    assert_eq!(
-        denied.cause(),
-        Some(LifecycleCause::Manifest(ManifestErrorCode::ReservedRoute))
-    );
-}
-
-fn governed<'a>(
-    site: &'a Fixture,
-    adapter: &'a CanonicalAdmission,
-    trust: &'a AuthorityStore,
-) -> Installer<'a, CanonicalAdmission> {
-    Installer::new(
-        site.catalog.scope.clone(),
-        &site.catalog,
-        trust,
-        Some(adapter),
-        &site.reservations,
-        ArtifactLimits::default(),
-    )
-    .unwrap()
-}
-
-/// A fresh invocation gets the receipt, never the refreshed catalog settings.
-fn visible_variables(site: &Fixture) -> Vec<String> {
-    let scope = &site.catalog.scope;
-    let installed = InstalledModules::compose(
-        ModuleHost {
-            authority: AuthorityStore::new(scope),
-            admission: admission(&[]),
-            reserved_roots: site.reservations.clone(),
-            limits: ArtifactLimits::default(),
-            secrets: Box::new(NoModuleSecrets),
-        },
-        std::slice::from_ref(scope),
-    );
-    let mut registry = ModuleRegistry::new(site.reservations.clone());
-    installed.register(&mut registry).unwrap();
-    let command = registry.command("tool").unwrap().unwrap();
-    let permitted = command
-        .assigned_environment()
-        .iter()
-        .map(ix_marketplace::VariablePattern::as_str)
-        .collect::<Vec<_>>();
-    let names = ["METER_HOME", "EXTRA", "UNRELATED_CREDENTIAL", "METEROTHER"];
-    child_environment(
-        names.map(|name| (name.into(), "value".into())),
-        None,
-        &permitted,
-    )
-    .into_iter()
-    .map(|(name, _)| name.into_string().unwrap())
-    .collect()
-}
-
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-200-AC-6")]
 fn assigning_an_occupied_root_names_and_preserves_the_active_module() {
-    let mut site = Fixture::new();
-    let first = site.publish("first", "1.0.0", Manifest::command("meter"));
-    let second = site.publish("second", "1.0.0", Manifest::command("meter"));
-    let previous = add(
-        &site.installer(),
-        site.lock(&[&first]),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
-    site.catalog.assignments.push((
-        site.catalog.source.id().clone(),
-        serde_json::from_value(serde_json::json!({
-            "root":"meter", "module":"fixture/second", "environment":["METER_HOME"]
-        }))
-        .unwrap(),
-    ));
-    let failure = add(
-        &site.installer(),
-        site.lock(&[&second]),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap_err();
-    assert_eq!(failure.cause(), Some(LifecycleCause::RouteConflict));
-    assert_eq!(failure.code(), LifecycleCode::ActivationRejected);
-    assert_eq!(failure.module().unwrap().to_string(), "fixture/first");
-    let rows = site.installer().list().unwrap();
-    let live: Vec<_> = rows
-        .into_iter()
-        .filter(|row| row.activation.is_some())
-        .map(|row| row.receipt)
-        .collect();
-    assert_eq!(live, previous.receipts);
+    private_catalog::an_occupied_root_preserves_the_active_module();
 }
 
 pub(super) fn native_link(site: &Fixture) {
@@ -531,12 +346,26 @@ members = [
         selected,
         ["fixture/linked", "fixture/tool"].map(str::to_owned).into()
     );
-    assert_eq!(
-        install_link(&installer, lock, link).unwrap_err().code(),
-        LifecycleCode::RollbackIncompatible
-    );
-    assert!(installer.list().unwrap().is_empty());
-    assert_inert(&fixture.root);
+    #[cfg(not(feature = "catalog-writer-draft"))]
+    {
+        assert_eq!(
+            install_link(&installer, lock, link).unwrap_err().code(),
+            LifecycleCode::RollbackIncompatible
+        );
+        assert!(installer.list().unwrap().is_empty());
+        assert_inert(&fixture.root);
+    }
+    #[cfg(feature = "catalog-writer-draft")]
+    {
+        let installed = install_link(&installer, lock, link).unwrap();
+        let rows = installer.list().unwrap();
+        assert_eq!(rows.len(), selected.len());
+        assert!(
+            rows.iter().all(|row| {
+                row.activation.is_some() && installed.receipts.contains(&row.receipt)
+            })
+        );
+    }
     assert!(!directory.join(ENTRYPOINT).with_file_name(STARTED).exists());
 }
 

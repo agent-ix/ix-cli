@@ -158,6 +158,8 @@ fn receipt_window_reads_link_shapes_without_rewriting_them() {
     "FR-203-AC-8"
 )]
 fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
+    use ix_marketplace::lifecycle::{ArtifactOrigin, ArtifactProvider, ArtifactRequest};
+
     let fixture = Fixture::new();
     let (path, mut snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();
@@ -176,7 +178,15 @@ fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
     assert_eq!(row.assignments, Vec::new());
     assert_eq!(installer.bindings().unwrap(), Vec::new());
     assert_eq!(fixture::files(&fixture.root), before);
-    receipt_fields(&mut snapshot).insert("registration".to_owned(), json!(vec![1; 32]));
+    let registration = fixture
+        .catalog
+        .registration(ArtifactRequest {
+            scope: &fixture.catalog.scope,
+            identity: &row.artifact,
+            origin: &ArtifactOrigin::Catalog,
+        })
+        .unwrap();
+    receipt_fields(&mut snapshot).insert("registration".to_owned(), json!(registration));
     receipt_fields(&mut snapshot).insert("review".to_owned(), json!(null));
     fs::write(&path, snapshot.to_string()).unwrap();
     assert_eq!(installer.bindings().unwrap().len(), 1);
@@ -354,6 +364,7 @@ fn receipt_window_private_approval_binds_the_exact_environment() {
     assert_eq!(installer.bindings().unwrap(), Vec::new());
 }
 
+#[cfg(not(feature = "catalog-writer-draft"))]
 #[test]
 #[trace("FR-060-AC-7")]
 fn receipt_window_denies_catalog_install_before_the_first_write() {
@@ -437,6 +448,7 @@ fn approval_refuses_a_changed_review_with_the_same_digest() {
     assert!(installer.list().unwrap().is_empty());
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
 fn offline_local_install_verifies_raw_bytes_and_rejects_unsafe_packages() {
@@ -765,6 +777,7 @@ fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundar
     assert_eq!(installer.bindings().unwrap(), [binding]);
 }
 
+#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-062-AC-6", "FR-117-AC-6")]
 fn resolver_emitted_member_only_edge_binds_the_retained_receipt() {

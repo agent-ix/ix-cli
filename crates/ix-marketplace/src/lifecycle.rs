@@ -25,13 +25,13 @@ pub use window::{RollbackGuard, rollback_guard};
 mod update;
 
 pub(crate) use authority::FORMAT as AUTHORITY_FORMAT;
-pub(crate) use store::FORMAT as GENERATION_FORMAT;
+pub(crate) use store::GENERATION_FORMAT;
 
 pub use admission::CanonicalAdmission;
 pub use artifact::{ArtifactLimits, LocalArtifacts};
 pub use authority::{
-    AuthorityListing, AuthorityStore, GrantBinding, GrantDecision, GrantId, Revocation,
-    TrustDecision,
+    AuthorityListing, AuthorityStore, GrantBinding, GrantDecision, GrantId, RegisteredApproval,
+    Revocation, TrustDecision,
 };
 pub use candidate::{ModuleCandidate, ModulePackage};
 pub use catalog::CatalogArtifacts;

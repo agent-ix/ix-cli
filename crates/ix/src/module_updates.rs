@@ -14,9 +14,10 @@ use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
-    InstallPlan, Installer, LifecycleCause, LifecycleCode, LifecycleError, LocalArtifacts,
-    ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, ReceiptId, Resolve,
-    Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
+    InstallApproval, InstallPlan, Installer, LifecycleCause, LifecycleCode, LifecycleError,
+    LocalArtifacts, ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate,
+    ReceiptId, Resolve, ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for,
+    plan_update, standings,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogError, InstallScope, Marketplace, ModuleId, ModuleName, ModuleRequest,
@@ -395,7 +396,7 @@ pub(crate) fn update(
         &reservations,
         ArtifactLimits::default(),
     )?;
-    let before = installer.list()?;
+    let (baseline, before) = installer.list_snapshot()?;
     if let UpdateSelection::One(module) = &selection
         && !before
             .iter()
@@ -438,7 +439,7 @@ pub(crate) fn update(
     let change = Change {
         installer: &installer,
         authority: &authority,
-        before: &before,
+        baseline: &baseline,
         statuses: &statuses,
         selection: &selection,
         access,
@@ -471,7 +472,7 @@ pub(crate) fn update(
 struct Change<'a> {
     installer: &'a Installer<'a, CanonicalAdmission>,
     authority: &'a AuthorityStore,
-    before: &'a [ModuleListing],
+    baseline: &'a ScopePlan,
     statuses: &'a [ModuleStatus],
     selection: &'a UpdateSelection,
     access: ArtifactAccess,
@@ -487,7 +488,7 @@ impl Change<'_> {
     ) -> Result<Option<UpdateEvent<'static>>, HostError> {
         let mut held = BTreeSet::new();
         let mut refused: Vec<ModuleUpdate> = Vec::new();
-        let mut approved: Vec<InstallPlan> = Vec::new();
+        let mut approved: Vec<InstallApproval> = Vec::new();
         loop {
             let update = match plan_update(self.statuses, &held, self.selection, resolver)? {
                 UpdatePlanning::NothingToMove if refused.is_empty() => {
@@ -499,9 +500,14 @@ impl Change<'_> {
                 }
                 UpdatePlanning::Ready(update) => *update,
             };
-            let plan = self.installer.plan(update.lock.clone(), true, None)?;
-            let approval = if !approved.is_empty() && covered(&plan, &approved, self.before) {
-                plan.authorize(|_| true)?
+            let plan = self
+                .installer
+                .plan_update(self.baseline, update.lock.clone())?;
+            let approval = if let Some(approval) = approved
+                .iter()
+                .find_map(|prior| plan.approval_for_subset(prior))
+            {
+                approval
             } else {
                 confirm_install(output, &plan, self.authority, &heading(&update), None)?
             };
@@ -526,31 +532,10 @@ impl Change<'_> {
             if held.len() == count {
                 return Err(error.into());
             }
-            approved.push(plan);
+            approved.push(approval);
             refused.push(update);
         }
     }
-}
-
-/// Whether the approved plans, with what is already active, cover every artifact of `plan`.
-#[implements("FR-188-AC-5")]
-fn covered(plan: &InstallPlan, approved: &[InstallPlan], active: &[ModuleListing]) -> bool {
-    plan.assignments().iter().all(|item| {
-        approved
-            .iter()
-            .any(|earlier| earlier.assignments().contains(item))
-    }) && approved
-        .iter()
-        .all(|earlier| earlier.scope() == plan.scope())
-        && plan.lock().artifacts().iter().all(|node| {
-            approved
-                .iter()
-                .flat_map(|earlier| earlier.lock().artifacts())
-                .any(|known| known.identity() == node.identity())
-                || active
-                    .iter()
-                    .any(|row| row.activation.is_some() && row.artifact == *node.identity())
-        })
 }
 
 /// Name each refused move that the final update does not make.
