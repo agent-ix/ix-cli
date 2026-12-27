@@ -253,6 +253,14 @@ impl Store {
         }
     }
 
+    /// A replacement at the same name does not exclude the writer that owns it.
+    pub(super) fn confirm_reader(&self, guard: &File) -> Result<()> {
+        if !is_current(guard, &self.directory.join(PUBLICATION_LOCK))? {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     fn publication_guard(&self) -> Result<File> {
         exclusive(&self.directory.join(PUBLICATION_LOCK))
     }
@@ -395,6 +403,7 @@ impl Store {
         predecessor: GenerationId,
         candidate: &Snapshot,
         publication: Publication,
+        authority: Option<&dyn super::model::AuthorityRead>,
         control: &dyn LifecycleControl,
     ) -> Result<Publication> {
         self.write_generation(candidate)?;
@@ -417,6 +426,11 @@ impl Store {
             receipts: publication.receipts.clone(),
         };
         let key = scope_key(&self.scope)?;
+        // After a displaced lock, the original reader can no longer order this
+        // publication against revocation. Removal requires no execution trust.
+        if let Some(lease) = authority {
+            lease.confirm_current()?;
+        }
         write(&self.marker(), &intent).map_err(|_| uncertain())?;
         let publishing = ScopePhase::Publishing(candidate.id);
         control.record(scope(key, ScopePhase::Settled(predecessor), publishing));

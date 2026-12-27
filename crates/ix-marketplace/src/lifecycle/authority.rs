@@ -611,6 +611,11 @@ impl Authority for AuthorityStore {
 }
 
 impl AuthorityRead for AuthorityLease {
+    #[implements("FR-130-AC-8", "FR-064-AC-5")]
+    fn confirm_current(&self) -> Result<()> {
+        self.confirm()
+    }
+
     fn authorization(&self, request: ArtifactRequest<'_>) -> Result<TrustId> {
         self.confirm()?;
         if request.scope.state_root() != self.record.root {

@@ -397,6 +397,16 @@ pub trait Authority {
 
 /// Short-lived read lease over the current persisted trust and grant policy.
 pub trait AuthorityRead {
+    /// Confirm that this lease still guards the policy at the point of use.
+    /// Providers whose read guard excludes every change for its entire lifetime
+    /// have no additional work. Replaceable file guards must check their identity.
+    ///
+    /// # Errors
+    /// Refuses an operation whose original guard or decision was displaced.
+    fn confirm_current(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Selects the current authorization for the exact scope, identity and provenance.
     ///
     /// # Errors

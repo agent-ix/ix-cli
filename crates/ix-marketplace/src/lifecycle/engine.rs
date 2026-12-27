@@ -290,7 +290,8 @@ impl ArtifactPin {
 /// Short authorization lease with a separate content pin for a selected operation.
 pub struct ReceiptLease<'a> {
     authority: Box<dyn AuthorityRead + 'a>,
-    _gate: File,
+    store: &'a Store,
+    gate: File,
     pin: ArtifactPin,
 }
 
@@ -298,11 +299,15 @@ impl ReceiptLease<'_> {
     /// Starts the operation under current authority and transfers the content pin.
     ///
     /// # Errors
-    /// Returns the caller's start error if the operation cannot begin.
+    /// Refuses a displaced scope or authority lease before calling the consumer,
+    /// or returns the consumer's start error.
+    #[implements("FR-064-AC-5", "FR-130-AC-8")]
     pub fn start<T>(
         self,
         start: impl FnOnce(&ArtifactPin) -> Result<T>,
     ) -> Result<(T, ArtifactPin)> {
+        self.store.confirm_reader(&self.gate)?;
+        self.authority.confirm_current()?;
         let output = start(&self.pin)?;
         Ok((output, self.pin))
     }
@@ -982,9 +987,9 @@ impl<'a, A: Admission> Installer<'a, A> {
             receipts: ids.clone(),
         };
         let publication = if phase == CommitPhase::Installed {
-            let result = self
-                .store
-                .commit(predecessor, snapshot, publication, control);
+            let result =
+                self.store
+                    .commit(predecessor, snapshot, publication, Some(trust), control);
             if result.is_ok()
                 || result
                     .as_ref()
@@ -1165,6 +1170,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 phase: CommitPhase::Active,
                 receipts: ids.to_owned(),
             },
+            Some(authority),
             control,
         );
         events::committed(control, &result, changes);
@@ -1369,6 +1375,7 @@ impl<'a, A: Admission> Installer<'a, A> {
                 phase: CommitPhase::Removed,
                 receipts: removed,
             },
+            None,
             control,
         );
         events::committed(control, &result, changes);
@@ -1750,7 +1757,8 @@ impl<'a, A: Admission> Installer<'a, A> {
         let (guard, path) = self.store.pin(&receipt.seal, self.limits)?;
         Ok(ReceiptLease {
             authority,
-            _gate: gate,
+            store: &self.store,
+            gate,
             pin: ArtifactPin {
                 _guard: guard,
                 path,

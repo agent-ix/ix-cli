@@ -17,6 +17,9 @@ use semver::Version;
 
 use super::fixture::{Fixture, files, operation};
 
+#[path = "last_effect.rs"]
+mod last_effect;
+
 const TOOL: &str = r#"
 manifest_version = 1
 id = "fixture/tool"
