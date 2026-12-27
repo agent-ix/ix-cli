@@ -31,7 +31,7 @@ use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, Installer, LocalArtifacts, Revocation,
     Uninterrupted,
 };
-use ix_marketplace::{ArtifactDigest, InstallScope, ResolutionLock};
+use ix_marketplace::{ArtifactDigest, InstallScope};
 use ix_module::protocol::{BrokerFailure, JsonObject};
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Keyring, Presence, SecretValue,
@@ -49,7 +49,7 @@ use super::live::{self, Providers, Request};
 use super::{Inputs, Selected, Systems, local_operations};
 use crate::diagnostics::HostError;
 use crate::dispatch::InvocationOutput;
-use crate::module_tests::{package, stack};
+use crate::module_tests::stack;
 use crate::terminal::Terminal;
 
 #[path = "deployment_tests/certificates.rs"]
@@ -1694,17 +1694,16 @@ fn the_status_operation_needs_a_proved_cluster_state() -> Result<(), Box<dyn Err
     Ok(())
 }
 
-/// Trust and activate the modules of the profile `development` in the user scope.
+/// Trust and activate a standalone linked `development` profile in the user scope.
 ///
 /// Returns the scope and the artifact of its server `api`.
 fn install_profile(fixture: &Fixture) -> Result<(InstallScope, ArtifactDigest), Box<dyn Error>> {
     let state = fixture.root.path().join("config");
     fs::create_dir(&state)?;
     let scope = InstallScope::user(&state)?;
-    let services = stack::publish_services(fixture.root.path(), "1.0.0")?;
-    let profiles = stack::publish_stack(fixture.root.path(), "1.0.0", stack::API_DEFAULTS)?;
-    let sources = [package::source(fixture.root.path())?];
-    let (artifacts, authority) = (LocalArtifacts::new(&sources), AuthorityStore::new(&scope));
+    let source = fixture.root.path().join("profile");
+    stack::linked_stack(&source, "1.0.0", stack::API_DEFAULTS)?;
+    let (artifacts, authority) = (LocalArtifacts::new(&[]), AuthorityStore::new(&scope));
     let (admission, reserved) = (
         crate::installed::admission()?,
         crate::routes::reserved_roots(),
@@ -1717,22 +1716,19 @@ fn install_profile(fixture: &Fixture) -> Result<(InstallScope, ArtifactDigest), 
         &reserved,
         ArtifactLimits::default(),
     )?;
-    let document = json!({
-        "schema_version": 1, "scope": scope, "roots": [stack::STACK],
-        "platform": format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
-        "artifacts": [profiles.node, services.node],
-    });
-    let lock = ResolutionLock::decode(document.to_string().as_bytes(), &scope)?;
-    let plan = installer.plan(lock, true, None)?;
+    let candidate = installer.capture_link(&source, &Uninterrupted)?;
+    let digest = candidate.digest().clone();
+    let lock = admission.link_lock(&scope, &candidate, None)?;
+    let plan = installer.plan(lock, true, Some(&candidate))?;
     authority.trust(&plan.requests().collect::<Vec<_>>())?;
     installer.install(
         &plan,
         &plan.authorize(|_| true)?,
-        None,
+        Some(candidate),
         ArtifactAccess::Offline,
         &Uninterrupted,
     )?;
-    Ok((scope, services.digest))
+    Ok((scope, digest))
 }
 
 fn up_profile(fixture: &Fixture) -> Ran {

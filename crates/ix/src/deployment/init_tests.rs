@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::io::Cursor;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
@@ -680,7 +680,9 @@ fn a_configured_port_applies_to_its_own_cluster_below_a_flag_and_a_variable() ->
     let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
     let root = TempDir::new()?;
     let file = root.path().join("config.d/clusters.yaml");
-    std::fs::create_dir(root.path().join("config.d"))?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.path().join("config.d"))?;
     let read = |text: &str, cluster: &str, options: &[&str], variable: &'static str| {
         std::fs::write(&file, text)?;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;

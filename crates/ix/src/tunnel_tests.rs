@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -679,7 +679,7 @@ fn the_distribution_refuses_a_new_exposure_without_a_write() -> TestResult {
         }],
     });
     let directory = world.root.path().join("ix/tunnel");
-    std::fs::create_dir(&directory)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let path = directory.join("routing-profile.yaml");
     std::fs::write(&path, profile.to_string())?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
