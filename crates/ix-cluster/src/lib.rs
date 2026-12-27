@@ -17,6 +17,7 @@ mod ports;
 mod process;
 mod readiness;
 mod release;
+mod selector;
 mod status;
 pub mod workload;
 
@@ -39,6 +40,7 @@ pub use process::{
     ProtectedCommandResult, SystemExecutor,
 };
 pub use release::{ReleaseDegraded, ReleaseState, ReleaseUnknown};
+pub use selector::LabelSelector;
 pub use status::{
     ClusterReason, ClusterState, ClusterStatus, Holder, NodeStatus, NotReadReason, NotStatedReason,
     Observed, PodPhase, PodReason, UnhealthyPod, UnreadableReason,

@@ -46,7 +46,7 @@ use super::catalog::{self, Catalog, Filters, RegistryTokens};
 use super::exposure::Routes;
 use super::halt::{self, Selection};
 use super::live::{self, Providers, Request};
-use super::{Inputs, Selected, Systems, local_operations};
+use super::{Inputs, PreviewMode, Selected, Systems, describe, local_operations, previewed};
 use crate::diagnostics::HostError;
 use crate::dispatch::InvocationOutput;
 use crate::module_tests::stack;
@@ -109,7 +109,7 @@ pub(super) fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Registry {
-    fn reads(&self) -> usize {
+    pub(super) fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
 
@@ -291,6 +291,15 @@ impl Routes for TunnelDouble {
         key: &ReleaseKey,
     ) -> Result<Option<Value>, ix_tunnel::Error> {
         self.call("prepare", key)?;
+        Ok(self.values.get(key.name().as_str()).cloned())
+    }
+
+    fn preview(
+        &self,
+        _: &DeploymentContext,
+        key: &ReleaseKey,
+    ) -> Result<Option<Value>, ix_tunnel::Error> {
+        self.call("preview", key)?;
         Ok(self.values.get(key.name().as_str()).cloned())
     }
 
@@ -1279,6 +1288,43 @@ fn a_chart_secret_comes_from_the_environment_and_is_never_shown() -> Test {
             .is_some()
     );
     assert!(!stdout.contains(SENTINEL) && !stderr.contains(SENTINEL));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-129-AC-5", "FR-114-AC-1", "FR-114-AC-2")]
+fn a_preview_compares_with_the_recorded_exposure_and_records_nothing() -> Test {
+    let mut fixture = Fixture::new()?;
+    fixture.checkout("first", &[CONFIG])?;
+    fixture.checkout("second", &[CONFIG])?;
+    let preview = |fixture: &Fixture, mode: PreviewMode| {
+        let args = fixture.parse(&["local", "up", "first", "second", "--from-source"])?;
+        let selected = Selected::deployment(fixture, &args)?;
+        let inputs = fixture.inputs(&args)?;
+        let rows = fixture.connect(|executor, cluster| {
+            let bound = cluster.deployment_context()?;
+            let plan = inputs.source_plan(&selected, bound.identity().to_string())?;
+            previewed(executor, &fixture.tunnel, &bound, plan, mode)
+        });
+        Ok::<_, Box<dyn Error>>(rows)
+    };
+    let values = json!({"ix-service": {"ingress": {"exposeOnTunnel": true}}});
+    fixture.tunnel.values.insert("first", values);
+    for mode in [PreviewMode::Plan, PreviewMode::Diff, PreviewMode::DryRun] {
+        let rows = preview(&fixture, mode)??;
+        let marked = rows.iter().map(|row| row.tunnel_values);
+        assert_eq!(marked.collect::<Vec<_>>(), [true, false]);
+        let calls = std::mem::take(&mut *locked(&fixture.tunnel.calls));
+        assert_eq!(calls, ["preview first", "preview second"]);
+        let text = describe("example", rows);
+        place(&text, "Tunnel: the recorded exposure stays in place")?;
+        assert!(!text.contains("exposeOnTunnel"), "{text}");
+    }
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    // A route that the deployment would refuse is refused in the preview too.
+    fixture.tunnel.failing = Some("preview first");
+    let refused = preview(&fixture, PreviewMode::Plan)?;
+    assert!(matches!(refused, Err(HostError::Tunnel(_))));
     Ok(())
 }
 

@@ -856,17 +856,24 @@ fn a_project_layer_entry_cannot_be_bound() -> TestResult {
 }
 
 #[test]
-#[trace("FR-129-AC-3")]
+#[trace("FR-129-AC-3", "FR-129-AC-5")]
 fn a_deployment_carries_and_confirms_the_recorded_route() -> TestResult {
     let world = World::new()?;
     world.cluster.install(APPS, "docs", Release::service());
     world.cluster.install(APPS, "blog", Release::service());
     world.expose(&selector("docs"), None)??;
     world.cluster.reset_calls();
+    let recorded = world.state()?;
+    let previewed = world.run(|tunnel, keys| {
+        assert_eq!(tunnel.preview_deployment(&keys.key(APPS, "blog"))?, None);
+        tunnel.preview_deployment(&keys.key(APPS, "docs"))
+    })??;
+    assert_eq!(world.state()?, recorded);
     let prepared = world.run(|tunnel, keys| {
         assert_eq!(tunnel.prepare_deployment(&keys.key(APPS, "blog"))?, None);
         tunnel.prepare_deployment(&keys.key(APPS, "docs"))
     })??;
+    assert_eq!(previewed, prepared);
     assert_eq!(
         prepared,
         Some(json!({

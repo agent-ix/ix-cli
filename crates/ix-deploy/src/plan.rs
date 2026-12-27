@@ -389,6 +389,8 @@ pub struct Preview {
     pub children: Vec<ChildPreview>,
     /// Capabilities requiring work or evidence before apply.
     pub prerequisites: Vec<&'static str>,
+    /// Whether the recorded tunnel exposure adds values to this release.
+    pub tunnel_values: bool,
 }
 
 /// An exact cluster selection and dependency-ordered invocation.
@@ -575,6 +577,7 @@ impl Plan {
                         Vec::new()
                     },
                     prerequisites,
+                    tunnel_values: false,
                 })
             })
             .collect()

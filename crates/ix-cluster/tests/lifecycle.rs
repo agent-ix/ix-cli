@@ -23,10 +23,10 @@ use ix_trace_rs::trace;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-#[path = "lifecycle/events.rs"]
-mod events;
 #[path = "lifecycle/bootstrap.rs"]
 mod bootstrap;
+#[path = "lifecycle/events.rs"]
+mod events;
 #[path = "lifecycle/power_and_teardown.rs"]
 mod power_and_teardown;
 #[path = "lifecycle/status.rs"]
@@ -1564,6 +1564,7 @@ impl BootstrapServices<Broker> for Services {
 
 fn bootstrap_config(root: &Path) -> Result<BootstrapConfig, Error> {
     Ok(BootstrapConfig {
+        data_root: Some(root.join("own")),
         mounts: vec![Mount::try_new(root.join("mounted"), true)?],
         hosts: vec!["dev.ix".into()],
         ports: ix_cluster::HostPorts::default(),
@@ -1698,7 +1699,7 @@ fn init_refusal_leaves_cluster_and_mounts_untouched() -> Result<(), Box<dyn std:
             Some(ErrorCode::Unavailable)
         );
         assert_eq!(fixture.writes(), [] as [String; 0]);
-        assert!(!tmp.path().join("mounted").exists());
+        assert!(!tmp.path().join("mounted").exists() && !tmp.path().join("own").exists());
     }
     assert_eq!(broker.forced, [true]);
     Ok(())
@@ -1750,6 +1751,25 @@ fn offline_init_rejects_a_candidate_without_explicit_cache_only_policy()
     for policy in [Some("IfNotPresent"), Some("Always"), None] {
         assert_offline_refusal(policy, None, None, "imagePullPolicy: Never")?;
     }
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-8")]
+fn a_release_image_must_be_cached_on_every_running_node() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let fixture = Fixture::new();
+    let cluster = fixture.cluster(tmp.path())?;
+    let images = std::collections::BTreeSet::from([MANAGER_IMAGE.to_owned()]);
+    cluster.require_cached_images(&images)?;
+    fixture.state.borrow_mut().missing_cache = Some((WORKER, MANAGER_IMAGE));
+    let refused = cluster.require_cached_images(&images).err();
+    let refused = refused.ok_or_else(|| unavailable("a missing image was accepted"))?;
+    assert!(refused.to_string().contains(MANAGER_IMAGE), "{refused}");
+    fixture.state.borrow_mut().present = false;
+    assert!(cluster.require_cached_images(&images).is_err());
+    assert_eq!(fixture.writes(), [] as [String; 0]);
     Ok(())
 }
 
@@ -1820,7 +1840,7 @@ fn assert_offline_refusal(
     if policy != Some("Never") || matches!(admission, Some(AdmissionFault::ActiveWebhook)) {
         assert!(!calls.iter().any(|call| call.contains("--dry-run=server")));
     }
-    assert!(!tmp.path().join("mounted").exists());
+    assert!(!tmp.path().join("mounted").exists() && !tmp.path().join("own").exists());
     assert_eq!(fixture.writes(), [] as [String; 0]);
     assert_eq!(broker.forced, [] as [bool; 0]);
     assert_eq!(services.calls, [] as [&str; 0]);

@@ -11,7 +11,8 @@ use ix_discovery::Namespace;
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
-use crate::error::{conflict, invalid};
+use crate::error::{conflict, invalid, unavailable};
+use crate::kube::fields;
 use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
 
 const MAX_RESOURCES: usize = 2048;
@@ -77,6 +78,12 @@ fn bound(
         .ok_or_else(malformed)?
         .insert("namespace".to_owned(), namespace.as_str().into());
     Ok(body)
+}
+
+/// Whether Kubernetes sets the policy `Always` for an image that states none.
+fn pulls_by_default(image: &str) -> bool {
+    let name = image.rsplit('/').next().unwrap_or(image);
+    !name.contains('@') && name.split_once(':').is_none_or(|(_, tag)| tag == "latest")
 }
 
 struct Rendered {
@@ -166,6 +173,43 @@ impl RenderScope {
                     && matches!(key.kind(), "Deployment" | "DaemonSet" | "StatefulSet")
             })
             .map(|(key, object)| (key, object.child.as_ref()))
+    }
+
+    /// Images that the rendered pods run, when no pod needs a registry to start.
+    ///
+    /// # Errors
+    /// Refuses a container without an image and one whose pull policy always reads the registry.
+    #[implements("FR-066-AC-6")]
+    pub fn cached_images(&self) -> Result<BTreeSet<String>, DeployError> {
+        let mut images = BTreeSet::new();
+        for (key, object) in &self.objects {
+            let spec = match key.kind() {
+                "Pod" => "/spec",
+                "Deployment" | "DaemonSet" | "StatefulSet" | "ReplicaSet" | "Job" => {
+                    "/spec/template/spec"
+                }
+                "CronJob" => "/spec/jobTemplate/spec/template/spec",
+                _ => continue,
+            };
+            let spec = object.body.pointer(spec).ok_or_else(malformed)?;
+            for container in fields(spec, "containers").chain(fields(spec, "initContainers")) {
+                let image = container
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(malformed)?;
+                let policy = container
+                    .get("imagePullPolicy")
+                    .and_then(serde_json::Value::as_str);
+                if policy.map_or_else(|| pulls_by_default(image), |policy| policy == "Always") {
+                    return Err(unavailable(format!(
+                        "Image {image} is pulled on every start, so it cannot run offline. \
+                         Set imagePullPolicy to IfNotPresent or Never, or use a fixed tag."
+                    )));
+                }
+                images.insert(image.to_owned());
+            }
+        }
+        Ok(images)
     }
 
     /// Address of each concrete host that a rendered Ingress declares, once.

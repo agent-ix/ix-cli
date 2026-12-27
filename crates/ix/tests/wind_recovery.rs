@@ -126,7 +126,11 @@ impl Lab {
             chart.join("values.yaml"),
             format!("image: {}\nrecovery: false\n", image.trim()),
         )?;
-        fs::create_dir_all(lab.path("config/ix/values.d"))?;
+        fs::create_dir_all(
+            lab.path("config/ix/clusters")
+                .join(&lab.name)
+                .join("values.d"),
+        )?;
         Ok(lab)
     }
     fn chart_name(&self) -> Test<&str> {
@@ -246,7 +250,11 @@ impl Lab {
     }
     fn up(&self, recovery: bool) -> Test {
         let app = self.chart_name()?;
-        let site = self.path("config/ix/values.d").join(format!("{app}.yaml"));
+        let values = self
+            .path("config/ix/clusters")
+            .join(&self.name)
+            .join("values.d");
+        let site = values.join(format!("{app}.yaml"));
         if recovery {
             fs::write(&site, "recovery: true\n")?;
         } else if site.try_exists()? {
