@@ -194,13 +194,18 @@ fn operator_root() -> Result<PathBuf> {
     "FR-214-AC-11",
     "FR-057-AC-2"
 )]
-pub(super) fn admit_switch(previous: Option<&Path>, target: &Path) -> Result<Switch> {
+pub(super) fn admit_switch(
+    install_root: &Path,
+    previous: Option<&Path>,
+    target: &Path,
+) -> Result<Switch> {
     let root = operator_root()?;
     let guard = rollback_guard(&root).map_err(incompatible)?;
     let target_record = installed(target)?;
     let Some(current) = previous else {
-        // The first installation at this location can still adopt a prior operator root.
-        if !guard.is_empty() {
+        // A fresh root may accept its first candidate. A root with retained revisions
+        // has prior switch history even when its active selector is missing.
+        if !guard.is_empty() || has_retained_revisions(install_root)? {
             supported(&target_record)?;
             probe(target)?;
         }
@@ -230,6 +235,26 @@ pub(super) fn admit_switch(previous: Option<&Path>, target: &Path) -> Result<Swi
         current: Some((current.to_owned(), current_record)),
         target: (target.to_owned(), target_record),
     })
+}
+
+fn has_retained_revisions(root: &Path) -> Result<bool> {
+    let revisions = root.join("revisions");
+    let entries = match std::fs::read_dir(&revisions) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::storage(&revisions)(error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(Error::storage(&revisions))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(crate::staging::valid_revision)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn probe(binary: &Path) -> Result<()> {

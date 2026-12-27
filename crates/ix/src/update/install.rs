@@ -173,8 +173,8 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
 pub(crate) fn install(install: &CargoInstall) -> Result<GitRevision, UpdateError> {
     // The private copy must be removed or restored even if the operator interrupts Cargo.
     let _deferral = Deferral::start().map_err(UpdateError::Backup)?;
-    let mut transaction = Transaction::begin(&install.executable, &install.revision)
-        .map_err(preparation_error)?;
+    let mut transaction =
+        Transaction::begin(&install.executable, &install.revision).map_err(preparation_error)?;
     transaction
         .set_phase(Phase::Installing)
         .map_err(preparation_error)?;

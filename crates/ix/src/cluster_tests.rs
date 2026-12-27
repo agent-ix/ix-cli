@@ -127,7 +127,7 @@ impl SyntheticKind {
                 lock_root,
             },
             self,
-            &mut |_| {},
+            &mut crate::events::AppEvents::default(),
         )
     }
 

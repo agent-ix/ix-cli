@@ -367,7 +367,7 @@ impl Providers for TunnelRoutes<'_> {
             self.profile,
             &target,
             &mut connector_removal,
-            &mut |_| {},
+            &mut crate::events::AppEvents::default(),
         )
     }
 }
