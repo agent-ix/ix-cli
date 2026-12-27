@@ -27,7 +27,7 @@ use super::fixture::{
 };
 
 #[path = "review_dependency_fixture.rs"]
-mod dependency;
+pub(super) mod dependency;
 
 fn install_link(
     fixture: &Fixture,

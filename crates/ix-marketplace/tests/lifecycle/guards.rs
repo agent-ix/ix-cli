@@ -25,7 +25,16 @@ use super::boundaries::{LocalLink, declaration, outside_lifecycle};
 use super::fixture::{
     ENTRYPOINT, Fixture, FixtureAdmission, Manifest, Package, add, files, operation, receipt_action,
 };
-use super::review_regressions::Recording;
+use super::review_regressions::{Recording, dependency};
+
+fn profile_link(fixture: &Fixture) -> LocalLink {
+    LocalLink::new(
+        fixture,
+        "profile",
+        "1.0.0",
+        Manifest::declaring(json!([declaration("profile", "development")])),
+    )
+}
 
 struct Member<'a> {
     name: &'a str,
@@ -445,33 +454,33 @@ fn a_user_route_blocks_projects_and_independent_projects_may_share_one() {
 fn activation_refusals_name_their_cause_and_preserve_the_active_set() {
     let mut fixture = Fixture::new();
     fixture.reservations.insert("modules".to_owned());
-    let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
-    let rival = fixture.publish("rival", "1.0.0", Manifest::command("tool"));
-    let reserved = fixture.publish("reserved", "1.0.0", Manifest::command("modules"));
-    fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
+    let first = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+    let second = LocalLink::new(&fixture, "tool", "2.0.0", Manifest::command("tool"));
+    let rival = LocalLink::new(&fixture, "rival", "1.0.0", Manifest::command("tool"));
+    let reserved = LocalLink::new(&fixture, "reserved", "1.0.0", Manifest::command("modules"));
+    let profile = profile_link(&fixture);
     let installer = fixture.installer();
-    let older = add(&installer, fixture.lock(&[&first]), false, &Uninterrupted).unwrap();
-    // The resolver selects the newest tool, so the active profile pins version 2.0.0.
-    add(
-        &installer,
-        fixture.catalog.resolve("profile"),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
-    let newer = add(&installer, fixture.lock(&[&second]), false, &Uninterrupted).unwrap();
+    let older = first
+        .install(&fixture.catalog, &installer, false, &Uninterrupted)
+        .unwrap();
+    let newer = second
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
+    let profile = profile
+        .install(&fixture.catalog, &installer, true, &Uninterrupted)
+        .unwrap();
+    dependency::pin_dependencies(&fixture, &[(profile.receipts[0], newer.receipts[0])]);
     let active = installer.bindings().unwrap();
     assert_eq!(active.len(), 2);
     let both = [older.receipts.clone(), newer.receipts].concat();
 
     for (result, cause) in [
         (
-            add(&installer, fixture.lock(&[&reserved]), true, &Uninterrupted),
+            reserved.install(&fixture.catalog, &installer, true, &Uninterrupted),
             LifecycleCause::ReservedRoute,
         ),
         (
-            add(&installer, fixture.lock(&[&rival]), true, &Uninterrupted),
+            rival.install(&fixture.catalog, &installer, true, &Uninterrupted),
             LifecycleCause::RouteConflict,
         ),
         (
@@ -700,17 +709,25 @@ fn revoking_one_grant_denies_the_next_request_and_keeps_the_artifact_eligible() 
 #[trace("FR-064-AC-3")]
 fn trust_revocation_stops_waiting_starts_in_every_affected_scope() {
     let fixture = Fixture::new();
-    fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
-    let other = fixture.publish("other", "1.0.0", Manifest::command("other"));
+    let tool = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+    let profile = profile_link(&fixture);
+    let other = LocalLink::new(&fixture, "other", "1.0.0", Manifest::command("other"));
     let catalogs = [fixture.project("left"), fixture.project("right")];
     let scopes = catalogs
         .each_ref()
         .map(|item| item.installer(&fixture.trust, &fixture.admission, &fixture.reservations));
     let mut waiting = Vec::new();
     for (catalog, installer) in catalogs.iter().zip(&scopes) {
-        add(installer, catalog.resolve("profile"), true, &Uninterrupted).unwrap();
-        add(installer, catalog.lock(&[&other]), true, &Uninterrupted).unwrap();
+        let member = tool
+            .install(catalog, installer, true, &Uninterrupted)
+            .unwrap();
+        let dependant = profile
+            .install(catalog, installer, true, &Uninterrupted)
+            .unwrap();
+        other
+            .install(catalog, installer, true, &Uninterrupted)
+            .unwrap();
+        dependency::pin_dependencies(&fixture, &[(dependant.receipts[0], member.receipts[0])]);
         assert_eq!(installer.bindings().unwrap().len(), 3);
         let command = bound(installer, "tool", "tool");
         fixture.trust.grant("session", &command, "read");
@@ -741,7 +758,9 @@ fn trust_revocation_stops_waiting_starts_in_every_affected_scope() {
     }
     assert_eq!((lookups.get(), spawns.get()), (2, 4));
 
-    fixture.trust.authorize_module("tool", None);
+    fixture
+        .trust
+        .revoke(&tool.directory.canonicalize().unwrap());
     let denied = Err(LifecycleCode::TrustDenied);
     for (installer, command, dependant) in &waiting {
         assert_eq!(request(installer, command, &lookups), denied);

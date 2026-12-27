@@ -67,8 +67,14 @@ pub(super) fn install(
 
 /// Compose a reader fixture from genuine original-v1 linked receipts. Attach
 /// edges in dependency order so a parent's retained lock includes its closure.
-pub(super) fn pin_dependencies(fixture: &Fixture, edges: &[(ReceiptId, ReceiptId)]) {
-    let scope = fixture.scope_directory();
+pub(crate) fn pin_dependencies(fixture: &Fixture, edges: &[(ReceiptId, ReceiptId)]) {
+    let (owner, _) = edges.first().unwrap();
+    let owner_id = owner.to_string();
+    let (scope_key, _) = owner_id.split_once('-').unwrap();
+    let scope = fixture
+        .root
+        .join("module-lifecycle/v1/scopes")
+        .join(scope_key);
     let current: Value =
         serde_json::from_slice(&fs::read(scope.join("current.json")).unwrap()).unwrap();
     let file = scope
