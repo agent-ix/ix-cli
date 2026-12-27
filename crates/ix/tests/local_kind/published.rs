@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ix_discovery::{
     Chart, ChartArtifact, ChartCache, ChartPackages, ChartPin, ChartRepository, ChartSource,
-    ChartTag, DeployableRole, DeploymentMetadata, DiscoveryError, DiscoveryMode, GhcrOrganization,
-    Namespace, PublicChartSource,
+    ChartTag, DeployableRole, DeploymentMetadata, DiscoveryError, DiscoveryErrorCode,
+    DiscoveryMode, GhcrOrganization, Namespace, PublicChartSource,
 };
 use ix_marketplace::ArtifactDigest;
 use serde_json::json;
@@ -133,7 +133,12 @@ impl Organization {
         self.0
             .iter()
             .find(|package| matches(&package.chart.pin))
-            .ok_or(DiscoveryError::OfflineCacheMiss)
+            .ok_or_else(|| {
+                DiscoveryError::new(
+                    DiscoveryErrorCode::Missing,
+                    "The fixture has no such chart.",
+                )
+            })
     }
 }
 
