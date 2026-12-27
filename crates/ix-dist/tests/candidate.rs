@@ -731,19 +731,17 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
     assert_eq!(files(&output)?, 0);
     let module = catalog.join("spec-modules/spec-artifacts-iso");
     fs::create_dir_all(&module)?;
-    for name in [".complete", "manifest.yaml"] {
-        fs::write(module.join(name), name)?;
-    }
+    fs::write(module.join(".complete"), "")?;
+    fs::write(module.join("manifest.yaml"), "name: iso")?;
 
     let record = archive(&repository, &binary, Some(&catalog), &output)?;
-    let names: Vec<_> = record.catalog.iter().map(|file| &*file.file).collect();
     let carried = [
         "ix-index.json",
         "packages/flow.tar",
         "spec-modules/spec-artifacts-iso/.complete",
         "spec-modules/spec-artifacts-iso/manifest.yaml",
     ];
-    assert_eq!(names, carried);
+    assert!(record.catalog.iter().map(|file| &*file.file).eq(carried));
     let target = &record.target;
     let standard_name = format!("ix-standard-1.0.0-{target}.tar.gz");
     assert_eq!(record.archive.file, standard_name);
@@ -751,9 +749,9 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
     install(&output, &fixture.path("root"))?;
     assemble(&repository, &output, PREVIOUS)?;
     let installed = fixture.path("root/bin/ix").canonicalize()?;
-    let beside = installed.with_file_name("ix-catalog");
     for name in carried {
-        assert_eq!(fs::read(beside.join(name))?, fs::read(catalog.join(name))?);
+        let beside = installed.with_file_name("ix-catalog").join(name);
+        assert_eq!(fs::read(beside)?, fs::read(catalog.join(name))?);
     }
     let platform = fs::read_dir(&output)?
         .filter_map(Result::ok)
