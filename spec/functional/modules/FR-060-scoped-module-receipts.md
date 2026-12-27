@@ -205,6 +205,12 @@ print the private endpoint or credential reference.
 Publication of new withdrawal decisions remains refused pending a compatible
 decision-ledger and recovery design.
 
+Generation v2 is a known format in every build. The default build does not
+support it. It shall refuse to list, use, repair or change a scope whose
+selected generation is a valid v2 with `rollback_incompatible`, and shall
+leave the stored bytes unchanged. An invalid v2 generation and every other
+version yield `state_invalid`.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -217,6 +223,7 @@ decision-ledger and recovery design.
 | FR-060-AC-6 | A blocked release remains blocked offline after source removal. A higher lifted revision permits use only with valid authority. Restoring a retained activation after trust or grant revocation never restores the revoked rights. | Test |
 | FR-060-AC-7 | Each incompatible install, update, grant expansion or withdrawal refresh returns `rollback_incompatible` with zero persisted changes. Repeat with a retained receipt that would lose an assignment, an environment grant or a registration. The refusal precedes publication in every scope. | Test |
 | FR-060-AC-8 | In a retained generation, a duplicate field, a partial extension, a mismatched link and party, a wrong-length registration or a broken dependency binding produces `state_invalid`. No operation uses that generation or changes the state to repair it. | Test |
+| FR-060-AC-9 | Read, repair and change a scope whose selected generation is a valid v2 with the default build. Each operation returns `rollback_incompatible` and changes no byte. A v2 generation with an undeclared field and a generation of version 3 return `state_invalid`. | Test |
 
 ## Dependencies
 
