@@ -19,7 +19,7 @@ use flate2::write::GzEncoder;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::effects::KINDS;
+use crate::effects::{CLUSTER_KINDS, KINDS};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -136,6 +136,12 @@ impl Document {
             .pointer("/metadata/namespace")
             .and_then(Value::as_str)
             .unwrap_or(release_namespace);
+        let cluster = CLUSTER_KINDS
+            .iter()
+            .find(|(served, known, _)| Some(*served) == version && Some(*known) == kind);
+        if let Some((version, _, plural)) = cluster {
+            return format!("/apis/{version}/{plural}");
+        }
         KINDS
             .iter()
             .find(|(served, known, _)| Some(*served) == version && Some(*known) == kind)

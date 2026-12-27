@@ -34,6 +34,7 @@ fn endpoint<T>(api: &Api, work: impl FnOnce(&Path) -> Outcome<T>) -> Outcome<(T,
         release: release.clone(),
         workload: None,
         bundled: false,
+        operator: false,
     };
     let mut scope = RenderScope::new(binding, RenderMode::Uninstall);
     scope.collect(
