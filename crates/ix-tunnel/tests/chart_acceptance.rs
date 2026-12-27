@@ -456,7 +456,7 @@ fn clean_up(site: &Site, profile: &Path) -> TestResult {
     let retried = site.world.down_as(&site.authority)??;
     assert!(!retried.removed);
     assert_eq!(retried.deferred, Some(DeferredCleanup::Unfenced));
-    assert!(cluster.writes().is_empty());
+    assert_eq!(cluster.writes(), Vec::new());
     assert!(cluster.secrets.borrow().contains_key(SECRET));
 
     fs::remove_file(profile)?;

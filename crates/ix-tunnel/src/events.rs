@@ -101,7 +101,7 @@ pub enum TunnelEvent {
     /// A non-fatal tunnel condition.
     Warning(ErrorCode),
     /// The last event, containing the shared operation report.
-    Finished(TunnelReport),
+    Finished(Box<TunnelReport>),
 }
 
 impl TunnelReport {
@@ -164,7 +164,7 @@ impl<'a> OperationEvents<'a> {
 
     pub(crate) fn finish(mut self, error: Option<ErrorCode>) {
         self.report.error = error.map(|code| code.as_str().to_owned());
-        self.sink.emit(TunnelEvent::Finished(self.report));
+        self.sink.emit(TunnelEvent::Finished(Box::new(self.report)));
     }
 
     pub(crate) fn report_mut(&mut self) -> &mut TunnelReport {
