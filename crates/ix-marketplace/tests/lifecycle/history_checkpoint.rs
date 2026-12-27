@@ -15,7 +15,9 @@ use super::fixture::{Fixture, files};
 #[test]
 #[trace("FR-208-AC-5", "FR-060-AC-7", "FR-214-AC-11")]
 fn history_outside_the_reader_window_cannot_be_published_or_silently_erased() {
-    for version in [1, 2] {
+    // Check the header and the extra field independently. A strict field
+    // reader alone cannot reject an otherwise valid unsupported version.
+    for (version, extended) in [(1, true), (2, false), (2, true)] {
         let site = Fixture::new();
         canonical::native_link(&site);
         let scope = site.scope_directory();
@@ -37,7 +39,9 @@ fn history_outside_the_reader_window_cannot_be_published_or_silently_erased() {
         // v1. Both a disguised extension and a next-format generation must fail.
         let witness = rollback_guard(&site.root).unwrap();
         generation["version"] = json!(version);
-        generation["activation_history"] = json!([id]);
+        if extended {
+            generation["activation_history"] = json!([id]);
+        }
         fs::write(&file, serde_json::to_vec(&generation).unwrap()).unwrap();
         let proposed = files(&site.root);
         assert_eq!(
