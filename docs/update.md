@@ -69,26 +69,9 @@ configuration root cannot enable installation.
 
 ## Installed modules
 
-### Marketplace installs
-
-The previous Rust release, `rust-v0.1.0`, cannot read the record of a module that came
-from a marketplace. While you can still switch back to it, `ix` refuses these
-commands with `rollback_incompatible` and changes nothing:
-
-- `ix install`, with or without `--lock`
-- `ix link --dependency-lock`
-- `ix modules lock`
-- `ix marketplace refresh`, if the catalog withdraws a release
-
-Install a module from its directory with `ix link DIRECTORY`. To move a linked module to
-another version, run `ix link` on the directory of that version.
-
-### Update marketplace modules
-
-This section and [Lock exact versions](#lock-exact-versions) apply to a build with the
-`catalog-writer` feature, which is for testing in a disposable root. `ix update`
-alone updates `ix`. These commands update modules from a marketplace. A linked module
-has no newer version.
+`ix update` alone updates `ix`. These commands update modules from a marketplace. To
+move a linked module to another version, run `ix link` on the directory of that
+version.
 
 ```sh
 ix modules --outdated            # list modules with a newer version
@@ -116,6 +99,10 @@ approve the exact files and their source. The variable `IX_APPROVED_RELEASE` nam
 only a version and does not replace this approval. An install without a terminal is
 refused and changes nothing. `ix link` also always asks.
 
+After a later `ix` changes your modules, `rust-v0.1.0` can no longer read them. A
+module that `rust-v0.1.0` installed from a catalog is listed as `trust_denied` after
+you update `ix`. Run `ix install` again to approve and start it.
+
 ### Lock exact versions
 
 ```sh
@@ -132,10 +119,9 @@ again to move the lock to newer versions.
 
 `ix` reads the official catalog and your registered sources. While the official
 catalog has no index, `ix` skips it with a note. A download can also carry modules in
-the directory `ix-catalog` beside `ix`. A build with the `catalog-writer` feature
-installs them without a network, for example with
-`ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves the official
-catalog and this directory out.
+the directory `ix-catalog` beside `ix`. You can install them without a network, for
+example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves
+the official catalog and this directory out.
 
 ## Doctor
 

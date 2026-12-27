@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Agent-IX
 
 //! FR-187 through a staged Linux distribution. Each tool module contains its own program.
-//! The synthetic set runs on the current host with the `catalog-writer` feature.
+//! The synthetic set runs on the current host.
 //!
 //! The ignored replay of recorded catalogs needs reviewed local inputs. Set
 //! `IX_TEST_STARTER` to a directory with the clean db77890 ix binary (`ix`),
@@ -174,10 +174,6 @@ impl Distribution {
 
 #[trace("FR-187-AC-1", "FR-187-AC-3", "FR-187-AC-4", "FR-173-AC-4")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn offline_starter_moves_together_and_respects_standalone_tools() -> Test {
     let site = Distribution::new(None)?;
     let standalone = reporter(site.root.path(), "standalone")?;

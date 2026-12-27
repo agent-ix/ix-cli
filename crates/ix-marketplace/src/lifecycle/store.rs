@@ -18,19 +18,15 @@ use super::artifact::{ArtifactLimits, Stage, hash_key, mismatch, seal_tree, sync
 use super::events::{ScopePhase, scope};
 use super::invariants::{ObservedReference, observed_reference};
 use super::model::{
-    Activation, ArtifactOrigin, CommitPhase, FailurePoint, GenerationId, LifecycleCode,
-    LifecycleControl, LifecycleError, Publication, Receipt, ReceiptId, Result, TrustId, invalid,
+    Activation, CommitPhase, FailurePoint, GenerationId, LifecycleCode, LifecycleControl,
+    LifecycleError, Publication, Receipt, ReceiptId, ReceiptState, Result, TrustId, invalid,
     storage,
 };
 use crate::{ArtifactDigest, InstallScope};
 
 const FORMAT: u8 = 1;
-const CATALOG_GENERATION_FORMAT: u8 = 2;
-pub(crate) const GENERATION_FORMAT: u8 = if super::window::CATALOG_WRITER {
-    CATALOG_GENERATION_FORMAT
-} else {
-    FORMAT
-};
+/// The format that every change writes. Version 1 stays readable.
+pub(crate) const GENERATION_FORMAT: u8 = 2;
 const RECORD_LIMIT: u64 = 16 * 1024 * 1024;
 const ROOT_LOCK: &str = "root.lock";
 const PUBLICATION_LOCK: &str = "publication.lock";
@@ -64,6 +60,45 @@ pub(super) struct Snapshot {
     pub(super) id: GenerationId,
     pub(super) receipts: Vec<Receipt>,
     pub(super) active: Vec<Activation>,
+    /// Absent exactly in version 1, which recorded no past use.
+    #[serde(
+        default,
+        deserialize_with = "crate::release::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    history: Option<History>,
+}
+
+/// Past use of the retained receipts that no activation selects.
+///
+/// An inactive receipt in neither list was never active.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    /// Another activation displaced the receipt.
+    superseded: Vec<ReceiptId>,
+    /// A version 1 generation left the receipt inactive.
+    unrecorded: Vec<ReceiptId>,
+}
+
+impl History {
+    fn retain(&mut self, keep: impl Fn(ReceiptId) -> bool) {
+        self.superseded.retain(|id| keep(*id));
+        self.unrecorded.retain(|id| keep(*id));
+    }
+
+    /// Whether both lists ascend, share no receipt and name only what `inactive` accepts.
+    fn is_valid(&self, inactive: impl Fn(ReceiptId) -> bool) -> bool {
+        [&self.superseded, &self.unrecorded]
+            .into_iter()
+            .all(|list| {
+                list.is_sorted_by(|left, right| left < right) && list.iter().all(|id| inactive(*id))
+            })
+            && !self
+                .superseded
+                .iter()
+                .any(|id| self.unrecorded.binary_search(id).is_ok())
+    }
 }
 
 impl Snapshot {
@@ -74,6 +109,7 @@ impl Snapshot {
             id: GenerationId(0),
             receipts: Vec::new(),
             active: Vec::new(),
+            history: None,
         }
     }
 
@@ -81,33 +117,88 @@ impl Snapshot {
         self.receipts.iter().find(|receipt| receipt.id == id)
     }
 
-    pub(super) fn requires_new_reader(&self) -> bool {
-        self.version == CATALOG_GENERATION_FORMAT
+    /// Whether trust in a catalog receipt must be bound to its registration.
+    pub(super) fn binds_registrations(&self) -> bool {
+        self.version == GENERATION_FORMAT
     }
 
-    /// Whether the pinned reader, or this build, cannot enforce the generation.
-    fn outside_window(&self, switching: bool) -> bool {
-        (self.requires_new_reader() && (switching || !super::window::CATALOG_WRITER))
-            || self.receipts.iter().any(|receipt| {
-                (self.version == FORMAT && receipt.enriched) || receipt.require_evidence().is_err()
-            })
+    fn is_active(&self, id: ReceiptId) -> bool {
+        self.active
+            .iter()
+            .any(|activation| activation.receipt == id)
     }
 
-    /// Mark creation of a new catalog receipt before its install or activation commits.
-    pub(super) fn mark_catalog_write(&mut self) {
-        self.version = CATALOG_GENERATION_FORMAT;
+    /// The state that this generation proves for one of its receipts.
+    #[implements("FR-208-AC-1", "FR-208-AC-4")]
+    pub(super) fn state(&self, id: ReceiptId) -> ReceiptState {
+        if self.is_active(id) {
+            return ReceiptState::Active;
+        }
+        match &self.history {
+            Some(history) if history.superseded.contains(&id) => ReceiptState::Superseded,
+            Some(history) if !history.unrecorded.contains(&id) => ReceiptState::Installed,
+            Some(_) | None => ReceiptState::Unknown,
+        }
+    }
+
+    /// Turns a copy of the committed generation into the format that a change writes.
+    #[implements("FR-208-AC-4")]
+    pub(super) fn upgrade(&mut self) {
+        if self.history.is_none() {
+            let mut unrecorded: Vec<_> = self
+                .receipts
+                .iter()
+                .map(|receipt| receipt.id)
+                .filter(|id| !self.is_active(*id))
+                .collect();
+            unrecorded.sort_unstable();
+            self.history = Some(History {
+                superseded: Vec::new(),
+                unrecorded,
+            });
+            self.version = GENERATION_FORMAT;
+        }
+    }
+
+    /// Selects a receipt in place of the present selection of its module.
+    #[implements("FR-208-AC-1", "FR-208-AC-2")]
+    pub(super) fn select(&mut self, activation: Activation) {
+        self.upgrade();
+        let displaced: Vec<_> = self
+            .active
+            .extract_if(.., |current| current.module == activation.module)
+            .map(|current| current.receipt)
+            .filter(|id| *id != activation.receipt)
+            .collect();
+        if let Some(history) = &mut self.history {
+            history.retain(|id| id != activation.receipt);
+            history.superseded.extend(displaced);
+            history.superseded.sort_unstable();
+        }
+        self.active.push(activation);
+    }
+
+    /// Drops receipts with their activations and history.
+    pub(super) fn remove(&mut self, ids: &[ReceiptId]) {
+        self.upgrade();
+        self.receipts.retain(|receipt| !ids.contains(&receipt.id));
+        self.active
+            .retain(|activation| !ids.contains(&activation.receipt));
+        if let Some(history) = &mut self.history {
+            history.retain(|id| !ids.contains(&id));
+        }
     }
 
     fn validate_generation(&self, scope: &InstallScope, id: GenerationId) -> Result<()> {
-        if !matches!(self.version, FORMAT | CATALOG_GENERATION_FORMAT)
+        if !matches!(self.version, FORMAT | GENERATION_FORMAT)
             || self.id != id
             || self.scope != ScopeRecord::from(scope)
+            || self.history.is_some() != (self.version == GENERATION_FORMAT)
+            || self.history.as_ref().is_some_and(|history| {
+                !history.is_valid(|id| self.receipt(id).is_some() && !self.is_active(id))
+            })
             || (id.0 == 0
                 && (self.version != FORMAT || !self.receipts.is_empty() || !self.active.is_empty()))
-            || (self.requires_new_reader()
-                && self.receipts.iter().any(|receipt| {
-                    receipt.enriched != matches!(receipt.origin, ArtifactOrigin::Catalog)
-                }))
         {
             return Err(invalid());
         }
@@ -344,13 +435,10 @@ impl Store {
     fn generation(&self, id: GenerationId) -> Result<Snapshot> {
         let snapshot: Snapshot = read(&self.generation_path(id))?.ok_or_else(invalid)?;
         snapshot.validate_generation(&self.scope, id)?;
-        if snapshot.requires_new_reader() && !super::window::CATALOG_WRITER {
-            return Err(super::window::refusal());
-        }
         Ok(snapshot)
     }
 
-    #[implements("FR-060-AC-4", "FR-060-AC-9", "FR-063-AC-5", "FR-119-AC-3")]
+    #[implements("FR-060-AC-4", "FR-063-AC-5", "FR-119-AC-3")]
     pub(super) fn snapshot(&self, gate_exists: bool) -> Result<Snapshot> {
         if !gate_exists {
             return Ok(Snapshot::empty(&self.scope));
@@ -434,21 +522,7 @@ impl Store {
 
     fn write_generation(&self, snapshot: &Snapshot) -> Result<()> {
         snapshot.validate_generation(&self.scope, snapshot.id)?;
-        if (snapshot.requires_new_reader() && !super::window::CATALOG_WRITER)
-            || snapshot.receipts.iter().any(|receipt| {
-                receipt.require_evidence().is_err()
-                    || (receipt.enriched && !snapshot.requires_new_reader())
-                    || (!receipt.enriched
-                        && (receipt.registration.is_some()
-                            || receipt.review.is_some()
-                            || !receipt.assignments.is_empty()))
-            })
-        {
-            return Err(super::window::refusal());
-        }
-        if snapshot.requires_new_reader() {
-            super::engine::validate_snapshot(snapshot, &self.scope)?;
-        }
+        super::engine::validate_snapshot(snapshot, &self.scope)?;
         let path = self.generation_path(snapshot.id);
         if path.try_exists().map_err(|_| storage())? {
             return Err(invalid());
@@ -687,8 +761,8 @@ impl Store {
     }
 
     /// Inspect every retained generation without repairing, pinning or publishing it.
-    #[implements("FR-060-AC-4", "FR-060-AC-7", "FR-060-AC-8", "FR-214-AC-11")]
-    pub(super) fn window(
+    #[implements("FR-060-AC-4", "FR-060-AC-8", "FR-214-AC-11")]
+    pub(super) fn retained(
         &self,
         switching: bool,
         authority: Option<&super::authority::AuthorityRecord>,
@@ -696,7 +770,6 @@ impl Store {
     ) -> Result<Vec<RetainedGeneration>> {
         self.checked_root()?;
         let mut evidence = Vec::new();
-        let mut incompatible = false;
         for store in self.enrolled()? {
             let current = store.authoritative()?.ok_or_else(invalid)?;
             if let Some(marker) = read::<Intent>(&store.marker())? {
@@ -730,7 +803,6 @@ impl Store {
                     authority.validate_generation(&snapshot, &store.scope, switching)?;
                 }
                 found |= snapshot.id == current;
-                incompatible |= snapshot.outside_window(switching);
                 if switching {
                     evidence.push(RetainedGeneration {
                         path,
@@ -744,62 +816,8 @@ impl Store {
                 return Err(invalid());
             }
         }
-        if incompatible {
-            return Err(super::window::refusal());
-        }
         evidence.sort_unstable();
         Ok(evidence)
-    }
-
-    /// Refuse a valid generation outside the window that damaged state would hide.
-    ///
-    /// This reads each generation in its own right. It does not depend on an
-    /// enrollment, a pointer or another generation, and skips an invalid one.
-    #[implements("FR-060-AC-9")]
-    pub(super) fn refuse_hidden_incompatibility(
-        &self,
-        validate_manifest: fn(&Receipt, &InstallScope) -> Result<()>,
-    ) -> Result<()> {
-        for directory in children(&self.root.join("scopes"))? {
-            for path in children(&directory.join("generations"))? {
-                if path.extension().is_none_or(|ext| ext != "json") {
-                    continue;
-                }
-                match self.stored_generation(&path, validate_manifest) {
-                    Ok(snapshot) if snapshot.outside_window(false) => {
-                        return Err(super::window::refusal());
-                    }
-                    Err(error) if error.code() != LifecycleCode::StateInvalid => return Err(error),
-                    Ok(_) | Err(_) => {}
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Read the generation at `path` and validate it for the scope that it names.
-    fn stored_generation(
-        &self,
-        path: &Path,
-        validate_manifest: fn(&Receipt, &InstallScope) -> Result<()>,
-    ) -> Result<Snapshot> {
-        let snapshot: Snapshot = read(path)?.ok_or_else(invalid)?;
-        let recorded = &snapshot.scope;
-        if recorded.root != self.scope.state_root() {
-            return Err(invalid());
-        }
-        let scope = InstallScope::from_stored(&recorded.root, recorded.project.as_deref())
-            .ok_or_else(invalid)?;
-        let store = Self::new_at(self.root.clone(), scope)?;
-        if store.generation_path(snapshot.id) != path {
-            return Err(invalid());
-        }
-        snapshot.validate_generation(&store.scope, snapshot.id)?;
-        super::engine::validate_snapshot(&snapshot, &store.scope)?;
-        for receipt in &snapshot.receipts {
-            validate_manifest(receipt, &store.scope)?;
-        }
-        Ok(snapshot)
     }
 
     #[implements("FR-063-AC-11", "FR-063-AC-5")]
@@ -1171,14 +1189,14 @@ mod tests {
     use serde_json::value::to_raw_value;
 
     use super::*;
-    use crate::lifecycle::{Uninterrupted, rollback_guard};
+    use crate::lifecycle::{ArtifactOrigin, Uninterrupted, switch_guard};
     use crate::{
         ArtifactIdentity, CatalogSourceId, LockedArtifact, ResolutionLock, TargetPlatform,
     };
 
     #[test]
-    #[trace("FR-060-AC-4", "FR-060-AC-7", "FR-214-AC-11")]
-    fn catalog_receipts_require_the_new_reader_even_after_removal() {
+    #[trace("FR-060-AC-7", "FR-214-AC-5")]
+    fn a_generation_keeps_its_format_after_its_last_catalog_receipt_is_removed() {
         let root = tempfile::tempdir().unwrap();
         let scope = InstallScope::user(root.path()).unwrap();
         let store = Store::new(scope.clone()).unwrap();
@@ -1186,7 +1204,7 @@ mod tests {
         store.enroll(&Uninterrupted).unwrap();
         let mut snapshot = store.snapshot(true).unwrap();
         let genesis = snapshot.id;
-        assert!(!snapshot.requires_new_reader());
+        assert!(!snapshot.binds_registrations());
 
         let manifest = ModuleManifest::parse(
             r#"
@@ -1249,25 +1267,7 @@ executable = { entrypoint = "bin/run", mode = "structured" }
             lock: to_raw_value(&lock).unwrap(),
             dependencies: Vec::new(),
         });
-        assert_eq!(
-            store.write_generation(&snapshot).unwrap_err().code(),
-            LifecycleCode::RollbackIncompatible
-        );
-        snapshot.mark_catalog_write();
-        if !super::super::window::CATALOG_WRITER {
-            assert_eq!(
-                store.write_generation(&snapshot).unwrap_err().code(),
-                LifecycleCode::RollbackIncompatible
-            );
-            // A draft generation created by a different binary is readable
-            // only when that binary opted into the new reader.
-            write(&store.generation_path(snapshot.id), &snapshot).unwrap();
-            assert_eq!(
-                store.generation(snapshot.id).unwrap_err().code(),
-                LifecycleCode::RollbackIncompatible
-            );
-            return;
-        }
+        snapshot.upgrade();
         let installed = Publication {
             generation: snapshot.id,
             phase: CommitPhase::Installed,
@@ -1277,14 +1277,15 @@ executable = { entrypoint = "bin/run", mode = "structured" }
             .commit(genesis, &snapshot, installed, None, &Uninterrupted)
             .unwrap();
         let mut retained = store.snapshot(true).unwrap();
-        assert!(retained.requires_new_reader());
+        assert!(retained.binds_registrations());
+        assert!(!switch_guard(root.path()).unwrap().is_empty());
         assert_eq!(
             retained.receipt(receipt).unwrap().registration,
             Some([7; 32])
         );
         let predecessor = retained.id;
         retained.id = store.allocate(predecessor).unwrap();
-        retained.receipts.clear();
+        retained.remove(&[receipt]);
         let removed = Publication {
             generation: retained.id,
             phase: CommitPhase::Removed,
@@ -1294,11 +1295,8 @@ executable = { entrypoint = "bin/run", mode = "structured" }
             .commit(predecessor, &retained, removed, None, &Uninterrupted)
             .unwrap();
         let reopened = store.snapshot(true).unwrap();
-        assert!(reopened.requires_new_reader());
+        assert!(reopened.binds_registrations());
         assert!(reopened.receipts.is_empty());
-        assert_eq!(
-            rollback_guard(root.path()).unwrap_err().code(),
-            LifecycleCode::RollbackIncompatible
-        );
+        switch_guard(root.path()).unwrap().confirm().unwrap();
     }
 }

@@ -20,7 +20,7 @@ const CANDIDATE: &str = "candidate.json";
 
 /// Makes npm packages and the candidate manifest from every archive in `directory`.
 ///
-/// `previous` is the release tag that a rollback returns to.
+/// `previous` is the tag of the release before this candidate.
 ///
 /// # Errors
 /// Refuses records that disagree with each other or with their archives, an unknown tag,
@@ -44,11 +44,15 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
         return Err(Error::new(Code::Mismatch, message));
     }
     admit_platforms(&platforms)?;
-    // The reviewed rollback identity is fixed even in a checkout with no local tags.
-    if previous != "rust-v0.1.0" {
-        return Err(Error::new(Code::Inputs, "the pinned reader is rust-v0.1.0"));
-    }
-
+    let tag = format!("refs/tags/{previous}^{{commit}}");
+    let commit = git(repository, &["rev-parse", "--verify", &tag]).map_err(|_| {
+        let message = format!("this repository has no release tag {previous}");
+        Error::new(Code::Inputs, message)
+    })?;
+    let previous = Previous {
+        tag: previous.to_owned(),
+        revision: String::from_utf8_lossy(&commit).trim().to_owned(),
+    };
     let license = git(
         repository,
         &["show", &format!("{}:LICENSE", first.revision)],
@@ -102,10 +106,7 @@ pub fn assemble(repository: &Path, directory: &Path, previous: &str) -> Result<C
 
     let candidate = Candidate {
         source_availability: "pending the owner's approval".to_owned(),
-        previous: Previous {
-            tag: previous.to_owned(),
-            revision: crate::preflight::READER.to_owned(),
-        },
+        previous,
         npm: packages
             .iter()
             .map(|(artifact, _)| artifact.clone())

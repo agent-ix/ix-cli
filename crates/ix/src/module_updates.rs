@@ -14,10 +14,9 @@ use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
-    InstallApproval, InstallPlan, Installer, LifecycleCause, LifecycleCode, LifecycleError,
-    LocalArtifacts, ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate,
-    ReceiptId, Resolve, ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for,
-    plan_update, standings,
+    InstallApproval, Installer, LifecycleCause, LifecycleCode, LifecycleError, LocalArtifacts,
+    ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, ReceiptId, Resolve,
+    ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogError, InstallScope, Marketplace, ModuleId, ModuleName, ModuleRequest,
@@ -406,16 +405,6 @@ pub(crate) fn update(
     }
     if before.is_empty() {
         return report(&UpdateEvent::NothingToMove, output);
-    }
-    if before.iter().any(|row| {
-        row.activation.is_some()
-            && row.party != ix_marketplace::ModuleOrigin::Linked
-            && match &selection {
-                UpdateSelection::All => true,
-                UpdateSelection::One(module) => row.artifact.module == *module,
-            }
-    }) {
-        InstallPlan::check_catalog_install(roots.user())?;
     }
     let marketplace = Marketplace::try_new(
         sources.clone(),

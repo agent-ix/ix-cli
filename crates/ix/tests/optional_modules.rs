@@ -39,7 +39,7 @@ use ix_trace_rs::trace;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
-use approval::{answer, watch};
+use approval::answer;
 use login_service::{Behavior, LoginService};
 
 const IX: &str = env!("CARGO_BIN_EXE_ix");
@@ -356,10 +356,6 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from a catalog and record its withdrawals"
-)]
 #[trace(
     "FR-203-AC-1",
     "FR-203-AC-2",
@@ -507,28 +503,15 @@ fn failure(output: &Output, code: &str) {
     assert!(text(&output.stderr).contains(&expected), "{output:?}");
 }
 
-/// Install a module from a catalog, with approval in a build that asks for it.
-///
-/// The default build refuses every catalog install before it asks.
+/// Install a module from a catalog, with approval of its plan.
 fn catalog_install(site: &Site, id: &str) -> Output {
-    let command = site.command(&["install", id]);
-    if cfg!(feature = "catalog-writer") {
-        answer(command, "y")
-    } else {
-        watch(command)
-    }
+    answer(site.command(&["install", id]), "y")
 }
 
 /// Requires the refusal of a catalog module that claims a reserved root.
-///
-/// The default build refuses every catalog install before it reads the manifest.
 fn refused_catalog_install(output: &Output) {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let reason = if cfg!(feature = "catalog-writer") {
-        "manifest does not admit this artifact"
-    } else {
-        "cannot be preserved by rust-v0.1.0"
-    };
+    let reason = "manifest does not admit this artifact";
     assert!(text(&output.stderr).contains(reason), "{output:?}");
 }
 
@@ -568,10 +551,6 @@ fn the_base_distribution_offers_no_optional_command() {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install a module from an operator source"
-)]
 #[trace("FR-202-AC-1", "FR-202-AC-3")]
 fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
     let site = Site::new();
@@ -1042,15 +1021,10 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
 
     for root in ["quire", "quoin"] {
         let id = format!("agent-ix/{root}");
-        // An operator can register any source as `agent-ix`. The default build
-        // installs nothing from it.
-        let installed = catalog_install(&site, &id);
-        if cfg!(feature = "catalog-writer") {
-            success(&installed);
-            assert_eq!(site.received(root, &set), common, "{root}");
-        } else {
-            refused_catalog_install(&installed);
-        }
+        // An operator can register any source as `agent-ix`, so the publisher
+        // alone assigns no setting to its modules.
+        success(&catalog_install(&site, &id));
+        assert_eq!(site.received(root, &set), common, "{root}");
         link_recorder(&site, &id, &[root]);
         let received = site.received(root, &set);
         let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();

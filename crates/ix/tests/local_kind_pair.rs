@@ -574,7 +574,7 @@ fn ephemeral_probe_child() -> Test {
 }
 
 #[test]
-#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
 #[trace("FR-185-AC-9")]
 fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);

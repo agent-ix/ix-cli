@@ -19,10 +19,9 @@ cargo run --locked -p ix-dist --example ix-dist -- archive --dir dist/candidate
 
 This is the small download, with `ix` alone. For the standard download, add
 `--catalog <directory>`. The directory holds `ix-index.json` and the module
-packages that it names, and `ix` reads them from `ix-catalog` beside itself. The
-command `ix install agent-ix/starter --offline` needs a build that accepts
-[marketplace installs](./update.md#marketplace-installs). Use one directory per
-kind of download, because both have the same file names.
+packages that it names, and `ix` reads them from `ix-catalog` beside itself, so
+`ix install agent-ix/starter --offline` works. Use one directory per kind of
+download, because both have the same file names.
 
 This writes `ix-<version>-<target>.tar.gz` and a `.json` record. The record has
 the source commit, the digests, the exact Git dependencies and the commands of
@@ -54,7 +53,7 @@ Linux x64 with macOS arm64 is refused. npm would also install that set on Linux
 arm64 and replace a working `ix` with one that can't start.
 
 Copy the archives and records of the set into one `dist/candidate`, then name the
-release that a rollback returns to:
+tag of the release that the candidate replaces. The tag must be in your checkout:
 
 ```sh
 cargo run --locked -p ix-dist --example ix-dist -- \
@@ -107,10 +106,12 @@ cargo run --locked -p ix-dist --example ix-dist -- \
   rollback --root ~/ix-candidate --revision <commit>
 ```
 
-The earlier binary must first read your current configuration, catalog sources,
-installed modules and trust decisions. If it can't, the rollback is refused and
-nothing changes. The check does not cover other project directories, so run it in
-the project that you use.
+The earlier binary must declare every state format of the active one, and it must
+first read your current configuration, catalog sources, installed modules and trust
+decisions. Otherwise the switch is refused and nothing changes. `rust-v0.1.0`
+declares no formats, so you cannot switch from a later candidate to it. The check
+covers the installed modules of every project. It reads project settings only from
+the current directory, so run it in the project that you use.
 
 ## Standard and optional commands
 

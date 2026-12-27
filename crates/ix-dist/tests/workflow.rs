@@ -84,6 +84,11 @@ fn the_release_workflow_builds_every_platform_and_publishes_nothing() -> Result<
     }
     let assemble = jobs.get("assemble").ok_or("no assemble job")?;
     assert_eq!(assemble.get("needs"), Some(&json!("archive")));
+    // Assembly resolves the previous release from its tag, which a shallow checkout lacks.
+    assert_eq!(
+        assemble.pointer("/steps/0/with/fetch-depth"),
+        Some(&json!(0))
+    );
     let packages = commands(assemble)?;
     let step = format!("{tool} assemble --dir dist/candidate --previous rust-v0.1.0");
     assert!(packages.contains(&step), "{packages}");

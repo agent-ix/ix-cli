@@ -80,6 +80,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # The manifest records the revision of the previous release tag.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust

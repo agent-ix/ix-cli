@@ -32,8 +32,7 @@ exact scope, lock, digests and provenance, and a name and version show none of
 them. An install that has only the setting is therefore refused and changes
 nothing. `ix link` ignores the setting, and a lock that contains linked content
 still needs an approval, because a directory can claim any name and version. A
-malformed value is refused when an install reads the setting. During the rollback
-window of FR-060 every catalog install is refused before that.
+malformed value is refused when an install reads the setting.
 
 The set updates and rolls back as one through its receipts.
 

@@ -402,48 +402,6 @@ fn assembled_masked_provisioning_authorizes_only_the_registered_request() -> io:
 }
 
 #[test]
-#[cfg(not(feature = "catalog-writer"))]
-#[trace("FR-060-AC-7")]
-fn an_assembled_catalog_install_refuses_before_network_with_or_without_credentials()
--> io::Result<()> {
-    let fixture = Fixture::new()?;
-    let root = fixture.roots.user();
-    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
-    let source = private("fixture", "agent-ix", fixture.endpoint("/index"), reference);
-    registry(root)
-        .add(source.clone())
-        .expect("register fixture");
-    let check = || -> io::Result<()> {
-        let refused = assembled_command(root, "install-diagnostic", source.id())?.output()?;
-        let diagnostic = String::from_utf8_lossy(&refused.stderr);
-        assert_eq!(
-            refused.status.code(),
-            Some(i32::from(Outcome::Refused.code())),
-            "{diagnostic}"
-        );
-        let record: serde_json::Value =
-            serde_json::from_slice(&refused.stderr).map_err(io::Error::other)?;
-        assert_eq!(record["kind"], "rollback_incompatible");
-        assert!(!diagnostic.contains(TOKEN));
-        assert!(!String::from_utf8_lossy(&refused.stdout).contains(TOKEN));
-        fixture.assert_no_request();
-        assert!(!root.join("module-lifecycle").try_exists()?);
-        Ok(())
-    };
-
-    check()?;
-    let input = format!("{TOKEN}\r");
-    let mut set = assembled_command(root, "set", source.id())?;
-    let provisioned = credential_pty::prompt(&mut set, Some(input.as_bytes()), TOKEN)?;
-    assert!(provisioned.status.success(), "{}", provisioned.terminal);
-    check()
-}
-
-#[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to reach authenticated index and package reads"
-)]
 #[trace("FR-116-AC-3", "FR-083-AC-1", "FR-115-AC-2")]
 fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() -> io::Result<()> {
     let fixture = Fixture::new()?;

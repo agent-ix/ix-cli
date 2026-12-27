@@ -84,8 +84,6 @@ lifecycle_codes! {
     RetirementUnconfirmed => "retirement_unconfirmed",
     /// Persisted state is malformed or inconsistent.
     StateInvalid => "state_invalid",
-    /// The pinned rollback reader cannot preserve this publication's authority.
-    RollbackIncompatible => "rollback_incompatible",
     /// Storage cannot provide the required guarantees.
     StorageUnavailable => "storage_unavailable",
     /// Cancellation arrived before publication.

@@ -32,7 +32,7 @@ enum Operation {
     Assemble {
         #[arg(long)]
         dir: PathBuf,
-        /// Release tag that a rollback returns to
+        /// Tag of the release that this candidate replaces
         #[arg(long)]
         previous: String,
     },

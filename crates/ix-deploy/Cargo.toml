@@ -31,8 +31,6 @@ yaml_serde = "0.10.7"
 zeroize = "1.8.2"
 
 [features]
-# The draft writer of ix-marketplace, which installs from a catalog.
-catalog-writer = ["ix-marketplace/catalog-writer-draft"]
 # Test doubles for the crates that compose this provider.
 synthetic = []
 

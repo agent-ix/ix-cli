@@ -29,6 +29,8 @@ mod invariants;
 mod recovery_link;
 #[path = "lifecycle/recovery_marker.rs"]
 mod recovery_marker;
+#[path = "lifecycle/registered.rs"]
+mod registered;
 #[path = "lifecycle/reopened_authority.rs"]
 mod reopened_authority;
 #[path = "lifecycle/review_regressions.rs"]
@@ -51,7 +53,7 @@ use recovery_link::LinkRelease;
 
 #[test]
 #[trace("FR-060-AC-8", "FR-214-AC-11")]
-fn receipt_window_compares_exact_retained_contents_and_validates_native_manifests() {
+fn a_switch_compares_exact_retained_contents_and_validates_native_manifests() {
     let fixture = Fixture::new();
     canonical::native_link(&fixture);
     let scope = fixture.scope_directory();
@@ -62,21 +64,21 @@ fn receipt_window_compares_exact_retained_contents_and_validates_native_manifest
         .join(format!("{}.json", current.get("id").unwrap()));
     let mut generation: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let guard = ix_marketplace::lifecycle::rollback_guard(&fixture.root).unwrap();
+    let guard = ix_marketplace::lifecycle::switch_guard(&fixture.root).unwrap();
     *generation
         .pointer_mut("/receipts/0/origin/directory")
         .unwrap() = json!(fixture.root.join("another"));
     fs::write(&path, generation.to_string()).unwrap();
     assert_eq!(
         guard.confirm().unwrap_err().code(),
-        LifecycleCode::RollbackIncompatible
+        LifecycleCode::ScopeChanged
     );
     drop(guard);
     *generation.pointer_mut("/receipts/0/manifest").unwrap() = json!({"malformed":true});
     fs::write(&path, generation.to_string()).unwrap();
     let before = fixture::files(&fixture.root);
     assert_eq!(
-        ix_marketplace::lifecycle::rollback_guard(&fixture.root)
+        ix_marketplace::lifecycle::switch_guard(&fixture.root)
             .unwrap_err()
             .code(),
         LifecycleCode::StateInvalid
@@ -94,6 +96,7 @@ fn receipt_fields(
         .unwrap()
 }
 
+/// Links a module, and returns the path of its generation and the version 1 form of it.
 fn linked_receipt(fixture: &Fixture) -> (std::path::PathBuf, serde_json::Value) {
     let installer = fixture.installer();
     let link = installer
@@ -116,13 +119,14 @@ fn linked_receipt(fixture: &Fixture) -> (std::path::PathBuf, serde_json::Value) 
         .scope_directory()
         .join("generations")
         .join(format!("{}.json", result.generation));
-    let snapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut snapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    history::to_version_one(&mut snapshot);
     (path, snapshot)
 }
 
 #[test]
-#[trace("FR-060-AC-5", "FR-060-AC-7", "FR-214-AC-11")]
-fn receipt_window_reads_link_shapes_without_rewriting_them() {
+#[trace("FR-060-AC-5", "FR-060-AC-9")]
+fn earlier_link_shapes_are_usable_and_reclaim_does_not_rewrite_them() {
     let fixture = Fixture::new();
     let (path, mut snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();
@@ -141,10 +145,7 @@ fn receipt_window_reads_link_shapes_without_rewriting_them() {
         fs::write(&path, snapshot.to_string()).unwrap();
         let original = fixture::files(&fixture.root);
         assert_eq!(installer.bindings().unwrap(), before);
-        assert_eq!(
-            installer.reclaim().unwrap_err().code(),
-            LifecycleCode::RollbackIncompatible
-        );
+        installer.reclaim().unwrap();
         assert_eq!(fixture::files(&fixture.root), original);
     }
 }
@@ -157,7 +158,7 @@ fn receipt_window_reads_link_shapes_without_rewriting_them() {
     "FR-203-AC-6",
     "FR-203-AC-8"
 )]
-fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
+fn stored_receipt_unbound_catalog_cannot_bypass_its_release_decision() {
     use ix_marketplace::lifecycle::{ArtifactOrigin, ArtifactProvider, ArtifactRequest};
 
     let fixture = Fixture::new();
@@ -200,7 +201,7 @@ fn receipt_window_unbound_catalog_cannot_bypass_its_release_decision() {
 
 #[test]
 #[trace("FR-060-AC-5", "FR-060-AC-8", "FR-201-AC-3")]
-fn receipt_window_private_claim_cannot_grant_extra_process_variables() {
+fn stored_receipt_private_claim_cannot_grant_extra_process_variables() {
     let fixture = Fixture::new();
     let (path, mut snapshot) = linked_receipt(&fixture);
     let command = fixture.installer().bindings().unwrap().pop().unwrap();
@@ -265,7 +266,7 @@ fn first_party_catalog_candidate(
 
 #[test]
 #[trace("FR-060-AC-5", "FR-201-AC-3", "FR-200-AC-7")]
-fn receipt_window_private_approval_binds_the_exact_environment() {
+fn stored_receipt_private_approval_binds_the_exact_environment() {
     use ix_marketplace::lifecycle::{
         ArtifactLimits, ArtifactOrigin, ArtifactProvider, ArtifactRequest, CatalogArtifacts,
         Installer,
@@ -364,23 +365,9 @@ fn receipt_window_private_approval_binds_the_exact_environment() {
     assert_eq!(installer.bindings().unwrap(), Vec::new());
 }
 
-#[cfg(not(feature = "catalog-writer-draft"))]
-#[test]
-#[trace("FR-060-AC-7")]
-fn receipt_window_denies_catalog_install_before_the_first_write() {
-    let fixture = Fixture::new();
-    let package = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let installer = fixture.installer();
-    let lock = fixture.lock(&[&package]);
-    let before = fixture::files(&fixture.root);
-    let err = add(&installer, lock, true, &Uninterrupted).unwrap_err();
-    assert_eq!(err.code(), LifecycleCode::RollbackIncompatible);
-    assert_eq!(fixture::files(&fixture.root), before);
-}
-
 #[test]
 #[trace("FR-060-AC-4", "FR-060-AC-8")]
-fn receipt_window_rejects_partial_and_mismatched_extensions() {
+fn stored_receipt_rejects_partial_and_mismatched_extensions() {
     let fixture = Fixture::new();
     let (path, snapshot) = linked_receipt(&fixture);
     let installer = fixture.installer();
@@ -448,7 +435,6 @@ fn approval_refuses_a_changed_review_with_the_same_digest() {
     assert!(installer.list().unwrap().is_empty());
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-061-AC-3", "FR-061-AC-4", "FR-116-AC-2", "FR-116-AC-3")]
 fn offline_local_install_verifies_raw_bytes_and_rejects_unsafe_packages() {
@@ -777,7 +763,6 @@ fn same_predecessor_writers_cannot_both_publish_and_cancellation_has_two_boundar
     assert_eq!(installer.bindings().unwrap(), [binding]);
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-062-AC-6", "FR-117-AC-6")]
 fn resolver_emitted_member_only_edge_binds_the_retained_receipt() {

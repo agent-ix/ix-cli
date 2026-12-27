@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ix_dist::{Code, Record, archive, assemble, install, rollback};
 use ix_trace_rs::trace;
+use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 
@@ -60,6 +61,7 @@ impl Fixture {
         )?;
         fixture.git(&["init", "-q"])?;
         fixture.commit("previous")?;
+        fixture.git(&["tag", PREVIOUS])?;
         fs::write(fixture.path("state"), "1")?;
         Ok(fixture)
     }
@@ -134,6 +136,8 @@ esac
     }
 }
 
+/// Tag of the first commit in the fixture repository.
+const PREVIOUS: &str = "rust-v0.1.0";
 const FORMATS: &str = r#","state_formats":{"module-generations":1}"#;
 
 fn sha256(path: &Path) -> std::io::Result<String> {
@@ -233,7 +237,7 @@ fn records_that_disagree_or_changed_archives_make_no_packages() -> TestResult {
         edit(&mut changed);
         fs::write(&other, serde_json::to_vec(&changed)?)?;
         assert_eq!(
-            code(assemble(&repository, &directory, "rust-v0.1.0")),
+            code(assemble(&repository, &directory, PREVIOUS)),
             Some(Code::Mismatch)
         );
     }
@@ -248,7 +252,7 @@ fn records_that_disagree_or_changed_archives_make_no_packages() -> TestResult {
     bytes.push(0);
     fs::write(&file, bytes)?;
     assert_eq!(
-        code(assemble(&repository, &directory, "rust-v0.1.0")),
+        code(assemble(&repository, &directory, PREVIOUS)),
         Some(Code::Mismatch)
     );
     assert_eq!(
@@ -261,67 +265,190 @@ fn records_that_disagree_or_changed_archives_make_no_packages() -> TestResult {
 
 #[test]
 #[trace("FR-214-AC-4", "FR-214-AC-5", "FR-057-AC-2")]
-fn unpinned_revisions_do_not_authorize_a_switch() -> TestResult {
+fn a_switch_follows_the_declared_formats() -> TestResult {
     let fixture = Fixture::new()?;
     let root = fixture.path("root");
     let elsewhere = fixture.path("bin");
     fs::create_dir(&elsewhere)?;
     fs::write(elsewhere.join("ix"), "npm reference")?;
     let (previous, old) = fixture.archived("previous", "", 1)?;
-    install(&previous, &root)?;
     fixture.commit("candidate")?;
-    let (candidate, new) = fixture.archived("candidate", FORMATS, 2)?;
+    let (candidate, new) = fixture.archived("candidate", FORMATS, 1)?;
+    fixture.commit("later")?;
+    let (later, last) = fixture.archived("later", FORMATS, 2)?;
     let active = root.join("bin/ix");
-    let selected = fs::read_link(&active)?;
-    let bytes = fs::read(
-        root.join("revisions")
-            .join(&old.revision)
-            .join("record.json"),
-    )?;
-    // Neither equal versions nor two successful or two failing probes establish authority.
-    for state in ["1", "9"] {
-        fs::write(fixture.path("state"), state)?;
-        assert_eq!(code(install(&candidate, &root)), Some(Code::Incompatible));
-        assert_eq!(fs::read_link(&active)?, selected);
+    let selects = |record: &Record| -> TestResult {
         assert_eq!(
-            fs::read(
-                root.join("revisions")
-                    .join(&old.revision)
-                    .join("record.json")
-            )?,
-            bytes
+            fs::read_link(&active)?,
+            Path::new("../revisions").join(&record.revision).join("ix")
         );
-        assert_eq!(fs::read(fixture.path("state"))?, state.as_bytes());
+        assert_eq!(sha256(&active)?, record.binary_sha256);
+        Ok(())
+    };
+    for (directory, record) in [(&previous, &old), (&candidate, &new), (&later, &last)] {
+        install(directory, &root)?;
+        selects(record)?;
     }
-    fs::write(fixture.path("state"), "1")?;
-    fixture.commit("older format")?;
-    let (older, record) = fixture.archived("older", r#","state_formats":{"modules":0}"#, 9)?;
-    assert_eq!(code(install(&older, &root)), Some(Code::Incompatible));
+    rollback(&root, &new.revision)?;
+    selects(&new)?;
+    rollback(&root, &last.revision)?;
+    selects(&last)?;
 
-    assert_eq!(sha256(&active)?, old.binary_sha256);
-    for rejected in [&new, &record] {
-        assert!(!root.join("revisions").join(&rejected.revision).exists());
-    }
-    let reserve = fixture.path("another-installer");
-    install(&candidate, &reserve)?;
-    fs::rename(
-        reserve.join("revisions").join(&new.revision),
-        root.join("revisions").join(&new.revision),
-    )?;
-    assert_eq!(
-        code(rollback(&root, &new.revision)),
-        Some(Code::Incompatible)
-    );
-    assert_eq!(fs::read_link(&active)?, selected);
-    fs::remove_file(&active)?;
+    // A record without formats gives no evidence that its binary reads the later state.
+    let kept = |record: &Record| {
+        fs::read(
+            root.join("revisions")
+                .join(&record.revision)
+                .join("record.json"),
+        )
+    };
+    let records = (kept(&old)?, kept(&new)?, kept(&last)?);
     assert_eq!(
         code(rollback(&root, &old.revision)),
         Some(Code::Incompatible)
     );
-    assert!(!active.try_exists()?);
-    assert_eq!(fs::read_to_string(fixture.path("state"))?, "1");
-    assert_eq!(fs::read(elsewhere.join("ix"))?, b"npm reference");
+    selects(&last)?;
+    for (name, formats) in [
+        ("lower", r#","state_formats":{"module-generations":0}"#),
+        ("other", r#","state_formats":{"modules":2}"#),
+        ("absent", ""),
+    ] {
+        fixture.commit(name)?;
+        let (refused, record) = fixture.archived(name, formats, 9)?;
+        assert_eq!(
+            code(install(&refused, &root)),
+            Some(Code::Incompatible),
+            "{name}"
+        );
+        assert!(!root.join("revisions").join(&record.revision).exists());
+        selects(&last)?;
+    }
+    // Binaries that fail the same probe do not prove that either one reads the state.
+    fs::write(fixture.path("state"), "9")?;
+    fixture.commit("both fail")?;
+    let (refused, record) = fixture.archived("both-fail", FORMATS, 2)?;
+    assert_eq!(code(install(&refused, &root)), Some(Code::Incompatible));
+    assert!(!root.join("revisions").join(&record.revision).exists());
+    assert_eq!(
+        code(rollback(&root, &new.revision)),
+        Some(Code::Incompatible)
+    );
+    selects(&last)?;
+    assert_eq!(fs::read(fixture.path("state"))?, b"9");
+    assert_eq!((kept(&old)?, kept(&new)?, kept(&last)?), records);
+
+    fs::write(fixture.path("state"), "1")?;
     assert_eq!(code(rollback(&root, "absent")), Some(Code::Storage));
+    fs::remove_file(&active)?;
+    assert_eq!(
+        code(rollback(&root, &last.revision)),
+        Some(Code::Incompatible)
+    );
+    assert!(!active.try_exists()?);
+    assert_eq!(fs::read(elsewhere.join("ix"))?, b"npm reference");
+    Ok(())
+}
+
+const OPERATOR_TEST: &str = "a_switch_validates_catalog_trust_and_withdrawals_of_the_operator";
+
+/// Runs with the operator root of `IX_CONFIG_ROOT`, which only a new process can set.
+#[test]
+#[trace("FR-214-AC-4", "FR-214-AC-5")]
+fn a_switch_validates_catalog_trust_and_withdrawals_of_the_operator() -> TestResult {
+    if let Some(operator) = std::env::var_os("IX_DIST_OPERATOR") {
+        return switch_with_operator_state(Path::new(&operator));
+    }
+    let temporary = tempfile::tempdir()?;
+    let operator = temporary.path().join("operator");
+    fs::create_dir(&operator)?;
+    let output = Command::new(std::env::current_exe()?)
+        .args(["--exact", OPERATOR_TEST])
+        .env("IX_DIST_OPERATOR", &operator)
+        .env("IX_CONFIG_ROOT", &operator)
+        .env("HOME", temporary.path())
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    // The child wrote its state, so it did not finish early.
+    assert!(operator.join("marketplace").is_dir());
+    Ok(())
+}
+
+fn switch_with_operator_state(operator: &Path) -> TestResult {
+    let authority = operator.join("module-lifecycle/v1/authority.json");
+    let ledger = operator.join(format!("marketplace/withdrawals-{}.json", "ab".repeat(32)));
+    for path in [&authority, &ledger] {
+        fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+    }
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let trust = json!({
+        "version": 2, "root": operator, "serial": 1, "grants": [],
+        "trust": [{
+            "id": 1, "project": null, "origin": {"kind": "catalog"},
+            "artifact": {
+                "source": "fixture", "module": "fixture/tool", "version": "1.0.0",
+                "platform": "linux/x86_64", "digest": digest,
+            },
+        }],
+        "registrations": {"1": {
+            "registration": vec![7; 32], "party": "community", "review": null,
+            "assignments": [],
+        }},
+    })
+    .to_string();
+    let withdrawal = json!([{
+        "module": "fixture/tool", "version": "1.0.0", "digests": [digest],
+        "status": "blocked", "reason": "Broken", "revision": 1,
+    }])
+    .to_string();
+    fs::write(&authority, &trust)?;
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o600))?;
+    fs::write(authority.with_extension("lock"), "")?;
+    fs::write(&ledger, &withdrawal)?;
+
+    let fixture = Fixture::new()?;
+    let root = fixture.path("root");
+    let (first, old) = fixture.archived("first", "", 1)?;
+    install(&first, &root)?;
+    fixture.commit("second")?;
+    let (second, new) = fixture.archived("second", FORMATS, 1)?;
+    let selected = |record: &Record| -> TestResult {
+        assert_eq!(
+            fs::read_link(root.join("bin/ix"))?,
+            Path::new("../revisions").join(&record.revision).join("ix")
+        );
+        Ok(())
+    };
+    let later = trust.replace(r#""version":2"#, r#""version":9"#);
+    assert_ne!(later, trust);
+    let scope = operator
+        .join("module-lifecycle/v1/scopes")
+        .join("cd".repeat(32));
+    for (path, valid, malformed) in [
+        (&authority, Some(&*trust), r#"{"version":2}"#),
+        (&authority, Some(&*trust), &*later),
+        (&ledger, Some(&*withdrawal), "{}"),
+        (&scope.join("generations/1.json"), None, "{}"),
+    ] {
+        fs::create_dir_all(path.parent().ok_or("no parent")?)?;
+        fs::write(path, malformed)?;
+        assert_eq!(
+            code(install(&second, &root)),
+            Some(Code::Incompatible),
+            "{}: {malformed}",
+            path.display()
+        );
+        selected(&old)?;
+        assert!(!root.join("revisions").join(&new.revision).exists());
+        assert_eq!(fs::read_to_string(path)?, malformed);
+        match valid {
+            Some(valid) => fs::write(path, valid)?,
+            None => fs::remove_dir_all(&scope)?,
+        }
+    }
+    install(&second, &root)?;
+    selected(&new)?;
+    assert_eq!(fs::read_to_string(&authority)?, trust);
+    assert_eq!(fs::read_to_string(&ledger)?, withdrawal);
     Ok(())
 }
 
@@ -360,12 +487,12 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
     let other = directory.join(format!("ix-1.0.0-{}.json", opposite.target));
     fs::write(&other, serde_json::to_vec(&opposite)?)?;
     assert_eq!(
-        code(assemble(&repository, &directory, "rust-v0.1.0")),
+        code(assemble(&repository, &directory, PREVIOUS)),
         Some(Code::Platform)
     );
     assert_eq!(files(&directory)?, 3);
     fs::remove_file(&other)?;
-    let candidate = assemble(&repository, &directory, "rust-v0.1.0")?;
+    let candidate = assemble(&repository, &directory, PREVIOUS)?;
 
     let earlier = fixture.path("earlier");
     fs::create_dir_all(&earlier)?;
@@ -420,10 +547,10 @@ fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
 fn npm_installs_the_archived_binary_and_the_launcher_starts_only_a_fitting_one() -> TestResult {
     let fixture = Fixture::new()?;
     let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;
-    let candidate = assemble(&fixture.path("repo"), &directory, "rust-v0.1.0")?;
+    let candidate = assemble(&fixture.path("repo"), &directory, PREVIOUS)?;
     assert_eq!(
         candidate.previous.revision,
-        "c012d02de7b8696d8886e9439b9b6e83f3d8943f"
+        fixture.git(&["rev-parse", PREVIOUS])?
     );
     assert!(candidate.source_availability.starts_with("pending"));
     assert_eq!(candidate.platforms, std::slice::from_ref(&record));
@@ -533,7 +660,7 @@ fn a_catalog_travels_beside_the_binary_and_the_small_download_has_none() -> Test
     let names: Vec<_> = record.catalog.iter().map(|file| &*file.file).collect();
     assert_eq!(names, ["ix-index.json", "packages/flow.tar"]);
     install(&output, &fixture.path("root"))?;
-    assemble(&repository, &output, "rust-v0.1.0")?;
+    assemble(&repository, &output, PREVIOUS)?;
     let installed = fixture.path("root/bin/ix").canonicalize()?;
     let beside = installed.with_file_name("ix-catalog");
     assert_eq!(fs::read(beside.join("packages/flow.tar"))?, b"package");

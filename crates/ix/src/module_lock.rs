@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::ArgMatches;
-use ix_marketplace::lifecycle::{InstallPlan, LifecycleCode, LifecycleError};
+use ix_marketplace::lifecycle::{LifecycleCode, LifecycleError};
 use ix_marketplace::{InstallScope, Marketplace, NativeFetcher};
 use ix_trace_rs::implements;
 
@@ -18,7 +18,7 @@ use crate::dispatch::{InvocationOutput, write_output};
 use crate::lifecycle::{artifact_access, project_directory, resolve, write_json};
 use crate::secrets::catalog::{CatalogCredentials, catalog_cache, configured_sources};
 
-#[implements("FR-115-AC-8", "FR-115-AC-9")]
+#[implements("FR-115-AC-8")]
 pub(crate) fn run(
     args: &ArgMatches,
     fetcher: fn() -> NativeFetcher<'static>,
@@ -29,8 +29,6 @@ pub(crate) fn run(
         .ok_or(HostError::InvalidInvocation("An output file is required."))?;
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
-    // A lock that this build refuses to install would mislead.
-    InstallPlan::check_catalog_install(roots.user())?;
     std::fs::create_dir_all(roots.user()).map_err(|_| {
         LifecycleError::new(
             LifecycleCode::StorageUnavailable,
