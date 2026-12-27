@@ -150,12 +150,58 @@ The first Rust release has no configured live identity backend. Its `ix local
 auth` group and `agent-ix/auth` module commands are unavailable. The retained
 auth documentation describes the contract and planned integration only.
 
-## Before a public release
+## Publish on npm
 
-1. The owner approves the license and source availability. Until then
-   `candidate.json` says that the decision is pending, and npm refuses to publish
-   the packages because they are marked `private`.
-2. The version is higher than 0.10.3, the last TypeScript version on npm.
-3. The candidate is rebuilt from the release commit on every supported platform.
-4. The TypeScript `ix`, the npm `latest` tag and other tools that install `ix`
-   change only when the owner says so.
+A publication uses the archives of one successful run of the workflow
+[Native release candidate](../.github/workflows/release-native.yml) on `main`.
+Before it:
+
+- The owner's approval of the license and source availability is recorded, and you
+  have its link. Without the link, `candidate.json` says `pending` and the packages
+  are marked `private`, so npm refuses them.
+- The version in `crates/ix/Cargo.toml` is a release above 0.10.3, the last
+  TypeScript version, and npm does not have it.
+
+Then run the workflow [Release to npm](../.github/workflows/release.yml) on `main` with
+the run ID and the link. It makes the packages again with the approval and compares them
+with npmjs. It uploads them only if you select `publish`. If an upload fails, run it
+again: it skips the packages that npmjs already has.
+
+Each package gets the tag `next`. No installation follows that tag by itself. To use
+the version, name the tag:
+
+```sh
+npm install -g --@agent-ix:registry=https://registry.npmjs.org/ @agent-ix/ix@next
+```
+
+To keep the TypeScript `ix` on `PATH` beside it, add `--prefix ~/ix-next` and start
+`~/ix-next/bin/ix`.
+
+### First publication of a platform package
+
+npm accepts the identity of a workflow only for a package that exists and names that
+workflow as its Trusted Publisher. For a new platform package, an owner of the npm
+organization therefore does this once:
+
+1. Run the workflow without `publish` and download its artifact `npm-packages`.
+2. In a checkout of the candidate's commit, sign in and upload:
+
+   ```sh
+   npm login --registry=https://registry.npmjs.org/
+   cargo run --locked -p ix-dist --example ix-dist -- publish --dir <artifact directory>
+   ```
+
+3. In the settings of each of the five packages on npmjs, name the repository
+   `agent-ix/ix-cli` and the workflow `release.yml` as the Trusted Publisher.
+
+### Switch every user
+
+The owner of the package moves `latest`:
+
+```sh
+npm dist-tag add @agent-ix/ix@<version> latest --@agent-ix:registry=https://registry.npmjs.org/
+```
+
+From then on `npm install -g @agent-ix/ix`, `npm update -g` and `ix update` install the
+Rust `ix`. The platform packages need no tag, because the launcher names their exact
+version. Correct a defect with a higher version, published and tagged in the same way.
