@@ -92,13 +92,10 @@ already marks it if the catalog states the requirement. Run `ix update`, then tr
 again. After an update, `ix` prints the `ix rollback` command that restores the
 earlier versions.
 
-To install without a terminal, name one exact catalog release:
-
-```sh
-IX_APPROVED_RELEASE=agent-ix/quire@1.2.0 ix install agent-ix/quire
-```
-
-The variable has no effect on `ix link`, which always asks.
+Installing from a catalog always needs an approval at a terminal, because you
+approve the exact files and their source. The variable `IX_APPROVED_RELEASE` names
+only a version and does not replace this approval. An install without a terminal is
+refused and changes nothing. `ix link` also always asks.
 
 `ix` reads the official catalog and your registered sources. While the official
 catalog has no index, `ix` skips it with a note. A download that carries modules in

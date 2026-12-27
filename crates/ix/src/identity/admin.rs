@@ -869,6 +869,7 @@ mod tests {
                         return Ok(CommandResult {
                             code: Some(1),
                             stdout: Vec::new(),
+                            stderr: Vec::new(),
                         });
                     }
                     Vec::new()
@@ -883,6 +884,7 @@ mod tests {
             Ok(CommandResult {
                 code: Some(0),
                 stdout: bytes,
+                stderr: Vec::new(),
             })
         }
 
