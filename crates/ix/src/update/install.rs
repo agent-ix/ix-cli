@@ -3,11 +3,16 @@
 
 //! Cargo delegation with verification and restore of the previous binary (FR-140, FR-141).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
+pub(crate) use super::journal::Recovery;
+use super::journal::{self, JournalError, Phase, Transaction};
+use super::owner::{CargoInstall, REPOSITORY, Unconfirmed, read_receipt};
+use crate::dispatch::VersionReport;
+use crate::probe::{ProbeError, version_output};
 use ix_cli_kit::Outcome;
 use ix_cli_kit::self_update::{
     InstallSource, SelfUpdateConfig, SelfUpdateError, SelfUpdateOpts, SelfUpdateReport,
@@ -17,11 +22,6 @@ use ix_marketplace::GitRevision;
 use ix_marketplace::execution::Deferral;
 use ix_trace_rs::implements;
 use ix_ui::{DiagnosticFields, Record, Severity};
-use tempfile::TempPath;
-
-use super::owner::{CargoInstall, REPOSITORY, Unconfirmed, read_receipt};
-use crate::dispatch::VersionReport;
-use crate::probe::{ProbeError, version_output};
 
 pub(crate) const RELEASES: &str = "https://github.com/agent-ix/ix-cli/releases";
 const VERIFY_LIMIT: Duration = Duration::from_secs(10);
@@ -65,12 +65,8 @@ pub(crate) enum UpdateError {
         reason: Rejection,
         previous: GitRevision,
     },
-    #[error("The update was rejected ({reason}), and the previous IX could not be restored ({}).", .source.kind())]
-    RestoreFailed {
-        reason: Rejection,
-        copy: PathBuf,
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Recovery(#[from] JournalError),
 }
 
 impl UpdateError {
@@ -78,18 +74,18 @@ impl UpdateError {
         match self {
             Self::Offline => "update_offline",
             Self::Backup(_) | Self::Manager(_) => "update_failed",
+            Self::Recovery(JournalError::Busy) => "update_in_progress",
+            Self::Recovery(_) => "update_interrupted",
             Self::RolledBack { .. } => "update_rolled_back",
-            Self::RestoreFailed { .. } => "update_restore_failed",
         }
     }
 
     pub(crate) const fn outcome(&self) -> Outcome {
         match self {
-            Self::Offline => Outcome::Refused,
-            Self::Backup(_)
-            | Self::Manager(_)
-            | Self::RolledBack { .. }
-            | Self::RestoreFailed { .. } => Outcome::Internal,
+            Self::Offline | Self::Recovery(JournalError::Busy) => Outcome::Refused,
+            Self::Backup(_) | Self::Manager(_) | Self::RolledBack { .. } | Self::Recovery(_) => {
+                Outcome::Internal
+            }
         }
     }
 
@@ -100,7 +96,7 @@ impl UpdateError {
     ) -> T {
         let message = self.to_string();
         let copy = match self {
-            Self::RestoreFailed { copy, .. } => Some(copy.display().to_string()),
+            Self::Recovery(error) => error.path().map(|path| path.display().to_string()),
             _ => None,
         };
         let remedy = match self {
@@ -108,9 +104,13 @@ impl UpdateError {
             Self::Backup(_) => "Make Cargo's `bin` directory writable.".to_owned(),
             Self::Manager(_) => "Run `ix doctor update`, then retry.".to_owned(),
             Self::RolledBack { previous, .. } => reinstall_command(previous),
-            Self::RestoreFailed { .. } => {
-                "Move the kept copy over the installed `ix` executable.".to_owned()
+            Self::Recovery(JournalError::Busy) => {
+                "Wait for the active self-update to finish, then retry.".to_owned()
             }
+            Self::Recovery(JournalError::CopyMissing(_)) => {
+                "Restore the named recovery copy before retrying.".to_owned()
+            }
+            Self::Recovery(_) => "Inspect the named update journal before retrying.".to_owned(),
         };
         write(Record {
             severity,
@@ -163,46 +163,69 @@ pub(crate) fn check() -> Result<SelfUpdateReport, UpdateError> {
 pub(crate) fn install(install: &CargoInstall) -> Result<GitRevision, UpdateError> {
     // The private copy must be removed or restored even if the operator interrupts Cargo.
     let _deferral = Deferral::start().map_err(UpdateError::Backup)?;
-    let previous = keep_copy(&install.executable).map_err(UpdateError::Backup)?;
+    let mut transaction = Transaction::begin(&install.executable, &install.revision)?;
+    transaction.set_phase(Phase::Installing)?;
     let updated = run_for_source(&KIT, &SelfUpdateOpts::default(), InstallSource::Cargo);
-    let reason = match updated {
-        Ok(_) => match verify(install) {
-            Ok(revision) => return Ok(revision),
-            Err(reason) => reason,
-        },
-        Err(error) if same_contents(&previous, &install.executable).unwrap_or(false) => {
-            return Err(UpdateError::Manager(error));
+    match updated {
+        Ok(_) => {
+            transaction.set_phase(Phase::Verifying)?;
+            match verify(install) {
+                Ok(revision) => {
+                    transaction.cleanup()?;
+                    Ok(revision)
+                }
+                Err(reason) => {
+                    transaction.restore()?;
+                    Err(UpdateError::RolledBack {
+                        reason,
+                        previous: install.revision.clone(),
+                    })
+                }
+            }
         }
-        Err(_) => Rejection::Manager,
-    };
-    match previous.persist(&install.executable) {
-        Ok(()) => Err(UpdateError::RolledBack {
-            reason,
-            previous: install.revision.clone(),
-        }),
-        Err(error) => {
-            let copy = error.path.to_path_buf();
-            // Losing the only working copy would be worse than leaving a file behind.
-            let _ = error.path.keep();
-            Err(UpdateError::RestoreFailed {
-                reason,
-                copy,
-                source: error.error,
+        Err(error)
+            if same_contents(transaction.copy_path(), &install.executable).unwrap_or(false) =>
+        {
+            transaction.cleanup()?;
+            Err(UpdateError::Manager(error))
+        }
+        Err(_) => {
+            transaction.restore()?;
+            Err(UpdateError::RolledBack {
+                reason: Rejection::Manager,
+                previous: install.revision.clone(),
             })
         }
     }
 }
 
-fn keep_copy(executable: &Path) -> io::Result<TempPath> {
-    let directory = executable.parent().ok_or(io::ErrorKind::NotFound)?;
-    // The write handle closes here, because an open one prevents execution after a restore.
-    let copy = tempfile::Builder::new()
-        .prefix(".ix-previous-")
-        .tempfile_in(directory)?
-        .into_temp_path();
-    fs::copy(executable, &copy)?;
-    File::open(&copy)?.sync_all()?;
-    Ok(copy)
+pub(crate) fn inspect_recovery(
+    executable: &Path,
+) -> Result<Option<journal::Inspection>, UpdateError> {
+    Ok(journal::inspect(executable)?)
+}
+
+pub(crate) fn recover_before_owner_proof(
+    executable: &Path,
+) -> Result<Option<Recovery>, UpdateError> {
+    Ok(journal::recover(executable)?)
+}
+
+pub(crate) fn inspect_current() -> Result<Option<journal::Inspection>, UpdateError> {
+    let executable = std::env::current_exe().map_err(UpdateError::Backup)?;
+    inspect_recovery(&executable)
+}
+
+pub(crate) fn recover_current() -> Result<Option<Recovery>, UpdateError> {
+    let executable = std::env::current_exe().map_err(UpdateError::Backup)?;
+    recover_before_owner_proof(&executable)
+}
+
+fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
+    if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
+        return Ok(false);
+    }
+    Ok(fs::read(left)? == fs::read(right)?)
 }
 
 fn verify(install: &CargoInstall) -> Result<GitRevision, Rejection> {
@@ -217,11 +240,4 @@ fn verify(install: &CargoInstall) -> Result<GitRevision, Rejection> {
         return Err(Rejection::Revision);
     }
     Ok(receipt.revision)
-}
-
-fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
-    if fs::metadata(left)?.len() != fs::metadata(right)?.len() {
-        return Ok(false);
-    }
-    Ok(fs::read(left)? == fs::read(right)?)
 }
