@@ -6,14 +6,14 @@ Decided by the owner: the TypeScript is archived once the Rust replacement is in
 
 ## Who uses what
 
-From `package.json` files on default branches, 2026-12-25. Private consumers are recorded on the Linear ticket. Installs from npm outside the organisation can't be seen this way.
+From `package.json` files on default branches, checked again on 2026-12-27. Private consumers are recorded on the Linear ticket. Installs from npm outside the organisation can't be seen this way.
 
 | Package | Public consumers found | Replacement |
 | --- | --- | --- |
 | `@agent-ix/ix` (`apps/ix`) | users of `ix` | the Rust `ix` under the same package name (FR-205) |
 | `@agent-ix/ix-cli-local` | `apps/ix` | `ix-cluster`, `ix-deploy`, `ix-tunnel` |
 | `@agent-ix/ix-cli-elements` | `apps/ix` | `ix-elements` |
-| `@agent-ix/ix-cli-core` | the three packages above, `ix-flow` | `ix-cli-kit` |
+| `@agent-ix/ix-cli-core` | the three packages above | `ix-cli-kit` |
 | `@agent-ix/ts-plugin-kit` | `ix-cli-core` | none; drop |
 | `@agent-ix/ix-ui-cli` (in `ix-ui`) | the three `ix-cli` packages, `ix-cli-core` | `ix-ui` crate for `ix`; `ix-cli-kit` for other tools |
 
@@ -21,7 +21,7 @@ From `package.json` files on default branches, 2026-12-25. Private consumers are
 
 | Wave | Slice | Repository | Content |
 | --- | --- | --- | --- |
-| 1 | A | `ix-flow` | Leaves `ix-cli-core` with AGE-2371 |
+| 1 | A | `ix-flow` | Done: left `ix-cli-core` for a native runner (ix-flow#51, `d9acf315`) |
 | 1 | B | `cli-agent-evals` | Done: left `ix-cli-core` on a direct oclif adapter (cli-agent-evals#28, `dcbca294`) |
 | 1 | C | private consumers | See Linear |
 | 2 | D | `ix-cli` | Remove `apps/ix`, `packages/local`, `packages/elements`, the pnpm workspace and npm-only workflows; keep the FR-205 packaging and pinned compatibility fixtures; move or withdraw requirements. Deprecation notices for `@agent-ix/ix-cli-local`, `@agent-ix/ix-cli-elements` and the TypeScript versions of `@agent-ix/ix` only. |
@@ -31,7 +31,7 @@ From `package.json` files on default branches, 2026-12-25. Private consumers are
 
 Wave 1 is independent per repository. Wave 2 is one `ix-cli` change and one build. Wave 3 is in dependency order, one repository at a time.
 
-Status on 2026-12-27: `ix-flow` at `7c236731` still imports `ix-cli-core` in `src/native-cli.ts`, so slice A is open and slices E to G wait for it.
+Status on 2026-12-27: slices A and B are merged, and no public package manifest outside the packages to be retired names one of them. `ix-flow` keeps its own release 0.3.5 as a development dependency for comparison, so its lockfile still resolves `ix-cli-core` 0.12.0 from the registry. That needs the published version, not this source.
 
 All six packages are on npmjs (checked 2026-12-25), so each has a notice in one of the slices D to G. The Rust `ix` is published under the same name as the TypeScript one, so its notice names a version range that ends at the last TypeScript version.
 
