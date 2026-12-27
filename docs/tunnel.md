@@ -57,10 +57,10 @@ it.
 ```yaml
 version: 1
 connector:
-  organization: example-org
-  repository: charts/cloudflared
-  version: 1.2.3
-  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  organization: agent-ix
+  repository: helm-charts/cloudflared
+  version: 1.0.0
+  digest: sha256:3edfe3967d2615564de74062087e82c9dd7c286a866f1b97eff22c27a82d00b0
 edge:
   hosts: exact
   host_header: unchanged
@@ -73,10 +73,9 @@ routes:
 ```
 
 - `connector` pins a `cloudflared` chart that reads its token from a Secret and
-  forwards only `routing.hosts`. The chart of Agent IX does this from version
-  1.0.0. Its organization is `agent-ix` and its repository is
-  `helm-charts/cloudflared`. After `helm registry login ghcr.io`, this command
-  prints the `digest`:
+  forwards only `routing.hosts`. The example names the chart of Agent IX, which
+  does this from version 1.0.0. After `helm registry login ghcr.io`, this command
+  prints the `digest` of a version:
 
   ```sh
   helm pull oci://ghcr.io/agent-ix/helm-charts/cloudflared --version 1.0.0
