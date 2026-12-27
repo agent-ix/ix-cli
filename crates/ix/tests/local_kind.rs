@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! IT-003 on real Docker and kind: source deployment, halt, power and teardown.
+//! IT-003 on real Docker and kind: the lifecycle of a local environment.
 //!
-//! The run creates two clusters with unique names and deletes them when it ends.
-//! It never reads the operator's kubeconfig or configuration. Another run lets the
-//! throwaway command create and delete its own clusters. The two runs take turns, so
-//! that a host never carries the clusters of both.
+//! Most tests create two clusters with unique names and delete them when they end.
+//! No test reads the operator's kubeconfig or configuration. Another test lets the
+//! throwaway command create and delete its own clusters. The tests take turns, so
+//! that a host never carries the clusters of two.
 
 #![forbid(unsafe_code)]
 #![cfg(target_os = "linux")]
@@ -18,8 +18,14 @@
     reason = "failed fixture IO fails the test"
 )]
 mod approval;
+#[path = "local_kind/bootstrap.rs"]
+mod bootstrap;
 #[path = "support/package.rs"]
 mod package;
+#[path = "local_kind/plans.rs"]
+mod plans;
+#[path = "local_kind/published.rs"]
+mod published;
 #[path = "local_kind/rotation.rs"]
 mod rotation;
 #[path = "local_kind/shorthand.rs"]
@@ -27,11 +33,18 @@ mod shorthand;
 #[path = "support/stack.rs"]
 #[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
 mod stack;
+#[path = "local_kind/teardown.rs"]
+mod teardown;
+#[path = "local_kind/terminal.rs"]
+mod terminal;
+#[path = "local_kind/tunnel.rs"]
+mod tunnel;
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::thread;
@@ -165,24 +178,48 @@ struct Lab {
 
 impl Lab {
     fn create() -> Test<Self> {
+        let lab = Self::without_target()?;
+        lab.cluster(&lab.target, &[])?;
+        Ok(lab)
+    }
+
+    /// Create only the sentinel, for a test that creates its own target.
+    fn without_target() -> Test<Self> {
         let id = std::process::id();
         let lab = Self {
             root: TempDir::new()?,
             target: format!("ix-it-{id}-target"),
             sentinel: format!("ix-it-{id}-sentinel"),
         };
-        // The target is created last, so the sentinel is never current by accident.
-        for name in [&lab.sentinel, &lab.target] {
-            run(Command::new("kind")
-                .args(["create", "cluster", "--wait", "180s", "--name", name])
-                .arg("--kubeconfig")
-                .arg(lab.kubeconfig()))?;
-        }
+        lab.cluster(&lab.sentinel, &[])?;
         lab.chart("store", "data", STORE)?;
         lab.chart("api", "apps", API)?;
         fs::write(lab.path("dev/store/ix-local.secrets.yaml"), CONTRACT)?;
         fs::create_dir(lab.path("home"))?;
         Ok(lab)
+    }
+
+    /// Create one cluster, which becomes the current context.
+    fn cluster(&self, name: &str, flags: &[&str]) -> Test {
+        run(Command::new("kind")
+            .args(["create", "cluster", "--wait", "180s", "--name", name])
+            .args(flags)
+            .arg("--kubeconfig")
+            .arg(self.kubeconfig()))?;
+        Ok(())
+    }
+
+    /// Write one operator file below the user root. ix refuses one that others can read.
+    fn operator_file(&self, name: &str, text: &str) -> Test {
+        let file = self.path("config/ix").join(name);
+        let directory = file.parent().ok_or("a file without a directory")?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory)?;
+        fs::write(&file, text)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        Ok(())
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -208,21 +245,80 @@ impl Lab {
     }
 
     fn ix_with(&self, kubeconfig: &Path, args: &[&str]) -> Test<Output> {
-        Ok(Command::new(env!("CARGO_BIN_EXE_ix"))
-            .args(args)
+        Ok(self.command(args).env("KUBECONFIG", kubeconfig).output()?)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+        self.isolate(&mut command);
+        command.args(args);
+        command
+    }
+
+    /// Give one `ix` program the state of this operator.
+    fn isolate(&self, command: &mut Command) {
+        command
             .current_dir(self.root.path())
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("XDG_CACHE_HOME", self.path("cache"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_DATA_HOME", self.path("share"))
-            .env("KUBECONFIG", kubeconfig)
+            .env("KUBECONFIG", self.kubeconfig())
             .env("IX_DEV_DIR", self.path("dev"))
             .env("IX_KIND_CLUSTER_NAME", &self.target)
+            .env("IX_OFFICIAL_CATALOG", "off")
             .env("NO_COLOR", "1")
             .env_remove("DOCKER_CONTEXT")
-            .env_remove("IX_CONFIG_ROOT")
-            .output()?)
+            .env_remove("IX_CONFIG_ROOT");
+    }
+
+    /// Put a shell script in front of one provider, and return the `PATH` that finds it.
+    ///
+    /// The script ends with the real program, so every effect stays real. The variable
+    /// `lab` names the directory of the test.
+    fn shim(&self, program: &str, script: &str) -> Test<OsString> {
+        let path = std::env::var_os("PATH").ok_or("no PATH")?;
+        let real = std::env::split_paths(&path)
+            .map(|directory| directory.join(program))
+            .find(|file| file.is_file())
+            .ok_or("the provider is not on PATH")?;
+        let bin = self.path("shims").join(program);
+        fs::create_dir_all(&bin)?;
+        let file = bin.join(program);
+        fs::write(
+            &file,
+            format!(
+                "#!/bin/sh\nlab='{}'\n{script}\nexec '{}' \"$@\"\n",
+                self.root.path().display(),
+                real.display()
+            ),
+        )?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
+        Ok(std::env::join_paths(
+            std::iter::once(bin).chain(std::env::split_paths(&path)),
+        )?)
+    }
+
+    /// Wait until a condition holds that a running program brings about.
+    fn until(&self, what: &str, holds: impl Fn(&Self) -> Test<bool>) -> Test {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !holds(self)? {
+            if Instant::now() >= deadline {
+                return Err(format!("{what} did not happen in time").into());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    /// Run one route that is refused with this exit code, and return its diagnostics.
+    fn refused(&self, args: &[&str], code: i32) -> Test<String> {
+        let output = self.command(args).output()?;
+        if output.status.code() != Some(code) {
+            return Err(format!("ix {args:?}, expected {code}: {}", text(&output)).into());
+        }
+        Ok(text(&output))
     }
 
     /// Run one route that succeeds and return its standard output.
@@ -413,7 +509,10 @@ impl Drop for Lab {
     "FR-069-AC-3",
     "FR-190-AC-2",
     "FR-209-AC-2",
-    "FR-210-AC-6"
+    "FR-210-AC-6",
+    "FR-055-AC-7",
+    "FR-129-AC-1",
+    "IT-003-SC-06"
 )]
 fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     let _turn = host_turn()?;
@@ -469,8 +568,20 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         );
     }
 
+    // The tunnel starts with the cluster and fails, because no routing profile exists.
+    lab.operator_file("config.d/local.yaml", "tunnel:\n  autoStart: true\n")?;
+    let ingress = || {
+        lab.kubectl(
+            &lab.target,
+            &["get", "ingressclasses,ingress", "-A", "-o", "json"],
+        )
+    };
+    let routes = ingress()?;
+    let node_name = format!("{}-control-plane", lab.target);
     for action in ["stop", "stop"] {
-        lab.ix(&["local", "cluster", action])?;
+        let stopped = lab.ix(&["local", "cluster", action])?;
+        assert!(stopped.contains(&node_name), "{stopped}");
+        assert!(stopped.contains("Stopped all nodes."), "{stopped}");
     }
     let halted = lab.report()?;
     assert_eq!(halted.cluster.state, ClusterState::Halted);
@@ -480,10 +591,37 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
             reason: NotReadReason::ClusterHalted
         }
     );
+    let began = || {
+        run(Command::new("docker").args([
+            "inspect",
+            "--format",
+            "{{.State.StartedAt}}",
+            &node_name,
+        ]))
+    };
+    let mut starts = Vec::new();
     for action in ["start", "start"] {
-        lab.ix(&["local", "cluster", action])?;
+        let output = lab.command(&["local", "cluster", action]).output()?;
+        let shown = text(&output);
+        assert!(output.status.success(), "{shown}");
+        assert!(shown.contains(&node_name), "{shown}");
+        assert!(shown.contains("Started all nodes."), "{shown}");
+        assert!(
+            shown.contains("routing profile"),
+            "no tunnel warning: {shown}"
+        );
+        starts.push(began()?);
     }
+    assert_eq!(
+        starts.first(),
+        starts.last(),
+        "the second start restarted the node"
+    );
     assert_eq!(Lab::node_id(&lab.target)?, node);
+    assert_eq!(ingress()?, routes);
+    let cluster = lab.ix(&["local", "cluster", "status"])?;
+    assert!(cluster.contains(&node_name), "{cluster}");
+    lab.ready_report()?;
     assert_eq!(lab.marker()?.trim(), "from-chart");
     assert_eq!((lab.revisions("data")?, lab.revisions("apps")?), (1, 1));
 
