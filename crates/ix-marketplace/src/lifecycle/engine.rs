@@ -282,7 +282,12 @@ impl InstallPlan {
 
     /// Returns the exact source registration fingerprint presented for this module.
     #[must_use]
-    pub fn registration(&self, module: &ModuleId) -> Option<&[u8; 32]> {
+    pub fn registration_fingerprint(&self, module: &ModuleId) -> Option<String> {
+        self.registration(module)
+            .map(|binding| format!("sha256:{}", hex::encode(binding)))
+    }
+
+    fn registration(&self, module: &ModuleId) -> Option<&[u8; 32]> {
         self.registrations.get(module)
     }
 
