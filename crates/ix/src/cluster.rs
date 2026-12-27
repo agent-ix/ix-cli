@@ -14,10 +14,10 @@ use clap::ArgMatches;
 use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::{DiagnosticsFormat, Record};
 use ix_cluster::{
-    CertificateReport, Cluster, ClusterReason, ClusterState, ClusterStatus, CreateOutcome,
-    DownReport, Environment, Error, ErrorCode, Executor, Holder, LocalReport, NodeStatus, Observed,
-    Power, PowerFailure, PowerReport, PromptReply, Question, RefreshMode, SystemExecutor, Target,
-    UnhealthyPod,
+    CertificateReport, Cluster, ClusterCompletion, ClusterReason, ClusterState, ClusterStatus,
+    CreateOutcome, DownReport, Environment, Error, ErrorCode, Executor, Holder, LocalReport,
+    NodeStatus, Observed, Power, PowerFailure, PowerReport, PromptReply, Question, RefreshMode,
+    SystemExecutor, Target, UnhealthyPod,
 };
 use ix_config::{ConfigSnapshot, ConfigStore, LOCAL, LocalIngress};
 use ix_trace_rs::implements;
@@ -217,11 +217,15 @@ fn perform<E: Executor>(
             let roots = crate::config::invocation_roots(args)?;
             let mut tunnel = AutoStart::new(roots, executor, &credentials);
             let hook = auto_start.then_some(&mut tunnel as &mut dyn ix_cluster::TunnelHook);
-            let outcome = bound.power(Power::Start, hook);
+            let mut events = crate::events::AppEvents::default();
+            let outcome = bound.power_with_events(Power::Start, hook, &mut events);
+            validate_power_completion(&events, &outcome)?;
             render_power(output, route, bound.target().name(), outcome)
         }
         Route::Stop => {
-            let outcome = bound.power(Power::Stop, None);
+            let mut events = crate::events::AppEvents::default();
+            let outcome = bound.power_with_events(Power::Stop, None, &mut events);
+            validate_power_completion(&events, &outcome)?;
             render_power(output, route, bound.target().name(), outcome)
         }
         Route::Down => {
@@ -261,6 +265,41 @@ fn perform<E: Executor>(
                 &ingress.hosts,
             )
         }
+    }
+}
+
+/// Refuse to render a power result that disagrees with its terminal event.
+#[implements("FR-207-AC-1")]
+fn validate_power_completion(
+    events: &crate::events::AppEvents,
+    outcome: &Result<PowerReport, PowerFailure>,
+) -> Result<(), HostError> {
+    let Some(ClusterCompletion::Power(completion)) = events.cluster_completion() else {
+        return Err(HostError::InvalidInvocation(
+            "Cluster power did not emit a terminal event.",
+        ));
+    };
+    let matches = match outcome {
+        Ok(report) => {
+            let code = if report.api_ready == Some(false) {
+                Some(ErrorCode::Timeout)
+            } else if report.nodes.iter().any(|member| !member.outcome.verified()) {
+                Some(ErrorCode::Failed)
+            } else {
+                None
+            };
+            completion.nodes == report.nodes
+                && completion.api_ready == report.api_ready
+                && completion.code == code
+        }
+        Err(failure) => completion.code == Some(failure.code()),
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(HostError::InvalidInvocation(
+            "Cluster power terminal event disagrees with its result.",
+        ))
     }
 }
 

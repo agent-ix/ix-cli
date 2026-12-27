@@ -17,9 +17,10 @@ use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
 use ix_trace_rs::implements;
 use ix_tunnel::{
     Authority, ChartOrigin, Classification, ConnectorChart, ConnectorOutcome, Credentials,
-    DeferredCleanup, Error, ErrorCode, ExposeOutcome, Hostname, LegacyScope, PendingKind,
-    ProfileAuthority, ReconcileRow, RowOutcome, Selector, Settings, StartReport, StateStore,
-    StatusReport, Tunnel, TunnelDomain, Workload,
+    DeferredCleanup, Error, ErrorCode, ExposeOutcome, ExposureLifecycleState, Hostname,
+    LegacyScope, PendingKind, ProfileAuthority, ReconcileRow, RowOutcome, Selector, Settings,
+    StartReport, StateStore, StatusReport, Tunnel, TunnelDomain, TunnelOperation, TunnelOutcome,
+    TunnelReport, Workload,
 };
 use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
@@ -406,9 +407,45 @@ fn perform<E: Executor>(
             }
             Ok(code)
         }
-        Request::Status => render_status(output, &tunnel.status()?),
+        Request::Status => {
+            let mut events = crate::events::AppEvents::default();
+            let result = tunnel.status_with_events(&mut events);
+            let report =
+                terminal_tunnel_report(&events, TunnelOperation::Status, result.as_ref().err())?;
+            let status = result?;
+            if events.as_slice().len() != 1 || report.status.as_ref() != Some(&status) {
+                return Err(HostError::InvalidInvocation(
+                    "Tunnel status terminal event disagrees with its result.",
+                ));
+            }
+            render_status(output, &status)
+        }
         Request::Expose(selector, hostname) => {
-            let exposed = tunnel.expose(selector, hostname.clone())?;
+            let mut events = crate::events::AppEvents::default();
+            let result = tunnel.expose_with_events(selector, hostname.clone(), &mut events);
+            let report =
+                terminal_tunnel_report(&events, TunnelOperation::Expose, result.as_ref().err())?;
+            let exposed = result?;
+            let outcome = match exposed.outcome {
+                ExposeOutcome::Applied => TunnelOutcome::Applied,
+                ExposeOutcome::Unchanged => TunnelOutcome::Unchanged,
+            };
+            if report.release.as_ref() != Some(&exposed.key)
+                || report.exposure != Some(ExposureLifecycleState::Active)
+                || report.host.as_deref() != Some(exposed.host.as_str())
+                || report.outcome != Some(outcome)
+                || !report.withdrawn_hosts.is_empty()
+                || report.status.is_some()
+            {
+                return Err(HostError::InvalidInvocation(
+                    "Tunnel expose terminal event disagrees with its result.",
+                ));
+            }
+            if exposed.outcome == ExposeOutcome::Unchanged && events.as_slice().len() != 1 {
+                return Err(HostError::InvalidInvocation(
+                    "Unchanged tunnel exposure emitted lifecycle transitions.",
+                ));
+            }
             let summary = match exposed.outcome {
                 ExposeOutcome::Applied => {
                     "The release routes this host. Cloudflare DNS and edge routing are separate."
@@ -429,7 +466,25 @@ fn perform<E: Executor>(
             )
         }
         Request::Unexpose(selector) => {
-            let removed = tunnel.unexpose(selector)?;
+            let mut events = crate::events::AppEvents::default();
+            let result = tunnel.unexpose_with_events(selector, &mut events);
+            let report =
+                terminal_tunnel_report(&events, TunnelOperation::Unexpose, result.as_ref().err())?;
+            let removed = result?;
+            let withdrawn_hosts = removed
+                .hosts
+                .iter()
+                .map(|host| host.as_str().to_owned())
+                .collect::<Vec<_>>();
+            if report.release.as_ref() != Some(&removed.key)
+                || report.outcome != Some(TunnelOutcome::Removed)
+                || report.withdrawn_hosts != withdrawn_hosts
+                || report.status.is_some()
+            {
+                return Err(HostError::InvalidInvocation(
+                    "Tunnel unexpose terminal event disagrees with its result.",
+                ));
+            }
             let label = release_label(&removed.key.namespace, removed.key.name.as_str());
             let hosts = removed
                 .hosts
@@ -444,6 +499,42 @@ fn perform<E: Executor>(
             )
         }
     }
+}
+
+/// Read exactly one final event and verify the stable operation outcome.
+#[implements("FR-207-AC-1")]
+fn terminal_tunnel_report<'a>(
+    events: &'a crate::events::AppEvents,
+    operation: TunnelOperation,
+    error: Option<&Error>,
+) -> Result<&'a TunnelReport, HostError> {
+    let Some(crate::events::AppEvent::Tunnel(ix_tunnel::TunnelEvent::Finished(report))) =
+        events.as_slice().last()
+    else {
+        return Err(HostError::InvalidInvocation(
+            "Tunnel operation did not emit a terminal event.",
+        ));
+    };
+    let terminal_count = events
+        .as_slice()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                crate::events::AppEvent::Tunnel(ix_tunnel::TunnelEvent::Finished(_))
+            )
+        })
+        .count();
+    let expected_error = error.map(|error| error.code().as_str());
+    if terminal_count != 1
+        || report.operation != operation
+        || report.error.as_deref() != expected_error
+    {
+        return Err(HostError::InvalidInvocation(
+            "Tunnel terminal event disagrees with its operation result.",
+        ));
+    }
+    Ok(report)
 }
 
 fn release_label(namespace: &Namespace, name: &str) -> String {
