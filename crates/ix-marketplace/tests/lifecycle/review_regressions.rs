@@ -10,9 +10,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, CommitPhase,
-    ContributionBinding, FailurePoint, LifecycleCause, LifecycleCode, LifecycleControl,
-    LifecycleError, LocalArtifacts, ReceiptAction, TrustId, Uninterrupted,
+    ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, AuthorityStore, CommitPhase,
+    ContributionBinding, FailurePoint, Installer, LifecycleCause, LifecycleCode, LifecycleControl,
+    LifecycleError, LocalArtifacts, Publication, ReceiptAction, Revocation, Uninterrupted,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogErrorCode, CatalogIndex, CatalogRelease, CatalogSource, InstallScope,
@@ -21,22 +21,47 @@ use ix_marketplace::{
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
-use super::fixture::{Fault, Fixture, Manifest, Package, add, in_child, receipt_action, run_child};
+use super::canonical;
+use super::fixture::{
+    Fault, Fixture, FixtureAdmission, Manifest, Package, add, in_child, receipt_action, run_child,
+};
+
+#[path = "review_dependency_fixture.rs"]
+mod dependency;
+
+fn install_link(
+    fixture: &Fixture,
+    installer: &Installer<'_, FixtureAdmission>,
+    directory: &Path,
+    manifest: Manifest,
+    release: (&str, &str),
+    activate: bool,
+    control: &dyn LifecycleControl,
+) -> Result<Publication, LifecycleError> {
+    let candidate = installer.capture_link(directory, &Uninterrupted)?;
+    let package = Package::linked_release(candidate.digest(), release.0, release.1, manifest);
+    let plan = installer.plan(fixture.lock(&[&package]), activate, Some(&candidate))?;
+    installer.install(
+        &plan,
+        &plan.authorize(|_| true)?,
+        Some(candidate),
+        ArtifactAccess::Offline,
+        control,
+    )
+}
 
 #[test]
 #[trace("FR-064-AC-7")]
 fn restored_dependency_trust_requires_explicit_reactivation() {
     let fixture = Fixture::new();
-    fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
-    let installer = fixture.installer();
-    let original = add(
-        &installer,
-        fixture.catalog.resolve("profile"),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
+    let adapter = canonical::admission(&[]);
+    let authority = AuthorityStore::new(&fixture.catalog.scope);
+    let tool = dependency::directory(&fixture, "tool", "tool", "1.0.0");
+    let profile = dependency::directory(&fixture, "profile", "profile", "1.0.0");
+    let member = dependency::install(&fixture, &adapter, &authority, &tool, true).receipts[0];
+    let original = dependency::install(&fixture, &adapter, &authority, &profile, true);
+    dependency::pin_dependencies(&fixture, &[(original.receipts[0], member)]);
+    let installer = dependency::installer(&fixture, &adapter, &authority);
     let dependant = installer
         .bindings()
         .unwrap()
@@ -44,13 +69,29 @@ fn restored_dependency_trust_requires_explicit_reactivation() {
         .find(|binding| binding.module.name() == "profile")
         .unwrap();
 
-    fixture.trust.authorize_module("tool", None);
+    let row = installer
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.receipt == member)
+        .unwrap();
+    let origin = ArtifactOrigin::Link {
+        directory: tool.canonicalize().unwrap(),
+    };
+    let request = ArtifactRequest {
+        scope: &fixture.catalog.scope,
+        identity: &row.artifact,
+        origin: &origin,
+    };
+    authority
+        .revoke(&Revocation::Artifact(row.artifact.digest.clone()))
+        .unwrap();
     assert_eq!(
         installer.authorize(&dependant).err().unwrap().code(),
         LifecycleCode::TrustDenied
     );
-    fixture.trust.authorize_module("tool", Some(TrustId(21)));
-    let fresh = fixture.installer();
+    authority.trust(&[request]).unwrap();
+    let fresh = dependency::installer(&fixture, &adapter, &authority);
     assert_eq!(fresh.bindings().unwrap(), [] as [ContributionBinding; 0]);
     assert_eq!(
         fresh.authorize(&dependant).err().unwrap().code(),
@@ -67,7 +108,12 @@ fn restored_dependency_trust_requires_explicit_reactivation() {
         original.generation
     );
 
-    receipt_action(&fresh, ReceiptAction::Rollback, &original.receipts).unwrap();
+    receipt_action(
+        &fresh,
+        ReceiptAction::Rollback,
+        &[member, dependant.receipt],
+    )
+    .unwrap();
     let bindings = fresh.bindings().unwrap();
     assert_eq!(bindings.len(), 2);
     assert!(
@@ -96,13 +142,23 @@ fn visible_directories_and_renames_are_synced_on_retry() {
         FailurePoint::ContentSync,
     ] {
         let fixture = Fixture::new();
-        let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-        let lock = fixture.lock(&[&tool]);
+        let directory = fixture.link_dir("one");
+        let install = |activate, control: &dyn LifecycleControl| {
+            install_link(
+                &fixture,
+                &fixture.installer(),
+                &directory,
+                Manifest::command("linked"),
+                ("linked", "1.0.0"),
+                activate,
+                control,
+            )
+        };
         let state = fixture.root.join("module-lifecycle/v1");
         // The second attempt starts with the directory or renamed record already visible.
         for _ in 0..2 {
             let reopened = fixture.installer();
-            let error = add(&reopened, lock.clone(), true, &Fault(point)).unwrap_err();
+            let error = install(true, &Fault(point)).unwrap_err();
             assert_eq!(error.code(), LifecycleCode::StorageUnavailable);
             assert!(reopened.list().unwrap().is_empty());
             let scope = fixture.scope_directory();
@@ -123,13 +179,13 @@ fn visible_directories_and_renames_are_synced_on_retry() {
                 usize::from(point == FailurePoint::ContentSync),
             );
         }
-        let result = add(&fixture.installer(), lock.clone(), false, &Uninterrupted).unwrap();
+        let result = install(false, &Uninterrupted).unwrap();
         assert_eq!(result.phase, CommitPhase::Installed);
         assert_eq!(fixture.installer().list().unwrap().len(), 1);
 
         // The store and a retained object are confirmed again before another receipt.
         for point in [FailurePoint::DirectorySync, FailurePoint::ContentSync] {
-            let reuse = add(&fixture.installer(), lock.clone(), false, &Fault(point));
+            let reuse = install(false, &Fault(point));
             assert_eq!(reuse.unwrap_err().code(), LifecycleCode::StorageUnavailable);
         }
         assert_eq!(
@@ -199,9 +255,17 @@ fn exact_package_repairs_damaged_retained_content() {
 #[trace("FR-062-AC-1", "FR-115-AC-2")]
 fn receipt_approval_cannot_authorize_another_action() {
     let fixture = Fixture::new();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
-    let published = add(&installer, fixture.lock(&[&tool]), true, &Uninterrupted).unwrap();
+    let published = install_link(
+        &fixture,
+        &installer,
+        &fixture.link_dir("one"),
+        Manifest::command("linked"),
+        ("linked", "1.0.0"),
+        true,
+        &Uninterrupted,
+    )
+    .unwrap();
     let rollback = installer
         .receipt_plan(ReceiptAction::Rollback, &published.receipts)
         .unwrap();
@@ -242,12 +306,31 @@ fn receipt_approval_cannot_authorize_another_action() {
 #[trace("FR-062-AC-5")]
 fn rollback_applies_whole_selection_guards_in_order() {
     let fixture = Fixture::new();
-    let damaged = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let absent = fixture.publish("absent", "1.0.0", Manifest::command("absent"));
     let installer = fixture.installer();
-    let published = add(&installer, fixture.lock(&[&damaged]), true, &Uninterrupted).unwrap();
+    let tool_manifest = Manifest::command("tool");
+    let tool = fixture.link_dir_with("one", &tool_manifest);
+    let published = install_link(
+        &fixture,
+        &installer,
+        &tool,
+        tool_manifest,
+        ("tool", "1.0.0"),
+        true,
+        &Uninterrupted,
+    )
+    .unwrap();
     let file = fixture.installed_manifest();
-    let retired = add(&installer, fixture.lock(&[&absent]), false, &Uninterrupted).unwrap();
+    let absent_manifest = Manifest::command("absent");
+    let retired = install_link(
+        &fixture,
+        &installer,
+        &fixture.link_dir_with("absent", &absent_manifest),
+        absent_manifest,
+        ("absent", "1.0.0"),
+        false,
+        &Uninterrupted,
+    )
+    .unwrap();
     let removed = receipt_action(&installer, ReceiptAction::Uninstall, &retired.receipts).unwrap();
     let original = fs::read(&file).unwrap();
     fs::remove_file(&file).unwrap();
@@ -260,14 +343,17 @@ fn rollback_applies_whole_selection_guards_in_order() {
             .code(),
         LifecycleCode::ReceiptMissing
     );
-    fixture.trust.authorize_module("tool", None);
+    let denied = super::fixture::Trust::default();
+    denied.revoke(&tool);
+    let blocked = fixture
+        .catalog
+        .installer(&denied, &fixture.admission, &fixture.reservations);
     assert_eq!(
-        receipt_action(&installer, ReceiptAction::Rollback, &published.receipts)
+        receipt_action(&blocked, ReceiptAction::Rollback, &published.receipts)
             .unwrap_err()
             .code(),
         LifecycleCode::TrustDenied
     );
-    fixture.trust.authorize_module("tool", Some(TrustId(21)));
     assert_eq!(
         receipt_action(&installer, ReceiptAction::Rollback, &published.receipts)
             .unwrap_err()
@@ -299,16 +385,14 @@ fn rollback_applies_whole_selection_guards_in_order() {
 #[trace("FR-062-AC-5", "FR-064-AC-7")]
 fn superseded_dependency_trust_precedes_damaged_dependency_content() {
     let fixture = Fixture::new();
-    fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
-    let installer = fixture.installer();
-    let published = add(
-        &installer,
-        fixture.catalog.resolve("profile"),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
+    let adapter = canonical::admission(&[]);
+    let authority = AuthorityStore::new(&fixture.catalog.scope);
+    let tool = dependency::directory(&fixture, "tool", "tool", "1.0.0");
+    let profile = dependency::directory(&fixture, "profile", "profile", "1.0.0");
+    let member = dependency::install(&fixture, &adapter, &authority, &tool, true).receipts[0];
+    let published = dependency::install(&fixture, &adapter, &authority, &profile, true);
+    dependency::pin_dependencies(&fixture, &[(published.receipts[0], member)]);
+    let installer = dependency::installer(&fixture, &adapter, &authority);
     let bindings = installer.bindings().unwrap();
     let binding = |name: &str| {
         bindings
@@ -322,12 +406,32 @@ fn superseded_dependency_trust_precedes_damaged_dependency_content() {
         .start(|pin| Ok(pin.content().to_owned()))
         .unwrap();
     drop(pin);
-    fixture.trust.authorize_module("tool", Some(TrustId(21)));
-    fs::remove_file(content.join("manifest.json")).unwrap();
+    let row = installer
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.receipt == member)
+        .unwrap();
+    authority
+        .revoke(&Revocation::Artifact(row.artifact.digest.clone()))
+        .unwrap();
+    authority
+        .trust(&[ArtifactRequest {
+            scope: &fixture.catalog.scope,
+            identity: &row.artifact,
+            origin: &ArtifactOrigin::Link {
+                directory: tool.canonicalize().unwrap(),
+            },
+        }])
+        .unwrap();
+    fs::remove_file(content.join("ix-module.toml")).unwrap();
 
     for (selection, code) in [
         (vec![binding("profile").receipt], LifecycleCode::TrustDenied),
-        (published.receipts, LifecycleCode::ArtifactMismatch),
+        (
+            vec![binding("profile").receipt, member],
+            LifecycleCode::ArtifactMismatch,
+        ),
     ] {
         assert_eq!(
             receipt_action(&installer, ReceiptAction::Rollback, &selection)
@@ -346,41 +450,26 @@ fn superseded_dependency_trust_precedes_damaged_dependency_content() {
 #[trace("FR-062-AC-9")]
 fn rollback_requires_the_pinned_receipt_when_the_same_artifact_has_another_active_receipt() {
     let fixture = Fixture::new();
-    let required = fixture.publish("child", "1.0.0", Manifest::command("child"));
-    let alternate = fixture.publish("child", "2.0.0", Manifest::command("child"));
-    let tool = fixture.publish_with(
-        "tool",
-        "1.0.0",
-        Manifest::command("tool"),
-        &json!([
-            {"module":"fixture/child","version":">=1.0.0"}
-        ]),
+    let adapter = canonical::admission(&[]);
+    let authority = AuthorityStore::new(&fixture.catalog.scope);
+    let install = |directory, module, version, activate| {
+        let directory = dependency::directory(&fixture, directory, module, version);
+        dependency::install(&fixture, &adapter, &authority, &directory, activate)
+    };
+    let required = install("required", "child", "1.0.0", false).receipts[0];
+    let pinned = install("pinned", "tool", "1.0.0", false).receipts[0];
+    let parent = install("profile", "profile", "1.0.0", false).receipts[0];
+    let alternate = install("alternate", "child", "2.0.0", true).receipts[0];
+    let active = install("other-tool", "tool", "1.0.0", true);
+    dependency::pin_dependencies(
+        &fixture,
+        &[
+            (pinned, required),
+            (parent, pinned),
+            (active.receipts[0], alternate),
+        ],
     );
-    fixture.publish("profile", "1.0.0", Manifest::profile("tool"));
-    let installer = fixture.installer();
-    let mut lock: Value =
-        serde_json::to_value(fixture.lock_with_edges(&[&tool, &required], &["child"])).unwrap();
-    let profile_alone: Value = serde_json::to_value(fixture.catalog.resolve("profile")).unwrap();
-    let artifacts = lock.get_mut("artifacts").unwrap().as_array_mut().unwrap();
-    let profile_node = profile_alone
-        .get("artifacts")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|node| node.pointer("/artifact/module").unwrap() == "fixture/profile")
-        .unwrap();
-    artifacts.push(profile_node.clone());
-    *lock.get_mut("roots").unwrap() = json!(["fixture/profile"]);
-    let lock = ResolutionLock::decode(lock.to_string().as_bytes(), &fixture.catalog.scope).unwrap();
-    let retained = add(&installer, lock, false, &Uninterrupted).unwrap();
-    let active = add(
-        &installer,
-        fixture.lock_with_edges(&[&tool, &alternate], &["child"]),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
+    let installer = dependency::installer(&fixture, &adapter, &authority);
     let rows = installer.list().unwrap();
     let profile = rows
         .iter()
@@ -409,7 +498,12 @@ fn rollback_requires_the_pinned_receipt_when_the_same_artifact_has_another_activ
         installer.scope_plan().unwrap().generation(),
         active.generation
     );
-    receipt_action(&installer, ReceiptAction::Rollback, &retained.receipts).unwrap();
+    receipt_action(
+        &installer,
+        ReceiptAction::Rollback,
+        &[required, pinned, parent],
+    )
+    .unwrap();
     let current = installer
         .bindings()
         .unwrap()
@@ -746,7 +840,6 @@ impl LifecycleControl for ReclaimWhenStaged<'_> {
 fn second_process_reclaims_only_abandoned_stages() {
     let fixture = Fixture::new();
     let installer = fixture.installer();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
 
     fixture.link_dir("abandoned");
     run_child("review_regressions::abandon_stage_child", &fixture.root);
@@ -765,7 +858,17 @@ fn second_process_reclaims_only_abandoned_stages() {
         root: &fixture.root,
         live: Cell::new(0),
     };
-    let published = add(&installer, fixture.lock(&[&tool]), true, &control).unwrap();
+    let tool = Manifest::command("tool");
+    let published = install_link(
+        &fixture,
+        &installer,
+        &fixture.link_dir_with("install", &tool),
+        tool,
+        ("tool", "1.0.0"),
+        true,
+        &control,
+    )
+    .unwrap();
     assert_eq!(published.phase, CommitPhase::Active);
     assert_eq!(control.live.get(), 2);
 
@@ -900,23 +1003,30 @@ fn verified_artifacts_that_disagree_with_locked_declarations_publish_nothing() {
 #[trace("FR-115-AC-3", "FR-115-AC-4")]
 fn inactive_installs_and_exact_receipt_selection_preserve_the_active_version() {
     let fixture = Fixture::new();
-    let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
     let installer = fixture.installer();
-    let selected = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+    let tool = Manifest::command("tool");
+    let first = fixture.link_dir_with("first", &tool);
+    let second = fixture.link_dir_with("second", &tool);
+    fs::write(second.join("payload.txt"), "version 2").unwrap();
+    let install = |directory, version, activate, control: &dyn LifecycleControl| {
+        install_link(
+            &fixture,
+            &installer,
+            directory,
+            Manifest::command("tool"),
+            ("tool", version),
+            activate,
+            control,
+        )
+    };
+    let selected = install(&first, "1.0.0", true, &Uninterrupted).unwrap();
     assert_eq!(selected.phase, CommitPhase::Active);
     let bindings = installer.bindings().unwrap();
 
-    let interrupted = add(
-        &installer,
-        fixture.lock(&[&second]),
-        true,
-        &Fault(FailurePoint::Installed),
-    )
-    .unwrap_err();
+    let interrupted = install(&second, "2.0.0", true, &Fault(FailurePoint::Installed)).unwrap_err();
     let retained = interrupted.committed().unwrap().clone();
     assert_eq!(retained.phase, CommitPhase::Installed);
-    let repeated = add(&installer, fixture.lock(&[&second]), false, &Uninterrupted).unwrap();
+    let repeated = install(&second, "2.0.0", false, &Uninterrupted).unwrap();
     assert_eq!(repeated.phase, CommitPhase::Unchanged);
     assert_eq!(repeated.receipts, retained.receipts);
     assert_eq!(installer.bindings().unwrap(), bindings);

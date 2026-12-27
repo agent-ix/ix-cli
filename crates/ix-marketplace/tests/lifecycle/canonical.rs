@@ -474,14 +474,20 @@ fn a_community_source_cannot_claim_a_reserved_route_even_with_the_assigned_ident
     let node = lock.artifacts().first().unwrap();
     let routes = [(vec!["tool".to_owned()], node.identity().module.clone())].into();
     let adapter = admission(&[]).with_reserved_routes(routes);
-    let installer = installer(&fixture, &adapter);
-    let error = add(&installer, lock, true, &Uninterrupted).unwrap_err();
+    let directory = fixture.link_dir("candidate");
+    fs::write(directory.join(MANIFEST), TOOL).unwrap();
+    let mut linked_identity = node.identity().clone();
+    linked_identity.source = ix_marketplace::CatalogSourceId::try_new("local-link").unwrap();
+    adapter
+        .module(&fixture.reservations, &linked_identity, &directory)
+        .unwrap();
+    let error = adapter
+        .module(&fixture.reservations, node.identity(), &directory)
+        .unwrap_err();
     assert_eq!(
         error.cause(),
         Some(LifecycleCause::Manifest(ManifestErrorCode::ReservedRoute))
     );
-    assert!(installer.list().unwrap().is_empty());
-    assert_inert(&fixture.root);
 }
 
 #[test]
