@@ -42,6 +42,18 @@ The admitted objects follow the same ownership, precondition, prune, request and
 
 IX admits the profile by these objects and not by a chart version. A chart with the earlier pod exec role is refused. Admission of the chart does not enable a sign-in route: the routine routes still require the contract reply of [FR-152](./FR-152-admit-scoped-identity-provider.md).
 
+### Replace a release with the earlier pod exec role
+
+An `auth` release can record the earlier Role `auth/identity-admin-exec` and RoleBinding `auth/ix-cli-admin-exec`. IX reads the objects of a release from its deployed Helm revision, so it shall refuse to upgrade or halt such a release. The refusal stays after a manual deletion of the two objects, because the revision still names them.
+
+The supported route is one upgrade with Helm itself, under an elevated context:
+
+1. Upgrade the release `auth` in the namespace `auth` to a chart that renders the complete profile. Keep the release. Helm removes the two earlier objects and adds the profile.
+2. Repeat a failed upgrade with Helm until the new revision is deployed. Until then the older revision decides.
+3. Replace the operator ServiceAccount with [`ix local auth kubeconfig rotate`](./FR-045-auth-kubeconfig-rotate.md), because the ServiceAccount and its earlier tokens survive the upgrade.
+
+When the deployed revision renders the complete profile, IX shall upgrade and halt the release as usual, also when an older revision names the earlier objects. IX has no admission for the earlier role and does not convert the release.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
@@ -51,10 +63,12 @@ IX admits the profile by these objects and not by a chart version. A chart with 
 | FR-215-AC-3 | A render without any one listed object, and with the others, refuses the plan with zero writes. | Test |
 | FR-215-AC-4 | The complete profile under another release name or namespace, and under a module release named `auth/auth`, is refused. An unlisted Role, ClusterRole or `system` object in the release `auth/auth` is refused. The earlier pod exec role is refused. | Test |
 | FR-215-AC-5 | An existing listed object that another owner created survives, and the plan makes zero writes. | Test |
+| FR-215-AC-6 | With a deployed revision that records the earlier pod exec role, an apply of the complete profile and a halt are each refused with zero writes, also after the Role is deleted. After Helm deploys a revision with the complete profile, an apply and a halt succeed. | Test |
 
 ## Dependencies
 
 - [Deployment effects](./FR-112-admit-deployment-effects.md) define the general admission and ownership rules.
 - [Helm request gate](./FR-160-gate-helm-api-requests.md) applies the admission to each request.
 - [Operator profile](./FR-150-verify-operator-kubernetes-profile.md) verifies the resulting rights at issuance.
+- [Kubeconfig rotation](./FR-045-auth-kubeconfig-rotate.md) ends the upgrade route.
 - [ADR-003](../../architecture/ADR-003-scoped-operator-identity.md) records the transport and the separation.
