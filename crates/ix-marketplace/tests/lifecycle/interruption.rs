@@ -17,7 +17,8 @@ use ix_marketplace::lifecycle::{
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
-use super::fixture::{CHILD_ROOT, Catalog, Fault, Fixture, FixtureAdmission, Manifest, Trust, add};
+use super::fixture::{CHILD_ROOT, Catalog, Fault, Fixture, FixtureAdmission, Manifest, Trust};
+use super::recovery_link::LinkRelease;
 
 const CHILD_STOP: &str = "IX_INSTALLER_TEST_STOP";
 /// Exit status of the first [`POINTS`] boundary. The test harness uses lower ones.
@@ -96,31 +97,45 @@ fn saved_intent(root: &Path) -> PathBuf {
     root.with_file_name("saved-intent.json")
 }
 
-fn publish(fixture: &Fixture, version: &str) {
-    fixture.publish("child", version, Manifest::command("child"));
-    let dependency = json!([{"module":"fixture/child","version":format!("={version}")}]);
-    fixture.publish_with("tool", version, Manifest::command("tool"), &dependency);
+fn manifest() -> Manifest {
+    Manifest::declaring(json!([
+        {"key":{"kind":"command","name":"tool"},"members":[]},
+        {"key":{"kind":"profile","name":"development"},"members":[]},
+    ]))
 }
 
 /// A state root on which the operation can run.
 fn prepare(operation: Operation) -> Fixture {
     let fixture = Fixture::new();
-    publish(&fixture, "1.0.0");
+    let first = LinkRelease::publish(&fixture, "tool", "1.0.0", manifest());
     if operation == Operation::FirstInstall {
         return fixture;
     }
-    let install = |control: &dyn LifecycleControl| {
-        let lock = fixture.catalog.resolve("tool");
-        add(&fixture.installer(), lock, true, control)
-    };
-    install(&Uninterrupted).unwrap();
+    let installer = fixture.installer();
+    first
+        .install(&installer, &fixture.catalog, true, &Uninterrupted)
+        .unwrap();
     if operation == Operation::Uninstall {
         return fixture;
     }
-    publish(&fixture, "2.0.0");
+    let second = LinkRelease::publish(&fixture, "tool", "2.0.0", manifest());
     match operation {
-        Operation::Rollback => assert!(install(&Uninterrupted).is_ok()),
-        Operation::Repair => assert!(install(&Fault(FailurePoint::ReferenceSync)).is_err()),
+        Operation::Rollback => {
+            second
+                .install(&installer, &fixture.catalog, true, &Uninterrupted)
+                .unwrap();
+        }
+        Operation::Repair => {
+            let error = second
+                .install(
+                    &installer,
+                    &fixture.catalog,
+                    true,
+                    &Fault(FailurePoint::ReferenceSync),
+                )
+                .unwrap_err();
+            assert_eq!(error.code(), LifecycleCode::PublicationUncertain);
+        }
         _ => {}
     }
     fixture
@@ -136,8 +151,16 @@ fn perform(
     let installer = catalog.installer(&trust, &admission, &reservations);
     let action = match operation {
         Operation::FirstInstall | Operation::Upgrade => {
-            let lock = catalog.resolve("tool");
-            return add(&installer, lock, true, control).map(|_| ());
+            let version = if operation == Operation::FirstInstall {
+                "1.0.0"
+            } else {
+                "2.0.0"
+            };
+            let release =
+                LinkRelease::reopen(catalog.scope.state_root(), "tool", version, manifest());
+            return release
+                .install(&installer, catalog, true, control)
+                .map(|_| ());
         }
         Operation::Repair => return installer.repair(control).map(|_| ()),
         Operation::Rollback => ReceiptAction::Rollback,

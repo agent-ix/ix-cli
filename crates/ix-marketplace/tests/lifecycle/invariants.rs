@@ -19,6 +19,7 @@ use proptest::test_runner::{RngSeed, TestCaseError, TestRunner};
 use serde_json::{Value, json};
 
 use super::fixture::{Fixture, Manifest, Package, add, receipt_action};
+use super::recovery_link::LinkRelease;
 
 #[test]
 #[trace("FR-062-AC-5")]
@@ -38,8 +39,10 @@ fn the_first_of_every_combination_of_refusals_decides_a_rollback() {
         };
         let fixture = Fixture::new();
         let installer = fixture.installer();
-        let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-        let retained = add(&installer, fixture.lock(&[&tool]), false, &Uninterrupted).unwrap();
+        let tool = LinkRelease::publish(&fixture, "tool", "1.0.0", Manifest::command("tool"));
+        let retained = tool
+            .install(&installer, &fixture.catalog, false, &Uninterrupted)
+            .unwrap();
         let mut selected = retained.receipts;
         if holds(LifecycleCode::ArtifactMismatch) {
             fs::remove_file(fixture.installed_manifest()).unwrap();
@@ -50,17 +53,27 @@ fn the_first_of_every_combination_of_refusals_decides_a_rollback() {
                 {"key":{"kind":"command","name":"rival"},"members":[]},
                 {"key":{"kind":"command","name":"tool"},"members":[]},
             ]);
-            let rival = fixture.publish("rival", "1.0.0", Manifest::declaring(contributions));
-            add(&installer, fixture.lock(&[&rival]), true, &Uninterrupted).unwrap();
+            let rival = LinkRelease::publish(
+                &fixture,
+                "rival",
+                "1.0.0",
+                Manifest::declaring(contributions),
+            );
+            rival
+                .install(&installer, &fixture.catalog, true, &Uninterrupted)
+                .unwrap();
         }
         if holds(LifecycleCode::ReceiptMissing) {
-            let absent = fixture.publish("absent", "1.0.0", Manifest::command("absent"));
-            let removed = add(&installer, fixture.lock(&[&absent]), false, &Uninterrupted).unwrap();
+            let absent =
+                LinkRelease::publish(&fixture, "absent", "1.0.0", Manifest::command("absent"));
+            let removed = absent
+                .install(&installer, &fixture.catalog, false, &Uninterrupted)
+                .unwrap();
             receipt_action(&installer, ReceiptAction::Uninstall, &removed.receipts).unwrap();
             selected.extend(removed.receipts);
         }
         if holds(LifecycleCode::TrustDenied) {
-            fixture.trust.authorize_module("tool", None);
+            fixture.trust.revoke(&tool.directory);
         }
         if holds(LifecycleCode::IncompatibleCandidate) {
             fixture.admission.incompatible();
