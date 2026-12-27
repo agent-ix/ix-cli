@@ -19,12 +19,10 @@ use ix_marketplace::{
     CatalogCache, CatalogError, CatalogFetcher, CatalogSource, Marketplace, MetadataOrigin,
     ResolutionLock, SearchMode, SearchReport, SearchRequest,
 };
-#[cfg(feature = "catalog-writer-draft")]
 use ix_marketplace::{CatalogErrorCode, lifecycle::TrustId};
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
-#[cfg(feature = "catalog-writer-draft")]
 use super::fixture::add;
 use super::fixture::{
     Catalog, ENTRYPOINT, Fault, Fixture, FixtureAdmission, Manifest, Package, STARTED, files,
@@ -179,36 +177,6 @@ fn altered_persisted_records_are_invalid_and_authorize_nothing() {
         fs::write(record, original).unwrap();
     }
     assert!(fixture.installer().authorize(&binding).is_ok());
-}
-
-/// Version 2 is a known format that only the draft catalog writer supports.
-#[cfg(not(feature = "catalog-writer-draft"))]
-#[test]
-#[trace("FR-060-AC-9")]
-fn a_catalog_generation_is_refused_and_authorizes_nothing_in_the_default_build() {
-    let fixture = Fixture::new();
-    let tool = LocalLink::new(&fixture, "tool", "1.0.0", Manifest::command("tool"));
-    let installer = fixture.installer();
-    let published = tool
-        .install(&fixture.catalog, &installer, true, &Uninterrupted)
-        .unwrap();
-    let binding = installer.bindings().unwrap().into_iter().next().unwrap();
-    let generation = generation_path(&fixture, published.generation);
-    let mut document: Value = serde_json::from_slice(&fs::read(&generation).unwrap()).unwrap();
-    *document.get_mut("version").unwrap() = json!(2);
-    fs::write(&generation, document.to_string()).unwrap();
-    let retained = files(&fixture.root);
-
-    let reopened = fixture.installer();
-    assert_eq!(
-        [
-            reopened.list().err().map(|error| error.code()),
-            reopened.bindings().err().map(|error| error.code()),
-            reopened.authorize(&binding).err().map(|error| error.code()),
-        ],
-        [Some(LifecycleCode::RollbackIncompatible); 3]
-    );
-    assert_eq!(files(&fixture.root), retained);
 }
 
 /// Remote catalog that counts how often its transport is used.
@@ -536,7 +504,6 @@ fn lifecycle_operations_start_nothing_and_preserve_unrelated_state() {
     assert_eq!(outside_lifecycle(&fixture).len(), before.len() + 1);
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-117-AC-1")]
 fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
@@ -612,7 +579,6 @@ fn reordered_declarations_bind_external_members_to_the_exact_locked_receipts() {
     );
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-118-AC-3")]
 fn linked_external_members_need_an_exact_selection_and_local_trust() {

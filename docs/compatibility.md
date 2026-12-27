@@ -210,13 +210,13 @@ The [kind suite](../crates/ix/tests/local_kind.rs) runs scenarios of
 [IT-003](../spec/integration/IT-003-local-environment-lifecycle.md) against real
 clusters. Each test creates its clusters, uses them alone and deletes them. The
 suite needs Linux, network access, and Docker, `kind`, `kubectl`, Helm and
-`openssl` on `PATH`. The throwaway test also needs the `catalog-writer` feature.
+`openssl` on `PATH`.
 The nodes of two clusters use many inotify instances. Set
 `fs.inotify.max_user_instances` to 512, because with the usual 128 a node can
 exit at its start.
 
 ```sh
-cargo test --locked -p ix --features catalog-writer --test local_kind -- --ignored
+cargo test --locked -p ix --test local_kind -- --ignored
 ```
 
 Other tests cover source deployment, halt, power and credential rotation. These

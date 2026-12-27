@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Scoped generation v1 listing evidence under the pinned reader (FR-208).
+//! The state that a listing reports for each retained receipt (FR-208).
 //!
-//! The production link installer captures local bytes and commits this fixture.
-//! A v1 reader cannot distinguish the previous selection from a never-used link.
+//! The production link installer captures local bytes and commits each fixture.
 //! The unsupported input changes only the committed format field.
 
 use std::fs;
 use std::path::Path;
 
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, FailurePoint, HistoryReason, LifecycleCode, Publication, ReceiptAction,
-    ReceiptId, ReceiptState, Uninterrupted,
+    ArtifactAccess, FailurePoint, HistoryReason, LifecycleCode, ReceiptAction, ReceiptId,
+    ReceiptState, Uninterrupted,
 };
 use ix_trace_rs::trace;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::fixture::{Fault, Fixture, Package, files, receipt_action};
 
@@ -63,84 +62,155 @@ fn revocation_changes_eligibility_without_erasing_selection() {
     assert_eq!(files(&site.root), before);
 }
 
+/// Removes what version 1 of a stored generation does not have. An empty scope has none.
+pub(super) fn to_version_one(generation: &mut Value) {
+    generation["version"] = json!(1);
+    generation.as_object_mut().unwrap().remove("history");
+}
+
+fn listed(site: &Fixture) -> Vec<(ReceiptId, ReceiptState)> {
+    let rows = site.installer().list().unwrap();
+    rows.into_iter()
+        .map(|row| {
+            let unknown = row.state == ReceiptState::Unknown;
+            assert_eq!(
+                row.reason,
+                unknown.then_some(HistoryReason::HistoryUnrecorded)
+            );
+            assert_eq!(row.activation.is_some(), row.state == ReceiptState::Active);
+            assert_eq!(row.ineligible, None);
+            (row.receipt, row.state)
+        })
+        .collect()
+}
+
 #[test]
-#[trace("FR-060-AC-7", "FR-062-AC-4", "FR-208-AC-4")]
-fn an_unselected_v1_link_has_no_recorded_history_until_selected() {
+#[trace("FR-208-AC-1", "FR-062-AC-3")]
+fn a_receipt_is_installed_then_active_then_superseded() {
     let site = Fixture::new();
-    let id = install(&site, &site.link_dir("inactive"), false);
+    let first = install(&site, &site.link_dir("first"), false);
+    assert_eq!(listed(&site), [(first, ReceiptState::Installed)]);
+    receipt_action(&site.installer(), ReceiptAction::Rollback, &[first]).unwrap();
+    assert_eq!(listed(&site), [(first, ReceiptState::Active)]);
+
+    let second = install(&site, &site.link_dir("second"), true);
+    let replaced = [
+        (first, ReceiptState::Superseded),
+        (second, ReceiptState::Active),
+    ];
+    assert_eq!(listed(&site), replaced);
+
+    // A receipt that was never active is not superseded by the removal of the active one.
+    let unused = install(&site, &site.link_dir("unused"), false);
+    receipt_action(&site.installer(), ReceiptAction::Uninstall, &[second]).unwrap();
+    assert_eq!(
+        listed(&site),
+        [
+            (first, ReceiptState::Superseded),
+            (unused, ReceiptState::Installed),
+        ]
+    );
+    receipt_action(&site.installer(), ReceiptAction::Uninstall, &[first]).unwrap();
+    assert_eq!(listed(&site), [(unused, ReceiptState::Installed)]);
+}
+
+#[test]
+#[trace("FR-062-AC-4", "FR-208-AC-4")]
+fn a_version_one_receipt_has_no_recorded_history_until_it_is_activated() {
+    let site = Fixture::new();
+    let inactive = install(&site, &site.link_dir("inactive"), false);
+    let selected = install(&site, &site.link_dir("selected"), true);
+    for entry in fs::read_dir(site.scope_directory().join("generations")).unwrap() {
+        let path = entry.unwrap().path();
+        let mut generation = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        to_version_one(&mut generation);
+        fs::write(path, generation.to_string()).unwrap();
+    }
     let original = files(&site.root);
-    let before = site.installer().list().unwrap().pop().unwrap();
-    assert_eq!(before.state, ReceiptState::Unknown);
-    assert_eq!(before.reason, Some(HistoryReason::HistoryUnrecorded));
-    assert!(before.activation.is_none());
-    let wire = serde_json::to_value(&before).unwrap();
-    assert_eq!(wire.get("state"), Some(&json!("unknown")));
-    assert_eq!(wire.get("reason"), Some(&json!("history_unrecorded")));
+    let former = [
+        (inactive, ReceiptState::Unknown),
+        (selected, ReceiptState::Active),
+    ];
+    assert_eq!(listed(&site), former);
+    let wire = serde_json::to_value(site.installer().list().unwrap()).unwrap();
+    assert_eq!(wire.pointer("/0/state"), Some(&json!("unknown")));
+    assert_eq!(
+        wire.pointer("/0/reason"),
+        Some(&json!("history_unrecorded"))
+    );
     assert_eq!(files(&site.root), original);
 
-    let activated = receipt_action(&site.installer(), ReceiptAction::Rollback, &[id]).unwrap();
-    let after = site.installer().list().unwrap().pop().unwrap();
-    assert_eq!(after.receipt, id);
-    assert_eq!(after.state, ReceiptState::Active);
-    assert_eq!(after.reason, None);
-    assert!(after.activation.is_some());
-    assert_eq!(after.ineligible, None);
-    assert_v1(&site, &activated);
-}
-
-fn assert_v1(site: &Fixture, publication: &Publication) {
-    let path = site
-        .scope_directory()
-        .join("generations")
-        .join(format!("{}.json", publication.generation));
-    let stored: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(stored.get("version"), Some(&json!(1)));
-    assert_eq!(stored.as_object().unwrap().len(), 5);
+    let added = install(&site, &site.link_dir("added"), false);
+    assert_eq!(
+        listed(&site),
+        [former[0], former[1], (added, ReceiptState::Installed)]
+    );
+    receipt_action(&site.installer(), ReceiptAction::Rollback, &[inactive]).unwrap();
+    assert_eq!(
+        listed(&site),
+        [
+            (inactive, ReceiptState::Active),
+            (selected, ReceiptState::Superseded),
+            (added, ReceiptState::Installed),
+        ]
+    );
 }
 
 #[test]
-#[trace("FR-062-AC-4", "FR-063-AC-3", "FR-063-AC-9")]
-fn rollback_never_exposes_a_mixed_selection_or_invents_v1_history() {
+#[trace("FR-208-AC-2", "FR-062-AC-4", "FR-063-AC-3", "FR-063-AC-9")]
+fn an_interrupted_rollback_swaps_both_states_or_neither() {
     for point in [
+        FailurePoint::Staged,
+        FailurePoint::DirectorySync,
+        FailurePoint::GenesisReferenceSync,
+        FailurePoint::EnrollmentSync,
+        FailurePoint::ContentSync,
         FailurePoint::Prepared,
         FailurePoint::ReferenceSync,
         FailurePoint::RetireRemove,
         FailurePoint::RetireSync,
+        FailurePoint::Installed,
+        FailurePoint::Activated,
     ] {
         let site = Fixture::new();
-        let former = install(&site, &site.link_dir("first"), true);
+        let first = install(&site, &site.link_dir("first"), true);
         let latest = install(&site, &site.link_dir("second"), true);
-        assert_ne!(former, latest);
+        let former = [
+            (first, ReceiptState::Superseded),
+            (latest, ReceiptState::Active),
+        ];
+        let swapped = [
+            (first, ReceiptState::Active),
+            (latest, ReceiptState::Superseded),
+        ];
+        assert_eq!(listed(&site), former);
         let installer = site.installer();
         let plan = installer
-            .receipt_plan(ReceiptAction::Rollback, &[former])
+            .receipt_plan(ReceiptAction::Rollback, &[first])
             .unwrap();
         let approval = plan.authorize(|_| true).unwrap();
-        assert!(installer.rollback(&plan, &approval, &Fault(point)).is_err());
-        let fresh = site.installer().list();
-        if matches!(point, FailurePoint::ReferenceSync | FailurePoint::RetireRemove) {
-            assert_eq!(fresh.unwrap_err().code(), LifecycleCode::PublicationUncertain);
-            continue;
-        }
-        let visible = fresh.unwrap();
-        let expected = if point == FailurePoint::Prepared {
-            latest
-        } else {
-            former
-        };
-        assert_eq!(visible.len(), 2);
-        assert!(visible.iter().any(|row| row.receipt == former));
-        assert!(visible.iter().any(|row| row.receipt == latest));
-        for row in visible {
-            assert_eq!(row.ineligible, None);
-            if row.receipt == expected {
-                assert_eq!(row.state, ReceiptState::Active);
-                assert!(row.activation.is_some());
-                assert_eq!(row.reason, None);
-            } else {
-                assert_eq!(row.state, ReceiptState::Unknown);
-                assert!(row.activation.is_none());
-                assert_eq!(row.reason, Some(HistoryReason::HistoryUnrecorded));
+        let result = installer.rollback(&plan, &approval, &Fault(point));
+        match point {
+            FailurePoint::Prepared => {
+                assert!(result.is_err());
+                assert_eq!(listed(&site), former);
+            }
+            FailurePoint::ReferenceSync | FailurePoint::RetireRemove => {
+                assert!(result.is_err());
+                assert_eq!(
+                    site.installer().list().unwrap_err().code(),
+                    LifecycleCode::PublicationUncertain
+                );
+                site.installer().repair(&Uninterrupted).unwrap();
+                assert_eq!(listed(&site), swapped);
+            }
+            FailurePoint::RetireSync => {
+                assert!(result.is_err());
+                assert_eq!(listed(&site), swapped);
+            }
+            _ => {
+                let expected = if result.is_ok() { swapped } else { former };
+                assert_eq!(listed(&site), expected, "{point:?}");
             }
         }
     }

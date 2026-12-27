@@ -281,10 +281,6 @@ fn linked_profiles_and_bundles_keep_pinned_plans_and_refusals() -> Test {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer for external catalog dependency receipts"
-)]
 #[trace(
     "FR-181-AC-2",
     "FR-181-AC-3",
@@ -316,38 +312,6 @@ fn profiles_and_bundles_plan_each_pinned_server_once() -> Test {
             install(installer, authority, &[package, &services], true)?;
             Ok((package.digest.clone(), services.digest.clone()))
         })
-    })
-}
-
-#[test]
-#[cfg(not(feature = "catalog-writer"))]
-#[trace("FR-060-AC-7")]
-fn external_profile_install_refuses_without_authority_or_receipts() -> Test {
-    let modules = Modules::new()?;
-    let directory = modules.root.path();
-    let services = publish_services(directory, "1.0.0")?;
-    let stack = publish_stack(directory, "1.0.0", API_DEFAULTS)?;
-    modules.with(&modules.scope()?, |installer, authority| {
-        let state = directory.join("state");
-        assert!(state.read_dir()?.next().is_none());
-        assert!(authority.listing()?.is_empty());
-        let plan = catalog_plan(installer, &[&stack, &services], true)?;
-        let approved = plan.authorize(|_| true)?;
-        let result = installer.install(
-            &plan,
-            &approved,
-            None,
-            ArtifactAccess::Offline,
-            &Uninterrupted,
-        );
-        assert_eq!(
-            result.err().map(|error| error.code()),
-            Some(LifecycleCode::RollbackIncompatible)
-        );
-        assert!(installer.list()?.is_empty());
-        assert!(authority.listing()?.is_empty());
-        assert!(state.read_dir()?.next().is_none());
-        Ok(())
     })
 }
 

@@ -43,10 +43,7 @@ conveys none. The command shall leave receipts, activations, trust and grants
 unchanged. `ix install --lock` installs the file after the ordinary approval. The
 write replaces the named path in one step. If the path holds anything except a
 valid lock for the same scope, then the host shall refuse the write and keep the
-existing file. While the
-[supported window](./FR-060-scoped-module-receipts.md#writes-during-the-supported-rollback-window)
-refuses every catalog install, the command shall return `rollback_incompatible`
-and write no file.
+existing file.
 
 When approval is needed, the host shall present the action, canonical scope,
 planned generation, and complete exact lock or receipt selection and its
@@ -87,7 +84,6 @@ activation identifies the installed receipts and the activation failure.
 | FR-115-AC-6 | `ix modules --help` names `quoin module`. | Test |
 | FR-115-AC-7 | Install a catalog module and link a directory with `--json` on a terminal, and answer the prompt. Approval publishes the change, and stdout is exactly the JSON report. Declining returns `approval_required` with empty stdout and changes no state. The same request without a terminal returns `approval_required` without a prompt. | Test |
 | FR-115-AC-8 | Lock a module that has a dependency, twice from unchanged catalogs. Both files are byte-identical and name both exact artifacts, and no receipt or trust decision exists. A newer release appears. `ix install --lock` installs the locked versions after approval. Locking again replaces the file with the newer version. A path that holds other content or a lock of another scope keeps its bytes. | Test |
-| FR-115-AC-9 | In the supported rollback window, `ix modules lock` returns `rollback_incompatible`, writes no file and creates no state root. | Test |
 
 ## Dependencies
 

@@ -180,6 +180,10 @@ impl Operator {
             .env("IX_GHCR_TOKEN", "synthetic")
             .env("IX_INTERNAL_BASE_DOMAINS", DOMAIN)
             .env("NO_COLOR", "1")
+            // Two clusters at once pull and start the infrastructure images slowly.
+            .env("IX_CERT_MANAGER_TIMEOUT_SECONDS", "600")
+            .env("IX_INGRESS_NGINX_TIMEOUT_SECONDS", "600")
+            .env("IX_CERT_WAIT_TIMEOUT_SECONDS", "600")
             .env_remove("DOCKER_CONTEXT")
             .env_remove("KUBECONFIG")
             .env_remove("IX_KIND_CLUSTER_NAME")
@@ -574,7 +578,7 @@ fn ephemeral_probe_child() -> Test {
 }
 
 #[test]
-#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
+#[ignore = "needs Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
 #[trace("FR-185-AC-9")]
 fn two_throwaway_runs_at_once_do_not_disturb_each_other() -> Test {
     let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);

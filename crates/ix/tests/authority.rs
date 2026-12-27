@@ -124,16 +124,10 @@ impl Site {
         directory
     }
 
-    /// Prepare `id` and return the command that installs it in this build.
-    ///
-    /// The default build installs nothing from a catalog, so it links a directory.
+    /// Publish `id` and return the command that installs it.
     fn installable(&self, id: &str, root: &str) -> [String; 2] {
-        if cfg!(feature = "catalog-writer") {
-            self.publish(id, root, &[]);
-            return ["install".to_owned(), id.to_owned()];
-        }
-        let directory = self.module(&format!("source-{root}"), id, root);
-        ["link".to_owned(), directory.to_str().unwrap().to_owned()]
+        self.publish(id, root, &[]);
+        ["install".to_owned(), id.to_owned()]
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -209,10 +203,6 @@ fn trust_ids(authority: &Value) -> Vec<u64> {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install a module with its dependency"
-)]
 #[trace("FR-133-AC-1", "FR-115-AC-2", "FR-131-AC-1", "FR-131-AC-4")]
 fn an_approved_install_trusts_every_planned_artifact_and_dispatches_it() {
     let site = Site::new();
@@ -436,10 +426,6 @@ fn grants_need_approval_and_a_declared_active_command() {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install a published package"
-)]
 #[trace("FR-138-AC-2", "FR-131-AC-1", "FR-133-AC-1")]
 fn a_module_packaged_by_its_author_installs_and_runs_through_the_command() {
     const PACKAGED: &str = "acme/packaged";
@@ -519,13 +505,7 @@ fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
         ("--artifact", "/artifact/digest"),
         ("--source", "/artifact/source"),
     ];
-    // Every linked module has the same source, so that source also selects the partner.
-    let separate = if cfg!(feature = "catalog-writer") {
-        3
-    } else {
-        2
-    };
-    for &(option, member) in selectors.iter().take(separate) {
+    for (option, member) in selectors {
         site.approve(&install);
         assert_eq!(site.run(demo).status.code(), Some(6), "{option}");
         let before = site.authority();
@@ -554,19 +534,20 @@ fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
             "{option}: {kept_module:?}"
         );
     }
-    if !cfg!(feature = "catalog-writer") {
-        site.approve(&install);
-        let revoke = &["modules", "revoke", "--source", "local-link"];
-        let report = site.unapproved(revoke, "module_revocation_plan");
-        assert!(
-            report.contains(DEMO) && report.contains(PARTNER),
-            "{report}"
-        );
-        site.approve(revoke);
-        assert_eq!(trust_ids(&site.authority()), [0; 0]);
-        for command in [demo, linked] {
-            assert_eq!(last_kind(&site.refused(command)), Some("trust_denied"));
-        }
+
+    // Every linked module has the same source, so that source selects all of them.
+    let second = site.module("second", DEMO, "demo");
+    site.approve(&["link", second.to_str().unwrap()]);
+    let revoke = &["modules", "revoke", "--source", "local-link"];
+    let report = site.unapproved(revoke, "module_revocation_plan");
+    assert!(
+        report.contains(DEMO) && report.contains(PARTNER),
+        "{report}"
+    );
+    site.approve(revoke);
+    assert_eq!(trust_ids(&site.authority()), [0; 0]);
+    for command in [demo, linked] {
+        assert_eq!(last_kind(&site.refused(command)), Some("trust_denied"));
     }
 }
 

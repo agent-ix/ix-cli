@@ -14,14 +14,11 @@ Both modules target Linux and macOS. No other module can claim these commands.
 
 ## Usage
 
-Install the available module from a [module directory](#package-the-modules):
+Install the available module from a configured marketplace that carries it:
 
 ```sh
-ix link build/flow
+ix install agent-ix/flow
 ```
-
-This version of `ix` refuses to install a module from a marketplace.
-See [marketplace installs](./update.md#marketplace-installs).
 
 ### Planned service login
 

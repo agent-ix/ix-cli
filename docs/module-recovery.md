@@ -31,7 +31,7 @@ revocation could finish while such a command still starts.
 ## Damaged trust record
 
 1. Delete `authority.json`. This withdraws every trust decision and grant.
-2. Run `ix link DIRECTORY` again for each module that you still trust.
+2. Run `ix install` or `ix link` again for each module that you still trust.
 3. Run `ix modules grant` again for each operation that a module needs.
 
 Do not restore `authority.json` from a backup. An older copy brings back decisions

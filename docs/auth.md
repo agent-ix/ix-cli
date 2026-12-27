@@ -241,4 +241,23 @@ once with Helm. Do not uninstall it, and do not delete the role by hand:
    ix local auth kubeconfig rotate --reissue --output ~/.kube/ix-local.yaml
    ```
 
+6. Apply the chart once with `ix`, with the same values in the
+   [site values file](./site-values.md). This adds the Secret keys that the newer
+   identity service needs, which Helm does not create:
+
+   ```bash
+   ix local up auth
+   ```
+
+   If `ix` reports that a Secret has another owner, it did not create that Secret.
+   Set the annotation that the message names, then run the command again:
+
+   ```bash
+   kubectl annotate secret <secret> -n auth ix.agent-ix.org/owner=release/auth/auth
+   ```
+
 After that, `ix` upgrades and halts the release as usual.
+
+Everyone signs in again after this upgrade. It ends the sessions that the earlier
+version opened. Sign-in can answer 503 for a few seconds after the services
+restart.

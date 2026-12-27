@@ -48,8 +48,8 @@ impl CatalogSources {
     /// Returns a typed registry, write or duplicate-source error.
     #[implements("FR-072-AC-4")]
     pub fn add(&self, source: CatalogSource) -> Result<(), CatalogError> {
-        let _publication = crate::lifecycle::window::catalog_publication(&self.0)
-            .map_err(|error| crate::storage::catalog_publication_failure(&error))?;
+        let _publication = crate::lifecycle::switch::catalog_publication(&self.0)
+            .map_err(|_| crate::storage::catalog_publication_failure())?;
         if reserved(&source) {
             return Err(CatalogError::new(
                 CatalogErrorCode::SourceInvalid,
@@ -80,8 +80,8 @@ impl CatalogSources {
     /// Returns a typed registry, write or unknown-source error.
     #[implements("FR-072-AC-4")]
     pub fn remove(&self, id: &CatalogSourceId) -> Result<(), CatalogError> {
-        let _publication = crate::lifecycle::window::catalog_publication(&self.0)
-            .map_err(|error| crate::storage::catalog_publication_failure(&error))?;
+        let _publication = crate::lifecycle::switch::catalog_publication(&self.0)
+            .map_err(|_| crate::storage::catalog_publication_failure())?;
         if !self.0.try_exists().map_err(|error| write_failed(&error))? {
             return Err(unknown_source(id));
         }

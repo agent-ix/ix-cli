@@ -52,13 +52,8 @@ fn base_distribution_reserves_routes_and_reads_without_creating_state() {
     );
     assert!(!refusal.status.success());
     let diagnostic = String::from_utf8(refusal.stderr).unwrap();
-    if cfg!(feature = "catalog-writer") {
-        assert!(diagnostic.contains("module_missing"), "{diagnostic}");
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    } else {
-        assert!(diagnostic.contains("rollback_incompatible"), "{diagnostic}");
-        assert!(!root.exists());
-    }
+    assert!(diagnostic.contains("module_missing"), "{diagnostic}");
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 
     let help = ix(&root, &["--help"]);
     assert!(help.status.success());

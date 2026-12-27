@@ -72,11 +72,6 @@ pub(crate) fn run(
     }
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
-    if path == ["install"]
-        || (path == ["link"] && args.get_one::<PathBuf>("dependency-lock").is_some())
-    {
-        InstallPlan::check_catalog_install(roots.user())?;
-    }
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
@@ -203,6 +198,8 @@ fn change(
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install" | "link"]) {
+        // Reading a catalog publishes to the same state and cannot name what is damaged.
+        authority.check_approval()?;
         configured_sources(roots.user())?
     } else {
         Vec::new()
@@ -432,7 +429,7 @@ pub(crate) fn confirm_install(
     heading: &str,
     preapproved: Option<&ApprovedRelease>,
 ) -> Result<InstallApproval, HostError> {
-    plan.check_rollback()?;
+    plan.check_provenance()?;
     store.check_approval()?;
     let mut needs_trust = false;
     let mut uses_catalog = false;

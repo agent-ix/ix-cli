@@ -19,9 +19,7 @@ mod invariants;
 mod model;
 mod receipt;
 mod store;
-pub(crate) mod window;
-
-pub use window::{RollbackGuard, rollback_guard};
+pub(crate) mod switch;
 mod update;
 
 pub(crate) use authority::FORMAT as AUTHORITY_FORMAT;
@@ -54,6 +52,7 @@ pub use model::{
     FailurePoint, GenerationId, HistoryReason, LifecycleCause, LifecycleCode, LifecycleControl,
     LifecycleError, ModuleListing, Publication, ReceiptId, ReceiptState, TrustId, Uninterrupted,
 };
+pub use switch::{SwitchGuard, switch_guard};
 pub use update::{
     ModuleMove, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, Replaced, Resolve,
     UpdatePlanning, UpdateSelection, held_for, plan_update, standings,

@@ -565,43 +565,9 @@ fn install_online<F: PackageFetcher>(
         .map(|_| ())
 }
 
-/// The default build refuses the install before it can record trust or request a package.
-#[cfg(all(unix, not(feature = "catalog-writer")))]
-#[trace("FR-060-AC-7")]
-#[test]
-fn an_online_catalog_install_is_refused_without_trust_package_requests_or_receipts() {
-    let published = tempdir().expect("published directory");
-    publish_command(published.path(), "quire");
-    let root = tempdir().expect("user root");
-    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
-    let fetcher = Recorded {
-        published: Some(Published(published.path().to_owned())),
-        packages: Mutex::default(),
-    };
-    let refusal = install_online(root.path(), &cache, &fetcher, &["quire"]).expect_err("refusal");
-    assert_eq!(
-        refusal.code(),
-        ix_marketplace::lifecycle::LifecycleCode::RollbackIncompatible
-    );
-    assert_eq!(*fetcher.packages.lock().expect("package requests"), [""; 0]);
-    let scope = InstallScope::user(root.path()).expect("scope");
-    assert!(
-        AuthorityStore::new(&scope)
-            .listing()
-            .expect("authority")
-            .is_empty()
-    );
-    let listing = result(&ix_with(root.path(), "off", ["modules", "--json"]));
-    assert_eq!(listing, json!([]));
-}
-
 #[cfg(unix)]
 #[trace("FR-202-AC-4")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to reach the admission of a catalog module"
-)]
 fn an_outside_module_in_the_official_catalog_cannot_take_a_first_party_root() {
     let directory = tempdir().expect("published directory");
     publish_as(directory.path(), "copper", "board");
@@ -682,10 +648,6 @@ fn community_provenance_appears_in_an_offline_search() {
 #[cfg(unix)]
 #[trace("FR-202-AC-1", "FR-202-AC-4", "FR-072-AC-7")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install and list a community module"
-)]
 fn community_provenance_survives_selection_and_offline_listing() {
     let published = tempdir().expect("published directory");
     publish_two_meters(published.path());
@@ -723,10 +685,6 @@ impl<F: CatalogFetcher> CatalogFetcher for Shared<'_, F> {
 #[cfg(unix)]
 #[trace("FR-116-AC-4", "FR-187-AC-1")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
     let bundle = tempdir().expect("bundled catalog");
     publish_command(bundle.path(), "quire");
@@ -803,10 +761,6 @@ fn publish_release(directory: &Path, name: &str) {
 #[cfg(unix)]
 #[trace("FR-116-AC-5", "FR-116-AC-7", "FR-186-AC-7")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn a_source_list_release_installs_from_its_github_release_and_runs() {
     let published = tempdir().expect("published directory");
     publish_release(published.path(), "quire");
@@ -851,10 +805,6 @@ fn a_source_list_release_installs_from_its_github_release_and_runs() {
 #[cfg(unix)]
 #[trace("FR-116-AC-5", "FR-116-AC-7", "FR-186-AC-7")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn a_release_of_another_publisher_installs_from_its_listed_repository_and_runs() {
     let published = tempdir().expect("published directory");
     let release = published.path().join("release");
@@ -959,7 +909,7 @@ impl PackageFetcher for Live {
     }
 }
 
-/// Run with `--features catalog-writer -- --ignored` on a computer with network access.
+/// Run with `-- --ignored` on a computer with network access.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[trace("FR-116-AC-5")]
 #[test]
@@ -1005,10 +955,6 @@ fn a_fresh_root_lists_and_searches_the_official_source() {
 #[cfg(unix)]
 #[trace("FR-186-AC-1", "FR-201-AC-2")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn a_fresh_root_installs_and_runs_a_first_party_module() {
     let published = tempdir().expect("published directory");
     publish_command(published.path(), "quire");

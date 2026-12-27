@@ -218,9 +218,7 @@ mod tests {
     fn an_appearing_replaced_or_removed_selector_invalidates_the_proof() -> Result<()> {
         let root = tempfile::tempdir().map_err(Error::storage(Path::new(".")))?;
         let link = root.path().join(BINARY);
-        let selected = Path::new("../revisions")
-            .join(crate::preflight::READER)
-            .join(BINARY);
+        let selected = Path::new("../revisions").join("c0".repeat(20)).join(BINARY);
         confirm_selector(&link, None)?;
         symlink(&selected, &link).map_err(Error::storage(&link))?;
         assert!(confirm_selector(&link, None).is_err());
