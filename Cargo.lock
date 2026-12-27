@@ -1723,6 +1723,7 @@ dependencies = [
  "ix-module",
  "ix-secrets",
  "ix-trace-rs 0.1.2",
+ "saphyr-parser",
  "semver",
  "serde",
  "serde_json",
