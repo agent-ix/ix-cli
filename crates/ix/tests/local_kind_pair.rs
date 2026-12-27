@@ -648,6 +648,58 @@ fn a_given_suite_passes_in_a_throwaway_cluster() -> Test {
     Ok(())
 }
 
+/// The kind clusters of this host that a throwaway run made.
+fn throwaway_clusters() -> Test<Vec<String>> {
+    Ok(run(Command::new("kind").args(["get", "clusters"]))?
+        .lines()
+        .filter(|line| line.starts_with("ix-e2e-"))
+        .map(str::to_owned)
+        .collect())
+}
+
+#[test]
+#[ignore = "needs the catalog-writer feature, Docker, kind, kubectl and Helm; creates one throwaway cluster"]
+#[trace("FR-185-AC-4")]
+fn a_killed_run_leaves_nothing_after_cleanup() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let operator = stack_operator()?;
+    let (running, stopped) = (operator.path("running"), operator.path("stopped"));
+    let mut child = operator
+        .ix(&["local", "ephemeral", "run", "--skip-auth"])
+        .args(["--profile", &format!("{}:development", stack::STACK)])
+        .args(["--", "/bin/sh", "-c"])
+        .arg("echo \"$IX_KIND_CLUSTER_NAME\" > \"$RUNNING\"; while ! test -e \"$STOPPED\"; do sleep 1; done")
+        .env("RUNNING", &running)
+        .env("STOPPED", &stopped)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    let name = loop {
+        let name = fs::read_to_string(&running).unwrap_or_default();
+        if !name.trim().is_empty() {
+            break name.trim().to_owned();
+        }
+        if child.try_wait()?.is_some() || Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait()?;
+            run(&mut operator.ix(&["local", "ephemeral", "cleanup"]))?;
+            return Err("the run did not start its command".into());
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    // SIGKILL, so the run cannot delete its own cluster.
+    child.kill()?;
+    child.wait()?;
+    fs::write(&stopped, "")?;
+    let left = throwaway_clusters()?.contains(&name);
+    let cleaned = run(&mut operator.ix(&["local", "ephemeral", "cleanup"]));
+    assert!(left, "the killed run had no cluster {name}");
+    assert!(cleaned?.contains(&name));
+    let after = throwaway_clusters()?;
+    assert!(!after.contains(&name), "{after:?}");
+    assert!(!operator.path("home/.ix/clusters").join(&name).exists());
+    Ok(())
+}
+
 #[test]
 #[ignore = "needs the catalog-writer feature, Docker, kind, kubectl, Helm and curl; creates two throwaway clusters"]
 #[trace("FR-185-AC-9")]
