@@ -26,7 +26,8 @@ use std::process::ExitCode;
 
 use clap::ArgMatches;
 use ix_cluster::{
-    Cluster, Context, DeploymentContext, Executor, HostPorts, KubernetesApi, SystemExecutor, Target,
+    Cluster, Context, DeploymentContext, Executor, HostPorts, KubernetesApi, Program,
+    SystemExecutor, Target,
 };
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
@@ -301,6 +302,7 @@ pub(crate) fn run_observed(
         return live::run(systems, &inputs, &selected, args, output, events).map(|(exit, _)| exit);
     };
     systems.on_cluster(|executor, cluster| {
+        executor.obtain(Program::Helm)?;
         let bound = cluster.deployment_context()?;
         let inputs = inputs.on_ports(bound.published_ports());
         let plan = if let Some(module) = &selected.module {

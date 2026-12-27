@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use ix_trace_rs::implements;
 use zeroize::Zeroizing;
 
+use crate::tools::Limits;
 use crate::{Context, Error, ErrorCode};
 
 /// A supervised provider executable.
@@ -145,6 +146,14 @@ pub trait Executor {
     /// Returns an interruption diagnostic.
     fn check_cancelled(&self) -> Result<(), Error>;
 
+    /// Make one program available, so that its absence is reported before any effect.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the program is neither installed nor obtainable.
+    fn obtain(&self, _program: Program) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Read the monotonic clock that bounds waits between provider requests.
     fn now(&self) -> Instant {
         Instant::now()
@@ -222,17 +231,25 @@ impl SystemExecutor {
         self
     }
 
-    #[cfg(unix)]
     fn executable(&self, program: Program) -> Result<OsString, Error> {
-        crate::tools::executable(program, self.offline, &self.cancelled)
+        crate::tools::executable(program, self.offline, self.limits(None))
+    }
+
+    const fn limits(&self, deadline: Option<Instant>) -> Limits<'_> {
+        Limits {
+            cancelled: &self.cancelled,
+            deadline,
+            download: None,
+        }
     }
 
     /// The search path of this process, extended so that it has every cluster program.
     ///
     /// # Errors
-    /// Returns a diagnostic if a program is neither installed nor obtainable.
-    pub fn search_path(&self) -> Result<OsString, Error> {
-        crate::tools::search_path(self.offline, &self.cancelled)
+    /// Returns a diagnostic if a program is neither installed nor obtainable, and a timeout at
+    /// `deadline`.
+    pub fn search_path(&self, deadline: Option<Instant>) -> Result<OsString, Error> {
+        crate::tools::search_path(self.offline, self.limits(deadline))
     }
 }
 
@@ -307,6 +324,11 @@ impl Executor for SystemExecutor {
 
     fn check_cancelled(&self) -> Result<(), Error> {
         self.cancelled.check()
+    }
+
+    #[implements("FR-216-AC-4")]
+    fn obtain(&self, program: Program) -> Result<(), Error> {
+        self.executable(program).map(drop)
     }
 
     #[implements("FR-068-AC-4")]

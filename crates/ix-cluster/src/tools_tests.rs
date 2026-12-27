@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::error::Error as StdError;
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::LazyLock;
 
 use aws_lc_rs::digest::digest;
 use flate2::Compression;
@@ -15,11 +16,21 @@ use super::*;
 
 type Test<T = ()> = Result<T, Box<dyn StdError>>;
 
-fn unused(url: &str, _: Sink<'_>) -> Result<(), Error> {
+fn unused(url: &str, _: &Limits<'_>, _: Sink<'_>) -> Result<(), Error> {
     Err(Error::new(
         ErrorCode::Failed,
         format!("unexpected download of {url}"),
     ))
+}
+
+/// Limits without an end.
+fn unlimited() -> Limits<'static> {
+    static RUNNING: LazyLock<Cancellation> = LazyLock::new(Cancellation::default);
+    Limits {
+        cancelled: &RUNNING,
+        deadline: None,
+        download: None,
+    }
 }
 
 fn supplier<'a>(root: &TempDir, path: impl Into<OsString>, fetch: Fetch<'a>) -> Supplier<'a> {
@@ -27,6 +38,8 @@ fn supplier<'a>(root: &TempDir, path: impl Into<OsString>, fetch: Fetch<'a>) -> 
         root: root.path().join("tools"),
         path: path.into(),
         offline: false,
+        limits: unlimited(),
+        time: DOWNLOAD_LIMIT,
         fetch,
     }
 }
@@ -101,7 +114,7 @@ fn a_verified_download_is_installed_as_an_executable() -> Test {
         ("kind", b"the program".as_slice(), None),
         ("helm", &archive, Some("linux/helm")),
     ] {
-        let fetch = |url: &str, sink: Sink<'_>| {
+        let fetch = |url: &str, _: &Limits<'_>, sink: Sink<'_>| {
             calls.borrow_mut().push(url.to_owned());
             bytes.chunks(4).try_for_each(sink)
         };
@@ -133,17 +146,18 @@ fn an_unproven_download_leaves_nothing() -> Test {
     let root = TempDir::new()?;
     let place = root.path().join("tools/kind/v1/kind");
     let block = vec![0; 1024 * 1024];
-    let different = |_: &str, sink: Sink<'_>| -> Result<(), Error> { sink(b"another program") };
-    let endless = |_: &str, sink: Sink<'_>| -> Result<(), Error> {
+    let different =
+        |_: &str, _: &Limits<'_>, sink: Sink<'_>| -> Result<(), Error> { sink(b"another program") };
+    let endless = |_: &str, _: &Limits<'_>, sink: Sink<'_>| -> Result<(), Error> {
         loop {
             sink(&block)?;
         }
     };
-    let broken = |_: &str, sink: Sink<'_>| -> Result<(), Error> {
+    let broken = |_: &str, _: &Limits<'_>, sink: Sink<'_>| -> Result<(), Error> {
         sink(b"the pro")?;
         Err(Error::new(ErrorCode::Provider, "connection closed"))
     };
-    let interrupted = |_: &str, sink: Sink<'_>| -> Result<(), Error> {
+    let interrupted = |_: &str, _: &Limits<'_>, sink: Sink<'_>| -> Result<(), Error> {
         sink(b"the pro")?;
         Err(Error::interrupted())
     };
@@ -172,12 +186,90 @@ fn a_cancelled_invocation_reads_no_download() {
     cancelled.cancel();
     // The address has no route, so only the cancellation can end the read at once.
     let started = Instant::now();
-    let result = download(&cancelled, "https://192.0.2.1/tool", &mut |_| Ok(()));
+    let limits = Limits {
+        cancelled: &cancelled,
+        ..unlimited()
+    };
+    let result = download("https://192.0.2.1/tool", &limits, &mut |_| Ok(()));
     assert_eq!(
         result.err().map(|error| error.code()),
         Some(ErrorCode::Interrupted)
     );
     assert!(started.elapsed() < CONNECT_LIMIT);
+}
+
+#[trace("FR-216-AC-8")]
+#[test]
+fn a_download_that_keeps_sending_ends_at_each_limit() -> Test {
+    let root = TempDir::new()?;
+    let place = root.path().join("tools/kind/v1/kind");
+    let dripping = |_: &str, _: &Limits<'_>, sink: Sink<'_>| -> Result<(), Error> {
+        loop {
+            sink(b"x")?;
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let short = Duration::from_millis(50);
+    let ends = Instant::now() + short;
+    for (deadline, time, code) in [
+        (None, short, ErrorCode::Provider),
+        (Some(ends), DOWNLOAD_LIMIT, ErrorCode::Timeout),
+    ] {
+        let mut supplier = supplier(&root, "", &dripping);
+        supplier.limits.deadline = deadline;
+        supplier.time = time;
+        let error = supplier
+            .install("kind", &pin_of(b"the program", None), &place)
+            .err()
+            .ok_or("the download was installed")?;
+        assert_eq!(error.code(), code);
+        assert_eq!(files(&root.path().join("tools"))?, Vec::<PathBuf>::new());
+    }
+    Ok(())
+}
+
+#[trace("FR-216-AC-9")]
+#[test]
+fn a_download_removes_what_a_killed_one_left() -> Test {
+    let root = TempDir::new()?;
+    let place = root.path().join("tools/kind/v1/kind");
+    let directory = place.parent().ok_or("a directory")?;
+    fs::create_dir_all(directory)?;
+    fs::write(directory.join(".partial-killed"), "the pro")?;
+    let fetch = |_: &str, _: &Limits<'_>, sink: Sink<'_>| sink(b"the program");
+    supplier(&root, "", &fetch).install("kind", &pin_of(b"the program", None), &place)?;
+    assert_eq!(files(directory)?, [place.as_path()]);
+    Ok(())
+}
+
+#[trace("FR-216-AC-9")]
+#[test]
+fn a_waiting_process_uses_the_copy_of_the_first() -> Test {
+    let root = TempDir::new()?;
+    let place = root.path().join("tools/kind/v1/kind");
+    let directory = place.parent().ok_or("a directory")?;
+    fs::create_dir_all(directory)?;
+    let other = File::open(directory)?;
+    other.try_lock()?;
+    let pin = pin_of(b"the program", None);
+
+    // While the other process holds the directory, the wait has an end.
+    let mut waiting = supplier(&root, "", &unused);
+    waiting.time = Duration::from_millis(50);
+    let error = waiting.install("kind", &pin, &place).err();
+    assert_eq!(error.map(|error| error.code()), Some(ErrorCode::Provider));
+
+    thread::scope(|scope| -> Test {
+        let waiting = scope.spawn(|| {
+            supplier(&root, "", &unused)
+                .install("kind", &pin, &place)
+                .map_err(|error| error.to_string())
+        });
+        program(directory, "kind")?;
+        drop(other);
+        waiting.join().map_err(|_| "the wait panicked")??;
+        Ok(())
+    })
 }
 
 #[trace("FR-216-AC-4")]
@@ -244,9 +336,7 @@ fn the_search_path_ends_with_the_copies_in_use() -> Test {
 #[ignore = "downloads the three pinned programs of this platform"]
 fn the_pinned_downloads_verify_and_start() -> Test {
     let root = TempDir::new()?;
-    let cancelled = Cancellation::default();
-    let fetch = |url: &str, sink: Sink<'_>| download(&cancelled, url, sink);
-    let supplier = supplier(&root, "", &fetch);
+    let supplier = supplier(&root, "", &download);
     for (program, arguments, version) in [
         (Program::Kind, &["version"][..], KIND),
         (Program::Kubectl, &["version", "--client"], KUBECTL),

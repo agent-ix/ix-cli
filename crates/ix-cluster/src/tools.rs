@@ -5,7 +5,7 @@
 
 use std::env::{self, consts};
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
@@ -16,7 +16,7 @@ use aws_lc_rs::digest::{Context, SHA256};
 use flate2::read::GzDecoder;
 use ix_programs::find_program;
 use ix_trace_rs::implements;
-use tempfile::NamedTempFile;
+use tempfile::{Builder, NamedTempFile};
 
 use crate::process::Cancellation;
 use crate::{Error, ErrorCode, Program};
@@ -33,8 +33,12 @@ const MAX_DOWNLOAD: u64 = 128 * 1024 * 1024;
 const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// Longest time without a byte.
 const STALL_LIMIT: Duration = Duration::from_secs(60);
+/// Longest time for one program, with the wait for another process that downloads it.
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(600);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHUNK: usize = 64 * 1024;
+/// Start of the name of a temporary file.
+const PARTIAL: &str = ".partial-";
 
 /// One pinned release file of a program.
 struct Pin {
@@ -149,14 +153,48 @@ fn place(root: &Path, program: Program, pin: &Pin) -> PathBuf {
 
 /// Receives the parts of a download in order.
 type Sink<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(), Error>;
-/// Reads one address into a sink.
-type Fetch<'a> = &'a dyn Fn(&str, Sink<'_>) -> Result<(), Error>;
+/// Reads one address into a sink until a limit ends it.
+type Fetch<'a> = &'a dyn Fn(&str, &Limits<'_>, Sink<'_>) -> Result<(), Error>;
+
+/// What ends the work on a missing program.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits<'a> {
+    pub(crate) cancelled: &'a Cancellation,
+    /// End of the operation that needs the program.
+    pub(crate) deadline: Option<Instant>,
+    /// End of the current download.
+    pub(crate) download: Option<Instant>,
+}
+
+impl Limits<'_> {
+    /// Refuse further work after an interrupt or the end of the operation.
+    fn check(&self) -> Result<(), Error> {
+        self.cancelled.check()?;
+        let now = Instant::now();
+        if self.deadline.is_some_and(|end| now >= end) {
+            return Err(Error::new(
+                ErrorCode::Timeout,
+                "The time limit ended before the cluster programs were available.",
+            ));
+        }
+        if self.download.is_some_and(|end| now >= end) {
+            return Err(Error::new(
+                ErrorCode::Provider,
+                "The download of a cluster program took too long. Check the network connection.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Finds each program on the search path or among the pinned copies.
 struct Supplier<'a> {
     root: PathBuf,
     path: OsString,
     offline: bool,
+    limits: Limits<'a>,
+    /// Longest time for one program.
+    time: Duration,
     fetch: Fetch<'a>,
 }
 
@@ -189,7 +227,7 @@ impl Supplier<'_> {
     }
 
     /// Download, verify and then put one program in place.
-    #[implements("FR-216-AC-2", "FR-216-AC-3")]
+    #[implements("FR-216-AC-2", "FR-216-AC-3", "FR-216-AC-8", "FR-216-AC-9")]
     fn install(&self, name: &str, pin: &Pin, place: &Path) -> Result<(), Error> {
         let unwritable = |_: io::Error| {
             Error::new(
@@ -197,15 +235,33 @@ impl Supplier<'_> {
                 format!("Could not store {name} in {}.", place.display()),
             )
         };
+        let limits = Limits {
+            download: Some(Instant::now() + self.time),
+            ..self.limits
+        };
         let directory = place
             .parent()
             .ok_or_else(|| unwritable(io::ErrorKind::InvalidInput.into()))?;
         create_private(directory).map_err(unwritable)?;
+        let turn = File::open(directory).map_err(unwritable)?;
+        loop {
+            limits.check()?;
+            match turn.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
+                Err(TryLockError::Error(error)) => return Err(unwritable(error)),
+            }
+        }
+        if place.is_file() {
+            return Ok(());
+        }
+        remove_partial(directory).map_err(unwritable)?;
 
-        let mut download = NamedTempFile::new_in(directory).map_err(unwritable)?;
+        let mut download = partial(directory).map_err(unwritable)?;
         let mut digest = Context::new(&SHA256);
         let mut size = 0_u64;
-        (self.fetch)(&pin.url, &mut |part| {
+        (self.fetch)(&pin.url, &limits, &mut |part| {
+            limits.check()?;
             size = size.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
             if size > MAX_DOWNLOAD {
                 return Err(refused(name, pin, "is larger than its limit"));
@@ -223,11 +279,32 @@ impl Supplier<'_> {
         };
         make_executable(program.as_file()).map_err(unwritable)?;
         program.as_file().sync_all().map_err(unwritable)?;
+        // A program that is still open for writing cannot start, so the file is closed first.
         program
+            .into_temp_path()
             .persist(place)
-            .map_err(|error| unwritable(error.error))?;
-        Ok(())
+            .map_err(|error| unwritable(error.error))
     }
+}
+
+/// A temporary file that `remove_partial` recognizes.
+fn partial(directory: &Path) -> io::Result<NamedTempFile> {
+    Builder::new().prefix(PARTIAL).tempfile_in(directory)
+}
+
+/// Remove what a killed download left. The caller holds the lock of the directory.
+fn remove_partial(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(PARTIAL.as_bytes())
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn refused(name: &str, pin: &Pin, reason: &str) -> Error {
@@ -246,7 +323,7 @@ fn unpack(archive: &NamedTempFile, member: &str, directory: &Path) -> io::Result
     for entry in archive.entries()? {
         let mut entry = entry?;
         if entry.header().entry_type().is_file() && entry.path()? == Path::new(member) {
-            let mut program = NamedTempFile::new_in(directory)?;
+            let mut program = partial(directory)?;
             io::copy(&mut entry, &mut program)?;
             return Ok(program);
         }
@@ -275,10 +352,10 @@ fn make_executable(file: &File) -> io::Result<()> {
     }
 }
 
-/// Read a public file over HTTPS while the invocation is not cancelled.
+/// Read a public file over HTTPS until a limit ends it.
 ///
-/// A thread reads the connection, because a blocked read does not see a cancellation.
-fn download(cancelled: &Cancellation, url: &str, sink: Sink<'_>) -> Result<(), Error> {
+/// A thread reads the connection, because a blocked read does not see a limit.
+fn download(url: &str, limits: &Limits<'_>, sink: Sink<'_>) -> Result<(), Error> {
     let failed = || {
         Error::new(
             ErrorCode::Provider,
@@ -315,7 +392,7 @@ fn download(cancelled: &Cancellation, url: &str, sink: Sink<'_>) -> Result<(), E
     });
     let mut heard = Instant::now();
     loop {
-        cancelled.check()?;
+        limits.check()?;
         match parts.recv_timeout(POLL_INTERVAL) {
             Ok(Ok(part)) if part.is_empty() => return Ok(()),
             Ok(Ok(part)) => {
@@ -331,32 +408,32 @@ fn download(cancelled: &Cancellation, url: &str, sink: Sink<'_>) -> Result<(), E
 }
 
 /// The executable that a request starts: a path for a supplied program, a name for another.
-#[cfg(unix)]
 pub(crate) fn executable(
     program: Program,
     offline: bool,
-    cancelled: &Cancellation,
+    limits: Limits<'_>,
 ) -> Result<OsString, Error> {
     if !SUPPLIED.contains(&program) {
         return Ok(program.name().into());
     }
-    process_supplier(offline, &|url, sink| download(cancelled, url, sink))?
+    process_supplier(offline, limits)?
         .locate(program)
         .map(PathBuf::into_os_string)
 }
 
 /// The search path of the process, followed by the directory of each copy in use.
-pub(crate) fn search_path(offline: bool, cancelled: &Cancellation) -> Result<OsString, Error> {
-    let fetch = |url: &str, sink: Sink<'_>| download(cancelled, url, sink);
-    extended_path(&process_supplier(offline, &fetch)?)
+pub(crate) fn search_path(offline: bool, limits: Limits<'_>) -> Result<OsString, Error> {
+    extended_path(&process_supplier(offline, limits)?)
 }
 
-fn process_supplier(offline: bool, fetch: Fetch<'_>) -> Result<Supplier<'_>, Error> {
+fn process_supplier(offline: bool, limits: Limits<'_>) -> Result<Supplier<'_>, Error> {
     Ok(Supplier {
         root: root()?,
         path: env::var_os("PATH").unwrap_or_default(),
         offline,
-        fetch,
+        limits,
+        time: DOWNLOAD_LIMIT,
+        fetch: &download,
     })
 }
 

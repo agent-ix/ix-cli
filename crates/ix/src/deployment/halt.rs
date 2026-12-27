@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::Executor;
+use ix_cluster::{Executor, Program};
 use ix_deploy::{
     DeployError, DeployEvent, HaltOutcome, HaltReport, HaltTarget, LiveOptions, LiveParts,
     LiveSession, ReleaseKey, ReleaseName, bundled_releases,
@@ -87,6 +87,7 @@ pub(crate) fn remove_observed(
     );
     let options = options(NonZeroUsize::MIN)?;
     let outcome = systems.on_cluster(|executor, cluster| {
+        executor.obtain(Program::Helm)?;
         let bound = cluster.deployment_context()?;
         let guard = cluster.guard_deployment(&bound)?;
         let api = systems.api(guard.context())?;
@@ -187,6 +188,7 @@ pub(super) fn perform(
         return Ok((ExitCode::SUCCESS, HaltReport::default()));
     }
     systems.on_cluster(|executor, cluster| {
+        executor.obtain(Program::Helm)?;
         let providers = Providers {
             executor,
             cluster,
