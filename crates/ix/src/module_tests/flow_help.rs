@@ -5,19 +5,28 @@ use crate::modules::{ModuleInvocation, ModuleSelection, select};
 
 use super::*;
 
+const MANIFEST: &str = r#"
+manifest_version = 1
+id = "agent-ix/flow"
+version = "0.1.0"
+[compatibility]
+host = ">=0.1.0"
+[[commands]]
+root = "fixture-flow"
+[[commands.routes]]
+path = []
+help = "Run Agent IX workflows"
+executable = { entrypoint = "bin/ix-flow", mode = "passthrough" }
+"#;
+
 #[test]
 #[trace("FR-173-AC-1", "FR-173-AC-3")]
 fn flow_forwards_a_native_first_argument_starting_with_short_help() -> Result {
-    let manifest = include_str!("../../../ix-flow-adapter/module/ix-module.toml")
-        .replace("root = \"flow\"", "root = \"fixture-flow\"");
     let root = tempfile::tempdir_in(workspace()?)?;
-    fs::write(root.path().join(MANIFEST_FILE), manifest)?;
+    fs::write(root.path().join(MANIFEST_FILE), MANIFEST)?;
     fs::create_dir(root.path().join("bin"))?;
     // Selection cannot launch the entrypoint. This file only satisfies artifact admission.
-    fs::hard_link(
-        std::env::current_exe()?,
-        root.path().join("bin/ix-flow-adapter"),
-    )?;
+    fs::hard_link(std::env::current_exe()?, root.path().join("bin/ix-flow"))?;
     let host = Host::with_artifact(Artifact { root }, "agent-ix/flow")?;
     let registry = host.modules();
     let command = registry
