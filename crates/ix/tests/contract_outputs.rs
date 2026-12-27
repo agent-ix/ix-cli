@@ -584,6 +584,36 @@ struct PinChange {
 mod approval;
 
 #[cfg(unix)]
+#[trace("FR-115-AC-7", "FR-048-AC-13")]
+#[test]
+fn a_link_reports_json_after_an_approval_on_the_terminal() -> Test {
+    const LINK: &[&str] = &["link", "probe", "--json"];
+    let site = Site::new()?;
+    site.scaffold()?;
+    let declined = approval::answer(site.command(LINK), "n");
+    assert_eq!(
+        declined.status.code(),
+        Some(i32::from(Outcome::Refused.code())),
+        "{declined:?}"
+    );
+    assert!(declined.stdout.is_empty(), "{declined:?}");
+    let unchanged: Vec<Listing> = site.report(&["modules", "--json"])?;
+    assert!(unchanged.is_empty());
+
+    let linked = approval::answer(site.command(LINK), "y");
+    assert!(linked.status.success(), "{linked:?}");
+    assert!(!linked.stderr.contains(&b'\x1b'), "{linked:?}");
+    let publication: Publication = decode(&linked.stdout)?;
+    assert_eq!(publication.phase, CommitPhase::Active);
+    let rows: Vec<Listing> = site.report(&["modules", "--json"])?;
+    let [row] = rows.as_slice() else {
+        return Err("expected one linked module".into());
+    };
+    assert_eq!(publication.receipts, [row.receipt]);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[trace("FR-188-AC-4", "FR-048-AC-7", "FR-133-AC-1")]
 #[test]
 fn module_pin_changes_are_json_for_an_installed_module() -> Test {
