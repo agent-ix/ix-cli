@@ -16,6 +16,7 @@ use tempfile::NamedTempFile;
 
 use super::artifact::{ArtifactLimits, Stage, hash_key, mismatch, seal_tree, sync_dir};
 use super::events::{ScopePhase, scope};
+use super::invariants::{ObservedReference, observed_reference};
 use super::model::{
     Activation, CommitPhase, FailurePoint, GenerationId, LifecycleCode, LifecycleControl,
     LifecycleError, Publication, Receipt, ReceiptId, Result, TrustId, invalid, storage,
@@ -83,6 +84,19 @@ struct Intent {
     successor: GenerationId,
     phase: CommitPhase,
     receipts: Vec<ReceiptId>,
+}
+
+impl Intent {
+    fn observed(&self, scope: &InstallScope, current: GenerationId) -> Result<ObservedReference> {
+        observed_reference(
+            (self.version, &self.scope),
+            (FORMAT, &ScopeRecord::from(scope)),
+            self.predecessor,
+            self.successor,
+            current,
+        )
+        .ok_or_else(invalid)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -533,18 +547,14 @@ impl Store {
         let _gate = self.publication_guard()?;
         let id = self.authoritative()?.ok_or_else(invalid)?;
         let intent: Option<Intent> = read(&self.marker())?;
-        if let Some(intent) = &intent
-            && (intent.version != FORMAT
-                || intent.scope != ScopeRecord::from(&self.scope)
-                || intent.predecessor >= intent.successor
-                || (id != intent.predecessor && id != intent.successor))
-        {
-            return Err(invalid());
-        }
+        let reference = intent
+            .as_ref()
+            .map(|marker| marker.observed(&self.scope, id))
+            .transpose()?;
         validate(&self.generation(id)?)?;
         let committed = intent
             .as_ref()
-            .filter(|marker| marker.successor == id)
+            .filter(|_| reference == Some(ObservedReference::Successor))
             .map_or_else(
                 || Publication {
                     generation: id,
@@ -645,13 +655,7 @@ impl Store {
         for store in self.enrolled()? {
             let current = store.authoritative()?.ok_or_else(invalid)?;
             if let Some(marker) = read::<Intent>(&store.marker())? {
-                if marker.version != FORMAT
-                    || marker.scope != ScopeRecord::from(&store.scope)
-                    || marker.predecessor >= marker.successor
-                    || (current != marker.predecessor && current != marker.successor)
-                {
-                    return Err(invalid());
-                }
+                marker.observed(&store.scope, current)?;
                 if switching {
                     return Err(uncertain());
                 }

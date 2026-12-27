@@ -17,10 +17,11 @@ use std::fs;
 
 use fixture::{Fixture, Package, files};
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, HistoryReason, ModuleLifecycleEvent as Event, ModulePhase, ReceiptAction,
-    ReceiptId, ReceiptState, Uninterrupted,
+    ArtifactAccess, HistoryReason, ModuleLifecycleEvent as Event, ModulePhase, ModuleReport,
+    ReceiptAction, ReceiptId, ReceiptState, Uninterrupted,
 };
 use ix_trace_rs::trace;
+use serde_json::json;
 
 fn retain(site: &Fixture, name: &str, activate: bool) -> ReceiptId {
     let installer = site.installer();
@@ -103,4 +104,62 @@ fn rollback_proves_displacement_but_reopening_v1_cannot_distinguish_two_inactive
         }
     }
     assert_eq!(files(&site.root), original);
+}
+
+#[test]
+#[trace("FR-119-AC-2", "FR-207-AC-5", "FR-208-AC-3")]
+fn status_json_keeps_selection_history_and_current_eligibility_separate() {
+    let site = Fixture::new();
+    let selected = retain(&site, "active", true);
+    let content = site.installed_manifest();
+    let inactive = retain(&site, "never-selected", false);
+    let live = site
+        .installer()
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.receipt == selected)
+        .unwrap();
+    let activation = live.activation.unwrap();
+    assert!(live.ineligible.is_none());
+
+    fs::remove_file(content).unwrap();
+    assert_status(&site, selected, inactive, activation, "artifact_mismatch");
+    site.trust.revoke(&site.root.with_file_name("active"));
+    assert_status(&site, selected, inactive, activation, "trust_denied");
+}
+
+fn assert_status(
+    site: &Fixture,
+    selected: ReceiptId,
+    inactive: ReceiptId,
+    activation: ix_marketplace::lifecycle::ActivationId,
+    code: &str,
+) {
+    let before = files(&site.root);
+    let mut events = Vec::new();
+    let rows = site
+        .installer()
+        .observed(&mut |event| events.push(event))
+        .list()
+        .unwrap();
+    let [Event::Finished(report @ ModuleReport::Listed(_))] = events.as_slice() else {
+        unreachable!("expected only a terminal listing");
+    };
+    let wire = serde_json::to_value(report).unwrap();
+    assert_eq!(wire, serde_json::to_value(rows).unwrap());
+    let [first, second] = wire.as_array().unwrap().as_slice() else {
+        unreachable!("expected two exact receipts");
+    };
+    assert_eq!(first["receipt"], json!(selected));
+    assert_eq!(first["state"], "active");
+    assert_eq!(first["activation"], json!(activation));
+    assert_eq!(first["ineligible"], code);
+    assert!(first.get("reason").is_none());
+    assert_eq!(second["receipt"], json!(inactive));
+    assert_eq!(second["state"], "unknown");
+    assert_eq!(second["reason"], "history_unrecorded");
+    assert_eq!(second.get("activation"), Some(&serde_json::Value::Null));
+    assert_eq!(second.get("ineligible"), Some(&serde_json::Value::Null));
+    assert_eq!(files(&site.root), before);
 }

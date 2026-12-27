@@ -25,6 +25,8 @@ mod history_checkpoint;
 mod interruption;
 #[path = "lifecycle/invariants.rs"]
 mod invariants;
+#[path = "lifecycle/recovery_marker.rs"]
+mod recovery_marker;
 #[path = "lifecycle/reopened_authority.rs"]
 mod reopened_authority;
 #[path = "lifecycle/review_regressions.rs"]
