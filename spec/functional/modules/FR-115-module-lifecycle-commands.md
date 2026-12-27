@@ -37,12 +37,13 @@ selected dependency edges and pins against the
 [exact release requirements](./FR-117-admit-locked-contributions.md) before
 publishing receipts.
 
-The `ix modules lock` command shall use the resolver, catalogs and scope selection of
-`ix install`. It asks for no approval, because the lockfile conveys none, and it
-shall leave receipts, activations, trust and grants unchanged. `ix install --lock`
-installs the file after the ordinary approval. The write replaces the named path
-in one step. If the path holds anything except a valid lock for the same scope,
-then the host shall refuse the write and keep the existing file. While the
+The `ix modules lock` command shall use the resolver, catalogs and scope
+selection of `ix install`. The command asks for no approval, because the lockfile
+conveys none. The command shall leave receipts, activations, trust and grants
+unchanged. `ix install --lock` installs the file after the ordinary approval. The
+write replaces the named path in one step. If the path holds anything except a
+valid lock for the same scope, then the host shall refuse the write and keep the
+existing file. While the
 [supported window](./FR-060-scoped-module-receipts.md#writes-during-the-supported-rollback-window)
 refuses every catalog install, the command shall return `rollback_incompatible`
 and write no file.
