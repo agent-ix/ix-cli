@@ -39,9 +39,9 @@ TypeScript `ix` in place. A user switches with one of these commands:
 
 Both commands follow the `latest` tag. A version is first published under `next`,
 which switches nobody, as [FR-214](./FR-214-stage-native-candidate.md#publication-on-npm)
-describes. It is installed with `npm install -g -ix/ix`. The switch is
-the owner's move of `latest` to that version. A defect that is found later is
-corrected by a newer version.
+describes. `npm install -g @agent-ix/ix@next` installs it. The switch is the owner's
+move of `latest` to that version. A defect that is found later is corrected by a
+newer version.
 
 A registry that npm is configured to use for the `@agent-ix` scope takes
 precedence over both. The release notes and the package README give the
