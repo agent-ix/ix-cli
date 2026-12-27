@@ -15,7 +15,8 @@ use ix_marketplace::GitRevision;
 use ix_trace_rs::trace;
 
 use super::{
-    FORMAT, JOURNAL, Journal, JournalError, Phase, Recovery, Transaction, inspect, recover,
+    FORMAT, JOURNAL, Journal, JournalError, Phase, Recovery, Transaction, UpdateLock, inspect,
+    recover,
 };
 
 const FORMER: &str = "1111111111111111111111111111111111111111";
@@ -385,6 +386,21 @@ fn malformed_unknown_and_missing_copy_states_change_no_recovery_files() {
     );
     assert_eq!(fs::read(&fixture.executable).unwrap(), executable_before);
     assert_eq!(fs::read(fixture.journal()).unwrap(), journal_before);
+}
+
+#[trace("FR-213-AC-4")]
+#[test]
+fn a_finished_updater_leaves_no_lock_in_a_copied_descriptor() {
+    let fixture = Fixture::new();
+    let lock = UpdateLock::acquire(&fixture.executable, true).unwrap();
+    let copied = lock.file.try_clone().unwrap();
+    assert!(matches!(
+        UpdateLock::acquire(&fixture.executable, false),
+        Err(JournalError::Busy)
+    ));
+    drop(lock);
+    assert!(UpdateLock::acquire(&fixture.executable, false).is_ok());
+    drop(copied);
 }
 
 #[trace("FR-213-AC-4")]
