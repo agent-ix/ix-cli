@@ -18,7 +18,7 @@ use ix_marketplace::lifecycle::{
     Uninterrupted,
 };
 #[cfg(feature = "catalog-writer-draft")]
-use ix_marketplace::lifecycle::{FailurePoint, LifecycleControl};
+use ix_marketplace::lifecycle::{CommitPhase, FailurePoint, LifecycleControl};
 use ix_marketplace::{ArtifactDigest, InstallScope};
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -254,38 +254,72 @@ fn unsafe_archives_preserve_everything_outside_staging() {
 
 #[test]
 #[trace("FR-061-AC-4")]
-fn a_package_of_128_mib_stages_with_the_default_limits_and_a_larger_one_does_not() {
+fn a_package_of_128_mib_meets_the_default_limit_and_a_larger_one_does_not() {
     const LIMIT: usize = 128 * 1024 * 1024;
-    const BLOCK: usize = 512;
     let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
     let overhead = raw_archive(&[file("manifest.json", &manifest), file("payload", b"")]).len();
-    let mut payload = vec![0; LIMIT - overhead];
+    let payload = vec![0; LIMIT - overhead];
+    let mut bytes = raw_archive(&[file("manifest.json", &manifest), file("payload", &payload)]);
+    drop(payload);
+    assert_eq!(bytes.len(), LIMIT);
     for (size, expected) in [
         (LIMIT, Ok(u64::try_from(LIMIT - overhead).unwrap())),
-        (LIMIT + BLOCK, Err(LifecycleCode::ArtifactLimitExceeded)),
+        (LIMIT + 1, Err(LifecycleCode::ArtifactLimitExceeded)),
     ] {
-        payload.resize(size - overhead, 0);
-        let bytes = raw_archive(&[file("manifest.json", &manifest), file("payload", &payload)]);
-        assert_eq!(bytes.len(), size);
+        bytes.resize(size, 0);
         let fixture = Fixture::new();
         let package = fixture
             .publish("tool", "1.0.0", Manifest::command("tool"))
             .with_archive(&bytes);
-        assert_eq!(
-            ModuleCandidate::open(
-                &archive_staging(&fixture),
-                &package.path,
-                ArtifactLimits::default(),
-            )
-            .map(
-                |candidate| fs::metadata(candidate.content().join("payload"))
-                    .unwrap()
-                    .len()
-            )
-            .map_err(|error| error.code()),
-            expected,
-            "{size}"
-        );
+
+        #[cfg(feature = "catalog-writer-draft")]
+        let outcome = {
+            let installer = fixture.installer();
+            let before = installer.scope_plan().unwrap().generation();
+            match add(&installer, fixture.lock(&[&package]), true, &Uninterrupted) {
+                Ok(publication) => {
+                    assert_eq!(publication.phase, CommitPhase::Active);
+                    let reader = fixture.installer();
+                    assert_eq!(
+                        reader.scope_plan().unwrap().generation(),
+                        publication.generation
+                    );
+                    let rows = reader.list().unwrap();
+                    let [row] = rows.as_slice() else {
+                        panic!("expected one durable receipt at {size} bytes");
+                    };
+                    assert_eq!(publication.receipts, [row.receipt]);
+                    assert_eq!(&row.artifact.digest, package.digest());
+                    assert!(row.activation.is_some());
+                    let binding = reader.bindings().unwrap().pop().unwrap();
+                    let (payload_size, _pin) = reader
+                        .authorize(&binding)
+                        .unwrap()
+                        .start(|pin| Ok(fs::metadata(pin.content().join("payload")).unwrap().len()))
+                        .unwrap();
+                    Ok(payload_size)
+                }
+                Err(error) => {
+                    let reader = fixture.installer();
+                    assert_eq!(reader.scope_plan().unwrap().generation(), before);
+                    assert!(reader.list().unwrap().is_empty());
+                    Err(error.code())
+                }
+            }
+        };
+        #[cfg(not(feature = "catalog-writer-draft"))]
+        let outcome = ModuleCandidate::open(
+            &archive_staging(&fixture),
+            &package.path,
+            ArtifactLimits::default(),
+        )
+        .map(|candidate| {
+            fs::metadata(candidate.content().join("payload"))
+                .unwrap()
+                .len()
+        })
+        .map_err(|error| error.code());
+        assert_eq!(outcome, expected, "{size}");
     }
 }
 
