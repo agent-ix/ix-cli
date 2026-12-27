@@ -296,16 +296,18 @@ fn external_tool(root: &str, output: &Output) -> Result<Option<OptionalModule>> 
     };
     let record: serde_json::Value =
         serde_json::from_slice(&output.stderr).map_err(|_| invalid())?;
-    if !output.stdout.is_empty() || record["severity"] != "error" {
+    let field = |name: &str| record.get(name).and_then(serde_json::Value::as_str);
+    if !output.stdout.is_empty() || field("severity") != Some("error") {
         return Err(invalid());
     }
     // The pinned reader reports unknown command (5) for unreserved roots.
     // A host that names the provider refuses (2) with its install command.
-    match (output.status.code(), record["kind"].as_str()) {
+    match (output.status.code(), field("kind")) {
         (Some(5), Some("command_not_found")) => Ok(None),
         (Some(2), Some("provider_unavailable")) => {
             let module = format!("agent-ix/{root}");
-            if record["subject"] != root || record["remedy"] != format!("ix install {module}") {
+            let remedy = format!("ix install {module}");
+            if field("subject") != Some(root) || field("remedy") != Some(remedy.as_str()) {
                 return Err(invalid());
             }
             Ok(Some(OptionalModule {

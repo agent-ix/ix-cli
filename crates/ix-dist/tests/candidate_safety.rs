@@ -123,10 +123,21 @@ fn append_bytes(
     Ok(())
 }
 
-fn set_tar_field(header: &mut Header, range: std::ops::Range<usize>, value: &str) {
-    let field = &mut header.as_mut_bytes()[range];
+fn set_tar_field(
+    header: &mut Header,
+    range: std::ops::Range<usize>,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let field = header
+        .as_mut_bytes()
+        .get_mut(range)
+        .ok_or("the range is outside the header")?;
     field.fill(0);
-    field[..value.len()].copy_from_slice(value.as_bytes());
+    field
+        .get_mut(..value.len())
+        .ok_or("the value exceeds its field")?
+        .copy_from_slice(value.as_bytes());
+    Ok(())
 }
 
 fn append_hostile_file(
@@ -137,7 +148,7 @@ fn append_hostile_file(
     let mut header = Header::new_ustar();
     header.set_size(bytes.len().try_into()?);
     header.set_mode(0o600);
-    set_tar_field(&mut header, 0..100, name);
+    set_tar_field(&mut header, 0..100, name)?;
     header.set_cksum();
     archive.append(&header, bytes)?;
     Ok(())
@@ -153,8 +164,8 @@ fn append_hostile_link(
     header.set_entry_type(kind);
     header.set_size(0);
     header.set_mode(0o777);
-    set_tar_field(&mut header, 0..100, name);
-    set_tar_field(&mut header, 157..257, target);
+    set_tar_field(&mut header, 0..100, name)?;
+    set_tar_field(&mut header, 157..257, target)?;
     header.set_cksum();
     archive.append(&header, std::io::empty())?;
     Ok(())
