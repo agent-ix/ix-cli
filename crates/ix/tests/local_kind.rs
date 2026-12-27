@@ -20,6 +20,8 @@
 mod approval;
 #[path = "support/package.rs"]
 mod package;
+#[path = "local_kind/rotation.rs"]
+mod rotation;
 #[path = "local_kind/shorthand.rs"]
 mod shorthand;
 #[path = "support/stack.rs"]

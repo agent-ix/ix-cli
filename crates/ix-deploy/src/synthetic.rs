@@ -28,7 +28,7 @@ use ix_cluster::{
 };
 use serde_json::json;
 
-pub use helm::{Client, with_state};
+pub use helm::{Client, with_record, with_state};
 pub use kube::Api;
 
 /// Image identities that the synthetic Docker daemon and kind nodes report.

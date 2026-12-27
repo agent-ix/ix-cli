@@ -9,15 +9,17 @@ relationships:
   - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-044"
     type: "extends"
     cardinality: "1:1"
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-102"
+    type: "requires"
+    cardinality: "1:1"
+  - target: "ix://agent-ix/ix-cli/spec/functional/local/FR-150"
+    type: "requires"
+    cardinality: "1:1"
   - target: "ix://agent-ix/auth/FR-008"
     type: "implements"
     cardinality: "1:1"
 ---
 # FR-045: `ix local auth kubeconfig rotate` — Invalidate and reissue SA token
-
-> **Status:** skeleton. Ships after [FR-044](./FR-044-auth-kubeconfig-issue.md). This FR is registered now so
-> callers (auth/[FR-008](./FR-008-ix-core-tag-convention.md) recovery matrix, operator runbooks) can reference
-> the canonical revocation primitive.
 
 ## Description
 
@@ -57,30 +59,59 @@ ix local auth kubeconfig rotate [--reissue --output <path>] [--force]
 
 ## Behavior
 
-1. **Confirm intent.** If stdin is a TTY and `--force` is not set, prompt
+1. **Admit the request.** Refuse a run that cannot ask and has no `--force`
+   before any cluster request. Then require an elevated principal as
+   [FR-150](./FR-150-verify-operator-kubernetes-profile.md) defines it, and the
+   rights of FR-045-CON-1. With `--reissue`, also inspect the destination as
+   [FR-102](./FR-102-issue-target-bound-operator-kubeconfig.md) does, with force.
+2. **Confirm intent.** If `--force` is not set, prompt
    `This will invalidate ALL outstanding ix-local scoped kubeconfigs. Proceed? [y/N]`.
-   Declining the prompt SHALL exit 0 with no Kubernetes-side mutation.
-2. **Delete the ServiceAccount.** Read the ServiceAccount and the Secret. Keep
+   Declining the prompt SHALL exit 0 with no Kubernetes-side mutation. The
+   command can ask when stdin and stderr are terminals and the diagnostics are
+   not JSON.
+3. **Delete the ServiceAccount.** Hold the lifecycle lease of the cluster from
+   here to the end. Read the ServiceAccount and the Secret. Keep
    the ServiceAccount's labels, annotations, `imagePullSecrets` and
    `automountServiceAccountToken`. Keep the Secret's labels and annotations
    except every key with the prefix `kubernetes.io/`, because the token
-   controller writes those for the old account. Delete the ServiceAccount with
+   controller writes those for the old account. Refuse a Secret of another type
+   or for another ServiceAccount, because the token controller would not remove
+   it. Delete the ServiceAccount with
    its observed UID as a precondition.
-3. **Wait for the old Secret to go.** The token controller removes it
-   asynchronously. Wait up to 30 seconds until the API reports it absent.
-4. **Create the replacements.** Create the ServiceAccount under the same name.
+4. **Wait for the old Secret to go.** The token controller removes it
+   asynchronously. Wait up to 30 seconds until the API reports the old
+   ServiceAccount and the old Secret absent.
+5. **Create the replacements.** Create the ServiceAccount under the same name.
    Then create `system/ix-cli-admin-token` with type
    `kubernetes.io/service-account-token`, the kept metadata and the annotation
    `kubernetes.io/service-account.name: ix-cli-admin`. The request omits
    `kubernetes.io/service-account.uid`. With the old UID there, the controller
    deletes the new Secret. Wait up to 30 seconds for the controller to fill in a
-   token.
-5. **(Optional) Reissue.** If `--reissue` was supplied, invoke the
+   token for the new ServiceAccount.
+6. **(Optional) Reissue.** If `--reissue` was supplied, invoke the
    [FR-044](./FR-044-auth-kubeconfig-issue.md) emission path with `--output` and (implicitly) `--force` so the
-   freshly-rotated kubeconfig overwrites the stale file at the same path.
+   freshly-rotated kubeconfig overwrites the stale file at the same path. The
+   context name is `ix-local`.
+
+An interruption before the deletion changes nothing. After the deletion, the
+command SHALL first create both replacements and only then report the
+interruption, because the auth release does not work without the ServiceAccount.
+
+The command sends each write once. Only a 4xx reply proves that a write had no
+effect. After a lost reply or a 5xx reply to the deletion, the command reads the
+ServiceAccount: when it is gone, the rotation continues. In every other such case
+the command reports `identity_unresolved` and does not send the write again.
+
+When the ServiceAccount is missing, one Helm upgrade with the deployed chart
+version and its recorded values restores it. A second rotation then creates a
+missing Secret. A deployment with IX does not restore the ServiceAccount, because
+[FR-110](./FR-110-reconcile-deployment-retries.md) leaves a matching release
+unchanged.
 
 If the Secret is already absent at the start, the command uses the
-ServiceAccount's labels and annotations for the new Secret and continues.
+ServiceAccount's labels and annotations for the new Secret, under the same
+`kubernetes.io/` exclusion, and continues. A rotation that stopped between the
+two create requests can therefore be repeated.
 
 The decoded token value SHALL NOT appear in stdout, stderr, logs, or any
 other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfig-issue.md).
@@ -89,17 +120,20 @@ other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfi
 
 | Code | Trigger | Surface |
 |---|---|---|
-| `identity_not_found` | The ServiceAccount is missing before rotation | "The operator ServiceAccount was never provisioned or a rotation was interrupted. Redeploy the auth release to restore it." |
-| `rotation_forbidden` | Caller cannot replace the ServiceAccount and the Secret | "Caller cannot replace `system/ix-cli-admin`. Re-run from an elevated kubeconfig." |
-| `removal_timeout` | The old Secret is still present 30s after the ServiceAccount deletion | "The old token Secret was not removed within 30s. Earlier kubeconfigs are already invalid. Redeploy the auth release to restore the operator ServiceAccount." |
-| `rotation_conflict` | Another writer created the ServiceAccount or the Secret first | "Another process created `system/ix-cli-admin` or its Secret during rotation. Earlier kubeconfigs are already invalid. Check for a running deployment, then rotate again." |
-| `recreate_timeout` | No new token within 30s of creating the Secret | "The token controller did not fill the new Secret within 30s. Earlier kubeconfigs are already invalid. Check `kubectl describe sa -n system ix-cli-admin` and the controller-manager logs." |
+| `identity_not_found` | The ServiceAccount is missing before rotation | "The operator ServiceAccount was never provisioned or a rotation was interrupted. Restore it with `helm upgrade auth <chart> -n auth --reuse-values` and the chart version of the release, then rotate again." |
+| `rotation_forbidden` | The caller lacks a right of FR-045-CON-1, or the API denies a read or the deletion | "Caller cannot replace `system/ix-cli-admin`. Re-run from an elevated kubeconfig." |
+| `identity_conflict` | The Secret has another type or names another ServiceAccount | "`system/ix-cli-admin-token` is not the token Secret of `system/ix-cli-admin`. Nothing was changed." |
+| `removal_timeout` | The old Secret is still present 30s after the ServiceAccount deletion | "The old token Secret was not removed within 30s. Earlier kubeconfigs are already invalid, and the operator ServiceAccount is missing. Restore it with `helm upgrade auth <chart> -n auth --reuse-values` and the chart version of the release, then rotate again." |
+| `rotation_conflict` | Another writer replaced or created the ServiceAccount or the Secret first | "Another process replaced `system/ix-cli-admin` or its Secret during rotation. Earlier kubeconfigs are already invalid. Check for a running deployment, then rotate again." |
+| `recreate_timeout` | No new token within 30s of creating the Secret | "The token controller did not fill the new Secret within 30s. Earlier kubeconfigs are already invalid. Check `kubectl describe sa -n system ix-cli-admin` and the controller-manager logs, then rotate again." |
+| `identity_unresolved` | A write got no reply or a 5xx reply, and the ServiceAccount is not proven deleted | States which request is unresolved and whether earlier kubeconfigs are or may be invalid. "Rotate again. If the ServiceAccount is missing, that command says how to restore it." |
 | `reissue_failed` | `--reissue` was set and the [FR-044](./FR-044-auth-kubeconfig-issue.md) emission step failed | Propagates the [FR-044](./FR-044-auth-kubeconfig-issue.md) error envelope; the rotation itself has already succeeded at this point, so the caller MUST treat all outstanding scoped kubeconfigs as invalid even on this error. |
 
 ## Constraints
 
 - **FR-045-CON-1**: Before the first deletion, the command SHALL confirm `get`,
-  `create` and `delete` rights on both named resources. These rights belong to an
+  `create` and `delete` rights on ServiceAccounts and Secrets for the two names
+  in `system`. Kubernetes cannot limit `create` to a name. These rights belong to an
   elevated kubeconfig. The operator profile does not include them.
 - **FR-045-CON-2**: The interactive confirmation prompt SHALL be present
   unless `--force` is set. In non-TTY contexts without `--force`, the
@@ -113,7 +147,7 @@ other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfi
 - **FR-045-CON-4**: The command SHALL NOT make any HTTP, HTTPS,
   WebSocket, or gRPC call to identity, auth-service, permission-service,
   or any other ix service. Only K8s API verbs against the ServiceAccount and
-  the Secret are permitted (matches [FR-044-CON-1](./FR-044-auth-kubeconfig-issue.md)).
+  the Secret, access reviews and the [FR-044](./FR-044-auth-kubeconfig-issue.md) path are permitted (matches [FR-044-CON-1](./FR-044-auth-kubeconfig-issue.md)).
 - **FR-045-CON-5**: The decoded SA token SHALL NOT appear in stdout,
   stderr, logs, telemetry, audit records, process argv, or environment
   variables (matches [FR-044-CON-3](./FR-044-auth-kubeconfig-issue.md)).
@@ -135,6 +169,12 @@ other output stream — same invariant as [FR-044-CON-3](./FR-044-auth-kubeconfi
 | FR-045-AC-11 | While a fixture still returns the old Secret, the command sends no create request. If the Secret stays for 30s, the command exits non-zero with `removal_timeout` | Unit test |
 | FR-045-AC-12 | An `AlreadyExists` reply to either create request exits non-zero with `rotation_conflict` and leaves the other writer's object unchanged | Unit test |
 | FR-045-AC-13 | With the Secret absent before rotation, the command completes and creates it with the ServiceAccount's labels and annotations | Unit test |
+| FR-045-AC-14 | The operator principal, a caller without any one right of FR-045-CON-1, an absent ServiceAccount, a Secret for another ServiceAccount and an unusable `--output` are each refused with zero writes | Unit test |
+| FR-045-AC-15 | An interruption after the deletion still creates the ServiceAccount and the Secret, and then exits 130. An interruption before the deletion sends no write | Unit test |
+| FR-045-AC-16 | When the reissue fails after a completed rotation, the command exits non-zero with `reissue_failed`, states that the rotation succeeded and that earlier kubeconfigs are invalid, and leaves the file at `--output` unchanged | Unit test |
+| FR-045-AC-17 | A lost reply or a 5xx reply to the deletion continues when the ServiceAccount is gone, and otherwise reports `identity_unresolved` after one request. A lost reply or a 5xx reply to a create request reports `identity_unresolved` after one request | Unit test |
+| FR-045-AC-18 | The new and the old token value appear in no output, diagnostic or `argv` of a rotation | Unit test and integration test (kind cluster) |
+| FR-045-AC-19 | Each error that leaves the ServiceAccount missing names the Helm upgrade of the auth release. On a cluster without the ServiceAccount, that upgrade and a second rotation produce a ServiceAccount and a filled Secret | Unit and integration test |
 
 ## Sequence
 
@@ -147,6 +187,7 @@ sequenceDiagram
     participant SAC as SA-token controller
 
     Op->>CLI: ix local auth kubeconfig rotate --force --reissue --output ~/.kube/ix-local.yaml
+    CLI->>K8s: review the caller's principal and rights
     CLI->>K8s: read ServiceAccount and Secret metadata
     CLI->>K8s: delete ServiceAccount with UID precondition
     SAC->>K8s: remove the old Secret

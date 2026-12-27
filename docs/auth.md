@@ -39,7 +39,7 @@ Each command accepts one of the two kubeconfigs:
 |---|---|
 | `invite`, `uninvite`, `create-user`, `reset-user`, `tenant` | Operator |
 | `accept-invite`, `rotate-password` | Operator |
-| `kubeconfig issue`, `reset-admin`, `config`, `ix local init` | Cluster administrator |
+| `kubeconfig issue`, `kubeconfig rotate`, `reset-admin`, `config`, `ix local init` | Cluster administrator |
 
 With the wrong kubeconfig, the command changes nothing and names the one to use.
 
@@ -156,32 +156,89 @@ This prints a temporary password once and replaces the Secret
 
 ### Operator kubeconfig exposed
 
-Replace its service account. This revokes every operator kubeconfig and every
-token made from one. Deleting only the token Secret does not revoke those tokens.
-
-Use the cluster administrator kubeconfig. Save both objects first, without the
-token and the metadata of the old account:
+Replace the operator credential with the cluster administrator kubeconfig:
 
 ```bash
-kubectl get serviceaccount -n system ix-cli-admin -o json | jq '
-  {apiVersion, kind, imagePullSecrets, automountServiceAccountToken,
-   metadata: (.metadata | {name, namespace, labels, annotations})}
-  | with_entries(select(.value != null))' > ix-cli-admin.json
-kubectl get secret -n system ix-cli-admin-token -o json | jq '
-  def keep: (. // {}) | with_entries(select(.key | startswith("kubernetes.io/") | not));
-  {apiVersion, kind, type,
-   metadata: (.metadata | {name, namespace, labels: (.labels | keep),
-     annotations: ((.annotations | keep)
-       + {"kubernetes.io/service-account.name": "ix-cli-admin"})})}' > ix-cli-admin-token.json
+ix local auth kubeconfig rotate --reissue --output ~/.kube/ix-local.yaml
 ```
 
-Check that both files are complete. Then replace the account and issue a new
+This revokes every operator kubeconfig and every token made from one, on every
+computer. `ix` asks before it starts. `--force` skips the question, and a script
+needs it. `--reissue` replaces the file at `--output` with a new kubeconfig.
+Without `--reissue`, run `kubeconfig issue` afterwards.
+
+Kubernetes can accept a revoked token for a few more seconds.
+
+If the command fails after it deleted the old account, its message says that the
+earlier kubeconfigs are invalid and what to run next.
+
+### Operator account missing
+
+A rotation that was cut off can leave the cluster without the account
+`system/ix-cli-admin`. Restore it with Helm, because `ix` leaves an unchanged
+release as it is. Use the chart version that `helm list -n auth` shows:
+
+```bash
+helm upgrade auth <chart> -n auth --reuse-values
+ix local auth kubeconfig rotate --reissue --output ~/.kube/ix-local.yaml
+```
+
+## Upgrade an `auth` release with the pod exec role
+
+An early build of the `auth` chart created a role for pod exec. The role matched
+no pod, so it gave the operator no access. `ix` still refuses to upgrade or halt
+a release that records it. To check for it, use the cluster administrator
 kubeconfig:
 
 ```bash
-kubectl delete serviceaccount -n system ix-cli-admin
-kubectl wait --for=delete secret/ix-cli-admin-token -n system --timeout=30s
-kubectl create -f ix-cli-admin.json
-kubectl create -f ix-cli-admin-token.json
-ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml --force
+helm get manifest auth -n auth | grep identity-admin-exec
 ```
+
+No output means that you can skip this section. Otherwise upgrade the release
+once with Helm. Do not uninstall it, and do not delete the role by hand:
+
+1. Get an `auth` chart that contains the scoped operator profile, and enable the
+   profile in your values. It is off by default, and without it the upgrade
+   removes the operator account. This command must print at least one line:
+
+   ```bash
+   helm template auth <chart> -n auth -f <values> | grep ix-cli-operator-proxy
+   ```
+
+2. Upgrade the release with the same values. If the upgrade fails, correct the
+   cause and run it again. Continue when `helm status auth -n auth` shows
+   `deployed`:
+
+   ```bash
+   helm upgrade auth <chart> -n auth -f <values>
+   ```
+
+3. Check that the operator account exists:
+
+   ```bash
+   kubectl get serviceaccount -n system ix-cli-admin
+   ```
+
+   Then check that Helm removed the old role and its binding. Both commands must
+   report `NotFound`:
+
+   ```bash
+   kubectl get role -n auth identity-admin-exec
+   kubectl get rolebinding -n auth ix-cli-admin-exec
+   ```
+
+4. Restart the identity service. Helm changes its configuration but not its pod,
+   and operator commands fail with status 503 until it restarts:
+
+   ```bash
+   kubectl rollout restart deployment/identity -n auth
+   kubectl rollout status deployment/identity -n auth
+   ```
+
+5. Replace the operator credential, because the old one survives the upgrade:
+
+   ```bash
+   ix local auth kubeconfig rotate --reissue --output ~/.kube/ix-local.yaml
+   ```
+
+After that, `ix` upgrades and halts the release as usual.
