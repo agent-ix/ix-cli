@@ -274,11 +274,10 @@ fn a_failed_rollout_keeps_its_neighbour_and_a_retry_finishes_it() -> Test {
     // The chart `docs` has no workload, so the status does not list it.
     let status = lab.ix(&["local", "status", "--json"])?;
     assert!(status.contains(r#""name":"portal""#), "{status}");
-    // A refresh reads the organization, and this host has no way to it.
+    // A refresh reads the organization, and the registry refuses this credential.
     let before = objects(&lab)?;
     let refresh = lab
         .command(&["local", "refresh"])
-        .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .env("IX_GHCR_TOKEN", "synthetic")
         .output()?;
     assert!(!refresh.status.success(), "{}", text(&refresh));
