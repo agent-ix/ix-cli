@@ -343,7 +343,7 @@ fn npm(fixture: &Fixture, args: &[&str]) -> std::io::Result<Output> {
 }
 
 #[test]
-#[trace("FR-214-AC-7")]
+#[trace("FR-214-AC-7", "FR-205-AC-5")]
 fn a_platform_without_an_archive_keeps_its_installed_version() -> TestResult {
     let fixture = Fixture::new()?;
     let (directory, record) = fixture.archived("candidate", FORMATS, 1)?;

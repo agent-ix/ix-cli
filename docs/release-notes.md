@@ -1,0 +1,47 @@
+# Release notes: the first Rust `ix` on npm
+
+`@agent-ix/ix` now installs a native binary. It replaces the TypeScript version,
+whose last release is 0.10.3.
+
+## Switch
+
+```sh
+npm install -g @agent-ix/ix@latest
+```
+
+or, from version 0.10.3:
+
+```sh
+ix update --registry https://registry.npmjs.org/
+```
+
+If npm has another registry for the `@agent-ix` scope, for example GitHub Packages, both
+commands use that registry, which can lack this version. Name npmjs once instead:
+
+```sh
+npm install -g --@agent-ix:registry=https://registry.npmjs.org/ @agent-ix/ix@latest
+```
+
+A plain `ix update` in version 0.10.3 does not switch. It fails and keeps version
+0.10.3.
+
+There are binaries for Linux and macOS, on x64 and arm64. On another platform, use
+version 0.10.3:
+
+```sh
+npm install -g @agent-ix/ix@0.10.3
+```
+
+## After the switch
+
+- Settings, keyring entries and clusters stay in place.
+- `ix config takeover` lets the new version change an existing age store. Without it,
+  the store is only read. On XFS, OverlayFS and network filesystems the store is not
+  available, so enter those credentials again with `ix secrets set`.
+- Set `telemetry.enabled`, `updateCheck.enabled` and `local domain.enableExternal` again
+  if `ix` names them. The TypeScript version stored `true` for `false`.
+- `ix login`, `ix logout`, `ix whoami` and `ix local auth` are unavailable.
+- Scripts can depend on a command that changed. See the
+  [differences](compatibility.md#porting-decisions).
+
+[Switch from the npm `ix`, and back](switch-from-npm.md) has the steps and the way back.

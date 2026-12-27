@@ -57,14 +57,55 @@ platform and the command that installs the last TypeScript version.
 
 ### Update
 
-This changes [FR-139-AC-1](./FR-139-prove-update-owner.md) and
-[FR-140-AC-1](./FR-140-update-through-owner.md), under which an npm-shaped path
-is unconfirmed. The host confirms an npm installation when the running binary is
-the one in the platform package of a global `@agent-ix/ix` and both packages
-carry the version of that binary. A project-local or temporary copy stays
-unconfirmed. An update installs the exact newer version from npmjs with the npm
-that owns the global root, and [FR-141](./FR-141-restore-previous-binary.md)
-applies with the package version in place of the Cargo receipt.
+This extends [FR-139](./FR-139-prove-update-owner.md) and
+[FR-140](./FR-140-update-through-owner.md). The host shall confirm an npm
+installation only when every one of these facts holds:
+
+- The canonical running executable is `bin/ix` of the platform package inside
+  `<prefix>/lib/node_modules/@agent-ix/ix`.
+- `<prefix>/bin/ix` links to the launcher of that `@agent-ix/ix`. npm makes this
+  link only for a global installation.
+- Both packages carry their own name and the version of the running binary.
+
+A project-local or temporary copy stays unconfirmed. For an npm-shaped path that
+is unconfirmed, the manual command is `npm install -g @agent-ix/ix@latest`.
+
+When the operator checks or updates a confirmed npm installation, the host shall
+read the version behind the `latest` tag on npmjs with `npm view`, limited to 30
+seconds. This installs nothing. Only a version above the installed one is an
+update, so a tag that names an older version or the last TypeScript version
+changes nothing. If the version cannot be read, a check returns Partial with
+`update_check_failed` and an update returns `update_failed`. With `--offline`
+the host starts no npm. An update is then Refused with `update_offline`.
+
+The host shall install exactly that version from npmjs into the same prefix. It
+uses the npm in the `bin` directory of the prefix, or else the first npm in the
+absolute `PATH` entries. A registry that npm is configured to use for the
+`@agent-ix` scope does not apply here. `ix update --registry` stays refused.
+
+[FR-141](./FR-141-restore-previous-binary.md) and
+[FR-213](./FR-213-recover-interrupted-update.md) apply with these differences:
+
+- npm replaces the whole package directory. The private copy is therefore that
+  directory, and it lies with the journal in `<prefix>/lib/node_modules`.
+- The replacement is verified when `<prefix>/bin/ix` reports the requested version
+  and the npm installation is confirmed for it. The operator starts the binary
+  through this launcher and Node.js, so the launcher has to work as well.
+- A restore puts the former package directory and its link back. The former
+  version is then confirmed again, and a later `ix update` can retry.
+- npm moves the former package and link aside, each to a name `.ix-<hash>` that
+  it derives from the path. It uses the same names again and fails if it finds a
+  directory there. When an update ends, the host shall therefore remove two
+  entries. One is the directory in the scope directory with the exact name for
+  the package. The other is the symbolic link in `<prefix>/bin` with the exact
+  name for `<prefix>/bin/ix`, if it leads to the launcher of this package. Both
+  places can hold files of the operator, so every other entry stays.
+- The command that returns to the previous version names that exact version,
+  the prefix and npmjs as the registry of the scope. It records no pin.
+
+Notices and automatic installation under
+[FR-142](./FR-142-cached-update-notices.md) apply to a Cargo installation. An npm
+installation is checked only when the operator asks.
 
 ## Acceptance Criteria
 
@@ -72,11 +113,12 @@ applies with the package version in place of the Cargo receipt.
 |---|---|---|
 | FR-205-AC-1 | From TypeScript version 0.10.3 on each supported platform, `npm install -g @agent-ix/ix@latest` and `ix update --registry https://registry.npmjs.org/` each end with the Rust binary running under `ix`. | Test |
 | FR-205-AC-2 | For each supported platform, the binary in the npm package and the one extracted from the native archive have the same recorded digest. | Test |
-| FR-205-AC-3 | `ix update` on a confirmed npm installation updates through npm. A project-local copy and one with mismatched package versions are unconfirmed and start no package manager. | Test |
+| FR-205-AC-3 | `ix update` on a confirmed npm installation updates through npm to the exact newer version in the same prefix. An older version behind the tag and `--check` install nothing. A project-local copy and one with mismatched package versions are unconfirmed and start no package manager. | Test |
 | FR-205-AC-4 | Installing the last TypeScript version restores it, with settings, secrets and clusters usable and the age store writable by it. | Test |
 | FR-205-AC-5 | On an unsupported platform, installing over the last TypeScript version fails and that version still runs. | Test |
 | FR-205-AC-6 | With no fitting binary, the launcher starts no process, exits with the Refused status, and names the platform and the install command for the last TypeScript version. | Test |
-| FR-205-AC-7 | The release notes and the package README give both switch commands, say that a plain `ix update` from the TypeScript version does not switch, and name the last TypeScript version for unsupported platforms. | Inspection |
+| FR-205-AC-7 | The release notes and the package README give both switch commands and the registry setting of the scope, say that a plain `ix update` from the TypeScript version does not switch, and name the last TypeScript version for unsupported platforms. | Inspection |
+| FR-205-AC-8 | An npm that fails, an unreadable registry and a package whose binary or launcher cannot run or that reports another version each leave the former version complete and running. No copy, no journal and no directory that npm moved aside remain, and a later update succeeds. Entries of the operator with similar names stay, in the scope directory and in `<prefix>/bin`. | Test |
 
 ## Dependencies
 

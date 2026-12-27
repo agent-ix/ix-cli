@@ -5,7 +5,7 @@
 
 use std::io::{self, Read as _, Seek as _};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use process_wrap::std::CommandWrap;
@@ -39,6 +39,16 @@ pub(crate) fn version_output(
     args: &[&str],
     limit: Duration,
 ) -> Result<String, ProbeError> {
+    version_output_with(program, args, limit, |_| {})
+}
+
+/// Run a version command after `prepare` has changed its environment.
+pub(crate) fn version_output_with(
+    program: &Path,
+    args: &[&str],
+    limit: Duration,
+    prepare: impl FnOnce(&mut Command),
+) -> Result<String, ProbeError> {
     let deadline = Instant::now() + limit;
     let mut output = tempfile::tempfile().map_err(|_| ProbeError::Output)?;
     let stdout = output.try_clone().map_err(|_| ProbeError::Output)?;
@@ -53,6 +63,7 @@ pub(crate) fn version_output(
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::null());
+        prepare(command);
     });
     #[cfg(unix)]
     command.wrap(ProcessGroup::leader());

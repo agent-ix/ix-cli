@@ -82,7 +82,9 @@ pub(crate) enum HostError {
     RemovedClusterUp,
     #[error("{0}")]
     InvalidInvocation(&'static str),
-    #[error("`ix update --registry` requires an npm distribution of Rust IX.")]
+    #[error(
+        "`ix update --registry` is unavailable. An npm installation of the Rust IX updates from npmjs."
+    )]
     UnsupportedRegistry,
     #[error("`ix {route}` is unavailable.")]
     OptionalUnavailable { route: String, activation: String },

@@ -1,19 +1,34 @@
 # Update the Rust `ix` and check its environment
 
-The Rust `ix` updates itself only when Cargo installed it from
+The Rust `ix` updates itself through the package manager that installed it: npm for
+the global package `@agent-ix/ix`, or Cargo for
 `https://github.com/agent-ix/ix-cli`. For any other installation, it prints the
 command to run and changes nothing.
 
 ```sh
-ix update --check            # report the available commit
-ix update --check --offline  # report the last cached check
-ix update                    # update through Cargo
+ix update --check            # report the available version or commit
+ix update --check --offline  # report the last cached check of a Cargo installation
+ix update                    # update through npm or Cargo
 ix doctor                    # check the installation and its external tools
 ```
 
-## Ownership and pins
+## npm installations
 
-`ix update` compares three facts: the path of the running binary, Cargo's install
+`ix update` installs the version behind the `latest` tag on
+`https://registry.npmjs.org/` if it is newer than yours. It uses the npm of the same
+prefix, or else the first one on `PATH`. It ignores another registry that npm has
+for the `@agent-ix` scope. An installation in a project directory is not updated.
+
+`ix` keeps a copy of the package until the new `ix` command runs. If it does not run, `ix`
+restores the copy and returns `update_rolled_back`. After an update, the report
+shows the command that returns to the previous version.
+
+If npm's global directory belongs to another user, for example root, then `ix update`
+returns `update_failed` and changes nothing. Update with the rights of that user.
+
+## Ownership and pins of a Cargo installation
+
+For Cargo, `ix update` compares three facts: the path of the running binary, Cargo's install
 root and Cargo's receipt. If they do not agree, the owner is unconfirmed and the
 report names the fact that failed.
 
@@ -24,7 +39,7 @@ replaces a pinned binary. To drop the pin, install without a selector:
 cargo install --git https://github.com/agent-ix/ix-cli --locked --force ix
 ```
 
-## Rollback
+## Rollback of a Cargo installation
 
 `ix` keeps the previous binary until the new one reports the commit in Cargo's
 receipt. If the new binary fails that check, `ix` restores the previous one and
@@ -36,9 +51,10 @@ previous commit. That command pins the installation.
 
 ## Notices and automatic installation
 
-After a successful command in a terminal, `ix` can report a newer commit. It reads
-the repository at most once per `updateCheck.intervalHours` and caches the result.
-Scripts, CI and `--offline` commands get no check and no notice.
+After a successful command in a terminal, a Cargo installation of `ix` can report a newer
+commit. It reads the repository at most once per `updateCheck.intervalHours` and caches
+the result. Scripts, CI and `--offline` commands get no check and no notice. An npm
+installation checks only when you run `ix update --check`.
 
 | Setting | Default | Effect |
 |---|---|---|

@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Cargo delegation with verification and restore of the previous binary (FR-140, FR-141).
+//! Delegation to the owner, with verification and restore of the previous binary
+//! (FR-140, FR-141, FR-205).
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub(crate) use super::journal::Recovery;
-use super::journal::{self, JournalError, Phase, Transaction};
+use super::journal::{self, JournalError, Phase, Recovery, Transaction};
+use super::npm::{self, NpmInstall};
 use super::owner::{CargoInstall, REPOSITORY, Unconfirmed, read_receipt};
 use crate::dispatch::VersionReport;
 use crate::probe::{ProbeError, version_output};
@@ -22,12 +23,13 @@ use ix_marketplace::GitRevision;
 use ix_marketplace::execution::Deferral;
 use ix_trace_rs::implements;
 use ix_ui::{DiagnosticFields, Record, Severity};
+use semver::Version;
 
 pub(crate) const RELEASES: &str = "https://github.com/agent-ix/ix-cli/releases";
 const VERIFY_LIMIT: Duration = Duration::from_secs(10);
 
 const KIT: SelfUpdateConfig = SelfUpdateConfig {
-    // The host never selects the kit's npm channel or its manual report.
+    // The kit's npm channel installs a moving tag, so the host has its own (FR-205).
     npm_package: "",
     cargo_git: REPOSITORY,
     releases_url: RELEASES,
@@ -37,7 +39,7 @@ const KIT: SelfUpdateConfig = SelfUpdateConfig {
 /// Why a replacement binary was rejected.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Rejection {
-    #[error("Cargo failed after it changed the binary")]
+    #[error("the package manager failed after it changed the installation")]
     Manager,
     #[error("{0}")]
     Receipt(Unconfirmed),
@@ -49,6 +51,8 @@ pub(crate) enum Rejection {
     Report,
     #[error("the new binary reports another commit than Cargo's receipt")]
     Revision,
+    #[error("the new binary reports another version than the requested one")]
+    Version,
     #[error("an earlier update was interrupted before it was verified")]
     Interrupted,
 }
@@ -62,12 +66,17 @@ pub(crate) enum UpdateError {
     Backup(io::Error),
     #[error("Could not print the path of the recovery copy ({}). The installed IX is unchanged.", .0.kind())]
     Announce(io::Error),
-    #[error("Cargo could not update IX. The installed IX is unchanged. {0}")]
+    #[error("The package manager could not update IX. The installed IX is unchanged. {0}")]
     Manager(#[source] SelfUpdateError),
+    #[error(
+        "Could not read the latest IX version from npmjs: npm failed because {0}. The installed IX is unchanged."
+    )]
+    Lookup(#[source] ProbeError),
     #[error("The update was rejected and the previous IX is restored: {reason}.")]
     RolledBack {
         reason: Rejection,
-        previous: GitRevision,
+        /// Command that installs the previous IX again.
+        reinstall: String,
     },
     #[error("Could not restore the previous IX from {copy}: {source}")]
     Restore {
@@ -83,7 +92,9 @@ impl UpdateError {
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
             Self::Offline => "update_offline",
-            Self::Backup(_) | Self::Announce(_) | Self::Manager(_) => "update_failed",
+            Self::Backup(_) | Self::Announce(_) | Self::Manager(_) | Self::Lookup(_) => {
+                "update_failed"
+            }
             Self::Restore { .. } => "update_restore_failed",
             Self::Recovery(JournalError::Busy) => "update_in_progress",
             Self::Recovery(_) => "update_interrupted",
@@ -97,6 +108,7 @@ impl UpdateError {
             Self::Backup(_)
             | Self::Announce(_)
             | Self::Manager(_)
+            | Self::Lookup(_)
             | Self::Restore { .. }
             | Self::RolledBack { .. }
             | Self::Recovery(_) => Outcome::Internal,
@@ -116,12 +128,12 @@ impl UpdateError {
         };
         let remedy = match self {
             Self::Offline => "Run `ix update` without `--offline`.".to_owned(),
-            Self::Backup(_) => "Make Cargo's `bin` directory writable.".to_owned(),
+            Self::Backup(_) => "Update with the rights of the user that installed IX.".to_owned(),
             Self::Announce(_) => {
                 "Run `ix update` where its standard output can be written.".to_owned()
             }
-            Self::Manager(_) => "Run `ix doctor update`, then retry.".to_owned(),
-            Self::RolledBack { previous, .. } => reinstall_command(previous),
+            Self::Manager(_) | Self::Lookup(_) => "Run `ix doctor update`, then retry.".to_owned(),
+            Self::RolledBack { reinstall, .. } => reinstall.clone(),
             Self::Recovery(JournalError::Busy) => {
                 "Wait for the active self-update to finish, then retry.".to_owned()
             }
@@ -187,10 +199,66 @@ pub(crate) fn install(
     install: &CargoInstall,
     announce: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<GitRevision, UpdateError> {
-    // The private copy must be removed or restored even if the operator interrupts Cargo.
+    replace(
+        &install.executable,
+        &install.revision,
+        reinstall_command(&install.revision),
+        announce,
+        Manager {
+            run: || {
+                run_for_source(&KIT, &SelfUpdateOpts::default(), InstallSource::Cargo).map(drop)
+            },
+            unchanged: |copy: &Path| same_contents(copy, &install.executable).unwrap_or(false),
+            verify: || verify(install),
+        },
+    )
+}
+
+/// Update a global npm installation to exactly `version`.
+///
+/// The copy is the whole package, so a restore keeps the binary, its launcher and their
+/// versions together.
+#[implements("FR-205-AC-3", "FR-213-AC-8")]
+pub(crate) fn install_npm(
+    install: &NpmInstall,
+    version: &Version,
+    announce: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), UpdateError> {
+    replace(
+        &install.executable,
+        &install.revision,
+        install.command(&install.version),
+        announce,
+        Manager {
+            run: || install.install(version),
+            unchanged: |_: &Path| verify_npm(&install.executable, &install.version).is_ok(),
+            verify: || verify_npm(&install.executable, version),
+        },
+    )
+}
+
+/// The steps of an update that depend on the package manager.
+struct Manager<R, U, V> {
+    run: R,
+    /// Whether a failed run left the installation as it was. It receives the copy.
+    unchanged: U,
+    verify: V,
+}
+
+fn replace<T>(
+    executable: &Path,
+    former: &GitRevision,
+    reinstall: String,
+    announce: impl FnOnce(&Path) -> io::Result<()>,
+    manager: Manager<
+        impl FnOnce() -> Result<(), SelfUpdateError>,
+        impl FnOnce(&Path) -> bool,
+        impl FnOnce() -> Result<T, Rejection>,
+    >,
+) -> Result<T, UpdateError> {
+    // The private copy must be removed or restored even if the operator interrupts the manager.
     let _deferral = Deferral::start().map_err(UpdateError::Backup)?;
-    let mut transaction =
-        Transaction::begin(&install.executable, &install.revision).map_err(preparation_error)?;
+    let mut transaction = Transaction::begin(executable, former).map_err(preparation_error)?;
     if let Err(error) = announce(transaction.copy_path()) {
         transaction.cleanup()?;
         return Err(UpdateError::Announce(error));
@@ -198,9 +266,8 @@ pub(crate) fn install(
     transaction
         .set_phase(Phase::Installing)
         .map_err(preparation_error)?;
-    let updated = run_for_source(&KIT, &SelfUpdateOpts::default(), InstallSource::Cargo);
-    match updated {
-        Ok(_) => {
+    match (manager.run)() {
+        Ok(()) => {
             if let Err(error) = transaction.set_phase(Phase::Verifying) {
                 let copy = transaction.copy_path().to_owned();
                 return match transaction.restore() {
@@ -208,26 +275,21 @@ pub(crate) fn install(
                     Ok(()) => Err(preparation_error(error)),
                 };
             }
-            match verify(install) {
-                Ok(revision) => {
+            match (manager.verify)() {
+                Ok(updated) => {
                     transaction.cleanup()?;
-                    Ok(revision)
+                    Ok(updated)
                 }
                 Err(reason) => {
                     let copy = transaction.copy_path().to_owned();
                     transaction
                         .restore()
                         .map_err(|source| UpdateError::Restore { source, copy })?;
-                    Err(UpdateError::RolledBack {
-                        reason,
-                        previous: install.revision.clone(),
-                    })
+                    Err(UpdateError::RolledBack { reason, reinstall })
                 }
             }
         }
-        Err(error)
-            if same_contents(transaction.copy_path(), &install.executable).unwrap_or(false) =>
-        {
+        Err(error) if (manager.unchanged)(transaction.copy_path()) => {
             transaction.cleanup()?;
             Err(UpdateError::Manager(error))
         }
@@ -238,7 +300,7 @@ pub(crate) fn install(
                 .map_err(|source| UpdateError::Restore { source, copy })?;
             Err(UpdateError::RolledBack {
                 reason: Rejection::Manager,
-                previous: install.revision.clone(),
+                reinstall,
             })
         }
     }
@@ -280,9 +342,33 @@ pub(crate) fn inspect_current() -> Result<Option<journal::Inspection>, UpdateErr
     inspect_recovery(&executable)
 }
 
-pub(crate) fn recover_current() -> Result<Option<Recovery>, UpdateError> {
+/// Resolve an interrupted update and describe the result. A restored copy means that the
+/// update was rejected.
+#[implements("FR-213-AC-2")]
+pub(crate) fn recover_current() -> Result<Option<&'static str>, UpdateError> {
     let executable = std::env::current_exe().map_err(UpdateError::Backup)?;
-    recover_before_owner_proof(&executable)
+    Ok(match recover_before_owner_proof(&executable)? {
+        None => None,
+        Some(Recovery::FormerRevision) => {
+            Some("The former IX was already restored; recovery is complete.")
+        }
+        Some(Recovery::VerifiedCandidate) => {
+            Some("The verified candidate is installed; recovery is complete.")
+        }
+        Some(Recovery::Unchanged) => {
+            Some("The interrupted update had not changed IX; recovery is complete.")
+        }
+        Some(Recovery::Finished) => Some(
+            "The update had already ended; its recovery copy is removed. Run `ix doctor update` to check the installation.",
+        ),
+        Some(Recovery::RolledBack(previous)) => {
+            return Err(UpdateError::RolledBack {
+                reason: Rejection::Interrupted,
+                reinstall: npm::reinstall_command(&executable)
+                    .unwrap_or_else(|| reinstall_command(&previous)),
+            });
+        }
+    })
 }
 
 fn same_contents(left: &Path, right: &Path) -> io::Result<bool> {
@@ -304,4 +390,13 @@ fn verify(install: &CargoInstall) -> Result<GitRevision, Rejection> {
         return Err(Rejection::Revision);
     }
     Ok(receipt.revision)
+}
+
+/// Verify that npm installed `version` as a complete global package.
+fn verify_npm(executable: &Path, version: &Version) -> Result<(), Rejection> {
+    if npm::verify(executable, VERIFY_LIMIT)?.version == *version {
+        Ok(())
+    } else {
+        Err(Rejection::Version)
+    }
 }

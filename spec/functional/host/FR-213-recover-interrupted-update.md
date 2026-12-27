@@ -28,6 +28,7 @@ When the operator runs `ix update` after an interruption, the host shall resolve
 - If this is the former revision, then the host removes the copy and the journal. This also applies when the operator moved the copy back.
 - If the executable passes the verification of FR-141, then the host keeps it and removes the copy and the journal.
 - If the journal shows that the copy was still being prepared, then the updater did not touch the executable. The host shall keep the executable and remove the copy and the journal.
+- If the journal shows that only the cleanup remained, then the installation was already verified or restored, and the copy can be incomplete. The host shall never restore it. It shall keep the installation and remove the copy and the journal.
 - Otherwise the host shall restore the copy, report `update_rolled_back` as a failure and give the command that reinstalls the former revision.
 - If the journal is unreadable, or the copy is needed and missing, then the host shall change nothing and report the exact path.
 
@@ -42,7 +43,7 @@ If the update cache is malformed, oversized or future-dated, then an explicit of
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-213-AC-1 | Kill the updater in each phase, including verification and restore, with an executable that can start. A later `ix doctor` reports the phase and copy path and changes no file. | Test |
-| FR-213-AC-2 | After a kill, a present executable that passes verification stays, and the copy and journal are removed. One that starts but has another revision or no matching receipt is replaced by the copy byte for byte, although its owner is unconfirmed, and the command fails with `update_rolled_back`. An executable that was replaced while the copy was being prepared stays. Zero manager calls occur. | Test |
+| FR-213-AC-2 | After a kill, a present executable that passes verification stays, and the copy and journal are removed. One that starts but has another revision or no matching receipt is replaced by the copy byte for byte, although its owner is unconfirmed, and the command fails with `update_rolled_back`. An executable that was replaced while the copy was being prepared stays. An installation whose update was in its cleanup stays, even if it cannot be verified and the copy is incomplete. Zero manager calls occur. | Test |
 | FR-213-AC-3 | A malformed journal, an unknown format and a needed copy that is missing each change no file and report the path. | Test |
 | FR-213-AC-4 | A second update during a live one is refused and does not treat it as interrupted. | Test |
 | FR-213-AC-5 | A malformed, an oversized and a future-dated cache are each reported as unreadable by `ix update --check --offline`. An eligible command with the same cache shows nothing from its contents and makes one lookup, which replaces the record. | Test |
