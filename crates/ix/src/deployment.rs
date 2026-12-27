@@ -43,8 +43,8 @@ use ix_marketplace::lifecycle::{
     ArtifactLimits, AuthorityStore, CanonicalAdmission, Installer, LocalArtifacts,
 };
 use ix_marketplace::{
-    CatalogError, CatalogSource, ContributionKey, ContributionKind, ContributionSearchReport,
-    ModuleId, SearchMode,
+    CatalogError, CatalogSource, ContributionKey, ContributionKind, ContributionOffer,
+    ContributionSearchReport, ModuleId, SearchMode,
 };
 use ix_trace_rs::implements;
 
@@ -114,7 +114,13 @@ impl<'a> Selected<'a> {
         })
     }
 
-    fn deployment(systems: &impl Systems, args: &'a ArgMatches) -> Result<Self, HostError> {
+    /// Read a deployment selection. The names of an image selection need every catalog.
+    #[implements("FR-092-AC-5", "FR-186-AC-3")]
+    fn deployment(
+        systems: &impl Systems,
+        args: &'a ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) -> Result<Self, HostError> {
         let mut selected = Self {
             module: module_selection(args)?,
             tags: Tags {
@@ -143,7 +149,9 @@ impl<'a> Selected<'a> {
                 SearchMode::CacheFirst
             };
             let roots = crate::config::invocation_roots(args)?;
-            selected.servers = Some(servers::search(systems, &roots, mode)?);
+            let servers = servers::search(systems, &roots, mode)?;
+            crate::marketplace::note_skipped(output, servers.skipped())?;
+            selected.servers = Some(servers);
         }
         Ok(selected)
     }
@@ -251,7 +259,7 @@ pub(crate) fn run_observed(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     events: &mut dyn EventSink<DeployEvent>,
 ) -> Result<ExitCode, HostError> {
-    let selected = Selected::deployment(systems, args)?;
+    let selected = Selected::deployment(systems, args, output)?;
     if selected.is_complete()? {
         return Err(if selected.from_source {
             unavailable("Source deployment requires explicitly named checkouts.")
@@ -585,15 +593,12 @@ impl Inputs {
         }
         let mut packages = Vec::new();
         for (selection, site) in selections {
-            let anonymous_public = matches!(&selection, Selection::Public(_, _));
-            let package: StoredChart = match selection {
+            let (package, anonymous_public) = match selection {
                 Selection::Public(organization, repository) => {
-                    catalog
-                        .packages
-                        .select(source, &organization, &repository)?
+                    select_public(catalog, charts, source, &organization, &repository)?
                 }
                 Selection::Cataloged(chart) => {
-                    catalog.packages.package(source, chart.pin.clone())?
+                    (catalog.packages.package(source, chart.pin.clone())?, false)
                 }
             };
             let metadata = &package.chart.metadata;
@@ -676,6 +681,34 @@ fn with_installer<T>(
     )?)
 }
 
+/// Read an explicit repository, and tell whether the selection stayed anonymous.
+///
+/// A private chart has no anonymous resolution, so its cataloged pin is read as its
+/// short name does.
+#[implements("FR-107-AC-7")]
+fn select_public(
+    catalog: &Catalog,
+    charts: &[Chart],
+    source: Option<&dyn PublicChartSource>,
+    organization: &GhcrOrganization,
+    repository: &ChartRepository,
+) -> Result<(StoredChart, bool), DiscoveryError> {
+    let refusal = match catalog.packages.select(source, organization, repository) {
+        Ok(package) => return Ok((package, true)),
+        Err(error) => error,
+    };
+    let cataloged = charts.iter().find(|chart| {
+        chart.pin.organization == *organization && chart.pin.repository == *repository
+    });
+    match (refusal.code(), cataloged) {
+        (
+            DiscoveryErrorCode::Authentication | DiscoveryErrorCode::OfflineCacheMiss,
+            Some(chart),
+        ) => Ok((catalog.packages.package(source, chart.pin.clone())?, false)),
+        _ => Err(refusal),
+    }
+}
+
 /// Cataloged charts. A selection of explicit repositories needs none.
 fn catalog_charts(
     catalog: &Catalog,
@@ -713,24 +746,20 @@ fn refuse_servers(charts: &[Chart], selected: &Selected<'_>) -> Result<(), Disco
     {
         let refusal = match select_discovered(charts, servers, DeployableSelector::Name(name)) {
             Ok(DiscoveredDeployable::Chart(_)) => continue,
-            Ok(DiscoveredDeployable::Server(offer)) => DiscoveryError::new(
-                DiscoveryErrorCode::Inactive,
-                format!(
-                    "{name} is a server of a marketplace module. Install {module}, then select \
-                     it with --server {module}:{name}.",
-                    module = offer.contribution.module,
-                ),
-            ),
+            Ok(DiscoveredDeployable::Server(offer)) => inactive(offer),
             Err(error) => match error.code() {
                 DiscoveryErrorCode::Missing => continue,
-                DiscoveryErrorCode::Ambiguous => DiscoveryError::new(
-                    error.code(),
-                    format!(
-                        "{name} matches more than one chart or marketplace server. Select a \
-                         chart as oci://ghcr.io/<organization>/<repository> or an installed \
-                         server with --server <publisher>/<module>:<name>."
+                DiscoveryErrorCode::Ambiguous => match only_server(charts, servers, name) {
+                    Some(offer) => inactive(offer),
+                    None => DiscoveryError::new(
+                        error.code(),
+                        format!(
+                            "{name} matches more than one chart or marketplace server. Select a \
+                             chart as oci://ghcr.io/<organization>/<repository> or an installed \
+                             server with --server <publisher>/<module>:<name>."
+                        ),
                     ),
-                ),
+                },
                 DiscoveryErrorCode::IncompleteCatalog => DiscoveryError::new(
                     error.code(),
                     format!(
@@ -751,6 +780,36 @@ fn refuse_servers(charts: &[Chart], selected: &Selected<'_>) -> Result<(), Disco
         return Err(refusal);
     }
     Ok(())
+}
+
+/// The offer of a name that one server has at several versions and no chart shares.
+fn only_server<'s>(
+    charts: &[Chart],
+    servers: &'s ContributionSearchReport,
+    name: &str,
+) -> Option<&'s ContributionOffer> {
+    let mut offers = servers
+        .offers()
+        .iter()
+        .filter(|offer| offer.contribution.name.as_str() == name);
+    let first = offers.next()?;
+    let shared = charts
+        .iter()
+        .any(|chart| chart.pin.repository.name() == name);
+    (!shared && offers.all(|offer| offer.contribution == first.contribution)).then_some(first)
+}
+
+/// Refuse a server that only an installed module can deploy.
+fn inactive(offer: &ContributionOffer) -> DiscoveryError {
+    let (module, name) = (&offer.contribution.module, &offer.contribution.name);
+    DiscoveryError::new(
+        DiscoveryErrorCode::Inactive,
+        format!(
+            "{name} is a server of a marketplace module. Install {module}, then select it with \
+             --server {module}:{name}.",
+            name = name.as_str(),
+        ),
+    )
 }
 
 /// Find the one cataloged chart with this release name.
