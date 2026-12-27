@@ -211,9 +211,10 @@ The [kind suite](../crates/ix/tests/local_kind.rs) runs
 clusters. Each test creates its clusters, uses them alone and deletes them. The
 suite needs Linux, network access, and Docker, `kind`, `kubectl`, Helm and
 `openssl` on `PATH`. The npm scenario needs the pinned npm launcher, in the same
-variables as the compatibility replay. The nodes of two clusters use many inotify instances. Set
-`fs.inotify.max_user_instances` to 512, because with the usual 128 a node can
-exit at its start.
+variables as the compatibility replay. `TMPDIR` must be on ext4, Btrfs or tmpfs,
+because `ix` keeps its age store on no other Linux filesystem. The nodes of two
+clusters use many inotify instances. Set `fs.inotify.max_user_instances` to 512,
+because with the usual 128 a node can exit at its start.
 
 ```sh
 IX_BASELINE_LAUNCHER=/path/to/npm/apps/ix/bin/ix.js \
