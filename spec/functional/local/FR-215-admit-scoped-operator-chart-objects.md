@@ -34,11 +34,11 @@ The capability is this closed set of objects:
 
 The suffix of the cluster-scoped name is the first 12 hexadecimal digits of the SHA-256 digest of `auth/auth`, the namespace and name of the release.
 
-IX shall compare every top-level field of such an object except its identity and metadata. The order of a list has no meaning in this comparison. The metadata may hold only the name, the namespace of a namespaced object, and labels and annotations below `app.kubernetes.io/` or `agent-ix.org/`. The token Secret also carries the annotation that names its ServiceAccount. An object of the profile is therefore never a Helm hook, never survives a halt through a resource policy and never joins an aggregated ClusterRole.
+IX shall compare every top-level field of such an object except its identity and metadata. The order of a list has no meaning in this comparison. The metadata holds only the name, the namespace of a namespaced object, and optional labels and annotations below `app.kubernetes.io/` or `agent-ix.org/`. The token Secret also carries the annotation that names its ServiceAccount. An object of the profile is therefore never a Helm hook, never survives a halt through a resource policy and never joins an aggregated ClusterRole.
 
-If a listed object differs, then IX shall refuse the plan. If a render contains some objects of the profile but not all of them, then IX shall refuse the plan. Every other Role, RoleBinding, ClusterRole, ClusterRoleBinding and foreign namespace stays refused. Each refusal happens before the first write.
+If a listed object differs, then IX shall refuse the plan. If a render contains some objects of the profile but not all of them, then IX shall refuse the plan. Every other Role, RoleBinding, ClusterRole, ClusterRoleBinding and foreign namespace stays refused. Each refusal leaves the cluster without a write.
 
-The admitted objects follow the same ownership, precondition, prune, request and halt rules as every other object of the release. Before Helm runs, IX shall create each admitted namespace that is absent.
+The admitted objects follow the same ownership, precondition, prune, request and halt rules as every other object of the release. When an admitted namespace is absent, IX shall create it ahead of the Helm command.
 
 IX admits the profile by these objects and not by a chart version. A chart with the earlier pod exec role is refused. Admission of the chart does not enable a sign-in route: the routine routes still require the contract reply of [FR-152](./FR-152-admit-scoped-identity-provider.md).
 

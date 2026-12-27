@@ -499,7 +499,11 @@ fn install(
             }
         }
         if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
-            metadata.insert("namespace".to_owned(), namespace.into());
+            if document.collection(namespace).contains("/namespaces/") {
+                metadata
+                    .entry("namespace")
+                    .or_insert_with(|| namespace.into());
+            }
         }
         let path = document.object(namespace);
         if client.send("GET", &path, &Value::Null)?.0 == 404 {
