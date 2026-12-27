@@ -45,7 +45,7 @@ pub use projection::manifest_contributions;
 pub use registry::CatalogSources;
 pub use release::{
     ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
-    DependencyRequirement, PackageLocation, PlatformArtifact, TargetPlatform,
+    DependencyRequirement, PackageLocation, PackageRelease, PlatformArtifact, TargetPlatform,
 };
 pub use resolve::{ModuleRequest, Resolution, ResolutionRequest};
 pub use search::{
