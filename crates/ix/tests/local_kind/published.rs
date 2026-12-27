@@ -57,6 +57,9 @@ impl Package {
             "org.agent-ix.deployable": role,
             "org.agent-ix.namespace": namespace,
             "org.agent-ix.tags": tag,
+            // Helm records these two for every pushed chart.
+            "org.opencontainers.image.title": repository.name(),
+            "org.opencontainers.image.version": VERSION,
         });
         if let (Some(entry), Some(fields)) = (entry, annotations.as_object_mut()) {
             fields.insert("org.agent-ix.entry".to_owned(), json!(entry));

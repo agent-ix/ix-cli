@@ -212,7 +212,9 @@ clusters. Each test creates its clusters, uses them alone and deletes them. The
 suite needs Linux, network access, and Docker, `kind`, `kubectl`, Helm and
 `openssl` on `PATH`. The throwaway test also needs the `catalog-writer` feature.
 The npm scenario needs the pinned npm launcher, in the same variables as the
-compatibility replay.
+compatibility replay. The nodes of two clusters use many inotify instances. Set
+`fs.inotify.max_user_instances` to 512, because with the usual 128 a node can
+exit at its start and pods can stay pending.
 
 ```sh
 IX_BASELINE_LAUNCHER=/path/to/npm/apps/ix/bin/ix.js \

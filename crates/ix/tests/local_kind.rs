@@ -185,6 +185,10 @@ impl Lab {
 
     /// Create only the sentinel, for a test that creates its own target.
     fn without_target() -> Test<Self> {
+        // Only a failed test shows this. The node of an exhausted host exits at its start,
+        // or keeps its pods pending.
+        let limit = fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")?;
+        eprintln!("fs.inotify.max_user_instances = {}", limit.trim());
         let id = std::process::id();
         let lab = Self {
             root: TempDir::new()?,
@@ -301,7 +305,7 @@ impl Lab {
     }
 
     /// Wait until a condition holds that a running program brings about.
-    fn until(&self, what: &str, holds: impl Fn(&Self) -> Test<bool>) -> Test {
+    fn until(&self, what: &str, mut holds: impl FnMut(&Self) -> Test<bool>) -> Test {
         let deadline = Instant::now() + Duration::from_secs(300);
         while !holds(self)? {
             if Instant::now() >= deadline {
@@ -325,9 +329,23 @@ impl Lab {
     fn ix(&self, args: &[&str]) -> Test<String> {
         let output = self.ix_with(&self.kubeconfig(), args)?;
         if !output.status.success() {
-            return Err(format!("ix {args:?}: {}", text(&output)).into());
+            let (shown, workloads) = (text(&output), self.workloads());
+            return Err(format!("ix {args:?}: {shown}\n{workloads}").into());
         }
         Ok(String::from_utf8(output.stdout)?)
+    }
+
+    /// The pods and warnings of the target, for the message of a failed test.
+    fn workloads(&self) -> String {
+        [
+            &["get", "pods", "-A"][..],
+            &["get", "events", "-A", "--field-selector", "type=Warning"],
+        ]
+        .map(|args| {
+            self.kubectl(&self.target, args)
+                .unwrap_or_else(|error| error.to_string())
+        })
+        .join("\n")
     }
 
     /// The machine form of the local status, which every read must have proved.

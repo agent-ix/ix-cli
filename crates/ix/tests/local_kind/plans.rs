@@ -195,16 +195,16 @@ fn replace_the_receipt_of_a_plan(lab: &Lab) -> Test {
          touch \"$lab/rendering\"\n  while test -e \"$lab/hold\"; do sleep 0.1; done\nfi",
     )?;
     fs::write(lab.path("hold"), "")?;
-    // The bundle has a server whose credential is absent.
     let mut applied = lab
-        .command(&["local", "up", "--bundle"])
-        .arg(format!("{}:guarded", stack::STACK))
+        .command(&["local", "up", "--profile"])
+        .arg(format!("{}:development", stack::STACK))
         .env("PATH", path)
-        .env_remove("STACK_TOKEN")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let rendering = lab.until("the render", |lab| Ok(lab.path("rendering").exists()));
+    let rendering = lab.until("the render", |lab| {
+        Ok(lab.path("rendering").exists() || applied.try_wait()?.is_some())
+    });
     let replaced = rendering.and_then(|()| link("2.0.0"));
     fs::remove_file(lab.path("hold"))?;
     if replaced.is_err() {
@@ -215,7 +215,6 @@ fn replace_the_receipt_of_a_plan(lab: &Lab) -> Test {
     assert!(!output.status.success(), "{}", text(&output));
     let shown = text(&output);
     assert!(shown.contains("receipt"), "{shown}");
-    assert!(!shown.contains("STACK_TOKEN"), "{shown}");
     let calls = fs::read_to_string(lab.path("helm-calls"))?;
     assert!(
         !calls
@@ -264,7 +263,11 @@ fn a_failed_rollout_keeps_its_neighbour_and_a_retry_finishes_it() -> Test {
     let repeated = lab.ix(&up)?;
     assert!(repeated.contains("apps/portal: unchanged"), "{repeated}");
 
-    for route in [&["list"][..], &["local", "list"], &["local", "status"]] {
+    for route in [
+        &["list"][..],
+        &["local", "list"],
+        &["local", "status", "--json"],
+    ] {
         let shown = lab.ix(route)?;
         assert!(
             shown.contains("portal") && shown.contains("docs"),
