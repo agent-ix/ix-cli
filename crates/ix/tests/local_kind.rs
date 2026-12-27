@@ -22,6 +22,8 @@ mod approval;
 mod bootstrap;
 #[path = "support/package.rs"]
 mod package;
+#[path = "local_kind/plans.rs"]
+mod plans;
 #[path = "local_kind/published.rs"]
 mod published;
 #[path = "local_kind/rotation.rs"]
@@ -35,6 +37,8 @@ mod stack;
 mod teardown;
 #[path = "local_kind/terminal.rs"]
 mod terminal;
+#[path = "local_kind/tunnel.rs"]
+mod tunnel;
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -99,6 +103,16 @@ metadata:
   name: settings
 data:
   marker: {{ .Values.marker | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+spec:
+  ingressClassName: lan
+  rules:
+    - host: api.lan.test
+      http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: api, port: {number: 80}}}}]}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -176,11 +190,23 @@ impl Lab {
     fn create() -> Test<Self> {
         let lab = Self::without_target()?;
         lab.cluster(&lab.target, &[])?;
+        // A slow download would use the time that a workload has to become ready.
+        run(Command::new("docker").args([
+            "exec",
+            &format!("{}-control-plane", lab.target),
+            "crictl",
+            "pull",
+            "docker.io/library/busybox:1.36",
+        ]))?;
         Ok(lab)
     }
 
     /// Create only the sentinel, for a test that creates its own target.
     fn without_target() -> Test<Self> {
+        // Only a failed test shows this. The node of an exhausted host exits at its start,
+        // or keeps its pods pending.
+        let limit = fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")?;
+        eprintln!("fs.inotify.max_user_instances = {}", limit.trim());
         let id = std::process::id();
         let lab = Self {
             root: TempDir::new()?,
@@ -246,8 +272,14 @@ impl Lab {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+        self.isolate(&mut command);
+        command.args(args);
         command
-            .args(args)
+    }
+
+    /// Give one `ix` program the state of this operator.
+    fn isolate(&self, command: &mut Command) {
+        command
             .current_dir(self.root.path())
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
@@ -261,7 +293,6 @@ impl Lab {
             .env("NO_COLOR", "1")
             .env_remove("DOCKER_CONTEXT")
             .env_remove("IX_CONFIG_ROOT");
-        command
     }
 
     /// Put a shell script in front of one provider, and return the `PATH` that finds it.
@@ -292,7 +323,7 @@ impl Lab {
     }
 
     /// Wait until a condition holds that a running program brings about.
-    fn until(&self, what: &str, holds: impl Fn(&Self) -> Test<bool>) -> Test {
+    fn until(&self, what: &str, mut holds: impl FnMut(&Self) -> Test<bool>) -> Test {
         let deadline = Instant::now() + Duration::from_secs(300);
         while !holds(self)? {
             if Instant::now() >= deadline {
@@ -303,13 +334,36 @@ impl Lab {
         Ok(())
     }
 
+    /// Run one route that is refused with this exit code, and return its diagnostics.
+    fn refused(&self, args: &[&str], code: i32) -> Test<String> {
+        let output = self.command(args).output()?;
+        if output.status.code() != Some(code) {
+            return Err(format!("ix {args:?}, expected {code}: {}", text(&output)).into());
+        }
+        Ok(text(&output))
+    }
+
     /// Run one route that succeeds and return its standard output.
     fn ix(&self, args: &[&str]) -> Test<String> {
         let output = self.ix_with(&self.kubeconfig(), args)?;
         if !output.status.success() {
-            return Err(format!("ix {args:?}: {}", text(&output)).into());
+            let (shown, workloads) = (text(&output), self.workloads());
+            return Err(format!("ix {args:?}: {shown}\n{workloads}").into());
         }
         Ok(String::from_utf8(output.stdout)?)
+    }
+
+    /// The pods and warnings of the target, for the message of a failed test.
+    fn workloads(&self) -> String {
+        [
+            &["get", "pods", "-A"][..],
+            &["get", "events", "-A", "--field-selector", "type=Warning"],
+        ]
+        .map(|args| {
+            self.kubectl(&self.target, args)
+                .unwrap_or_else(|error| error.to_string())
+        })
+        .join("\n")
     }
 
     /// The machine form of the local status, which every read must have proved.
@@ -491,7 +545,10 @@ impl Drop for Lab {
     "FR-069-AC-3",
     "FR-190-AC-2",
     "FR-209-AC-2",
-    "FR-210-AC-6"
+    "FR-210-AC-6",
+    "FR-055-AC-7",
+    "FR-129-AC-1",
+    "IT-003-SC-06"
 )]
 fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
     let _turn = host_turn()?;
@@ -547,9 +604,51 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
         );
     }
 
-    for action in ["stop", "stop"] {
-        lab.ix(&["local", "cluster", action])?;
+    let class = lab.path("class.yaml");
+    fs::write(
+        &class,
+        "apiVersion: networking.k8s.io/v1\nkind: IngressClass\nmetadata: {name: lan}\nspec: {controller: lan.test/none}\n",
+    )?;
+    let class = class.to_str().ok_or("class path")?;
+    lab.kubectl(&lab.target, &["apply", "-f", class])?;
+
+    // The tunnel starts with the cluster and fails, because no routing profile exists.
+    lab.operator_file("config.d/local.yaml", "tunnel:\n  autoStart: true\n")?;
+    let ingress = || {
+        lab.kubectl(
+            &lab.target,
+            &["get", "ingressclasses,ingress", "-A", "-o", "json"],
+        )
+    };
+    let routes = ingress()?;
+    for kind in ["IngressClass", "Ingress"] {
+        let row = format!("\"kind\": \"{kind}\"");
+        assert!(routes.contains(&row), "{routes}");
     }
+    let node_name = format!("{}-control-plane", lab.target);
+    // Docker, and not the program under test, tells what each command changed.
+    let power = |field: &str| {
+        run(Command::new("docker").args([
+            "inspect",
+            "--format",
+            &format!("{{{{.State.{field}}}}}"),
+            &node_name,
+        ]))
+    };
+    let running = power("StartedAt")?;
+    let mut ends = Vec::new();
+    for action in ["stop", "stop"] {
+        let stopped = lab.ix(&["local", "cluster", action])?;
+        assert!(stopped.contains(&node_name), "{stopped}");
+        assert!(stopped.contains("Stopped all nodes."), "{stopped}");
+        assert_eq!(power("Status")?.trim(), "exited");
+        ends.push(power("FinishedAt")?);
+    }
+    assert_eq!(
+        ends.first(),
+        ends.last(),
+        "the second stop changed the node"
+    );
     let halted = lab.report()?;
     assert_eq!(halted.cluster.state, ClusterState::Halted);
     assert_eq!(
@@ -558,11 +657,52 @@ fn source_releases_live_through_up_power_halt_and_teardown() -> Test {
             reason: NotReadReason::ClusterHalted
         }
     );
+    let mut starts = Vec::new();
     for action in ["start", "start"] {
-        lab.ix(&["local", "cluster", action])?;
+        let output = lab.command(&["local", "cluster", action]).output()?;
+        let shown = text(&output);
+        assert!(output.status.success(), "{shown}");
+        assert!(shown.contains(&node_name), "{shown}");
+        assert!(shown.contains("Started all nodes."), "{shown}");
+        assert!(
+            shown.contains("routing profile"),
+            "no tunnel warning: {shown}"
+        );
+        assert_eq!(power("Status")?.trim(), "running");
+        starts.push(power("StartedAt")?);
     }
+    assert_ne!(starts.first(), Some(&running), "the node did not restart");
+    assert_eq!(
+        starts.first(),
+        starts.last(),
+        "the second start restarted the node"
+    );
     assert_eq!(Lab::node_id(&lab.target)?, node);
+    assert_eq!(ingress()?, routes);
     assert_eq!(lab.marker()?.trim(), "from-chart");
+    lab.ready_report()?;
+
+    // Neither status route changes a release or the kubeconfig.
+    let untouched = || -> Test<_> {
+        let kinds = "deployments,configmaps,secrets,persistentvolumeclaims,ingresses";
+        let columns = "custom-columns=:kind,:metadata.name,:metadata.resourceVersion";
+        let mut objects = String::new();
+        for namespace in ["data", "apps"] {
+            objects +=
+                &lab.kubectl(&lab.target, &["get", kinds, "-n", namespace, "-o", columns])?;
+        }
+        Ok((objects, fs::read(lab.kubeconfig())?))
+    };
+    let before = untouched()?;
+    assert!(before.0.contains("Deployment"), "{}", before.0);
+    lab.until("a healthy report of the cluster", |lab| {
+        let cluster = lab.ix(&["local", "cluster", "status"])?;
+        assert!(cluster.contains(&node_name), "{cluster}");
+        Ok(cluster.contains("All pods healthy."))
+    })?;
+    let report = lab.ready_report()?;
+    assert!(matches!(report.apps, Observed::Read { .. }), "{report:?}");
+    assert_eq!(untouched()?, before);
     assert_eq!((lab.revisions("data")?, lab.revisions("apps")?), (1, 1));
 
     let forged = lab.path("forged");
