@@ -259,7 +259,8 @@ impl Lab {
             .mode(0o600)
             .open(settings.join("local.yaml"))?
             .write_all(b"cluster:\n  defaultTags: []\n")?;
-        no_charts::store(&self.path(".cache/ix"))?;
+        // The run names the configuration root to its children, so their cache is below it.
+        no_charts::store(&self.path("config/ix/cache"))?;
         let catalog = self.path("catalog");
         fs::create_dir(&catalog)?;
         CatalogSources::new(self.path("config/ix/marketplace")).add(package::source(&catalog)?)?;

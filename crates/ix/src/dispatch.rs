@@ -59,6 +59,14 @@ pub(crate) trait Providers {
     ) {
     }
 
+    /// Name the settings files that the command that starts now cannot use.
+    fn ignored_settings(
+        &self,
+        _args: &ArgMatches,
+        _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+    }
+
     /// Name the stored settings that need the operator's confirmation.
     ///
     /// This follows the output of the command and cannot change its result.
@@ -303,6 +311,14 @@ impl Providers for BaseDistribution<'_> {
         crate::update::automatic(args, self.catalog_fetcher, output);
     }
 
+    fn ignored_settings(
+        &self,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+        crate::config::report_ignored(args, output);
+    }
+
     fn unconfirmed_settings(
         &self,
         args: &ArgMatches,
@@ -351,6 +367,20 @@ impl<'a> Selection<'a> {
                     ..
                 }
         )
+    }
+
+    /// The arguments of a built-in command that uses settings and does not itself report on
+    /// their files.
+    #[implements("FR-075-AC-7")]
+    pub(crate) fn settings_reader(&self) -> Option<&'a ArgMatches> {
+        let Operation::Builtin(invocation) = &self.0 else {
+            return None;
+        };
+        matches!(
+            *invocation.route.0,
+            ["local" | "tunnel" | "auth", ..] | ["config", "get"]
+        )
+        .then_some(invocation.args)
     }
 
     /// The arguments of a built-in command after which doubtful settings are reported.

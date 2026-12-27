@@ -307,8 +307,8 @@ impl Pair {
             .args(args))
     }
 
-    /// Load the archived images into one cluster and start its PostgreSQL server.
-    fn serve_database(&self, name: &str, images: &Path) -> Test {
+    /// Start the registry and the PostgreSQL server of one cluster, and push the archived image.
+    fn serve_providers(&self, name: &str, images: &Path) -> Test {
         run(Command::new("kind")
             .args(["load", "image-archive", "--name", name])
             .arg(images))?;
@@ -330,9 +330,20 @@ impl Pair {
                 "wait",
                 "--for=condition=Ready",
                 "pod/postgres",
+                "pod/registry",
                 "--timeout=300s",
             ],
         )?;
+        // `init` pulls an image of the tag `latest` at every start, so it must be in a registry.
+        for args in [
+            &["tag", IDENTITY_IMAGE, "localhost:5000/identity:latest"][..],
+            &["push", "--plain-http", "localhost:5000/identity:latest"],
+        ] {
+            run(Command::new("docker")
+                .args(["exec", &format!("{name}-control-plane")])
+                .args(["ctr", "-n", "k8s.io", "images"])
+                .args(args))?;
+        }
         Ok(())
     }
 
@@ -897,7 +908,7 @@ spec:
           image: busybox:1.36
           command: [sh, -c, 'echo "$IDENTITY_PUBLIC_BASE_URL" > /state/index.html; exec httpd -f -p 8080 -h /state']
           env: [{name: PATH, value: "/program:/bin:/usr/bin"}]
-          envFrom: [{configMapRef: {name: identity-config}}]
+          envFrom: [{secretRef: {name: identity-secrets, optional: true}}, {configMapRef: {name: identity-config}}]
           volumeMounts: [{name: program, mountPath: /program}, {name: state, mountPath: /state}]
       volumes:
         - name: program
@@ -983,10 +994,14 @@ fn an_init_with_identity_seeds_the_administrator_once() -> Test {
     Ok(())
 }
 
+/// The name of the identity image in the archive.
+const IDENTITY_IMAGE: &str = "ghcr.io/agent-ix/identity:latest";
+
 /// The label of the identity pods in the real chart.
 const IDENTITY_PODS: &str = "app.kubernetes.io/instance=identity";
 
-/// The PostgreSQL server and the administrator Secret that the identity chart expects.
+/// The PostgreSQL server and the administrator Secret that the identity chart expects, and a
+/// registry that only the node itself reaches.
 const DATABASE: &str = r"apiVersion: v1
 kind: Secret
 metadata: {name: postgres-secret, namespace: auth}
@@ -1010,11 +1025,20 @@ metadata: {name: postgres, namespace: platform}
 spec:
   selector: {app: postgres}
   ports: [{port: 5432}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: registry, namespace: platform}
+spec:
+  hostNetwork: true
+  containers:
+    - name: registry
+      image: registry:2
+      env: [{name: REGISTRY_HTTP_ADDR, value: '127.0.0.1:5000'}]
 ";
 
 /// `IX_IDENTITY_INPUTS` is a directory with `auth.tgz`, the packaged umbrella chart of version
-/// `IX_IDENTITY_CHART_VERSION`, and `images.tar`, a Docker archive with the identity image under
-/// the name that the chart renders.
+/// `IX_IDENTITY_CHART_VERSION`, and `images.tar`, a Docker archive with [`IDENTITY_IMAGE`].
 #[test]
 #[ignore = "needs IX_IDENTITY_INPUTS, IX_IDENTITY_CHART_VERSION, Docker, kind, kubectl, Helm and curl; creates one disposable cluster"]
 #[trace("FR-055-AC-6", "FR-096-AC-1", "FR-096-AC-4", "FR-184-AC-6")]
@@ -1026,7 +1050,7 @@ fn an_init_installs_the_real_identity_chart() -> Test {
     let kubectl = |args: &[&str]| pair.kubectl(name, args);
     // The database and the image must be there before the identity release.
     let port = https_port(&pair.ix(name, &["local", "init", "--skip-auth"])?)?;
-    pair.serve_database(name, &inputs.join("images.tar"))?;
+    pair.serve_providers(name, &inputs.join("images.tar"))?;
     pair.operator.publish(&Published::packaged(
         "auth",
         &std::env::var("IX_IDENTITY_CHART_VERSION")?,
@@ -1045,7 +1069,7 @@ fn an_init_installs_the_real_identity_chart() -> Test {
     fs::create_dir_all(&values)?;
     fs::write(
         values.join("auth.yaml"),
-        "auth-service: {ix-service: {replicaCount: 0}}\npermission-service: {ix-service: {replicaCount: 0}}\n",
+        "global: {imageRegistry: 'localhost:5000'}\nauth-service: {ix-service: {replicaCount: 0}}\npermission-service: {ix-service: {replicaCount: 0}}\n",
     )?;
     let init = pair.ix(name, &["local", "init"]).map_err(|error| {
         let pods = kubectl(&["-n", "auth", "describe", "pods", "-l", IDENTITY_PODS]);

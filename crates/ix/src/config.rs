@@ -275,6 +275,47 @@ fn doctor(
     Ok(Outcome::Partial.into())
 }
 
+/// Name each settings file that contributes no values to the command that starts now.
+///
+/// An unsafe directory is an error of the command itself.
+#[implements("FR-075-AC-7")]
+pub(crate) fn report_ignored(
+    args: &ArgMatches,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) {
+    let Ok(store) =
+        invocation_roots(args).and_then(|roots| Ok(ConfigStore::new(roots, &NAMESPACES)?))
+    else {
+        return;
+    };
+    for schema in store.namespaces() {
+        let name = schema.id().as_str();
+        let Ok(snapshot) = store.diagnostic_snapshot(name, &process_env, &[]) else {
+            continue;
+        };
+        for layer in snapshot.files() {
+            let FileState::Invalid(error) = &layer.state else {
+                continue;
+            };
+            if matches!(error, ConfigError::UnsafeDirectoryPermissions(_)) {
+                continue;
+            }
+            let message = format!("This settings file is ignored. {error}");
+            let path = layer.path.display().to_string();
+            // A closed stderr does not stop the command.
+            let _ = output.terminal.diagnostic(
+                Record::warning("settings_ignored", &message).with_fields(DiagnosticFields {
+                    subject: Some(name),
+                    path: Some(&path),
+                    reason: Some(error.code().as_str()),
+                    remedy: Some("Run `ix config doctor` to see every settings file."),
+                    ..DiagnosticFields::default()
+                }),
+            );
+        }
+    }
+}
+
 /// Name each stored `true` that the npm `ix` may have written for another value.
 ///
 /// Settings that cannot be read are reported by the command that needs them.
