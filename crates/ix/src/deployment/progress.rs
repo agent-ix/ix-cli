@@ -146,6 +146,17 @@ impl<'t, W: Write> Console<'t, W> {
         console
     }
 
+    /// Write a certificate warning without ending the deployment progress view.
+    pub(super) fn certificate_warning(&mut self, message: &str) -> io::Result<()> {
+        self.session
+            .diagnostic(ix_cli_kit::streams::Record::warning(
+                "cluster_certificates",
+                &format!("The cluster certificates are not verified: {message}"),
+            ))?;
+        self.draw();
+        Ok(())
+    }
+
     /// Queue every release of a prepared plan, or its selected children.
     #[implements("FR-162-AC-1")]
     pub(super) fn deployment(

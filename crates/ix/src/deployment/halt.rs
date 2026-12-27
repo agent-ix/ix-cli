@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
@@ -91,6 +92,8 @@ pub(crate) fn remove(
                 credentials: &mut credentials,
                 progress: &mut progress,
                 receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
             },
             options,
         )
@@ -423,6 +426,8 @@ pub(super) fn halt<E: Executor + Sync>(
                 credentials: &mut credentials,
                 progress: &mut progress,
                 receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
             },
             options,
         )

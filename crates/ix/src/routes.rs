@@ -579,7 +579,7 @@ fn tunnel() -> Command {
         leaf("expose", "Expose an app through the tunnel")
             .args([required("app", "APP"), option("hostname")])
             .args(tunnel_selection()),
-        leaf("status", "Show tunnel status"),
+        leaf("status", "Show tunnel status").arg(flag("json")),
         leaf("unexpose", "Stop exposing an app through the tunnel")
             .arg(required("app", "APP"))
             .args(tunnel_selection()),

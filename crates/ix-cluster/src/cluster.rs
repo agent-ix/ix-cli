@@ -576,7 +576,7 @@ impl<E: Executor> Cluster<'_, E> {
         })
     }
 
-    fn reverify(&self, bound: &DeploymentContext) -> Result<(), Error> {
+    pub(crate) fn reverify(&self, bound: &DeploymentContext) -> Result<(), Error> {
         let current = self.deployment_context()?;
         if current.identity != bound.identity
             || !current.instance.same_members(&bound.instance)

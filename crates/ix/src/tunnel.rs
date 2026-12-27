@@ -3,23 +3,29 @@
 
 //! Tunnel routes, credential setup and the cluster-start hook (FR-121 through FR-129).
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::{Record, Severity};
 use ix_cluster::{Cluster, ClusterIdentity, Context, Executor, SystemExecutor, Target, TunnelHook};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, Namespace as Schema, Origin};
-use ix_deploy::ReleaseName;
+use ix_deploy::{
+    CredentialSource, DeployError, DeployErrorCode, DeployEvent, DeployProgress, LiveOptions,
+    LiveParts, LiveSession, ReleaseKey, ReleaseName, TunnelRevision,
+};
 use ix_discovery::Namespace;
 use ix_secrets::{Keyring, SecretValue, SecretsError, SecretsErrorCode, Session};
 use ix_trace_rs::implements;
 use ix_tunnel::{
     Authority, ChartOrigin, Classification, ConnectorChart, ConnectorOutcome, Credentials,
-    DeferredCleanup, Error, ErrorCode, ExposeOutcome, Hostname, LegacyScope, PendingKind,
-    ProfileAuthority, ReconcileRow, RowOutcome, Selector, Settings, StartReport, StateStore,
-    StatusReport, Tunnel, TunnelDomain, Workload,
+    DeferredCleanup, Error, ErrorCode, ExposeOutcome, ExposureState, ExposureUnknownReason,
+    Hostname, LegacyScope, PendingKind, ProfileAuthority, ReconcileRow, RowOutcome, Selector,
+    Settings, StartReport, StateStore, StatusReport, StatusSummary, Tunnel, TunnelDomain, Workload,
 };
 use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
@@ -109,6 +115,8 @@ pub(crate) fn run(
     let target = Target::try_new(std::env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
     let ambient = Ambient::capture()?;
     let bound = Cluster::connect(&executor, target, ambient.environment())?;
+    let deployment = bound.deployment_context()?;
+    let mut connector_removal = GuardedConnectorRemoval::new(&bound, &executor, &deployment);
     perform(
         &request,
         credentials.as_ref(),
@@ -116,6 +124,8 @@ pub(crate) fn run(
         output,
         (&bound, &executor),
         &authority,
+        &deployment,
+        &mut connector_removal,
     )
 }
 
@@ -357,16 +367,17 @@ fn perform<E: Executor>(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     (bound, executor): (&Cluster<'_, E>, &E),
     authority: &impl Authority,
+    target: &ix_cluster::DeploymentContext,
+    connector_removal: &mut dyn ConnectorReleaseRemover,
 ) -> Result<ExitCode, HostError> {
     let config = ConfigStore::new(invocation_roots(args)?, &SETTINGS)?;
     let snapshot = config.snapshot("local", &process_env, &[])?;
     let settings = Settings::capture(&config, &snapshot)?;
     let state = StateStore::new(config.roots().user());
     let _lease = match request {
-        Request::Status => None,
+        Request::Status | Request::Down => None,
         _ => Some(bound.lease()?),
     };
-    let target = bound.deployment_context()?;
     let cluster = ("Cluster".to_owned(), bound.target().name().to_owned());
     let tunnel = Tunnel::new(
         executor,
@@ -382,7 +393,11 @@ fn perform<E: Executor>(
             render_start(output, cluster, &tunnel.up(credentials)?)
         }
         Request::Down => {
-            let removal = tunnel.down()?;
+            let connector_removal = RefCell::new(connector_removal);
+            let removal = tunnel.down_with(
+                |release| connector_removal.borrow_mut().observe(release),
+                |release, _| connector_removal.borrow_mut().remove(release),
+            )?;
             let summary = if removal.removed {
                 "Removed platform/cloudflared. Exposures stay recorded."
             } else {
@@ -406,7 +421,7 @@ fn perform<E: Executor>(
             }
             Ok(code)
         }
-        Request::Status => render_status(output, &tunnel.status()?),
+        Request::Status => render_status(output, &tunnel.status()?, args.get_flag("json")),
         Request::Expose(selector, hostname) => {
             let exposed = tunnel.expose(selector, hostname.clone())?;
             let summary = match exposed.outcome {
@@ -444,6 +459,191 @@ fn perform<E: Executor>(
             )
         }
     }
+}
+
+trait ConnectorReleaseRemover {
+    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<(), Error>;
+
+    fn remove(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<(), Error>;
+}
+
+struct GuardedConnectorRemoval<'a, 'c, E: Executor + Sync> {
+    cluster: &'a Cluster<'c, E>,
+    executor: &'a E,
+    target: &'a ix_cluster::DeploymentContext,
+    guard: Option<ix_cluster::DeploymentGuard<'a>>,
+    expected: Option<TunnelRevision>,
+}
+
+impl<'a, 'c, E: Executor + Sync> GuardedConnectorRemoval<'a, 'c, E> {
+    const fn new(
+        cluster: &'a Cluster<'c, E>,
+        executor: &'a E,
+        target: &'a ix_cluster::DeploymentContext,
+    ) -> Self {
+        Self {
+            cluster,
+            executor,
+            target,
+            guard: None,
+            expected: None,
+        }
+    }
+
+    fn session<'s>(
+        &'s self,
+        api: &'s dyn ix_cluster::KubernetesApi,
+        credentials: &'s mut NoDeploymentCredentials,
+        progress: &'s mut QuietDeploymentProgress,
+    ) -> Result<LiveSession<'s, 'c, E>, Error> {
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The connector deployment guard is unavailable.",
+            )
+        })?;
+        Ok(LiveSession::new(
+            LiveParts {
+                executor: self.executor,
+                cluster: self.cluster,
+                guard,
+                api,
+                credentials,
+                progress,
+                receipts: None,
+                certificate_hosts: None,
+                certificate_timeout: Duration::ZERO,
+            },
+            LiveOptions {
+                watchers: NonZeroUsize::MIN,
+                rollout: Duration::ZERO,
+            },
+        ))
+    }
+
+    fn ensure_guard(&mut self) -> Result<(), Error> {
+        if self.guard.is_none() {
+            self.guard = Some(
+                self.cluster
+                    .guard_deployment(self.target)
+                    .map_err(Error::from)?,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<E: Executor + Sync> ConnectorReleaseRemover for GuardedConnectorRemoval<'_, '_, E> {
+    fn observe(&mut self, release: &ix_tunnel::InstalledRelease) -> Result<(), Error> {
+        if self.expected.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unresolved,
+                "A connector revision is already awaiting removal.",
+            ));
+        }
+        self.ensure_guard()?;
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The connector deployment guard is unavailable.",
+            )
+        })?;
+        let api = guard.context().api().map_err(Error::from)?;
+        let mut credentials = NoDeploymentCredentials;
+        let mut progress = QuietDeploymentProgress;
+        let expected = {
+            let session = self.session(&api, &mut credentials, &mut progress)?;
+            guarded_connector_revision(&session, release)?
+        };
+        self.expected = Some(expected);
+        Ok(())
+    }
+
+    fn remove(&mut self, _: &ix_tunnel::InstalledRelease) -> Result<(), Error> {
+        self.ensure_guard()?;
+        let expected = self.expected.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The observed connector revision is unavailable.",
+            )
+        })?;
+        let guard = self.guard.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unresolved,
+                "The connector deployment guard is unavailable.",
+            )
+        })?;
+        let api = guard.context().api().map_err(Error::from)?;
+        let mut credentials = NoDeploymentCredentials;
+        let mut progress = QuietDeploymentProgress;
+        let mut session = self.session(&api, &mut credentials, &mut progress)?;
+        let key = connector_key()?;
+        session
+            .remove_tunnel_release(&key, &expected)
+            .map(|_| ())
+            .map_err(deployment_error)
+    }
+}
+
+struct NoDeploymentCredentials;
+
+impl CredentialSource for NoDeploymentCredentials {
+    fn environment(&mut self, _: &str) -> Result<Option<SecretValue>, DeployError> {
+        Ok(None)
+    }
+
+    fn prompt(&mut self, _: &str) -> Result<Option<SecretValue>, DeployError> {
+        Ok(None)
+    }
+
+    fn registry_token(&mut self) -> Result<Option<SecretValue>, DeployError> {
+        Ok(None)
+    }
+}
+
+struct QuietDeploymentProgress;
+
+impl DeployProgress for QuietDeploymentProgress {
+    fn event(&mut self, _: DeployEvent) {}
+}
+
+fn guarded_connector_revision<E: Executor + Sync>(
+    session: &LiveSession<'_, '_, E>,
+    release: &ix_tunnel::InstalledRelease,
+) -> Result<TunnelRevision, Error> {
+    let version = release
+        .chart
+        .strip_prefix("cloudflared-")
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unadmitted,
+                "The connector chart is not admitted.",
+            )
+        })?;
+    let key = connector_key()?;
+    session
+        .observe_tunnel_revision(&key, release.revision, "cloudflared", version)
+        .map_err(deployment_error)
+}
+
+fn connector_key() -> Result<ReleaseKey, Error> {
+    let name = ReleaseName::try_new("cloudflared").map_err(deployment_error)?;
+    let namespace = Namespace::try_new("platform")
+        .map_err(|_| Error::new(ErrorCode::Invalid, "The connector namespace is invalid."))?;
+    Ok(ReleaseKey::new(name, namespace))
+}
+
+fn deployment_error(error: DeployError) -> Error {
+    let code = match error.code() {
+        DeployErrorCode::Invalid => ErrorCode::Invalid,
+        DeployErrorCode::Conflict => ErrorCode::Conflict,
+        DeployErrorCode::Unavailable => ErrorCode::Unadmitted,
+        DeployErrorCode::Indeterminate => ErrorCode::Unresolved,
+        DeployErrorCode::Interrupted => ErrorCode::Interrupted,
+        DeployErrorCode::Provider => ErrorCode::Provider,
+    };
+    Error::new(code, error.to_string())
 }
 
 fn release_label(namespace: &Namespace, name: &str) -> String {
@@ -542,11 +742,33 @@ fn render_start(
     render(output, "ix tunnel up", &rows, completion)
 }
 
-#[implements("FR-125-AC-1", "FR-125-AC-2")]
+#[implements(
+    "FR-125-AC-1",
+    "FR-125-AC-2",
+    "FR-212-AC-1",
+    "FR-212-AC-2",
+    "FR-212-AC-3",
+    "FR-212-AC-4"
+)]
 fn render_status(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     report: &StatusReport,
+    json: bool,
 ) -> Result<ExitCode, HostError> {
+    if json {
+        let encoded =
+            ix_cli_kit::json::encode_canonical(report, false).map_err(HostError::OutputEncoding)?;
+        output
+            .stdout
+            .write_all(encoded.as_bytes())
+            .and_then(|()| output.stdout.write_all(b"\n"))
+            .map_err(HostError::OutputWrite)?;
+        return Ok(if matches!(report.summary, StatusSummary::Error { .. }) {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
     let workload = match report.workload {
         Workload::Absent => "no workload",
         Workload::Progressing => "not ready",
@@ -577,6 +799,38 @@ fn render_status(
         };
         (pending.release.clone(), kind.to_owned())
     }));
+    rows.extend(report.exposures.iter().map(|exposure| {
+        let detail = match &exposure.exposure {
+            ExposureState::Proven => "active and proven".to_owned(),
+            ExposureState::Drifted {
+                missing_hosts,
+                values_match,
+            } => {
+                let hosts = if missing_hosts.is_empty() {
+                    "no missing host".to_owned()
+                } else {
+                    format!("missing {}", missing_hosts.join(", "))
+                };
+                format!(
+                    "drifted: {hosts}; release values {}",
+                    if *values_match { "match" } else { "differ" }
+                )
+            }
+            ExposureState::Pending { kind } => match kind {
+                PendingKind::Application => "application exposure pending".to_owned(),
+                PendingKind::Removal => "exposure removal pending".to_owned(),
+            },
+            ExposureState::Unknown { reason } => match reason {
+                ExposureUnknownReason::ReleaseValues => {
+                    "unknown: release values could not be read or decoded".to_owned()
+                }
+                ExposureUnknownReason::Ingress => {
+                    "unknown: Ingress could not be read or decoded".to_owned()
+                }
+            },
+        };
+        (exposure.release.clone(), detail)
+    }));
     rows.extend(report.unresolved_legacy.iter().map(|name| {
         (
             name.clone(),
@@ -589,13 +843,31 @@ fn render_status(
             "cleanup pending".to_owned(),
         ));
     }
-    let completion = if report.installed && report.workload == Workload::Ready {
-        Completion::Success("The connector workload is ready.")
-    } else {
-        Completion::Diagnostic(Record::warning(
+    if report.replaced_instance_records > 0 {
+        rows.push((
+            "replaced cluster instance".to_owned(),
+            format!(
+                "{} exposure record(s) retained",
+                report.replaced_instance_records
+            ),
+        ));
+    }
+    let completion = match &report.summary {
+        StatusSummary::Success => Completion::Success("The connector and exposures are ready."),
+        StatusSummary::Warning { code } if code == "tunnel_exposure_unproven" => {
+            Completion::Diagnostic(Record::warning(
+                "tunnel_exposure_unproven",
+                "One or more recorded exposures are not proven.",
+            ))
+        }
+        StatusSummary::Warning { .. } => Completion::Diagnostic(Record::warning(
             "tunnel_not_ready",
             "The connector workload is not ready.",
-        ))
+        )),
+        StatusSummary::Error { .. } => Completion::Diagnostic(Record::error(
+            "tunnel_exposure_unknown",
+            "One or more recorded exposures could not be read or decoded.",
+        )),
     };
     render(output, "ix tunnel status", &rows, completion)
 }

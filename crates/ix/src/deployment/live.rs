@@ -170,15 +170,6 @@ pub(super) fn deploy<E: Executor + Sync>(
         inputs.live_plan(selected, bound.identity().to_string(), charts)?
     };
     let plan = Helm::new(executor).resolve_dependencies(plan)?;
-    if let Some(error) = cluster.refresh_for_deployment(&inputs.hosts, request.certificates)? {
-        warn(
-            output,
-            Record::warning(
-                "cluster_certificates",
-                &format!("The cluster certificates are not verified: {error}"),
-            ),
-        )?;
-    }
     // Capture the prepared inputs before Helm can mutate the cluster. Reports
     // identify releases by key, independent of the order in which they finish.
     let mut site_files = BTreeMap::new();
@@ -195,7 +186,15 @@ pub(super) fn deploy<E: Executor + Sync>(
         plan,
         reports,
         mut complete,
-    } = converge((providers, routes), &guard, plan, title, request, output)?;
+    } = converge(
+        (providers, routes),
+        &guard,
+        plan,
+        Some(&inputs.hosts),
+        title,
+        request,
+        output,
+    )?;
     let mut text = if request.presentation == Presentation::Json {
         let mut json = ix_cli_kit::json::encode_canonical(&reports, false)
             .map_err(HostError::OutputEncoding)?;
@@ -259,14 +258,23 @@ pub(super) fn converge<E: Executor + Sync>(
     (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
     guard: &DeploymentGuard<'_>,
     mut plan: Plan,
+    certificate_hosts: Option<&[String]>,
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<Converged, HostError> {
     let mut exposures = Exposures::new(routes, guard.deployment());
-    let applied = exposures
-        .prepare(&mut plan)
-        .and_then(|()| apply(providers, guard, plan, title, request, output));
+    let applied = exposures.prepare(&mut plan).and_then(|()| {
+        apply(
+            providers,
+            guard,
+            plan,
+            certificate_hosts,
+            title,
+            request,
+            output,
+        )
+    });
     let unconfirmed = exposures.finish(applied.as_ref().ok().map(|(_, reports)| &**reports));
     for (key, error) in &unconfirmed {
         let message = format!(
@@ -302,6 +310,7 @@ fn apply<E: Executor + Sync>(
     providers: &Providers<'_, '_, E>,
     guard: &DeploymentGuard<'_>,
     plan: Plan,
+    certificate_hosts: Option<&[String]>,
     title: String,
     request: &Request,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -333,12 +342,21 @@ fn apply<E: Executor + Sync>(
                 receipts: providers
                     .installer
                     .map(|installer| installer as &dyn ModuleReceipts),
+                certificate_hosts,
+                certificate_timeout: request.certificates,
             },
             request.options,
         );
-        plan.apply(&mut session, request.continue_on_error)
+        let applied = plan.apply(&mut session, request.continue_on_error);
+        (applied, session.take_certificate_warning())
     };
-    let console = console.into_inner();
+    let (applied, certificate_warning) = applied;
+    let mut console = console.into_inner();
+    if let Some(error) = certificate_warning {
+        console
+            .certificate_warning(&error)
+            .map_err(HostError::OutputWrite)?;
+    }
     let reports = match applied {
         Ok(reports) => reports,
         Err(error) => {
