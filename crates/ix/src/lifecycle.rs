@@ -258,8 +258,11 @@ fn change(
                 )?
             };
             let plan = installer.plan(lock, activate(), None)?;
-            let approval =
-                confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
+            let preapproved = match approved_release()? {
+                Some(release) => installer.approved_in_advance(&plan, &release)?,
+                None => false,
+            };
+            let approval = confirm_install(output, &plan, &authority, "", preapproved)?;
             let mut events = AppEvents::default();
             let result = installer.observed(&mut events).install(
                 &plan,
@@ -282,7 +285,7 @@ fn change(
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
             // A directory can claim any release, so no advance approval applies to it.
-            let approval = confirm_install(output, &plan, &authority, "", None)?;
+            let approval = confirm_install(output, &plan, &authority, "", false)?;
             let mut events = AppEvents::default();
             let result = installer.observed(&mut events).install(
                 &plan,
@@ -428,7 +431,7 @@ pub(crate) fn confirm_install(
     plan: &InstallPlan,
     store: &AuthorityStore,
     heading: &str,
-    preapproved: Option<&ApprovedRelease>,
+    preapproved: bool,
 ) -> Result<InstallApproval, HostError> {
     plan.check_provenance()?;
     store.check_approval()?;
@@ -501,7 +504,7 @@ pub(crate) fn confirm_install(
             found.display()
         );
     }
-    let approved = if preapproved.is_some_and(|release| plan.approved_in_advance(release)) {
+    let approved = if preapproved {
         output
             .terminal
             .diagnostic(Record::warning("module_install_preapproved", &report))

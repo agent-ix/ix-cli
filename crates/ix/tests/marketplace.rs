@@ -412,8 +412,8 @@ fn publish_command(directory: &Path, name: &str) {
 }
 
 #[cfg(unix)]
-fn publish_as(directory: &Path, publisher: &str, name: &str) {
-    let manifest = format!(
+fn command_manifest(publisher: &str, name: &str) -> String {
+    format!(
         r#"
         manifest_version = 1
         id = "{publisher}/{name}"
@@ -426,7 +426,12 @@ fn publish_as(directory: &Path, publisher: &str, name: &str) {
           {{ path = [], help = "Run", executable = {{ entrypoint = "bin/run", mode = "passthrough" }} }},
         ]
     "#
-    );
+    )
+}
+
+#[cfg(unix)]
+fn publish_as(directory: &Path, publisher: &str, name: &str) {
+    let manifest = command_manifest(publisher, name);
     let program = b"#!/bin/sh\necho \"schemas=$IX_SCHEMA_PATH token=$GITHUB_TOKEN\"\n";
     package::publish_files(directory, &manifest, &[("bin/run", program, 0o500)], &[])
         .expect("publish");
@@ -475,6 +480,18 @@ fn install_online<F: PackageFetcher>(
     cache: &CatalogCache,
     fetcher: &F,
     names: &[&str],
+) -> Result<(), ix_marketplace::lifecycle::LifecycleError> {
+    install_online_approved(root, cache, fetcher, names, None)
+}
+
+/// Install as an operator at a terminal does, or only with the approval of `release` in advance.
+#[cfg(unix)]
+fn install_online_approved<F: PackageFetcher>(
+    root: &Path,
+    cache: &CatalogCache,
+    fetcher: &F,
+    names: &[&str],
+    release: Option<&str>,
 ) -> Result<(), ix_marketplace::lifecycle::LifecycleError> {
     let sources = [CatalogSource::official().expect("official")];
     let platform = TargetPlatform::try_new(&format!("{OS}/{ARCH}")).expect("platform");
@@ -552,7 +569,13 @@ fn install_online<F: PackageFetcher>(
     let encoded = plan.lock().encode().expect("encode");
     let replay = ix_marketplace::ResolutionLock::decode(&encoded, &scope).expect("decode");
     let plan = installer.plan(replay, true, None).expect("replay");
-    let approval = plan.authorize(|_| true).expect("approval");
+    let approved = match release {
+        Some(release) => {
+            installer.approved_in_advance(&plan, &release.parse().expect("release"))?
+        }
+        None => true,
+    };
+    let approval = plan.authorize(|_| approved)?;
     authority.trust_install(&plan, &approval)?;
     installer
         .install(
@@ -724,6 +747,58 @@ fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
             .map(|name| format!("agent-ix/{name}"))
             .collect::<Vec<_>>();
         assert_eq!(installed, expected);
+    }
+}
+
+#[cfg(unix)]
+#[trace("FR-187-AC-2", "FR-060-AC-11")]
+#[test]
+fn an_online_approval_in_advance_covers_only_the_bundled_artifacts() {
+    let bundle = tempdir().expect("bundled catalog");
+    publish_command(bundle.path(), "quire");
+    let same = tempdir().expect("published directory");
+    publish_command(same.path(), "quire");
+    // The network catalog lists other content as the same version.
+    let other = tempdir().expect("published directory");
+    let manifest = command_manifest("agent-ix", "quire");
+    package::publish_files(
+        other.path(),
+        &manifest,
+        &[("bin/run", b"#!/bin/sh\n", 0o500)],
+        &[],
+    )
+    .expect("publish");
+
+    for (published, installs) in [(&same, true), (&other, false)] {
+        let root = tempdir().expect("user root");
+        let cache =
+            CatalogCache::new(root.path().join("cache/marketplace")).with_bundle(bundle.path());
+        let fetcher = Recorded {
+            published: Some(Published(published.path().to_owned())),
+            packages: Mutex::default(),
+        };
+        let release = Some("agent-ix/quire@1.0.0");
+        let refusal = install_online_approved(root.path(), &cache, &fetcher, &["quire"], release)
+            .err()
+            .map(|error| error.code());
+        assert_eq!(
+            refusal,
+            (!installs).then_some(ix_marketplace::lifecycle::LifecycleCode::ApprovalRequired)
+        );
+        let requested = fetcher.packages.lock().expect("package requests");
+        assert!(requested.is_empty(), "{requested:?}");
+        let modules = result(&ix_with(root.path(), "on", ["modules", "--json"]));
+        assert_eq!(
+            modules.as_array().map(Vec::len),
+            Some(usize::from(installs))
+        );
+        let authority = result(&ix_with(
+            root.path(),
+            "on",
+            ["modules", "authority", "--json"],
+        ));
+        let trust = authority["trust"].as_array().map(Vec::len);
+        assert_eq!(trust, Some(usize::from(installs)));
     }
 }
 

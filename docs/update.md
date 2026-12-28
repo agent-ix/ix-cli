@@ -132,10 +132,16 @@ module that the download carries in `ix-catalog`:
 IX_APPROVED_RELEASE=agent-ix/starter@0.1.0 ix install agent-ix/starter --offline
 ```
 
-`ix` still prints the plan. It refuses the install if the plan has another version, or
-if `ix-catalog` does not hold every file of the plan with the digest in its index. The
-variable never approves modules from a network catalog or a registered source,
-`ix update --modules` or `ix link`.
+`ix` still prints the plan. It refuses the install and changes nothing if:
+
+- the plan has another version
+- `ix-catalog` does not hold every file of the plan with the digest in its index
+- a module of the plan is already installed in another version or was removed from the set
+- you revoked the trust of a module of the plan
+
+You can repeat the command: it changes nothing if the same version is active. The variable
+never approves modules from a registered source, `ix update --modules` or `ix link`. To
+update or repair an installed set, use a terminal.
 
 #### Specification modules
 

@@ -752,39 +752,56 @@ struct Download<'a> {
     state: PathBuf,
 }
 
+/// What `ix` reports about its modules, and its trust decisions.
+#[derive(Debug, PartialEq)]
+struct Reported {
+    modules: Value,
+    authority: Value,
+}
+
 impl<'a> Download<'a> {
-    /// Carry `agent-ix/starter`, which also needs `extra`, at version 1.0.0.
+    /// Carry version 1.0.0 of `agent-ix/starter`, which also needs `extra`.
     fn new(site: &'a Site, extra: &[&str]) -> Result<Self, Box<dyn Error>> {
         let download = Self {
             site,
             state: site.0.path().join("fresh"),
         };
-        fs::create_dir_all(download.catalog())?;
+        fs::create_dir(site.0.path().join("distribution"))?;
         fs::create_dir(&download.state)?;
         if fs::hard_link(IX, download.host()).is_err() {
             fs::copy(IX, download.host())?;
         }
+        download.replace("1.0.0", extra)?;
+        Ok(download)
+    }
+
+    /// Carry only this version of the set, as after unpacking another download.
+    fn replace(&self, version: &str, extra: &[&str]) -> Test {
+        if self.catalog().exists() {
+            fs::remove_dir_all(self.catalog())?;
+        }
+        fs::create_dir(self.catalog())?;
         for name in TOOLS {
-            download.carry(name, "")?;
+            self.carry(name, version, "")?;
         }
         let members = TOOLS.map(|name| {
             format!("{{ module = \"agent-ix/{name}\", kind = \"command\", name = \"{name}\" }}")
         });
         let starter = format!(
-            "manifest_version = 1\nid = \"agent-ix/starter\"\nversion = \"1.0.0\"\n\
+            "manifest_version = 1\nid = \"agent-ix/starter\"\nversion = \"{version}\"\n\
              [compatibility]\nhost = \"*\"\n\
              [[bundles]]\nname = \"starter\"\nmembers = [{}]\n",
             members.join(", ")
         );
-        let exact = TOOLS.map(|name| format!("agent-ix/{name}@=1.0.0"));
+        let exact = TOOLS.map(|name| format!("agent-ix/{name}@={version}"));
         let needs: Vec<_> = exact.iter().map(String::as_str).collect();
         package::publish_files(
-            &download.catalog(),
+            &self.catalog(),
             &starter,
             &[],
             &[&needs[..], extra].concat(),
         )?;
-        Ok(download)
+        Ok(())
     }
 
     fn host(&self) -> PathBuf {
@@ -795,12 +812,12 @@ impl<'a> Download<'a> {
         self.host().with_file_name("ix-catalog")
     }
 
-    /// Add version 1.0.0 of a tool, whose program ends with `comment`.
-    fn carry(&self, name: &str, comment: &str) -> Test {
-        let program = format!("#!/bin/sh\necho \"{name} 1.0.0 $1\"\n{comment}");
+    /// Add one version of a tool, whose program ends with `comment`.
+    fn carry(&self, name: &str, version: &str, comment: &str) -> Test {
+        let program = format!("#!/bin/sh\necho \"{name} {version} $1\"\n{comment}");
         package::publish_files(
             &self.catalog(),
-            &manifest(name, "1.0.0", "*"),
+            &manifest(name, version, "*"),
             &[("bin/run", program.as_bytes(), 0o500)],
             &[],
         )?;
@@ -825,6 +842,57 @@ impl<'a> Download<'a> {
 
     fn run(&self, args: &[&str]) -> Result<Output, Box<dyn Error>> {
         Ok(self.command(args).output()?)
+    }
+
+    fn install(&self, release: &str) -> Result<Output, Box<dyn Error>> {
+        let mut command = self.command(&SETUP);
+        Ok(command.env("IX_APPROVED_RELEASE", release).output()?)
+    }
+
+    fn reported(&self) -> Result<Reported, Box<dyn Error>> {
+        let json = |args: &[&str]| -> Result<Value, Box<dyn Error>> {
+            Ok(serde_json::from_slice(&self.run(args)?.stdout)?)
+        };
+        Ok(Reported {
+            modules: json(&["modules", "--json"])?,
+            authority: json(&["modules", "authority", "--json"])?,
+        })
+    }
+
+    /// The receipt of an active module, as an operator types it.
+    fn receipt(&self, name: &str) -> Result<String, Box<dyn Error>> {
+        let id = json!(format!("agent-ix/{name}"));
+        let modules = self.reported()?.modules;
+        let receipt = modules
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row.pointer("/artifact/module") == Some(&id))
+            .and_then(|row| row.get("receipt"))
+            .ok_or("the module is not installed")?;
+        Ok(serde_json::from_value::<ReceiptId>(receipt.clone())?.to_string())
+    }
+
+    fn approve(&self, args: &[&str]) {
+        let output = answer(self.command(args), "y");
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Change the entry of one module in the index that the download carries.
+    fn edit(&self, name: &str, change: impl FnOnce(&mut Value)) -> Test {
+        let path = self.catalog().join("ix-index.json");
+        let mut index: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        index
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .and_then(|entries| {
+                let mut entries = entries.iter_mut();
+                entries.find(|entry| entry.get("name") == Some(&json!(name)))
+            })
+            .map(change)
+            .ok_or("the module is not listed")?;
+        fs::write(path, index.to_string())?;
+        Ok(())
     }
 
     fn assert_tools_answer(&self) -> Test {
@@ -852,6 +920,7 @@ impl<'a> Download<'a> {
 
     /// Assert that `args` with `release` approved in advance is refused without an effect.
     fn assert_refused(&self, args: &[&str], release: &str) -> Test {
+        let before = self.reported()?;
         let refused = self
             .command(&[&["--diagnostics-format=json"], args].concat())
             .env("IX_APPROVED_RELEASE", release)
@@ -868,15 +937,7 @@ impl<'a> Download<'a> {
             Some(&json!("approval_required")),
             "{args:?} {release}"
         );
-        let modules: Value = serde_json::from_slice(&self.run(&["modules", "--json"])?.stdout)?;
-        assert_eq!(modules, json!([]), "{args:?} {release}");
-        let authority = self.run(&["modules", "authority", "--json"])?;
-        let authority: Value = serde_json::from_slice(&authority.stdout)?;
-        assert_eq!(
-            authority.get("trust"),
-            Some(&json!([])),
-            "{args:?} {release}"
-        );
+        assert_eq!(self.reported()?, before, "{args:?} {release}");
         Ok(())
     }
 }
@@ -969,7 +1030,7 @@ fn an_approval_in_advance_covers_only_the_named_release_of_the_bundled_catalog()
         .ok_or("no entries")?
         .retain(|entry| entry.get("name") != Some(&json!("quoin")));
     fs::write(&index, changed.to_string())?;
-    download.carry("quoin", "# rebuilt\n")?;
+    download.carry("quoin", "1.0.0", "# rebuilt\n")?;
     download.assert_refused(&install_lock, STARTER)?;
 
     // The rebuilt set itself is what this download carries.
@@ -979,6 +1040,168 @@ fn an_approval_in_advance_covers_only_the_named_release_of_the_bundled_catalog()
         .output()?;
     assert!(installed.status.success(), "{installed:?}");
     Ok(())
+}
+
+#[trace("FR-187-AC-2", "FR-060-AC-12")]
+#[test]
+fn an_approval_in_advance_changes_no_installed_set() -> Test {
+    let site = Site::new()?;
+    let download = Download::new(&site, &[])?;
+    let first = download.install(STARTER)?;
+    assert!(first.status.success(), "{first:?}");
+    let installed = download.reported()?;
+    let again = download.install(STARTER)?;
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(download.reported()?, installed);
+
+    // Another download brings a newer version, and then the older one again.
+    const NEWER: &str = "agent-ix/starter@2.0.0";
+    download.replace("2.0.0", &[])?;
+    download.assert_refused(&SETUP, NEWER)?;
+    download.assert_tools_answer()?;
+    download.approve(&SETUP);
+    download.replace("1.0.0", &[])?;
+    download.assert_refused(&SETUP, STARTER)?;
+
+    // A removed member stays removed.
+    download.replace("2.0.0", &[])?;
+    download.approve(&["uninstall", &download.receipt("flow")?]);
+    download.assert_refused(&SETUP, NEWER)?;
+    Ok(())
+}
+
+#[trace("FR-187-AC-2", "FR-060-AC-12")]
+#[test]
+fn an_approval_in_advance_restores_no_revoked_trust() -> Test {
+    let site = Site::new()?;
+    let download = Download::new(&site, &[])?;
+    let installed = download.install(STARTER)?;
+    assert!(installed.status.success(), "{installed:?}");
+    let modules = download.reported()?.modules;
+    let quoin = modules
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row.pointer("/artifact/module") == Some(&json!("agent-ix/quoin")))
+        .and_then(|row| row.pointer("/artifact/digest"))
+        .and_then(Value::as_str)
+        .ok_or("no digest")?;
+    download.approve(&["modules", "revoke", "--artifact", quoin]);
+    download.assert_refused(&SETUP, STARTER)?;
+    assert!(!download.run(&["quoin", "--version"])?.status.success());
+
+    // The decision also holds after the whole set is removed, and in another scope.
+    for name in ["quoin", "quire", "flow"] {
+        download.approve(&["uninstall", &download.receipt(name)?]);
+    }
+    assert_eq!(download.reported()?.modules, json!([]));
+    download.assert_refused(&SETUP, STARTER)?;
+    download.assert_refused(&[&SETUP[..], &["--project"]].concat(), STARTER)?;
+
+    // An operator at a terminal can trust the set again.
+    download.approve(&SETUP);
+    download.assert_tools_answer()
+}
+
+#[trace("FR-060-AC-12")]
+#[test]
+fn an_approval_in_advance_takes_no_command_of_another_module() -> Test {
+    let site = Site::new()?;
+    let download = Download::new(&site, &[])?;
+    let directory = site.linkable("alpha", "1.0.0")?;
+    let own = manifest("alpha", "1.0.0", "*").replace("root = \"alpha\"", "root = \"quoin\"");
+    fs::write(directory.join(MANIFEST_FILE), own)?;
+    download.approve(&["link", directory.to_str().ok_or("path")?]);
+    download.assert_refused(&SETUP, STARTER)
+}
+
+#[trace("FR-187-AC-2", "FR-060-AC-13", "FR-133-AC-1")]
+#[test]
+fn an_approval_in_advance_covers_only_verified_packages_and_locks() -> Test {
+    let site = Site::new()?;
+    let download = Download::new(&site, &[])?;
+    let package = download.catalog().join("quoin-1.0.0.tar");
+    let original = fs::read(&package)?;
+    fs::write(&package, [&original[..], b"\0"].concat())?;
+    download.assert_refused(&SETUP, STARTER)?;
+    fs::write(&package, original)?;
+
+    // The lock adds a carried module that the approved release does not need.
+    download.carry("extra", "1.0.0", "")?;
+    let file = site.0.path().join("project/ix.lock");
+    let lock = |module: &str| -> Result<Value, Box<dyn Error>> {
+        let args = [
+            "modules",
+            "lock",
+            module,
+            "--output",
+            "ix.lock",
+            "--offline",
+        ];
+        let locked = download.run(&args)?;
+        assert!(locked.status.success(), "{locked:?}");
+        Ok(serde_json::from_slice(&fs::read(&file)?)?)
+    };
+    let extra = lock("agent-ix/extra")?;
+    let extra = extra.pointer("/artifacts/0").ok_or("no extra")?.clone();
+    let exact = lock("agent-ix/starter")?;
+    let node = |lock: &Value, name: &str| {
+        let id = json!(format!("agent-ix/{name}"));
+        let nodes = lock.get("artifacts").and_then(Value::as_array);
+        nodes.and_then(|nodes| {
+            let mut nodes = nodes.iter();
+            nodes.position(|node| node.pointer("/artifact/module") == Some(&id))
+        })
+    };
+    let starter = node(&exact, "starter").ok_or("no starter")?;
+    let quoin = node(&exact, "quoin").ok_or("no quoin")?;
+    let mut widened = exact.clone();
+    let list = |lock: &mut Value, pointer: String, change: &dyn Fn(&mut Vec<Value>)| {
+        let list = lock.pointer_mut(&pointer).and_then(Value::as_array_mut);
+        list.map(change).ok_or("no list")
+    };
+    list(
+        &mut widened,
+        format!("/artifacts/{starter}/dependencies"),
+        &|needs| {
+            needs.insert(0, json!("agent-ix/extra"));
+        },
+    )?;
+    list(&mut widened, "/artifacts".to_owned(), &|nodes| {
+        nodes.insert(0, extra.clone());
+    })?;
+    let mut renamed = exact.clone();
+    *renamed
+        .pointer_mut(&format!("/artifacts/{quoin}/contributions/0/name"))
+        .ok_or("no contribution")? = json!("other");
+    let install = ["install", "--lock", "ix.lock", "--offline"];
+    for changed in [widened, renamed] {
+        fs::write(&file, changed.to_string())?;
+        download.assert_refused(&install, STARTER)?;
+    }
+
+    // The index promises a command that the package does not have.
+    download.edit("quoin", |entry| {
+        if let Some(name) = entry.pointer_mut("/release/contributions/0/name") {
+            *name = json!("other");
+        }
+    })?;
+    lock("agent-ix/quoin")?;
+    download.assert_refused(&install, "agent-ix/quoin@1.0.0")
+}
+
+#[trace("FR-187-AC-1", "FR-187-AC-2")]
+#[test]
+fn an_online_setup_without_a_terminal_uses_the_download_when_no_index_answers() -> Test {
+    let site = Site::new()?;
+    let download = Download::new(&site, &[])?;
+    let installed = download
+        .command(&["install", "agent-ix/starter"])
+        .env("IX_APPROVED_RELEASE", STARTER)
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .output()?;
+    assert!(installed.status.success(), "{installed:?}");
+    download.assert_tools_answer()
 }
 
 #[trace("FR-187-AC-2", "FR-060-AC-11")]
