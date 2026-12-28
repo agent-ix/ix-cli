@@ -941,8 +941,15 @@ fn an_approval_in_advance_covers_only_the_named_release_of_the_bundled_catalog()
     for other in ["agent-ix/starter@1.0.1", "agent-ix/flow@1.0.0"] {
         download.assert_refused(&SETUP, other)?;
     }
-    let two = ["install", "agent-ix/starter", "agent-ix/flow", "--offline"];
-    download.assert_refused(&two, STARTER)?;
+    let lock = |modules: &[&str]| -> Test {
+        let output = ["--output", "ix.lock", "--offline"];
+        let locked = download.run(&[&["modules", "lock"], modules, &output[..]].concat())?;
+        assert!(locked.status.success(), "{locked:?}");
+        Ok(())
+    };
+    let install_lock = ["install", "--lock", "ix.lock", "--offline"];
+    lock(&["agent-ix/starter", "agent-ix/flow"])?;
+    download.assert_refused(&install_lock, STARTER)?;
 
     // The index still lists the member, but the download has no package for it.
     let package = download.catalog().join("quoin-1.0.0.tar");
@@ -952,9 +959,7 @@ fn an_approval_in_advance_covers_only_the_named_release_of_the_bundled_catalog()
     fs::rename(&kept, &package)?;
 
     // The lock names other content than this download carries for the same version.
-    let output = ["--output", "ix.lock", "--offline"];
-    let locked = download.run(&[&["modules", "lock", "agent-ix/starter"], &output[..]].concat())?;
-    assert!(locked.status.success(), "{locked:?}");
+    lock(&["agent-ix/starter"])?;
     let index = download.catalog().join("ix-index.json");
     let original = fs::read(&index)?;
     let mut changed: Value = serde_json::from_slice(&original)?;
@@ -965,7 +970,7 @@ fn an_approval_in_advance_covers_only_the_named_release_of_the_bundled_catalog()
         .retain(|entry| entry.get("name") != Some(&json!("quoin")));
     fs::write(&index, changed.to_string())?;
     download.carry("quoin", "# rebuilt\n")?;
-    download.assert_refused(&["install", "--lock", "ix.lock", "--offline"], STARTER)?;
+    download.assert_refused(&install_lock, STARTER)?;
 
     // The rebuilt set itself is what this download carries.
     let installed = download
@@ -983,6 +988,8 @@ fn an_approval_in_advance_covers_no_dependency_from_a_registered_source() -> Tes
     site.publish("alpha", "1.0.0", "*", &[])?;
     let download = Download::new(&site, &["agent-ix/alpha"])?;
     CatalogSources::new(download.state.join("marketplace")).add(package::source(site.0.path())?)?;
+    let refreshed = download.run(&["marketplace", "refresh", "--source", "fixture"])?;
+    assert!(refreshed.status.success(), "{refreshed:?}");
     download.assert_refused(&SETUP, STARTER)?;
 
     // The plan is refused for its missing approval, not for its content.
