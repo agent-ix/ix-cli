@@ -233,6 +233,11 @@ mod native {
         AppScope, CredentialBackend, DeleteStatus, Presence, SecretError, SecretKey, SecretValue,
     };
 
+    #[cfg(target_os = "macos")]
+    use ix_trace_rs::implements;
+    #[cfg(target_os = "macos")]
+    use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+
     pub(super) struct Native;
 
     impl CredentialBackend for Native {
@@ -262,9 +267,11 @@ mod native {
             key: &SecretKey,
             value: &SecretValue,
         ) -> Result<(), SecretError> {
-            entry(scope, key)?
-                .set_password(value.expose_secret())
-                .map_err(|error| map(&error))
+            #[cfg(target_os = "macos")]
+            let written = write(scope, key, value).map_err(keyring::macos::decode_error);
+            #[cfg(target_os = "windows")]
+            let written = entry(scope, key)?.set_password(value.expose_secret());
+            written.map_err(|error| map(&error))
         }
 
         fn delete(&self, scope: &AppScope, key: &SecretKey) -> Result<DeleteStatus, SecretError> {
@@ -278,6 +285,31 @@ mod native {
 
     fn entry(scope: &AppScope, key: &SecretKey) -> Result<keyring::Entry, SecretError> {
         keyring::Entry::new(scope.as_str(), key.as_str()).map_err(|error| map(&error))
+    }
+
+    /// Updates the item, or adds it when it is absent.
+    ///
+    /// The crate's own write also adds after a refused read. macOS then reports a duplicate
+    /// item, which hides the refusal.
+    #[cfg(target_os = "macos")]
+    #[implements("FR-079-AC-4")]
+    fn write(
+        scope: &AppScope,
+        key: &SecretKey,
+        value: &SecretValue,
+    ) -> security_framework::base::Result<()> {
+        // `errSecItemNotFound` of `SecBase.h`.
+        const ITEM_NOT_FOUND: i32 = -25300;
+        let (service, account) = (scope.as_str(), key.as_str());
+        let value = value.expose_secret().as_bytes();
+        let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
+        match keychain.find_generic_password(service, account) {
+            Ok((_, mut item)) => item.set_password(value),
+            Err(error) if error.code() == ITEM_NOT_FOUND => {
+                keychain.add_generic_password(service, account, value)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn map(error: &keyring::Error) -> SecretError {
@@ -296,7 +328,7 @@ mod native {
 
     /// Whether macOS found the item and refused this program or session.
     #[cfg(target_os = "macos")]
-    #[ix_trace_rs::implements("FR-079-AC-4")]
+    #[implements("FR-079-AC-4")]
     fn is_refusal(cause: &(dyn std::error::Error + 'static)) -> bool {
         // `errSecUserCanceled`, `errSecAuthFailed`, `errSecInteractionNotAllowed` and
         // `errSecInteractionRequired` of `SecBase.h`.
