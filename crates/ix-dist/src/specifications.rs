@@ -39,15 +39,15 @@ pub(crate) fn install(package: &[u8], output: &Path) -> Result<()> {
 
     let root = home.path().join(".ix");
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let result = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .args(["module", "ensure-defaults"])
         .env_clear()
         .env("PATH", path)
         .env("HOME", home.path())
         .env("IX_HOME", &root)
-        .current_dir(home.path())
-        .output()
-        .map_err(Error::storage(&program))?;
+        .current_dir(home.path());
+    let result = crate::output(&mut command).map_err(Error::storage(&program))?;
     if !result.status.success() {
         let reason = String::from_utf8_lossy(&result.stderr);
         let message = format!("quoin module ensure-defaults failed: {}", reason.trim());

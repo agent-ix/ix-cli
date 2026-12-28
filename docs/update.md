@@ -125,8 +125,9 @@ the official catalog and these modules out.
 
 The standard download also carries the default specification modules of Quoin, in
 `ix-catalog/spec-modules`. `ix quire validate` uses them while you have installed none.
-`ix quoin module ensure-defaults` installs newer ones from the network, and from then on
-Quire uses the installed ones.
+With the small download, the first `ix quire validate` installs them with the Quoin of
+the set, which needs a network. `ix quoin module ensure-defaults` does the same at any
+time, and from then on Quire uses the installed ones.
 
 ## Doctor
 
