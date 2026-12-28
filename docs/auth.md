@@ -1,13 +1,12 @@
 # Manage users in the local cluster
 
-The first Rust release has no configured live identity backend. Its `ix local
-auth` command group is unavailable. The contracts and examples below describe
-the intended local integration and do not indicate that auth is live in that
-release.
-
 `ix local auth` manages users, invitations, passwords and tenant membership in
 the identity service of your local cluster. Run the commands on the computer
 that has the kubeconfig of that cluster.
+
+User, invitation and tenant commands need two settings that a new cluster does
+not have: [the operator profile](#enable-the-operator-profile) and
+[a registration policy](#allow-new-users) that allows new users.
 
 ## Create the administrator
 
@@ -21,6 +20,23 @@ first administrator. It writes the temporary password to the Secret
 `system/admin-bootstrap`. The login URL must use HTTPS. You can also set it as
 `domain.publicBaseUrl` in the `ix` configuration. Use `--skip-auth` to create a
 cluster without an administrator.
+
+## Enable the operator profile
+
+The `auth` chart installs without the operator account. Until you enable its
+operator profile, `kubeconfig issue` reports a missing operator token Secret.
+`ix` has no command for this.
+
+Put the values from
+[Chart settings](https://github.com/agent-ix/auth/blob/main/docs/operator-lifecycle.md#chart-settings)
+in the [site values file](./site-values.md) `values.d/auth.yaml`. They name the
+API server's address and the tenants that the operator may manage. The tenant
+that `ix local init` creates is named `default`. Then apply them:
+
+```bash
+ix local up auth
+kubectl rollout restart deployment/identity -n auth
+```
 
 ## Switch to the operator kubeconfig
 
@@ -42,6 +58,15 @@ Each command accepts one of the two kubeconfigs:
 | `kubeconfig issue`, `kubeconfig rotate`, `reset-admin`, `config`, `ix local init` | Cluster administrator |
 
 With the wrong kubeconfig, the command changes nothing and names the one to use.
+
+## Allow new users
+
+Registration is closed by default, and `ix` then refuses `create-user` and
+`invite`. Allow invitations with the cluster administrator kubeconfig:
+
+```bash
+ix local auth config registration set invite_only
+```
 
 ## Add a user
 

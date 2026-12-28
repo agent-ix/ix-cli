@@ -37,7 +37,7 @@ The elevated kind context, an issued operator kubeconfig, the UUIDs of tenants A
 
 ## Test Procedure
 
-1. Install the chart, run `ix local init` and issue the operator kubeconfig under the elevated context.
+1. Install the chart with the operator profile enabled for tenants A and C, with the values that the chart's [operator guide](https://github.com/agent-ix/auth/blob/main/docs/operator-lifecycle.md#chart-settings) names. Run `ix local init` and issue the operator kubeconfig under the elevated context. Then run `ix local auth config registration set invite_only`, because the chart refuses invitations by default.
    - IT-005-SC-01: The file authenticates as `system:serviceaccount:system:ix-cli-admin`. The rules reviews over every namespace equal the FR-150 profile.
 2. Bind a Secret read to the operator in `platform` only and issue again to a new path. Remove the binding afterwards.
    - IT-005-SC-02: Issuance reports an over-broad principal and publishes no file.
@@ -45,8 +45,8 @@ The elevated kind context, an issued operator kubeconfig, the UUIDs of tenants A
    - IT-005-SC-03: Each command changes only the expected records in the listed tenants. Persisted invitation and reset expiries equal the requested nondefault values.
 4. Repeat the account, set-default and remove commands against tenant B and its users. Try to add a user to tenant B. List the memberships of the user who belongs to A and B.
    - IT-005-SC-04: Every tenant B request is refused with zero changed rows. The list contains the tenant A row only.
-5. Add three tenant B users to tenant A as non-default members: one active, one suspended and one with a pending invitation. For each, attempt a reset, an uninvite, an invitation refresh and a change of default to tenant A.
-   - IT-005-SC-05: The memberships are added. Every later request is refused, and the tenant B memberships, invitations and credentials are unchanged. After tenant B lifts the suspension, only the original password opens that account.
+5. Try to add to tenant A, without `--is-default`, a user whose only default membership is in tenant B and is suspended. Then add three tenant B users to tenant A as non-default members: one active, one with a suspended account and one with a pending invitation. Each of the three has an active default membership in tenant B. After the additions, suspend the tenant B membership of the suspended user as well. Set the membership suspensions in the database, because identity refuses to suspend an active default membership. For each of the three, attempt a reset, an uninvite, an invitation refresh and a change of default to tenant A.
+   - IT-005-SC-05: The first addition is refused with HTTP 409 `would_violate_default_invariant` and zero changed rows. The three other memberships are added. Every later request is refused, and the tenant B memberships, invitations and credentials are unchanged. After both the account suspension and the tenant B membership suspension are lifted, only the original password opens that account.
 6. Target the administrator account with every account and membership command under the operator context.
    - IT-005-SC-06: Every request is refused with zero changed rows.
 7. Send an invite with `only_if_absent` for a pending account and for a claimed account. Then use a transaction barrier to create an account between the lookup and the invite of create-user.
@@ -72,7 +72,7 @@ The elevated kind context, an issued operator kubeconfig, the UUIDs of tenants A
 
 ## Expected Results
 
-Every success criterion holds with the published chart. The only manual RBAC change is the negative binding in step 2, and the only altered values are those in step 10. Recorded logs, process arguments, request URIs and audit events contain no credential sentinel. The report names the chart digest, both service versions and the Kubernetes version.
+Every success criterion holds with the published chart. The only manual RBAC change is the negative binding in step 2, and the only altered settings are the operator profile and the registration mode in step 1, the reset policy in step 8 and the grant values in step 10. Recorded logs, process arguments, request URIs and audit events contain no credential sentinel. The report names the chart digest, both service versions and the Kubernetes version.
 
 ## Dependencies
 
