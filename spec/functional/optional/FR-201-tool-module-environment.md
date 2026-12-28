@@ -79,7 +79,7 @@ npm package of `ix-flow` sets them for its own program, and they would replace t
 program or the version of the module.
 
 The host passes on the value that it received. The values that it chooses are
-`IX_FILAMENT_MODULES_PATH` and `PATH` of `agent-ix/quire`, under the conditions of
+`IX_HOME`, `IX_FILAMENT_MODULES_PATH` and `PATH` of `agent-ix/quire`, under the conditions of
 [FR-187](../catalog/FR-187-starter-bundle.md#specification-modules).
 
 The list belongs to the host's assignment. A manifest cannot extend it. The
