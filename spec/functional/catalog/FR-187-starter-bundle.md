@@ -29,11 +29,14 @@ small download carries `ix` alone and `ix install agent-ix/starter` completes it
 
 Setup shows the install plan and asks once. The setting
 `IX_APPROVED_RELEASE=<publisher>/<name>@<version>` names one exact release for an
-unattended machine. It does not approve a catalog release:
-[FR-060](../modules/FR-060-scoped-module-receipts.md) requires an approval of the
-exact scope, lock, digests and provenance, and a name and version show none of
-them. An install that has only the setting is therefore refused and changes
-nothing. `ix link` ignores the setting, and a lock that contains linked content
+unattended machine. It approves the plan of `ix install` only if every artifact comes
+from the bundled catalog of this distribution, under the conditions of
+[FR-060](../modules/FR-060-scoped-module-receipts.md). The offline
+setup from the standard download therefore needs no terminal. An online one needs none
+either while the network catalog selects the same artifacts. The setting
+approves no other version, no artifact from a network catalog or a registered source,
+and no update of installed modules. Without a terminal, such a request is refused and
+changes nothing. `ix link` ignores the setting, and a lock that contains linked content
 still needs an approval, because a directory can claim any name and version. A
 malformed value is refused when an install reads the setting.
 
@@ -93,7 +96,7 @@ in.
 | ID | Criteria | Verification |
 |---|---|---|
 | FR-187-AC-1 | With bundled archives and no network, setup leaves `ix quoin --version`, `ix quire --version` and `ix flow --version` answering. | Test |
-| FR-187-AC-2 | The unattended setting approves no catalog release. An install that names the exact release in the setting and has no other approval is refused and changes no state. Malformed values are refused. A linked directory with the same name and version still needs an approval. | Test |
+| FR-187-AC-2 | Without a terminal and a network, an install of the bundled starter set succeeds when the setting names its exact version. It is refused and changes no state when the setting names another version or module, or when an artifact of the plan is not in the bundled catalog with the planned digest. Malformed values are refused. A linked directory with the same name and version still needs an approval. | Test |
 | FR-187-AC-3 | One `ix uninstall` of a member removes it with the bundle and leaves the other members active. A later update does not restore it. Set update and rollback act on all members together. | Test |
 | FR-187-AC-4 | A standalone `quoin` or `quire` is reported and left unchanged. | Test |
 | FR-187-AC-5 | After an offline setup from the standard download, with no `quoin` on `PATH` and no specification module installed, `ix quire validate` of a valid requirement exits 0 and installs no specification module. The program of `agent-ix/quire` receives the carried directory in `IX_FILAMENT_MODULES_PATH`. It receives the operator's value when `IX_FILAMENT_MODULES_PATH` or `IX_SCHEMA_PATH` is set, and no value when a specification module is installed or the distribution carries none. Another module never receives the carried directory. | Test |
