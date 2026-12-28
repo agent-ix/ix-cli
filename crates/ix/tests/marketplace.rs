@@ -29,7 +29,7 @@ use ix_marketplace::{
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 const HOST: &str = env!("CARGO_BIN_EXE_ix");
 const INDEX: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/alpha.json");
@@ -769,12 +769,13 @@ fn an_online_approval_in_advance_covers_only_the_bundled_artifacts() {
     )
     .expect("publish");
 
-    for (published, installs) in [(&same, true), (&other, false)] {
+    let served = |directory: &TempDir| Some(Published(directory.path().to_owned()));
+    for (published, installs) in [(None, true), (served(&same), true), (served(&other), false)] {
         let root = tempdir().expect("user root");
         let cache =
             CatalogCache::new(root.path().join("cache/marketplace")).with_bundle(bundle.path());
         let fetcher = Recorded {
-            published: Some(Published(published.path().to_owned())),
+            published,
             packages: Mutex::default(),
         };
         let release = Some("agent-ix/quire@1.0.0");

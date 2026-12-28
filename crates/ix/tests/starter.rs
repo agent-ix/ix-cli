@@ -447,9 +447,10 @@ fn a_setup_from_the_small_download_validates_after_the_quoin_of_the_set_installe
     assert_eq!(validate(&site, "quire", &[])?, local);
     assert_eq!(fs::read_to_string(&manifest)?, "kept");
 
-    // Another module finds only the operator's Quoin.
+    // Another module finds only the operator's Quoin, and its `IX_HOME` is unchanged.
+    let none = (Some(3), String::new());
     fs::remove_dir_all(&installed)?;
-    assert_eq!(validate(&site, "flow", &[])?, local);
+    assert_eq!(validate(&site, "flow", &[])?, none);
     assert_eq!(fs::read_to_string(&manifest)?, "standalone");
 
     // Without the module of Quoin, Quire has none to start.
@@ -468,7 +469,6 @@ fn a_setup_from_the_small_download_validates_after_the_quoin_of_the_set_installe
         site.command(&["uninstall", &receipt.to_string()]),
         "y",
     ));
-    let none = (Some(3), String::new());
     assert_eq!(validate(&site, "quire", &[])?, none);
     assert!(!installed.exists());
     Ok(())

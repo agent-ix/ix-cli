@@ -867,9 +867,14 @@ impl<'a> Download<'a> {
             .as_array()
             .into_iter()
             .flatten()
-            .find(|row| row.pointer("/artifact/module") == Some(&id))
+            .find(|row| {
+                row.pointer("/artifact/module") == Some(&id)
+                    && row
+                        .get("activation")
+                        .is_some_and(|active| !active.is_null())
+            })
             .and_then(|row| row.get("receipt"))
-            .ok_or("the module is not installed")?;
+            .ok_or("the module is not active")?;
         Ok(serde_json::from_value::<ReceiptId>(receipt.clone())?.to_string())
     }
 
@@ -1045,6 +1050,7 @@ fn an_approval_in_advance_covers_only_the_named_release_of_the_bundled_catalog()
 #[trace("FR-187-AC-2", "FR-060-AC-12")]
 #[test]
 fn an_approval_in_advance_changes_no_installed_set() -> Test {
+    const NEWER: &str = "agent-ix/starter@2.0.0";
     let site = Site::new()?;
     let download = Download::new(&site, &[])?;
     let first = download.install(STARTER)?;
@@ -1055,7 +1061,6 @@ fn an_approval_in_advance_changes_no_installed_set() -> Test {
     assert_eq!(download.reported()?, installed);
 
     // Another download brings a newer version, and then the older one again.
-    const NEWER: &str = "agent-ix/starter@2.0.0";
     download.replace("2.0.0", &[])?;
     download.assert_refused(&SETUP, NEWER)?;
     download.assert_tools_answer()?;
@@ -1118,6 +1123,7 @@ fn an_approval_in_advance_takes_no_command_of_another_module() -> Test {
 #[trace("FR-187-AC-2", "FR-060-AC-13", "FR-133-AC-1")]
 #[test]
 fn an_approval_in_advance_covers_only_verified_packages_and_locks() -> Test {
+    const QUOIN: &str = "agent-ix/quoin@1.0.0";
     let site = Site::new()?;
     let download = Download::new(&site, &[])?;
     let package = download.catalog().join("quoin-1.0.0.tar");
@@ -1154,8 +1160,7 @@ fn an_approval_in_advance_covers_only_verified_packages_and_locks() -> Test {
         })
     };
     let starter = node(&exact, "starter").ok_or("no starter")?;
-    let quoin = node(&exact, "quoin").ok_or("no quoin")?;
-    let mut widened = exact.clone();
+    let mut widened = exact;
     let list = |lock: &mut Value, pointer: String, change: &dyn Fn(&mut Vec<Value>)| {
         let list = lock.pointer_mut(&pointer).and_then(Value::as_array_mut);
         list.map(change).ok_or("no list")
@@ -1170,38 +1175,28 @@ fn an_approval_in_advance_covers_only_verified_packages_and_locks() -> Test {
     list(&mut widened, "/artifacts".to_owned(), &|nodes| {
         nodes.insert(0, extra.clone());
     })?;
-    let mut renamed = exact.clone();
-    *renamed
-        .pointer_mut(&format!("/artifacts/{quoin}/contributions/0/name"))
-        .ok_or("no contribution")? = json!("other");
     let install = ["install", "--lock", "ix.lock", "--offline"];
-    for changed in [widened, renamed] {
-        fs::write(&file, changed.to_string())?;
-        download.assert_refused(&install, STARTER)?;
-    }
+    fs::write(&file, widened.to_string())?;
+    download.assert_refused(&install, STARTER)?;
+
+    // The lock names a command that the release does not list.
+    let mut renamed = lock("agent-ix/quoin")?;
+    *renamed
+        .pointer_mut("/artifacts/0/contributions/0/key/name")
+        .ok_or("no contribution")? = json!("other");
+    fs::write(&file, renamed.to_string())?;
+    download.assert_refused(&install, QUOIN)?;
 
     // The index promises a command that the package does not have.
     download.edit("quoin", |entry| {
-        if let Some(name) = entry.pointer_mut("/release/contributions/0/name") {
+        if let Some(name) = entry.pointer_mut("/release/contributions/0/key/name") {
             *name = json!("other");
         }
     })?;
-    lock("agent-ix/quoin")?;
-    download.assert_refused(&install, "agent-ix/quoin@1.0.0")
-}
-
-#[trace("FR-187-AC-1", "FR-187-AC-2")]
-#[test]
-fn an_online_setup_without_a_terminal_uses_the_download_when_no_index_answers() -> Test {
-    let site = Site::new()?;
-    let download = Download::new(&site, &[])?;
-    let installed = download
-        .command(&["install", "agent-ix/starter"])
-        .env("IX_APPROVED_RELEASE", STARTER)
-        .env("HTTPS_PROXY", "http://127.0.0.1:1")
-        .output()?;
-    assert!(installed.status.success(), "{installed:?}");
-    download.assert_tools_answer()
+    let promised = lock("agent-ix/quoin")?;
+    let name = promised.pointer("/artifacts/0/contributions/0/key/name");
+    assert_eq!(name, Some(&json!("other")));
+    download.assert_refused(&install, QUOIN)
 }
 
 #[trace("FR-187-AC-2", "FR-060-AC-11")]
