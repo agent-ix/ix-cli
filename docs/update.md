@@ -136,6 +136,7 @@ IX_APPROVED_RELEASE=agent-ix/starter@0.1.0 ix install agent-ix/starter --offline
 
 - the plan has another version
 - `ix-catalog` does not hold every file of the plan with the digest in its index
+- a file does not match its digest
 - a module of the plan is already installed in another version or was removed from the set
 - you revoked the trust of a module of the plan
 
@@ -143,13 +144,17 @@ You can repeat the command: it changes nothing if the same version is active. Th
 never approves modules from a registered source, `ix update --modules` or `ix link`. To
 update or repair an installed set, use a terminal.
 
+The variable trusts the `ix-catalog` beside `ix`. Keep `ix` in a directory that other
+users cannot write to, so not directly in `/tmp`.
+
 #### Specification modules
 
 The standard download also carries the default specification modules of Quoin, in
 `ix-catalog/spec-modules`. `ix quire validate` uses them while you have installed none.
 With the small download, the first `ix quire validate` installs them with the Quoin of
 the set, which needs a network. `ix quoin module ensure-defaults` does the same at any
-time, and from then on Quire uses the installed ones.
+time, and from then on Quire uses the installed ones. With `--config-root` or
+`IX_CONFIG_ROOT`, both programs use the modules in that directory.
 
 ## Doctor
 
