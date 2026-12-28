@@ -82,14 +82,23 @@ fn bind(bound: &DeploymentContext, key: &ReleaseKey) -> ix_tunnel::ReleaseKey {
 
 impl<E: Executor, A: Authority> Routes for TunnelRoutes<'_, E, A> {
     fn prepare(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<Option<Value>, Error> {
+        if bound.target().is_k3d() {
+            return Ok(None);
+        }
         self.on_tunnel(bound, |tunnel| tunnel.prepare_deployment(&bind(bound, key)))
     }
 
     fn preview(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<Option<Value>, Error> {
+        if bound.target().is_k3d() {
+            return Ok(None);
+        }
         self.on_tunnel(bound, |tunnel| tunnel.preview_deployment(&bind(bound, key)))
     }
 
     fn finish(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<(), Error> {
+        if bound.target().is_k3d() {
+            return Ok(());
+        }
         self.on_tunnel(bound, |tunnel| tunnel.finish_deployment(&bind(bound, key)))
     }
 

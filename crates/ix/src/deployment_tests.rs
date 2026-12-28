@@ -8,12 +8,14 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use clap::ArgMatches;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -344,9 +346,18 @@ pub(super) struct Fixture {
     reached: AtomicUsize,
     /// Marketplace registrations of this host.
     sources: Vec<CatalogSource>,
+    /// Explicit target and captured authority for provider-route tests.
+    target: Option<Target>,
+    kubeconfig: Option<PathBuf>,
+    observed_authorities: Mutex<Vec<String>>,
+    observed_api_contexts: Mutex<Vec<String>>,
 }
 
 impl Systems for Fixture {
+    fn k3d_target(&self) -> Option<&Target> {
+        self.target.as_ref()
+    }
+
     fn catalog_sources(&self, _: &ConfigRoots) -> Result<Vec<CatalogSource>, CatalogError> {
         Ok(self.sources.clone())
     }
@@ -375,8 +386,15 @@ impl Systems for Fixture {
         self.connect(work)
     }
 
-    fn api(&self, _: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> {
+    fn api(&self, context: &Context) -> Result<Box<dyn KubernetesApi>, ix_cluster::Error> {
         self.reached.fetch_add(1, Ordering::Relaxed);
+        if self.target.is_some() {
+            locked(&self.observed_api_contexts).push(format!(
+                "{}|{}",
+                context.name(),
+                context.server(),
+            ));
+        }
         Ok(Box::new(self.api.clone()))
     }
 
@@ -402,6 +420,10 @@ impl Fixture {
             token: None,
             reached: AtomicUsize::new(0),
             sources: Vec::new(),
+            target: None,
+            kubeconfig: None,
+            observed_authorities: Mutex::default(),
+            observed_api_contexts: Mutex::default(),
         })
     }
 
@@ -464,17 +486,87 @@ impl Fixture {
         work: impl FnOnce(&Host, &Cluster<'_, Host>) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
         let locks = self.root.path().join("locks");
+        let target = self
+            .target
+            .clone()
+            .map_or_else(|| Target::try_new(Some("example".as_ref())), Ok)?;
         let cluster = Cluster::connect(
             &self.host,
-            Target::try_new(Some("example".as_ref()))?,
+            target,
             Environment {
                 docker_context: None,
                 docker_host: Some("unix:///synthetic/docker.sock".as_ref()),
-                kubeconfig: None,
+                kubeconfig: self.kubeconfig.as_deref().map(Path::as_os_str),
                 lock_root: &locks,
             },
         )?;
+        if self.target.is_some() {
+            let bound = cluster.deployment_context()?;
+            locked(&self.observed_authorities).push(format!(
+                "{}|{}|{}",
+                bound.target().name(),
+                bound.context().name(),
+                bound.context().server(),
+            ));
+        }
         work(&self.host, &cluster)
+    }
+
+    fn configure_k3d(&mut self) -> Test {
+        const SERVER_CA: &[u8] = b"synthetic server CA";
+        const SERVER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const AGENT_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const LOAD_BALANCER_ID: &str =
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        self.target = Some(Target::existing_k3d("lab".as_ref())?);
+        let path = self.root.path().join("kubeconfig");
+        self.kubeconfig = Some(path.clone());
+        fs::write(
+            path,
+            serde_json::to_vec(&json!({
+                "apiVersion": "v1", "kind": "Config", "current-context": "k3d-lab",
+                "clusters": [{"name": "k3d-lab", "cluster": {
+                    "server": "https://0.0.0.0:41627",
+                    "certificate-authority-data": STANDARD.encode(SERVER_CA),
+                }}],
+                "contexts": [{"name": "k3d-lab", "context": {
+                    "cluster": "k3d-lab", "user": "operator",
+                }}],
+                "users": [{"name": "operator", "user": {"token": "synthetic"}}],
+            }))?,
+        )?;
+        let containers = json!([
+            {
+                "Id": SERVER_ID, "Name": "/k3d-lab-server-0",
+                "Config": {"Labels": {"app": "k3d", "k3d.cluster": "lab", "k3d.role": "server"}},
+                "State": {"Running": true}, "NetworkSettings": {"Ports": {}}
+            },
+            {
+                "Id": AGENT_ID, "Name": "/k3d-lab-agent-0",
+                "Config": {"Labels": {"app": "k3d", "k3d.cluster": "lab", "k3d.role": "agent"}},
+                "State": {"Running": true}, "NetworkSettings": {"Ports": {}}
+            },
+            {
+                "Id": LOAD_BALANCER_ID, "Name": "/k3d-lab-serverlb",
+                "Config": {"Labels": {"app": "k3d", "k3d.cluster": "lab", "k3d.role": "loadbalancer"}},
+                "State": {"Running": true}, "NetworkSettings": {"Ports": {
+                    "6443/tcp": [{"HostIp": "0.0.0.0", "HostPort": "41627"}]
+                }}
+            }
+        ]);
+        locked(&self.host.replies).extend([
+            (
+                "label=k3d.cluster=lab --format {{.ID}}",
+                format!("{SERVER_ID}\n{AGENT_ID}\n{LOAD_BALANCER_ID}"),
+            ),
+            (LOAD_BALANCER_ID, containers.to_string()),
+            (
+                "/bin/cat /var/lib/rancher/k3s/server/tls/server-ca.crt",
+                String::from_utf8(SERVER_CA.to_vec())?,
+            ),
+        ]);
+        Ok(())
     }
 
     fn up(&self, options: &[&str]) -> Ran {
@@ -2047,6 +2139,98 @@ fn the_status_operation_needs_a_proved_cluster_state() -> Result<(), Box<dyn Err
 /// Returns the scope and the artifact of its server `api`.
 fn install_profile(fixture: &Fixture) -> Result<(InstallScope, ArtifactDigest), Box<dyn Error>> {
     install_profile_with(fixture, None)
+}
+
+#[test]
+#[trace("FR-19490-AC-3")]
+fn a_profile_preview_apply_and_exact_removal_share_the_verified_k3d_authority() -> Test {
+    let mut fixture = Fixture::new()?;
+    fixture.configure_k3d()?;
+    install_profile(&fixture)?;
+
+    let preview_args = fixture.parse(&[
+        "local",
+        "up",
+        "--profile",
+        "agent-ix/stack:development",
+        "--plan",
+        "--json",
+    ])?;
+    let (preview, preview_json, preview_err) = Streams::capture(|output| {
+        super::run_observed(&fixture, &preview_args, output, &mut |_| {})
+    });
+    assert_eq!(preview?, ExitCode::SUCCESS, "{preview_json}{preview_err}");
+    let preview: Value = serde_json::from_str(&preview_json)?;
+    let rows = preview.as_array().ok_or("preview must be an array")?;
+    for name in ["api", "store"] {
+        assert!(
+            rows.iter().any(|row| {
+                row.pointer("/key/name").and_then(Value::as_str) == Some(name)
+                    && row.pointer("/key/namespace").and_then(Value::as_str) == Some("apps")
+            }),
+            "preview did not bind apps/{name}: {preview_json}"
+        );
+    }
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    assert!(locked(&fixture.observed_api_contexts).is_empty());
+
+    let apply_args = fixture.parse(&[
+        "local",
+        "up",
+        "--profile",
+        "agent-ix/stack:development",
+        "--json",
+    ])?;
+    let (apply, apply_json, apply_err) =
+        Streams::capture(|output| super::run_observed(&fixture, &apply_args, output, &mut |_| {}));
+    assert_eq!(apply?, ExitCode::SUCCESS, "{apply_json}{apply_err}");
+    assert!(apply_json.contains("api"), "{apply_json}");
+    let apply_writes = fixture.api.take_writes();
+    assert_ne!(apply_writes, [] as [String; 0]);
+    let apply_context_count = locked(&fixture.observed_api_contexts).len();
+    assert_ne!(apply_context_count, 0);
+
+    let remove_args = fixture.parse(&[
+        "local",
+        "release",
+        "remove",
+        "api",
+        "--namespace",
+        "apps",
+        "--json",
+    ])?;
+    let (remove, remove_json, remove_err) = Streams::capture(|output| {
+        super::remove_observed(&fixture, &remove_args, output, &mut |_| {})
+    });
+    assert_eq!(remove?, ExitCode::SUCCESS, "{remove_json}{remove_err}");
+    assert!(
+        remove_json.to_ascii_lowercase().contains("removed"),
+        "{remove_json}"
+    );
+    assert!(remove_json.contains("apps/api"), "{remove_json}");
+    let removal_writes = fixture.api.take_writes();
+    assert!(
+        removal_writes.iter().any(|write| {
+            write.starts_with("DELETE ")
+                && write.contains("/namespaces/apps/secrets/sh.helm.release.v1.api.v1")
+        }),
+        "release removal did not delete the exact apps/api Helm release record: {removal_writes:?}"
+    );
+    assert!(locked(&fixture.observed_api_contexts).len() > apply_context_count);
+
+    let authority = "lab|k3d-lab|https://127.0.0.1:41627";
+    assert_eq!(
+        *locked(&fixture.observed_authorities),
+        vec![authority.to_owned(); 3],
+    );
+    assert!(
+        locked(&fixture.observed_api_contexts)
+            .iter()
+            .all(|context| context == "k3d-lab|https://127.0.0.1:41627"),
+        "apply/removal used a different API context: {:?}",
+        *locked(&fixture.observed_api_contexts)
+    );
+    Ok(())
 }
 
 fn install_profile_with(

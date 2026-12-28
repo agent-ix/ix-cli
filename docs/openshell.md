@@ -162,14 +162,20 @@ rm -rf "$AUTH_LAB"
 
 ## Install an opt-in workload profile
 
-Use the Rust `ix`, Helm 3 and an authorized disposable kind cluster.
+Use the Rust `ix`, Helm 3 and an authorized disposable Kubernetes cluster.
 The Snap gateway, Agent Sandbox controller and workload release have
 separate lifecycles. Install the controller and CRDs before deploying a
 workload that needs them.
 
 Use a reviewed local module directory at `./module` with its packaged Helm
-chart and opt-in profile. Set `IX_KIND_CLUSTER_NAME` to the intended kind
-cluster and export it for ix. Verify its name with `kind get clusters`.
+chart and opt-in profile. Set exactly one target selector:
+`IX_KIND_CLUSTER_NAME` for kind, or `IX_K3D_CLUSTER_NAME` for an existing
+k3d cluster. For K3d, also set `KUBECONFIG` to one absolute kubeconfig for
+the selected cluster and verify the current context is
+`k3d-$IX_K3D_CLUSTER_NAME`. The K3d adapter does not create or delete
+clusters. Its site values live under
+`$IX_CONFIG_ROOT/clusters/k3d/$IX_K3D_CLUSTER_NAME/values.d`, separate from
+Kind values. Verify the cluster with `k3d cluster list`.
 Set `PROFILE` to the module's qualified profile name, such as
 `example/sandbox:offline`, and `TAG` to the approved image tag. For a
 managed machine, ask the administrator to check the exact profile and
@@ -183,11 +189,30 @@ empty before linking.
 LAB="$(mktemp -d)"
 export IX_CONFIG_ROOT="$LAB/config"
 ix --version
-kind get clusters
 ix modules --json
 ix module validate ./module
 ix link ./module --inactive
 ix modules
+```
+
+For an existing K3d cluster, export its selector and absolute kubeconfig in
+the dedicated shell instead of using Kind discovery:
+
+```sh
+export IX_K3D_CLUSTER_NAME=swm-qual-lab
+umask 077
+k3d kubeconfig get "$IX_K3D_CLUSTER_NAME" > "$LAB/kubeconfig"
+export KUBECONFIG="$LAB/kubeconfig"
+chmod 600 "$KUBECONFIG"
+export KUBE_CONTEXT="$(kubectl --kubeconfig "$KUBECONFIG" config current-context)"
+test "$KUBE_CONTEXT" = "k3d-$IX_K3D_CLUSTER_NAME"
+k3d cluster list
+```
+
+For Kind only, verify the selected cluster with:
+
+```sh
+kind get clusters
 ```
 
 Compare the artifact digest in the link prompt with the reviewed artifact
@@ -215,8 +240,13 @@ context and set `KUBE_CONTEXT` to that name.
 
 ```sh
 kind get kubeconfig --name "$IX_KIND_CLUSTER_NAME" > "$LAB/kubeconfig"
-kubectl --kubeconfig "$LAB/kubeconfig" config current-context
+export KUBECONFIG="$LAB/kubeconfig"
+export KUBE_CONTEXT="$(kubectl --kubeconfig "$KUBECONFIG" config current-context)"
 ```
+
+For K3d, use the existing absolute kubeconfig instead of the Kind command.
+Keep `IX_K3D_CLUSTER_NAME`, `KUBECONFIG`, and `KUBE_CONTEXT` set for both
+preview and apply.
 
 For an authorized apply, run the same `ix local up` command without
 `--plan`. Check every release. Set `RELEASE` and `NAMESPACE` to
@@ -285,12 +315,13 @@ To restore a policy entry, have the administrator publish the reviewed
 rule again. Confirm recovery with a new preview. See
 [module recovery](module-recovery.md) if publication or removal was interrupted.
 
-For cleanup, have the cluster operator remove each authorized test release
-in its original context and namespace. Then approve removal of all receipts
+For cleanup, remove each authorized test release in its original context and
+namespace. Keep the same selector and kubeconfig set so ix removes the exact
+release from the selected cluster. Then approve removal of all receipts
 created by the test.
 
 ```sh
-helm uninstall "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --wait
+ix local release remove "$RELEASE" --namespace "$NAMESPACE" --json
 ix uninstall "$ORIGINAL_RECEIPT" "$UPGRADE_RECEIPT"
 ix modules
 ```
@@ -298,8 +329,17 @@ ix modules
 Pass only receipts actually created. Check that the releases and any
 chart-owned resources are gone, and confirm that the old profile is
 unavailable. Retire a dedicated gateway or its controller only under its
-own removal procedure. Remove the lab directory, including its kubeconfig
-and isolated ix state, and close the dedicated shell.
+own removal procedure.
+
+After all ix releases are removed and their receipts are uninstalled, delete
+the disposable K3d cluster separately:
+
+```sh
+k3d cluster delete "$IX_K3D_CLUSTER_NAME"
+```
+
+Remove the lab directory, including its kubeconfig and isolated ix state,
+and close the dedicated shell.
 
 ## Evidence to retain
 

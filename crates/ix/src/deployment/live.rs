@@ -151,7 +151,8 @@ pub(super) struct Request {
     "FR-109-AC-2",
     "FR-129-AC-3",
     "FR-162-AC-3",
-    "FR-162-AC-8"
+    "FR-162-AC-8",
+    "FR-19490-AC-3"
 )]
 pub(super) fn deploy<E: Executor + Sync>(
     (providers, routes): (&Providers<'_, '_, E>, &impl Routes),
@@ -197,7 +198,7 @@ pub(super) fn deploy<E: Executor + Sync>(
         &guard,
         Change {
             plan,
-            certificate_hosts: Some(&inputs.hosts),
+            certificate_hosts: (!bound.target().is_k3d()).then_some(&inputs.hosts),
             title,
         },
         request,

@@ -17,8 +17,12 @@ mod servers;
 #[path = "deployment_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+mod k3d_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -119,7 +123,7 @@ impl<'a> Selected<'a> {
     }
 
     /// Read a deployment selection. The names of an image selection need every catalog.
-    #[implements("FR-092-AC-5", "FR-186-AC-3")]
+    #[implements("FR-092-AC-5", "FR-186-AC-3", "FR-19490-AC-3")]
     fn deployment(
         systems: &impl Systems,
         args: &'a ArgMatches,
@@ -140,6 +144,9 @@ impl<'a> Selected<'a> {
         };
         if let Some(policy) = systems.up_policy()? {
             policy.enforce(&mut selected, args.get_flag("project"))?;
+        }
+        if systems.k3d_target().is_some() {
+            admit_k3d_selection(&selected)?;
         }
         if selected.has_short_names() {
             let preview = ["plan", "diff", "dry-run"]
@@ -189,6 +196,10 @@ impl<'a> Selected<'a> {
 
 /// Systems outside the host that a local operation reaches.
 pub(crate) trait Systems {
+    fn k3d_target(&self) -> Option<&Target> {
+        None
+    }
+
     fn up_policy(&self) -> Result<Option<managed::Policy>, DeployError> {
         managed::system()
     }
@@ -222,26 +233,59 @@ pub(crate) trait Systems {
 pub(crate) struct Process {
     /// Whether the invocation refuses to download a missing cluster program.
     offline: bool,
+    k3d: Option<Target>,
 }
 
 impl Process {
-    #[implements("FR-216-AC-4")]
-    pub(crate) fn new(args: &ArgMatches) -> Self {
+    #[implements("FR-216-AC-4", "FR-19490-AC-3")]
+    pub(crate) fn local(args: &ArgMatches, route: &[&str]) -> Result<Self, HostError> {
         // Not every local route defines the flag.
         let offline = matches!(args.try_get_one::<bool>("offline"), Ok(Some(true)));
-        Self { offline }
+        let k3d = k3d_target(
+            route,
+            env::var_os("IX_K3D_CLUSTER_NAME").as_deref(),
+            env::var_os("IX_KIND_CLUSTER_NAME").as_deref(),
+        )?;
+        Ok(Self { offline, k3d })
     }
+}
+
+fn k3d_target(
+    route: &[&str],
+    k3d: Option<&OsStr>,
+    kind: Option<&OsStr>,
+) -> Result<Option<Target>, HostError> {
+    let Some(name) = k3d else { return Ok(None) };
+    if kind.is_some() {
+        return Err(
+            invalid("Select only one of IX_K3D_CLUSTER_NAME and IX_KIND_CLUSTER_NAME.").into(),
+        );
+    }
+    if !matches!(route, ["up"] | ["release", "remove"]) {
+        return Err(invalid(
+            "IX_K3D_CLUSTER_NAME applies only to module deployment and exact release removal.",
+        )
+        .into());
+    }
+    Ok(Some(Target::existing_k3d(name)?))
 }
 
 impl Systems for Process {
     type Executor = SystemExecutor;
     type Charts<'a> = AuthorizedCharts<'a>;
 
+    fn k3d_target(&self) -> Option<&Target> {
+        self.k3d.as_ref()
+    }
+
     fn on_cluster<T>(
         &self,
         work: impl FnOnce(&SystemExecutor, &Cluster<'_, SystemExecutor>) -> Result<T, HostError>,
     ) -> Result<T, HostError> {
-        let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+        let target = match self.k3d_target() {
+            Some(target) => target.clone(),
+            None => Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?,
+        };
         let ambient = Ambient::capture()?;
         let executor = SystemExecutor::process()?.offline(self.offline);
         let cluster = Cluster::connect(&executor, target, ambient.environment())?;
@@ -261,7 +305,13 @@ impl Systems for Process {
     }
 }
 
-#[implements("FR-105-AC-1", "FR-106-AC-4", "FR-114-AC-1", "FR-114-AC-2")]
+#[implements(
+    "FR-105-AC-1",
+    "FR-106-AC-4",
+    "FR-114-AC-1",
+    "FR-114-AC-2",
+    "FR-19490-AC-3"
+)]
 pub(crate) fn run_observed(
     systems: &impl Systems,
     args: &ArgMatches,
@@ -283,7 +333,7 @@ pub(crate) fn run_observed(
         let authority = crate::tunnel::distribution(&crate::config::invocation_roots(args)?);
         exposure::admit(&selected, &authority)?;
     }
-    let inputs = Inputs::resolve(args)?;
+    let inputs = Inputs::with_target(args, DataOwner::Recorded, systems.k3d_target())?;
     let mode = if args.get_flag("plan") {
         PreviewMode::Plan
     } else if args.get_flag("diff") {
@@ -327,6 +377,15 @@ pub(crate) fn run_observed(
             describe(bound.target().name(), preview).as_bytes(),
         )
     })
+}
+
+fn admit_k3d_selection(selected: &Selected<'_>) -> Result<(), DeployError> {
+    if selected.module.is_none() || selected.from_source || selected.expose {
+        return Err(invalid(
+            "A k3d deployment requires --profile, --bundle or --server without source mode or --expose.",
+        ));
+    }
+    Ok(())
 }
 
 /// Compare a plan, with the tunnel values that its deployment would carry, to the cluster.
@@ -423,6 +482,14 @@ impl Inputs {
     }
 
     fn with_data(args: &ArgMatches, owner: DataOwner) -> Result<Self, HostError> {
+        Self::with_target(args, owner, None)
+    }
+
+    fn with_target(
+        args: &ArgMatches,
+        owner: DataOwner,
+        k3d: Option<&Target>,
+    ) -> Result<Self, HostError> {
         let roots = crate::config::invocation_roots(args)?;
         let snapshot = ConfigStore::new(roots.clone(), &[LOCAL])?.snapshot(
             "local",
@@ -455,9 +522,18 @@ impl Inputs {
         let hosts = ingress.hosts.clone();
         let development_root =
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
-        let mut mounts = HostMount::of_profile(&profile, &home);
-        let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-        let data_root = cluster_data_root(&home, target.name(), owner);
+        let (mut mounts, data_root, values_root) = if let Some(target) = k3d {
+            (
+                Vec::new(),
+                None,
+                k3d_values_root(roots.user(), target.name()),
+            )
+        } else {
+            let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
+            let data = cluster_data_root(&home, target.name(), owner);
+            let values = values_root(roots.user(), target.name(), data.is_some());
+            (HostMount::of_profile(&profile, &home), data, values)
+        };
         if let Some(root) = &data_root {
             let shared = home.join(".ix");
             for mount in &mut mounts {
@@ -468,7 +544,7 @@ impl Inputs {
         }
         Ok(Self {
             settings: helm_values(&ingress, &mounts),
-            values_root: values_root(roots.user(), target.name(), data_root.is_some()),
+            values_root,
             data_root,
             published: HostPorts::default(),
             roots,
@@ -1191,6 +1267,11 @@ fn values_root(config: &Path, name: &str, owns_data: bool) -> PathBuf {
     }
 }
 
+/// Directory whose `values.d` applies to one K3d cluster.
+fn k3d_values_root(config: &Path, name: &str) -> PathBuf {
+    config.join("clusters").join("k3d").join(name)
+}
+
 /// A public address of the cluster itself with the host port that answers it.
 ///
 /// `None` keeps an address that names any port, whose scheme is published on its default port
@@ -1252,7 +1333,8 @@ mod cluster_data_tests {
     use ix_cluster::HostPorts;
 
     use super::{
-        DATA_VARIABLES, DataOwner, HostMount, cluster_data_root, published_address, values_root,
+        DATA_VARIABLES, DataOwner, HostMount, cluster_data_root, k3d_values_root,
+        published_address, values_root,
     };
 
     #[trace("FR-184-AC-4")]
@@ -1282,6 +1364,16 @@ mod cluster_data_tests {
         for (name, owns_data) in [("other", false), ("platform", false), ("ix-e2e-1f", true)] {
             assert_eq!(values_root(config, name, owns_data), config, "{name}");
         }
+    }
+
+    #[trace("FR-19490-AC-3")]
+    #[test]
+    fn k3d_values_root_is_separate_from_kind_cluster_values() {
+        let config = Path::new("/config/ix");
+        let k3d = k3d_values_root(config, "lab");
+        let kind = values_root(config, "k3d-lab", true);
+        assert_eq!(k3d, config.join("clusters/k3d/lab"));
+        assert_ne!(k3d, kind);
     }
 
     #[trace("FR-184-AC-6")]
