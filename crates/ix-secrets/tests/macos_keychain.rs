@@ -391,20 +391,21 @@ impl Fixture {
             .output()
     }
 
-    /// Checks that macOS refuses Rust an item of another program, then admits it.
+    /// Checks that macOS refuses Rust each use of another program's item, then admits it.
+    /// The caller reads the item afterwards and so checks that it kept its value.
     /// Outside a headless run the next read asks the person instead.
     fn approve_rust(&self, account: &str) -> Result<()> {
         if !self.headless {
             return Ok(());
         }
         let address = CredentialAddress::Legacy(LegacyId::try_new(account)?);
+        let read = SystemKeyring.get(&address).map(drop);
+        let update = SystemKeyring.set(&address, &SecretValue::new("test-refused"));
+        let deletion = SystemKeyring.delete(&address).map(drop);
         assert_eq!(
-            SystemKeyring
-                .get(&address)
-                .map_err(|error| error.code())
-                .err(),
-            Some(SecretsErrorCode::KeyringLocked),
-            "macOS must refuse Rust the item of another program before approval"
+            [read, update, deletion].map(|result| result.map_err(|error| error.code())),
+            [Err(SecretsErrorCode::KeyringLocked); 3],
+            "macOS must refuse Rust a read, an update and a deletion before approval"
         );
         self.admit(account)
     }
