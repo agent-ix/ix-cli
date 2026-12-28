@@ -35,7 +35,8 @@ local Docker daemon.
   invocation-owned kubeconfig. IX SHALL recheck the cluster membership and
   authority under the deployment guard before admitting a release mutation.
 - IX SHALL use the chosen cluster's site values at
-  `<IX config root>/clusters/k3d-<name>/values.d`. IX SHALL omit the kind
+  `<IX config root>/clusters/k3d/<name>/values.d`. This provider-specific
+  directory SHALL not overlap the existing Kind values directory. IX SHALL omit the kind
   host mount defaults and kind ingress certificate management for this cluster.
 
 ## Acceptance Criteria

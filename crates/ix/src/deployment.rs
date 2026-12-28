@@ -523,11 +523,11 @@ impl Inputs {
         let development_root =
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
         let (mut mounts, data_root, values_root) = if let Some(target) = k3d {
-            let directory = roots
-                .user()
-                .join("clusters")
-                .join(format!("k3d-{}", target.name()));
-            (Vec::new(), None, directory)
+            (
+                Vec::new(),
+                None,
+                k3d_values_root(roots.user(), target.name()),
+            )
         } else {
             let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
             let data = cluster_data_root(&home, target.name(), owner);
@@ -1267,6 +1267,11 @@ fn values_root(config: &Path, name: &str, owns_data: bool) -> PathBuf {
     }
 }
 
+/// Directory whose `values.d` applies to one K3d cluster.
+fn k3d_values_root(config: &Path, name: &str) -> PathBuf {
+    config.join("clusters").join("k3d").join(name)
+}
+
 /// A public address of the cluster itself with the host port that answers it.
 ///
 /// `None` keeps an address that names any port, whose scheme is published on its default port
@@ -1328,7 +1333,8 @@ mod cluster_data_tests {
     use ix_cluster::HostPorts;
 
     use super::{
-        DATA_VARIABLES, DataOwner, HostMount, cluster_data_root, published_address, values_root,
+        DATA_VARIABLES, DataOwner, HostMount, cluster_data_root, k3d_values_root,
+        published_address, values_root,
     };
 
     #[trace("FR-184-AC-4")]
@@ -1358,6 +1364,25 @@ mod cluster_data_tests {
         for (name, owns_data) in [("other", false), ("platform", false), ("ix-e2e-1f", true)] {
             assert_eq!(values_root(config, name, owns_data), config, "{name}");
         }
+    }
+
+    #[trace("FR-19490-AC-3")]
+    #[test]
+    fn k3d_values_root_is_separate_from_kind_cluster_values() {
+        let config = Path::new("/config/ix");
+        let k3d = k3d_values_root(config, "lab");
+        let kind = values_root(config, "k3d-lab", true);
+        assert_eq!(k3d, config.join("clusters/k3d/lab"));
+        assert_ne!(k3d, kind);
+    }
+
+    #[test]
+    fn k3d_values_root_is_separate_from_kind_cluster_values() {
+        let config = Path::new("/config/ix");
+        let k3d = config.join("clusters/k3d/lab");
+        let kind = values_root(config, "k3d-lab", true);
+        assert_eq!(kind, config.join("clusters/k3d-lab"));
+        assert_ne!(k3d, kind);
     }
 
     #[trace("FR-184-AC-6")]

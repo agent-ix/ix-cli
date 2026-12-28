@@ -162,14 +162,20 @@ rm -rf "$AUTH_LAB"
 
 ## Install an opt-in workload profile
 
-Use the Rust `ix`, Helm 3 and an authorized disposable kind cluster.
+Use the Rust `ix`, Helm 3 and an authorized disposable Kubernetes cluster.
 The Snap gateway, Agent Sandbox controller and workload release have
 separate lifecycles. Install the controller and CRDs before deploying a
 workload that needs them.
 
 Use a reviewed local module directory at `./module` with its packaged Helm
-chart and opt-in profile. Set `IX_KIND_CLUSTER_NAME` to the intended kind
-cluster and export it for ix. Verify its name with `kind get clusters`.
+chart and opt-in profile. Set exactly one target selector:
+`IX_KIND_CLUSTER_NAME` for kind, or `IX_K3D_CLUSTER_NAME` for an existing
+k3d cluster. For K3d, also set `KUBECONFIG` to one absolute kubeconfig for
+the selected cluster and verify the current context is
+`k3d-$IX_K3D_CLUSTER_NAME`. The K3d adapter does not create or delete
+clusters. Its site values live under
+`$IX_CONFIG_ROOT/clusters/k3d/$IX_K3D_CLUSTER_NAME/values.d`, separate from
+Kind values. Verify the cluster with `k3d cluster list`.
 Set `PROFILE` to the module's qualified profile name, such as
 `example/sandbox:offline`, and `TAG` to the approved image tag. For a
 managed machine, ask the administrator to check the exact profile and
@@ -188,6 +194,16 @@ ix modules --json
 ix module validate ./module
 ix link ./module --inactive
 ix modules
+```
+
+For an existing K3d cluster, export its selector and absolute kubeconfig in
+the dedicated shell instead of using Kind discovery:
+
+```sh
+export IX_K3D_CLUSTER_NAME=swm-qual-lab
+export KUBECONFIG="$LAB/kubeconfig"
+k3d cluster list
+kubectl --kubeconfig "$KUBECONFIG" config current-context
 ```
 
 Compare the artifact digest in the link prompt with the reviewed artifact
@@ -217,6 +233,9 @@ context and set `KUBE_CONTEXT` to that name.
 kind get kubeconfig --name "$IX_KIND_CLUSTER_NAME" > "$LAB/kubeconfig"
 kubectl --kubeconfig "$LAB/kubeconfig" config current-context
 ```
+
+For K3d, use the existing absolute kubeconfig instead of the Kind command.
+Keep `IX_K3D_CLUSTER_NAME` and `KUBECONFIG` set for both preview and apply.
 
 For an authorized apply, run the same `ix local up` command without
 `--plan`. Check every release. Set `RELEASE` and `NAMESPACE` to
