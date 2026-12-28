@@ -40,28 +40,35 @@ malformed value is refused when an install reads the setting.
 ### Specification modules
 
 Quire validates against specification modules, which hold the document types and
-their schemas. They are data and no `ix` modules. A standalone `quire` without them
-gets them through a `quoin` on `PATH`, `git` and the network. The set has its
-`quoin` only behind `ix quoin`, and a machine can be offline. The standard download
-therefore carries, in `ix-catalog/spec-modules`, the default specification modules
-of the Quoin in the set, one directory for each. The host never copies them to the
-configuration of Quoin.
+their schemas. They are data and no `ix` modules. A `quire` that finds none starts
+`quoin module ensure-defaults` with the `quoin` on `PATH`, which installs the default
+ones from the network. The set has its `quoin` only behind `ix quoin`, and a machine
+can be offline. The standard download therefore carries, in
+`ix-catalog/spec-modules`, the default specification modules of the Quoin in the set,
+one directory for each. The host never copies them to the configuration of Quoin.
+The small download carries none.
 
-When the host starts the program of `agent-ix/quire`, it shall set
-`IX_FILAMENT_MODULES_PATH` to that directory if all of these hold:
+Quire has no specification module of the operator when both of these hold:
 
-- The distribution carries the directory.
-- The module may receive the variable under
-  [FR-201](../optional/FR-201-tool-module-environment.md).
 - `IX_FILAMENT_MODULES_PATH` and `IX_SCHEMA_PATH` are unset or empty.
 - No specification module is installed in `filament/modules` of `IX_HOME`, or of
   `~/.ix` without that variable.
 
-The modules of the operator therefore always win, and after
-`ix quoin module ensure-defaults` Quire reads the installed ones.
-`IX_OFFICIAL_CATALOG` does not change this rule, because no catalog is read. The
-small download carries no specification modules. There `ix quoin module
-ensure-defaults` installs them, which needs a network.
+When the host starts the program of `agent-ix/quire` in that state, it shall supply
+one of these:
+
+- If the distribution carries specification modules, then the host sets
+  `IX_FILAMENT_MODULES_PATH` to their directory.
+- If it carries none and `agent-ix/quoin` is active, then the host puts the directory
+  of that module's program first in `PATH`. It checks the receipt of Quoin as for a
+  start of `ix quoin` and holds the artifact until Quire exits. If the check fails or
+  the release of Quoin is blocked, then `PATH` stays unchanged.
+
+The modules of the operator therefore always win, and after the first installation
+Quire reads the installed ones. The host does neither for another module, or for an
+`agent-ix/quire` that receives no variables under
+[FR-201](../optional/FR-201-tool-module-environment.md). `IX_OFFICIAL_CATALOG` does
+not change this rule, because no catalog is read.
 
 ### Update, rollback and removal
 
@@ -90,6 +97,7 @@ in.
 | FR-187-AC-3 | One `ix uninstall` of a member removes it with the bundle and leaves the other members active. A later update does not restore it. Set update and rollback act on all members together. | Test |
 | FR-187-AC-4 | A standalone `quoin` or `quire` is reported and left unchanged. | Test |
 | FR-187-AC-5 | After an offline setup from the standard download, with no `quoin` on `PATH` and no specification module installed, `ix quire validate` of a valid requirement exits 0 and installs no specification module. The program of `agent-ix/quire` receives the carried directory in `IX_FILAMENT_MODULES_PATH`. It receives the operator's value when `IX_FILAMENT_MODULES_PATH` or `IX_SCHEMA_PATH` is set, and no value when a specification module is installed or the distribution carries none. Another module never receives the carried directory. | Test |
+| FR-187-AC-6 | After a setup from a distribution without specification modules, with none installed, `ix quire validate` finds the `quoin` of the set before another one on `PATH`, installs the default specification modules with it and exits 0. The next run uses the installed ones. Without an active `agent-ix/quoin`, or for another module, `PATH` stays unchanged. | Test |
 
 ## Dependencies
 
