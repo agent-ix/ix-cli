@@ -27,7 +27,7 @@ local Docker daemon.
   load balancer containers by Docker identity, k3d labels and member names.
   The Kubernetes API must have one publishing member, with the local
   address and port verified against Docker's binding of container port 6443.
-- IX SHALL require one explicitly supplied `KUBECONFIG` file with the current
+- IX SHALL require one absolute `KUBECONFIG` path with the current
   context `k3d-<name>`, inline authentication, and a CA matching the public
   server CA of the selected cluster's first server. IX SHALL connect through
   loopback, including when Docker publishes the API on a wildcard address.

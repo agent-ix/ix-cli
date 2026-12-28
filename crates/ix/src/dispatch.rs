@@ -239,15 +239,13 @@ fn local(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let mut events = crate::events::AppEvents::default();
+    let process = Process::local(args, route)?;
     match route {
         ["ephemeral", "run"] => crate::ephemeral::run(args, output),
         ["ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
-        ["init"] => {
-            crate::deployment::init_observed(&Process::new(args), args, output, &mut events)
-        }
+        ["init"] => crate::deployment::init_observed(&process, args, output, &mut events),
         ["up"] => {
-            let result =
-                crate::deployment::run_observed(&Process::new(args), args, output, &mut events);
+            let result = crate::deployment::run_observed(&process, args, output, &mut events);
             let preview =
                 args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run");
             if !preview && result.is_ok() && events.deployment_completion().is_none() {
@@ -257,12 +255,9 @@ fn local(
             }
             result
         }
-        ["halt"] => {
-            crate::deployment::halt_observed(&Process::new(args), args, output, &mut events)
-        }
+        ["halt"] => crate::deployment::halt_observed(&process, args, output, &mut events),
         ["release", "remove"] => {
-            let result =
-                crate::deployment::remove_observed(&Process::new(args), args, output, &mut events);
+            let result = crate::deployment::remove_observed(&process, args, output, &mut events);
             if result.is_ok() && events.deployment_completion().is_none() {
                 return Err(HostError::InvalidInvocation(
                     "Release removal did not emit a terminal event.",
@@ -273,8 +268,8 @@ fn local(
         ["list"] if args.get_flag("json") => {
             cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
         }
-        ["catalog" | "list"] => crate::deployment::list(&Process::new(args), args, output),
-        ["refresh"] => crate::deployment::refresh(&Process::new(args), args, output),
+        ["catalog" | "list"] => crate::deployment::list(&process, args, output),
+        ["refresh"] => crate::deployment::refresh(&process, args, output),
         ["admin-reset"] => {
             let result = crate::identity::run_observed(&["reset-admin"], args, output, &mut events);
             if events.identity_completion().is_none() {

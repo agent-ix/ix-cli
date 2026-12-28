@@ -22,6 +22,8 @@ use crate::{
     Program, Redactor,
 };
 
+mod k3d;
+
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
 const API_LIMIT: Duration = Duration::from_secs(60);
 const API_INTERVAL: Duration = Duration::from_secs(2);
@@ -30,9 +32,12 @@ const LEASE_LIMIT: Duration = Duration::from_secs(1);
 const LEASE_INTERVAL: Duration = Duration::from_millis(50);
 const CLUSTER_LABEL: &str = "io.x-k8s.kind.cluster";
 
-/// Validated exact kind cluster name.
+/// Validated exact local cluster target.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Target(String);
+pub struct Target {
+    name: String,
+    k3d: bool,
+}
 
 impl Target {
     /// Resolve and validate the kind cluster name, with the shipped default.
@@ -41,24 +46,50 @@ impl Target {
     /// Returns invalid for an invalid or non-UTF-8 kind name.
     #[implements("FR-065-AC-1")]
     pub fn try_new(name: Option<&OsStr>) -> Result<Self, Error> {
-        let name = name.unwrap_or_else(|| OsStr::new("platform"));
-        let Some(name) = name.to_str() else {
-            return Err(Error::new(ErrorCode::Invalid, "Invalid kind cluster name."));
-        };
-        if !dns_label(name) || name.len() > 63 {
-            return Err(Error::new(ErrorCode::Invalid, "Invalid kind cluster name."));
-        }
-        Ok(Self(name.to_owned()))
+        Self::named(name.unwrap_or_else(|| OsStr::new("platform")), false)
     }
 
-    /// Exact kind name.
+    /// Select an already running k3d cluster for release operations.
+    ///
+    /// # Errors
+    /// Refuses a missing, malformed or non-UTF-8 name.
+    #[implements("FR-19490-AC-1", "FR-19490-AC-2")]
+    pub fn existing_k3d(name: &OsStr) -> Result<Self, Error> {
+        Self::named(name, true)
+    }
+
+    fn named(name: &OsStr, k3d: bool) -> Result<Self, Error> {
+        let name = name
+            .to_str()
+            .filter(|name| dns_label(name) && name.len() <= 63)
+            .ok_or_else(|| {
+                let provider = if k3d { "k3d" } else { "kind" };
+                Error::new(
+                    ErrorCode::Invalid,
+                    format!("Invalid {provider} cluster name."),
+                )
+            })?;
+        Ok(Self {
+            name: name.to_owned(),
+            k3d,
+        })
+    }
+
+    /// Exact provider cluster name.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.0
+        &self.name
+    }
+
+    /// Whether the target is an existing k3d cluster.
+    #[must_use]
+    pub const fn is_k3d(&self) -> bool {
+        self.k3d
     }
 
     fn canonical_context(&self) -> String {
-        format!("kind-{}", self.name())
+        let provider = if self.k3d { "k3d" } else { "kind" };
+        format!("{provider}-{}", self.name())
     }
 }
 
@@ -175,7 +206,7 @@ impl std::fmt::Display for ClusterIdentity {
     }
 }
 
-/// An invocation-owned view of one verified kind instance for another controller.
+/// An invocation-owned view of one verified local instance for another controller.
 pub struct DeploymentContext {
     instance: Instance,
     identity: ClusterIdentity,
@@ -190,7 +221,7 @@ impl DeploymentContext {
         &self.context
     }
 
-    /// Canonical kind name for operator output.
+    /// Canonical cluster name for operator output.
     #[must_use]
     pub const fn target(&self) -> &Target {
         &self.target
@@ -255,7 +286,7 @@ pub trait TunnelHook {
     fn reconcile(&mut self, identity: &ClusterIdentity, context: &Context) -> Result<(), Error>;
 }
 
-/// Bound authority for one kind lifecycle invocation.
+/// Bound authority for one local cluster invocation.
 pub struct Cluster<'a, E: Executor> {
     pub(crate) executor: &'a E,
     pub(crate) target: Target,
@@ -277,6 +308,7 @@ pub(crate) struct Member {
 #[derive(Debug)]
 pub(crate) struct Instance {
     members: BTreeMap<String, Member>,
+    k3d_api: Option<k3d::PublishedApi>,
 }
 
 impl Instance {
@@ -299,13 +331,15 @@ impl Instance {
     }
 
     pub(crate) fn same_members(&self, other: &Self) -> bool {
-        self.members
-            .iter()
-            .map(|(name, member)| (name, &member.id))
-            .eq(other
+        self.k3d_api == other.k3d_api
+            && self
                 .members
                 .iter()
-                .map(|(name, member)| (name, &member.id)))
+                .map(|(name, member)| (name, &member.id))
+                .eq(other
+                    .members
+                    .iter()
+                    .map(|(name, member)| (name, &member.id)))
     }
 }
 
@@ -533,12 +567,15 @@ impl<E: Executor> Cluster<'_, E> {
     ///
     /// # Errors
     /// Fails if the current instance or local API authority cannot be verified.
-    #[implements("FR-109-AC-2", "FR-126-AC-1")]
+    #[implements("FR-109-AC-2", "FR-126-AC-1", "FR-19490-AC-1", "FR-19490-AC-2")]
     pub fn deployment_context(&self) -> Result<DeploymentContext, Error> {
-        let instance = self.existing()?;
-        let context = self.context()?;
+        let instance = self.deployment_instance()?;
+        let context = match &instance.k3d_api {
+            Some(api) => self.k3d_context(api)?,
+            None => self.context()?,
+        };
         context.require_inline_auth()?;
-        if !self.existing()?.same_members(&instance) {
+        if !self.deployment_instance()?.same_members(&instance) {
             return Err(changed());
         }
         Ok(DeploymentContext {
@@ -549,11 +586,19 @@ impl<E: Executor> Cluster<'_, E> {
         })
     }
 
+    fn deployment_instance(&self) -> Result<Instance, Error> {
+        if self.target.is_k3d() {
+            self.k3d_instance()
+        } else {
+            self.existing()
+        }
+    }
+
     /// Acquire the lifecycle write lease and reverify the deployment instance.
     ///
     /// # Errors
     /// Fails on contention, replacement or an unverifiable API binding.
-    #[implements("FR-109-AC-1", "FR-109-AC-2")]
+    #[implements("FR-109-AC-1", "FR-109-AC-2", "FR-19490-AC-2")]
     pub fn guard_deployment<'a>(
         &self,
         bound: &'a DeploymentContext,
@@ -692,6 +737,11 @@ impl<E: Executor> Cluster<'_, E> {
 
     fn lock_path(&self) -> PathBuf {
         let id = self.daemon_id.replace(':', ".");
+        if self.target.is_k3d() {
+            return self
+                .lock_root
+                .join(format!("{id}.k3d.{}.lock", self.target.name()));
+        }
         self.lock_root
             .join(format!("{id}.{}.lock", self.target.name()))
     }
@@ -738,6 +788,9 @@ impl<E: Executor> Cluster<'_, E> {
 
     #[implements("FR-065-AC-3")]
     pub(crate) fn observe(&self) -> Result<Option<Instance>, Error> {
+        if self.target.is_k3d() {
+            return Err(k3d::release_only());
+        }
         if self.daemon()? != self.daemon_id {
             return Err(changed());
         }
@@ -784,23 +837,16 @@ impl<E: Executor> Cluster<'_, E> {
             {
                 return Err(changed());
             }
-            let mounts = container
-                .mounts
-                .into_iter()
-                .filter(|mount| mount.kind == "bind")
-                .map(|mount| (mount.destination, mount.source))
-                .collect();
-            let member = Member {
-                id: container.id,
-                running: container.state.running,
-                mounts,
-                published: container.host_config.published(),
-            };
-            if members.insert(name.to_owned(), member).is_some() {
+            let name = name.to_owned();
+            let member = Member::from(container);
+            if members.insert(name, member).is_some() {
                 return Err(changed());
             }
         }
-        let instance = Instance { members };
+        let instance = Instance {
+            members,
+            k3d_api: None,
+        };
         if instance.members.len() != names.len() || instance.ids().len() != names.len() {
             return Err(changed());
         }
@@ -846,6 +892,9 @@ impl<E: Executor> Cluster<'_, E> {
     }
 
     fn select_context(&self, require_current: bool) -> Result<Context, Error> {
+        if self.target.is_k3d() {
+            return Err(k3d::release_only());
+        }
         let kind = self
             .provider(
                 Program::Kind,
@@ -867,7 +916,7 @@ impl<E: Executor> Cluster<'_, E> {
                 PROVIDER_LIMIT,
             )
             .map_err(context_read_error)?;
-        let mut config: KubeConfig =
+        let config: KubeConfig =
             serde_json::from_slice(&config.stdout).map_err(|_| context_error())?;
         if kind.api_version != "v1"
             || kind.kind != "Config"
@@ -889,27 +938,7 @@ impl<E: Executor> Cluster<'_, E> {
         } else {
             return Err(context_error());
         };
-        config.restrict(&name)?;
-        let file = NamedTempFile::new().map_err(|_| context_error())?;
-        serde_json::to_writer(file.as_file(), &config).map_err(|_| context_error())?;
-        let cluster_name = config.clusters.pop().ok_or_else(context_error)?.name;
-        let user = config.users.pop().ok_or_else(context_error)?.user;
-        let namespace = config
-            .contexts
-            .pop()
-            .ok_or_else(context_error)?
-            .context
-            .namespace;
-        Ok(Context {
-            file,
-            name,
-            cluster_name,
-            server: expected.server.clone(),
-            endpoint,
-            ca_data: expected.certificate_authority_data.clone(),
-            user,
-            namespace,
-        })
+        config.bind(name, endpoint, expected.server.clone())
     }
 
     pub(crate) fn kube(
@@ -1495,6 +1524,24 @@ struct Container {
     mounts: Vec<ContainerMount>,
     #[serde(default)]
     host_config: HostConfig,
+    #[serde(default)]
+    network_settings: NetworkSettings,
+}
+
+impl From<Container> for Member {
+    fn from(container: Container) -> Self {
+        Self {
+            id: container.id,
+            running: container.state.running,
+            mounts: container
+                .mounts
+                .into_iter()
+                .filter(|mount| mount.kind == "bind")
+                .map(|mount| (mount.destination, mount.source))
+                .collect(),
+            published: container.host_config.published(),
+        }
+    }
 }
 
 /// The port settings of a container, which a stop keeps.
@@ -1505,9 +1552,18 @@ struct HostConfig {
     port_bindings: Option<BTreeMap<String, Option<Vec<PortBinding>>>>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct NetworkSettings {
+    #[serde(default)]
+    ports: Option<BTreeMap<String, Option<Vec<PortBinding>>>>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct PortBinding {
+    #[serde(default)]
+    host_ip: String,
     host_port: String,
 }
 
@@ -1583,6 +1639,10 @@ struct ApiIdentity {
 
 impl ApiIdentity {
     fn local_endpoint(&self) -> Option<SocketAddr> {
+        self.socket().filter(|address| address.ip().is_loopback())
+    }
+
+    fn socket(&self) -> Option<SocketAddr> {
         if self.certificate_authority_data.is_empty()
             || self.insecure_skip_tls_verify
             || self.proxy_url.is_some()
@@ -1593,7 +1653,6 @@ impl ApiIdentity {
         self.server
             .strip_prefix("https://")
             .and_then(|address| address.parse::<SocketAddr>().ok())
-            .filter(|address| address.ip().is_loopback())
     }
 }
 
@@ -1624,6 +1683,41 @@ fn only<T>(values: impl Iterator<Item = T>) -> Option<T> {
 }
 
 impl KubeConfig {
+    fn bind(
+        mut self,
+        name: String,
+        endpoint: SocketAddr,
+        server: String,
+    ) -> Result<Context, Error> {
+        self.restrict(&name)?;
+        self.clusters
+            .first_mut()
+            .ok_or_else(context_error)?
+            .cluster
+            .server
+            .clone_from(&server);
+        let file = NamedTempFile::new().map_err(|_| context_error())?;
+        serde_json::to_writer(file.as_file(), &self).map_err(|_| context_error())?;
+        let cluster = self.clusters.pop().ok_or_else(context_error)?;
+        let user = self.users.pop().ok_or_else(context_error)?.user;
+        let namespace = self
+            .contexts
+            .pop()
+            .ok_or_else(context_error)?
+            .context
+            .namespace;
+        Ok(Context {
+            file,
+            name,
+            cluster_name: cluster.name,
+            server,
+            endpoint,
+            ca_data: cluster.cluster.certificate_authority_data,
+            user,
+            namespace,
+        })
+    }
+
     fn has_context(&self, name: &str) -> bool {
         self.contexts.iter().any(|context| context.name == name)
     }
