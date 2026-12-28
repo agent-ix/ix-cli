@@ -75,10 +75,12 @@ then confirm both directions are blocked. Use the
 to install the Agent Sandbox controller and CRDs first, then the OpenShell
 chart at version `0.1.9` in the `openshell` namespace.
 
-Kubernetes runs the gateway as a StatefulSet. Keep user authentication on
-mTLS and explicitly reject unauthenticated user requests. The chart generates
-the TLS secrets on first install. For the default shared gateway certificate
-setup, install with these explicit authentication values:
+Kubernetes runs the gateway as a StatefulSet. OpenShell chart `0.1.9` defaults
+`server.auth.allowUnauthenticatedUsers` to `false`, `server.tls.enableMtls` to
+`true`, and `server.disableTls` to `false`. Keep those defaults: do not enable
+anonymous users or disable client-certificate authentication. The chart
+generates the TLS secrets on first install. Install without authentication
+overrides so the test below checks the defaults themselves:
 
 ```sh
 KUBECONFIG=/path/to/disposable/kubeconfig
@@ -90,13 +92,13 @@ helm upgrade --install openshell \
   --kubeconfig "$KUBECONFIG" \
   --kube-context "$KUBE_CONTEXT" \
   --namespace openshell \
-  --set server.auth.allowUnauthenticatedUsers=false \
-  --set server.tls.enableMtls=true \
-  --set 'gatewayConfig.openshell\.gateway\.auth.allow_unauthenticated_users=false' \
-  --set 'gatewayConfig.openshell\.gateway\.mtls_auth.enabled=true'
+  --wait
 ```
 
-Do not set `allowUnauthenticatedUsers` to true on a shared gateway.
+The paired protected-RPC check below must return gRPC status 16 without a
+client certificate and status 0 with the generated client certificate. This
+fails if anonymous access or TLS-without-mTLS becomes the installed default.
+Never set `allowUnauthenticatedUsers` to true on a shared gateway.
 Create a private authentication lab directory and use the same path in both
 terminals. In terminal one, copy the generated server CA and client
 certificate bundle, then leave the port-forward running:
