@@ -29,7 +29,7 @@ A volume has the access mode `ReadWriteOnce`, the reclaim policy `Retain`, an em
 
 The metadata of such an object holds only the name, the namespace of a namespaced object, and optional labels and annotations below `app.kubernetes.io/` or `agent-ix.org/`. IX shall refuse the plan if a listed object differs. Every other foreign namespace and cluster-scoped object of these releases stays refused. Each refusal leaves the cluster without a write.
 
-A release may render some of its listed objects without the others, because its values select the namespaces. The admitted objects follow the same ownership, precondition, prune, request and halt rules as every other object of the release. When an admitted namespace is absent, IX shall create it ahead of the Helm command.
+A release that renders only some of its listed objects is complete, because its values select the namespaces. The admitted objects follow the same ownership, precondition, prune, request and halt rules as every other object of the release. When an admitted namespace is absent, IX shall create it ahead of the Helm command.
 
 ## Acceptance Criteria
 
