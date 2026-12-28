@@ -12,6 +12,14 @@
 //! real settings again on exit and writes them back only if they differ or cannot be
 //! read. A killed run does not reach that check; it relies on the private `HOME`
 //! keeping every selection away from the real settings.
+//!
+//! macOS asks the user before a program reads an item that another one created. It checks
+//! the item's trusted applications and its partition list. A person answers the dialogs
+//! unless `IX_TEST_KEYCHAIN_HEADLESS=1` is set. Nothing but the dialog can add a trusted
+//! application, so a headless run gives copies of Node and of this executable one shared
+//! designated requirement before npm creates an item. The partition list still refuses
+//! Rust, by code hash, until the test admits it with the Keychain password. Dialogs are
+//! disabled in the Rust process, so a missing approval fails the test.
 
 #![cfg(target_os = "macos")]
 
@@ -22,18 +30,27 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use ix_secrets::{CredentialAddress, DeleteStatus, Keyring, LegacyId, SecretValue, SystemKeyring};
+use ix_secrets::{
+    CredentialAddress, DeleteStatus, Keyring, LegacyId, SecretValue, SecretsErrorCode,
+    SystemKeyring,
+};
 use ix_trace_rs::trace;
+use security_framework::os::macos::keychain::SecKeychain;
 use serde_json::Value;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const SERVICE: &str = "ix-cli";
 const SECURITY: &str = "/usr/bin/security";
+const CODESIGN: &str = "/usr/bin/codesign";
 const ID: &str = "/usr/bin/id";
 const TEST_NAME: &str = "macos_keychain_npm_rust_interop";
 /// Set only for the second process, to the private `HOME` the first one built.
 const PRIVATE_HOME: &str = "IX_TEST_KEYCHAIN_HOME";
+/// Set to `1` to run without a person who answers the access dialogs.
+const HEADLESS: &str = "IX_TEST_KEYCHAIN_HEADLESS";
+/// The code identity that the copies of a headless run share.
+const IDENTIFIER: &str = "ix-keychain-interop-test";
 /// Protects nothing: the Keychain holds synthetic items and is deleted after the run.
 const PASSWORD: &str = "disposable";
 const NAPI: &str = r"
@@ -184,19 +201,59 @@ fn current_home() -> Result<PathBuf> {
     Ok(Path::new(&home).canonicalize()?)
 }
 
+fn headless() -> bool {
+    std::env::var(HEADLESS).as_deref() == Ok("1")
+}
+
+/// Copies a program and signs the copy ad hoc with the shared designated requirement.
+fn sign_copy(program: &Path, copy: &Path) -> Result<()> {
+    std::fs::copy(program, copy)?;
+    let requirement = format!("=designated => identifier \"{IDENTIFIER}\"");
+    let output = Command::new(CODESIGN)
+        .args(["--force", "--sign", "-", "--identifier", IDENTIFIER])
+        .args(["--requirements", &requirement])
+        .arg(copy)
+        .output()?;
+    checked(&output, "sign the program copy")?;
+    Ok(())
+}
+
+/// The entry that stands for an ad-hoc signed program in a partition list.
+fn partition(program: &Path) -> Result<String> {
+    let output = Command::new(CODESIGN)
+        .args(["-d", "-vvv"])
+        .arg(program)
+        .output()?;
+    checked(&output, "read the program signature")?;
+    // `codesign -d` reports on standard error.
+    let hash = std::str::from_utf8(&output.stderr)?
+        .lines()
+        .find_map(|line| line.strip_prefix("CDHash="))
+        .ok_or_else(|| io::Error::other("The program has no code hash."))?;
+    Ok(format!("cdhash:{hash}"))
+}
+
 /// Builds the disposable Keychain, proves isolation and runs the second process.
 fn run_isolated() -> Result<()> {
     if std::env::var("IX_TEST_PLATFORM_KEYRING").as_deref() != Ok("disposable") {
         return Err(io::Error::other("This test requires a disposable Keychain session.").into());
     }
     // Refuse missing fixtures before any Keychain setting is read or written.
-    absolute_fixture("IX_TEST_KEYCHAIN_NODE")?;
+    let mut node = absolute_fixture("IX_TEST_KEYCHAIN_NODE")?;
     absolute_fixture("IX_TEST_NPM_KEYRING_MODULE")?;
     let real = RealSelection::record()?;
     let scratch = tempfile::Builder::new().prefix("ix-test-home-").tempdir()?;
     let home = scratch.path().canonicalize()?;
     std::fs::create_dir_all(home.join("Library/Preferences"))?;
     std::fs::create_dir_all(home.join("Library/Keychains"))?;
+    let mut executable = std::env::current_exe()?;
+    if headless() {
+        for (program, name) in [(&mut node, "node"), (&mut executable, "interop")] {
+            let copy = home.join(name);
+            sign_copy(program, &copy)?;
+            *program = copy;
+        }
+    }
     let keychain = home.join("Library/Keychains/ix-test-interop.keychain-db");
     let path = keychain
         .to_str()
@@ -211,10 +268,11 @@ fn run_isolated() -> Result<()> {
     // Fails, and restores, if the private HOME did not contain those selections.
     real.verify_unchanged()?;
 
-    let status = Command::new(std::env::current_exe()?)
+    let status = Command::new(executable)
         .args(["--ignored", "--exact", TEST_NAME, "--nocapture"])
         .env("HOME", &home)
         .env(PRIVATE_HOME, &home)
+        .env("IX_TEST_KEYCHAIN_NODE", &node)
         .env("IX_TEST_KEYCHAIN_PATH", &keychain)
         .status();
     let deleted = security_in(&home, &["delete-keychain", path]);
@@ -231,6 +289,7 @@ struct Fixture {
     keychain: PathBuf,
     node: PathBuf,
     npm: PathBuf,
+    headless: bool,
     accounts: [String; 3],
     admitted: bool,
 }
@@ -281,6 +340,7 @@ impl Fixture {
             keychain,
             node,
             npm,
+            headless: headless(),
             accounts,
             admitted: false,
         };
@@ -331,7 +391,50 @@ impl Fixture {
             .output()
     }
 
+    /// Checks that macOS refuses Rust an item of another program, then admits it.
+    /// Outside a headless run the next read asks the person instead.
+    fn approve_rust(&self, account: &str) -> Result<()> {
+        if !self.headless {
+            return Ok(());
+        }
+        let address = CredentialAddress::Legacy(LegacyId::try_new(account)?);
+        assert_eq!(
+            SystemKeyring
+                .get(&address)
+                .map_err(|error| error.code())
+                .err(),
+            Some(SecretsErrorCode::KeyringLocked),
+            "macOS must refuse Rust the item of another program before approval"
+        );
+        self.admit(account)
+    }
+
+    /// Adds Rust and Node to the partition list of one item, in place of a person.
+    fn admit(&self, account: &str) -> Result<()> {
+        if !self.headless {
+            return Ok(());
+        }
+        let partitions = format!(
+            "{},{}",
+            partition(&self.node)?,
+            partition(&std::env::current_exe()?)?
+        );
+        let output = self.security(
+            "set-generic-password-partition-list",
+            account,
+            &["-S", &partitions, "-k", PASSWORD],
+        )?;
+        checked(&output, "admit Rust and Node")?;
+        eprintln!("{account}: admitted {partitions}");
+        Ok(())
+    }
+
     fn roundtrip(&self) -> Result<()> {
+        // Held to the end: no read of a headless run may wait for a person.
+        let _dialogs_disabled = self
+            .headless
+            .then(SecKeychain::disable_user_interaction)
+            .transpose()?;
         let [account, sibling, control] = &self.accounts;
         let address = CredentialAddress::Legacy(LegacyId::try_new(account)?);
         let sibling_address = CredentialAddress::Legacy(LegacyId::try_new(sibling)?);
@@ -344,6 +447,8 @@ impl Fixture {
             &["-A", "-w", "test-tool-control"],
         )?;
         checked(&control_output, "seed explicit control item")?;
+        // Its partition list still admits only Apple tools.
+        self.approve_rust(control)?;
         let control_address = CredentialAddress::Legacy(LegacyId::try_new(control)?);
         self.verify_scope()?;
         assert_eq!(
@@ -370,6 +475,8 @@ impl Fixture {
             "npm-created item is absent in the named Keychain: {}",
             String::from_utf8_lossy(&physical.stderr)
         );
+        self.approve_rust(account)?;
+        self.approve_rust(sibling)?;
         self.verify_scope()?;
         assert_eq!(
             SystemKeyring
@@ -380,6 +487,8 @@ impl Fixture {
         );
         self.verify_scope()?;
         SystemKeyring.set(&address, &SecretValue::new("test-from-rust"))?;
+        // An update resets the partition list to the program that made it.
+        self.admit(account)?;
         let updated = self.npm(account, "get", "")?;
         assert_eq!(
             updated.get("result").and_then(Value::as_str),
@@ -456,7 +565,7 @@ fn checked<'a>(output: &'a Output, operation: &str) -> Result<&'a str> {
 
 #[test]
 #[ignore = "requires pinned Node and npm Keychain binding and a macOS account; creates its own disposable Keychain"]
-#[trace("FR-079-AC-1", "FR-047-AC-4")]
+#[trace("FR-079-AC-1", "FR-079-AC-4", "FR-047-AC-4")]
 fn macos_keychain_npm_rust_interop() -> Result<()> {
     if std::env::var_os(PRIVATE_HOME).is_some() {
         Fixture::open()?.roundtrip()
