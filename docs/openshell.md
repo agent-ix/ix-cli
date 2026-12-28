@@ -189,7 +189,6 @@ empty before linking.
 LAB="$(mktemp -d)"
 export IX_CONFIG_ROOT="$LAB/config"
 ix --version
-kind get clusters
 ix modules --json
 ix module validate ./module
 ix link ./module --inactive
@@ -201,9 +200,19 @@ the dedicated shell instead of using Kind discovery:
 
 ```sh
 export IX_K3D_CLUSTER_NAME=swm-qual-lab
+umask 077
+k3d kubeconfig get "$IX_K3D_CLUSTER_NAME" > "$LAB/kubeconfig"
 export KUBECONFIG="$LAB/kubeconfig"
+chmod 600 "$KUBECONFIG"
+export KUBE_CONTEXT="$(kubectl --kubeconfig "$KUBECONFIG" config current-context)"
+test "$KUBE_CONTEXT" = "k3d-$IX_K3D_CLUSTER_NAME"
 k3d cluster list
-kubectl --kubeconfig "$KUBECONFIG" config current-context
+```
+
+For Kind only, verify the selected cluster with:
+
+```sh
+kind get clusters
 ```
 
 Compare the artifact digest in the link prompt with the reviewed artifact
@@ -231,11 +240,13 @@ context and set `KUBE_CONTEXT` to that name.
 
 ```sh
 kind get kubeconfig --name "$IX_KIND_CLUSTER_NAME" > "$LAB/kubeconfig"
-kubectl --kubeconfig "$LAB/kubeconfig" config current-context
+export KUBECONFIG="$LAB/kubeconfig"
+export KUBE_CONTEXT="$(kubectl --kubeconfig "$KUBECONFIG" config current-context)"
 ```
 
 For K3d, use the existing absolute kubeconfig instead of the Kind command.
-Keep `IX_K3D_CLUSTER_NAME` and `KUBECONFIG` set for both preview and apply.
+Keep `IX_K3D_CLUSTER_NAME`, `KUBECONFIG`, and `KUBE_CONTEXT` set for both
+preview and apply.
 
 For an authorized apply, run the same `ix local up` command without
 `--plan`. Check every release. Set `RELEASE` and `NAMESPACE` to
@@ -244,22 +255,6 @@ For an authorized apply, run the same `ix local up` command without
 ```sh
 helm status "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE"
 helm history "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE"
-```
-
-To remove exactly that release, keep the same selector and kubeconfig set,
-then run:
-
-```sh
-ix local release remove "$RELEASE" --namespace "$NAMESPACE" --json
-helm status "$RELEASE" --kubeconfig "$KUBECONFIG" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE"
-```
-
-Confirm the removal receipt and that Helm reports the named release is absent.
-When the disposable K3d cluster is no longer needed, clean up that separate
-cluster explicitly:
-
-```sh
-k3d cluster delete "$IX_K3D_CLUSTER_NAME"
 ```
 
 Record the healthy Helm revision and run the workload's documented health
@@ -320,12 +315,13 @@ To restore a policy entry, have the administrator publish the reviewed
 rule again. Confirm recovery with a new preview. See
 [module recovery](module-recovery.md) if publication or removal was interrupted.
 
-For cleanup, have the cluster operator remove each authorized test release
-in its original context and namespace. Then approve removal of all receipts
+For cleanup, remove each authorized test release in its original context and
+namespace. Keep the same selector and kubeconfig set so ix removes the exact
+release from the selected cluster. Then approve removal of all receipts
 created by the test.
 
 ```sh
-helm uninstall "$RELEASE" --kubeconfig "$LAB/kubeconfig" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --wait
+ix local release remove "$RELEASE" --namespace "$NAMESPACE" --json
 ix uninstall "$ORIGINAL_RECEIPT" "$UPGRADE_RECEIPT"
 ix modules
 ```
@@ -333,8 +329,17 @@ ix modules
 Pass only receipts actually created. Check that the releases and any
 chart-owned resources are gone, and confirm that the old profile is
 unavailable. Retire a dedicated gateway or its controller only under its
-own removal procedure. Remove the lab directory, including its kubeconfig
-and isolated ix state, and close the dedicated shell.
+own removal procedure.
+
+After all ix releases are removed and their receipts are uninstalled, delete
+the disposable K3d cluster separately:
+
+```sh
+k3d cluster delete "$IX_K3D_CLUSTER_NAME"
+```
+
+Remove the lab directory, including its kubeconfig and isolated ix state,
+and close the dedicated shell.
 
 ## Evidence to retain
 
