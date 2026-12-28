@@ -512,6 +512,14 @@ impl Fixture {
         assert!(deleted.get("result").is_some(), "NAPI delete: {deleted}");
         self.verify_scope()?;
         assert!(SystemKeyring.get(&address)?.is_none());
+        SystemKeyring.set(&address, &SecretValue::new("test-created-by-rust"))?;
+        assert_eq!(
+            SystemKeyring
+                .get(&address)?
+                .as_ref()
+                .map(SecretValue::expose_secret),
+            Some("test-created-by-rust")
+        );
         assert_eq!(
             SystemKeyring
                 .get(&sibling_address)?
