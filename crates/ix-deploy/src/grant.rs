@@ -19,7 +19,7 @@ const POSTGRES_KEYS: [&str; 3] = ["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_
 const NPM: (&str, &str) = ("npm-storage-pv", "/mnt/npm-storage");
 const PYPI: (&str, &str) = ("pypi-storage-pv", "/mnt/pypi-storage");
 
-/// Capability that a release holds by its name and namespace.
+/// Objects that a release may hold beside its workload namespace.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Grant {
     /// The scoped operator profile of FR-215.
@@ -31,7 +31,10 @@ pub(crate) enum Grant {
 }
 
 impl Grant {
-    /// The capability of a release that no module supplies.
+    /// The capability that a release name can carry.
+    ///
+    /// A planned release also needs a first-party chart. A recorded one needs only its name,
+    /// so that a halt can remove its objects.
     #[implements("FR-217-AC-3")]
     pub(crate) fn of(release: &ReleaseKey) -> Option<Self> {
         if operator::eligible(release) {

@@ -6,7 +6,7 @@
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
-use super::operator::{checkout, refusal};
+use super::operator::{checkout, halt, refusal, rename_chart};
 use super::*;
 
 type Objects = Vec<(&'static str, Value)>;
@@ -42,30 +42,28 @@ fn build() -> Objects {
 }
 
 pub(super) fn installs_and_halts_the_shared_objects(helm: Option<&Path>) -> Test {
+    const COPIES: [&str; 2] = [
+        "/api/v1/namespaces/auth/secrets/postgres-secret",
+        "/api/v1/namespaces/apps/secrets/postgres-secret",
+    ];
+    const VOLUMES: [&str; 2] = [
+        "/api/v1/persistentvolumes/npm-storage-pv",
+        "/api/v1/persistentvolumes/pypi-storage-pv",
+    ];
+    let [npm, pypi] = VOLUMES;
     let cases = [
-        (
-            "data",
-            data(),
-            [
-                "/api/v1/namespaces/auth/secrets/postgres-secret",
-                "/api/v1/namespaces/apps/secrets/postgres-secret",
-            ],
-        ),
-        (
-            "build",
-            build(),
-            [
-                "/api/v1/persistentvolumes/npm-storage-pv",
-                "/api/v1/persistentvolumes/pypi-storage-pv",
-            ],
-        ),
+        ("data", data(), COPIES.to_vec()),
+        ("postgres", data(), COPIES.to_vec()),
+        ("build", build(), VOLUMES.to_vec()),
+        ("npm-proxy", vec![("npm", volume("npm"))], vec![npm]),
+        ("pypi-proxy", vec![("pypi", volume("pypi"))], vec![pypi]),
     ];
     for (service, objects, paths) in cases {
         let mut fixture = Fixture::new(helm)?;
         checkout(&fixture, service, "platform", &objects)?;
         let reports = fixture.apply(&[service])?;
         assert_eq!(outcomes(&reports), [Outcome::Converged], "{reports:?}");
-        for path in paths {
+        for path in &paths {
             assert!(fixture.api.state().get(path).is_some(), "{path}");
         }
         assert_eq!(fixture.api.state().unguarded, [] as [String; 0]);
@@ -73,10 +71,10 @@ pub(super) fn installs_and_halts_the_shared_objects(helm: Option<&Path>) -> Test
         assert_eq!(outcomes(&fixture.apply(&[service])?), [Outcome::Unchanged]);
         assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
 
-        let report = fixture.halt(&[(service, "platform")], false)?;
+        let report = halt(&mut fixture, service, "platform")?;
         assert!(report.succeeded(), "{report:?}");
         let state = fixture.api.state();
-        for path in paths {
+        for path in &paths {
             assert!(state.get(path).is_none(), "{path}");
         }
         assert_eq!(state.unguarded, [] as [String; 0]);
@@ -145,7 +143,9 @@ fn only_the_default_releases_hold_the_shared_objects() -> Test {
         ("build", "other", build()),
         ("data", "platform", build()),
         ("build", "platform", data()),
-        ("pypi-proxy", "platform", build()),
+        ("postgres", "platform", build()),
+        ("npm-proxy", "platform", vec![("pypi", volume("pypi"))]),
+        ("pypi-proxy", "platform", vec![("npm", volume("npm"))]),
         ("build", "platform", other_volume),
         ("data", "platform", other_namespace),
     ] {
@@ -158,6 +158,15 @@ fn only_the_default_releases_hold_the_shared_objects() -> Test {
 
     for (service, objects) in [("data", data()), ("build", build())] {
         let mut fixture = Fixture::new(None)?;
+        checkout(&fixture, service, "platform", &objects)?;
+        rename_chart(&fixture, service)?;
+        let cause = fixture.apply(&[service]).err().ok_or("not refused")?;
+        assert!(
+            cause.to_string().contains("outside the admitted"),
+            "{service}: {cause}"
+        );
+        assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+
         checkout(&fixture, service, "platform", &objects)?;
         let (root, api) = (fixture.root.path().to_owned(), fixture.api.clone());
         let result = fixture.session(|_, host, cluster| {

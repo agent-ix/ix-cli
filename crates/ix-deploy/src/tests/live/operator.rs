@@ -162,9 +162,38 @@ pub(super) fn checkout(
             .root
             .path()
             .join(format!("dev/{service}/helm/Chart.yaml")),
-        CHART.replace("apps", namespace),
+        CHART
+            .replace("apps", namespace)
+            .replace("name: demo", &format!("name: {service}")),
     )?;
     Ok(())
+}
+
+/// Give the chart of a checkout another name than its release.
+pub(super) fn rename_chart(fixture: &Fixture, service: &str) -> Test {
+    let path = fixture
+        .root
+        .path()
+        .join(format!("dev/{service}/helm/Chart.yaml"));
+    let text = fs::read_to_string(&path)?;
+    write(
+        &path,
+        text.replace(&format!("name: {service}"), "name: demo"),
+    )?;
+    Ok(())
+}
+
+/// Halt one release of a checkout, whose chart has the name of the release.
+pub(super) fn halt(
+    fixture: &mut Fixture,
+    name: &str,
+    namespace: &str,
+) -> Result<HaltReport, Box<dyn std::error::Error>> {
+    let mut releases = targets(&[(name, namespace)])?;
+    for release in &mut releases {
+        name.clone_into(&mut release.chart);
+    }
+    fixture.session(|session, _, _| session.halt(&releases, false))
 }
 
 /// Cause of the refusal of one plan that must write nothing.
@@ -204,7 +233,7 @@ pub(super) fn installs_and_halts_the_whole_profile(helm: Option<&Path>) -> Test 
     assert_eq!(outcomes(&fixture.apply(&["auth"])?), [Outcome::Unchanged]);
     assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
 
-    let report = fixture.halt(&[("auth", "auth")], false)?;
+    let report = halt(&mut fixture, "auth", "auth")?;
     assert!(report.succeeded(), "{report:?}");
     let state = fixture.api.state();
     for path in paths() {
@@ -310,6 +339,16 @@ fn only_the_auth_release_holds_the_operator_profile() -> Test {
         let cause = refusal(service, namespace, &profile())?;
         assert!(cause.contains("outside the admitted"), "{cause}");
     }
+    let mut fixture = Fixture::new(None)?;
+    checkout(&fixture, "auth", "auth", &profile())?;
+    rename_chart(&fixture, "auth")?;
+    let cause = fixture.apply(&["auth"]).err().ok_or("not refused")?;
+    assert!(
+        cause.to_string().contains("outside the admitted"),
+        "{cause}"
+    );
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+
     let role = |kind: &str, name: &str, namespace: Option<&str>, resource: &str| {
         let mut role = json!({
             "apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind, "metadata": {"name": name},
@@ -412,7 +451,7 @@ fn a_release_with_the_exec_role_needs_one_upgrade_with_helm() -> Test {
         .ok_or("no revision")?;
     let earlier = with_record(&deployed_by_helm(&complete, 1)?, |record| {
         if let Some(Value::String(manifest)) = record.get_mut("manifest") {
-            *manifest = format!("{manifest}---\n# Source: demo/templates/exec.yaml\n{role}\n");
+            *manifest = format!("{manifest}---\n# Source: auth/templates/exec.yaml\n{role}\n");
         }
     })?;
     fixture.api.state().insert(&first, earlier);
@@ -430,7 +469,7 @@ fn a_release_with_the_exec_role_needs_one_upgrade_with_helm() -> Test {
                 .map_or(true, |reports| outcomes(reports) == [Outcome::Failed]),
             "{present}: {applied:?}"
         );
-        let halted = fixture.halt(&[("auth", "auth")], false);
+        let halted = halt(&mut fixture, "auth", "auth");
         assert!(
             halted.as_ref().map_or(true, |report| !report.succeeded()),
             "{present}: {halted:?}"
@@ -446,7 +485,7 @@ fn a_release_with_the_exec_role_needs_one_upgrade_with_helm() -> Test {
     }
     assert_eq!(outcomes(&fixture.apply(&["auth"])?), [Outcome::Converged]);
     assert_eq!(outcomes(&fixture.apply(&["auth"])?), [Outcome::Unchanged]);
-    let report = fixture.halt(&[("auth", "auth")], false)?;
+    let report = halt(&mut fixture, "auth", "auth")?;
     assert!(report.succeeded(), "{report:?}");
     let state = fixture.api.state();
     for path in paths() {
