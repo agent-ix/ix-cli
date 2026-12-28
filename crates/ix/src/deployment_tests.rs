@@ -2188,7 +2188,7 @@ fn a_profile_preview_apply_and_exact_removal_share_the_verified_k3d_authority() 
         *locked(&fixture.observed_authorities),
         vec![authority.to_owned(); 3],
     );
-    assert!(!fixture.api.take_writes().is_empty());
+    assert_ne!(fixture.api.take_writes(), [] as [String; 0]);
     Ok(())
 }
 
