@@ -25,8 +25,9 @@
 
 use std::error::Error;
 use std::ffi::OsStr;
+use std::fs::Permissions;
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -430,6 +431,36 @@ impl Fixture {
         Ok(())
     }
 
+    /// Checks an item that Rust may use, in a Keychain that nobody can change.
+    fn check_read_only(&self, address: &CredentialAddress, value: &str) -> Result<()> {
+        let folder = self
+            .keychain
+            .parent()
+            .ok_or_else(|| io::Error::other("The Keychain has no folder."))?;
+        // macOS replaces the file at each change, so the folder counts as well.
+        let set_modes = |file: u32, directory: u32| -> io::Result<()> {
+            std::fs::set_permissions(&self.keychain, Permissions::from_mode(file))?;
+            std::fs::set_permissions(folder, Permissions::from_mode(directory))
+        };
+        set_modes(0o400, 0o500)?;
+        let read = SystemKeyring.get(address);
+        let update = SystemKeyring.set(address, &SecretValue::new("test-read-only"));
+        let deletion = SystemKeyring.delete(address);
+        // Restored before any check can fail, so that the scratch folder can be deleted.
+        set_modes(0o600, 0o700)?;
+        let kept = SystemKeyring.get(address)?;
+        assert_eq!(kept.as_ref().map(SecretValue::expose_secret), Some(value));
+        assert_eq!(read?.as_ref().map(SecretValue::expose_secret), Some(value));
+        assert_eq!(
+            [update, deletion.map(drop)].map(|result| result.map_err(|error| error.code())),
+            [Err(SecretsErrorCode::KeyringUnavailable); 2],
+            "Rust must report an update and a deletion that a read-only Keychain rejects"
+        );
+        assert_eq!(SystemKeyring.delete(address)?, DeleteStatus::Deleted);
+        assert_eq!(SystemKeyring.delete(address)?, DeleteStatus::AlreadyAbsent);
+        Ok(())
+    }
+
     fn roundtrip(&self) -> Result<()> {
         // Held to the end: no read of a headless run may wait for a person.
         let _dialogs_disabled = self
@@ -520,6 +551,7 @@ impl Fixture {
                 .map(SecretValue::expose_secret),
             Some("test-created-by-rust")
         );
+        self.check_read_only(&address, "test-created-by-rust")?;
         assert_eq!(
             SystemKeyring
                 .get(&sibling_address)?

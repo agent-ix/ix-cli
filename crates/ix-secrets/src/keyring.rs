@@ -236,7 +236,13 @@ mod native {
     #[cfg(target_os = "macos")]
     use ix_trace_rs::implements;
     #[cfg(target_os = "macos")]
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+    #[cfg(target_os = "macos")]
     use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+
+    /// `errSecItemNotFound` of `SecBase.h`.
+    #[cfg(target_os = "macos")]
+    const ITEM_NOT_FOUND: i32 = -25300;
 
     pub(super) struct Native;
 
@@ -276,7 +282,11 @@ mod native {
 
         fn delete(&self, scope: &AppScope, key: &SecretKey) -> Result<DeleteStatus, SecretError> {
             match entry(scope, key)?.delete_credential() {
-                Ok(()) => Ok(DeleteStatus::Deleted),
+                Ok(()) => {
+                    #[cfg(target_os = "macos")]
+                    confirm_deleted(scope, key)?;
+                    Ok(DeleteStatus::Deleted)
+                }
                 Err(keyring::Error::NoEntry) => Ok(DeleteStatus::AlreadyAbsent),
                 Err(error) => Err(map(&error)),
             }
@@ -298,8 +308,6 @@ mod native {
         key: &SecretKey,
         value: &SecretValue,
     ) -> security_framework::base::Result<()> {
-        // `errSecItemNotFound` of `SecBase.h`.
-        const ITEM_NOT_FOUND: i32 = -25300;
         let (service, account) = (scope.as_str(), key.as_str());
         let value = value.expose_secret().as_bytes();
         let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
@@ -309,6 +317,30 @@ mod native {
                 keychain.add_generic_password(service, account, value)
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Fails if the item is still there after a deletion.
+    ///
+    /// The crate discards the status of the deletion itself, which a read-only Keychain
+    /// rejects. This looks the item up without its value, so macOS does not ask the user.
+    #[cfg(target_os = "macos")]
+    #[implements("FR-079-AC-4")]
+    fn confirm_deleted(scope: &AppScope, key: &SecretKey) -> Result<(), SecretError> {
+        let found =
+            SecKeychain::default_for_domain(SecPreferencesDomain::User).and_then(|keychain| {
+                ItemSearchOptions::new()
+                    .keychains(&[keychain])
+                    .class(ItemClass::generic_password())
+                    .service(scope.as_str())
+                    .account(key.as_str())
+                    .load_refs(true)
+                    .search()
+            });
+        match found {
+            Ok(_) => Err(SecretError::Unavailable),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(error) => Err(map(&keyring::macos::decode_error(error))),
         }
     }
 
