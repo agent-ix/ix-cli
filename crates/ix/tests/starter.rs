@@ -129,10 +129,11 @@ impl Distribution {
                 host = "*"
                 [[commands]]
                 root = "{name}"
-                routes = [{{path = [], help = "Version fixture", executable = {{entrypoint = "bin/tool", mode = "passthrough"}}}}]
+                routes = [{{path = [], help = "Version fixture", executable = {{entrypoint = "bin/{name}", mode = "passthrough"}}}}]
             "#
             );
-            package::publish_files(&catalog, &manifest, &[("bin/tool", &program, 0o500)], &[])?;
+            let entrypoint = format!("bin/{name}");
+            package::publish_files(&catalog, &manifest, &[(&entrypoint, &program, 0o500)], &[])?;
         }
         let members = TOOLS
             .map(|name| format!(r#"{{module="agent-ix/{name}",kind="command",name="{name}"}}"#));
