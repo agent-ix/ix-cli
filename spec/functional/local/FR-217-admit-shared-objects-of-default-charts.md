@@ -25,7 +25,7 @@ When a release of the default data or build charts renders one of its listed sha
 | `build`, `npm-proxy` | PersistentVolume `npm-storage-pv` | The node directory `/mnt/npm-storage` |
 | `build`, `pypi-proxy` | PersistentVolume `pypi-storage-pv` | The node directory `/mnt/pypi-storage` |
 
-A volume has the access mode `ReadWriteOnce`, the reclaim policy `Retain`, an empty storage class, a capacity of storage alone, and a `hostPath` of type `DirectoryOrCreate`. Only the amount of storage may vary.
+A volume has the access mode `ReadWriteOnce`, the reclaim policy `Retain`, an empty storage class, a capacity of storage alone, and a `hostPath` of type `DirectoryOrCreate`. The operator chooses the amount of storage.
 
 The metadata of such an object holds only the name, the namespace of a namespaced object, and optional labels and annotations below `app.kubernetes.io/` or `agent-ix.org/`. IX shall refuse the plan if a listed object differs. Every other foreign namespace and cluster-scoped object of these releases stays refused. Each refusal leaves the cluster without a write.
 

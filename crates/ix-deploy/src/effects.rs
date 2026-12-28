@@ -46,8 +46,9 @@ pub(crate) const KINDS: [(&str, &str, &str); 16] = [
     ),
 ];
 
-/// Cluster-scoped kinds. Each object needs the exact profile of `crate::operator`.
-pub(crate) const CLUSTER_KINDS: [(&str, &str, &str); 2] = [
+/// Cluster-scoped kinds. Each object needs a capability of `crate::grant`.
+pub(crate) const CLUSTER_KINDS: [(&str, &str, &str); 3] = [
+    ("v1", "PersistentVolume", "persistentvolumes"),
     (
         "rbac.authorization.k8s.io/v1",
         "ClusterRole",
@@ -96,7 +97,7 @@ impl ObjectKey {
         })
     }
 
-    /// Bind a name to a cluster-scoped kind. Only the operator profile admits the object.
+    /// Bind a name to a cluster-scoped kind. Only a capability admits the object.
     pub(crate) fn cluster_scoped(api_version: &str, kind: &str, name: &str) -> Option<Self> {
         let supported = CLUSTER_KINDS
             .iter()

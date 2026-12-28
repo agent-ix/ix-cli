@@ -20,7 +20,7 @@ const EXCHANGE: &str = "auth-service-operator-exchange";
 /// Annotation that binds a token Secret to its service account.
 const TOKEN_ACCOUNT: &str = "kubernetes.io/service-account.name";
 /// Prefixes of the labels and annotations that carry no authority.
-const DESCRIPTIVE: [&str; 2] = ["app.kubernetes.io/", "agent-ix.org/"];
+pub(crate) const DESCRIPTIVE: [&str; 2] = ["app.kubernetes.io/", "agent-ix.org/"];
 
 /// One object of the profile with every field that carries authority.
 struct Entry {

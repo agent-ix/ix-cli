@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use crate::effects::unclassified;
 use crate::error::{conflict, invalid, unavailable};
+use crate::grant::Grant;
 use crate::kube::fields;
 use crate::operator::{self, Membership};
 use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
@@ -114,8 +115,8 @@ pub(crate) struct Binding {
     pub(crate) workload: Option<Namespace>,
     /// Whether each document names the bundled child that renders it.
     pub(crate) bundled: bool,
-    /// Whether the release may hold the scoped operator profile.
-    pub(crate) operator: bool,
+    /// Objects that the release may hold beside its workload namespace.
+    pub(crate) grant: Option<Grant>,
 }
 
 /// Redacted scope of a rendered chart in a specific Helm operation mode.
@@ -166,7 +167,7 @@ impl RenderScope {
     /// Refuse a render that holds only a part of the scoped operator profile.
     #[implements("FR-215-AC-3")]
     pub(crate) fn require_whole_profile(&self) -> Result<(), DeployError> {
-        if self.binding.operator && !operator::is_whole(self.objects()) {
+        if self.binding.grant == Some(Grant::Operator) && !operator::is_whole(self.objects()) {
             return Err(conflict(
                 "The auth chart renders only a part of the scoped operator profile.",
             ));
@@ -372,14 +373,11 @@ impl RenderScope {
     ) -> Result<ObjectKey, DeployError> {
         let (version, kind, name) = (&object.api_version, &object.kind, &object.metadata.name);
         let membership = |key: &ObjectKey| {
-            if self.binding.operator {
-                operator::membership(key, body)
-            } else {
-                Membership::Unlisted
-            }
+            self.binding
+                .grant
+                .map_or(Membership::Unlisted, |grant| grant.membership(key, body))
         };
-        let differs =
-            || conflict("The auth chart changes an object of the scoped operator profile.");
+        let differs = || self.binding.grant.map_or_else(unclassified, Grant::differs);
         if let Some(key) = ObjectKey::cluster_scoped(version, kind, name) {
             return match membership(&key) {
                 Membership::Exact => Ok(key),

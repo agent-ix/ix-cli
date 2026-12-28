@@ -735,7 +735,8 @@ fn a_throwaway_run_serves_the_identity_service_of_the_registry() -> Test {
         .env("ANSWER", &answer)
         .status()?;
     if !status.success() {
-        for entry in fs::read_dir(&logs)? {
+        // A run that failed before its first pod saved no logs.
+        for entry in fs::read_dir(&logs).into_iter().flatten() {
             let file = entry?.path();
             // ix removed the secrets of the cluster from these files.
             eprintln!("{}:\n{}", file.display(), fs::read_to_string(&file)?);

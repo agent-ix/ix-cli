@@ -144,7 +144,12 @@ fn paths() -> [String; 9] {
 }
 
 /// Write one checkout whose release has the name of its service.
-fn checkout(fixture: &Fixture, service: &str, namespace: &str, objects: &[(&str, Value)]) -> Test {
+pub(super) fn checkout(
+    fixture: &Fixture,
+    service: &str,
+    namespace: &str,
+    objects: &[(&str, Value)],
+) -> Test {
     let texts = objects
         .iter()
         .map(|(name, object)| (*name, object.to_string()))
@@ -163,7 +168,11 @@ fn checkout(fixture: &Fixture, service: &str, namespace: &str, objects: &[(&str,
 }
 
 /// Cause of the refusal of one plan that must write nothing.
-fn refusal(service: &str, namespace: &str, objects: &[(&str, Value)]) -> Result<String, String> {
+pub(super) fn refusal(
+    service: &str,
+    namespace: &str,
+    objects: &[(&str, Value)],
+) -> Result<String, String> {
     let run = || -> Result<String, Box<dyn std::error::Error>> {
         let mut fixture = Fixture::new(None)?;
         checkout(&fixture, service, namespace, objects)?;

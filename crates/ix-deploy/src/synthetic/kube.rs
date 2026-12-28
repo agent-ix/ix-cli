@@ -15,10 +15,9 @@ use crate::effects::{CLUSTER_KINDS, KINDS};
 use crate::patch::MERGED;
 
 /// Kinds that the cluster serves beside the kinds that a chart may render.
-const OTHERS: [(&str, &str, &str); 4] = [
+const OTHERS: [(&str, &str, &str); 3] = [
     ("v1", "Pod", "pods"),
     ("v1", "Namespace", "namespaces"),
-    ("v1", "PersistentVolume", "persistentvolumes"),
     ("apps/v1", "ReplicaSet", "replicasets"),
 ];
 const WATCH_LIMIT: Duration = Duration::from_millis(500);
