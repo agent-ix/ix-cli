@@ -37,3 +37,8 @@ jobs:
         run: |
           export IX_TEST_KEYCHAIN_NODE="$(node -p process.execPath)"
           cargo test --locked -p ix-secrets -j 4 --test macos_keychain -- --ignored --exact macos_keychain_npm_rust_interop --test-threads=4 --nocapture
+      - name: Diagnose
+        if: failure()
+        timeout-minutes: 3
+        run: |
+          log show --last 2m --style compact --info --debug --predicate 'process == "securityd" OR process == "keychain_approve"' 2>&1 | grep -v "trustd" | tail -120

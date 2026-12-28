@@ -187,6 +187,30 @@ impl Entry {
     }
 }
 
+/// Reads the access settings of an item.
+///
+/// # Safety
+/// `item` must be a live `SecKeychainItem`.
+unsafe fn copy_access(item: Ref) -> Result<Ref> {
+    let mut access = ptr::null();
+    // SAFETY: the caller vouches for `item`.
+    let status = unsafe { SecKeychainItemCopyAccess(item, &raw mut access) };
+    check(status, "SecKeychainItemCopyAccess")?;
+    Ok(access)
+}
+
+/// Writes changed access settings back, authorized by the Keychain password.
+///
+/// # Safety
+/// `item` must be a live `SecKeychainItem` and `access` its live settings.
+unsafe fn set_access(item: Ref, access: Ref, password: &str) -> Result<()> {
+    let len = u32::try_from(password.len())?;
+    // SAFETY: the caller vouches for both objects, and `password` outlives the call.
+    let status =
+        unsafe { SecKeychainItemSetAccessWithPassword(item, access, len, password.as_ptr()) };
+    check(status, "SecKeychainItemSetAccessWithPassword")
+}
+
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [keychain_path, password, service, account, program] = arguments.as_slice() else {
@@ -223,12 +247,7 @@ fn main() -> Result<()> {
             ),
             "SecKeychainFindGenericPassword",
         )?;
-        let mut access = ptr::null();
-        check(
-            SecKeychainItemCopyAccess(item, &raw mut access),
-            "SecKeychainItemCopyAccess",
-        )?;
-
+        let access = copy_access(item)?;
         let read = Entry::find(access, kSecACLAuthorizationDecrypt)?;
         if !read.trusted.is_null() {
             let mut application = ptr::null();
@@ -239,8 +258,11 @@ fn main() -> Result<()> {
             let trusted = CFArrayCreateMutableCopy(ptr::null(), 0, read.trusted);
             CFArrayAppendValue(trusted, application);
             read.set(trusted, read.description)?;
+            set_access(item, access, password)
+                .map_err(|error| format!("adding the trusted application: {error}"))?;
         }
 
+        let access = copy_access(item)?;
         let partitions = Entry::find(access, kSecACLAuthorizationPartitionID)?;
         let extended = extend_partitions(&copy_text(partitions.description)?, &partition)?;
         let description = CFStringCreateWithBytes(
@@ -251,16 +273,8 @@ fn main() -> Result<()> {
             0,
         );
         partitions.set(partitions.trusted, description)?;
-
-        check(
-            SecKeychainItemSetAccessWithPassword(
-                item,
-                access,
-                u32::try_from(password.len())?,
-                password.as_ptr(),
-            ),
-            "SecKeychainItemSetAccessWithPassword",
-        )?;
+        set_access(item, access, password)
+            .map_err(|error| format!("extending the partition list: {error}"))?;
     }
     println!("{account} now admits {program} as {partition}");
     Ok(())
