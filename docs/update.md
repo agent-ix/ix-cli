@@ -69,26 +69,9 @@ configuration root cannot enable installation.
 
 ## Installed modules
 
-### Marketplace installs
-
-The previous Rust release, `rust-v0.1.0`, cannot read the record of a module that came
-from a marketplace. While you can still switch back to it, `ix` refuses these
-commands with `rollback_incompatible` and changes nothing:
-
-- `ix install`, with or without `--lock`
-- `ix link --dependency-lock`
-- `ix modules lock`
-- `ix marketplace refresh`, if the catalog withdraws a release
-
-Install a module from its directory with `ix link DIRECTORY`. To move a linked module to
-another version, run `ix link` on the directory of that version.
-
-### Update marketplace modules
-
-This section and [Lock exact versions](#lock-exact-versions) apply to a build with the
-`catalog-writer` feature, which is for testing in a disposable root. `ix update`
-alone updates `ix`. These commands update modules from a marketplace. A linked module
-has no newer version.
+`ix update` alone updates `ix`. These commands update modules from a marketplace. To
+move a linked module to another version, run `ix link` on the directory of that
+version.
 
 ```sh
 ix modules --outdated            # list modules with a newer version
@@ -111,10 +94,14 @@ already marks it if the catalog states the requirement. Run `ix update`, then tr
 again. After an update, `ix` prints the `ix rollback` command that restores the
 earlier versions.
 
-Installing from a catalog always needs an approval at a terminal, because you
-approve the exact files and their source. The variable `IX_APPROVED_RELEASE` names
-only a version and does not replace this approval. An install without a terminal is
-refused and changes nothing. `ix link` also always asks.
+Installing from a catalog needs an approval at a terminal, because you approve the
+exact files and their source. Without a terminal, `ix` can only install
+[a module in the download](#install-without-a-terminal) that you approved in advance.
+It refuses every other install and changes nothing. `ix link` always asks.
+
+After a later `ix` changes your modules, `rust-v0.1.0` can no longer read them. A
+module that `rust-v0.1.0` installed from a catalog is listed as `trust_denied` after
+you update `ix`. Run `ix install` again to approve and start it.
 
 ### Lock exact versions
 
@@ -132,10 +119,49 @@ again to move the lock to newer versions.
 
 `ix` reads the official catalog and your registered sources. While the official
 catalog has no index, `ix` skips it with a note. A download can also carry modules in
-the directory `ix-catalog` beside `ix`. A build with the `catalog-writer` feature
-installs them without a network, for example with
-`ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves the official
-catalog and this directory out.
+the directory `ix-catalog` beside `ix`. You can install them without a network, for
+example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves
+the official catalog and these modules out.
+
+#### Install without a terminal
+
+On an unattended machine, `IX_APPROVED_RELEASE` approves one exact version of a
+module that the download carries in `ix-catalog`:
+
+```sh
+IX_APPROVED_RELEASE=agent-ix/starter@0.1.0 ix install agent-ix/starter --offline
+```
+
+`ix` still prints the plan. It refuses the install and changes nothing if:
+
+- the plan has another version
+- `ix-catalog` does not hold every file of the plan with the digest in its index
+- a file does not match its digest
+- a module of the plan is already installed in another version
+- you removed some modules of the set, but not all
+- you revoked the trust of a module of the plan after it was installed
+
+You can repeat the command: it changes nothing if the same version is active. It installs
+the set again if you removed the whole set. A script that runs this command at each start
+therefore undoes such a removal.
+
+A revocation does not count for a module that was never installed, for example because its
+first install failed.
+
+The variable never approves modules from a registered source, `ix update --modules` or
+`ix link`. To update or repair an installed set, use a terminal.
+
+The variable trusts the `ix-catalog` beside `ix`. Keep `ix` in a directory that other
+users cannot write to, so not directly in `/tmp`.
+
+#### Specification modules
+
+The standard download also carries the default specification modules of Quoin, in
+`ix-catalog/spec-modules`. `ix quire validate` uses them while you have installed none.
+With the small download, the first `ix quire validate` installs them with the Quoin of
+the set, which needs a network. `ix quoin module ensure-defaults` does the same at any
+time, and from then on Quire uses the installed ones. With `--config-root` or
+`IX_CONFIG_ROOT`, both programs use the modules in that directory.
 
 ## Doctor
 

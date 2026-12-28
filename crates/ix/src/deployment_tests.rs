@@ -18,7 +18,9 @@ use clap::ArgMatches;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use ix_cli_kit::streams::DiagnosticsFormat;
-use ix_cluster::{Cluster, Context, DeploymentContext, Environment, KubernetesApi, Target};
+use ix_cluster::{
+    Cluster, Context, DeploymentContext, Environment, HostPorts, KubernetesApi, Target,
+};
 use ix_config::ConfigRoots;
 use ix_deploy::synthetic::{Api, Host, with_state};
 use ix_deploy::{DeployErrorCode, HaltTarget, ReleaseKey};
@@ -50,7 +52,7 @@ use super::catalog::{self, Catalog, Filters, RegistryTokens};
 use super::exposure::Routes;
 use super::halt::{self, Selection};
 use super::live::{self, Providers, Request};
-use super::{Inputs, Selected, Systems, local_operations};
+use super::{Inputs, PreviewMode, Selected, Systems, describe, local_operations, previewed};
 use crate::diagnostics::HostError;
 use crate::dispatch::InvocationOutput;
 use crate::module_tests::stack;
@@ -115,7 +117,7 @@ pub(super) fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Registry {
-    fn reads(&self) -> usize {
+    pub(super) fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
 
@@ -305,6 +307,15 @@ impl Routes for TunnelDouble {
         Ok(self.values.get(key.name().as_str()).cloned())
     }
 
+    fn preview(
+        &self,
+        _: &DeploymentContext,
+        key: &ReleaseKey,
+    ) -> Result<Option<Value>, ix_tunnel::Error> {
+        self.call("preview", key)?;
+        Ok(self.values.get(key.name().as_str()).cloned())
+    }
+
     fn finish(&self, _: &DeploymentContext, key: &ReleaseKey) -> Result<(), ix_tunnel::Error> {
         self.call("finish", key)
     }
@@ -398,7 +409,7 @@ impl Fixture {
         self.reached.load(Ordering::Relaxed)
     }
 
-    fn checkout(&self, name: &str, templates: &[&str]) -> Test {
+    pub(super) fn checkout(&self, name: &str, templates: &[&str]) -> Test {
         let helm = self.root.path().join("dev").join(name).join("helm");
         let write = |path: &Path, text: String| -> Test {
             fs::create_dir_all(path.parent().ok_or("no parent")?)?;
@@ -436,7 +447,7 @@ impl Fixture {
         Ok(parsed)
     }
 
-    fn inputs(&self, args: &ArgMatches) -> Result<Inputs, HostError> {
+    pub(super) fn inputs(&self, args: &ArgMatches) -> Result<Inputs, HostError> {
         let mut inputs = Inputs::resolve(args)?;
         inputs.development_root = self.root.path().join("dev");
         inputs.hosts = vec!["example.test".to_owned()];
@@ -1517,6 +1528,90 @@ fn a_chart_secret_comes_from_the_environment_and_is_never_shown() -> Test {
 }
 
 #[test]
+#[trace("FR-129-AC-5", "FR-114-AC-1", "FR-114-AC-2")]
+fn a_preview_compares_with_the_recorded_exposure_and_records_nothing() -> Test {
+    let mut fixture = Fixture::new()?;
+    fixture.checkout("first", &[CONFIG])?;
+    fixture.checkout("second", &[CONFIG])?;
+    let preview = |fixture: &Fixture, mode: PreviewMode| {
+        let args = fixture.parse(&["local", "up", "first", "second", "--from-source"])?;
+        let selected = Streams::capture(|output| Selected::deployment(fixture, &args, output)).0?;
+        let inputs = fixture.inputs(&args)?;
+        let rows = fixture.connect(|executor, cluster| {
+            let bound = cluster.deployment_context()?;
+            let plan = inputs.source_plan(&selected, bound.identity().to_string())?;
+            previewed(executor, &fixture.tunnel, &bound, plan, mode)
+        });
+        Ok::<_, Box<dyn Error>>(rows)
+    };
+    let values = json!({"ix-service": {"ingress": {"exposeOnTunnel": true}}});
+    fixture.tunnel.values.insert("first", values);
+    for mode in [PreviewMode::Plan, PreviewMode::Diff, PreviewMode::DryRun] {
+        let rows = preview(&fixture, mode)??;
+        let marked = rows.iter().map(|row| row.tunnel_values);
+        assert_eq!(marked.collect::<Vec<_>>(), [true, false]);
+        let calls = std::mem::take(&mut *locked(&fixture.tunnel.calls));
+        assert_eq!(calls, ["preview first", "preview second"]);
+        let text = describe("example", rows);
+        place(&text, "Tunnel: the recorded exposure stays in place")?;
+        assert!(!text.contains("exposeOnTunnel"), "{text}");
+    }
+    assert_eq!(fixture.api.take_writes(), [] as [String; 0]);
+    // A route that the deployment would refuse is refused in the preview too.
+    fixture.tunnel.failing = Some("preview first");
+    let refused = preview(&fixture, PreviewMode::Plan)?;
+    assert!(matches!(refused, Err(HostError::Tunnel(_))));
+    Ok(())
+}
+
+#[test]
+#[trace("FR-184-AC-6")]
+fn identity_without_a_public_address_names_the_published_port() -> Test {
+    let fixture = Fixture::new()?;
+    fixture.checkout("identity", &[CONFIG])?;
+    fixture.checkout("other", &[CONFIG])?;
+    let args = fixture.parse(&["local", "up", "identity", "other", "--from-source"])?;
+    let selected = Streams::capture(|output| Selected::deployment(&fixture, &args, output)).0?;
+    let mut inputs = fixture.inputs(&args)?;
+    inputs.settings.remove("global.publicBaseUrl");
+    let domain = inputs.settings.get("global.internalBaseDomain");
+    let expected = format!("http://identity.{}:8080", domain.ok_or("no base domain")?);
+    let chosen = HostPorts::resolve(Some("8080"), Some("8443"))?;
+    let addresses = |inputs: &Inputs| -> Result<Vec<_>, HostError> {
+        let plan = inputs.source_plan(&selected, "example".to_owned())?;
+        Ok(["identity", "other"]
+            .iter()
+            .map(|name| {
+                plan.releases()
+                    .iter()
+                    .find(|release| release.key().name().as_str() == *name)
+                    .and_then(|release| release.value_text(&["global", "publicBaseUrl"]))
+                    .map(str::to_owned)
+            })
+            .collect())
+    };
+    let on_chosen = inputs.on_ports(chosen);
+    assert_eq!(addresses(&on_chosen)?, [Some(expected), None]);
+    assert_eq!(addresses(&inputs)?, [None, None]);
+
+    // An address of the operator stays, from the settings or from the site values.
+    let mut configured = inputs.clone();
+    let public = "https://cloud.example.dev".to_owned();
+    configured
+        .settings
+        .insert("global.publicBaseUrl".to_owned(), public.clone());
+    assert_eq!(addresses(&configured.on_ports(chosen))?, [None, None]);
+    let site = on_chosen.values_root.join("values.d");
+    fs::create_dir_all(&site)?;
+    fs::write(
+        site.join("identity.yaml"),
+        format!("global:\n  publicBaseUrl: {public}\n"),
+    )?;
+    assert_eq!(addresses(&on_chosen)?, [Some(public), None]);
+    Ok(())
+}
+
+#[test]
 #[trace("FR-129-AC-3", "FR-129-AC-4")]
 fn a_deployment_carries_and_confirms_only_the_recorded_exposure() -> Test {
     let mut fixture = Fixture::new()?;
@@ -1743,7 +1838,7 @@ fn a_halt_finds_a_release_only_in_its_selected_namespace() -> Test {
 #[test]
 #[trace("FR-163-AC-1")]
 fn every_local_operation_has_one_version_and_one_audience() {
-    let operations = local_operations(&Arc::new(super::Process), &["ix".into()]);
+    let operations = local_operations(&Arc::new(super::Process::default()), &["ix".into()]);
     let listed = operations
         .iter()
         .map(|provider| {

@@ -17,16 +17,29 @@ cargo build --locked --release -p ix
 cargo run --locked -p ix-dist --example ix-dist -- archive --dir dist/candidate
 ```
 
-This is the small download, with `ix` alone. For the standard download, add
-`--catalog <directory>`. The directory holds `ix-index.json` and the module
-packages that it names, and `ix` reads them from `ix-catalog` beside itself. The
-command `ix install agent-ix/starter --offline` needs a build that accepts
-[marketplace installs](./update.md#marketplace-installs). Use one directory per
-kind of download, because both have the same file names.
+This is the small download, with `ix` alone. The standard download also has the
+starter set: IX Flow, Quire and Quoin. Copy the set from the official catalog, then
+archive the same binary with it:
 
-This writes `ix-<version>-<target>.tar.gz` and a `.json` record. The record has
-the source commit, the digests, the exact Git dependencies and the commands of
-the binary. A binary from modified files is refused.
+```sh
+mkdir -p dist/catalog dist/standard
+cargo run --locked -p ix-dist --example ix-dist -- catalog --dir dist/catalog
+cargo run --release --locked -p ix-dist --example ix-dist -- \
+  archive --dir dist/standard --catalog dist/catalog
+```
+
+`ix` reads the set from `ix-catalog` beside itself, so
+`ix install agent-ix/starter --offline` works. The set has the packages of all its
+platforms. Quire and Quoin have none for Intel Macs, so make no standard download
+there. The copy also runs the Quoin of the set once, which puts the default
+specification modules into `ix-catalog/spec-modules`, so `ix quire validate` works
+without a network too. For this it needs a network and a platform that has a Quoin
+package. Use one directory per kind of download, because a directory can have only one
+archive per platform.
+
+This writes `ix-<version>-<target>.tar.gz`, or `ix-standard-<version>-<target>.tar.gz`,
+and a `.json` record. The record has the source commit, the digests, the exact Git
+dependencies and the commands of the binary. A binary from modified files is refused.
 
 A Linux binary needs the glibc version of the computer that built it, or newer.
 The record names that version as `glibc`. Build on the oldest system that you
@@ -70,11 +83,11 @@ Linux x64 with macOS arm64 is refused. npm would also install that set on Linux
 arm64 and replace a working `ix` with one that can't start.
 
 Copy the archives and records of the set into one `dist/candidate`, then name the
-release that a rollback returns to:
+tag of the release that the candidate replaces. The tag must be in your checkout:
 
 ```sh
 cargo run --locked -p ix-dist --example ix-dist -- \
-  assemble --dir dist/candidate --previous rust-v0.1.0
+  assemble --dir dist/candidate --previous rust-v0.1.1
 ```
 
 This adds one npm package per platform, the `@agent-ix/ix` launcher package and
@@ -88,7 +101,11 @@ does both steps for one commit. It starts only when you run it by hand. Each
 platform builds on its own runner, installs its archive into an empty directory and
 starts the binary. The last job assembles the npm packages. Download the artifact
 `candidate` from the run. It holds the small downloads, the npm packages and
-`candidate.json`.
+`candidate.json`. The artifacts `standard-<target>` hold the standard downloads.
+If the job `Copy the starter set` fails, the run still succeeds, but it has no
+standard downloads. Correct the official catalog, then run the workflow again.
+To publish both kinds, attach their archives and records to the GitHub release of the
+version.
 
 The workflow publishes nothing and has no credential to do so.
 
@@ -123,10 +140,12 @@ cargo run --locked -p ix-dist --example ix-dist -- \
   rollback --root ~/ix-candidate --revision <commit>
 ```
 
-The earlier binary must first read your current configuration, catalog sources,
-installed modules and trust decisions. If it can't, the rollback is refused and
-nothing changes. The check does not cover other project directories, so run it in
-the project that you use.
+The earlier binary must declare every state format of the active one, and it must
+first read your current configuration, catalog sources, installed modules and trust
+decisions. Otherwise the switch is refused and nothing changes. `rust-v0.1.0`
+declares no formats, so you cannot switch from a later candidate to it. The check
+covers the installed modules of every project. It reads project settings only from
+the current directory, so run it in the project that you use.
 
 ## Standard and optional commands
 
@@ -149,12 +168,68 @@ The first Rust release has no configured live identity backend. Its `ix local
 auth` group and `agent-ix/auth` module commands are unavailable. The retained
 auth documentation describes the contract and planned integration only.
 
-## Before a public release
+## Publish on npm
 
-1. The owner approves the license and source availability. Until then
-   `candidate.json` says that the decision is pending, and npm refuses to publish
-   the packages because they are marked `private`.
-2. The version is higher than 0.10.3, the last TypeScript version on npm.
-3. The candidate is rebuilt from the release commit on every supported platform.
-4. The TypeScript `ix`, the npm `latest` tag and other tools that install `ix`
-   change only when the owner says so.
+A publication uses the archives of one successful run of the workflow
+[Native release candidate](../.github/workflows/release-native.yml) on `main`.
+Before it:
+
+- The owner's approval of the license and source availability is recorded, and you
+  have its link. Without the link, `candidate.json` says `pending` and the packages
+  are marked `private`, so npm refuses them.
+- The version in `crates/ix/Cargo.toml` is a release above 0.10.3, the last
+  TypeScript version, and npm does not have it.
+
+Then run the workflow [Release to npm](../.github/workflows/release.yml) on `main` with
+the run ID and the link. It makes the packages again with the approval and compares them
+with npmjs. It uploads them only if you select `publish`. If an upload fails, run it
+again: it skips the packages that npmjs already has.
+
+Each package gets the tag `next`. No installation follows that tag by itself. To use
+the version, name the tag:
+
+```sh
+npm install -g --@agent-ix:registry=https://registry.npmjs.org/ @agent-ix/ix@next
+```
+
+To keep the TypeScript `ix` on `PATH` beside it, add `--prefix ~/ix-next` and start
+`~/ix-next/bin/ix`.
+
+### First publication of a platform package
+
+npm accepts the identity of a workflow only for a package that exists and names that
+workflow as its Trusted Publisher. For a new platform package, an owner of the npm
+organization therefore does this once:
+
+1. Run the workflow without `publish` and download its artifact `npm-packages`.
+2. In a checkout of the candidate's commit, sign in and upload:
+
+   ```sh
+   npm login --registry=https://registry.npmjs.org/
+   cargo run --locked -p ix-dist --example ix-dist -- publish --dir <artifact directory>
+   ```
+
+3. In the settings of each of the five packages on npmjs, name the repository
+   `agent-ix/ix-cli` and the workflow `release.yml` as the Trusted Publisher.
+
+### Switch every user
+
+The owner of the package moves `latest`:
+
+```sh
+npm dist-tag add @agent-ix/ix@<version> latest --@agent-ix:registry=https://registry.npmjs.org/
+```
+
+From then on, users of the TypeScript `ix` 0.10.3 switch with one of these commands:
+
+```sh
+npm install -g @agent-ix/ix@latest
+ix update --registry https://registry.npmjs.org/
+```
+
+`npm update -g` switches them too. A plain `ix update` in 0.10.3 looks in another registry,
+fails and keeps 0.10.3. The [switch guide](switch-from-npm.md) has the details. In the Rust
+`ix`, a plain `ix update` installs the new version.
+
+The platform packages need no tag, because the launcher names their exact
+version. Correct a defect with a higher version, published and tagged in the same way.

@@ -7,10 +7,7 @@
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 
 #[path = "lifecycle/fixture.rs"]
-#[allow(
-    dead_code,
-    reason = "only the linked admission path is enabled in the rollback window"
-)]
+#[allow(dead_code, reason = "this target exercises the linked admission path")]
 mod fixture;
 
 use std::fs;

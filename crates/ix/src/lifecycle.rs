@@ -72,11 +72,6 @@ pub(crate) fn run(
     }
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
-    if path == ["install"]
-        || (path == ["link"] && args.get_one::<PathBuf>("dependency-lock").is_some())
-    {
-        InstallPlan::check_catalog_install(roots.user())?;
-    }
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
@@ -203,11 +198,13 @@ fn change(
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install" | "link"]) {
+        // Reading a catalog publishes to the same state and cannot name what is damaged.
+        authority.check_approval()?;
         configured_sources(roots.user())?
     } else {
         Vec::new()
     };
-    let cache = catalog_cache(roots);
+    let cache = catalog_cache(roots)?;
     let credentials = CatalogCredentials::new(roots);
     let packages = fetcher().with_credentials(&credentials);
     let access = artifact_access(path == ["install"] && args.get_flag("offline"));
@@ -259,8 +256,11 @@ fn change(
                 )?
             };
             let plan = installer.plan(lock, activate(), None)?;
-            let approval =
-                confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
+            let preapproved = match approved_release()? {
+                Some(release) => installer.approved_in_advance(&plan, &release)?,
+                None => false,
+            };
+            let approval = confirm_install(output, &plan, &authority, "", preapproved)?;
             let mut events = AppEvents::default();
             let result = installer.observed(&mut events).install(
                 &plan,
@@ -283,7 +283,7 @@ fn change(
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
             // A directory can claim any release, so no advance approval applies to it.
-            let approval = confirm_install(output, &plan, &authority, "", None)?;
+            let approval = confirm_install(output, &plan, &authority, "", false)?;
             let mut events = AppEvents::default();
             let result = installer.observed(&mut events).install(
                 &plan,
@@ -421,17 +421,17 @@ fn module_request(value: &str) -> Option<ModuleRequest> {
 /// Present an install and record trust for the artifacts it newly covers.
 #[implements("FR-115-AC-2", "FR-133-AC-1")]
 #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
+#[implements("FR-060-AC-11", "FR-187-AC-2")]
 pub(crate) fn confirm_install(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &InstallPlan,
     store: &AuthorityStore,
     heading: &str,
-    preapproved: Option<&ApprovedRelease>,
+    preapproved: bool,
 ) -> Result<InstallApproval, HostError> {
-    plan.check_rollback()?;
+    plan.check_provenance()?;
     store.check_approval()?;
     let mut needs_trust = false;
-    let mut uses_catalog = false;
     let mut report = format!(
         "{heading}Install in {} at generation {}{}.",
         scope_directory(plan.scope()).display(),
@@ -445,7 +445,6 @@ pub(crate) fn confirm_install(
     {
         let current = store.read()?;
         for request in plan.requests() {
-            uses_catalog |= matches!(request.origin, ArtifactOrigin::Catalog);
             let trust = match plan.authorization(current.as_ref(), request) {
                 Ok(_) => "already trusted",
                 Err(error) if error.code() == LifecycleCode::TrustDenied => {
@@ -501,10 +500,7 @@ pub(crate) fn confirm_install(
             found.display()
         );
     }
-    let approved = if !uses_catalog
-        && plan.assignments().is_empty()
-        && preapproved.is_some_and(|release| release.covers(plan.lock()))
-    {
+    let approved = if preapproved {
         output
             .terminal
             .diagnostic(Record::warning("module_install_preapproved", &report))
@@ -547,7 +543,7 @@ fn describe_grants(report: &mut String, plan: &InstallPlan, module: &ix_marketpl
     }
 }
 
-/// The release that the setting names. It never approves a catalog plan (FR-060).
+/// The release that the setting approves in advance.
 #[implements("FR-187-AC-2")]
 fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
     let Some(value) = std::env::var_os(APPROVED_RELEASE_VARIABLE) else {

@@ -59,6 +59,14 @@ pub(crate) trait Providers {
     ) {
     }
 
+    /// Name the cluster settings files that the command that starts now cannot use.
+    fn ignored_settings(
+        &self,
+        _args: &ArgMatches,
+        _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+    }
+
     /// Name the stored settings that need the operator's confirmation.
     ///
     /// This follows the output of the command and cannot change its result.
@@ -125,7 +133,7 @@ impl Providers for BaseDistribution<'_> {
         }
         for operation in self
             .operations
-            .get_or_init(|| local_operations(&Arc::new(Process), self.args))
+            .get_or_init(|| local_operations(&Arc::new(Process::default()), self.args))
         {
             registry.register_operation(operation);
         }
@@ -206,6 +214,14 @@ impl Providers for BaseDistribution<'_> {
         crate::update::automatic(args, self.catalog_fetcher, output);
     }
 
+    fn ignored_settings(
+        &self,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+        crate::config::report_ignored(args, output);
+    }
+
     fn unconfirmed_settings(
         &self,
         args: &ArgMatches,
@@ -226,9 +242,12 @@ fn local(
     match route {
         ["ephemeral", "run"] => crate::ephemeral::run(args, output),
         ["ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
-        ["init"] => crate::deployment::init_observed(&Process, args, output, &mut events),
+        ["init"] => {
+            crate::deployment::init_observed(&Process::new(args), args, output, &mut events)
+        }
         ["up"] => {
-            let result = crate::deployment::run_observed(&Process, args, output, &mut events);
+            let result =
+                crate::deployment::run_observed(&Process::new(args), args, output, &mut events);
             let preview =
                 args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run");
             if !preview && result.is_ok() && events.deployment_completion().is_none() {
@@ -238,9 +257,12 @@ fn local(
             }
             result
         }
-        ["halt"] => crate::deployment::halt_observed(&Process, args, output, &mut events),
+        ["halt"] => {
+            crate::deployment::halt_observed(&Process::new(args), args, output, &mut events)
+        }
         ["release", "remove"] => {
-            let result = crate::deployment::remove_observed(&Process, args, output, &mut events);
+            let result =
+                crate::deployment::remove_observed(&Process::new(args), args, output, &mut events);
             if result.is_ok() && events.deployment_completion().is_none() {
                 return Err(HostError::InvalidInvocation(
                     "Release removal did not emit a terminal event.",
@@ -251,8 +273,8 @@ fn local(
         ["list"] if args.get_flag("json") => {
             cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
         }
-        ["catalog" | "list"] => crate::deployment::list(&Process, args, output),
-        ["refresh"] => crate::deployment::refresh(&Process, args, output),
+        ["catalog" | "list"] => crate::deployment::list(&Process::new(args), args, output),
+        ["refresh"] => crate::deployment::refresh(&Process::new(args), args, output),
         ["admin-reset"] => {
             let result = crate::identity::run_observed(&["reset-admin"], args, output, &mut events);
             if events.identity_completion().is_none() {
@@ -345,6 +367,15 @@ impl<'a> Selection<'a> {
                     ..
                 }
         )
+    }
+
+    /// The arguments of a built-in command that uses the cluster settings.
+    #[implements("FR-075-AC-7")]
+    pub(crate) fn cluster_settings(&self) -> Option<&'a ArgMatches> {
+        let Operation::Builtin(invocation) = &self.0 else {
+            return None;
+        };
+        matches!(*invocation.route.0, ["local" | "tunnel", ..]).then_some(invocation.args)
     }
 
     /// The arguments of a built-in command after which doubtful settings are reported.

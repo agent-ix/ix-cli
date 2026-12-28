@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use ix_cli_kit::streams::Record;
-use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, ReleaseState};
+use ix_cluster::{Cluster, DeploymentContext, DeploymentGuard, Executor, Program, ReleaseState};
 use ix_deploy::{
     ApplyReport, DeployError, DeployEvent, Helm, LiveOptions, LiveParts, LiveSession,
     ModuleReceipts, Outcome, Plan,
@@ -81,6 +81,7 @@ pub(super) fn run(
     let authority = crate::tunnel::distribution(&inputs.roots);
     let mut start = |installer: Option<&Installer<'_, CanonicalAdmission>>| {
         systems.on_cluster(|executor, cluster| {
+            executor.obtain(Program::Helm)?;
             let providers = Providers {
                 executor,
                 cluster,
@@ -163,6 +164,7 @@ pub(super) fn deploy<E: Executor + Sync>(
 ) -> Result<(ExitCode, Vec<ApplyReport>), HostError> {
     let (executor, cluster) = (providers.executor, providers.cluster);
     let bound = cluster.deployment_context()?;
+    let inputs = &inputs.on_ports(bound.published_ports());
     let plan = if let Some(module) = &selected.module {
         let installer = providers.installer.ok_or_else(|| {
             unavailable("The module lifecycle of the selected scope is unavailable.")

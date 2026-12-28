@@ -354,7 +354,7 @@ fn a_wrong_tenant_or_a_missing_scope_changes_no_membership() -> Test {
 }
 
 #[test]
-#[trace("FR-055-AC-1", "FR-150-AC-5", "FR-150-AC-6")]
+#[trace("FR-045-AC-14", "FR-055-AC-1", "FR-150-AC-5", "FR-150-AC-6")]
 fn recovery_and_issuance_need_the_elevated_context() -> Test {
     let operated = Operated::new(&[LOOKUP, READ, WRITE])?;
     operated.issue()?;
@@ -363,6 +363,7 @@ fn recovery_and_issuance_need_the_elevated_context() -> Test {
     for route in [
         ["reset-admin"].as_slice(),
         &["kubeconfig", "issue", "--output", output],
+        &["kubeconfig", "rotate", "--force"],
     ] {
         let cause = operated.denied(route)?;
         assert!(cause.contains("elevated context"), "{route:?}: {cause}");

@@ -6,7 +6,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fs;
-#[cfg(feature = "catalog-writer-draft")]
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -17,7 +16,6 @@ use ix_marketplace::lifecycle::{
     LifecycleError, LocalArtifacts, ModuleCandidate, Publication, ReceiptAction, ReceiptId,
     Uninterrupted,
 };
-#[cfg(feature = "catalog-writer-draft")]
 use ix_marketplace::lifecycle::{CommitPhase, FailurePoint, LifecycleControl};
 use ix_marketplace::{ArtifactDigest, InstallScope};
 use ix_trace_rs::trace;
@@ -25,7 +23,6 @@ use serde_json::json;
 use tar::EntryType;
 
 use super::boundaries::{LocalLink, declaration, outside_lifecycle};
-#[cfg(feature = "catalog-writer-draft")]
 use super::fixture::add;
 use super::fixture::{
     ENTRYPOINT, Fixture, FixtureAdmission, Manifest, Package, files, operation, receipt_action,
@@ -103,7 +100,6 @@ fn refused_unchanged(
     let active = reader.bindings().unwrap();
     assert_eq!(active.len(), 1, "{case}");
     let before = outside_lifecycle(fixture);
-    #[cfg(feature = "catalog-writer-draft")]
     let (staging, outcome) = {
         let installer = Installer::new(
             fixture.catalog.scope.clone(),
@@ -118,14 +114,6 @@ fn refused_unchanged(
             .map(|_| ())
             .map_err(|error| error.code());
         (fixture.root.join("module-lifecycle/v1/staging"), result)
-    };
-    #[cfg(not(feature = "catalog-writer-draft"))]
-    let (staging, outcome) = {
-        let staging = archive_staging(fixture);
-        let result = ModuleCandidate::open(&staging, &package.path, limits)
-            .map(|_| ())
-            .map_err(|error| error.code());
-        (staging, result)
     };
     assert_eq!(outcome, Err(code), "{case}");
     assert_eq!(fs::read_dir(staging).unwrap().count(), 0, "{case}");
@@ -279,8 +267,8 @@ fn unsafe_archives_preserve_everything_outside_staging() {
 
 #[test]
 #[trace("FR-061-AC-4")]
-fn a_package_of_128_mib_meets_the_default_limit_and_a_larger_one_does_not() {
-    const LIMIT: usize = 128 * 1024 * 1024;
+fn a_package_of_512_mib_meets_the_default_limit_and_a_larger_one_does_not() {
+    const LIMIT: usize = 512 * 1024 * 1024;
     let manifest = serde_json::to_vec(&Manifest::command("tool")).unwrap();
     let overhead = raw_archive(&[file("manifest.json", &manifest), file("payload", b"")]).len();
     let payload = vec![0; LIMIT - overhead];
@@ -297,7 +285,6 @@ fn a_package_of_128_mib_meets_the_default_limit_and_a_larger_one_does_not() {
             .publish("tool", "1.0.0", Manifest::command("tool"))
             .with_archive(&bytes);
 
-        #[cfg(feature = "catalog-writer-draft")]
         let outcome = {
             let installer = fixture.installer();
             let before = installer.scope_plan().unwrap().generation();
@@ -332,18 +319,6 @@ fn a_package_of_128_mib_meets_the_default_limit_and_a_larger_one_does_not() {
                 }
             }
         };
-        #[cfg(not(feature = "catalog-writer-draft"))]
-        let outcome = ModuleCandidate::open(
-            &archive_staging(&fixture),
-            &package.path,
-            ArtifactLimits::default(),
-        )
-        .map(|candidate| {
-            fs::metadata(candidate.content().join("payload"))
-                .unwrap()
-                .len()
-        })
-        .map_err(|error| error.code());
         assert_eq!(outcome, expected, "{size}");
     }
 }
@@ -406,10 +381,8 @@ fn archives_over_any_limit_are_refused_and_exact_limits_are_accepted() {
 }
 
 /// Runs an action when an operation reaches one boundary.
-#[cfg(feature = "catalog-writer-draft")]
 struct At<F>(FailurePoint, F);
 
-#[cfg(feature = "catalog-writer-draft")]
 impl<F: Fn()> LifecycleControl for At<F> {
     fn checkpoint(&self, point: FailurePoint) -> io::Result<()> {
         if point == self.0 {
@@ -419,7 +392,6 @@ impl<F: Fn()> LifecycleControl for At<F> {
     }
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-061-AC-3")]
 fn an_untrusted_source_or_publisher_publishes_nothing() {

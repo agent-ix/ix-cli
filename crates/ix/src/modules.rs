@@ -439,7 +439,9 @@ pub(crate) fn run(
             .diagnostic(Record::warning("release_withdrawn", &message));
     }
     let supervision = supervision.map_err(|error| fail(Failure::Supervision(error)))?;
-    let environment = optional::environment(route, config_root);
+    let mut environment = optional::environment(route, config_root);
+    // Quire can start this program until it exits.
+    let _quoin = optional::supply_quoin(route, registry, &mut environment);
     match invocation {
         ModuleInvocation::Passthrough { route, args } => {
             let status = route

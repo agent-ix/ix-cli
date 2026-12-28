@@ -14,7 +14,7 @@ use std::fs;
 
 use fixture::{Fixture, Manifest, Package, files};
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, AuthorityStore, LifecycleCode, Uninterrupted, rollback_guard,
+    ArtifactAccess, AuthorityStore, LifecycleCode, Uninterrupted, switch_guard,
 };
 use ix_marketplace::{CatalogErrorCode, CatalogIndex, CatalogSources, ResolutionLock};
 use ix_trace_rs::trace;
@@ -210,16 +210,13 @@ fn malformed_withdrawal_history_refuses_a_switch_without_rewriting_it() {
     fs::create_dir(&state).unwrap();
     let ledger = state.join(format!("withdrawals-{}.json", "03".repeat(32)));
     fs::write(&ledger, b"[]").unwrap();
-    drop(rollback_guard(&site.root).unwrap());
+    drop(switch_guard(&site.root).unwrap());
     let decision = json!({
         "module":"fixture/tool","version":"1.0.0","digests":[format!("sha256:{}","1".repeat(64))],
         "status":"blocked","reason":"withdrawn","revision":1
     });
     fs::write(&ledger, json!([decision]).to_string()).unwrap();
-    assert_eq!(
-        rollback_guard(&site.root).unwrap_err().code(),
-        LifecycleCode::RollbackIncompatible
-    );
+    assert!(!switch_guard(&site.root).unwrap().is_empty());
     for (field, value) in [
         ("revision", json!(0)),
         ("status", json!("unknown")),
@@ -231,7 +228,7 @@ fn malformed_withdrawal_history_refuses_a_switch_without_rewriting_it() {
         fs::write(&ledger, json!([damaged]).to_string()).unwrap();
         let original = files(&site.root);
         assert_eq!(
-            rollback_guard(&site.root).unwrap_err().code(),
+            switch_guard(&site.root).unwrap_err().code(),
             LifecycleCode::StateInvalid,
             "{field}"
         );

@@ -38,7 +38,7 @@ impl Default for ArtifactLimits {
     fn default() -> Self {
         Self {
             package_bytes: crate::fetch::MAX_PACKAGE_BYTES,
-            expanded_bytes: 256 * 1024 * 1024,
+            expanded_bytes: 512 * 1024 * 1024,
             entries: 16_384,
         }
     }

@@ -674,7 +674,7 @@ fn recorded(
         release: release.clone(),
         workload: None,
         bundled: false,
-        operator: crate::operator::eligible(release),
+        grant: crate::grant::Grant::of(release),
     };
     let mut scope = RenderScope::new(binding, mode);
     scope.collect(revision.record.documents().as_bytes())?;

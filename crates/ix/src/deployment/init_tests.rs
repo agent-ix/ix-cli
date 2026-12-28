@@ -109,7 +109,7 @@ impl Machine {
         let args = self
             .fixture
             .parse(&[&["local", "init"], options].concat())?;
-        let (ports, _) = host_ports(&args, &|_| None, ClusterPorts::default())?;
+        let ports = host_ports(&args, &|_| None, ClusterPorts::default())?;
         let mut settings = Settings::read(&args, ports, DataOwner::Recorded)?;
         let hosts = vec!["dev.ix".to_owned(), "luna.ix".to_owned()];
         let home = self.fixture.root.path();
@@ -660,15 +660,15 @@ fn a_port_flag_precedes_its_variable_and_an_empty_variable_is_unset() -> Test {
             "IX_CLUSTER_HTTPS_PORT" => Some(OsString::from(https)),
             _ => None,
         };
-        let (ports, chosen) = host_ports(&args, &environment, ClusterPorts::default())?;
-        Ok::<_, Box<dyn StdError>>((ports.http(), ports.https(), chosen))
+        let ports = host_ports(&args, &environment, ClusterPorts::default())?;
+        Ok::<_, Box<dyn StdError>>((ports.http(), ports.https()))
     };
-    assert_eq!(read(&[], "", "")?, (80, 443, false));
-    assert_eq!(read(&[], "8080", "")?, (8080, 443, true));
-    assert_eq!(read(&[], "8080", "8443")?, (8080, 8443, true));
+    assert_eq!(read(&[], "", "")?, (80, 443));
+    assert_eq!(read(&[], "8080", "")?, (8080, 443));
+    assert_eq!(read(&[], "8080", "8443")?, (8080, 8443));
     let flag = ["--http-port", "9080"];
-    assert_eq!(read(&flag, "8080", "8443")?, (9080, 8443, true));
-    assert_eq!(read(&flag, "", "")?, (9080, 443, true));
+    assert_eq!(read(&flag, "8080", "8443")?, (9080, 8443));
+    assert_eq!(read(&flag, "", "")?, (9080, 443));
     for refused in ["0", "http", "65536", "443"] {
         assert!(read(&[], refused, "").is_err(), "{refused}");
     }
@@ -701,19 +701,19 @@ fn a_configured_port_applies_to_its_own_cluster_below_a_flag_and_a_variable() ->
             .parse(&[&["local", "init"], options].concat())?;
         let environment =
             move |name: &str| (name == "IX_CLUSTER_HTTP_PORT").then(|| OsString::from(variable));
-        let (ports, chosen) = host_ports(&args, &environment, configured)?;
-        Ok::<_, Box<dyn StdError>>((ports.http(), ports.https(), chosen))
+        let ports = host_ports(&args, &environment, configured)?;
+        Ok::<_, Box<dyn StdError>>((ports.http(), ports.https()))
     };
     let two = "trial.one:\n  httpPort: 8080\n  httpsPort: 8443\nother:\n  httpPort: 7080\n";
-    assert_eq!(read(two, "trial.one", &[], "")?, (8080, 8443, true));
-    assert_eq!(read(two, "trial.one", &[], "9080")?, (9080, 8443, true));
+    assert_eq!(read(two, "trial.one", &[], "")?, (8080, 8443));
+    assert_eq!(read(two, "trial.one", &[], "9080")?, (9080, 8443));
     let flag = ["--http-port", "9081"];
-    assert_eq!(read(two, "trial.one", &flag, "9080")?, (9081, 8443, true));
-    assert_eq!(read(two, "other", &[], "")?, (7080, 443, true));
+    assert_eq!(read(two, "trial.one", &flag, "9080")?, (9081, 8443));
+    assert_eq!(read(two, "other", &[], "")?, (7080, 443));
     // The everyday cluster has no entry, so nothing about it changes.
-    assert_eq!(read(two, "platform", &[], "")?, (80, 443, false));
-    let (http, https, chosen) = read("t: {httpPort: auto}\n", "t", &[], "")?;
-    assert!(http > 0 && https == 443 && chosen);
+    assert_eq!(read(two, "platform", &[], "")?, (80, 443));
+    let (http, https) = read("t: {httpPort: auto}\n", "t", &[], "")?;
+    assert!(http > 0 && https == 443);
     for refused in [
         "t: {httpPort: 0}\n",
         "t: {httpPort: http}\n",
@@ -731,13 +731,13 @@ fn a_configured_port_applies_to_its_own_cluster_below_a_flag_and_a_variable() ->
 
 #[test]
 #[trace("FR-184-AC-4")]
-fn chosen_ports_give_own_data_only_to_a_cluster_that_does_not_exist() -> Test {
+fn only_a_named_cluster_that_does_not_exist_gets_its_own_data() -> Test {
     let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
-    assert_eq!(data_owner(&machine, false)?, DataOwner::Recorded);
-    assert_eq!(data_owner(&machine, true)?, DataOwner::Created);
+    // The fixture selects the cluster `example`, and no port is chosen.
+    assert_eq!(data_owner(&machine)?, DataOwner::Created);
     let (exit, stdout, stderr) = machine.init(&[])?;
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
-    assert_eq!(data_owner(&machine, true)?, DataOwner::Recorded);
+    assert_eq!(data_owner(&machine)?, DataOwner::Recorded);
     Ok(())
 }
 
@@ -765,6 +765,91 @@ fn an_excluded_default_selection_still_deploys_identity() -> Test {
     assert_eq!(exit?, ExitCode::SUCCESS, "{stdout}{stderr}");
     assert!(!machine.has(DEFAULT_CONFIG) && machine.has(IDENTITY_CONFIG));
     assert!(!stdout.contains("apps/suite"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+#[trace("FR-066-AC-6", "FR-066-AC-8")]
+fn offline_init_needs_local_manifests_and_a_running_cluster() -> Test {
+    let machine = Machine::new(CONFIG, "https://identity.dev.ix")?;
+    let root = machine.fixture.root.path();
+    let manifests = ["manager.yaml", "ingress.yaml"].map(|name| root.join(name));
+    for manifest in &manifests {
+        std::fs::write(manifest, "")?;
+    }
+    let [manager, ingress] = manifests.map(|path| path.display().to_string());
+    let route = ["local", "init", "--offline"];
+    let named = ["--cert-manager-manifest", &manager];
+    assert!(machine.fixture.parse(&route).is_err());
+    assert!(
+        machine
+            .fixture
+            .parse(&[&route[..], &named].concat())
+            .is_err()
+    );
+    assert!(
+        machine
+            .fixture
+            .parse(&[&route[..2], &named].concat())
+            .is_err()
+    );
+
+    let options = [
+        &["--offline"][..],
+        &named,
+        &["--ingress-manifest", &ingress],
+    ]
+    .concat();
+    let refused = |reason: &str| -> Test {
+        let (exit, stdout, stderr) = machine.init(&options)?;
+        let error = exit.err().ok_or("an offline init was accepted")?;
+        place(&error.to_string(), reason)?;
+        place(&stderr, "Prerequisites: check failed")?;
+        assert_eq!(stdout, "");
+        assert!(!machine.called("create cluster") && !machine.called("Helm"));
+        assert_eq!(machine.fixture.registry.reads(), 0);
+        Ok(())
+    };
+    refused("Offline init needs running kind nodes")?;
+    std::fs::remove_file(&ingress)?;
+    refused("A required pinned Kubernetes manifest is unavailable locally.")
+}
+
+#[test]
+#[trace("FR-066-AC-8")]
+fn a_release_with_the_pull_secret_needs_a_token_before_the_cluster_changes() -> Test {
+    let fixture = Fixture::new()?;
+    let private = WORKLOAD
+        .replace(
+            "      containers:",
+            "      imagePullSecrets:\n        - name: ghcr-creds\n      containers:",
+        )
+        .replace("image: NAME:1", "image: ghcr.io/agent-ix/NAME:1");
+    fixture.checkout("private", &[&private])?;
+    fixture.checkout("public", &[WORKLOAD])?;
+    let rendered = |name: &str| -> Result<Vec<RenderScope>, Box<dyn StdError>> {
+        let args = fixture.parse(&["local", "up", name, "--from-source"])?;
+        let selected = Streams::capture(|output| Selected::deployment(&fixture, &args, output)).0?;
+        let plan = fixture
+            .inputs(&args)?
+            .source_plan(&selected, "example".to_owned())?;
+        let helm = Helm::new(&fixture.host);
+        Ok(plan
+            .releases()
+            .iter()
+            .map(|release| helm.render(release, RenderMode::Install))
+            .collect::<Result<_, _>>()?)
+    };
+    let private = rendered("private")?;
+    let refused = require_pull_token(&private, &|| Ok(None)).err();
+    let refused = refused.ok_or("a missing token was accepted")?.to_string();
+    for part in ["ghcr-creds", "IX_GHCR_TOKEN"] {
+        place(&refused, part)?;
+    }
+    require_pull_token(&private, &|| Ok(Some(SecretValue::new(TOKEN))))?;
+    // A release without the Secret reads no credential store.
+    let unread = || Err(unavailable("The token was read."));
+    require_pull_token(&rendered("public")?, &unread)?;
     Ok(())
 }
 

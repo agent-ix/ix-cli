@@ -7,9 +7,12 @@
 
 use std::error::Error;
 use std::fs;
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -225,5 +228,104 @@ fn host_data_that_remains_keeps_the_record_until_a_container_removes_it() -> Tes
     ] {
         assert!(container.contains(part), "{container}");
     }
+    Ok(())
+}
+
+/// A download server that accepts every connection and never answers.
+struct Silent(TcpListener);
+
+impl Silent {
+    fn start() -> Result<Self, Box<dyn Error>> {
+        Ok(Self(TcpListener::bind("127.0.0.1:0")?))
+    }
+
+    /// Run `ix` without `kind`, `kubectl` and `helm`, and with this server as its proxy.
+    fn ix(&self, home: &Path, args: &[&str]) -> Result<Command, Box<dyn Error>> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", home.join("empty"))
+            .env("ALL_PROXY", format!("http://{}", self.0.local_addr()?))
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        Ok(command)
+    }
+}
+
+/// The temporary files and programs of `kind` below a home directory.
+fn stored_kind(home: &Path) -> Vec<PathBuf> {
+    fs::read_dir(home.join(".cache/ix/tools/kind"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|version| fs::read_dir(version.path()).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect()
+}
+
+#[trace("FR-216-AC-8", "FR-216-AC-3")]
+#[test]
+fn an_interrupted_cleanup_leaves_no_partial_download() -> Test {
+    let site = Site::new("recorded", "exit 1")?;
+    let home = site.path("home");
+    let server = Silent::start()?;
+    let mut cleanup = server
+        .ix(&home, &["local", "ephemeral", "cleanup"])?
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stored_kind(&home).is_empty() {
+        if let Some(status) = cleanup.try_wait()? {
+            return Err(format!("cleanup ended before its download: {status}").into());
+        }
+        if Instant::now() >= deadline {
+            cleanup.kill()?;
+            cleanup.wait()?;
+            return Err("the download did not start".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let signalled = Command::new("/bin/kill")
+        .args(["-INT", &cleanup.id().to_string()])
+        .status()?;
+    assert!(signalled.success());
+    let output = cleanup.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert_eq!(stored_kind(&home), Vec::<PathBuf>::new());
+    // Nothing was removed, so a later cleanup finds the cluster.
+    assert!(site.record().exists() && site.exists()?);
+    Ok(())
+}
+
+#[trace("FR-216-AC-8", "FR-185-AC-2")]
+#[test]
+fn the_time_limit_of_a_run_ends_its_download() -> Test {
+    let home = TempDir::new()?;
+    let server = Silent::start()?;
+    let started = Instant::now();
+    let output = server
+        .ix(
+            home.path(),
+            &[
+                "local",
+                "ephemeral",
+                "run",
+                "--profile",
+                "example/module:profile",
+                "--timeout",
+                "1",
+                "--",
+                "true",
+            ],
+        )?
+        .output()?;
+    assert_eq!(output.status.code(), Some(124), "{output:?}");
+    // The stall limit of a download is 60 seconds.
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(stored_kind(home.path()), Vec::<PathBuf>::new());
+    assert!(!home.path().join(".cache/ix/ephemeral").exists());
     Ok(())
 }

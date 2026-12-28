@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 use ix_elements::{
@@ -159,13 +160,25 @@ fn a_new_element_is_a_usable_template() {
     );
 }
 
-/// Run with `cargo test -p ix-elements -- --ignored` on a host with Cookiecutter.
+/// The program of the real release that the templates are written for.
+#[expect(clippy::expect_used, reason = "failed fixture setup stops the test")]
+fn cookiecutter() -> PathBuf {
+    let output = Command::new("uvx")
+        .args(["--from", "cookiecutter==2.7.1", "sh", "-c"])
+        .arg("command -v cookiecutter")
+        .output()
+        .expect("this test gets Cookiecutter from `uvx`, which is part of uv");
+    assert!(output.status.success(), "{output:?}");
+    PathBuf::from(String::from_utf8(output.stdout).unwrap().trim())
+}
+
 #[test]
-#[ignore = "needs an installed cookiecutter"]
 #[trace("FR-148-AC-3")]
-fn the_installed_cookiecutter_renders_a_new_element() {
+fn the_released_cookiecutter_renders_a_new_element() {
     let fixture = Fixture::new();
-    fs::remove_file(fixture.repositories.path("bin/cookiecutter")).unwrap();
+    let double = fixture.repositories.path("bin/cookiecutter");
+    fs::remove_file(&double).unwrap();
+    std::os::unix::fs::symlink(cookiecutter(), &double).unwrap();
     let element: ElementType = "api".parse().unwrap();
     let project = fixture.project("api", RepositorySteps::Commit);
     let repository = element_repository(&element, &project.organization);

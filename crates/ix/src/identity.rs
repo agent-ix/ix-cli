@@ -10,6 +10,7 @@ mod events;
 mod fixture;
 mod kube;
 mod principal;
+mod rotation;
 mod settings;
 
 pub(crate) use admin::BootstrapReport;
@@ -28,7 +29,7 @@ use ix_config::LocalIngress;
 use ix_lifecycle::EventSink;
 use ix_secrets::SecretValue;
 use ix_trace_rs::implements;
-use ix_ui::{Completion, FrameStatus, ListingRow};
+use ix_ui::{Completion, FrameStatus, ListingRow, Prompt, PromptAnswer, PromptKind};
 
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
@@ -45,6 +46,12 @@ pub(crate) enum Code {
     Failed,
     Interrupted,
     Unresolved,
+    NotProvisioned,
+    RotationForbidden,
+    RotationConflict,
+    RemovalTimeout,
+    RecreateTimeout,
+    ReissueFailed,
 }
 
 impl Code {
@@ -60,6 +67,12 @@ impl Code {
             Self::Failed => "identity_failed",
             Self::Interrupted => "identity_interrupted",
             Self::Unresolved => "identity_unresolved",
+            Self::NotProvisioned => "identity_not_found",
+            Self::RotationForbidden => "rotation_forbidden",
+            Self::RotationConflict => "rotation_conflict",
+            Self::RemovalTimeout => "removal_timeout",
+            Self::RecreateTimeout => "recreate_timeout",
+            Self::ReissueFailed => "reissue_failed",
         }
     }
 
@@ -153,7 +166,14 @@ pub(crate) fn run_observed(
     sink: &mut dyn EventSink<IdentityEvent>,
 ) -> Result<ExitCode, HostError> {
     let mut events = events::Events::new(sink);
-    let report = run_operation(route, args, &mut events);
+    let interactive = crate::cluster::has_prompt(args);
+    let report = run_operation(
+        route,
+        args,
+        &mut events,
+        interactive,
+        |question, executor| confirm(question, executor, output),
+    );
     let error = match &report {
         Ok(report) => report.status.as_ref().map(|error| error.code.as_str()),
         Err(error) => Some(error.stable_code()),
@@ -170,8 +190,13 @@ fn run_operation(
     route: &[&str],
     args: &ArgMatches,
     events: &mut events::Events<'_>,
+    interactive: bool,
+    ask: impl FnOnce(&str, &SystemExecutor) -> Result<bool, Failure>,
 ) -> Result<Report, HostError> {
     let request = Operation::parse(route, args)?;
+    if let Operation::Rotate(rotate) = &request {
+        rotate.require_consent(interactive)?;
+    }
     let executor = SystemExecutor::process()?;
     let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
     let ambient = crate::cluster::Ambient::capture()?;
@@ -193,6 +218,11 @@ fn run_operation(
             admin::recover_observed(&client, selector.as_ref(), domain, events)?
         }
         Operation::Issue(request) => request.issue(&client)?,
+        Operation::Rotate(request) => request.run(
+            &client,
+            |question| ask(question, &executor),
+            || cluster.lease().map_err(HostError::from),
+        )?,
         Operation::Settings(request) => {
             let _lease = if request.mutates() {
                 Some(cluster.lease()?)
@@ -206,9 +236,30 @@ fn run_operation(
     Ok(report)
 }
 
+/// Ask one question whose default answer declines, until the invocation is cancelled.
+fn confirm(
+    question: &str,
+    executor: &impl Executor,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<bool, Failure> {
+    let answer = output.terminal.prompt_cancellable(
+        Prompt {
+            message: question,
+            hint: None,
+            kind: PromptKind::Confirm(false),
+        },
+        || executor.check_cancelled().is_err(),
+    );
+    executor.check_cancelled()?;
+    answer
+        .map(|answer| answer == PromptAnswer::Confirmed)
+        .map_err(|_| Failure::new(Code::Failed, "Could not read the confirmation."))
+}
+
 enum Operation {
     Recover(Option<admin::Selector>),
     Issue(kube::Issue),
+    Rotate(rotation::Rotate),
     Settings(settings::Request),
     Account(accounts::Request),
 }
@@ -218,6 +269,7 @@ impl Operation {
         Ok(match route {
             ["reset-admin"] => Self::Recover(admin::Selector::parse(text(args, "user"))?),
             ["kubeconfig", "issue"] => Self::Issue(kube::Issue::parse(args)?),
+            ["kubeconfig", "rotate"] => Self::Rotate(rotation::Rotate::parse(args)?),
             ["config", route @ ..] => Self::Settings(settings::Request::parse(route, args)?),
             _ => Self::Account(accounts::Request::parse(route, args)?),
         })
@@ -411,6 +463,7 @@ mod tests {
             (&["create-user"], &["user@example.test", "--tenant", tenant]),
             (&["invite"], &["user@example.test"]),
             (&["kubeconfig", "issue"], &["--output", "fixture.yaml"]),
+            (&["kubeconfig", "rotate"], &["--force"]),
             (&["reset-admin"], &[]),
             (&["reset-user"], &["user@example.test"]),
             (

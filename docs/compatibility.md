@@ -168,7 +168,7 @@ These names appear in the specifications, README or migration plan.
 | Path                                     | Baseline                                                                      | Migration classification                                                                                                                                                        |
 | ---------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `local cluster up`                       | Help is absent, exit `2`. `local init` calls cluster bootstrap.               | Spec-only spelling in [FR-004](../spec/functional/local/FR-004-cluster-subcommand-group.md) and [FR-005](../spec/functional/local/FR-005-cluster-up.md). Preserve `local init`. |
-| `local auth kubeconfig rotate`           | Help is absent, exit `2`.                                                     | Spec-only in [FR-045](../spec/functional/local/FR-045-auth-kubeconfig-rotate.md).                                                                                               |
+| `local auth kubeconfig rotate`           | Help is absent, exit `2`.                                                     | Added in Rust by [FR-045](../spec/functional/local/FR-045-auth-kubeconfig-rotate.md).                                                                                           |
 | `workflow`, `flow`                       | Help is absent, exit `2`. The package declares an empty `oclif.plugins` list. | README describes a preinstalled workflow plugin. The migration plan delivers optional `ix flow`.                                                                                |
 | `init`, `init admin`, top-level `auth …` | Historical spellings in the migrated command table.                           | [FR-001](../spec/functional/local/FR-001-migrated-commands.md) locates these operations in the `local` tree.                                                                    |
 
@@ -206,15 +206,31 @@ The replay uses a temporary home, isolated XDG roots and the `age-file` backend.
 
 ## Local cluster run
 
-The [kind suite](../crates/ix/tests/local_kind.rs) runs source deployment, halt,
-power and teardown of [IT-003](../spec/integration/IT-003-local-environment-lifecycle.md)
-against two disposable clusters that it creates and deletes. It needs the
-`catalog-writer` feature, Docker,
-`kind`, `kubectl` and Helm on `PATH`.
+The [kind suite](../crates/ix/tests/local_kind.rs) runs
+[IT-003](../spec/integration/IT-003-local-environment-lifecycle.md) against real
+clusters. Each test creates its clusters, uses them alone and deletes them. The
+suite needs Linux, network access, and Docker, `kind`, `kubectl`, Helm and
+`openssl` on `PATH`. The npm scenario needs the pinned npm launcher, in the same
+variables as the compatibility replay. `TMPDIR` must be on ext4, Btrfs or tmpfs,
+because `ix` keeps its age store on no other Linux filesystem. The nodes of two
+clusters use many inotify instances. Set `fs.inotify.max_user_instances` to 512,
+because with the usual 128 a node can exit at its start.
 
 ```sh
-cargo test --locked -p ix --features catalog-writer --test local_kind -- --ignored
+IX_BASELINE_LAUNCHER=/path/to/npm/apps/ix/bin/ix.js \
+cargo test --locked -p ix --test local_kind -- --ignored
 ```
+
+| Scenario | Test |
+|---|---|
+| SC-01, SC-07 | `an_interrupted_init_and_an_interrupted_refresh_are_finished_by_a_retry` |
+| SC-02 | `only_a_valid_plan_with_a_current_receipt_changes_the_target` |
+| SC-03 | `a_failed_rollout_keeps_its_neighbour_and_a_retry_finishes_it` |
+| SC-04 | `an_interrupted_removal_ends_at_the_next_start_and_a_namesake_stays_private` |
+| SC-05 | `an_exposure_of_the_npm_binary_is_removed_for_both_binaries` |
+| SC-06 | `source_releases_live_through_up_power_halt_and_teardown` |
+| SC-08 | `only_an_exact_confirmation_or_the_bypass_deletes_the_target` |
+| SC-09 | `an_init_that_cannot_finish_creates_no_cluster_and_skip_auth_seeds_nobody` |
 
 ## Examples
 

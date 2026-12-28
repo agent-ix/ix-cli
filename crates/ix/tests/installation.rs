@@ -990,14 +990,16 @@ fn the_doctor_runs_only_local_version_commands_for_the_selected_surfaces() {
 fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
     let fixture = with_tools();
     fixture.git("2.37.9", "exit 2");
-    fixture.tool("docker", "exit 1");
     fixture.tool("kind", "exec /bin/sleep 60");
+    fixture.tool("kubectl", "exit 1");
     fs::create_dir(fixture.path("work/relative")).unwrap();
-    fs::rename(
-        fixture.path("tools/helm"),
-        fixture.path("work/relative/helm"),
-    )
-    .unwrap();
+    for name in ["docker", "helm"] {
+        fs::rename(
+            fixture.path("tools").join(name),
+            fixture.path("work/relative").join(name),
+        )
+        .unwrap();
+    }
     let output = fixture
         .command()
         .args(["--diagnostics-format=json", "doctor"])
@@ -1016,9 +1018,9 @@ fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
         found,
         [
             ("git", "dependency_incompatible"),
-            ("docker", "dependency_failed"),
+            ("docker", "dependency_missing"),
             ("kind", "dependency_failed"),
-            ("helm", "dependency_missing"),
+            ("kubectl", "dependency_failed"),
         ]
     );
     for (record, surfaces) in records.iter().zip([
@@ -1034,7 +1036,15 @@ fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
         );
         assert!(text(record, "remedy").starts_with("Install "));
     }
+    assert_eq!(fixture.calls("docker"), [""; 0]);
+    // The host can supply Helm, so its absence is stated and is not a problem.
     assert_eq!(fixture.calls("helm"), [""; 0]);
+    assert!(
+        words(&output).contains("not installed; ix downloads v3."),
+        "{}",
+        words(&output)
+    );
+    assert!(!fixture.path("home/.cache/ix/tools").exists());
 }
 
 #[trace("FR-143-AC-3", "FR-142-AC-5")]

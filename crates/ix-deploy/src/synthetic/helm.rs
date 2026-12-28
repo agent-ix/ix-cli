@@ -140,7 +140,8 @@ impl Document {
             .iter()
             .find(|(served, known, _)| Some(*served) == version && Some(*known) == kind);
         if let Some((version, _, plural)) = cluster {
-            return format!("/apis/{version}/{plural}");
+            let root = if *version == "v1" { "api" } else { "apis" };
+            return format!("/{root}/{version}/{plural}");
         }
         KINDS
             .iter()
@@ -209,6 +210,28 @@ impl Opened {
     }
 }
 
+/// Unquoted scalars with the value that Helm sends for them. The fixture does not compute it.
+///
+/// The last one is wrong, for a payload that differs from the render.
+const HELM_VALUES: [(&str, &str); 6] = [
+    ("defaultMode: 0755", "defaultMode: 493"),
+    ("defaultMode: 0644", "defaultMode: 420"),
+    ("cpu: 1.0", "cpu: 1"),
+    ("cpu: 2.0", "cpu: 2"),
+    ("immutable: yes", "immutable: true"),
+    ("defaultMode: 0700", "defaultMode: 511"),
+];
+
+/// The object that Helm reads from one rendered document.
+fn sent(text: &str) -> Result<Value, Failure> {
+    let text = HELM_VALUES
+        .iter()
+        .fold(text.to_owned(), |text, (scalar, value)| {
+            text.replace(scalar, value)
+        });
+    Ok(yaml_serde::from_str(&text)?)
+}
+
 /// Render one template directory. A random value differs between two renders.
 fn render(chart: &Path, prefix: &str) -> Result<Vec<Document>, Failure> {
     static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -228,7 +251,7 @@ fn render(chart: &Path, prefix: &str) -> Result<Vec<Document>, Failure> {
             let file = file.file_name().unwrap_or_default().to_string_lossy();
             Ok(Document {
                 path: format!("{prefix}/templates/{file}"),
-                body: yaml_serde::from_str(&text)?,
+                body: sent(&text)?,
                 text,
             })
         })
@@ -278,6 +301,22 @@ fn number(secret: &Value) -> u64 {
 
 /// Set the state of a recorded revision in its labels and in its payload.
 pub fn with_state(secret: &Value, state: &str) -> Result<Value, Failure> {
+    let mut secret = with_record(secret, |record| {
+        if let Some(record) = record.as_object_mut() {
+            record.insert("info".to_owned(), json!({ "status": state }));
+        }
+    })?;
+    if let Some(labels) = secret
+        .pointer_mut("/metadata/labels")
+        .and_then(Value::as_object_mut)
+    {
+        labels.insert("status".to_owned(), state.into());
+    }
+    Ok(secret)
+}
+
+/// Change the payload of a recorded revision.
+pub fn with_record(secret: &Value, change: impl FnOnce(&mut Value)) -> Result<Value, Failure> {
     let mut secret = secret.clone();
     let packed = secret
         .pointer("/data/release")
@@ -287,17 +326,9 @@ pub fn with_state(secret: &Value, state: &str) -> Result<Value, Failure> {
     flate2::read::GzDecoder::new(STANDARD.decode(STANDARD.decode(packed)?)?.as_slice())
         .read_to_end(&mut bytes)?;
     let mut record: Value = serde_json::from_slice(&bytes)?;
-    if let Some(record) = record.as_object_mut() {
-        record.insert("info".to_owned(), json!({ "status": state }));
-    }
+    change(&mut record);
     if let Some(data) = secret.get_mut("data").and_then(Value::as_object_mut) {
         data.insert("release".to_owned(), pack(&record)?.into());
-    }
-    if let Some(labels) = secret
-        .pointer_mut("/metadata/labels")
-        .and_then(Value::as_object_mut)
-    {
-        labels.insert("status".to_owned(), state.into());
     }
     Ok(secret)
 }
@@ -558,7 +589,7 @@ fn recorded(secret: &Value) -> Result<Vec<Document>, Failure> {
         .map(|text| {
             Ok(Document {
                 path: String::new(),
-                body: yaml_serde::from_str(&text)?,
+                body: sent(&text)?,
                 text,
             })
         })

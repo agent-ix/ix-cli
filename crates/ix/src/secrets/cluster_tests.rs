@@ -146,6 +146,7 @@ fn shared_age_refuses_recording_bootstrap_before_any_provider_effect()
         (|_| None) as fn(&str) -> Option<OsString>,
     );
     let config = BootstrapConfig {
+        data_root: None,
         mounts: vec![Mount::try_new(mount.clone(), true)?],
         hosts: vec!["dev.ix".into()],
         ports: ix_cluster::HostPorts::default(),

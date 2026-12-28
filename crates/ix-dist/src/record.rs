@@ -6,8 +6,10 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
+use crate::release::SourceAvailability;
 use crate::{Code, Error, Result, digest, read, unpack};
 
 /// Name of the binary in an archive.
@@ -16,6 +18,9 @@ pub(crate) const BINARY: &str = "ix";
 pub(crate) const CATALOG: &str = "ix-catalog";
 /// Index of a catalog, without which `ix` ignores the directory.
 pub(crate) const INDEX: &str = "ix-index.json";
+
+/// Directory of the catalog where `ix` finds the modules that Quire validates against (FR-187).
+pub(crate) const SPECIFICATIONS: &str = "spec-modules";
 
 /// One platform in Rust's and npm's terms.
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +77,11 @@ impl Platform {
             .into_iter()
             .find(|platform| platform.os == OS && platform.arch == ARCH)
             .ok_or_else(|| Error::new(Code::Platform, format!("{OS}/{ARCH} has no candidate")))
+    }
+
+    /// The platform as a module release names it.
+    pub(crate) fn module_platform(self) -> String {
+        format!("{}/{}", self.os, self.arch)
     }
 
     pub(crate) fn of(record: &Record) -> Result<Self> {
@@ -157,7 +167,8 @@ pub struct Record {
 
 impl Record {
     pub(crate) fn file(&self) -> String {
-        format!("ix-{}-{}.json", self.version, self.target)
+        let stem = stem(&self.version, &self.target, !self.catalog.is_empty());
+        format!("{stem}.json")
     }
 
     /// Reads every record in `directory`, in target order.
@@ -190,32 +201,42 @@ impl Record {
         if digest(&archive) != self.archive.sha256 {
             return Err(changed());
         }
-        let member = |name: &str, sha256: &str| {
-            let bytes = unpack(&archive, name)
-                .map_err(Error::storage(&path))?
-                .ok_or_else(changed)?;
-            if digest(&bytes) == sha256 {
-                Ok(bytes)
-            } else {
-                Err(changed())
-            }
-        };
-        let binary = member(BINARY, &self.binary_sha256)?;
-        let catalog = self
+        // A record is read from disk, so its names must stay within the catalog.
+        if !self.catalog.iter().all(|file| within(&file.file)) {
+            return Err(changed());
+        }
+        let beside: Vec<_> = self
             .catalog
             .iter()
-            .map(|file| {
-                // A record is read from disk, so its names must stay within the catalog.
-                if !within(&file.file) {
-                    return Err(changed());
-                }
-                let name = format!("{CATALOG}/{}", file.file);
-                let bytes = member(&name, &file.sha256)?;
+            .map(|file| (format!("{CATALOG}/{}", file.file), &file.sha256))
+            .collect();
+        let names = beside.iter().map(|(name, _)| name.as_str());
+        let wanted = names.chain([BINARY]).collect();
+        let mut members = unpack(&archive, &wanted).map_err(Error::storage(&path))?;
+        let mut member = |name: &str, sha256: &str| {
+            members
+                .remove(name)
+                .filter(|bytes| digest(bytes) == sha256)
+                .ok_or_else(changed)
+        };
+        let binary = member(BINARY, &self.binary_sha256)?;
+        let catalog = beside
+            .into_iter()
+            .map(|(name, sha256)| {
+                let bytes = member(&name, sha256)?;
                 Ok((name, bytes))
             })
             .collect::<Result<_>>()?;
         Ok(Contents { binary, catalog })
     }
+}
+
+/// File name of an archive and its record without the extension. The two downloads of
+/// one platform differ, so one release can hold both.
+#[implements("FR-214-AC-16")]
+pub(crate) fn stem(version: &str, target: &str, standard: bool) -> String {
+    let name = if standard { "ix-standard" } else { "ix" };
+    format!("{name}-{version}-{target}")
 }
 
 /// What a checked archive holds besides the license.
@@ -243,7 +264,7 @@ fn matching(directory: &Path, suffix: &str) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// The Rust version that a rollback returns to.
+/// The release before a candidate.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Previous {
@@ -258,8 +279,8 @@ pub struct Previous {
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
     /// State of the owner's source-availability decision.
-    pub source_availability: String,
-    /// Supported rollback target.
+    pub source_availability: SourceAvailability,
+    /// Release before this one.
     pub previous: Previous,
     /// Platforms.
     pub platforms: Vec<Record>,

@@ -74,6 +74,17 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
         Some((directory, entry.clone()))
     }
 
+    /// The package of the exact artifact beside the index of the bundled catalog.
+    #[implements("FR-116-AC-4", "FR-187-AC-1")]
+    fn bundled_package(&self, source: &CatalogSource, request: ArtifactRequest<'_>) -> BesideIndex {
+        self.bundled(source, request)
+            .and_then(|(directory, entry)| {
+                let release = entry.release()?;
+                Some(beside_index(&directory, release, request.identity))
+            })
+            .unwrap_or(BesideIndex::Absent)
+    }
+
     fn remote_entry(
         &self,
         source: &CatalogSource,
@@ -190,6 +201,13 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         crate::storage::registration(self.source(request).ok()?).ok()
     }
 
+    #[implements("FR-060-AC-11", "FR-187-AC-2")]
+    fn is_bundled(&self, request: ArtifactRequest<'_>) -> bool {
+        self.source(request).is_ok_and(|source| {
+            matches!(self.bundled_package(source, request), BesideIndex::File(_))
+        })
+    }
+
     #[implements("FR-116-AC-3")]
     fn release(
         &self,
@@ -217,12 +235,8 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
             LocalArtifacts::new(self.sources)
                 .package(request)
                 .map_err(|_| missing())?
-        } else if let Some((directory, entry)) = self.bundled(source, request)
-            && let Some(release) = entry.release()
-        {
-            beside_index(&directory, release, request.identity)
         } else {
-            BesideIndex::Absent
+            self.bundled_package(source, request)
         };
         match beside {
             BesideIndex::File(file) => return Ok(Box::new(file)),

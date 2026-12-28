@@ -819,8 +819,8 @@ fn the_real_npm_updates_and_a_rejected_version_is_restored() {
     }
 }
 
-/// The real npm fails if the directory that it moved aside is still there. This proves
-/// that the host derives the same name.
+/// npm 11.6 fails if the directory that it moved aside is still there. This proves
+/// that the host derives the same name. npm 11.20 removes the directory itself.
 #[trace("FR-205-AC-8")]
 #[test]
 fn the_real_npm_updates_after_a_stopped_npm_left_its_directory() {
@@ -837,14 +837,14 @@ fn the_real_npm_updates_after_a_stopped_npm_left_its_directory() {
     let left = retired(&fixture.installed());
     fs::create_dir(&left).unwrap();
     fs::write(left.join("package.json"), "{}").unwrap();
-    let output = fixture.launched("prefix/bin/ix", &["update"]);
-    assert!(!output.status.success(), "{output:?}");
-    let diagnostics = String::from_utf8_lossy(&output.stderr);
-    assert!(diagnostics.contains("ENOTEMPTY"), "{diagnostics}");
-    assert!(!left.exists());
-    assert_eq!(fixture.version(), INSTALLED);
-
-    let output = fixture.launched("prefix/bin/ix", &["update"]);
+    let mut output = fixture.launched("prefix/bin/ix", &["update"]);
+    assert!(!left.exists(), "{output:?}");
+    if !output.status.success() {
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostics.contains("ENOTEMPTY"), "{diagnostics}");
+        assert_eq!(fixture.version(), INSTALLED);
+        output = fixture.launched("prefix/bin/ix", &["update"]);
+    }
     assert!(succeeded(&output).contains("IX is updated."), "{output:?}");
     assert_eq!(fixture.version(), NEXT);
 }

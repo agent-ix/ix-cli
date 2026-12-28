@@ -447,7 +447,7 @@ mod tests {
         let packs = staging.path().join("objects/pack");
         fs::create_dir_all(&packs)?;
         let pack = fs::File::create(packs.join("tmp_pack"))?;
-        let allowed = 192 * 1024 * 1024;
+        let allowed = 576 * 1024 * 1024;
         pack.set_len(allowed)?;
         assert!(super::check_pack_size(staging.path()).is_ok());
         pack.set_len(allowed + 1)?;

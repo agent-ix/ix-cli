@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use crate::constraint::satisfies;
 use crate::error::{conflict, invalid, unavailable};
+use crate::grant::Grant;
 use crate::makefile::{loaded_images, source_build};
 use crate::plan::{LocalBuild, SourceBuild, add_part};
 use crate::values::{MAX_INPUT, read_bounded};
@@ -279,6 +280,7 @@ fn release(
         |contract| crate::credentials::parse(&contract, &key, &namespace),
     )?;
     Ok(Some(DesiredRelease {
+        grant: Grant::of(&key).filter(|_| metadata.name == key.name().as_str()),
         key,
         chart_name: metadata.name,
         chart: staged.chart,

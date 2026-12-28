@@ -25,7 +25,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::ArgMatches;
-use ix_cluster::{Cluster, Context, Executor, KubernetesApi, SystemExecutor, Target};
+use ix_cluster::{
+    Cluster, Context, DeploymentContext, Executor, HostPorts, KubernetesApi, Program,
+    SystemExecutor, Target,
+};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL, LocalIngress};
 use ix_deploy::{
     Change, DeployError, DeployErrorCode, DeployEvent, Helm, ImageOptions, ImagePackage,
@@ -57,6 +60,7 @@ use crate::cluster::Ambient;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use catalog::{Catalog, OfflineCharts};
+use exposure::{Routes, TunnelRoutes};
 
 /// Selection and overrides of one local operation.
 #[allow(
@@ -214,7 +218,20 @@ pub(crate) trait Systems {
 }
 
 /// The cluster that the environment selects and the public chart registry.
-pub(crate) struct Process;
+#[derive(Default)]
+pub(crate) struct Process {
+    /// Whether the invocation refuses to download a missing cluster program.
+    offline: bool,
+}
+
+impl Process {
+    #[implements("FR-216-AC-4")]
+    pub(crate) fn new(args: &ArgMatches) -> Self {
+        // Not every local route defines the flag.
+        let offline = matches!(args.try_get_one::<bool>("offline"), Ok(Some(true)));
+        Self { offline }
+    }
+}
 
 impl Systems for Process {
     type Executor = SystemExecutor;
@@ -226,7 +243,7 @@ impl Systems for Process {
     ) -> Result<T, HostError> {
         let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
         let ambient = Ambient::capture()?;
-        let executor = SystemExecutor::process()?;
+        let executor = SystemExecutor::process()?.offline(self.offline);
         let cluster = Cluster::connect(&executor, target, ambient.environment())?;
         work(&executor, &cluster)
     }
@@ -277,7 +294,9 @@ pub(crate) fn run_observed(
         return live::run(systems, &inputs, &selected, args, output, events).map(|(exit, _)| exit);
     };
     systems.on_cluster(|executor, cluster| {
+        executor.obtain(Program::Helm)?;
         let bound = cluster.deployment_context()?;
+        let inputs = inputs.on_ports(bound.published_ports());
         let plan = if let Some(module) = &selected.module {
             let cluster = bound.identity().to_string();
             with_installer(args, &inputs.roots, |installer| {
@@ -290,13 +309,13 @@ pub(crate) fn run_observed(
             let registry = Ghcr::anonymous()?;
             inputs.preview_plan(&selected, bound.identity().to_string(), &registry)?
         };
-        let helm = Helm::new(executor);
-        let plan = if mode == PreviewMode::Plan {
-            plan
-        } else {
-            helm.resolve_dependencies(plan)?
+        let authority = crate::tunnel::distribution(&inputs.roots);
+        let routes = TunnelRoutes {
+            executor,
+            roots: &inputs.roots,
+            authority: &authority,
         };
-        let preview = helm.preview(bound.context(), plan, mode)?;
+        let preview = previewed(executor, &routes, &bound, plan, mode)?;
         if args.get_flag("json") {
             let mut json = ix_cli_kit::json::encode_canonical(&preview, false)
                 .map_err(HostError::OutputEncoding)?;
@@ -308,6 +327,27 @@ pub(crate) fn run_observed(
             describe(bound.target().name(), preview).as_bytes(),
         )
     })
+}
+
+/// Compare a plan, with the tunnel values that its deployment would carry, to the cluster.
+#[implements("FR-114-AC-1", "FR-129-AC-5")]
+fn previewed(
+    executor: &impl Executor,
+    routes: &impl Routes,
+    bound: &DeploymentContext,
+    mut plan: Plan,
+    mode: PreviewMode,
+) -> Result<Vec<Preview>, HostError> {
+    let helm = Helm::new(executor);
+    if mode != PreviewMode::Plan {
+        plan = helm.resolve_dependencies(plan)?;
+    }
+    let exposed = exposure::preview(routes, bound, &mut plan)?;
+    let mut preview = helm.preview(bound.context(), plan, mode)?;
+    for row in &mut preview {
+        row.tunnel_values = exposed.contains(&row.key);
+    }
+    Ok(preview)
 }
 
 fn describe(cluster: &str, preview: Vec<Preview>) -> String {
@@ -332,6 +372,9 @@ fn describe(cluster: &str, preview: Vec<Preview>) -> String {
         if let Some(path) = row.site_path {
             let _ = writeln!(text, "Site values: {}", path.display());
         }
+        if row.tunnel_values {
+            text.push_str("Tunnel: the recorded exposure stays in place\n");
+        }
         for prerequisite in row.prerequisites {
             let _ = writeln!(text, "Requires {prerequisite}");
         }
@@ -352,8 +395,15 @@ fn describe(cluster: &str, preview: Vec<Preview>) -> String {
 }
 
 /// Host configuration captured once for one invocation.
+#[derive(Clone)]
 struct Inputs {
     roots: ConfigRoots,
+    /// Directory that holds the `values.d` of the selected cluster.
+    values_root: PathBuf,
+    /// Own host data directory of the selected cluster, or `None` when it uses the shared data.
+    data_root: Option<PathBuf>,
+    /// Host ports on which the selected cluster answers.
+    published: HostPorts,
     development_root: PathBuf,
     profile: String,
     settings: BTreeMap<String, String>,
@@ -407,7 +457,8 @@ impl Inputs {
             env::var_os("IX_DEV_DIR").map_or_else(|| home.join("dev"), PathBuf::from);
         let mut mounts = HostMount::of_profile(&profile, &home);
         let target = Target::try_new(env::var_os("IX_KIND_CLUSTER_NAME").as_deref())?;
-        if let Some(root) = cluster_data_root(&home, target.name(), owner) {
+        let data_root = cluster_data_root(&home, target.name(), owner);
+        if let Some(root) = &data_root {
             let shared = home.join(".ix");
             for mount in &mut mounts {
                 if let Ok(below) = Path::new(&mount.host).strip_prefix(&shared) {
@@ -417,6 +468,9 @@ impl Inputs {
         }
         Ok(Self {
             settings: helm_values(&ingress, &mounts),
+            values_root: values_root(roots.user(), target.name(), data_root.is_some()),
+            data_root,
+            published: HostPorts::default(),
             roots,
             development_root,
             profile,
@@ -427,6 +481,52 @@ impl Inputs {
         })
     }
 
+    /// The inputs for a cluster that publishes HTTP and HTTPS on these host ports.
+    #[implements("FR-184-AC-6")]
+    fn on_ports(&self, ports: HostPorts) -> Self {
+        let mut inputs = Self {
+            published: ports,
+            ..self.clone()
+        };
+        if let Some(base) = inputs.settings.get_mut("global.publicBaseUrl")
+            && let Some(address) = published_address(base, &self.hosts, ports)
+        {
+            *base = address;
+        }
+        inputs
+    }
+
+    /// Name the published HTTP port in the default address of identity.
+    ///
+    /// Without a configured public address, the identity chart uses `http://` and its own
+    /// host, so its links would reach port 80 of another cluster.
+    #[implements("FR-184-AC-6")]
+    fn address_identity(&self, mut plan: Plan) -> Result<Plan, HostError> {
+        const ADDRESS: &str = "global.publicBaseUrl";
+        let Some(domain) = self
+            .settings
+            .get("global.internalBaseDomain")
+            .filter(|_| self.published.http() != 80 && !self.settings.contains_key(ADDRESS))
+        else {
+            return Ok(plan);
+        };
+        let address = format!("http://identity.{domain}:{}", self.published.http());
+        let values = serde_json::json!({"global": {"publicBaseUrl": address}});
+        let unaddressed = plan
+            .releases()
+            .iter()
+            .filter(|release| {
+                matches!(release.key().name().as_str(), "auth" | "identity")
+                    && release.value_text(&["global", "publicBaseUrl"]).is_none()
+            })
+            .map(|release| release.key().clone())
+            .collect::<Vec<_>>();
+        for key in unaddressed {
+            plan.add_values(&key, &values)?;
+        }
+        Ok(plan)
+    }
+
     fn source_plan(&self, selected: &Selected<'_>, cluster: String) -> Result<Plan, HostError> {
         let names = selected
             .names
@@ -434,10 +534,10 @@ impl Inputs {
             .map(|name| ReleaseName::try_new(name))
             .collect::<Result<Vec<_>, _>>()?;
         let configured_tag = env::var("IX_IMAGE_TAG").unwrap_or_else(|_| "latest".to_owned());
-        Ok(plan_source(SourceRequest {
+        self.address_identity(plan_source(SourceRequest {
             cluster,
             development_root: &self.development_root,
-            config_root: self.roots.user(),
+            config_root: &self.values_root,
             names: &names,
             options: SourceOptions {
                 namespace: selected.namespace.clone(),
@@ -504,7 +604,7 @@ impl Inputs {
         }
         let mut sites = BTreeMap::new();
         for name in servers.names() {
-            if let Some(site) = site_values(&self.roots, name)? {
+            if let Some(site) = site_values(&self.values_root, name)? {
                 if selected.rule.is_some() {
                     return Err(managed::denied().into());
                 }
@@ -580,7 +680,7 @@ impl Inputs {
                 Selection::Public(_, repository) => repository.name(),
                 Selection::Cataloged(chart) => chart.pin.repository.name(),
             };
-            let site = site_values(&self.roots, &ReleaseName::try_new(release)?)?;
+            let site = site_values(&self.values_root, &ReleaseName::try_new(release)?)?;
             selections.push((selection, site));
         }
         let mut packages = Vec::new();
@@ -630,7 +730,7 @@ impl Inputs {
                 anonymous_public: *anonymous_public,
             })
             .collect();
-        Ok(plan_image(
+        self.address_identity(plan_image(
             cluster,
             packages,
             &ImageOptions {
@@ -840,12 +940,8 @@ fn module_selection(args: &ArgMatches) -> Result<Option<(ModuleId, ContributionK
 }
 
 /// Read the operator's optional values for one release.
-fn site_values(
-    roots: &ConfigRoots,
-    name: &ReleaseName,
-) -> Result<Option<(PathBuf, Values)>, DeployError> {
-    let path = roots
-        .user()
+fn site_values(root: &Path, name: &ReleaseName) -> Result<Option<(PathBuf, Values)>, DeployError> {
+    let path = root
         .join("values.d")
         .join(format!("{}.yaml", name.as_str()));
     Ok(read_values(&path)?.map(|values| (path, values)))
@@ -1079,11 +1175,65 @@ pub(crate) fn cluster_data_directory(home: &Path, name: &str) -> PathBuf {
 #[implements("FR-184-AC-4")]
 fn cluster_data_root(home: &Path, name: &str, owner: DataOwner) -> Option<PathBuf> {
     let root = cluster_data_directory(home, name);
-    (name != EVERYDAY && (owner == DataOwner::Created || root.is_dir())).then_some(root)
+    (!is_everyday(name) && (owner == DataOwner::Created || root.is_dir())).then_some(root)
 }
 
-/// Cluster that keeps the shared host data.
+/// Directory whose `values.d` applies to one cluster.
+///
+/// A cluster with its own host data has its own site values and reads no shared ones. A
+/// throwaway cluster has the settings of the operator, so it reads the shared ones.
+#[implements("FR-184-AC-7")]
+fn values_root(config: &Path, name: &str, owns_data: bool) -> PathBuf {
+    if owns_data && !crate::ephemeral::is_throwaway(name) {
+        config.join("clusters").join(name)
+    } else {
+        config.to_owned()
+    }
+}
+
+/// A public address of the cluster itself with the host port that answers it.
+///
+/// `None` keeps an address that names any port, whose scheme is published on its default port
+/// or that belongs to another host, such as a tunnel.
+#[implements("FR-184-AC-6")]
+fn published_address(base: &str, hosts: &[String], ports: HostPorts) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    let host = url.host_str()?;
+    let is_local = hosts.iter().any(|suffix| {
+        host.strip_suffix(suffix.as_str())
+            .is_some_and(|label| label.is_empty() || label.ends_with('.'))
+    });
+    let port = match url.scheme() {
+        "https" => ports.https(),
+        "http" => ports.http(),
+        _ => return None,
+    };
+    if !is_local || names_port(base) || url.port_or_known_default() == Some(port) {
+        return None;
+    }
+    url.set_port(Some(port)).ok()?;
+    let mut address = url.to_string();
+    if !base.ends_with('/') && address.ends_with('/') {
+        address.pop();
+    }
+    Some(address)
+}
+
+/// Whether an address names a port. A parsed URL no longer shows the default one.
+fn names_port(address: &str) -> bool {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    // The colons of an IPv6 host are inside its brackets.
+    host.rsplit(']').next().unwrap_or(host).contains(':')
+}
+
+/// Cluster that keeps the shared host data and site values.
 const EVERYDAY: &str = "platform";
+
+fn is_everyday(name: &str) -> bool {
+    name == EVERYDAY
+}
 
 fn invalid(message: &'static str) -> DeployError {
     DeployError::new(DeployErrorCode::Invalid, message)
@@ -1099,7 +1249,11 @@ mod cluster_data_tests {
 
     use ix_trace_rs::trace;
 
-    use super::{DATA_VARIABLES, DataOwner, HostMount, cluster_data_root};
+    use ix_cluster::HostPorts;
+
+    use super::{
+        DATA_VARIABLES, DataOwner, HostMount, cluster_data_root, published_address, values_root,
+    };
 
     #[trace("FR-184-AC-4")]
     #[test]
@@ -1116,6 +1270,43 @@ mod cluster_data_tests {
         std::fs::create_dir_all(home.join(".ix/clusters/platform"))?;
         assert_eq!(cluster_data_root(home, "other", Recorded), own);
         assert_eq!(cluster_data_root(home, "platform", Recorded), None);
+        Ok(())
+    }
+
+    #[trace("FR-184-AC-7")]
+    #[test]
+    fn a_cluster_with_its_own_data_reads_only_its_own_site_values() {
+        let config = Path::new("/config/ix");
+        let own = config.join("clusters/other");
+        assert_eq!(values_root(config, "other", true), own);
+        for (name, owns_data) in [("other", false), ("platform", false), ("ix-e2e-1f", true)] {
+            assert_eq!(values_root(config, name, owns_data), config, "{name}");
+        }
+    }
+
+    #[trace("FR-184-AC-6")]
+    #[test]
+    fn a_public_address_of_the_cluster_names_its_host_port() -> Result<(), ix_cluster::Error> {
+        let hosts = ["dev.ix".to_owned(), "luna.ix".to_owned()];
+        let chosen = HostPorts::resolve(Some("8080"), Some("8443"))?;
+        let address = |base| published_address(base, &hosts, chosen);
+        for (base, expected) in [
+            ("https://identity.dev.ix", "https://identity.dev.ix:8443"),
+            ("https://luna.ix/app/", "https://luna.ix:8443/app/"),
+            ("http://identity.dev.ix", "http://identity.dev.ix:8080"),
+        ] {
+            assert_eq!(address(base).as_deref(), Some(expected));
+            assert_eq!(published_address(base, &hosts, HostPorts::default()), None);
+        }
+        for kept in [
+            "https://identity.dev.ix:9443",
+            "https://identity.dev.ix:443",
+            "http://identity.dev.ix:80/app",
+            "https://cloud.example.dev",
+            "https://notdev.ix",
+        ] {
+            assert_eq!(address(kept), None, "{kept}");
+        }
         Ok(())
     }
 

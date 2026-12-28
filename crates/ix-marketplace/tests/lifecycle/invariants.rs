@@ -4,28 +4,22 @@
 //! Rollback refusals and generated operation sequences on real storage (IT-006).
 
 use std::fs;
-#[cfg(feature = "catalog-writer-draft")]
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
 };
 
 use ix_marketplace::lifecycle::{CommitPhase, LifecycleCode, ReceiptAction, Uninterrupted};
-#[cfg(feature = "catalog-writer-draft")]
 use ix_marketplace::lifecycle::{
     ContributionBinding, LifecycleError, Publication, ReceiptId, TrustId,
 };
 use ix_trace_rs::trace;
-#[cfg(feature = "catalog-writer-draft")]
 use proptest::prelude::*;
-#[cfg(feature = "catalog-writer-draft")]
 use proptest::test_runner::{RngSeed, TestCaseError, TestRunner};
-#[cfg(feature = "catalog-writer-draft")]
 use serde_json::Value;
 use serde_json::json;
 
 use super::fixture::{Fixture, Manifest, receipt_action};
-#[cfg(feature = "catalog-writer-draft")]
 use super::fixture::{Package, add};
 use super::recovery_link::LinkRelease;
 
@@ -100,7 +94,6 @@ fn the_first_of_every_combination_of_refusals_decides_a_rollback() {
     }
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[derive(Clone, Debug)]
 enum Change {
     /// Installs one version of the tool and its dependency.
@@ -126,12 +119,9 @@ enum Change {
     },
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 const TRUSTED: [&str; 2] = ["tool", "child"];
-#[cfg(feature = "catalog-writer-draft")]
 const VERSIONS: [&str; 2] = ["1.0.0", "2.0.0"];
 
-#[cfg(feature = "catalog-writer-draft")]
 fn change() -> impl Strategy<Value = Change> {
     let selection = (0..6_usize, prop::bool::weighted(0.7));
     prop_oneof![
@@ -146,11 +136,9 @@ fn change() -> impl Strategy<Value = Change> {
 }
 
 /// The committed generation, read without the code under test.
-#[cfg(feature = "catalog-writer-draft")]
 #[derive(Clone, Debug, PartialEq)]
 struct Committed(Value);
 
-#[cfg(feature = "catalog-writer-draft")]
 impl Committed {
     fn read(fixture: &Fixture) -> Self {
         let scope = fixture.scope_directory();
@@ -186,7 +174,6 @@ impl Committed {
     }
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 struct Sequence {
     fixture: Fixture,
     tools: [[Package; 2]; 2],
@@ -205,7 +192,6 @@ struct Sequence {
     refused: BTreeSet<&'static str>,
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 impl Sequence {
     fn new() -> Self {
         let fixture = Fixture::new();
@@ -381,7 +367,6 @@ impl Sequence {
     }
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace(
     "FR-060-AC-1",

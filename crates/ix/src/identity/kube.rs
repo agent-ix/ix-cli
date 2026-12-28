@@ -334,30 +334,36 @@ pub(super) struct Issue {
 
 impl Issue {
     pub(super) fn parse(args: &ArgMatches) -> Result<Self, Failure> {
-        let path = PathBuf::from(required(args, "output")?);
+        Self::new(
+            PathBuf::from(required(args, "output")?),
+            text(args, "context-name").unwrap_or("ix-local"),
+            args.get_flag("force"),
+        )
+    }
+
+    /// An issuance that replaces an existing file at `path`, as a rotation needs it.
+    pub(super) fn replacing(path: PathBuf) -> Result<Self, Failure> {
+        Self::new(path, "ix-local", true)
+    }
+
+    fn new(path: PathBuf, context_name: &str, force: bool) -> Result<Self, Failure> {
         if path.file_name().is_none() {
             return Err(Failure::invalid(
                 "Choose a file as the kubeconfig destination.",
             ));
         }
-        let context_name =
-            super::accounts::label(text(args, "context-name").unwrap_or("ix-local"))?;
         Ok(Self {
             path,
-            context_name,
-            force: args.get_flag("force"),
+            context_name: super::accounts::label(context_name)?,
+            force,
         })
     }
 
-    #[implements(
-        "FR-102-AC-1",
-        "FR-102-AC-2",
-        "FR-102-AC-3",
-        "FR-102-AC-4",
-        "FR-150-AC-6"
-    )]
-    pub(super) fn issue(self, client: &Client<'_, impl Executor>) -> Result<Report, Failure> {
-        client.require_elevated()?;
+    /// Resolve the folder and the file, and refuse a file that must not be replaced.
+    pub(super) fn destination(&self) -> Result<(PathBuf, PathBuf), Failure> {
+        if cfg!(not(unix)) {
+            return Err(unsupported());
+        }
         let parent = self
             .path
             .parent()
@@ -372,6 +378,19 @@ impl Issue {
             .ok_or_else(|| Failure::invalid("Choose a kubeconfig output file."))?;
         let output = folder.join(filename);
         inspect_destination(&output, self.force)?;
+        Ok((folder, output))
+    }
+
+    #[implements(
+        "FR-102-AC-1",
+        "FR-102-AC-2",
+        "FR-102-AC-3",
+        "FR-102-AC-4",
+        "FR-150-AC-6"
+    )]
+    pub(super) fn issue(self, client: &Client<'_, impl Executor>) -> Result<Report, Failure> {
+        client.require_elevated()?;
+        let (folder, output) = self.destination()?;
         client.allow("get", "secrets/ix-cli-admin-token", SYSTEM)?;
         let bytes = client
             .get(SYSTEM, "secret/ix-cli-admin-token")?
@@ -537,12 +556,16 @@ fn publish(output: &Path, folder: &Path, bytes: &[u8], force: bool) -> Result<bo
         .is_ok())
 }
 
-#[cfg(not(unix))]
-fn publish(_output: &Path, _folder: &Path, _bytes: &[u8], _force: bool) -> Result<bool, Failure> {
-    Err(Failure::new(
+fn unsupported() -> Failure {
+    Failure::new(
         Code::Unavailable,
         "Owner-only operator kubeconfig publication requires Unix.",
-    ))
+    )
+}
+
+#[cfg(not(unix))]
+fn publish(_output: &Path, _folder: &Path, _bytes: &[u8], _force: bool) -> Result<bool, Failure> {
+    Err(unsupported())
 }
 
 #[cfg(all(test, unix))]
@@ -603,4 +626,4 @@ mod tests {
 
 #[cfg(all(test, unix))]
 #[path = "kube_profile_tests.rs"]
-mod profile_tests;
+pub(super) mod profile_tests;

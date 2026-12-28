@@ -39,7 +39,7 @@ use ix_trace_rs::trace;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
-use approval::{answer, watch};
+use approval::answer;
 use login_service::{Behavior, LoginService};
 
 const IX: &str = env!("CARGO_BIN_EXE_ix");
@@ -356,10 +356,6 @@ fn foreign_withdrawal(site: &Site, mut catalog: Value, mut decision: Value) {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from a catalog and record its withdrawals"
-)]
 #[trace(
     "FR-203-AC-1",
     "FR-203-AC-2",
@@ -507,28 +503,15 @@ fn failure(output: &Output, code: &str) {
     assert!(text(&output.stderr).contains(&expected), "{output:?}");
 }
 
-/// Install a module from a catalog, with approval in a build that asks for it.
-///
-/// The default build refuses every catalog install before it asks.
+/// Install a module from a catalog, with approval of its plan.
 fn catalog_install(site: &Site, id: &str) -> Output {
-    let command = site.command(&["install", id]);
-    if cfg!(feature = "catalog-writer") {
-        answer(command, "y")
-    } else {
-        watch(command)
-    }
+    answer(site.command(&["install", id]), "y")
 }
 
 /// Requires the refusal of a catalog module that claims a reserved root.
-///
-/// The default build refuses every catalog install before it reads the manifest.
 fn refused_catalog_install(output: &Output) {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let reason = if cfg!(feature = "catalog-writer") {
-        "manifest does not admit this artifact"
-    } else {
-        "cannot be preserved by rust-v0.1.0"
-    };
+    let reason = "manifest does not admit this artifact";
     assert!(text(&output.stderr).contains(reason), "{output:?}");
 }
 
@@ -568,10 +551,6 @@ fn the_base_distribution_offers_no_optional_command() {
 }
 
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install a module from an operator source"
-)]
 #[trace("FR-202-AC-1", "FR-202-AC-3")]
 fn the_catalog_publisher_alone_does_not_confer_distribution_trust() {
     let site = Site::new();
@@ -999,9 +978,88 @@ fn flow_receives_only_the_settings_of_its_program() {
 
 #[test]
 #[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn signet_receives_only_the_settings_of_its_program() {
+    const LISTED: [&str; 3] = ["SIGNET_HOME", "SIGNET_KEYGEN", "SIGNET_VERIFIER_POLICY"];
+    const WITHHELD: [&str; 2] = ["SIGNET_UNLISTED", "SSH_AUTH_SOCK"];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/signet", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, "agent-ix/signet", &["signet"]);
+    let received = site.received("signet", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
+fn assurance_receives_the_settings_of_its_programs_and_no_token() {
+    /// Every own setting, and one name for each prefix and each other list.
+    const LISTED: [&str; 32] = [
+        "ASSURANCE_PROTECTED_TOKENS",
+        "DISPLAY",
+        "EA_GITLAB_RELEASE_RECEIVER_CONFIG",
+        "EA_SELFTEST_CACHE_DIR",
+        "GITHUB_OUTPUT",
+        "GITSIGN_FULCIO_URL",
+        "GIT_SSH_COMMAND",
+        "HTTPS_PROXY",
+        "IX_FLOW_STATE_DIR",
+        "IX_HOME",
+        "REVIEW_GATE_BASE_SHA",
+        "REVIEW_GATE_PULL_REQUEST",
+        "REVIEW_GATE_REPOSITORY",
+        "SIGSTORE_CONNECTOR_ID",
+        "SIGSTORE_FULCIO_ROOT",
+        "SIGSTORE_FULCIO_URL",
+        "SIGSTORE_OIDC_CLIENT_ID",
+        "SIGSTORE_OIDC_CLIENT_SECRET_FILE",
+        "SIGSTORE_OIDC_ISSUER",
+        "SIGSTORE_OIDC_REDIRECT_URL",
+        "SIGSTORE_REKOR_PUBLIC_KEY",
+        "SIGSTORE_REKOR_URL",
+        "SIGSTORE_REKOR_VERSION",
+        "SIGSTORE_ROOT_FILE",
+        "SIGSTORE_TIMESTAMP_CERT_CHAIN",
+        "SIGSTORE_TIMESTAMP_SERVER_URL",
+        "SIGSTORE_TOKEN_PROVIDER",
+        "SSH_ASKPASS",
+        "SSH_ASKPASS_REQUIRE",
+        "SSH_AUTH_SOCK",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+    ];
+    const WITHHELD: [&str; 8] = [
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "EA_UNLISTED",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "IX_FLOW_BIN",
+        "SIGSTORE_ID_TOKEN",
+        "STORE_TOKEN",
+    ];
+    let set = [&LISTED[..], &WITHHELD].concat();
+    let site = Site::new();
+    link_recorder(&site, "acme/assurance", &["other"]);
+    let common = site.received("other", &set);
+    for name in &set {
+        assert!(!common.contains(*name), "{name}");
+    }
+    link_recorder(&site, "agent-ix/assurance", &["assurance"]);
+    let received = site.received("assurance", &set);
+    let additional: Vec<_> = received.difference(&common).collect();
+    assert_eq!(additional, LISTED);
+}
+
+#[test]
+#[trace("FR-201-AC-1", "FR-201-AC-2")]
 fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source() {
     /// Settings of both tools: every program, and one name for each other kind and prefix.
-    const SHARED: [&str; 19] = [
+    const SHARED: [&str; 22] = [
         "CARGO_TARGET_DIR",
         "CI",
         "CVC5_BIN",
@@ -1012,6 +1070,9 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         "GIT_SSH_COMMAND",
         "HTTPS_PROXY",
         "IX_FILAMENT_MODULES_PATH",
+        "IX_FLOW_CONFIG_ROOT",
+        "IX_FLOW_NODE",
+        "IX_FLOW_STATE_DIR",
         "IX_HOME",
         "IX_SCHEMA_PATH",
         "QUOIN_MODULE_PATHS",
@@ -1022,10 +1083,11 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
         "Z3_BIN",
         "no_proxy",
     ];
-    const WITHHELD: [&str; 5] = [
+    const WITHHELD: [&str; 6] = [
         "CARGO_REGISTRY_TOKEN",
         "GH_TOKEN",
         "GITHUB_TOKEN",
+        "IX_FLOW_BINARY",
         "IX_GHCR_TOKEN",
         "QUOIN_UNLISTED",
     ];
@@ -1042,15 +1104,10 @@ fn tool_modules_receive_their_settings_only_from_a_first_party_or_linked_source(
 
     for root in ["quire", "quoin"] {
         let id = format!("agent-ix/{root}");
-        // An operator can register any source as `agent-ix`. The default build
-        // installs nothing from it.
-        let installed = catalog_install(&site, &id);
-        if cfg!(feature = "catalog-writer") {
-            success(&installed);
-            assert_eq!(site.received(root, &set), common, "{root}");
-        } else {
-            refused_catalog_install(&installed);
-        }
+        // An operator can register any source as `agent-ix`, so the publisher
+        // alone assigns no setting to its modules.
+        success(&catalog_install(&site, &id));
+        assert_eq!(site.received(root, &set), common, "{root}");
         link_recorder(&site, &id, &[root]);
         let received = site.received(root, &set);
         let additional: Vec<_> = received.difference(&common).map(String::as_str).collect();

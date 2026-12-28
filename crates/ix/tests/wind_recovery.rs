@@ -11,18 +11,31 @@
     reason = "a missing member of a JSON report reads as null"
 )]
 
+#[path = "support/approval.rs"]
+#[allow(dead_code, reason = "one of two helpers is used")]
+mod approval;
+#[path = "support/no_charts.rs"]
+mod no_charts;
+#[path = "support/package.rs"]
+mod package;
 #[path = "wind_recovery/records.rs"]
 mod records;
+#[path = "support/stack.rs"]
+#[allow(dead_code, reason = "one profile of the synthetic stack is deployed")]
+mod stack;
 
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ix_marketplace::CatalogSources;
+use ix_trace_rs::trace;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -82,10 +95,14 @@ struct Lab {
     repo: String,
     cluster: Cluster,
     evidence: PathBuf,
+    /// Whether `ix local ephemeral run` makes and deletes the clusters.
+    throwaway: bool,
+    /// The run that holds the current throwaway cluster.
+    holder: Option<Child>,
 }
 
 impl Lab {
-    fn create() -> Test<Self> {
+    fn create(throwaway: bool) -> Test<Self> {
         let inputs = PathBuf::from(env::var("IX_WIND_INPUTS")?).canonicalize()?;
         let root = TempDir::new()?;
         let name = format!(
@@ -107,6 +124,8 @@ impl Lab {
             repo: fixture_repository()?,
             cluster: Cluster::Absent,
             evidence,
+            throwaway,
+            holder: None,
         };
         let tool = lab.inputs.join("ix");
         let report: Value =
@@ -157,13 +176,17 @@ impl Lab {
             .env("KUBECONFIG", self.path("config.yaml"))
             .env("IX_UPDATE_CHECK", "false")
             .env("IX_OFFICIAL_CATALOG", "off")
+            // A busy host can download the images slowly.
+            .env("IX_CERT_MANAGER_TIMEOUT_SECONDS", "900")
+            .env("IX_INGRESS_NGINX_TIMEOUT_SECONDS", "900")
+            .env("IX_CERT_WAIT_TIMEOUT_SECONDS", "600")
             .env("NO_COLOR", "1")
             .env("LC_ALL", "C");
         c
     }
     fn ix(&self, args: &[&str]) -> Test<String> {
         let mut c = self.cmd("timeout");
-        c.arg("600s")
+        c.arg("1800s")
             .arg(self.inputs.join("ix"))
             .arg("local")
             .args(args);
@@ -189,9 +212,27 @@ impl Lab {
         ]))
     }
     fn start(&mut self) -> Test {
+        assert!(matches!(self.cluster, Cluster::Absent));
+        if self.throwaway {
+            self.hold_throwaway()?;
+        } else {
+            self.create_cluster()?;
+        }
+        self.cluster = Cluster::Created;
+        let id = self.own_node()?;
+        self.cluster = Cluster::Owned(id);
+        run(self
+            .cmd("kind")
+            .args(["load", "image-archive"])
+            .arg(self.kit("wind-image.tar"))
+            .args(["--name", &self.name]))?;
+        Ok(())
+    }
+
+    fn create_cluster(&self) -> Test {
         let node = env::var("IX_WIND_NODE")?;
         run(self.cmd("docker").args(["image", "inspect", &node]))?;
-        assert!(self.nodes()?.is_empty() && matches!(self.cluster, Cluster::Absent));
+        assert!(self.nodes()?.is_empty());
         run(self
             .cmd("kind")
             .args([
@@ -206,14 +247,84 @@ impl Lab {
                 "--kubeconfig",
             ])
             .arg(self.path("config.yaml")))?;
-        self.cluster = Cluster::Created;
-        let id = self.own_node()?;
-        self.cluster = Cluster::Owned(id);
-        run(self
-            .cmd("kind")
-            .args(["load", "image-archive"])
-            .arg(self.kit("wind-image.tar"))
-            .args(["--name", &self.name]))?;
+        Ok(())
+    }
+
+    /// Install the synthetic stack, whose profile the throwaway runs deploy. Their init has no
+    /// default release.
+    fn install_stack(&self) -> Test {
+        let settings = self.path("config/ix/config.d");
+        fs::DirBuilder::new().mode(0o700).create(&settings)?;
+        // ix reads only a settings file that no other user can read.
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(settings.join("local.yaml"))?
+            .write_all(b"cluster:\n  defaultTags: []\n")?;
+        // The run names the configuration root to its children, so their cache is below it.
+        no_charts::store(&self.path("config/ix/cache"))?;
+        let catalog = self.path("catalog");
+        fs::create_dir(&catalog)?;
+        CatalogSources::new(self.path("config/ix/marketplace")).add(package::source(&catalog)?)?;
+        stack::publish_services(&catalog, "1.0.0")?;
+        stack::publish_stack(&catalog, "1.0.0", stack::API_DEFAULTS)?;
+        let mut install = self.cmd(self.inputs.join("ix"));
+        install.args(["install", stack::STACK]);
+        let installed = approval::answer(install, "y");
+        assert!(installed.status.success(), "{installed:?}");
+        Ok(())
+    }
+
+    /// Start one throwaway run, whose command waits while the drill uses the cluster.
+    fn hold_throwaway(&mut self) -> Test {
+        let ready = self.path("ready");
+        let mut child = self
+            .cmd(self.inputs.join("ix"))
+            .args(["local", "ephemeral", "run", "--skip-auth", "--logs-dir"])
+            .arg(self.evidence.join("throwaway-logs"))
+            .args(["--profile", &format!("{}:development", stack::STACK)])
+            .args(["--", "/bin/sh", "-c"])
+            .arg("cp \"$KUBECONFIG\" \"$LAB_CONFIG\" && echo \"$IX_KIND_CLUSTER_NAME\" > \"$READY.new\" && mv \"$READY.new\" \"$READY\" && while ! test -e \"$LOST\"; do sleep 1; done")
+            .env("LAB_CONFIG", self.path("config.yaml"))
+            .env("READY", &ready)
+            .env("LOST", self.path("lost"))
+            // The value has the form of a token and opens nothing.
+            .env("IX_GHCR_TOKEN", "synthetic")
+            .env_remove("IX_KIND_CLUSTER_NAME")
+            .env_remove("KUBECONFIG")
+            .stdin(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_mins(30);
+        while !ready.try_exists()? {
+            if let Some(status) = child.try_wait()? {
+                return Err(format!("the throwaway run ended early: {status}").into());
+            }
+            if Instant::now() >= deadline {
+                self.holder = Some(child);
+                return Err("the throwaway run did not start its command".into());
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+        self.holder = Some(child);
+        fs::read_to_string(&ready)?
+            .trim()
+            .clone_into(&mut self.name);
+        assert!(self.name.starts_with("ix-e2e-"), "{}", self.name);
+        eprintln!("Throwaway cluster {}", self.name);
+        Ok(())
+    }
+
+    /// End the current throwaway run, which deletes its cluster.
+    fn release_throwaway(&mut self) -> Test {
+        let Some(mut child) = self.holder.take() else {
+            return Ok(());
+        };
+        fs::write(self.path("lost"), "")?;
+        let status = child.wait()?;
+        fs::remove_file(self.path("lost"))?;
+        let _ = fs::remove_file(self.path("ready"));
+        assert!(status.success(), "the throwaway run failed: {status}");
         Ok(())
     }
     fn own_node(&self) -> Test<String> {
@@ -243,7 +354,11 @@ impl Lab {
 
     fn down(&mut self) -> Test {
         self.own_node()?;
-        self.ix(&["cluster", "down", "--yes"])?;
+        if self.throwaway {
+            self.release_throwaway()?;
+        } else {
+            self.ix(&["cluster", "down", "--yes"])?;
+        }
         assert_eq!(self.nodes()?, "");
         self.cluster = Cluster::Absent;
         Ok(())
@@ -581,6 +696,14 @@ fn unrelated_key_errors_do_not_count_as_the_expected_refusal() -> Test {
 
 impl Drop for Lab {
     fn drop(&mut self) {
+        if self.throwaway {
+            if let Err(error) = self.release_throwaway() {
+                eprintln!("{error}");
+            }
+            // This deletes only a cluster that a run of this home left behind.
+            let _ = self.ix(&["ephemeral", "cleanup"]);
+            return;
+        }
         if matches!(self.cluster, Cluster::Absent) {
             return;
         }
@@ -616,15 +739,28 @@ impl Drop for Lab {
 #[test]
 #[ignore = "dedicated offline Docker runner, see docs/wind-recovery.md"]
 fn wind_recovery_after_cluster_loss() -> Test {
-    let mut lab = Lab::create()?;
+    Lab::create(false)?.both_plans()
+}
 
-    lab.signer()?;
-    let failed = lab.drill(None)?;
-    let passed = lab.drill(Some(&failed))?;
-    lab.evidence(&failed, &passed)
+/// The same drill, in clusters that `ix local ephemeral run` makes. The end of one run is the
+/// loss of its cluster, and the recovery takes place in the cluster of the next run.
+#[test]
+#[ignore = "dedicated Docker runner, see docs/wind-recovery.md"]
+#[trace("FR-185-AC-1")]
+fn wind_recovery_in_throwaway_clusters() -> Test {
+    let mut lab = Lab::create(true)?;
+    lab.install_stack()?;
+    lab.both_plans()
 }
 
 impl Lab {
+    fn both_plans(&mut self) -> Test {
+        self.signer()?;
+        let failed = self.drill(None)?;
+        let passed = self.drill(Some(&failed))?;
+        self.evidence(&failed, &passed)
+    }
+
     /// The export stays in the test process. Neither tar stream goes into evidence.
     #[expect(
         clippy::too_many_lines,
@@ -683,12 +819,12 @@ impl Lab {
         } else {
             first.elapsed()
         };
-        let old = self.own_node()?;
+        let old = format!("{}, node {}", self.name, self.own_node()?);
         self.down()?;
         let plan = self.query(&folder, false)?;
         let steps = records::order(&self.repo, &plan, corrected)?;
         self.start()?;
-        let new = self.own_node()?;
+        let new = format!("{}, node {}", self.name, self.own_node()?);
         assert_ne!(old, new);
         self.up(true)?;
         let cluster = records::utc()?;

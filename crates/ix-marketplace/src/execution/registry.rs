@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ix_module::manifest::{
     AdmittedModule, CommandContribution, CommandRoute, DispatchMode, ModuleId,
@@ -13,7 +13,7 @@ use ix_module::manifest::{
 use ix_module::protocol::{BrokerFailure, Operation};
 use ix_trace_rs::implements;
 
-use super::authority::{self, RouteAuthority};
+use super::authority::{self, RetainedArtifact, RouteAuthority};
 use super::broker::OperationProvider;
 use super::error::ExecutionError;
 use super::supervise::Supervised;
@@ -241,6 +241,20 @@ impl<'a> ModuleCommand<'a> {
     }
 }
 
+/// The executable of an admitted route. Its artifact stays pinned until this is dropped.
+pub struct PinnedProgram {
+    path: PathBuf,
+    _artifact: Box<dyn RetainedArtifact>,
+}
+
+impl PinnedProgram {
+    /// Return the path of the executable in the retained artifact.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// One admitted executable route.
 #[derive(Clone, Copy)]
 pub struct ModuleRoute<'a> {
@@ -288,12 +302,36 @@ impl<'a> ModuleRoute<'a> {
         &self,
         spawn: impl FnOnce(&Path) -> Result<Supervised, ExecutionError>,
     ) -> Result<Supervised, ExecutionError> {
-        let entrypoint = self
-            .command
+        authority::launch(
+            self.command.authority,
+            self.route,
+            self.entrypoint()?,
+            spawn,
+        )
+    }
+
+    /// Pin the route's executable for a program that starts it by path.
+    ///
+    /// The authority checks the route as for a start of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the authority's denial.
+    #[implements("FR-187-AC-6")]
+    pub fn pin(&self) -> Result<PinnedProgram, ExecutionError> {
+        let program = self.entrypoint()?;
+        let artifact = authority::pin(self.command.authority, self.route, program)?;
+        Ok(PinnedProgram {
+            path: program.to_owned(),
+            _artifact: artifact,
+        })
+    }
+
+    fn entrypoint(&self) -> Result<&'a Path, ExecutionError> {
+        self.command
             .module
             .entrypoint(&self.route.executable.entrypoint)
-            .ok_or(ExecutionError::Denied(BrokerFailure::ArtifactMismatch))?;
-        authority::launch(self.command.authority, self.route, entrypoint, spawn)
+            .ok_or(ExecutionError::Denied(BrokerFailure::ArtifactMismatch))
     }
 
     pub(super) fn protocol(&self) -> Option<u32> {

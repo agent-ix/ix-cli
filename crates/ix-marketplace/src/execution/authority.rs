@@ -101,6 +101,25 @@ pub(super) fn launch(
     }
 }
 
+/// Pin the artifact of an admitted entrypoint after the authority's checks.
+pub(super) fn pin(
+    authority: &dyn RouteAuthority,
+    route: &CommandRoute,
+    entrypoint: &Path,
+) -> Result<Box<dyn RetainedArtifact>, ExecutionError> {
+    let mut contained = false;
+    let artifact = authority
+        .launch(route, &mut |artifact| {
+            contained = contains(artifact, entrypoint);
+        })
+        .map_err(ExecutionError::Denied)?;
+    if contained {
+        Ok(artifact)
+    } else {
+        Err(ExecutionError::Denied(BrokerFailure::ArtifactMismatch))
+    }
+}
+
 fn contains(artifact: &Path, entrypoint: &Path) -> bool {
     // Admission returned a canonical entrypoint.
     artifact

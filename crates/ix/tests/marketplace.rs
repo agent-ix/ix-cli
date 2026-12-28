@@ -29,7 +29,7 @@ use ix_marketplace::{
 };
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 const HOST: &str = env!("CARGO_BIN_EXE_ix");
 const INDEX: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/alpha.json");
@@ -412,8 +412,8 @@ fn publish_command(directory: &Path, name: &str) {
 }
 
 #[cfg(unix)]
-fn publish_as(directory: &Path, publisher: &str, name: &str) {
-    let manifest = format!(
+fn command_manifest(publisher: &str, name: &str) -> String {
+    format!(
         r#"
         manifest_version = 1
         id = "{publisher}/{name}"
@@ -426,7 +426,12 @@ fn publish_as(directory: &Path, publisher: &str, name: &str) {
           {{ path = [], help = "Run", executable = {{ entrypoint = "bin/run", mode = "passthrough" }} }},
         ]
     "#
-    );
+    )
+}
+
+#[cfg(unix)]
+fn publish_as(directory: &Path, publisher: &str, name: &str) {
+    let manifest = command_manifest(publisher, name);
     let program = b"#!/bin/sh\necho \"schemas=$IX_SCHEMA_PATH token=$GITHUB_TOKEN\"\n";
     package::publish_files(directory, &manifest, &[("bin/run", program, 0o500)], &[])
         .expect("publish");
@@ -475,6 +480,18 @@ fn install_online<F: PackageFetcher>(
     cache: &CatalogCache,
     fetcher: &F,
     names: &[&str],
+) -> Result<(), ix_marketplace::lifecycle::LifecycleError> {
+    install_online_approved(root, cache, fetcher, names, None)
+}
+
+/// Install as an operator at a terminal does, or only with the approval of `release` in advance.
+#[cfg(unix)]
+fn install_online_approved<F: PackageFetcher>(
+    root: &Path,
+    cache: &CatalogCache,
+    fetcher: &F,
+    names: &[&str],
+    release: Option<&str>,
 ) -> Result<(), ix_marketplace::lifecycle::LifecycleError> {
     let sources = [CatalogSource::official().expect("official")];
     let platform = TargetPlatform::try_new(&format!("{OS}/{ARCH}")).expect("platform");
@@ -552,7 +569,13 @@ fn install_online<F: PackageFetcher>(
     let encoded = plan.lock().encode().expect("encode");
     let replay = ix_marketplace::ResolutionLock::decode(&encoded, &scope).expect("decode");
     let plan = installer.plan(replay, true, None).expect("replay");
-    let approval = plan.authorize(|_| true).expect("approval");
+    let approved = match release {
+        Some(release) => {
+            installer.approved_in_advance(&plan, &release.parse().expect("release"))?
+        }
+        None => true,
+    };
+    let approval = plan.authorize(|_| approved)?;
     authority.trust_install(&plan, &approval)?;
     installer
         .install(
@@ -565,43 +588,9 @@ fn install_online<F: PackageFetcher>(
         .map(|_| ())
 }
 
-/// The default build refuses the install before it can record trust or request a package.
-#[cfg(all(unix, not(feature = "catalog-writer")))]
-#[trace("FR-060-AC-7")]
-#[test]
-fn an_online_catalog_install_is_refused_without_trust_package_requests_or_receipts() {
-    let published = tempdir().expect("published directory");
-    publish_command(published.path(), "quire");
-    let root = tempdir().expect("user root");
-    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
-    let fetcher = Recorded {
-        published: Some(Published(published.path().to_owned())),
-        packages: Mutex::default(),
-    };
-    let refusal = install_online(root.path(), &cache, &fetcher, &["quire"]).expect_err("refusal");
-    assert_eq!(
-        refusal.code(),
-        ix_marketplace::lifecycle::LifecycleCode::RollbackIncompatible
-    );
-    assert_eq!(*fetcher.packages.lock().expect("package requests"), [""; 0]);
-    let scope = InstallScope::user(root.path()).expect("scope");
-    assert!(
-        AuthorityStore::new(&scope)
-            .listing()
-            .expect("authority")
-            .is_empty()
-    );
-    let listing = result(&ix_with(root.path(), "off", ["modules", "--json"]));
-    assert_eq!(listing, json!([]));
-}
-
 #[cfg(unix)]
 #[trace("FR-202-AC-4")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to reach the admission of a catalog module"
-)]
 fn an_outside_module_in_the_official_catalog_cannot_take_a_first_party_root() {
     let directory = tempdir().expect("published directory");
     publish_as(directory.path(), "copper", "board");
@@ -682,10 +671,6 @@ fn community_provenance_appears_in_an_offline_search() {
 #[cfg(unix)]
 #[trace("FR-202-AC-1", "FR-202-AC-4", "FR-072-AC-7")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install and list a community module"
-)]
 fn community_provenance_survives_selection_and_offline_listing() {
     let published = tempdir().expect("published directory");
     publish_two_meters(published.path());
@@ -723,10 +708,6 @@ impl<F: CatalogFetcher> CatalogFetcher for Shared<'_, F> {
 #[cfg(unix)]
 #[trace("FR-116-AC-4", "FR-187-AC-1")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
     let bundle = tempdir().expect("bundled catalog");
     publish_command(bundle.path(), "quire");
@@ -769,6 +750,59 @@ fn an_online_install_requests_only_what_the_bundled_catalog_lacks() {
     }
 }
 
+#[cfg(unix)]
+#[trace("FR-187-AC-2", "FR-060-AC-11")]
+#[test]
+fn an_online_approval_in_advance_covers_only_the_bundled_artifacts() {
+    let bundle = tempdir().expect("bundled catalog");
+    publish_command(bundle.path(), "quire");
+    let same = tempdir().expect("published directory");
+    publish_command(same.path(), "quire");
+    // The network catalog lists other content as the same version.
+    let other = tempdir().expect("published directory");
+    let manifest = command_manifest("agent-ix", "quire");
+    package::publish_files(
+        other.path(),
+        &manifest,
+        &[("bin/run", b"#!/bin/sh\n", 0o500)],
+        &[],
+    )
+    .expect("publish");
+
+    let served = |directory: &TempDir| Some(Published(directory.path().to_owned()));
+    for (published, installs) in [(None, true), (served(&same), true), (served(&other), false)] {
+        let root = tempdir().expect("user root");
+        let cache =
+            CatalogCache::new(root.path().join("cache/marketplace")).with_bundle(bundle.path());
+        let fetcher = Recorded {
+            published,
+            packages: Mutex::default(),
+        };
+        let release = Some("agent-ix/quire@1.0.0");
+        let refusal = install_online_approved(root.path(), &cache, &fetcher, &["quire"], release)
+            .err()
+            .map(|error| error.code());
+        assert_eq!(
+            refusal,
+            (!installs).then_some(ix_marketplace::lifecycle::LifecycleCode::ApprovalRequired)
+        );
+        let requested = fetcher.packages.lock().expect("package requests");
+        assert!(requested.is_empty(), "{requested:?}");
+        let modules = result(&ix_with(root.path(), "on", ["modules", "--json"]));
+        assert_eq!(
+            modules.as_array().map(Vec::len),
+            Some(usize::from(installs))
+        );
+        let authority = result(&ix_with(
+            root.path(),
+            "on",
+            ["modules", "authority", "--json"],
+        ));
+        let trust = authority["trust"].as_array().map(Vec::len);
+        assert_eq!(trust, Some(usize::from(installs)));
+    }
+}
+
 /// Publish a command through a source list whose package is in a GitHub release.
 #[cfg(unix)]
 fn publish_release(directory: &Path, name: &str) {
@@ -803,10 +837,6 @@ fn publish_release(directory: &Path, name: &str) {
 #[cfg(unix)]
 #[trace("FR-116-AC-5", "FR-116-AC-7", "FR-186-AC-7")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn a_source_list_release_installs_from_its_github_release_and_runs() {
     let published = tempdir().expect("published directory");
     publish_release(published.path(), "quire");
@@ -846,6 +876,73 @@ fn a_source_list_release_installs_from_its_github_release_and_runs() {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"schemas= token=\n");
     }
+}
+
+#[cfg(unix)]
+#[trace("FR-116-AC-5", "FR-116-AC-7", "FR-186-AC-7")]
+#[test]
+fn a_release_of_another_publisher_installs_from_its_listed_repository_and_runs() {
+    let published = tempdir().expect("published directory");
+    let release = published.path().join("release");
+    fs::create_dir(&release).expect("release directory");
+    publish_as(&release, "acme", "hello");
+    let index: Value =
+        serde_json::from_slice(&fs::read(release.join(INDEX_FILENAME)).expect("packaged index"))
+            .expect("JSON");
+    let entry = &index["entries"][0];
+    let list = published.path().join("catalog.json");
+    let write = |entry_packages: Option<Value>| {
+        let mut module = json!({
+            "name": "hello", "group": "Community", "description": "Greets.",
+            "ix": {"module": "hello", "publisher": "acme", "published": {
+                "version": entry["version"], "release": entry["release"],
+                "review": {"reviewer": "A. Reviewer", "date": "2027-01-15"},
+            }},
+        });
+        if let Some(packages) = entry_packages {
+            module["packages"] = packages;
+        }
+        let source = json!({
+            "plugins": [], "modules": [module],
+            "publishers": [
+                {"name": "acme", "repository": "https://github.com/acme-org/ix-modules"},
+            ],
+        });
+        fs::write(&list, source.to_string()).expect("source list");
+        let config = tempdir().expect("user root");
+        ix(
+            config.path(),
+            [
+                OsStr::new("marketplace"),
+                OsStr::new("index"),
+                list.as_os_str(),
+                OsStr::new("--output-dir"),
+                published.path().as_os_str(),
+                OsStr::new("--from-source-list"),
+            ],
+        )
+    };
+    // The entry cannot choose the repository, also when it names the listed one.
+    let packages = json!({"repository": "acme-org/ix-modules", "tag": "v1.0.0"});
+    let refused = write(Some(packages));
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(!published.path().join(INDEX_FILENAME).exists());
+    success(&write(None));
+
+    let root = tempdir().expect("user root");
+    let cache = CatalogCache::new(root.path().join("cache/marketplace"));
+    let fetcher = Recorded {
+        published: Some(Published(published.path().to_owned())),
+        packages: Mutex::default(),
+    };
+    install_online(root.path(), &cache, &fetcher, &["acme/hello"]).expect("install");
+    assert_eq!(
+        *fetcher.packages.lock().expect("package requests"),
+        ["acme-org/ix-modules@v1.0.0/hello-1.0.0.tar"]
+    );
+    let output = ix_with(root.path(), "on", ["hello"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"schemas= token=\n");
 }
 
 /// An index that names a real GitHub release, read over the native transport.
@@ -888,7 +985,7 @@ impl PackageFetcher for Live {
     }
 }
 
-/// Run with `--features catalog-writer -- --ignored` on a computer with network access.
+/// Run with `-- --ignored` on a computer with network access.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[trace("FR-116-AC-5")]
 #[test]
@@ -934,10 +1031,6 @@ fn a_fresh_root_lists_and_searches_the_official_source() {
 #[cfg(unix)]
 #[trace("FR-186-AC-1", "FR-201-AC-2")]
 #[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to install from the official source"
-)]
 fn a_fresh_root_installs_and_runs_a_first_party_module() {
     let published = tempdir().expect("published directory");
     publish_command(published.path(), "quire");

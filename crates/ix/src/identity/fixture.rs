@@ -345,6 +345,10 @@ impl Executor for Host {
         }
     }
 
+    fn pause(&self, duration: Duration) {
+        *self.elapsed.lock().unwrap_or_else(PoisonError::into_inner) += duration;
+    }
+
     fn now(&self) -> Instant {
         self.start + *self.elapsed.lock().unwrap_or_else(PoisonError::into_inner)
     }

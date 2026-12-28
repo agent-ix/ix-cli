@@ -21,6 +21,7 @@ use ix_trace_rs::trace;
 use tempfile::TempDir;
 
 mod public_credentials;
+mod shared;
 
 use super::*;
 

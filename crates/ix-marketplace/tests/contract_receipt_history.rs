@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! A process can witness displacement even though the v1 generation omits that history.
-//! Keep the FR-208-AC-1/2 new-writer claims open until the rollback reader can admit them.
+//! The states that events and listings report for the same retained receipts.
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
 
@@ -17,8 +16,8 @@ use std::fs;
 
 use fixture::{Fixture, Package, files};
 use ix_marketplace::lifecycle::{
-    ArtifactAccess, HistoryReason, ModuleLifecycleEvent as Event, ModulePhase, ModuleReport,
-    ReceiptAction, ReceiptId, ReceiptState, Uninterrupted,
+    ArtifactAccess, ModuleLifecycleEvent as Event, ModulePhase, ModuleReport, ReceiptAction,
+    ReceiptId, ReceiptState, Uninterrupted,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -44,8 +43,8 @@ fn retain(site: &Fixture, name: &str, activate: bool) -> ReceiptId {
 }
 
 #[test]
-#[trace("FR-208-AC-4", "FR-062-AC-4", "FR-207-AC-1")]
-fn rollback_proves_displacement_but_reopening_v1_cannot_distinguish_two_inactive_histories() {
+#[trace("FR-208-AC-2", "FR-062-AC-4", "FR-207-AC-1")]
+fn a_rollback_reports_and_records_the_same_two_transitions() {
     let site = Fixture::new();
     let first = retain(&site, "first", true);
     let original_activation = site
@@ -79,29 +78,26 @@ fn rollback_proves_displacement_but_reopening_v1_cannot_distinguish_two_inactive
         changes,
         [
             (Some(second), ModulePhase::Active, ModulePhase::Superseded),
-            (Some(first), ModulePhase::Unknown, ModulePhase::Active),
+            (Some(first), ModulePhase::Superseded, ModulePhase::Active),
         ]
     );
     let original = files(&site.root);
     let (scope, rows) = site.installer().list_snapshot().unwrap();
     assert_eq!(scope.generation(), result.generation);
     assert_eq!(rows.len(), 3);
-    for id in [first, never_selected, second] {
+    for (id, state, wire) in [
+        (first, ReceiptState::Active, "active"),
+        (never_selected, ReceiptState::Installed, "installed"),
+        (second, ReceiptState::Superseded, "superseded"),
+    ] {
         let row = rows.iter().find(|row| row.receipt == id).unwrap();
-        let wire = serde_json::to_value(row).unwrap();
-        if id == first {
-            assert!(row.activation.is_some());
-            assert_ne!(row.activation, Some(original_activation));
-            assert_eq!(row.state, ReceiptState::Active);
-            assert_eq!(wire["state"], "active");
-            assert!(wire.get("reason").is_none());
-        } else {
-            assert!(row.activation.is_none());
-            assert_eq!(row.state, ReceiptState::Unknown);
-            assert_eq!(row.reason, Some(HistoryReason::HistoryUnrecorded));
-            assert_eq!(wire["state"], "unknown");
-            assert_eq!(wire["reason"], "history_unrecorded");
-        }
+        assert_eq!(row.state, state);
+        assert_eq!(row.reason, None);
+        assert_eq!(row.activation.is_some(), id == first);
+        assert_ne!(row.activation, Some(original_activation));
+        let row = serde_json::to_value(row).unwrap();
+        assert_eq!(row["state"], wire);
+        assert!(row.get("reason").is_none());
     }
     assert_eq!(files(&site.root), original);
 }
@@ -157,8 +153,8 @@ fn assert_status(
     assert_eq!(first["ineligible"], code);
     assert!(first.get("reason").is_none());
     assert_eq!(second["receipt"], json!(inactive));
-    assert_eq!(second["state"], "unknown");
-    assert_eq!(second["reason"], "history_unrecorded");
+    assert_eq!(second["state"], "installed");
+    assert!(second.get("reason").is_none());
     assert_eq!(second.get("activation"), Some(&serde_json::Value::Null));
     assert_eq!(second.get("ineligible"), Some(&serde_json::Value::Null));
     assert_eq!(files(&site.root), before);

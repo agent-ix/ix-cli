@@ -58,19 +58,24 @@ pub(crate) fn configured_sources(root: &Path) -> Result<Vec<CatalogSource>, Cata
 /// The snapshots of this configuration, with the catalog that this distribution carries.
 ///
 /// A distribution carries its catalog in the directory `ix-catalog` beside the `ix` executable.
-#[implements("FR-186-AC-6", "FR-187-AC-1")]
-pub(crate) fn catalog_cache(roots: &ConfigRoots) -> CatalogCache {
+#[implements("FR-186-AC-6", "FR-187-AC-1", "FR-202-AC-6")]
+pub(crate) fn catalog_cache(roots: &ConfigRoots) -> Result<CatalogCache, CatalogError> {
     let mut reserved = crate::routes::reserved_roots();
     reserved.extend(crate::optional::reserved_routes().into_keys().flatten());
     reserved.extend(["quire", "quoin", "assurance", "signet", "fsl"].map(str::to_owned));
     let cache = CatalogCache::new(roots.cache().join("marketplace"))
-        .with_assignment_policy(Vec::new(), reserved)
+        .with_assignment_policy(CatalogSource::private_endpoints()?, reserved)
         .with_registry(roots.user().join("marketplace"));
-    let executable = std::env::current_exe().and_then(|path| path.canonicalize());
-    match executable.ok().as_deref().and_then(Path::parent) {
-        Some(directory) => cache.with_bundle(directory.join("ix-catalog")),
+    Ok(match distribution_catalog() {
+        Some(directory) => cache.with_bundle(directory),
         None => cache,
-    }
+    })
+}
+
+/// Where this distribution carries its catalog, whether or not the directory exists.
+pub(crate) fn distribution_catalog() -> Option<PathBuf> {
+    let executable = std::env::current_exe().and_then(|path| path.canonicalize());
+    Some(executable.ok()?.parent()?.join("ix-catalog"))
 }
 
 /// Lazy credential port. Public and cached reads leave the session uninitialized.

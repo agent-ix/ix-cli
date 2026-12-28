@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Cached discovery, exact approval and activation publication during the rollback window.
+//! Cached discovery, exact approval and activation publication.
 
 #![cfg(unix)]
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
@@ -165,17 +165,12 @@ fn a_cached_match_without_bytes_cannot_secure_approval_or_write_state() {
         denied.err().unwrap().code(),
         LifecycleCode::ApprovalRequired
     );
-    #[cfg(not(feature = "catalog-writer-draft"))]
-    assert_eq!(
-        plan.check_rollback().unwrap_err().code(),
-        LifecycleCode::RollbackIncompatible
-    );
     assert_eq!(
         authority
             .trust(&plan.requests().collect::<Vec<_>>())
             .unwrap_err()
             .code(),
-        LifecycleCode::RollbackIncompatible
+        LifecycleCode::ApprovalRequired
     );
     assert_eq!(files(&fixture.root), before);
 }

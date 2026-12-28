@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use ix_trace_rs::implements;
 use zeroize::Zeroizing;
 
+use crate::tools::Limits;
 use crate::{Context, Error, ErrorCode};
 
 /// A supervised provider executable.
@@ -35,7 +36,7 @@ pub enum Program {
 }
 
 impl Program {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Docker => "docker",
             Self::Kind => "kind",
@@ -145,6 +146,14 @@ pub trait Executor {
     /// Returns an interruption diagnostic.
     fn check_cancelled(&self) -> Result<(), Error>;
 
+    /// Make one program available, so that its absence is reported before any effect.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the program is neither installed nor obtainable.
+    fn obtain(&self, _program: Program) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Read the monotonic clock that bounds waits between provider requests.
     fn now(&self) -> Instant {
         Instant::now()
@@ -166,7 +175,7 @@ impl Cancellation {
         self.0.store(true, Ordering::Relaxed);
     }
 
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         if self.0.load(Ordering::Relaxed) {
             Err(Error::interrupted())
         } else {
@@ -178,6 +187,7 @@ impl Cancellation {
 /// Native supervised process executor.
 pub struct SystemExecutor {
     cancelled: Cancellation,
+    offline: bool,
     #[cfg(unix)]
     signals: Vec<signal_hook::SigId>,
 }
@@ -188,6 +198,7 @@ impl SystemExecutor {
     pub const fn new(cancelled: Cancellation) -> Self {
         Self {
             cancelled,
+            offline: false,
             #[cfg(unix)]
             signals: Vec::new(),
         }
@@ -212,6 +223,34 @@ impl SystemExecutor {
         }
         Ok(executor)
     }
+
+    /// Whether to refuse the download of a cluster program that the machine lacks.
+    #[must_use]
+    pub const fn offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    fn executable(&self, program: Program) -> Result<OsString, Error> {
+        crate::tools::executable(program, self.offline, self.limits(None))
+    }
+
+    const fn limits(&self, deadline: Option<Instant>) -> Limits<'_> {
+        Limits {
+            cancelled: &self.cancelled,
+            deadline,
+            download: None,
+        }
+    }
+
+    /// The search path of this process, extended so that it has every cluster program.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if a program is neither installed nor obtainable, and a timeout at
+    /// `deadline`.
+    pub fn search_path(&self, deadline: Option<Instant>) -> Result<OsString, Error> {
+        crate::tools::search_path(self.offline, self.limits(deadline))
+    }
 }
 
 #[cfg(unix)]
@@ -230,7 +269,8 @@ impl Executor for SystemExecutor {
         #[cfg(unix)]
         {
             let capture_errors = request.program == Program::Kubectl;
-            let mut capture = unix::execute(&self.cancelled, request, capture_errors)?;
+            let program = self.executable(request.program)?;
+            let mut capture = unix::execute(&self.cancelled, &program, request, capture_errors)?;
             Ok(CommandResult {
                 code: capture.code,
                 stdout: std::mem::take(&mut *capture.stdout),
@@ -254,7 +294,8 @@ impl Executor for SystemExecutor {
         self.check_cancelled()?;
         #[cfg(unix)]
         {
-            unix::execute(&self.cancelled, request, true)
+            let program = self.executable(request.program)?;
+            unix::execute(&self.cancelled, &program, request, true)
         }
         #[cfg(not(unix))]
         {
@@ -285,6 +326,11 @@ impl Executor for SystemExecutor {
         self.cancelled.check()
     }
 
+    #[implements("FR-216-AC-4")]
+    fn obtain(&self, program: Program) -> Result<(), Error> {
+        self.executable(program).map(drop)
+    }
+
     #[implements("FR-068-AC-4")]
     fn api_readiness(&self, context: &Context, timeout: Duration) -> Result<ApiReadiness, Error> {
         self.check_cancelled()?;
@@ -297,6 +343,7 @@ impl Executor for SystemExecutor {
 
 #[cfg(unix)]
 mod unix {
+    use std::ffi::OsStr;
     use std::io::{self, Read, Write};
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, Command, Stdio};
@@ -315,22 +362,25 @@ mod unix {
 
     pub(super) fn execute(
         cancelled: &Cancellation,
+        program: &OsStr,
         request: CommandRequest<'_>,
         capture_errors: bool,
     ) -> Result<ProtectedCommandResult, Error> {
-        let mut child = command(&request, capture_errors).spawn().map_err(|_| {
-            Error::new(
-                ErrorCode::Provider,
-                format!("Could not start {}.", request.program.name()),
-            )
-        })?;
+        let mut child = command(program, &request, capture_errors)
+            .spawn()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Provider,
+                    format!("Could not start {}.", request.program.name()),
+                )
+            })?;
         supervise_and_reap(cancelled, &mut child, &request)
     }
 
     /// Program, arguments and environment of one request.
     #[implements("FR-106-AC-3")]
-    fn command(request: &CommandRequest<'_>, capture_errors: bool) -> Command {
-        let mut command = Command::new(request.program.name());
+    fn command(program: &OsStr, request: &CommandRequest<'_>, capture_errors: bool) -> Command {
+        let mut command = Command::new(program);
         command
             .args(request.args)
             .process_group(0)
@@ -526,8 +576,8 @@ mod unix {
         use crate::{Executor as _, SystemExecutor};
 
         use super::{
-            Cancellation, Command, CommandRequest, Duration, ErrorCode, Program, Stdio, command,
-            supervise_and_reap,
+            Cancellation, Command, CommandRequest, Duration, ErrorCode, OsStr, Program, Stdio,
+            command, supervise_and_reap,
         };
 
         #[test]
@@ -541,8 +591,8 @@ mod unix {
                 kubeconfig: None,
                 timeout: Duration::from_secs(1),
             };
-            let removed = |program| {
-                command(&request(program), false)
+            let removed = |program: Program| {
+                command(OsStr::new(program.name()), &request(program), false)
                     .get_envs()
                     .filter(|(_, value)| value.is_none())
                     .filter_map(|(name, _)| name.to_str().map(str::to_owned))

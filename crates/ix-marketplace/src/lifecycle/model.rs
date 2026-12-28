@@ -84,8 +84,6 @@ lifecycle_codes! {
     RetirementUnconfirmed => "retirement_unconfirmed",
     /// Persisted state is malformed or inconsistent.
     StateInvalid => "state_invalid",
-    /// The pinned rollback reader cannot preserve this publication's authority.
-    RollbackIncompatible => "rollback_incompatible",
     /// Storage cannot provide the required guarantees.
     StorageUnavailable => "storage_unavailable",
     /// Cancellation arrived before publication.
@@ -368,6 +366,12 @@ pub trait ArtifactProvider {
     /// Registration to bind to this catalog receipt, independent of later registry edits.
     #[must_use]
     fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]>;
+
+    /// Whether the distribution itself carries the package of this exact artifact.
+    #[must_use]
+    fn is_bundled(&self, _request: ArtifactRequest<'_>) -> bool {
+        false
+    }
 
     /// Find the authoritative release declaration for the entire artifact identity.
     ///

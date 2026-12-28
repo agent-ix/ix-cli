@@ -11,7 +11,6 @@ use ix_trace_rs::implements;
 use semver::Version;
 
 use crate::index::{encode, index_invalid};
-use crate::lifecycle::window::CATALOG_WRITER;
 use crate::storage::{open_regular, publish_bytes, read_bounded};
 use crate::{
     ArtifactIdentity, CatalogError, CatalogErrorCode, CatalogIndex, ModuleId, Withdrawal,
@@ -82,16 +81,16 @@ fn read(directory: &Path, registration: &[u8; 32]) -> Result<Vec<Withdrawal>, Ca
 }
 
 /// The decisions that apply to an index, without a write.
-///
-/// The pinned reader cannot enforce a new ledger entry, so only the catalog writer
-/// accepts an index that adds one.
-#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7", "FR-060-AC-7")]
+#[implements("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7")]
 pub(crate) fn retained(
     directory: &Path,
     registration: &[u8; 32],
     index: &CatalogIndex,
 ) -> Result<Vec<Withdrawal>, CatalogError> {
-    pending(directory, registration, index).map(|(next, _)| next)
+    merge(
+        read(directory, registration)?,
+        index.declarations().withdrawals,
+    )
 }
 
 /// Record the decisions of an index before its snapshot is published.
@@ -103,35 +102,13 @@ pub(crate) fn record(
     registration: &[u8; 32],
     index: &CatalogIndex,
 ) -> Result<Vec<Withdrawal>, CatalogError> {
-    let (next, changed) = pending(directory, registration, index)?;
-    if changed {
+    let prior = read(directory, registration)?;
+    let next = merge(prior.clone(), index.declarations().withdrawals)?;
+    if next != prior {
         let bytes = encode(&next, MAX_DECISIONS)?;
         publish_bytes(directory, &path(directory, registration), &bytes)?;
     }
     Ok(next)
-}
-
-/// The merged decisions, and whether they differ from the ledger.
-fn pending(
-    directory: &Path,
-    registration: &[u8; 32],
-    index: &CatalogIndex,
-) -> Result<(Vec<Withdrawal>, bool), CatalogError> {
-    let prior = read(directory, registration)?;
-    let next = merge(prior.clone(), index.declarations().withdrawals)?;
-    let changed = next != prior;
-    if changed && !CATALOG_WRITER {
-        return Err(rollback_refusal());
-    }
-    Ok((next, changed))
-}
-
-#[implements("FR-060-AC-7")]
-pub(crate) fn rollback_refusal() -> CatalogError {
-    CatalogError::new(
-        CatalogErrorCode::RollbackIncompatible,
-        "The rollback reader rust-v0.1.0 cannot enforce catalog withdrawals.",
-    )
 }
 
 fn merge(
@@ -165,7 +142,6 @@ pub(crate) fn withdrawn(index: &CatalogIndex, module: &ModuleId, version: &Versi
 
 #[implements(
     "FR-060-AC-6",
-    "FR-060-AC-7",
     "FR-203-AC-2",
     "FR-203-AC-5",
     "FR-203-AC-6",
@@ -226,15 +202,10 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    #[cfg(not(feature = "catalog-writer-draft"))]
-    use super::decision;
-    use super::{path, record, retained};
-    #[cfg(not(feature = "catalog-writer-draft"))]
-    use crate::ArtifactIdentity;
-    use crate::CatalogIndex;
+    use super::{decision, path, record, retained};
+    use crate::{ArtifactIdentity, CatalogErrorCode, CatalogIndex};
 
     #[test]
-    #[cfg(feature = "catalog-writer-draft")]
     #[trace("FR-203-AC-3", "FR-203-AC-4", "FR-203-AC-7", "FR-060-AC-10")]
     fn the_writer_records_one_agreed_batch_and_reading_records_nothing() {
         let root = tempdir().unwrap();
@@ -286,7 +257,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "catalog-writer-draft"))]
     #[trace(
         "FR-203-AC-2",
         "FR-203-AC-4",
@@ -314,43 +284,38 @@ mod tests {
             let index = CatalogIndex::decode(json!({
                 "schema_version":1, "publisher":"fixture", "entries":[], "withdrawals":withdrawals
             }).to_string().as_bytes()).unwrap();
-            assert_eq!(
-                retained(&directory, &[1; 32], &index).is_err(),
-                record(&directory, &[1; 32], &index).is_err()
-            );
             record(&directory, &[1; 32], &index)
         };
         let active = || decision(root.path(), Some(&[1; 32]), &identity).unwrap();
         let mut original = item("1.0.0", "blocked", 1);
         original["replacement"] = json!("1.1.0");
-        let ledger = path(&directory, &[1; 32]);
-        let persisted =
-            |items: serde_json::Value| std::fs::write(&ledger, items.to_string()).unwrap();
-        assert_eq!(
-            update(json!([original])).unwrap_err().code(),
-            crate::CatalogErrorCode::RollbackIncompatible
-        );
-        assert!(!ledger.exists());
-        persisted(json!([original]));
+        update(json!([original])).unwrap();
         assert!(active().unwrap().to_string().contains("1.1.0"));
+        // The decision belongs to its exact registration.
         assert!(
             decision(root.path(), Some(&[2; 32]), &identity)
                 .unwrap()
                 .is_none()
         );
         assert!(decision(root.path(), None, &identity).unwrap().is_none());
+
+        // A withdrawn replacement is no longer offered.
         let later = item("1.1.0", "advisory", 1);
-        assert!(update(json!([later])).is_err());
-        persisted(json!([original, later]));
+        update(json!([later])).unwrap();
         let reason = active().unwrap().to_string();
         assert!(reason.contains("broken output"));
         assert!(reason.contains("No fixed version is available"));
+
+        // One conflicting revision also holds back the lift beside it.
         let lift = item("1.0.0", "lifted", 2);
-        assert!(update(json!([lift, item("1.1.0", "blocked", 1)])).is_err());
+        assert_eq!(
+            update(json!([lift, item("1.1.0", "blocked", 1)]))
+                .unwrap_err()
+                .code(),
+            CatalogErrorCode::IndexInvalid
+        );
         assert!(active().is_some());
-        assert!(update(json!([lift])).is_err());
-        assert!(active().is_some());
-        persisted(json!([lift, later]));
+        update(json!([lift])).unwrap();
         assert!(active().is_none());
     }
 }

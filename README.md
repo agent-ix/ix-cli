@@ -4,6 +4,16 @@
 
 The Agent IX command-line tool (`ix`). Optional modules add command groups to it.
 
+## Install
+
+```sh
+npm install -g @agent-ix/ix
+ix doctor
+```
+
+There are binaries for Linux and macOS, on x64 and arm64. On another platform, use the
+last TypeScript version, `@agent-ix/ix@0.10.3`.
+
 ## OpenShell
 
 Run an OpenShell sandbox with Docker using the [local setup guide](docs/openshell.md).
@@ -53,18 +63,16 @@ record stays on your computer. See [docs/telemetry.md](docs/telemetry.md).
 
 ## Local auth
 
-The first Rust release does not include a configured live identity backend.
-Its `ix local auth` command group is unavailable. The command and provider
-contract remain documented for integration work.
+`ix local auth` manages the users, invitations and tenants of your cluster's
+identity service. See [`docs/auth.md`](docs/auth.md) for the commands and for
+recovery.
 
-See [`docs/auth.md`](docs/auth.md) for the planned commands and recovery
-contract.
+### Operator privilege lifecycle
 
-### Planned operator privilege lifecycle
-
-For a later release with a configured identity backend, after `ix local init`
-seeds the admin user, **downgrade from cluster-admin to the operator-scoped
-kubeconfig**:
+User, invitation and tenant commands need the operator profile of the `auth`
+chart, which is off by default. [Enable it](docs/auth.md#enable-the-operator-profile)
+after `ix local init` creates the administrator. Then **downgrade from
+cluster-admin to the operator-scoped kubeconfig**:
 
 ```bash
 ix local auth kubeconfig issue --output ~/.kube/ix-local.yaml
@@ -73,8 +81,8 @@ export KUBECONFIG=~/.kube/ix-local.yaml
 
 This binds your shell to the `system:serviceaccount:system:ix-cli-admin`
 ServiceAccount. User, invitation and tenant commands run under that narrow
-grant. `kubeconfig issue`, `reset-admin` and `config` still need the
-cluster-admin kubeconfig.
+grant. `kubeconfig issue`, `kubeconfig rotate`, `reset-admin` and `config` still
+need the cluster-admin kubeconfig.
 
 Normative reference: `auth/spec/functional/FR-008-bootstrap-invite-process.md`
 §Operator Privilege Lifecycle.

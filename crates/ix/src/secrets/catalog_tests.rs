@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ix_cli_kit::Outcome;
 use ix_marketplace::{
     CatalogCache, CatalogFetcher, CatalogSourceId, GitRevision, HttpsEndpoint, LocalCatalogPath,
-    Marketplace, NativeFetcher, PublisherId, SearchMode, SearchRequest,
+    Marketplace, ModuleOrigin, NativeFetcher, PublisherId, SearchMode, SearchRequest,
 };
 use ix_secrets::{
     AgeStores, BackendMode, CredentialAddress, DeleteStatus, Presence, SecretValue, Session,
@@ -402,51 +402,6 @@ fn assembled_masked_provisioning_authorizes_only_the_registered_request() -> io:
 }
 
 #[test]
-#[cfg(not(feature = "catalog-writer"))]
-#[trace("FR-060-AC-7")]
-fn an_assembled_catalog_install_refuses_before_network_with_or_without_credentials()
--> io::Result<()> {
-    let fixture = Fixture::new()?;
-    let root = fixture.roots.user();
-    let reference = CatalogCredentialRef::try_new(REFERENCE).expect("fixture reference");
-    let source = private("fixture", "agent-ix", fixture.endpoint("/index"), reference);
-    registry(root)
-        .add(source.clone())
-        .expect("register fixture");
-    let check = || -> io::Result<()> {
-        let refused = assembled_command(root, "install-diagnostic", source.id())?.output()?;
-        let diagnostic = String::from_utf8_lossy(&refused.stderr);
-        assert_eq!(
-            refused.status.code(),
-            Some(i32::from(Outcome::Refused.code())),
-            "{diagnostic}"
-        );
-        let record: serde_json::Value =
-            serde_json::from_slice(&refused.stderr).map_err(io::Error::other)?;
-        assert_eq!(
-            record.get("kind").and_then(serde_json::Value::as_str),
-            Some("rollback_incompatible")
-        );
-        assert!(!diagnostic.contains(TOKEN));
-        assert!(!String::from_utf8_lossy(&refused.stdout).contains(TOKEN));
-        fixture.assert_no_request();
-        assert!(!root.join("module-lifecycle").try_exists()?);
-        Ok(())
-    };
-
-    check()?;
-    let input = format!("{TOKEN}\r");
-    let mut set = assembled_command(root, "set", source.id())?;
-    let provisioned = credential_pty::prompt(&mut set, Some(input.as_bytes()), TOKEN)?;
-    assert!(provisioned.status.success(), "{}", provisioned.terminal);
-    check()
-}
-
-#[test]
-#[cfg_attr(
-    not(feature = "catalog-writer"),
-    ignore = "needs an approved catalog writer to reach authenticated index and package reads"
-)]
 #[trace("FR-116-AC-3", "FR-083-AC-1", "FR-115-AC-2")]
 fn an_assembled_install_reads_a_private_catalog_with_its_stored_authorization() -> io::Result<()> {
     let fixture = Fixture::new()?;
@@ -1013,4 +968,65 @@ fn serve(listener: &TcpListener, response: &str, body: &[u8]) -> io::Result<Stri
     tls.write_all(body)?;
     tls.flush()?;
     String::from_utf8(request).map_err(io::Error::other)
+}
+
+/// Returns one fixed index for every source.
+struct FixedIndex(&'static [u8]);
+
+impl CatalogFetcher for FixedIndex {
+    fn fetch(&self, _: &CatalogSource) -> Result<Vec<u8>, CatalogError> {
+        Ok(self.0.to_vec())
+    }
+}
+
+#[test]
+#[trace("FR-202-AC-6")]
+fn the_host_takes_assignments_only_from_the_private_agent_ix_index() -> io::Result<()> {
+    const ASSIGNED: &[u8] = br#"{"schema_version":1,"publisher":"agent-ix",
+        "entries":[{"name":"meter","version":"1.0.0","contributions":["command"]}],
+        "assignments":[{"root":"meter","module":"agent-ix/meter","environment":["METER_HOME"]}]}"#;
+    let fixture = Fixture::new()?;
+    let read = |location: &str| {
+        let source = CatalogSource::new(
+            CatalogSourceId::try_new("operator").expect("synthetic source ID"),
+            PublisherId::try_new("agent-ix").expect("publisher"),
+            SourceLocation::Private {
+                endpoint: HttpsEndpoint::try_new(location).expect("endpoint"),
+                credential: None,
+            },
+        );
+        let cache = catalog_cache(&fixture.roots).expect("cache");
+        let report = Marketplace::try_new([source.clone()], cache.clone(), FixedIndex(ASSIGNED))
+            .expect("marketplace")
+            .search(SearchRequest {
+                query: None,
+                source: Some(source.id()),
+                mode: SearchMode::Refresh,
+                now: 1,
+            })
+            .expect("search");
+        (report, cache.assignments(&[source]).expect("assignments"))
+    };
+
+    let (report, assignments) =
+        read("https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/ix-index.json");
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let parties: Vec<_> = report.rows.iter().map(|row| row.party).collect();
+    assert_eq!(parties, [ModuleOrigin::FirstParty]);
+    let roots: Vec<_> = assignments
+        .iter()
+        .map(|(_, item)| item.root.as_str())
+        .collect();
+    assert_eq!(roots, ["meter"]);
+
+    let (report, assignments) =
+        read("https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/other/ix-index.json");
+    assert_eq!((report.rows.len(), assignments.len()), (0, 0));
+    let codes: Vec<_> = report
+        .failures
+        .iter()
+        .map(|failure| failure.error.code())
+        .collect();
+    assert_eq!(codes, [CatalogErrorCode::IndexInvalid]);
+    Ok(())
 }

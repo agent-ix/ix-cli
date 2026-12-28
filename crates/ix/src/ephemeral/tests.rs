@@ -3,13 +3,17 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
+use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ix_cluster::{Cancellation, HostPorts, SystemExecutor};
+use ix_cluster::{
+    ApiConnection, ApiReadiness, Cancellation, CommandRequest, CommandResult, Context, Error,
+    ErrorCode, Executor, HostPorts, Program, SystemExecutor,
+};
 use ix_config::ConfigRoots;
 use ix_trace_rs::trace;
 
@@ -224,7 +228,7 @@ fn a_time_limit_and_an_interrupt_end_every_descendant() -> Test {
     Ok(())
 }
 
-#[trace("FR-185-AC-8")]
+#[trace("FR-185-AC-8", "FR-216-AC-6")]
 #[test]
 fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
     let root = tempfile::tempdir()?;
@@ -238,10 +242,15 @@ fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
         })
     };
     let ports = HostPorts::resolve(Some("8080"), Some("8443"))?;
-    let by_default = selection(&claim, &roots(None)?, ports);
+    let by_default = selection(&claim, &roots(None)?, ports, "/bin".into());
     assert!(by_default.iter().all(|(name, _)| *name != "IX_CONFIG_ROOT"));
     let system = System {
-        variables: selection(&claim, &roots(Some(selected.as_os_str()))?, ports),
+        variables: selection(
+            &claim,
+            &roots(Some(selected.as_os_str()))?,
+            ports,
+            "/bin:/tools/kind".into(),
+        ),
         claim,
         places: Places {
             locks: root.path(),
@@ -254,6 +263,7 @@ fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
         command: Vec::new(),
         deadline: None,
         interrupts: &interrupts,
+        reader: &interrupts,
         logs: root.path().to_owned(),
     };
     let stage = system.init();
@@ -271,6 +281,7 @@ fn every_child_reads_the_selected_configuration_and_no_everyday_data() -> Test {
         };
         for (name, expected) in [
             ("IX_CONFIG_ROOT", selected.as_os_str()),
+            ("PATH", OsStr::new("/bin:/tools/kind")),
             ("KUBECONFIG", &kubeconfig),
             ("DOCKER_HOST", OsStr::new("unix:///run/docker.sock")),
             ("IX_KIND_CLUSTER_NAME", OsStr::new("ix-e2e-child")),
@@ -315,6 +326,118 @@ fn cleanup_selects_only_free_records_of_this_command() -> std::io::Result<()> {
         .collect();
     assert_eq!(names, ["ix-e2e-dead"]);
     drop(held);
+    Ok(())
+}
+
+/// The answers of `kubectl` for a cluster with one Secret and three pods.
+struct Pods {
+    kubeconfig: OsString,
+    /// Whether the Secrets can be read.
+    secrets: bool,
+}
+
+impl Executor for Pods {
+    fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
+        assert!(matches!(request.program, Program::Kubectl));
+        assert_eq!(request.kubeconfig, Some(self.kubeconfig.as_os_str()));
+        let args = request
+            .args
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .filter(|arg| !arg.starts_with("--"))
+            .collect::<Vec<_>>();
+        // "aHVudGVyMjI=" is the base64 form of "hunter22".
+        let stdout = match *args.as_slice() {
+            ["get", "secrets", "-A", "-o", "json"] if self.secrets => {
+                r#"{"items":[{"data":{"k":"aHVudGVyMjI="}}]}"#
+            }
+            ["get", "pods", "-A", "-o", "wide"] => {
+                "auth identity-0 0/1 CrashLoopBackOff\napps web-0 1/1 Running\n"
+            }
+            ["get", "pods", "-A", "-o", _] => "auth identity-0\napps starting-0\napps web-0\n",
+            ["logs", "-n", "auth", "identity-0"] => {
+                "login failed for hunter22 (aHVudGVyMjI=)\nPASSWORD=other\nretrying\n"
+            }
+            ["logs", "-n", "apps", "web-0"] => "GET /?key=hunter22 200\n",
+            _ => {
+                return Ok(CommandResult {
+                    code: Some(1),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                });
+            }
+        };
+        Ok(CommandResult {
+            code: Some(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn connect_api(&self, _: SocketAddr, _: Duration) -> Result<ApiConnection, Error> {
+        Err(Error::new(ErrorCode::Unavailable, "not used"))
+    }
+
+    fn api_readiness(&self, _: &Context, _: Duration) -> Result<ApiReadiness, Error> {
+        Err(Error::new(ErrorCode::Unavailable, "not used"))
+    }
+
+    fn check_cancelled(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[trace("FR-185-AC-5")]
+#[test]
+fn every_readable_pod_log_is_saved_without_a_secret() -> Test {
+    let root = tempfile::tempdir()?;
+    for secrets in [true, false] {
+        let claim = reserve(root.path(), record(&format!("ix-e2e-{secrets}")))?;
+        let pods = Pods {
+            kubeconfig: claim.kubeconfig().into_os_string(),
+            secrets,
+        };
+        let logs = root.path().join(format!("logs-{secrets}"));
+        let mut system = System {
+            variables: Vec::new(),
+            claim,
+            places: Places {
+                locks: root.path(),
+                data: root.path(),
+            },
+            ix: PathBuf::from("/bin/ix"),
+            options: Vec::new(),
+            skip_auth: false,
+            profile: "agent-ix/stack:development".to_owned(),
+            command: Vec::new(),
+            deadline: None,
+            interrupts: &pods,
+            reader: &pods,
+            logs: logs.clone(),
+        };
+        if !secrets {
+            assert_eq!(system.collect(), Err(Failure::Unavailable));
+            assert!(!logs.exists());
+            continue;
+        }
+        assert_eq!(system.collect(), Ok(()));
+        let mut saved = std::fs::read_dir(&logs)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        saved.sort();
+        // The log of `starting-0` cannot be read, and the pod after it is still saved.
+        assert_eq!(saved, ["apps_web-0.log", "auth_identity-0.log", "pods.txt"]);
+        let text = |name: &str| std::fs::read_to_string(logs.join(name));
+        assert!(text("pods.txt")?.contains("identity-0 0/1 CrashLoopBackOff"));
+        assert!(text("auth_identity-0.log")?.contains("login failed for [redacted]"));
+        assert!(text("auth_identity-0.log")?.contains("retrying"));
+        assert!(text("apps_web-0.log")?.contains("GET /?key="));
+        for name in &saved {
+            for secret in ["hunter22", "aHVudGVyMjI", "other"] {
+                assert!(!text(name)?.contains(secret), "{secret} remains in {name}");
+            }
+        }
+    }
     Ok(())
 }
 

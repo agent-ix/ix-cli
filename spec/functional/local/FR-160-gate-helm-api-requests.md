@@ -47,7 +47,9 @@ last version, so a stopped invocation never waits for a long read.
 Admit these writes and refuse every other write:
 
 - Create an object when its admitted step is a create. The payload equals the
-  rendered object plus the ownership label and annotations of Helm.
+  rendered object plus the ownership label and annotations of Helm. Helm reads
+  the unquoted scalars of the render by the rules in
+  [FR-108](./FR-108-resolve-deployment-values.md), so IX reads them the same way.
 - Patch an object with a strategic merge patch when its admitted step is an
   update. Every value that the patch sets equals the value at that place in the
   rendered object. The patch removes only fields, list entries and keys that the
@@ -106,6 +108,7 @@ success.
 | FR-160-AC-8 | A list and a watch of a kind without a selector return the hook of the release and no other object of the namespace. The same read for a kind or namespace without a release object is refused. | Test |
 | FR-160-AC-9 | A revision Secret in protobuf form is admitted and forwarded with equal content. A truncated message, an unknown field and another kind are refused. | Test |
 | FR-160-AC-10 | On Windows, when the host cannot guarantee owner-only access to the temporary kubeconfig, any apply or halt operation that would start a guarded Helm command returns `deploy_unavailable` before a guarded Helm command starts and before the operation writes a namespace or Secret. The gate writes no temporary kubeconfig and sends no request to the Kubernetes API. | Test |
+| FR-160-AC-11 | A rendered object with an unquoted `defaultMode: 0755`, `cpu: 1.0` or `immutable: yes` installs, and the same patch is admitted on upgrade. A payload with another mode is refused. | Test |
 
 ## Dependencies
 

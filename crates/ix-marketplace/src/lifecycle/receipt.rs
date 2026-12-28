@@ -9,6 +9,7 @@ use serde::{
     ser::{Error as _, SerializeStruct},
 };
 
+use super::authority::RegisteredApproval;
 use super::model::{ArtifactOrigin, Receipt, ReceiptId, TrustId, invalid};
 use crate::{
     ArtifactDigest, ArtifactIdentity, ModuleId, ModuleOrigin, ReviewRecord, RootAssignment,
@@ -120,6 +121,16 @@ impl Serialize for Receipt {
 }
 
 impl Receipt {
+    /// The approval that trust in this catalog artifact needs, if its registration is recorded.
+    pub(super) fn registered_approval(&self) -> Option<RegisteredApproval> {
+        Some(RegisteredApproval {
+            registration: self.registration?,
+            party: self.party,
+            review: self.review.clone(),
+            assignments: self.assignments.clone(),
+        })
+    }
+
     fn validate_encoding(&self) -> Result<(), &'static str> {
         let local = matches!(self.origin, ArtifactOrigin::Link { .. });
         let carries_evidence =

@@ -12,7 +12,9 @@ use ix_trace_rs::implements;
 use serde::Deserialize;
 
 use crate::effects::unclassified;
-use crate::error::{conflict, invalid};
+use crate::error::{conflict, invalid, unavailable};
+use crate::grant::Grant;
+use crate::kube::fields;
 use crate::operator::{self, Membership};
 use crate::{DeployError, ObjectKey, ReleaseKey, ReleaseName};
 
@@ -84,6 +86,19 @@ fn bound(
     Ok(body)
 }
 
+/// Whether Kubernetes sets the policy `Always` for an image that states none.
+///
+/// The tag decides, also beside a digest. Only a digest without a tag has a fixed content.
+fn pulls_by_default(image: &str) -> bool {
+    let name = image.rsplit('/').next().unwrap_or(image);
+    let (tagged, digest) = name
+        .split_once('@')
+        .map_or((name, None), |(tagged, digest)| (tagged, Some(digest)));
+    tagged
+        .split_once(':')
+        .map_or(digest.is_none(), |(_, tag)| tag == "latest")
+}
+
 struct Rendered {
     content: Content,
     body: serde_json::Value,
@@ -100,8 +115,8 @@ pub(crate) struct Binding {
     pub(crate) workload: Option<Namespace>,
     /// Whether each document names the bundled child that renders it.
     pub(crate) bundled: bool,
-    /// Whether the release may hold the scoped operator profile.
-    pub(crate) operator: bool,
+    /// Objects that the release may hold beside its workload namespace.
+    pub(crate) grant: Option<Grant>,
 }
 
 /// Redacted scope of a rendered chart in a specific Helm operation mode.
@@ -152,7 +167,7 @@ impl RenderScope {
     /// Refuse a render that holds only a part of the scoped operator profile.
     #[implements("FR-215-AC-3")]
     pub(crate) fn require_whole_profile(&self) -> Result<(), DeployError> {
-        if self.binding.operator && !operator::is_whole(self.objects()) {
+        if self.binding.grant == Some(Grant::Operator) && !operator::is_whole(self.objects()) {
             return Err(conflict(
                 "The auth chart renders only a part of the scoped operator profile.",
             ));
@@ -192,6 +207,43 @@ impl RenderScope {
                     && matches!(key.kind(), "Deployment" | "DaemonSet" | "StatefulSet")
             })
             .map(|(key, object)| (key, object.child.as_ref()))
+    }
+
+    /// Images that the rendered pods run, when no pod needs a registry to start.
+    ///
+    /// # Errors
+    /// Refuses a container without an image and one whose pull policy always reads the registry.
+    #[implements("FR-066-AC-8")]
+    pub fn cached_images(&self) -> Result<BTreeSet<String>, DeployError> {
+        let mut images = BTreeSet::new();
+        for (key, object) in &self.objects {
+            let spec = match key.kind() {
+                "Pod" => "/spec",
+                "Deployment" | "DaemonSet" | "StatefulSet" | "ReplicaSet" | "Job" => {
+                    "/spec/template/spec"
+                }
+                "CronJob" => "/spec/jobTemplate/spec/template/spec",
+                _ => continue,
+            };
+            let spec = object.body.pointer(spec).ok_or_else(malformed)?;
+            for container in fields(spec, "containers").chain(fields(spec, "initContainers")) {
+                let image = container
+                    .get("image")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(malformed)?;
+                let policy = container
+                    .get("imagePullPolicy")
+                    .and_then(serde_json::Value::as_str);
+                if policy.map_or_else(|| pulls_by_default(image), |policy| policy == "Always") {
+                    return Err(unavailable(format!(
+                        "Image {image} is pulled on every start, so it cannot run offline. \
+                         Set imagePullPolicy to IfNotPresent or Never, or use a fixed tag."
+                    )));
+                }
+                images.insert(image.to_owned());
+            }
+        }
+        Ok(images)
     }
 
     /// Address of each concrete host that a rendered Ingress declares, once.
@@ -239,7 +291,9 @@ impl RenderScope {
             .collect()
     }
 
-    pub(crate) const fn registry_pull(&self) -> bool {
+    /// Whether a rendered pod pulls with the managed registry Secret, which needs a token.
+    #[must_use]
+    pub const fn registry_pull(&self) -> bool {
         self.registry_pull
     }
 
@@ -319,14 +373,11 @@ impl RenderScope {
     ) -> Result<ObjectKey, DeployError> {
         let (version, kind, name) = (&object.api_version, &object.kind, &object.metadata.name);
         let membership = |key: &ObjectKey| {
-            if self.binding.operator {
-                operator::membership(key, body)
-            } else {
-                Membership::Unlisted
-            }
+            self.binding
+                .grant
+                .map_or(Membership::Unlisted, |grant| grant.membership(key, body))
         };
-        let differs =
-            || conflict("The auth chart changes an object of the scoped operator profile.");
+        let differs = || self.binding.grant.map_or_else(unclassified, Grant::differs);
         if let Some(key) = ObjectKey::cluster_scoped(version, kind, name) {
             return match membership(&key) {
                 Membership::Exact => Ok(key),
@@ -366,8 +417,7 @@ impl RenderScope {
         if document.trim().is_empty() {
             return Ok(());
         }
-        let input: yaml_serde::Value =
-            crate::values::decode(document.as_bytes()).ok_or_else(malformed)?;
+        let input = crate::values::decode_for_helm(document.as_bytes()).ok_or_else(malformed)?;
         if input.is_null() {
             return Ok(());
         }

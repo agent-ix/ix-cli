@@ -20,7 +20,10 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
-use ix_cluster::{Cluster, Error, ErrorCode, HostPorts, SystemExecutor, Target};
+use ix_cluster::{
+    Cancellation, Cluster, Error, ErrorCode, Executor as _, HostPorts, Program, SystemExecutor,
+    Target,
+};
 use ix_config::{ConfigRoots, Origin};
 use ix_trace_rs::implements;
 
@@ -30,7 +33,7 @@ use crate::deployment::cluster_data_directory;
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
 use record::{Claim, PREFIX, Record};
-use session::{Event, Session};
+use session::{Event, Failure, Session};
 use system::{System, Variables};
 use teardown::Places;
 
@@ -54,11 +57,17 @@ fn unique_name() -> Result<String, Error> {
         .fold(PREFIX.to_owned(), |name, byte| format!("{name}{byte:02x}")))
 }
 
-/// Variables that select the recorded cluster and the configuration of the run.
-#[implements("FR-185-AC-8")]
-fn selection(claim: &Claim, roots: &ConfigRoots, ports: HostPorts) -> Variables {
+/// Variables that select the recorded cluster, its programs and the configuration of the run.
+#[implements("FR-185-AC-8", "FR-216-AC-6")]
+fn selection(
+    claim: &Claim,
+    roots: &ConfigRoots,
+    ports: HostPorts,
+    search_path: OsString,
+) -> Variables {
     let name = &claim.record.name;
     let mut variables: Variables = vec![
+        ("PATH", search_path),
         ("IX_KIND_CLUSTER_NAME", name.into()),
         ("KUBECONFIG", claim.kubeconfig().into_os_string()),
         ("DOCKER_HOST", (&claim.record.endpoint).into()),
@@ -93,8 +102,13 @@ fn report(name: &str, event: Event) {
     let _ = writeln!(io::stderr(), "ephemeral {name}: {text}");
 }
 
+/// Whether a cluster name belongs to a throwaway run.
+pub(crate) fn is_throwaway(name: &str) -> bool {
+    name.starts_with(PREFIX)
+}
+
 /// Create, deploy, run and delete.
-#[implements("FR-185-AC-1", "FR-088-AC-5")]
+#[implements("FR-185-AC-1", "FR-088-AC-5", "FR-216-AC-8")]
 pub(crate) fn run(
     args: &ArgMatches,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
@@ -123,6 +137,15 @@ pub(crate) fn run(
     let ix = env::current_exe().map_err(|_| failed("Could not locate ix."))?;
     // Interrupt handlers are in place before anything needs teardown.
     let interrupts = SystemExecutor::process()?;
+    // The programs are in place before anything is created.
+    let search_path = match interrupts.search_path(deadline) {
+        Err(error) if error.code() == ErrorCode::Timeout => {
+            // The status alone tells a caller about the time limit.
+            let _ = HostError::from(error).write(output.terminal);
+            return Ok(ExitCode::from(Failure::TimedOut.exit_code()));
+        }
+        result => result?,
+    };
     let ambient = Ambient::capture()?;
     let target = Target::try_new(Some(OsStr::new(&name)))?;
     let record = {
@@ -141,7 +164,7 @@ pub(crate) fn run(
         .cloned()
         .unwrap_or_else(|| PathBuf::from(format!("{name}-logs")));
     let environment = System {
-        variables: selection(&claim, &roots, ports),
+        variables: selection(&claim, &roots, ports, search_path),
         claim,
         places: Places {
             locks: ambient.locks(),
@@ -158,6 +181,7 @@ pub(crate) fn run(
         command,
         deadline,
         interrupts: &interrupts,
+        reader: &SystemExecutor::new(Cancellation::default()),
         logs,
     };
     let outcome = Session::new(environment, args.get_flag("keep"), |event| {
@@ -169,7 +193,7 @@ pub(crate) fn run(
 }
 
 /// Delete the recorded clusters that no run owns.
-#[implements("FR-185-AC-4", "FR-185-AC-6", "FR-185-AC-7")]
+#[implements("FR-185-AC-4", "FR-185-AC-6", "FR-185-AC-7", "FR-216-AC-8")]
 pub(crate) fn cleanup(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
@@ -177,8 +201,14 @@ pub(crate) fn cleanup(
     let ambient = Ambient::capture()?;
     let claims = record::orphans(&records(&home))
         .map_err(|_| failed("Could not read the ownership records."))?;
+    // An interrupt ends a download at once, and the removals before the next cluster.
+    let interrupts = SystemExecutor::process()?;
+    if !claims.is_empty() {
+        interrupts.obtain(Program::Kind)?;
+    }
     let mut exit = ExitCode::SUCCESS;
     for mut claim in claims {
+        interrupts.check_cancelled()?;
         let places = Places {
             locks: ambient.locks(),
             data: &cluster_data_directory(&home, &claim.record.name),

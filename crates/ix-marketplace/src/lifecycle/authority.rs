@@ -41,13 +41,10 @@ use crate::{
 
 use super::{InstallApproval, InstallPlan};
 
-const LEGACY_FORMAT: u8 = 1;
-const REGISTERED_FORMAT: u8 = 2;
-pub(crate) const FORMAT: u8 = if super::window::CATALOG_WRITER {
-    REGISTERED_FORMAT
-} else {
-    LEGACY_FORMAT
-};
+/// Format of a record without a decision for a registered catalog artifact.
+const UNREGISTERED_FORMAT: u8 = 1;
+/// Format of a record since its first decision for a registered catalog artifact.
+pub(crate) const FORMAT: u8 = 2;
 const MAX_AUDIENCE_BYTES: usize = 2_048;
 
 /// Operator-issued grant serial.
@@ -215,17 +212,13 @@ fn registered_decisions<'de, D: Deserializer<'de>>(
 impl AuthorityRecord {
     fn empty(root: &Path) -> Self {
         Self {
-            version: LEGACY_FORMAT,
+            version: UNREGISTERED_FORMAT,
             root: root.to_owned(),
             serial: 0,
             trust: Vec::new(),
             grants: Vec::new(),
             registrations: None,
         }
-    }
-
-    pub(super) fn requires_new_reader(&self) -> bool {
-        self.version == REGISTERED_FORMAT
     }
 
     fn registration(&self, id: TrustId) -> Option<&RegisteredApproval> {
@@ -240,29 +233,26 @@ impl AuthorityRecord {
             .map(|item| item.id.0)
             .chain(self.grants.iter().map(|item| item.id.0));
         let formats_valid = match (self.version, &self.registrations) {
-            (LEGACY_FORMAT, None) => true,
-            (REGISTERED_FORMAT, Some(bindings)) if super::window::CATALOG_WRITER => {
-                bindings.iter().all(|(id, approval)| {
-                    self.trust.iter().any(|decision| {
-                        decision.id == *id
-                            && decision.origin == ArtifactOrigin::Catalog
-                            && approval.party != crate::ModuleOrigin::Linked
-                            && (approval.party != crate::ModuleOrigin::FirstParty
-                                || decision.artifact.module.publisher()
-                                    == crate::OFFICIAL_PUBLISHER)
-                            && (approval.assignments.is_empty()
-                                || approval.party == crate::ModuleOrigin::FirstParty
-                                    && approval
-                                        .assignments
-                                        .iter()
-                                        .all(|grant| grant.module == decision.artifact.module))
-                            && approval
-                                .review
-                                .as_ref()
-                                .is_none_or(|review| review.validate().is_ok())
-                    })
+            (UNREGISTERED_FORMAT, None) => true,
+            (FORMAT, Some(bindings)) => bindings.iter().all(|(id, approval)| {
+                self.trust.iter().any(|decision| {
+                    decision.id == *id
+                        && decision.origin == ArtifactOrigin::Catalog
+                        && approval.party != crate::ModuleOrigin::Linked
+                        && (approval.party != crate::ModuleOrigin::FirstParty
+                            || decision.artifact.module.publisher() == crate::OFFICIAL_PUBLISHER)
+                        && (approval.assignments.is_empty()
+                            || approval.party == crate::ModuleOrigin::FirstParty
+                                && approval
+                                    .assignments
+                                    .iter()
+                                    .all(|grant| grant.module == decision.artifact.module))
+                        && approval
+                            .review
+                            .as_ref()
+                            .is_none_or(|review| review.validate().is_ok())
                 })
-            }
+            }),
             _ => false,
         };
         if !formats_valid
@@ -292,21 +282,11 @@ impl AuthorityRecord {
         switching: bool,
     ) -> Result<()> {
         for receipt in &generation.receipts {
-            self.check_reference(
-                scope,
-                receipt,
-                receipt.verification,
-                generation.requires_new_reader(),
-            )?;
+            self.check_reference(scope, receipt, receipt.verification)?;
         }
         for activation in &generation.active {
             for (id, trust) in &activation.trust {
-                self.check_reference(
-                    scope,
-                    generation.receipt(*id).ok_or_else(invalid)?,
-                    *trust,
-                    generation.requires_new_reader(),
-                )?;
+                self.check_reference(scope, generation.receipt(*id).ok_or_else(invalid)?, *trust)?;
             }
             for grant in self
                 .grants
@@ -324,12 +304,13 @@ impl AuthorityRecord {
         Ok(())
     }
 
+    /// A catalog decision without a recorded registration is unproven, not corrupt.
+    /// Authorization denies a receipt that depends on it.
     fn check_reference(
         &self,
         scope: &InstallScope,
         receipt: &super::model::Receipt,
         id: TrustId,
-        require_registration: bool,
     ) -> Result<()> {
         if id.0 > self.serial
             || self.grants.iter().any(|entry| entry.id.0 == id.0)
@@ -338,24 +319,17 @@ impl AuthorityRecord {
                     && (entry.project.as_deref() != scope.project_root()
                         || entry.artifact != receipt.artifact
                         || entry.origin != receipt.origin
-                        || (require_registration && !self.reference_matches_approval(id, receipt)))
+                        || self.registration(id).is_some_and(|approval| {
+                            receipt.registration != Some(approval.registration)
+                                || receipt.party != approval.party
+                                || receipt.review != approval.review
+                                || receipt.assignments != approval.assignments
+                        }))
             })
         {
             return Err(invalid());
         }
         Ok(())
-    }
-
-    fn reference_matches_approval(&self, id: TrustId, receipt: &super::model::Receipt) -> bool {
-        match self.registration(id) {
-            Some(approval) => {
-                receipt.registration == Some(approval.registration)
-                    && receipt.party == approval.party
-                    && receipt.review == approval.review
-                    && receipt.assignments == approval.assignments
-            }
-            None => receipt.origin != ArtifactOrigin::Catalog,
-        }
     }
 
     fn issue(&mut self) -> Result<u64> {
@@ -402,7 +376,7 @@ impl AuthorityRecord {
             origin: request.origin.clone(),
         });
         if let Some(binding) = approval {
-            self.version = REGISTERED_FORMAT;
+            self.version = FORMAT;
             self.registrations
                 .get_or_insert_with(BTreeMap::new)
                 .insert(id, binding);
@@ -480,7 +454,8 @@ impl AuthorityStore {
         self.directory.join("authority.lock")
     }
 
-    pub(super) fn window(&self, require_lock: bool) -> Result<Option<AuthorityRecord>> {
+    /// The current record, or `None` when no decision was ever recorded.
+    pub(super) fn recorded(&self, require_lock: bool) -> Result<Option<AuthorityRecord>> {
         if !exists(&self.record())? {
             return Ok(None);
         }
@@ -554,7 +529,7 @@ impl AuthorityStore {
         "FR-130-AC-9"
     )]
     fn change<T>(&self, edit: impl FnOnce(&mut AuthorityRecord) -> Result<T>) -> Result<T> {
-        let _window = super::window::before_write(&self.root)?;
+        let _publication = super::switch::before_write(&self.root)?;
         ensure_dir(&self.directory)?;
         if !exists(&self.record())? && !exists(&self.lock())? {
             self.create_lock()?;
@@ -588,7 +563,7 @@ impl AuthorityStore {
     /// or if the record or an existing lock cannot be read.
     #[implements("FR-130-AC-7", "FR-130-AC-8")]
     pub fn repair(&self) -> Result<bool> {
-        let _window = super::window::before_lock_repair(&self.root)?;
+        let _publication = super::switch::before_lock_repair(&self.root)?;
         if !exists(&self.record())? {
             return Ok(false);
         }
@@ -627,17 +602,19 @@ impl AuthorityStore {
 
     /// Records an approved trust decision for each exact artifact.
     ///
-    /// A current decision keeps its ID.
+    /// A current decision keeps its ID. Trust in a catalog artifact also binds its
+    /// registration, so [`Self::trust_install`] records it.
     ///
     /// # Errors
-    /// Returns a typed failure without changing the record.
+    /// Returns `approval_required` for a catalog artifact, or another typed failure,
+    /// without changing the record.
     #[implements("FR-130-AC-1", "FR-130-AC-2")]
     pub fn trust(&self, requests: &[ArtifactRequest<'_>]) -> Result<Vec<TrustId>> {
         if requests
             .iter()
             .any(|request| matches!(request.origin, ArtifactOrigin::Catalog))
         {
-            return Err(super::window::refusal());
+            return Err(super::engine::approval_required());
         }
         self.change(|record| {
             requests
@@ -650,7 +627,7 @@ impl AuthorityStore {
     /// Records trust for the exact approved install plan and its bound provenance.
     ///
     /// # Errors
-    /// Refuses approval for a different plan, state root, or supported writer.
+    /// Refuses approval for a different plan or state root.
     pub fn trust_install(
         &self,
         plan: &InstallPlan,
@@ -667,13 +644,13 @@ impl AuthorityStore {
         })
     }
 
-    /// Refuse an incompatible decision before presenting the operator prompt.
+    /// Refuse a decision that damaged state cannot hold before presenting the operator prompt.
     ///
     /// # Errors
     /// Returns a typed lifecycle failure if an approval cannot be persisted safely.
-    #[implements("FR-060-AC-7")]
+    #[implements("FR-060-AC-8")]
     pub fn check_approval(&self) -> Result<()> {
-        super::window::check(&self.root)
+        super::switch::check(&self.root)
     }
 
     /// Records an approved grant for one exact command activation.
@@ -940,16 +917,15 @@ mod tests {
         );
         fs::write(&file, legacy).unwrap();
         assert!(
-            !super::super::window::rollback_guard(scope.state_root())
+            !super::super::switch::switch_guard(scope.state_root())
                 .unwrap()
                 .is_empty()
         );
     }
 
-    #[cfg(feature = "catalog-writer-draft")]
-    #[trace("FR-060-AC-6", "FR-214-AC-11")]
+    #[trace("FR-060-AC-6", "FR-060-AC-7", "FR-214-AC-11")]
     #[test]
-    fn draft_trust_binds_exact_provenance_and_blocks_v1_rollback_even_after_revocation() {
+    fn catalog_trust_binds_exact_provenance_until_its_revocation() {
         let temporary = tempfile::tempdir().unwrap();
         let scope = InstallScope::user(temporary.path()).unwrap();
         let authority = AuthorityStore::new(&scope);
@@ -993,26 +969,21 @@ mod tests {
         }
         let file = authority.record();
         let before = fs::read(&file).unwrap();
-        assert_eq!(
-            super::super::window::rollback_guard(scope.state_root())
-                .unwrap_err()
-                .code(),
-            LifecycleCode::RollbackIncompatible
-        );
+        let guard = super::super::switch::switch_guard(scope.state_root()).unwrap();
+        assert!(!guard.is_empty());
         assert_eq!(fs::read(&file).unwrap(), before);
+        drop(guard);
         authority
             .revoke(&Revocation::Artifact(identity.digest))
             .unwrap();
         assert!(authority.listing().unwrap().is_empty());
         let record = authority.load().unwrap();
-        assert!(record.requires_new_reader());
+        assert_eq!(record.version, FORMAT);
         assert!(record.registrations.unwrap().is_empty());
-        assert_eq!(
-            super::super::window::rollback_guard(scope.state_root())
-                .unwrap_err()
-                .code(),
-            LifecycleCode::RollbackIncompatible
-        );
+        super::super::switch::switch_guard(scope.state_root())
+            .unwrap()
+            .confirm()
+            .unwrap();
     }
 
     fn artifact(name: &str) -> ArtifactIdentity {
