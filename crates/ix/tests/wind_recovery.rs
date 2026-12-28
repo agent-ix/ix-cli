@@ -232,7 +232,7 @@ impl Lab {
     fn create_cluster(&self) -> Test {
         let node = env::var("IX_WIND_NODE")?;
         run(self.cmd("docker").args(["image", "inspect", &node]))?;
-        assert!(self.nodes()?.is_empty());
+        assert_eq!(self.nodes()?, "");
         run(self
             .cmd("kind")
             .args([
