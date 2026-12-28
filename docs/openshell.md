@@ -220,3 +220,21 @@ chart-owned resources are gone, and confirm that the old profile is
 unavailable. Retire a dedicated gateway or its controller only under its
 own removal procedure. Remove the lab directory, including its kubeconfig
 and isolated ix state, and close the dedicated shell.
+
+## Evidence to retain
+
+Record each run against its exact target, role and configuration. A rendered
+chart is not a running workload, and a successful direct Helm operation does
+not verify the Rust ix profile lifecycle or the workstation OpenShell service
+and sandbox. Capture those as separate checks.
+
+| Check | Record |
+| --- | --- |
+| Direct Helm on disposable Kubernetes | Cluster and namespace identity, chart version and digest, image digests, release revision, Job conditions and exit codes, policy objects, a network negative control, upgrade/rollback result, and cleanup. |
+| Rust ix local profile lifecycle | Profile and artifact digest; disabled or preinstalled-profile refusal; enable and disable receipts; upgrade and rollback receipts; selected gateway and cluster; planned release; applied release health; and uninstall result. Under managed policy, record each unapproved setting refused before and after restart and the authorized administrator recovery. |
+| Workstation OpenShell | Service and gateway identity, sandbox configuration, selected profile, health result, an unauthorized setting change refused before and after restart, an authorized administrator recovery, and cleanup. |
+| Cloud and on-premises Kubernetes | Repeat the workload and policy checks for each authorized target and record that target's results independently. Mark unavailable placements with the concrete reason. Compare effective approved configuration across available targets; do not infer parity from a local cluster. |
+| Managed lead and reviewer | Record role and enforced configuration, then bind the observed decision, adverse case, recovery, and independent verification receipt to the same case, policy revision, and candidate. Fixture output alone does not establish a live managed-agent run. |
+
+Run these steps only in an authorized disposable environment. Keep private
+acceptance results with the private ticket evidence.
