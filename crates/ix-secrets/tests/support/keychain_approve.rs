@@ -1,29 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Gives one program access to one item of a disposable Keychain, without a dialog.
+//! Lets one program read one item of a disposable Keychain, without a dialog (FR-079).
 //!
 //! macOS asks the user before a program reads an item that another program created.
-//! "Always Allow" adds the reading program to the item's trusted applications and its
-//! code identity to the item's partition list, authorized by the Keychain password.
-//! This tool makes the same two additions and leaves the item, its value and every
-//! other access entry alone. It accepts only an `ix-test-*` Keychain.
+//! "Always Allow" adds the reading program to the item's trusted applications. This tool
+//! makes that change, authorized by the Keychain password. It leaves the item, its value
+//! and its other access entries alone, and accepts only an `ix-test-*` Keychain.
 //!
-//! It is not a Cargo target. The Security calls need `unsafe`, which the workspace
-//! forbids, so `keyring-platform-matrix.yml` compiles this file with `rustc`.
+//! With System Integrity Protection on, macOS also checks an item's partition list. This
+//! tool refuses such an item, because a trusted application alone would not be enough.
+//!
+//! This file is not a Cargo target. The Security calls need `unsafe`, which the workspace
+//! forbids, so `keyring-platform-matrix.yml` compiles it with `rustc`.
 //!
 //! Usage: `keychain_approve <keychain> <password> <service> <account> <program>`
 
 use std::error::Error;
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
-use std::process::Command;
 use std::ptr;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Ref = *const c_void;
-
-const UTF8: u32 = 0x0800_0100;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -31,9 +30,6 @@ unsafe extern "C" {
     fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
     fn CFArrayCreateMutableCopy(allocator: Ref, capacity: isize, array: Ref) -> Ref;
     fn CFArrayAppendValue(array: Ref, value: Ref);
-    fn CFStringCreateWithBytes(a: Ref, bytes: *const u8, len: isize, enc: u32, bom: u8) -> Ref;
-    fn CFStringGetLength(string: Ref) -> isize;
-    fn CFStringGetCString(string: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
 }
 
 #[link(name = "Security", kind = "framework")]
@@ -53,12 +49,16 @@ unsafe extern "C" {
     ) -> i32;
     fn SecKeychainItemCopyAccess(item: Ref, access: *mut Ref) -> i32;
     fn SecAccessCopyMatchingACLList(access: Ref, authorization: Ref) -> Ref;
-    fn SecACLCopyContents(acl: Ref, apps: *mut Ref, description: *mut Ref, prompt: *mut u16)
-    -> i32;
-    fn SecACLSetContents(acl: Ref, apps: Ref, description: Ref, prompt: u16) -> i32;
-    fn SecTrustedApplicationCreateFromPath(path: *const c_char, app: *mut Ref) -> i32;
-    /// Exported by Security.framework and used by `security set-generic-password-partition-list`,
-    /// but declared only in Apple's private `SecKeychainItemPriv.h`.
+    fn SecACLCopyContents(
+        acl: Ref,
+        applications: *mut Ref,
+        description: *mut Ref,
+        prompt: *mut u16,
+    ) -> i32;
+    fn SecACLSetContents(acl: Ref, applications: Ref, description: Ref, prompt: u16) -> i32;
+    fn SecTrustedApplicationCreateFromPath(path: *const c_char, application: *mut Ref) -> i32;
+    /// `security set-generic-password-partition-list` uses this call. Security.framework
+    /// exports it, but only Apple's private `SecKeychainItemPriv.h` declares it.
     fn SecKeychainItemSetAccessWithPassword(
         item: Ref,
         access: Ref,
@@ -75,66 +75,6 @@ fn check(status: i32, call: &str) -> Result<()> {
     }
 }
 
-/// The partition identity that macOS gives a program without an Apple-issued signature.
-fn partition_id(program: &str) -> Result<String> {
-    let output = Command::new("/usr/bin/codesign")
-        .args(["-dvvv", program])
-        .output()?;
-    let text = String::from_utf8(output.stderr)?;
-    if !text.contains("Signature=adhoc") {
-        return Err(format!("{program} is not ad-hoc signed:\n{text}").into());
-    }
-    let hash = text
-        .lines()
-        .find_map(|line| line.strip_prefix("CDHash="))
-        .ok_or("codesign printed no CDHash")?;
-    Ok(format!("cdhash:{hash}"))
-}
-
-/// Adds one entry to the hex-encoded property list that holds an item's partitions.
-fn extend_partitions(description: &str, partition: &str) -> Result<String> {
-    let bytes = (0..description.len())
-        .step_by(2)
-        .map(|at| {
-            let pair = description.get(at..at + 2).ok_or("odd partition payload")?;
-            Ok(u8::from_str_radix(pair, 16)?)
-        })
-        .collect::<Result<Vec<u8>>>()?;
-    let plist = String::from_utf8(bytes)?;
-    let (head, tail) = plist
-        .rsplit_once("</array>")
-        .ok_or("the partition payload has no array")?;
-    println!("partitions before: {}", head.replace(['\n', '\t'], " "));
-    let extended = format!("{head}<string>{partition}</string></array>{tail}");
-    Ok(extended.bytes().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn text(string: Ref) -> Result<String> {
-    // SAFETY: `string` is a live CFString; the buffer holds four bytes for each unit and a NUL.
-    unsafe {
-        let size = CFStringGetLength(string) * 4 + 1;
-        let mut buffer = vec![0_u8; usize::try_from(size)?];
-        if CFStringGetCString(string, buffer.as_mut_ptr().cast(), size, UTF8) == 0 {
-            return Err("unreadable access description".into());
-        }
-        buffer.truncate(buffer.iter().position(|byte| *byte == 0).unwrap_or(0));
-        Ok(String::from_utf8(buffer)?)
-    }
-}
-
-/// The only access entry of the item that carries `authorization`.
-fn single_entry(access: Ref, authorization: Ref) -> Result<Ref> {
-    // SAFETY: both arguments are live; the returned array is checked before use and never
-    // released, so its entry stays valid until this short process exits.
-    unsafe {
-        let entries = SecAccessCopyMatchingACLList(access, authorization);
-        if entries.is_null() || CFArrayGetCount(entries) != 1 {
-            return Err("expected exactly one matching access entry".into());
-        }
-        Ok(CFArrayGetValueAtIndex(entries, 0))
-    }
-}
-
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [keychain_path, password, service, account, program] = arguments.as_slice() else {
@@ -144,17 +84,19 @@ fn main() -> Result<()> {
     if !name.as_encoded_bytes().starts_with(b"ix-test-") {
         return Err("only a disposable ix-test-* Keychain is accepted".into());
     }
-    let partition = partition_id(program)?;
-    let keychain_c = CString::new(keychain_path.as_str())?;
-    let program_c = CString::new(program.as_str())?;
+    let keychain_path = CString::new(keychain_path.as_str())?;
+    let program_path = CString::new(program.as_str())?;
 
-    // SAFETY: every pointer refers to a live local or to an object returned by a call that
-    // succeeded. Objects are not released: the process exits right after the last call.
+    // SAFETY: every pointer is null where the call allows it, or refers to a live local or
+    // to an object that a checked call returned. Nothing is released before the process exits.
     unsafe {
         let mut keychain = ptr::null();
-        check(SecKeychainOpen(keychain_c.as_ptr(), &raw mut keychain), "SecKeychainOpen")?;
+        check(
+            SecKeychainOpen(keychain_path.as_ptr(), &raw mut keychain),
+            "SecKeychainOpen",
+        )?;
+        // This lookup does not ask for the value, so it needs no access to it.
         let mut item = ptr::null();
-        // No value is requested, so this lookup needs no access to the secret.
         check(
             SecKeychainFindGenericPassword(
                 keychain,
@@ -169,46 +111,43 @@ fn main() -> Result<()> {
             "SecKeychainFindGenericPassword",
         )?;
         let mut access = ptr::null();
-        check(SecKeychainItemCopyAccess(item, &raw mut access), "SecKeychainItemCopyAccess")?;
-
-        let decrypt = single_entry(access, kSecACLAuthorizationDecrypt)?;
-        let (mut apps, mut description, mut prompt) = (ptr::null(), ptr::null(), 0);
         check(
-            SecACLCopyContents(decrypt, &raw mut apps, &raw mut description, &raw mut prompt),
-            "SecACLCopyContents(decrypt)",
+            SecKeychainItemCopyAccess(item, &raw mut access),
+            "SecKeychainItemCopyAccess",
         )?;
-        // A null list means that every application is already trusted.
-        if !apps.is_null() {
-            let mut app = ptr::null();
-            check(
-                SecTrustedApplicationCreateFromPath(program_c.as_ptr(), &raw mut app),
-                "SecTrustedApplicationCreateFromPath",
-            )?;
-            let extended = CFArrayCreateMutableCopy(ptr::null(), 0, apps);
-            CFArrayAppendValue(extended, app);
-            check(
-                SecACLSetContents(decrypt, extended, description, prompt),
-                "SecACLSetContents(decrypt)",
-            )?;
+
+        let partitions = SecAccessCopyMatchingACLList(access, kSecACLAuthorizationPartitionID);
+        if !partitions.is_null() && CFArrayGetCount(partitions) != 0 {
+            return Err("this host checks partition lists; a person must approve access".into());
         }
-
-        let partitions = single_entry(access, kSecACLAuthorizationPartitionID)?;
-        let (mut apps, mut description, mut prompt) = (ptr::null(), ptr::null(), 0);
+        let entries = SecAccessCopyMatchingACLList(access, kSecACLAuthorizationDecrypt);
+        if entries.is_null() || CFArrayGetCount(entries) != 1 {
+            return Err("expected exactly one access entry for reading".into());
+        }
+        let entry = CFArrayGetValueAtIndex(entries, 0);
+        let (mut trusted, mut description, mut prompt) = (ptr::null(), ptr::null(), 0);
         check(
-            SecACLCopyContents(partitions, &raw mut apps, &raw mut description, &raw mut prompt),
-            "SecACLCopyContents(partition)",
+            SecACLCopyContents(
+                entry,
+                &raw mut trusted,
+                &raw mut description,
+                &raw mut prompt,
+            ),
+            "SecACLCopyContents",
         )?;
-        let payload = extend_partitions(&text(description)?, &partition)?;
-        let payload = CFStringCreateWithBytes(
-            ptr::null(),
-            payload.as_ptr(),
-            isize::try_from(payload.len())?,
-            UTF8,
-            0,
-        );
+        if trusted.is_null() {
+            return Err("the item already trusts every application".into());
+        }
+        let mut application = ptr::null();
         check(
-            SecACLSetContents(partitions, apps, payload, prompt),
-            "SecACLSetContents(partition)",
+            SecTrustedApplicationCreateFromPath(program_path.as_ptr(), &raw mut application),
+            "SecTrustedApplicationCreateFromPath",
+        )?;
+        let extended = CFArrayCreateMutableCopy(ptr::null(), 0, trusted);
+        CFArrayAppendValue(extended, application);
+        check(
+            SecACLSetContents(entry, extended, description, prompt),
+            "SecACLSetContents",
         )?;
         check(
             SecKeychainItemSetAccessWithPassword(
@@ -220,6 +159,6 @@ fn main() -> Result<()> {
             "SecKeychainItemSetAccessWithPassword",
         )?;
     }
-    println!("approved {program} as {partition} for {account}");
+    println!("{account} now trusts {program}");
     Ok(())
 }

@@ -1,5 +1,8 @@
 name: Keyring Platform Matrix
 
+# FR-079-AC-1: npm -> Rust -> npm Keychain interoperability on a hosted macOS
+# runner. Manual dispatch only. The test creates its own disposable Keychain.
+
 on:
   workflow_dispatch:
 
@@ -7,44 +10,30 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    name: macOS Keychain access probe
+  keychain-interop:
+    name: macOS Keychain interop
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Install the locked npm binding
         run: npm install --prefix "$RUNNER_TEMP/napi" --no-save --registry=https://registry.npmjs.org @napi-rs/keyring@1.3.0
-      - name: Probe
-        timeout-minutes: 5
+      - name: Build the test and the access approver
+        env:
+          RUSTUP_TOOLCHAIN: 1.98.1
         run: |
-          set -x
-          sw_vers; csrutil status || true
-          node="$(node -p process.execPath)"; codesign -dvvv "$node" 2>&1 | grep -E "Identifier|Signature|Authority|CDHash=" || true
-          cd "$RUNNER_TEMP"
-          rustc --version
-          for f in probe_read keychain_approve; do rustc --edition 2024 -o $f "$GITHUB_WORKSPACE/crates/ix-secrets/tests/support/$f.rs"; done
-          codesign -dvvv ./probe_read 2>&1 | grep -E "Identifier|Signature|CDHash=" || true
-          kc="$RUNNER_TEMP/ix-test-probe.keychain-db"
-          security create-keychain -p disposable "$kc"; security set-keychain-settings "$kc"; security unlock-keychain -p disposable "$kc"
-          security list-keychains -d user -s "$kc"; security default-keychain -d user -s "$kc"
-          napi() { node -e 'const {Entry}=require(process.argv[1]);const e=new Entry("ix-cli",process.argv[2]);if(process.argv[3])e.setPassword(process.argv[3]);console.log("npm",process.argv[2],e.getPassword())' "$RUNNER_TEMP/napi/node_modules/@napi-rs/keyring" "$@"; }
-          security add-generic-password -s ix-cli -a control -A -w tool "$kc"
-          ./probe_read ix-cli control
-          napi a.item from-npm
-          napi b.item from-npm-b
-          security dump-keychain -a "$kc"
-          ./probe_read ix-cli a.item
-          echo "== partition list only, on b.item"
-          h=$(codesign -dvvv ./probe_read 2>&1 | sed -n 's/^CDHash=//p')
-          n=$(codesign -dvvv "$node" 2>&1 | sed -n 's/^CDHash=//p'); t=$(codesign -dvvv "$node" 2>&1 | sed -n 's/^TeamIdentifier=//p')
-          security set-generic-password-partition-list -S "cdhash:$h,cdhash:$n,teamid:$t" -s ix-cli -a b.item -k disposable "$kc" >/dev/null || true
-          ./probe_read ix-cli b.item
-          echo "== both checks, on a.item"
-          ./keychain_approve "$kc" disposable ix-cli a.item "$PWD/probe_read" || true
-          security dump-keychain -a "$kc"
-          ./probe_read ix-cli a.item
-          napi a.item
-          log show --last 3m --style compact --predicate 'process == "securityd" AND eventMessage CONTAINS "artition"' 2>/dev/null | tail -30 || true
+          rustup toolchain install 1.98.1 --profile minimal
+          rustc --edition 2024 -D warnings -o "$RUNNER_TEMP/keychain_approve" crates/ix-secrets/tests/support/keychain_approve.rs
+          cargo test --locked -p ix-secrets -j 4 --test macos_keychain --no-run
+      - name: Run the interoperability test
+        timeout-minutes: 5
+        env:
+          RUSTUP_TOOLCHAIN: 1.98.1
+          IX_TEST_PLATFORM_KEYRING: disposable
+          IX_TEST_NPM_KEYRING_MODULE: ${{ runner.temp }}/napi/node_modules/@napi-rs/keyring
+          IX_TEST_KEYCHAIN_APPROVER: ${{ runner.temp }}/keychain_approve
+        run: |
+          export IX_TEST_KEYCHAIN_NODE="$(node -p process.execPath)"
+          cargo test --locked -p ix-secrets -j 4 --test macos_keychain -- --ignored --exact macos_keychain_npm_rust_interop --test-threads=4 --nocapture

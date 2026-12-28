@@ -12,6 +12,11 @@
 //! real settings again on exit and writes them back only if they differ or cannot be
 //! read. A killed run does not reach that check; it relies on the private `HOME`
 //! keeping every selection away from the real settings.
+//!
+//! macOS asks the user before Rust reads an item that npm created. A person answers that
+//! dialog unless `IX_TEST_KEYCHAIN_APPROVER` names the compiled
+//! `support/keychain_approve.rs`. That program makes the "Always Allow" change to each npm
+//! item, and dialogs are disabled in this process, so a missing approval fails the test.
 
 #![cfg(target_os = "macos")]
 
@@ -22,8 +27,12 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use ix_secrets::{CredentialAddress, DeleteStatus, Keyring, LegacyId, SecretValue, SystemKeyring};
+use ix_secrets::{
+    CredentialAddress, DeleteStatus, Keyring, LegacyId, SecretValue, SecretsErrorCode,
+    SystemKeyring,
+};
 use ix_trace_rs::trace;
+use security_framework::os::macos::keychain::SecKeychain;
 use serde_json::Value;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -34,6 +43,8 @@ const ID: &str = "/usr/bin/id";
 const TEST_NAME: &str = "macos_keychain_npm_rust_interop";
 /// Set only for the second process, to the private `HOME` the first one built.
 const PRIVATE_HOME: &str = "IX_TEST_KEYCHAIN_HOME";
+/// Names the program that answers the access dialog. Without it, a person does.
+const APPROVER: &str = "IX_TEST_KEYCHAIN_APPROVER";
 /// Protects nothing: the Keychain holds synthetic items and is deleted after the run.
 const PASSWORD: &str = "disposable";
 const NAPI: &str = r"
@@ -231,6 +242,7 @@ struct Fixture {
     keychain: PathBuf,
     node: PathBuf,
     npm: PathBuf,
+    approver: Option<PathBuf>,
     accounts: [String; 3],
     admitted: bool,
 }
@@ -264,6 +276,9 @@ impl Fixture {
             )
             .into());
         }
+        let approver = std::env::var_os(APPROVER)
+            .map(|_| absolute_fixture(APPROVER))
+            .transpose()?;
         let unique = tempfile::tempdir()?;
         let suffix = unique
             .path()
@@ -281,6 +296,7 @@ impl Fixture {
             keychain,
             node,
             npm,
+            approver,
             accounts,
             admitted: false,
         };
@@ -331,7 +347,33 @@ impl Fixture {
             .output()
     }
 
+    /// Answers the access dialog for one npm item, after checking that macOS would ask.
+    fn approve(&self, approver: &Path, account: &str) -> Result<()> {
+        let address = CredentialAddress::Legacy(LegacyId::try_new(account)?);
+        assert_eq!(
+            SystemKeyring
+                .get(&address)
+                .map_err(|error| error.code())
+                .err(),
+            Some(SecretsErrorCode::KeyringLocked),
+            "Rust must be refused the npm item before approval"
+        );
+        let output = Command::new(approver)
+            .arg(&self.keychain)
+            .args([PASSWORD, SERVICE, account])
+            .arg(std::env::current_exe()?)
+            .output()?;
+        eprint!("{}", checked(&output, "approve Rust access")?);
+        Ok(())
+    }
+
     fn roundtrip(&self) -> Result<()> {
+        // Held to the end: with an approver, no read in this process may wait for a person.
+        let _dialogs_disabled = self
+            .approver
+            .as_ref()
+            .map(|_| SecKeychain::disable_user_interaction())
+            .transpose()?;
         let [account, sibling, control] = &self.accounts;
         let address = CredentialAddress::Legacy(LegacyId::try_new(account)?);
         let sibling_address = CredentialAddress::Legacy(LegacyId::try_new(sibling)?);
@@ -370,6 +412,10 @@ impl Fixture {
             "npm-created item is absent in the named Keychain: {}",
             String::from_utf8_lossy(&physical.stderr)
         );
+        if let Some(approver) = &self.approver {
+            self.approve(approver, account)?;
+            self.approve(approver, sibling)?;
+        }
         self.verify_scope()?;
         assert_eq!(
             SystemKeyring
@@ -456,7 +502,7 @@ fn checked<'a>(output: &'a Output, operation: &str) -> Result<&'a str> {
 
 #[test]
 #[ignore = "requires pinned Node and npm Keychain binding and a macOS account; creates its own disposable Keychain"]
-#[trace("FR-079-AC-1", "FR-047-AC-4")]
+#[trace("FR-079-AC-1", "FR-079-AC-4", "FR-047-AC-4")]
 fn macos_keychain_npm_rust_interop() -> Result<()> {
     if std::env::var_os(PRIVATE_HOME).is_some() {
         Fixture::open()?.roundtrip()
