@@ -730,9 +730,10 @@ impl<'a, A: Admission> Installer<'a, A> {
                     .map(|review| (request.identity.module.clone(), review))
             })
             .collect();
-        plan.bundled = plan
+        let bundled = plan
             .requests()
             .all(|request| self.artifacts.is_bundled(request));
+        plan.bundled = bundled;
         for request in plan.requests() {
             self.check_release(&plan, request)?;
         }
