@@ -231,10 +231,10 @@ and sandbox. Capture those as separate checks.
 | Check | Record |
 | --- | --- |
 | Direct Helm on disposable Kubernetes | Cluster and namespace identity, chart and image digests, release revision, Job conditions and exit codes, policy objects, a network negative control, upgrade/rollback result, and cleanup. |
-| Rust ix local profile lifecycle | Profile and artifact digest, approval or withdrawal receipt, selected gateway and cluster, planned release, applied release health, upgrade or recovery receipt, and uninstall result. |
-| Workstation OpenShell | Service and gateway identity, sandbox configuration, selected profile, health result, a denied action, authorized recovery, and cleanup. |
-| Cloud and on-premises Kubernetes | Repeat the workload and policy checks for each authorized target and record that target's results independently. Do not infer parity from a local cluster. |
-| Managed lead and reviewer | Record role and enforced configuration, observed decision, adverse case, recovery, and an independent verification receipt. Fixture output alone does not establish a live managed-agent run. |
+| Rust ix local profile lifecycle | Profile and artifact digest; disabled or preinstalled-profile refusal; enable and disable receipts; upgrade and rollback receipts; selected gateway and cluster; planned release; applied release health; and uninstall result. |
+| Workstation OpenShell | Service and gateway identity, sandbox configuration, selected profile, health result, an unauthorized setting change refused before and after restart, an authorized administrator recovery, and cleanup. |
+| Cloud and on-premises Kubernetes | Repeat the workload and policy checks for each authorized target and record that target's results independently. Mark unavailable placements explicitly. Compare effective approved configuration across available targets; do not infer parity from a local cluster. |
+| Managed lead and reviewer | Record role and enforced configuration, then bind the observed decision, adverse case, recovery, and independent verification receipt to the same case, policy revision, and candidate. Fixture output alone does not establish a live managed-agent run. |
 
 Run these steps only in an authorized disposable environment. Keep private
 acceptance results with the private ticket evidence.
