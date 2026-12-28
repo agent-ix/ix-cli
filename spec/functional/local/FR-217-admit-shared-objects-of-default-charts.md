@@ -19,6 +19,13 @@ When a release of the default data or build charts renders one of its listed sha
 
 `ix local init` deploys the apps `data` and `build` by default ([FR-067](./FR-067-cluster-default-services-and-admin.md)). Both render objects outside their own namespace: the services in `auth` and `apps` read the password of PostgreSQL from a copy of its Secret, and the package proxies keep their storage in volumes of the node. This is the specific local deployment capability that [FR-112](./FR-112-admit-deployment-effects.md) requires for them. It belongs only to these releases in the namespace `platform`. A release of an installed module never holds it, also under such a name.
 
+The release name alone does not grant the capability. The release holds it only with one of these charts:
+
+- a registry chart of the organization `agent-ix`, unless the operator selected it anonymously as a public repository
+- a chart from a source checkout that declares the name of the release as its own name
+
+IX reads a recorded revision by the name of its release, so that a halt can remove the listed objects.
+
 | Release | Object | Content |
 |---|---|---|
 | `data`, `postgres` | Secret `postgres-secret` in `auth` and in `apps` | Type `Opaque` with exactly the text keys `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` in `stringData` |
@@ -35,9 +42,9 @@ A release that renders only some of its listed objects is complete, because its 
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-217-AC-1 | The releases `data` and `build` in `platform` install every listed object under its exact scope through the gated Helm path. A second apply makes no write. A halt removes every listed object. | Test |
+| FR-217-AC-1 | The releases `data`, `postgres`, `build`, `npm-proxy` and `pypi-proxy` in `platform` each install every object that the table lists for them under its exact scope through the gated Helm path. A second apply makes no write. A halt removes every listed object. | Test |
 | FR-217-AC-2 | A listed Secret with another type, key or hook, and a listed volume with another path, path type, reclaim policy, access mode, storage class or source, each refuse the plan with zero writes. | Test |
-| FR-217-AC-3 | The listed objects under another release name or namespace, under the other release, and under a module release of the same name are refused. An unlisted volume and a Secret in an unlisted namespace are refused. | Test |
+| FR-217-AC-3 | The listed objects under another release name or namespace, under each release that the table does not list for them, and under a module release of the same name are refused. They are also refused from a registry chart of another organization, from an anonymous selection, and from a source chart with another name. An unlisted volume and a Secret in an unlisted namespace are refused. | Test |
 
 ## Dependencies
 

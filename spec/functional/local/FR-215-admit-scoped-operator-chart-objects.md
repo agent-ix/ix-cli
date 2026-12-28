@@ -19,7 +19,7 @@ When the `auth` release renders the `ix-operator/1` profile, IX shall admit exac
 
 ## Behavior
 
-This is the specific local deployment capability that [FR-112](./FR-112-admit-deployment-effects.md) requires for an additional namespace and for a cluster-scoped object. It belongs only to the release `auth` in the namespace `auth`. A release of an installed module never holds it, also under that name.
+This is the specific local deployment capability that [FR-112](./FR-112-admit-deployment-effects.md) requires for an additional namespace and for a cluster-scoped object. It belongs only to the release `auth` in the namespace `auth`. A release of an installed module never holds it, also under that name. The chart must also meet the chart rule of [FR-217](./FR-217-admit-shared-objects-of-default-charts.md).
 
 The capability is this closed set of objects:
 
@@ -63,7 +63,7 @@ When the deployed revision renders the complete profile, IX shall upgrade and ha
 | FR-215-AC-1 | The release `auth/auth` with the complete profile installs every listed object under its exact scope through the gated Helm path. A second apply makes no write. A halt removes every listed object. | Test |
 | FR-215-AC-2 | A listed object with an added or changed rule, subject, role reference, Secret type, Secret data, hook, resource policy or aggregation label refuses the plan with zero writes. | Test |
 | FR-215-AC-3 | A render without any one listed object, and with the others, refuses the plan with zero writes. | Test |
-| FR-215-AC-4 | The complete profile under another release name or namespace, and under a module release named `auth/auth`, is refused. An unlisted Role, ClusterRole or `system` object in the release `auth/auth` is refused. The earlier pod exec role is refused. | Test |
+| FR-215-AC-4 | The complete profile under another release name or namespace, and under a module release named `auth/auth`, is refused. A chart that fails the chart rule of FR-217 is refused. An unlisted Role, ClusterRole or `system` object in the release `auth/auth` is refused. The earlier pod exec role is refused. | Test |
 | FR-215-AC-5 | An existing listed object that another owner created survives, and the plan makes zero writes. | Test |
 | FR-215-AC-6 | With a deployed revision that records the earlier pod exec role, an apply of the complete profile and a halt are each refused with zero writes, also after the Role is deleted. After Helm deploys a revision with the complete profile, an apply and a halt succeed. | Test |
 
