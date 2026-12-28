@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use ix_trace_rs::implements;
 
 use super::artifact::{
-    ArtifactLimits, LocalArtifacts, artifact_missing, contained_file, entry_for, metadata_missing,
-    package_locator, too_large,
+    ArtifactLimits, BesideIndex, LocalArtifacts, artifact_missing, beside_index, entry_for,
+    metadata_missing, package_locator, too_large,
 };
 use super::model::{ArtifactAccess, ArtifactOrigin, ArtifactProvider, ArtifactRequest, Result};
 use crate::{
@@ -74,6 +74,17 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
         Some((directory, entry.clone()))
     }
 
+    /// The package of the exact artifact beside the index of the bundled catalog.
+    #[implements("FR-116-AC-4", "FR-187-AC-1")]
+    fn bundled_package(&self, source: &CatalogSource, request: ArtifactRequest<'_>) -> BesideIndex {
+        self.bundled(source, request)
+            .and_then(|(directory, entry)| {
+                let release = entry.release()?;
+                Some(beside_index(&directory, release, request.identity))
+            })
+            .unwrap_or(BesideIndex::Absent)
+    }
+
     fn remote_entry(
         &self,
         source: &CatalogSource,
@@ -116,6 +127,29 @@ impl<'a, F: PackageFetcher> CatalogArtifacts<'a, F> {
         };
         entry_for(&index, request.identity).cloned()
     }
+
+    /// Obtains a package that no local directory holds.
+    #[implements("FR-116-AC-3", "FR-116-AC-5", "FR-116-AC-7")]
+    fn fetch(
+        &self,
+        source: &CatalogSource,
+        release: &CatalogRelease,
+        request: ArtifactRequest<'_>,
+    ) -> Result<Box<dyn Read>> {
+        let missing = || artifact_missing(ArtifactAccess::Online);
+        let locator = package_locator(release, request.identity).ok_or_else(missing)?;
+        let limit = usize::try_from(self.limits.package_bytes).unwrap_or(usize::MAX);
+        let bytes = match &release.packages {
+            Some(packages) => self.fetcher.fetch_release_asset(packages, locator, limit),
+            None => self.fetcher.fetch_package(source, locator, limit),
+        }
+        .map_err(|error| match error.code() {
+            CatalogErrorCode::IndexTooLarge => too_large(),
+            _ => missing(),
+        })?;
+        Ok(Box::new(Cursor::new(bytes)))
+    }
+
     #[implements("FR-202-AC-1")]
     fn selected_entry(
         &self,
@@ -167,6 +201,13 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
         crate::storage::registration(self.source(request).ok()?).ok()
     }
 
+    #[implements("FR-060-AC-11", "FR-187-AC-2")]
+    fn is_bundled(&self, request: ArtifactRequest<'_>) -> bool {
+        self.source(request).is_ok_and(|source| {
+            matches!(self.bundled_package(source, request), BesideIndex::File(_))
+        })
+    }
+
     #[implements("FR-116-AC-3")]
     fn release(
         &self,
@@ -179,34 +220,38 @@ impl<F: PackageFetcher> ArtifactProvider for CatalogArtifacts<'_, F> {
             .ok_or_else(metadata_missing)
     }
 
-    #[implements("FR-061-AC-2", "FR-116-AC-3", "FR-116-AC-4", "FR-187-AC-1")]
+    #[implements(
+        "FR-061-AC-2",
+        "FR-116-AC-3",
+        "FR-116-AC-4",
+        "FR-116-AC-7",
+        "FR-187-AC-1"
+    )]
     fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
         let source = self.source(request)?;
-        if matches!(source.location(), SourceLocation::Local { .. }) {
-            return LocalArtifacts::new(self.sources).open(request, access);
+        let missing = || artifact_missing(access);
+        let local = matches!(source.location(), SourceLocation::Local { .. });
+        let beside = if local {
+            LocalArtifacts::new(self.sources)
+                .package(request)
+                .map_err(|_| missing())?
+        } else {
+            self.bundled_package(source, request)
+        };
+        match beside {
+            BesideIndex::File(file) => return Ok(Box::new(file)),
+            BesideIndex::Unusable => return Err(missing()),
+            BesideIndex::Absent if access == ArtifactAccess::Offline => return Err(missing()),
+            BesideIndex::Absent => {}
         }
-        if let Some((directory, entry)) = self.bundled(source, request)
-            && let Some(release) = entry.release()
-            && let Some(locator) = package_locator(release, request.identity)
-            && let Ok(file) = contained_file(&directory, locator.as_str())
-        {
-            return Ok(Box::new(file));
-        }
-        if access == ArtifactAccess::Offline {
-            return Err(artifact_missing(access));
+        if local {
+            let release = self.release(request, access)?;
+            // Without a GitHub release, the directory of the index is the only place.
+            release.packages.as_ref().ok_or_else(missing)?;
+            return self.fetch(source, &release, request);
         }
         let entry = self.remote_entry(source, request, access)?;
         let release = entry.release().ok_or_else(metadata_missing)?;
-        let locator =
-            package_locator(release, request.identity).ok_or_else(|| artifact_missing(access))?;
-        let limit = usize::try_from(self.limits.package_bytes).unwrap_or(usize::MAX);
-        let bytes =
-            self.fetcher
-                .fetch_package(source, locator, limit)
-                .map_err(|error| match error.code() {
-                    CatalogErrorCode::IndexTooLarge => too_large(),
-                    _ => artifact_missing(access),
-                })?;
-        Ok(Box::new(Cursor::new(bytes)))
+        self.fetch(source, release, request)
     }
 }

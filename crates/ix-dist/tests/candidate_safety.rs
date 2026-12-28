@@ -81,7 +81,8 @@ impl Fixture {
 
     fn save_record(&self, record: &Record) -> Result<(), std::io::Error> {
         fs::write(
-            self.candidate.join(format!("ix-1.0.0-{HOST_TARGET}.json")),
+            self.candidate
+                .join(format!("ix-standard-1.0.0-{HOST_TARGET}.json")),
             serde_json::to_vec(record).expect("serialize candidate record"),
         )
     }
@@ -93,7 +94,7 @@ fn rust_host(directory: &Path, revision: &str) -> Result<PathBuf, Box<dyn std::e
     let source_text = format!(
         r##"fn main() {{
             if std::env::args().skip(1).eq(["version", "--json"]) {{
-                println!("{{}}", r#"{{"version":"1.0.0","revision":"{revision}","source_state":"clean","state_formats":{{"modules":1}}}}"#);
+                println!("{{}}", r#"{{"version":"1.0.0","revision":"{revision}","source_state":"clean","state_formats":{{"module-generations":1}}}}"#);
             }}
         }}"##
     );
@@ -123,10 +124,21 @@ fn append_bytes(
     Ok(())
 }
 
-fn set_tar_field(header: &mut Header, range: std::ops::Range<usize>, value: &str) {
-    let field = &mut header.as_mut_bytes()[range];
+fn set_tar_field(
+    header: &mut Header,
+    range: std::ops::Range<usize>,
+    value: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let field = header
+        .as_mut_bytes()
+        .get_mut(range)
+        .ok_or("the range is outside the header")?;
     field.fill(0);
-    field[..value.len()].copy_from_slice(value.as_bytes());
+    field
+        .get_mut(..value.len())
+        .ok_or("the value exceeds its field")?
+        .copy_from_slice(value.as_bytes());
+    Ok(())
 }
 
 fn append_hostile_file(
@@ -137,7 +149,7 @@ fn append_hostile_file(
     let mut header = Header::new_ustar();
     header.set_size(bytes.len().try_into()?);
     header.set_mode(0o600);
-    set_tar_field(&mut header, 0..100, name);
+    set_tar_field(&mut header, 0..100, name)?;
     header.set_cksum();
     archive.append(&header, bytes)?;
     Ok(())
@@ -153,8 +165,8 @@ fn append_hostile_link(
     header.set_entry_type(kind);
     header.set_size(0);
     header.set_mode(0o777);
-    set_tar_field(&mut header, 0..100, name);
-    set_tar_field(&mut header, 157..257, target);
+    set_tar_field(&mut header, 0..100, name)?;
+    set_tar_field(&mut header, 157..257, target)?;
     header.set_cksum();
     archive.append(&header, std::io::empty())?;
     Ok(())
@@ -168,7 +180,7 @@ fn write_candidate(
 ) -> Result<Record, Box<dyn std::error::Error>> {
     let binary_bytes = fs::read(binary)?;
     let index_sha = hex::encode(Sha256::digest(INDEX));
-    let archive_file = format!("ix-1.0.0-{HOST_TARGET}.tar.gz");
+    let archive_file = format!("ix-standard-1.0.0-{HOST_TARGET}.tar.gz");
     let mut archive = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
     append_bytes(&mut archive, "ix", &binary_bytes, 0o755)?;
     append_bytes(&mut archive, "ix-catalog/ix-index.json", INDEX, 0o400)?;
@@ -210,14 +222,14 @@ fn write_candidate(
             sha256: index_sha,
         }],
         glibc: cfg!(target_os = "linux").then(|| "2.17".into()),
-        state_formats: BTreeMap::from([("modules".into(), 1)]),
+        state_formats: BTreeMap::from([("module-generations".into(), 1)]),
         inventory: Inventory {
             standard: Vec::new(),
             optional: Vec::new(),
         },
     };
     fs::write(
-        directory.join(format!("ix-1.0.0-{HOST_TARGET}.json")),
+        directory.join(format!("ix-standard-1.0.0-{HOST_TARGET}.json")),
         serde_json::to_vec(&record)?,
     )?;
     Ok(record)

@@ -7,11 +7,13 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
+use ix_cli_kit::Outcome;
 use ix_cli_kit::streams::Record;
 use ix_config::ConfigRoots;
 use ix_discovery::{
@@ -19,14 +21,17 @@ use ix_discovery::{
     DiscoveryError, DiscoveryErrorCode, DiscoveryMode, GhcrOrganization, RegistryCredential,
     RegistryCredentialLookup,
 };
+use ix_marketplace::SearchMode;
 use ix_secrets::{Keyring, SecretValue, SecretsError, Session};
 use ix_trace_rs::implements;
 use ix_ui::{Alignment, Column, Completion, FrameStatus, ListingRow, Renderer, Table};
 use serde::Serialize;
 
+use super::servers::{self, ServerRow};
 use super::{Systems, invalid, unavailable};
 use crate::diagnostics::HostError;
 use crate::dispatch::{InvocationOutput, write_output};
+use crate::marketplace;
 use crate::secrets::{GHCR, invocation_session, legacy_ghcr_value};
 use crate::terminal::Terminal;
 
@@ -172,6 +177,11 @@ pub(super) struct Filters<'a> {
 }
 
 impl Filters<'_> {
+    /// Whether the view has servers. An advertised server has no role, category or tag.
+    const fn admits_servers(&self) -> bool {
+        self.role.is_none() && self.category.is_none() && self.tag.is_none()
+    }
+
     fn admits(&self, chart: &Chart) -> bool {
         self.role.is_none_or(|role| role == chart.metadata.role)
             && self.category.is_none_or(|name| name == category(chart))
@@ -192,7 +202,13 @@ pub(super) const fn role(role: DeployableRole) -> &'static str {
     }
 }
 
-#[implements("FR-162-AC-4", "FR-162-AC-6", "FR-162-AC-10")]
+#[implements(
+    "FR-092-AC-4",
+    "FR-162-AC-4",
+    "FR-162-AC-6",
+    "FR-162-AC-10",
+    "FR-162-AC-14"
+)]
 pub(crate) fn list(
     systems: &impl Systems,
     args: &ArgMatches,
@@ -207,13 +223,25 @@ pub(crate) fn list(
         category: text("category"),
         tag: text("tag"),
     };
-    let mode = if args.get_flag("refresh") {
-        DiscoveryMode::Refresh
+    let (mode, search) = if args.get_flag("refresh") {
+        (DiscoveryMode::Refresh, SearchMode::Refresh)
     } else {
-        DiscoveryMode::CacheFirst
+        (DiscoveryMode::CacheFirst, SearchMode::CacheFirst)
     };
     let found = discover(systems, args, mode)?;
-    if args.get_flag("json") {
+    let report = filters
+        .admits_servers()
+        .then(|| {
+            let roots = crate::config::invocation_roots(args)?;
+            Ok::<_, HostError>(servers::search(systems, &roots, search)?)
+        })
+        .transpose()?;
+    let servers = report
+        .iter()
+        .flat_map(ix_marketplace::ContributionSearchReport::offers)
+        .map(ServerRow::from)
+        .collect::<Vec<_>>();
+    let shown = if args.get_flag("json") {
         let deployables = found
             .charts
             .iter()
@@ -225,14 +253,40 @@ pub(crate) fn list(
                 tags: &chart.metadata.tags,
             })
             .collect();
-        return crate::lifecycle::write_json(&CatalogReport { deployables }, output.stdout);
+        crate::lifecycle::write_json(
+            &CatalogReport {
+                deployables,
+                servers,
+            },
+            output.stdout,
+        )?
+    } else {
+        show(&found, &filters, &servers, output)?
+    };
+    let Some(report) = report else {
+        return Ok(shown);
+    };
+    marketplace::note_skipped(output, report.skipped())?;
+    for failure in report.failures() {
+        output
+            .terminal
+            .diagnostic(marketplace::record(
+                &failure.error,
+                &failure.error.to_string(),
+            ))
+            .map_err(HostError::OutputWrite)?;
     }
-    show(&found, &filters, output)
+    Ok(if report.failures().is_empty() {
+        shown
+    } else {
+        Outcome::Partial.into()
+    })
 }
 
 #[derive(Serialize)]
 struct CatalogReport<'a> {
     deployables: Vec<Deployable<'a>>,
+    servers: Vec<ServerRow<'a>>,
 }
 
 #[derive(Serialize)]
@@ -282,10 +336,11 @@ pub(super) fn discover(
     Ok(Catalog::open(&roots)?.load(&source, mode)?)
 }
 
-#[implements("FR-162-AC-4")]
+#[implements("FR-162-AC-4", "FR-162-AC-14")]
 pub(super) fn show(
     found: &ChartDiscovery,
     filters: &Filters<'_>,
+    servers: &[ServerRow<'_>],
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ExitCode, HostError> {
     let mut groups = BTreeMap::<&str, Vec<&Chart>>::new();
@@ -318,20 +373,40 @@ pub(super) fn show(
         name,
         alignment: Alignment::Left,
     });
-    let summary = format!("{} deployable(s). {}", rows.len(), age(found));
-    let (tables, completion) = if rows.is_empty() {
-        (
-            Vec::new(),
-            Completion::Diagnostic(Record::warning("catalog_empty", "No deployables found.")),
-        )
+    let server_cells = servers.iter().map(ServerRow::cells).collect::<Vec<_>>();
+    let server_cells = server_cells
+        .iter()
+        .map(|row| row.each_ref().map(String::as_str))
+        .collect::<Vec<_>>();
+    let server_rows = server_cells
+        .iter()
+        .map(<[_; 5]>::as_slice)
+        .collect::<Vec<_>>();
+    let server_columns = ["SERVER", "MODULE", "SOURCE", "VERSION", "METADATA"].map(|name| Column {
+        name,
+        alignment: Alignment::Left,
+    });
+    let mut summary = format!("{} deployable(s). {}", rows.len(), age(found));
+    if !servers.is_empty() {
+        let _ = write!(summary, " {} marketplace server(s).", servers.len());
+    }
+    let mut tables = Vec::new();
+    if !rows.is_empty() {
+        tables.push(Table {
+            columns: &columns,
+            rows: &rows,
+        });
+    }
+    if !server_rows.is_empty() {
+        tables.push(Table {
+            columns: &server_columns,
+            rows: &server_rows,
+        });
+    }
+    let completion = if tables.is_empty() {
+        Completion::Diagnostic(Record::warning("catalog_empty", "No deployables found."))
     } else {
-        (
-            vec![Table {
-                columns: &columns,
-                rows: &rows,
-            }],
-            Completion::Success(&summary),
-        )
+        Completion::Success(&summary)
     };
     let text = output
         .renderer

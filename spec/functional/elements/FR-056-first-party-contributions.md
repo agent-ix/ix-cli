@@ -23,7 +23,7 @@ A profile and bundle resolve pinned contributions and defaults with no cluster m
 
 A service login operation validates the discovered endpoint and audience before polling. On success publish credentials and matching per-host metadata in an order that leaves incomplete state visibly unauthenticated. Failed or interrupted writes leave either the previous usable session or a recoverable incomplete record. `whoami` reads metadata and reports absence and expiry without exposing tokens. `logout` clears the selected host or all hosts deterministically and distinguishes a failed clear from successful logout. Local identity operations remain standard installed commands independently of optional service login.
 
-An enabled flow route resolves an admitted adapter that its receipt pins. The adapter runs the `ix-flow` executable that the operator installed. It forwards native arguments, working directory and declared runtime settings, reports the child status through the passthrough rules and never installs a missing executable implicitly.
+An enabled flow route runs the `ix-flow` program that the module contains and its receipt pins. It forwards native arguments, working directory and declared runtime settings, reports the child status through the passthrough rules and never installs a missing module implicitly.
 
 ## Acceptance Criteria
 

@@ -6,6 +6,9 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::expect_used)]
 
+#[path = "identity/operator.rs"]
+mod operator;
+
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsString;
@@ -37,6 +40,8 @@ const KEY: &[u8] = include_bytes!("../../ix-marketplace/tests/fixtures/loopback-
 const TENANT: &str = "72c658aa-34a4-4d76-925a-dbe31d72c0ad";
 const OPERATOR: &str = "system:serviceaccount:system:ix-cli-admin";
 const PRINCIPAL: &str = "selected-principal";
+/// Bearer of the operator `ServiceAccount`. Kubernetes denies it every `kubectl` step.
+const ISSUED: &str = "issued-operator-bearer";
 const SESSION: &str = "sentinel-service-session";
 const INVITE: &[&str] = &["invite", "person@example.test"];
 const RECOVER: &[&str] = &["reset-admin"];
@@ -45,6 +50,18 @@ type Test<T = ()> = Result<T, Box<dyn Error>>;
 
 /// Path and `Authorization` value of each API request.
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
+
+/// One API request with the headers that carry a credential.
+struct Request {
+    method: String,
+    path: String,
+    authorization: String,
+    operator: String,
+    body: Vec<u8>,
+}
+
+/// Status and body of the reply to one request.
+type Handler = dyn Fn(&Request) -> (u16, Value) + Send + Sync;
 
 struct Site {
     root: tempfile::TempDir,
@@ -76,6 +93,19 @@ fn trust() -> String {
 
 impl Site {
     fn new() -> Test<Self> {
+        let subject = Arc::new(Mutex::new(OPERATOR));
+        let reported = Arc::clone(&subject);
+        Self::serving(
+            subject,
+            Arc::new(move |request| {
+                let subject = *reported.lock().unwrap_or_else(PoisonError::into_inner);
+                (200, reply(&request.path, subject))
+            }),
+        )
+    }
+
+    /// Serve the API of `handler`, which decides alone which subject a credential has.
+    fn serving(subject: Arc<Mutex<&'static str>>, handler: Arc<Handler>) -> Test<Self> {
         let root = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir()?;
@@ -87,7 +117,7 @@ impl Site {
             root,
             server,
             requests: Requests::default(),
-            subject: Arc::new(Mutex::new(OPERATOR)),
+            subject,
             bus,
         };
         let mut directory = DirBuilder::new();
@@ -99,11 +129,11 @@ impl Site {
             site.path("kind"),
             kubeconfig("kind-fixture", &site.server, &trust(), "kind-administrator"),
         )?;
-        let (requests, subject) = (Arc::clone(&site.requests), Arc::clone(&site.subject));
+        let requests = Arc::clone(&site.requests);
         thread::spawn(move || {
             for socket in listener.incoming().flatten() {
                 // A client that gives up leaves its own failure to report.
-                let _ = answer(socket, &requests, &subject);
+                let _ = answer(socket, &requests, &*handler);
             }
         });
         Ok(site)
@@ -136,6 +166,14 @@ impl Site {
             "expires_at":"2099-01-01T12:00:00Z",
             "login_url":"https://identity.example.test/login"
         });
+        let token = json!({
+            "apiVersion":"v1", "kind":"Secret", "type":"kubernetes.io/service-account-token",
+            "metadata":{"name":"ix-cli-admin-token", "namespace":"system",
+                "annotations":{"kubernetes.io/service-account.name":"ix-cli-admin"}},
+            "data":{"token":STANDARD.encode(ISSUED)},
+        });
+        let namespaces = ["apps", "auth", "system"].map(|name| json!({"metadata":{"name":name}}));
+        let namespaces = json!({ "items": namespaces });
         let site = self.root.path().display();
         let kubectl = format!(
             r#"echo "$*" >> '{site}/steps'
@@ -143,10 +181,13 @@ if [ "$1 $2" = "config view" ]; then
   cat '{site}/ambient'; cp '{site}/other' '{site}/ambient'; exit
 fi
 cat "$KUBECONFIG" >> '{site}/configs'; echo >> '{site}/configs'
+if grep -q '{ISSUED}' "$KUBECONFIG"; then echo "$*" >> '{site}/forbidden'; exit 1; fi
 shift 2
 case "$*" in
 "auth can-i "*) echo yes ;;
 "get secret/admin-bootstrap "*) ;;
+"get secret/ix-cli-admin-token "*) echo '{token}' ;;
+"get namespaces "*) echo '{namespaces}' ;;
 "get deployment/identity "*) echo '{deployment}' ;;
 "exec "*) echo '{credential}' ;;
 "apply "*) cat > /dev/null ;;
@@ -269,11 +310,7 @@ esac"#
     }
 }
 
-fn answer(
-    mut socket: TcpStream,
-    requests: &Requests,
-    subject: &Mutex<&'static str>,
-) -> io::Result<()> {
+fn answer(mut socket: TcpStream, requests: &Requests, handler: &Handler) -> io::Result<()> {
     let limit = Some(Duration::from_secs(5));
     socket.set_read_timeout(limit)?;
     socket.set_write_timeout(limit)?;
@@ -294,8 +331,12 @@ fn answer(
 
     let mut line = String::new();
     stream.read_line(&mut line)?;
-    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let (mut authorization, mut length) = (String::new(), 0);
+    let mut parts = line.split(' ').map(str::to_owned);
+    let (method, path) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    let (mut authorization, mut operator, mut length) = (String::new(), String::new(), 0);
     loop {
         line.clear();
         stream.read_line(&mut line)?;
@@ -304,6 +345,7 @@ fn answer(
         };
         match name.to_ascii_lowercase().as_str() {
             "authorization" => value.clone_into(&mut authorization),
+            "x-ix-operator-authorization" => value.clone_into(&mut operator),
             "content-length" => length = value.parse().map_err(io::Error::other)?,
             _ => {}
         }
@@ -313,13 +355,19 @@ fn answer(
     requests
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push((path.clone(), authorization));
+        .push((path.clone(), authorization.clone()));
 
-    let subject = *subject.lock().unwrap_or_else(PoisonError::into_inner);
-    let reply = reply(&path, subject).to_string();
+    let (status, reply) = handler(&Request {
+        method,
+        path,
+        authorization,
+        operator,
+        body,
+    });
+    let reply = reply.to_string();
     write!(
         stream.get_mut(),
-        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+        "HTTP/1.1 {status} Fixture\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
         reply.len()
     )?;
     stream.get_mut().flush()
@@ -465,7 +513,7 @@ fn touched(queue: &OwnedFd) -> io::Result<BTreeSet<String>> {
 }
 
 #[test]
-#[trace("FR-095-AC-4")]
+#[trace("FR-095-AC-4", "FR-075-AC-8")]
 fn scoped_and_recovery_routes_never_touch_a_login_session() -> Test {
     let site = Site::new()?;
     site.run_both()?;

@@ -18,7 +18,6 @@ use semver::Version;
 
 use super::fixture::{ENTRYPOINT, Fixture, Manifest, Package, STARTED, archive_of, files};
 
-#[cfg(feature = "catalog-writer-draft")]
 #[path = "canonical_private_catalog.rs"]
 mod private_catalog;
 
@@ -56,14 +55,12 @@ pub(super) fn admission(reserved_storage: &[&str]) -> CanonicalAdmission {
     )
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-200-AC-4", "FR-200-AC-7", "FR-201-AC-3")]
 fn command_variables_follow_the_approved_receipt_between_refreshes() {
     private_catalog::command_variables_follow_the_approved_receipt();
 }
 
-#[cfg(feature = "catalog-writer-draft")]
 #[test]
 #[trace("FR-200-AC-6")]
 fn assigning_an_occupied_root_names_and_preserves_the_active_module() {
@@ -346,26 +343,13 @@ members = [
         selected,
         ["fixture/linked", "fixture/tool"].map(str::to_owned).into()
     );
-    #[cfg(not(feature = "catalog-writer-draft"))]
-    {
-        assert_eq!(
-            install_link(&installer, lock, link).unwrap_err().code(),
-            LifecycleCode::RollbackIncompatible
-        );
-        assert!(installer.list().unwrap().is_empty());
-        assert_inert(&fixture.root);
-    }
-    #[cfg(feature = "catalog-writer-draft")]
-    {
-        let installed = install_link(&installer, lock, link).unwrap();
-        let rows = installer.list().unwrap();
-        assert_eq!(rows.len(), selected.len());
-        assert!(
-            rows.iter().all(|row| {
-                row.activation.is_some() && installed.receipts.contains(&row.receipt)
-            })
-        );
-    }
+    let publication = install_link(&installer, lock, link).unwrap();
+    let rows = installer.list().unwrap();
+    assert_eq!(rows.len(), selected.len());
+    assert!(
+        rows.iter()
+            .all(|row| { row.activation.is_some() && publication.receipts.contains(&row.receipt) })
+    );
     assert!(!directory.join(ENTRYPOINT).with_file_name(STARTED).exists());
 }
 

@@ -3,7 +3,7 @@
 
 //! Host readers consume the typed wrapped stream and its terminal result.
 
-use ix_cluster::{ClusterCompletion, ClusterEvent, PowerCompletion};
+use ix_cluster::{ClusterCompletion, ClusterEvent, ErrorCode, PowerCompletion};
 use ix_deploy::{DeployCompletion, DeployEvent, HaltOutcome};
 use ix_lifecycle::EventSink;
 use ix_marketplace::lifecycle::{ModuleLifecycleEvent, ModuleReport};
@@ -40,7 +40,7 @@ fn host_reads_each_wrapped_domain_terminal_result() {
     let cluster = ClusterCompletion::Power(PowerCompletion {
         nodes: Vec::new(),
         api_ready: None,
-        code: None,
+        code: Some(ErrorCode::Failed),
     });
     let tunnel = TunnelReport {
         operation: TunnelOperation::Status,
@@ -50,7 +50,7 @@ fn host_reads_each_wrapped_domain_terminal_result() {
         withdrawn_hosts: Vec::new(),
         outcome: None,
         status: None,
-        error: None,
+        error: Some("failed".to_owned()),
     };
     let secret = SecretReport::default();
 
@@ -58,7 +58,7 @@ fn host_reads_each_wrapped_domain_terminal_result() {
     events.emit(IdentityEvent::Finished(identity));
     events.emit(DeployEvent::Finished(deployment));
     events.emit(ClusterEvent::Finished(cluster));
-    events.emit(TunnelEvent::Finished(tunnel));
+    events.emit(TunnelEvent::Finished(Box::new(tunnel)));
     events.emit(SecretEvent::Finished(secret));
 
     assert!(events.identity_completion().is_some());
@@ -69,10 +69,13 @@ fn host_reads_each_wrapped_domain_terminal_result() {
     assert!(matches!(
         events.cluster_completion(),
         Some(ClusterCompletion::Power(report)) if report.nodes.is_empty()
+                && report.api_ready.is_none()
+                && report.code == Some(ErrorCode::Failed)
     ));
     assert!(matches!(
         events.tunnel_report(),
         Some(report) if report.operation == TunnelOperation::Status
+                && report.error.as_deref() == Some("failed")
     ));
     assert!(matches!(
         events.secret_report(),

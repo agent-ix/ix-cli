@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 pub use halt::{HaltOutcome, HaltReport, HaltRow, HaltTarget};
 
 use crate::error::{conflict, unavailable};
-use crate::gate::{self, Admission, Operation, Verdict};
+use crate::gate::{self, Admission, KubeconfigPrivacy, Operation, Verdict};
 use crate::kube::{Kube, content, job_state, object_version};
 use crate::materialize::{self, Credentials};
 use crate::plan::{UNREADABLE, is_settled};
@@ -142,6 +142,8 @@ pub struct LiveSession<'a, 'c, E: Executor> {
     leases: Vec<ReceiptLease<'a>>,
     /// Operations actually dispatched since the preceding observation.
     event_states: BTreeMap<ReleaseKey, DeployState>,
+    /// Whether a guarded Helm command can start on this platform.
+    privacy: KubeconfigPrivacy,
 }
 
 /// Verified objects that a [`LiveSession`] borrows for one operation.
@@ -197,7 +199,14 @@ impl<'a, 'c, E: Executor + Sync> LiveSession<'a, 'c, E> {
             certificate_timeout,
             certificate_warning: None,
             event_states: BTreeMap::new(),
+            privacy: KubeconfigPrivacy::host(),
         }
+    }
+
+    /// Act as on a platform that cannot keep the temporary kubeconfig private.
+    #[cfg(test)]
+    pub(crate) const fn without_private_kubeconfig(&mut self) {
+        self.privacy = KubeconfigPrivacy::Unavailable;
     }
 
     /// Take the sanitized warning from an automatic certificate refresh, if it failed.
@@ -665,6 +674,7 @@ fn recorded(
         release: release.clone(),
         workload: None,
         bundled: false,
+        grant: crate::grant::Grant::of(release),
     };
     let mut scope = RenderScope::new(binding, mode);
     scope.collect(revision.record.documents().as_bytes())?;
@@ -685,6 +695,10 @@ fn image_label(image: &ArtifactDigest) -> Result<String, DeployError> {
 impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
     fn context(&self) -> &str {
         self.guard.context().name()
+    }
+
+    fn apply_available(&self) -> Result<(), DeployError> {
+        self.privacy.require()
     }
 
     #[implements(
@@ -824,6 +838,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         expected: ReleaseObservation,
         command: &HelmUpgrade,
     ) -> Result<(), DeployError> {
+        self.privacy.require()?;
         let key = release.key();
         let revisions = self.revisions(key)?;
         let unchanged = match expected {
@@ -845,6 +860,9 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
             .event(DeployEvent::Phase(key.clone(), DeployPhase::Secrets));
         self.ensure_namespace(key.namespace())?;
         self.ensure_namespace(&release.workload_namespace)?;
+        for namespace in classified(release)?.namespaces() {
+            self.ensure_namespace(namespace)?;
+        }
         self.write_secrets(release)?;
         let mut labels = format!("{INTENT_LABEL}={}", revision::intent_label(intent));
         if let Some(image) = self.images.get(key) {
@@ -887,6 +905,7 @@ impl<E: Executor + Sync> ApplySession for LiveSession<'_, '_, E> {
         revision: u64,
         _images: ImageChange,
     ) -> Result<Vec<WorkloadReport>, DeployError> {
+        self.privacy.require()?;
         let key = release.key();
         self.write_secrets(release)?;
         self.progress

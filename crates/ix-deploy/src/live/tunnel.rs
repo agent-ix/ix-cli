@@ -77,7 +77,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     ///
     /// # Errors
     /// Refuses a replaced, unreadable or unconfirmed release.
-    #[implements("FR-160-AC-4", "FR-160-AC-7")]
+    #[implements("FR-160-AC-4", "FR-160-AC-7", "FR-160-AC-10")]
     pub fn remove_tunnel_release(
         &mut self,
         key: &ReleaseKey,
@@ -88,6 +88,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
                 "The observed tunnel revision belongs to another release or cluster.",
             ));
         }
+        self.privacy.require()?;
         self.check_helm()?;
         self.check_interrupted()?;
         self.uninstall(

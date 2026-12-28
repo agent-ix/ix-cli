@@ -164,13 +164,6 @@ fn failed_installs_have_no_success_payload_or_publication() -> Test {
     assert_eq!(before.phase, CommitPhase::Unchanged);
     assert_eq!(before.generation, 0);
     assert!(before.receipts.is_empty());
-    #[cfg(not(feature = "catalog-writer"))]
-    for install in [
-        &["install", "--json", "--offline", "acme/probe"][..],
-        &["install", "--lock", CANARY, "--json"],
-    ] {
-        site.rejected(install, Outcome::Refused, "rollback_incompatible")?;
-    }
     let denied = site.invoke(&["link", "--json", "probe"], Outcome::Refused)?;
     assert!(denied.stdout.is_empty());
     let mut lines = denied.stderr.split_inclusive(|b| *b == b'\n');
@@ -410,6 +403,7 @@ fn every_advertised_json_route_keeps_diagnostics_separate_on_invalid_input() -> 
         "modules unpin",
         "modules authority",
         "modules grant",
+        "modules lock",
         "modules repair",
         "modules revoke",
         "module validate",
@@ -582,6 +576,36 @@ struct PinChange {
 #[cfg(unix)]
 #[path = "support/approval.rs"]
 mod approval;
+
+#[cfg(unix)]
+#[trace("FR-115-AC-7", "FR-048-AC-13")]
+#[test]
+fn a_link_reports_json_after_an_approval_on_the_terminal() -> Test {
+    const LINK: &[&str] = &["link", "probe", "--json"];
+    let site = Site::new()?;
+    site.scaffold()?;
+    let declined = approval::answer(site.command(LINK), "n");
+    assert_eq!(
+        declined.status.code(),
+        Some(i32::from(Outcome::Refused.code())),
+        "{declined:?}"
+    );
+    assert!(declined.stdout.is_empty(), "{declined:?}");
+    let unchanged: Vec<Listing> = site.report(&["modules", "--json"])?;
+    assert!(unchanged.is_empty());
+
+    let linked = approval::answer(site.command(LINK), "y");
+    assert!(linked.status.success(), "{linked:?}");
+    assert!(!linked.stderr.contains(&b'\x1b'), "{linked:?}");
+    let publication: Publication = decode(&linked.stdout)?;
+    assert_eq!(publication.phase, CommitPhase::Active);
+    let rows: Vec<Listing> = site.report(&["modules", "--json"])?;
+    let [row] = rows.as_slice() else {
+        return Err("expected one linked module".into());
+    };
+    assert_eq!(publication.receipts, [row.receipt]);
+    Ok(())
+}
 
 #[cfg(unix)]
 #[trace("FR-188-AC-4", "FR-048-AC-7", "FR-133-AC-1")]

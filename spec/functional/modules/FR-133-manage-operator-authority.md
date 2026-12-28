@@ -40,16 +40,21 @@ recoveries when one of them fails, and report a restored authority lock. A
 refusal caused by a missing authority lock shall name `ix modules repair` as
 its remedy.
 
+When an operator runs `ix install`, `ix link` or `ix modules lock`, or an online
+`ix update --modules` or `ix modules --outdated`, the host shall check the
+stored module state before it reads a catalog. If that state is damaged, then the host
+shall refuse the command with the cause, and not with a catalog error.
+
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-133-AC-1 | An approved install records trust for each planned artifact in the planned scope. A declined and a noninteractive install record nothing. A second install of the same lock keeps the recorded IDs. | Test |
+| FR-133-AC-1 | An approved install records trust for each planned artifact in the planned scope. A declined install, and a noninteractive one without a matching [approval in advance](./FR-060-scoped-module-receipts.md), record nothing. A second install of the same lock keeps the recorded IDs. | Test |
 | FR-133-AC-2 | An approved grant appears in the listing with its exact binding and authorizes the command's next operation. Revoking its ID denies the following operation and keeps the module's trust. | Test |
 | FR-133-AC-3 | A grant for an inactive module, an undeclared command path or an undeclared secret changes nothing. | Test |
 | FR-133-AC-4 | Noninteractive grant and revocation requests present the change, return `approval_required` and preserve the record. | Test |
 | FR-133-AC-5 | An approved revocation by source, by publisher and by artifact digest each withdraws the matching trust. The module's next command returns `trust_denied`. A module from another source and publisher keeps its trust and starts. | Test |
-| FR-133-AC-6 | Without the authority lock file, the listing and a revocation return `state_invalid` with reason `authority_lock_missing` and a remedy that names `ix modules repair`. Repair reports the restored lock, also when recovery of the selected scope fails. The next approved revocation withdraws the trust. A module command refused with `state_invalid` names the same remedy. Repair beside an invalid authority record returns `state_invalid`. | Test |
+| FR-133-AC-6 | Without the authority lock file, the listing and a revocation return `state_invalid` with reason `authority_lock_missing` and a remedy that names `ix modules repair`. Repair reports the restored lock, also when recovery of the selected scope fails. The next approved revocation withdraws the trust. A module command refused with `state_invalid` names the same remedy. An install, a link, a lock, an online update and an online outdated listing return the same refusal and write no lockfile. Beside an invalid authority record they return `state_invalid` too. Repair beside an invalid authority record returns `state_invalid`. | Test |
 
 ## Dependencies
 

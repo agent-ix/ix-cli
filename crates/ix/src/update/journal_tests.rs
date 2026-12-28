@@ -15,7 +15,8 @@ use ix_marketplace::GitRevision;
 use ix_trace_rs::trace;
 
 use super::{
-    FORMAT, JOURNAL, Journal, JournalError, Phase, Recovery, Transaction, inspect, recover,
+    FORMAT, JOURNAL, Journal, JournalError, Phase, Recovery, Transaction, UpdateLock, inspect,
+    recover,
 };
 
 const FORMER: &str = "1111111111111111111111111111111111111111";
@@ -165,7 +166,8 @@ fn killing_an_updater_process_in_each_durable_phase_preserves_inspectable_state(
             .env(CHILD_READY, &ready)
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The child syncs several files first, which a busy disk can delay for seconds.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !ready.exists() && std::time::Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
                 panic!("updater child exited before {phase:?}: {status}");
@@ -252,7 +254,7 @@ fn candidate_without_matching_receipt_is_replaced_byte_for_byte() {
 
     assert_eq!(
         recover(&fixture.executable).unwrap(),
-        Some(Recovery::RolledBack)
+        Some(Recovery::RolledBack(GitRevision::try_new(FORMER).unwrap()))
     );
     assert_eq!(
         fs::read(&fixture.executable).unwrap(),
@@ -261,6 +263,92 @@ fn candidate_without_matching_receipt_is_replaced_byte_for_byte() {
     assert!(!copy.exists());
     assert!(!fixture.journal().exists());
     assert!(super::super::owner::read_receipt(&fixture.root).is_err());
+}
+
+#[trace("FR-213-AC-2")]
+#[test]
+fn an_executable_replaced_while_the_copy_was_prepared_is_kept() {
+    let fixture = Fixture::new();
+    let mut transaction = fixture.begin();
+    let copy = transaction.copy_path().to_owned();
+    transaction.set_phase(Phase::PreparingCopy).unwrap();
+    fs::write(&copy, b"partial").unwrap();
+    fs::write(&fixture.executable, &fixture.candidate_binary).unwrap();
+    drop(transaction);
+
+    assert_eq!(
+        recover(&fixture.executable).unwrap(),
+        Some(Recovery::Unchanged)
+    );
+    assert_eq!(
+        fs::read(&fixture.executable).unwrap(),
+        fixture.candidate_binary
+    );
+    assert!(!copy.exists());
+    assert!(!fixture.journal().exists());
+    assert_eq!(recover(&fixture.executable).unwrap(), None);
+}
+
+#[trace("FR-213-AC-2")]
+#[test]
+fn an_interrupted_cleanup_of_a_partial_copy_is_repeated_and_never_restores_it() {
+    // Without its write permission the directory keeps the copy, so the cleanup stops
+    // before its first removal. A copy that is gone stops it before the second one.
+    for copy_removed in [false, true] {
+        let fixture = Fixture::new();
+        let mut transaction = fixture.begin();
+        let copy = transaction.copy_path().to_owned();
+        transaction.set_phase(Phase::PreparingCopy).unwrap();
+        fs::write(&copy, b"partial").unwrap();
+        fs::write(&fixture.executable, &fixture.candidate_binary).unwrap();
+        drop(transaction);
+        if copy_removed {
+            fs::remove_file(&copy).unwrap();
+        } else {
+            let bin = fixture.executable.parent().unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o555)).unwrap();
+            let stopped = recover(&fixture.executable);
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(stopped.is_err(), "this test needs a user without root");
+        }
+        let status = inspect(&fixture.executable).unwrap().unwrap();
+        assert_eq!(status.phase, Phase::PreparingCopy);
+
+        assert_eq!(
+            recover(&fixture.executable).unwrap(),
+            Some(Recovery::Unchanged)
+        );
+        assert_eq!(
+            fs::read(&fixture.executable).unwrap(),
+            fixture.candidate_binary
+        );
+        assert!(!copy.exists());
+        assert!(!fixture.journal().exists());
+    }
+}
+
+#[trace("FR-213-AC-2")]
+#[test]
+fn an_interrupted_final_cleanup_never_restores_its_copy() {
+    let fixture = Fixture::new();
+    let mut transaction = fixture.begin();
+    let copy = transaction.copy_path().to_owned();
+    transaction.set_phase(Phase::Cleaning).unwrap();
+    fs::write(&copy, b"partial").unwrap();
+    fs::write(&fixture.executable, &fixture.candidate_binary).unwrap();
+    fs::remove_file(fixture.root.join(".crates.toml")).unwrap();
+    drop(transaction);
+
+    assert_eq!(
+        recover(&fixture.executable).unwrap(),
+        Some(Recovery::Finished)
+    );
+    assert_eq!(
+        fs::read(&fixture.executable).unwrap(),
+        fixture.candidate_binary
+    );
+    assert!(!copy.exists());
+    assert!(!fixture.journal().exists());
 }
 
 #[trace("FR-213-AC-1")]
@@ -323,6 +411,21 @@ fn malformed_unknown_and_missing_copy_states_change_no_recovery_files() {
     );
     assert_eq!(fs::read(&fixture.executable).unwrap(), executable_before);
     assert_eq!(fs::read(fixture.journal()).unwrap(), journal_before);
+}
+
+#[trace("FR-213-AC-4")]
+#[test]
+fn a_finished_updater_leaves_no_lock_in_a_copied_descriptor() {
+    let fixture = Fixture::new();
+    let lock = UpdateLock::acquire(&fixture.executable, true).unwrap();
+    let copied = lock.file.try_clone().unwrap();
+    assert!(matches!(
+        UpdateLock::acquire(&fixture.executable, false),
+        Err(JournalError::Busy)
+    ));
+    drop(lock);
+    assert!(UpdateLock::acquire(&fixture.executable, false).is_ok());
+    drop(copied);
 }
 
 #[trace("FR-213-AC-4")]

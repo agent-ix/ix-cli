@@ -213,10 +213,15 @@ impl Fixture {
     }
 
     fn write(&self, location: &str, contents: &str) {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
         let path = self.path(location);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // IX refuses settings in a directory that the umask left writable to others.
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
         let mut file = File::options()
             .create(true)
             .truncate(true)
@@ -256,7 +261,6 @@ impl Fixture {
         before
             .keys()
             .chain(after.keys())
-            .filter(|path| !path.ends_with(".ix-update.lock"))
             .filter(|path| before.get(*path) != after.get(*path))
             .cloned()
             .collect()
@@ -272,7 +276,7 @@ impl Fixture {
         fs::read_dir(self.path("cargo/bin"))
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| entry.file_name() != "ix" && entry.file_name() != ".ix-update.lock")
+            .filter(|entry| entry.file_name() != "ix")
             .count()
     }
 
@@ -644,6 +648,58 @@ fn an_interrupted_update_keeps_or_restores_the_previous_binary() {
     }
 }
 
+#[trace("FR-213-AC-2", "FR-213-AC-7")]
+#[test]
+fn a_killed_update_printed_its_copy_and_its_recovery_reports_the_rollback() {
+    let fixture = Fixture::new();
+    fixture.cargo("kill -KILL \"$PPID\"");
+    let output = fixture.ix(&["update"]);
+    assert!(!output.status.success() && output.stderr.is_empty());
+    let copy = Path::new(stdout(&output).lines().last().unwrap().trim());
+    assert!(is_previous(copy), "{output:?}");
+
+    // Name another former commit, as if the present binary were a rejected candidate.
+    let journal = fixture.path("cargo/bin/.ix-update-journal.json");
+    let text_before = fs::read_to_string(&journal).unwrap();
+    fs::write(&journal, text_before.replace(INSTALLED, OTHER)).unwrap();
+    fixture.receipt("cargo", "", NEXT);
+    let record = failure(
+        &fixture.ix(&["update"]),
+        Outcome::Internal,
+        "update_rolled_back",
+    );
+    assert_eq!(
+        text(&record, "remedy"),
+        format!("cargo install --git {REPOSITORY} --rev {OTHER} --locked --force ix")
+    );
+    assert!(fixture.keeps_installed_binary());
+    assert!(!journal.exists());
+    assert_eq!(fixture.calls("cargo"), [CARGO_CALL]);
+}
+
+#[trace("FR-213-AC-8")]
+#[test]
+fn an_update_that_cannot_print_its_copy_starts_no_manager() {
+    let fixture = Fixture::new();
+    let before = fixture.snapshot();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = fixture
+        .command()
+        .args(["--diagnostics-format=json", "update"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let record = failure(&output, Outcome::Internal, "update_failed");
+    assert!(
+        text(&record, "remedy").contains("standard output"),
+        "{record}"
+    );
+    assert_eq!(fixture.calls("cargo"), [""; 0]);
+    assert_eq!(fixture.changed_since(&before), Vec::<PathBuf>::new());
+    assert!(fixture.keeps_installed_binary());
+}
+
 #[trace("FR-142-AC-1")]
 #[test]
 fn a_notice_reads_the_source_once_per_interval() {
@@ -816,11 +872,6 @@ fn only_the_operator_enables_automatic_installation() {
     fixture.cache(NEXT, now());
     // A cached candidate authorizes nothing.
     fixture.write(DEFAULT_UPDATE, opt_in);
-    fs::set_permissions(
-        fixture.path("config/ix/config.d"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     let (_, terminal) = fixture.terminal(ELIGIBLE, &[]);
     assert!(terminal.contains("is available"), "{terminal}");
     assert_eq!(fixture.calls("cargo"), [""; 0]);
@@ -838,7 +889,7 @@ fn only_the_operator_enables_automatic_installation() {
     assert_eq!(fixture.calls("cargo"), [CARGO_CALL]);
 }
 
-#[trace("FR-142-AC-6")]
+#[trace("FR-142-AC-6", "FR-213-AC-8")]
 #[test]
 fn a_failed_automatic_installation_is_one_warning() {
     let fixture = Fixture::new();
@@ -852,6 +903,11 @@ fn a_failed_automatic_installation_is_one_warning() {
         1,
         "{terminal}"
     );
+    let unwrapped = terminal.split_whitespace().collect::<String>();
+    let copy = fixture.path("cargo/bin/.ix-previous-");
+    let printed = unwrapped.find(&format!("Therecoverycopyis{}", copy.display()));
+    let rejected = unwrapped.find("Theupdatewasrejected");
+    assert!(printed.is_some() && printed < rejected, "{terminal}");
     assert!(fixture.keeps_installed_binary());
 }
 
@@ -934,14 +990,16 @@ fn the_doctor_runs_only_local_version_commands_for_the_selected_surfaces() {
 fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
     let fixture = with_tools();
     fixture.git("2.37.9", "exit 2");
-    fixture.tool("docker", "exit 1");
     fixture.tool("kind", "exec /bin/sleep 60");
+    fixture.tool("kubectl", "exit 1");
     fs::create_dir(fixture.path("work/relative")).unwrap();
-    fs::rename(
-        fixture.path("tools/helm"),
-        fixture.path("work/relative/helm"),
-    )
-    .unwrap();
+    for name in ["docker", "helm"] {
+        fs::rename(
+            fixture.path("tools").join(name),
+            fixture.path("work/relative").join(name),
+        )
+        .unwrap();
+    }
     let output = fixture
         .command()
         .args(["--diagnostics-format=json", "doctor"])
@@ -960,9 +1018,9 @@ fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
         found,
         [
             ("git", "dependency_incompatible"),
-            ("docker", "dependency_failed"),
+            ("docker", "dependency_missing"),
             ("kind", "dependency_failed"),
-            ("helm", "dependency_missing"),
+            ("kubectl", "dependency_failed"),
         ]
     );
     for (record, surfaces) in records.iter().zip([
@@ -978,7 +1036,15 @@ fn the_doctor_names_each_unusable_tool_with_its_surfaces_and_remedy() {
         );
         assert!(text(record, "remedy").starts_with("Install "));
     }
+    assert_eq!(fixture.calls("docker"), [""; 0]);
+    // The host can supply Helm, so its absence is stated and is not a problem.
     assert_eq!(fixture.calls("helm"), [""; 0]);
+    assert!(
+        words(&output).contains("not installed; ix downloads v3."),
+        "{}",
+        words(&output)
+    );
+    assert!(!fixture.path("home/.cache/ix/tools").exists());
 }
 
 #[trace("FR-143-AC-3", "FR-142-AC-5")]
@@ -993,13 +1059,13 @@ fn the_doctor_reports_the_owner_and_the_update_policy() {
             "?branch=next",
             INSTALLED,
             "pinned to branch next",
-            "inactive for a pinned installation",
+            "on, but inactive for a pinned installation",
         ),
         (
             "",
             OTHER,
             "unconfirmed, because",
-            "inactive without a confirmed owner",
+            "on, but inactive without a confirmed owner",
         ),
     ] {
         fixture.receipt("cargo", selector, revision);
@@ -1020,11 +1086,6 @@ fn the_doctor_reports_the_owner_and_the_update_policy() {
 
     fixture.receipt("cargo", "", INSTALLED);
     fixture.write("config/ix/config.d/update.yaml", "autoInstall: sometimes\n");
-    fs::set_permissions(
-        fixture.path("config/ix/config.d"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
     let output = fixture.ix(&["doctor", "update"]);
     let record = failure(&output, Outcome::Partial, "config_invalid");
     assert_eq!(text(&record, "subject"), "update");

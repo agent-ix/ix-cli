@@ -15,6 +15,8 @@ use ix_marketplace::GitRevision;
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
+use super::npm::{self, NpmInstall};
+
 /// Source of the official Rust package.
 pub(crate) const REPOSITORY: &str = "https://github.com/agent-ix/ix-cli";
 /// Package and executable name in Cargo's receipts.
@@ -28,6 +30,8 @@ pub(crate) enum Owner {
     Cargo(CargoInstall),
     /// The operator installed a selected revision, tag or branch.
     Pinned(CargoInstall, Pin),
+    /// npm would replace this binary with its global package.
+    Npm(NpmInstall),
     /// The evidence is incomplete or contradictory.
     Unconfirmed(Unconfirmed),
 }
@@ -61,8 +65,16 @@ impl fmt::Display for Pin {
 pub(crate) enum Unconfirmed {
     #[error("the running executable has no readable path")]
     Executable,
-    #[error("the executable is inside an npm package tree")]
+    #[error(
+        "the executable is in an npm package tree, but not in a global installation of @agent-ix/ix"
+    )]
     NpmPath,
+    #[error("{} does not start this npm installation", .0.display())]
+    NpmLink(PathBuf),
+    #[error("{} does not carry the version of this binary", .0.display())]
+    NpmManifest(PathBuf),
+    #[error("the binary records no package version")]
+    BuildVersion,
     #[error("the binary records no source commit")]
     BuildRevision,
     #[error("Cargo's install root cannot be resolved to an absolute path")]
@@ -85,12 +97,24 @@ pub(crate) enum Unconfirmed {
     RevisionMismatch,
 }
 
+impl Unconfirmed {
+    /// Whether npm installed the executable.
+    pub(crate) const fn is_npm(&self) -> bool {
+        matches!(
+            self,
+            Self::NpmPath | Self::NpmLink(_) | Self::NpmManifest(_)
+        )
+    }
+}
+
 /// Facts about the running process.
 pub(crate) struct Evidence<'a, E> {
     /// Path of the running executable.
     pub(crate) executable: &'a Path,
     /// Source revision built into the running binary.
     pub(crate) revision: &'a str,
+    /// Package version built into the running binary.
+    pub(crate) version: &'a str,
     /// Inherited environment.
     pub(crate) env: &'a E,
 }
@@ -103,11 +127,12 @@ pub(crate) fn current() -> Owner {
     classify(&Evidence {
         executable: &executable,
         revision: env!("IX_SOURCE_REVISION"),
+        version: env!("CARGO_PKG_VERSION"),
         env: &crate::config::process_env,
     })
 }
 
-/// Prove the owner from the executable, Cargo's install root and its receipt.
+/// Prove the owner from the executable and the files of its package manager.
 #[implements(
     "FR-139-AC-1",
     "FR-139-AC-2",
@@ -121,11 +146,11 @@ pub(crate) fn classify(evidence: &Evidence<'_, impl Environment>) -> Owner {
 
 fn prove(evidence: &Evidence<'_, impl Environment>) -> Result<Owner, Unconfirmed> {
     let executable = fs::canonicalize(evidence.executable).map_err(|_| Unconfirmed::Executable)?;
+    let revision = GitRevision::try_new(evidence.revision).map_err(|_| Unconfirmed::BuildRevision);
     if detect_source(&executable) == InstallSource::Npm {
-        return Err(Unconfirmed::NpmPath);
+        return npm::prove(&executable, evidence.version, revision?).map(Owner::Npm);
     }
-    let revision =
-        GitRevision::try_new(evidence.revision).map_err(|_| Unconfirmed::BuildRevision)?;
+    let revision = revision?;
     let root = install_root(evidence.env)?;
     let owned = root
         .join("bin")
@@ -312,7 +337,7 @@ fn configured_root(path: &Path) -> io::Result<ConfiguredRoot> {
     }
 }
 
-fn read_text(path: &Path) -> io::Result<String> {
+pub(super) fn read_text(path: &Path) -> io::Result<String> {
     // A directory or a special file is a readable path without file contents.
     if !fs::metadata(path)?.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
@@ -380,6 +405,7 @@ mod tests {
             classify(&Evidence {
                 executable,
                 revision: REVISION,
+                version: "0.1.0",
                 env: &|name: &str| -> Option<OsString> {
                     env.iter()
                         .find(|(key, _)| *key == name)
@@ -489,6 +515,7 @@ mod tests {
         let owner = classify(&Evidence {
             executable: &executable,
             revision: "unknown",
+            version: "0.1.0",
             env: &|_: &str| None,
         });
         assert!(matches!(

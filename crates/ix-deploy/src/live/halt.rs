@@ -100,7 +100,9 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
     #[implements("FR-162-AC-13")]
     pub fn remove_release(&mut self, key: &ReleaseKey) -> Result<HaltOutcome, DeployError> {
         let result = self
-            .check_helm()
+            .privacy
+            .require()
+            .and_then(|()| self.check_helm())
             .and_then(|()| self.check_interrupted())
             .and_then(|()| self.uninstall(key, None, None, &mut Vec::new()));
         let state = match &result {
@@ -139,6 +141,7 @@ impl<E: Executor + Sync> LiveSession<'_, '_, E> {
         releases: &[HaltTarget],
         delete_claims: bool,
     ) -> Result<HaltReport, DeployError> {
+        self.privacy.require()?;
         self.check_helm()?;
         let mut report = HaltReport::default();
         for target in releases {

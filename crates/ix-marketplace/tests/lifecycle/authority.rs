@@ -231,12 +231,11 @@ fn revocation_covers_every_scope_and_never_reissues_an_id() {
         ];
         assert_eq!(
             store.trust(&requests).unwrap_err().code(),
-            LifecycleCode::RollbackIncompatible
+            LifecycleCode::ApprovalRequired
         );
         let bootstrap = synthetic_link(user, "fixture/bootstrap", 'b');
         store.trust(&[request(user, &bootstrap)]).unwrap();
-        // Model extant v1 catalog decisions. Revocation stays available
-        // during the window even though the writer refuses new catalog trust.
+        // Model catalog decisions of an earlier release, which bind no registration.
         let path = record(&fixture.root);
         let mut historical: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         let trust: Vec<_> = (1..)

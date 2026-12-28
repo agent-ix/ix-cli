@@ -24,6 +24,13 @@ pub(crate) struct Published {
     pub(crate) file: PathBuf,
 }
 
+/// Unpack a published package as a module directory that an operator can link.
+#[allow(dead_code, reason = "most tests link a directory that they wrote")]
+pub(crate) fn unpack(package: &Published, directory: &Path) -> Result<(), Box<dyn Error>> {
+    tar::Archive::new(fs::File::open(&package.file)?).unpack(directory)?;
+    Ok(())
+}
+
 /// The catalog source that lists every package published in `directory`.
 #[allow(
     dead_code,

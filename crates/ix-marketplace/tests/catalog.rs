@@ -15,8 +15,8 @@ use ix_marketplace::{
     ArtifactDigest, ArtifactIdentity, CatalogCache, CatalogEntry, CatalogError, CatalogErrorCode,
     CatalogFetcher, CatalogIndex, CatalogSource, CatalogSourceId, CatalogSources, ContributionKind,
     GitRevision, HttpsEndpoint, INDEX_FILENAME, LocalCatalogPath, MAX_INDEX_BYTES, Marketplace,
-    MetadataOrigin, ModuleId, ModuleName, ModuleOrigin, NativeFetcher, PublisherId, SearchMode,
-    SearchReport, SearchRequest, SourceLocation, TargetPlatform, write_index,
+    MetadataOrigin, ModuleId, ModuleName, ModuleOrigin, NativeFetcher, PackageRelease, PublisherId,
+    SearchMode, SearchReport, SearchRequest, SourceLocation, TargetPlatform, write_index,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -804,7 +804,7 @@ fn declared() -> serde_json::Value {
             {"name": "meter", "version": "1.0.0", "contributions": ["command"],
              "publisher": "beta", "review": {"reviewer": "A. Reviewer", "date": "2026-12-02"}},
         ],
-        "publishers": [{"name": "beta", "repository": "https://beta.example.test/modules"}],
+        "publishers": [{"name": "beta", "repository": "https://github.com/beta/modules"}],
         "withdrawals": [
             {"module": "alpha/meter", "version": "0.9.0", "digests": [digest("a")],
              "status": "lifted", "reason": "The report was wrong.", "revision": 2},
@@ -1013,7 +1013,97 @@ impl CatalogFetcher for FixedFetcher {
     }
 }
 
-#[trace("FR-186-AC-5")]
+#[trace("FR-084-AC-3")]
+#[test]
+fn a_github_release_is_kept_and_a_broken_rule_is_refused() {
+    let index = |packages: serde_json::Value, location: serde_json::Value| {
+        let mut index = declared();
+        index["entries"] = json!([{
+            "name": "meter", "version": "1.0.0", "contributions": ["command"],
+            "release": {
+                "packages": packages,
+                "artifacts": [{"platform": "linux/x86_64",
+                               "digest": format!("sha256:{}", "a".repeat(64)),
+                               "location": location}],
+                "dependencies": [],
+                "contributions": [{"key": {"kind": "command", "name": "meter"}, "members": []}],
+            },
+        }]);
+        index
+    };
+    let packages = |repository: &str, tag: &str| json!({"repository": repository, "tag": tag});
+    let asset = json!("meter-1.0.0.tar");
+    let longest = format!("{}/{}", "o".repeat(39), "n".repeat(100));
+    for valid in [
+        packages("alpha/tools", "v1.0.0"),
+        packages("Any-Owner/to_ols.x", "v1.0.0+build.7"),
+        packages(&longest, &"t".repeat(128)),
+    ] {
+        let decoded = decode(&index(valid.clone(), asset.clone())).unwrap();
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(encoded["entries"][0]["release"]["packages"], valid);
+    }
+
+    let refused = |index: &serde_json::Value| {
+        assert_eq!(
+            decode(index).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid,
+            "{index}"
+        );
+    };
+    for repository in [
+        "",
+        "alpha",
+        "/tools",
+        "alpha/",
+        "alpha/..",
+        "alpha/.",
+        "alpha/tools/more",
+        "al.pha/tools",
+        "alpha/to ols",
+        "alpha/tools?x",
+        "https://github.com/alpha/tools",
+        &format!("{longest}n"),
+        &format!("o{longest}"),
+    ] {
+        refused(&index(packages(repository, "v1"), asset.clone()));
+    }
+    for tag in ["", ".", "..", "a/b", "a%2Fb", "v 1", &"t".repeat(129)] {
+        refused(&index(packages("alpha/tools", tag), asset.clone()));
+    }
+    for malformed in [
+        json!(null),
+        json!({"repository": "alpha/tools"}),
+        json!({"repository": "alpha/tools", "tag": "v1", "url": "https://example.test"}),
+    ] {
+        refused(&index(malformed, asset.clone()));
+    }
+    refused(&index(
+        packages("alpha/tools", "v1"),
+        json!("packages/meter.tar"),
+    ));
+    let mut unnamed = index(packages("alpha/tools", "v1"), asset.clone());
+    unnamed["entries"][0]["release"]["artifacts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("location");
+    refused(&unnamed);
+
+    // The packages of another publisher come from its listed repository.
+    let mut other = index(packages("Beta/Tools", "v1"), asset);
+    other["entries"][0]["publisher"] = json!("beta");
+    other["publishers"][0]["repository"] = json!("https://github.com/beta/tools");
+    decode(&other).unwrap();
+    for repository in [
+        "https://github.com/beta/other",
+        "https://example.test/beta/tools",
+    ] {
+        other["publishers"][0]["repository"] = json!(repository);
+        refused(&other);
+    }
+}
+
+#[trace("FR-186-AC-5", "FR-186-AC-7")]
 #[test]
 fn a_source_list_carries_publishers_reviews_and_withdrawals_into_the_index() {
     let mut list = json!({
@@ -1024,7 +1114,8 @@ fn a_source_list_carries_publishers_reviews_and_withdrawals_into_the_index() {
                 "version": "1.0.0",
                 "release": {
                     "artifacts": [{"platform": "linux/x86_64",
-                                   "digest": format!("sha256:{}", "a".repeat(64))}],
+                                   "digest": format!("sha256:{}", "a".repeat(64)),
+                                   "location": "meter.tar"}],
                     "dependencies": [],
                     "contributions": [{"key": {"kind": "command", "name": "meter"}, "members": []}],
                 },
@@ -1043,6 +1134,65 @@ fn a_source_list_carries_publishers_reviews_and_withdrawals_into_the_index() {
     assert_eq!(index.entries().len(), 1);
     assert_eq!(index.entries()[0].publisher(), Some(&publisher("beta")));
     assert_eq!(index.entries()[0].review(), expected.entries()[1].review());
+    let packages = |index: &CatalogIndex| {
+        let release = index.entries()[0].release().unwrap();
+        release.packages.clone().unwrap()
+    };
+    let listed = declared()["publishers"][0]["repository"].clone();
+    let repository = listed
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://github.com/")
+        .unwrap();
+    assert_eq!(
+        packages(&index),
+        PackageRelease::try_new(repository, "v1.0.0").unwrap()
+    );
+
+    let refused = |list: &serde_json::Value| {
+        assert_eq!(
+            read(list).unwrap_err().code(),
+            CatalogErrorCode::IndexInvalid,
+            "{list}"
+        );
+    };
+    let release = |repository: &str| json!({"repository": repository, "tag": "v1.0.0"});
+    // Another publisher uses its listed repository, whatever `repo` and `packages` say.
+    let mut moved = list.clone();
+    moved["modules"][0]["repo"] = json!("elsewhere/tools");
+    assert_eq!(packages(&read(&moved).unwrap()), packages(&index));
+    moved["modules"][0]["packages"] = release(repository);
+    refused(&moved);
+
+    let mut own = list.clone();
+    own["modules"][0]["ix"]
+        .as_object_mut()
+        .unwrap()
+        .remove("publisher");
+    refused(&own);
+    own["modules"][0]["repo"] = json!("alpha/tools");
+    assert_eq!(
+        packages(&read(&own).unwrap()),
+        PackageRelease::try_new("alpha/tools", "v1.0.0").unwrap()
+    );
+    own["modules"][0]["packages"] = json!({"repository": "alpha/other", "tag": "meter-1"});
+    assert_eq!(
+        packages(&read(&own).unwrap()),
+        PackageRelease::try_new("alpha/other", "meter-1").unwrap()
+    );
+    for packages in [release("beta/tools"), release("alpha"), json!(null)] {
+        own["modules"][0]["packages"] = packages;
+        refused(&own);
+    }
+    own["modules"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("packages");
+    own["modules"][0]["repo"] = json!("beta/tools");
+    refused(&own);
+    own["modules"][0]["repo"] = json!("alpha/tools");
+    own["modules"][0]["ix"]["published"]["release"]["packages"] = release("alpha/tools");
+    refused(&own);
 
     for assignments in [json!([]), json!(null)] {
         list["assignments"] = assignments;

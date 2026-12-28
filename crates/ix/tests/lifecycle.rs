@@ -23,7 +23,7 @@ fn ix(root: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
-#[trace("FR-115-AC-1")]
+#[trace("FR-115-AC-1", "FR-060-AC-7")]
 fn base_distribution_reserves_routes_and_reads_without_creating_state() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("fresh-root");
@@ -80,6 +80,95 @@ fn the_help_of_modules_points_to_the_specification_modules_of_quoin() {
 #[path = "../../ix-marketplace/tests/lifecycle/fixture.rs"]
 mod marketplace_fixture;
 
+#[cfg(unix)]
+mod linked {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    use ix_marketplace::TargetPlatform;
+    use ix_marketplace::lifecycle::{
+        ArtifactAccess, ArtifactLimits, CanonicalAdmission, Installer, LifecycleControl,
+        LifecycleError, Publication,
+    };
+    use semver::Version;
+
+    use super::marketplace_fixture::{Catalog, Fixture};
+
+    /// Links releases of `fixture/<name>` whose receipts the host can read.
+    pub(super) struct Linked {
+        pub(super) fixture: Fixture,
+        admission: CanonicalAdmission,
+    }
+
+    impl Linked {
+        pub(super) fn new() -> Self {
+            Self {
+                fixture: Fixture::new(),
+                admission: CanonicalAdmission::new(
+                    Version::new(1, 0, 0),
+                    TargetPlatform::try_new("linux/x86_64").unwrap(),
+                    BTreeSet::new(),
+                ),
+            }
+        }
+
+        pub(super) fn installer<'a>(
+            &'a self,
+            catalog: &'a Catalog,
+        ) -> Installer<'a, CanonicalAdmission> {
+            Installer::new(
+                catalog.scope.clone(),
+                catalog,
+                &self.fixture.trust,
+                Some(&self.admission),
+                &self.fixture.reservations,
+                ArtifactLimits::default(),
+            )
+            .unwrap()
+        }
+
+        pub(super) fn install(
+            &self,
+            catalog: &Catalog,
+            (name, version): (&str, &str),
+            activate: bool,
+            control: &dyn LifecycleControl,
+        ) -> Result<Publication, LifecycleError> {
+            let directory = self.fixture.link_dir(&format!("{name}-{version}"));
+            fs::write(directory.join("ix-module.toml"), manifest(name, version)).unwrap();
+            let installer = self.installer(catalog);
+            let link = installer.capture_link(&directory, control)?;
+            let lock = self.admission.link_lock(&catalog.scope, &link, None)?;
+            let plan = installer.plan(lock, activate, Some(&link))?;
+            let approval = plan.authorize(|_| true)?;
+            installer.install(
+                &plan,
+                &approval,
+                Some(link),
+                ArtifactAccess::Offline,
+                control,
+            )
+        }
+    }
+
+    fn manifest(name: &str, version: &str) -> String {
+        format!(
+            r#"
+            manifest_version = 1
+            id = "fixture/{name}"
+            version = "{version}"
+            [compatibility]
+            host = "*"
+            [[commands]]
+            root = "{name}"
+            routes = [
+              {{ path = [], help = "Run", executable = {{ entrypoint = "bin/run", mode = "passthrough" }} }},
+            ]
+            "#
+        )
+    }
+}
+
 /// Requires a refused listing that leaves every persisted byte unchanged.
 #[cfg(unix)]
 fn refused_listing(root: &std::path::Path) -> serde_json::Value {
@@ -98,24 +187,25 @@ fn refused_listing(root: &std::path::Path) -> serde_json::Value {
 #[trace("FR-063-AC-5", "FR-063-AC-8", "FR-119-AC-1", "FR-119-AC-3")]
 fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
     use ix_marketplace::lifecycle::{FailurePoint, LifecycleCode, Uninterrupted};
-    use marketplace_fixture::{Fault, Fixture, Manifest, add, files};
+    use marketplace_fixture::{Fault, files};
     use serde_json::{Value, json};
     use std::fs;
 
     for use_predecessor in [true, false] {
-        let fixture = Fixture::new();
+        let site = linked::Linked::new();
+        let fixture = &site.fixture;
         for command in [&["modules", "--json"][..], &["modules", "repair", "--json"]] {
             assert!(ix(&fixture.root, command).status.success());
             assert!(files(&fixture.root).is_empty());
         }
-        let first = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-        let second = fixture.publish("tool", "2.0.0", Manifest::command("tool"));
-        let installer = fixture.installer();
-        let previous = add(&installer, fixture.lock(&[&first]), true, &Uninterrupted).unwrap();
+        let installer = site.installer(&fixture.catalog);
+        let previous = site
+            .install(&fixture.catalog, ("tool", "1.0.0"), true, &Uninterrupted)
+            .unwrap();
         assert_eq!(
-            add(
-                &installer,
-                fixture.lock(&[&second]),
+            site.install(
+                &fixture.catalog,
+                ("tool", "2.0.0"),
                 true,
                 &Fault(FailurePoint::ReferenceSync)
             )
@@ -193,21 +283,14 @@ fn deployed_host_reopens_structured_receipts_and_repairs_pending_state() {
 #[trace("FR-115-AC-1")]
 fn project_selection_binds_the_canonical_working_directory() {
     use ix_marketplace::lifecycle::Uninterrupted;
-    use marketplace_fixture::{Fixture, Manifest, add};
 
-    let fixture = Fixture::new();
-    let tool = fixture.publish("tool", "1.0.0", Manifest::command("tool"));
-    let helper = fixture.publish("helper", "1.0.0", Manifest::command("helper"));
-    add(
-        &fixture.installer(),
-        fixture.lock(&[&tool]),
-        true,
-        &Uninterrupted,
-    )
-    .unwrap();
+    let site = linked::Linked::new();
+    let fixture = &site.fixture;
+    site.install(&fixture.catalog, ("tool", "1.0.0"), true, &Uninterrupted)
+        .unwrap();
     let catalog = fixture.project("project");
-    let project = catalog.installer(&fixture.trust, &fixture.admission, &fixture.reservations);
-    add(&project, catalog.lock(&[&helper]), true, &Uninterrupted).unwrap();
+    site.install(&catalog, ("helper", "1.0.0"), true, &Uninterrupted)
+        .unwrap();
     let directory = catalog.scope.project_root().unwrap();
     let alias = directory.with_file_name("alias");
     std::os::unix::fs::symlink(directory, &alias).unwrap();
@@ -242,14 +325,20 @@ fn project_selection_binds_the_canonical_working_directory() {
 #[trace("FR-115-AC-2", "FR-115-AC-5")]
 fn noninteractive_removal_presents_its_effects_and_requires_approval() {
     use ix_marketplace::lifecycle::{ReceiptAction, Uninterrupted};
-    use marketplace_fixture::{Fixture, Manifest, add, files, receipt_action};
+    use marketplace_fixture::{files, receipt_action};
 
-    let fixture = Fixture::new();
-    let installer = fixture.installer();
+    let site = linked::Linked::new();
+    let fixture = &site.fixture;
+    let installer = site.installer(&fixture.catalog);
     let install = |version: &str, activate| {
-        let package = fixture.publish("tool", version, Manifest::command("tool"));
-        let lock = fixture.lock(&[&package]);
-        let publication = add(&installer, lock, activate, &Uninterrupted).unwrap();
+        let publication = site
+            .install(
+                &fixture.catalog,
+                ("tool", version),
+                activate,
+                &Uninterrupted,
+            )
+            .unwrap();
         *publication.receipts.first().unwrap()
     };
     let inactive = install("1.0.0", false);

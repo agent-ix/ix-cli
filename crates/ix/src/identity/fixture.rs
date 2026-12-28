@@ -205,6 +205,7 @@ impl Executor for Host {
             Ok(CommandResult {
                 code: Some(0),
                 stdout,
+                stderr: Vec::new(),
             })
         };
         match (request.program, args.as_slice()) {
@@ -338,6 +339,10 @@ impl Executor for Host {
         } else {
             Ok(())
         }
+    }
+
+    fn pause(&self, duration: Duration) {
+        *self.elapsed.lock().unwrap_or_else(PoisonError::into_inner) += duration;
     }
 
     fn now(&self) -> Instant {

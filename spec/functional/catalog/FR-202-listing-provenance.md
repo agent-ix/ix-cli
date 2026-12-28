@@ -26,8 +26,8 @@ and it comes from one of these sources:
 
 - the `official` registration that the distribution supplies
 - a private registration whose HTTPS index endpoint the distribution names as
-  an Agent IX endpoint. The list is empty until the owner decides where that
-  catalog is hosted. The endpoint's text names no private product.
+  an Agent IX endpoint: `https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/ix-index.json`.
+  The endpoint's text names no private product.
 
 Every other catalog module is community, including one that an operator source
 publishes as `agent-ix`. The install plan for such a module says that the source
@@ -64,6 +64,7 @@ installed copy's review. An entry without a review appears as not reviewed.
 | FR-202-AC-3 | A module from an operator source registered with publisher `agent-ix` is shown as community in all three views, and its install plan carries the notice. If it claims a root of [FR-200](../optional/FR-200-reserve-tool-roots.md), installation is refused with no receipt. | Test |
 | FR-202-AC-4 | An official entry of another publisher is shown as community. If it claims a root of FR-200, validation and installation refuse it. | Test |
 | FR-202-AC-5 | A private source is first party only at an endpoint that the distribution names. The same index at another endpoint is community. | Test |
+| FR-202-AC-6 | The host takes an index with assignments from the endpoint above and shows its modules as first party. It refuses the same index from another path of that host with `catalog_index_invalid`. | Test |
 
 ## Dependencies
 

@@ -4,7 +4,6 @@
 //! Typed observations at the admission, publication and recovery boundaries.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::io;
 
 use ix_lifecycle::{EventSink, Transition};
@@ -16,7 +15,7 @@ use super::store::Snapshot;
 use super::{
     Admission, ArtifactAccess, FailurePoint, GenerationId, InstallApproval, InstallPlan, Installer,
     LifecycleCode, LifecycleControl, LinkCandidate, ModuleListing, Publication, ReceiptApproval,
-    ReceiptId, ReceiptPlan,
+    ReceiptId, ReceiptPlan, ReceiptState,
 };
 use crate::{ArtifactIdentity, CatalogSourceId, ModuleId, ModuleOrigin, ReviewRecord};
 
@@ -44,7 +43,7 @@ pub enum ModulePhase {
     Active,
     /// Another receipt displaced this selection.
     Superseded,
-    /// A pinned writer retained this receipt without recording its history.
+    /// A version 1 generation retained this receipt without its history.
     Unknown,
     /// The generation no longer contains this receipt.
     Removed,
@@ -108,6 +107,12 @@ impl InstallReport {
             plan: provenance,
             publication,
         }
+    }
+
+    /// Returns the durable publication for human-readable rendering.
+    #[must_use]
+    pub const fn publication(&self) -> &Publication {
+        &self.publication
     }
 }
 
@@ -182,13 +187,13 @@ pub(super) fn committed(
     }
 }
 
-/// Only the v1 active set can prove an old receipt's state. During the same
-/// operation the observer can also prove a transition from a fresh installation.
+/// The phase that a generation proves for one of its receipts before a change.
 pub(super) fn previous(snapshot: &Snapshot, receipt: ReceiptId) -> ModulePhase {
-    if snapshot.active.iter().any(|entry| entry.receipt == receipt) {
-        ModulePhase::Active
-    } else {
-        ModulePhase::Unknown
+    match snapshot.state(receipt) {
+        ReceiptState::Installed => ModulePhase::Installed,
+        ReceiptState::Active => ModulePhase::Active,
+        ReceiptState::Superseded => ModulePhase::Superseded,
+        ReceiptState::Unknown => ModulePhase::Unknown,
     }
 }
 
@@ -215,7 +220,6 @@ impl<'a, A: Admission> Installer<'a, A> {
 struct Observer<'a> {
     control: &'a dyn LifecycleControl,
     sink: RefCell<&'a mut dyn EventSink<ModuleLifecycleEvent>>,
-    installed: RefCell<BTreeSet<ReceiptId>>,
 }
 
 impl LifecycleControl for Observer<'_> {
@@ -227,18 +231,7 @@ impl LifecycleControl for Observer<'_> {
         self.control.checkpoint(point)
     }
 
-    fn record(&self, mut event: ModuleLifecycleEvent) {
-        if let ModuleLifecycleEvent::Module(change) = &mut event
-            && let Some(receipt) = change.subject.receipt
-        {
-            if change.to == ModulePhase::Installed {
-                self.installed.borrow_mut().insert(receipt);
-            } else if change.from == ModulePhase::Unknown
-                && self.installed.borrow().contains(&receipt)
-            {
-                change.from = ModulePhase::Installed;
-            }
-        }
+    fn record(&self, event: ModuleLifecycleEvent) {
         self.sink.borrow_mut().emit(event);
     }
 }
@@ -259,7 +252,6 @@ impl<A: Admission> Observed<'_, '_, A> {
     ) -> Result<Publication> {
         let observer = Observer {
             control,
-            installed: RefCell::default(),
             sink: RefCell::new(self.sink),
         };
         let result = run(self.installer, &observer);

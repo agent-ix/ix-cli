@@ -13,10 +13,8 @@ mod request_tests;
 mod workers;
 
 use std::fmt::Write as _;
-use std::fs::{OpenOptions, Permissions};
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -38,13 +36,45 @@ use workers::{Connection, Connections, Stop};
 use crate::DeployError;
 use crate::error::unavailable;
 
+/// Whether the temporary kubeconfig of a guarded Helm command can be kept private.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KubeconfigPrivacy {
+    /// The file system API restricts the file to its owner.
+    OwnerOnly,
+    /// No such restriction can be guaranteed.
+    Unavailable,
+}
+
+impl KubeconfigPrivacy {
+    /// The guarantee of this platform. Only Unix file modes give one.
+    pub(crate) const fn host() -> Self {
+        if cfg!(unix) {
+            Self::OwnerOnly
+        } else {
+            Self::Unavailable
+        }
+    }
+
+    /// Admit guarded Helm commands only with a private kubeconfig.
+    #[implements("FR-160-AC-10")]
+    pub(crate) fn require(self) -> Result<(), DeployError> {
+        match self {
+            Self::OwnerOnly => Ok(()),
+            Self::Unavailable => Err(unavailable(
+                "Guarded Helm commands are unavailable because private temporary configuration cannot be guaranteed on this platform.",
+            )),
+        }
+    }
+}
+
 /// Run one command against an endpoint that forwards only its admitted requests.
 ///
 /// The command receives the owner-only kubeconfig of the endpoint. Every thread of the
 /// endpoint ended when this returns.
 ///
 /// # Errors
-/// Fails before the command starts when the endpoint cannot be created.
+/// Fails before the command starts when the platform is unsupported or the endpoint
+/// cannot be created.
 #[implements("FR-160-AC-1", "FR-160-AC-7")]
 pub(crate) fn run<T>(
     api: &dyn KubernetesApi,
@@ -52,6 +82,7 @@ pub(crate) fn run<T>(
     context: &str,
     command: impl FnOnce(&Path) -> T,
 ) -> Result<(T, Verdict), DeployError> {
+    KubeconfigPrivacy::host().require()?;
     let failure = || unavailable("Cannot open the guarded Helm endpoint.");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| failure())?;
     listener.set_nonblocking(true).map_err(|_| failure())?;
@@ -162,9 +193,6 @@ const CONFIG: &str = "config";
 /// The directory also takes the discovery cache of Helm and ends with the command.
 fn kubeconfig(address: SocketAddr, context: &str, token: &str) -> io::Result<TempDir> {
     const NAME: &str = "ix";
-    let directory = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()?;
     let config = json!({
         "apiVersion": "v1",
         "kind": "Config",
@@ -173,12 +201,30 @@ fn kubeconfig(address: SocketAddr, context: &str, token: &str) -> io::Result<Tem
         "contexts": [{"name": context, "context": {"cluster": NAME, "user": NAME}}],
         "users": [{"name": NAME, "user": {}}],
     });
+    private_directory(&config.to_string())
+}
+
+/// Write the kubeconfig as an owner-only file in an owner-only temporary directory.
+#[cfg(unix)]
+fn private_directory(config: &str) -> io::Result<TempDir> {
+    use std::fs::{OpenOptions, Permissions};
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let directory = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(directory.path().join(CONFIG))?;
-    file.write_all(config.to_string().as_bytes())?;
+    file.write_all(config.as_bytes())?;
     file.flush()?;
     Ok(directory)
+}
+
+/// Write nothing where the file system API cannot restrict access to the owner.
+#[cfg(not(unix))]
+fn private_directory(_config: &str) -> io::Result<TempDir> {
+    Err(io::ErrorKind::Unsupported.into())
 }

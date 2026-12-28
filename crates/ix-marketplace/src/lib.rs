@@ -35,17 +35,19 @@ pub use declarations::{
 };
 pub use error::{CatalogError, CatalogErrorCode};
 pub use fetch::{
-    CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MINIMUM_GIT, NativeFetcher,
-    PackageFetcher, read_repository_head,
+    CatalogAuthorization, CatalogCredentialLookup, CatalogFetcher, MAX_PACKAGE_BYTES, MINIMUM_GIT,
+    NativeFetcher, PackageFetcher, read_repository_head,
 };
 pub use index::{CatalogEntry, CatalogIndex, ContributionKind, INDEX_FILENAME, MAX_INDEX_BYTES};
 pub use lock::{InstallScope, LockedArtifact, MAX_RESOLUTION_LOCK_BYTES, ResolutionLock};
-pub use official::{ModuleOrigin, OFFICIAL_INDEX_URL, OFFICIAL_PUBLISHER, OFFICIAL_SOURCE_ID};
+pub use official::{
+    ModuleOrigin, OFFICIAL_INDEX_URL, OFFICIAL_PUBLISHER, OFFICIAL_SOURCE_ID, PRIVATE_INDEX_URL,
+};
 pub use projection::manifest_contributions;
 pub use registry::CatalogSources;
 pub use release::{
     ArtifactDigest, ArtifactIdentity, CatalogRelease, ContributionDeclaration, ContributionKey,
-    DependencyRequirement, PackageLocation, PlatformArtifact, TargetPlatform,
+    DependencyRequirement, PackageLocation, PackageRelease, PlatformArtifact, TargetPlatform,
 };
 pub use resolve::{ModuleRequest, Resolution, ResolutionRequest};
 pub use search::{

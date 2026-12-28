@@ -11,10 +11,10 @@ use std::process::{Command, Output};
 use ix_trace_rs::implements;
 use serde::Deserialize;
 
-use crate::record::{BINARY, CATALOG, INDEX, Platform};
+use crate::record::{BINARY, CATALOG, INDEX, Platform, stem};
 use crate::{
     Artifact, Code, Error, Inputs, Inventory, MAX_ARCHIVE_MEMBER, OptionalModule, Record, Result,
-    digest, pack, publish, read, read_bounded,
+    digest, output, pack, publish, read, read_bounded,
 };
 
 /// The `version --json` report. A later binary may add members.
@@ -30,14 +30,14 @@ pub(crate) struct Identity {
 /// Runs a binary without operator settings or modules.
 fn isolated(binary: &Path, args: &[&str]) -> Result<Output> {
     let home = tempfile::tempdir().map_err(Error::storage(binary))?;
-    Command::new(binary)
+    let mut command = Command::new(binary);
+    command
         .args(args)
         .env_clear()
         .env("HOME", home.path())
         .env("IX_CONFIG_ROOT", home.path().join("config"))
-        .current_dir(home.path())
-        .output()
-        .map_err(Error::storage(binary))
+        .current_dir(home.path());
+    output(&mut command).map_err(Error::storage(binary))
 }
 
 fn ask(binary: &Path, args: &[&str]) -> Result<String> {
@@ -189,7 +189,10 @@ pub fn archive(
     let packed = pack(&files).map_err(Error::storage(output))?;
     let record = Record {
         archive: Artifact {
-            file: format!("ix-{}-{}.tar.gz", identity.version, platform.target),
+            file: format!(
+                "{}.tar.gz",
+                stem(&identity.version, platform.target, !catalog.is_empty())
+            ),
             sha256: digest(&packed),
         },
         target: platform.target.to_owned(),
@@ -296,16 +299,18 @@ fn external_tool(root: &str, output: &Output) -> Result<Option<OptionalModule>> 
     };
     let record: serde_json::Value =
         serde_json::from_slice(&output.stderr).map_err(|_| invalid())?;
-    if !output.stdout.is_empty() || record["severity"] != "error" {
+    let field = |name: &str| record.get(name).and_then(serde_json::Value::as_str);
+    if !output.stdout.is_empty() || field("severity") != Some("error") {
         return Err(invalid());
     }
     // The pinned reader reports unknown command (5) for unreserved roots.
     // A host that names the provider refuses (2) with its install command.
-    match (output.status.code(), record["kind"].as_str()) {
+    match (output.status.code(), field("kind")) {
         (Some(5), Some("command_not_found")) => Ok(None),
         (Some(2), Some("provider_unavailable")) => {
             let module = format!("agent-ix/{root}");
-            if record["subject"] != root || record["remedy"] != format!("ix install {module}") {
+            let remedy = format!("ix install {module}");
+            if field("subject") != Some(root) || field("remedy") != Some(remedy.as_str()) {
                 return Err(invalid());
             }
             Ok(Some(OptionalModule {
@@ -360,7 +365,12 @@ fn optional(repository: &Path, revision: &str, binary: &Path) -> Result<Vec<Opti
         });
     }
     // FR-200 lists planned roots too. Only the archived host decides which it names.
-    for root in ["board", "relay"] {
+    // A root whose manifest is in this revision is already listed.
+    for root in ["flow", "board", "relay"] {
+        let id = format!("agent-ix/{root}");
+        if modules.iter().any(|module| module.module == id) {
+            continue;
+        }
         let output = isolated(binary, &["--diagnostics-format=json", root])?;
         if let Some(tool) = external_tool(root, &output)? {
             modules.push(tool);
@@ -382,7 +392,7 @@ mod tests {
     #[test]
     #[trace("FR-214-AC-1")]
     fn external_roots_require_the_archived_hosts_matching_refusal() -> crate::Result<()> {
-        for root in ["board", "relay"] {
+        for root in ["flow", "board", "relay"] {
             let module = format!("agent-ix/{root}");
             let mut output = Output {
                 status: ExitStatus::from_raw(2 << 8),

@@ -38,7 +38,7 @@ impl Default for ArtifactLimits {
     fn default() -> Self {
         Self {
             package_bytes: crate::fetch::MAX_PACKAGE_BYTES,
-            expanded_bytes: 256 * 1024 * 1024,
+            expanded_bytes: 512 * 1024 * 1024,
             entries: 16_384,
         }
     }
@@ -107,6 +107,39 @@ impl<'a> LocalArtifacts<'a> {
         }
         Ok((directory, entry_for(&index, identity)?.clone()))
     }
+
+    /// Opens the package beside the configured index.
+    #[implements("FR-116-AC-2", "FR-116-AC-7")]
+    pub(super) fn package(&self, request: ArtifactRequest<'_>) -> Result<BesideIndex> {
+        let (directory, entry) = self.entry(request, None)?;
+        let release = entry.release().ok_or_else(metadata_missing)?;
+        Ok(beside_index(&directory, release, request.identity))
+    }
+}
+
+/// What the directory of a local or bundled index holds for one artifact.
+pub(super) enum BesideIndex {
+    File(File),
+    /// There is no file at the locator, or no locator.
+    Absent,
+    /// The locator leads to something other than a contained regular file.
+    Unusable,
+}
+
+#[implements("FR-116-AC-7")]
+pub(super) fn beside_index(
+    directory: &Path,
+    release: &CatalogRelease,
+    identity: &ArtifactIdentity,
+) -> BesideIndex {
+    let Some(locator) = package_locator(release, identity) else {
+        return BesideIndex::Absent;
+    };
+    match contained_file(directory, locator.as_str()) {
+        Ok(file) => BesideIndex::File(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => BesideIndex::Absent,
+        Err(_) => BesideIndex::Unusable,
+    }
 }
 
 impl ArtifactProvider for LocalArtifacts<'_> {
@@ -136,12 +169,10 @@ impl ArtifactProvider for LocalArtifacts<'_> {
 
     #[implements("FR-116-AC-2", "FR-116-AC-3")]
     fn open(&self, request: ArtifactRequest<'_>, access: ArtifactAccess) -> Result<Box<dyn Read>> {
-        let missing = || artifact_missing(access);
-        let (directory, entry) = self.entry(request, None).map_err(|_| missing())?;
-        let locator = package_locator(entry.release().ok_or_else(missing)?, request.identity)
-            .ok_or_else(missing)?;
-        let file = contained_file(&directory, locator.as_str()).map_err(|_| missing())?;
-        Ok(Box::new(file))
+        match self.package(request) {
+            Ok(BesideIndex::File(file)) => Ok(Box::new(file)),
+            _ => Err(artifact_missing(access)),
+        }
     }
 }
 

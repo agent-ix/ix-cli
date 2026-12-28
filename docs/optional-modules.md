@@ -8,9 +8,9 @@ module.
 | Module | Commands | Source |
 |---|---|---|
 | `agent-ix/auth` | `ix login`, `ix logout`, `ix whoami` (unavailable in the first Rust release) | [`crates/ix-auth`](../crates/ix-auth) |
-| `agent-ix/flow` | `ix flow` | [`crates/ix-flow-adapter`](../crates/ix-flow-adapter) |
+| `agent-ix/flow` | `ix flow` | [`ix-flow`](https://github.com/agent-ix/ix-flow) |
 
-Both source modules target Linux and macOS. No other module can claim these commands.
+Both modules target Linux and macOS. No other module can claim these commands.
 
 ## Usage
 
@@ -45,14 +45,65 @@ sessions, so log out first if you no longer need them.
 
 ### Flow
 
-`ix flow` runs the `ix-flow` executable from `PATH` and forwards every
-argument. Install `ix-flow` separately. A workflow sees only the
-[variables that `ix` passes to modules](../spec/functional/host/FR-049-host-dispatch-lifecycle.md),
+`ix flow` runs the `ix-flow` program that the module contains and forwards every
+argument. It does not use an `ix-flow` that you installed separately, and it needs
+no network. A workflow sees only the
+[variables that `ix` passes to modules](../spec/functional/host/FR-049-host-dispatch-lifecycle.md)
+and the [settings of `ix-flow`](../spec/functional/optional/FR-201-tool-module-environment.md),
 so for example `GITHUB_TOKEN` and `SSH_AUTH_SOCK` are absent. `ix flow --help` shows the module's
-help. `ix-flow --help` shows the help of `ix-flow`.
+help. `ix flow run --help` shows the help of `ix-flow run`.
 
 The exit status is that of `ix-flow`. The exception is status 5, which `ix`
 reserves for an unknown command and reports as 4.
+
+## Where packages come from
+
+A catalog lists each package with its digest and `ix` installs only those bytes.
+The packages of the official catalog are in GitHub releases. A network that limits
+access must allow these hosts:
+
+| Host | Use |
+|---|---|
+| `raw.githubusercontent.com` | Index of the official catalog |
+| `github.com` | Address of a release package |
+| `release-assets.githubusercontent.com` | Download of a release package |
+
+Your own catalog can keep packages beside `ix-index.json` or name a public GitHub
+release. For a release, add `packages` to the `release` of the entry and use the file
+name of each asset as its `location`:
+
+```json
+"packages": { "repository": "acme/ix-modules", "tag": "v0.1.0" }
+```
+
+`ix` sends no credential when it downloads a package from a GitHub release, so it
+can't read a release of a private repository.
+
+## Use the private Agent IX catalog
+
+Some Agent IX modules are for customers only. Their catalog is a private GitHub
+repository, so you need a GitHub account that Agent IX gave read access.
+
+Register the catalog once:
+
+```sh
+ix marketplace add private-catalog --kind private --publisher agent-ix \
+  --location https://raw.githubusercontent.com/agent-ix/private-catalog/HEAD/ix-index.json \
+  --credential-ref private-catalog/authorization
+ix secrets set private-catalog/authorization
+```
+
+The second command asks for the value of the HTTP `Authorization` header. Enter
+`Bearer`, a space and a GitHub token that can read the repository. `ix` keeps it in
+your [secret store](../spec/functional/secrets/index.md) and sends it only to this
+catalog.
+
+Use a token that can only read, and only this repository, where GitHub lets you create
+one: a fine-grained token with the `Contents` permission set to read-only.
+
+`ix marketplace refresh --source private-catalog` then lists the modules, and
+`ix install` installs them as from any other catalog. The packages are beside the
+index, so no other host is necessary for them.
 
 ## Package the modules
 
@@ -71,6 +122,5 @@ ix module test build/auth
 ix module package build/auth --output-dir build/catalog
 ```
 
-For the flow module use `-p ix-flow-adapter`, `crates/ix-flow-adapter/module`
-and the executable `ix-flow-adapter`. Its module test needs `ix-flow` on
-`PATH`.
+The [`ix-flow`](https://github.com/agent-ix/ix-flow) repository builds and
+releases the flow module.

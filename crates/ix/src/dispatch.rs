@@ -59,6 +59,14 @@ pub(crate) trait Providers {
     ) {
     }
 
+    /// Name the cluster settings files that the command that starts now cannot use.
+    fn ignored_settings(
+        &self,
+        _args: &ArgMatches,
+        _output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+    }
+
     /// Name the stored settings that need the operator's confirmation.
     ///
     /// This follows the output of the command and cannot change its result.
@@ -125,7 +133,7 @@ impl Providers for BaseDistribution<'_> {
         }
         for operation in self
             .operations
-            .get_or_init(|| local_operations(&Arc::new(Process), self.args))
+            .get_or_init(|| local_operations(&Arc::new(Process::default()), self.args))
         {
             registry.register_operation(operation);
         }
@@ -162,11 +170,12 @@ impl Providers for BaseDistribution<'_> {
             ["local", "ephemeral", "cleanup"] => crate::ephemeral::cleanup(output),
             ["local", "init"] => {
                 let mut events = crate::events::AppEvents::default();
-                crate::deployment::init_observed(&Process, args, output, &mut events)
+                crate::deployment::init_observed(&Process::new(args), args, output, &mut events)
             }
             ["local", "up"] => {
                 let mut events = crate::events::AppEvents::default();
-                let result = crate::deployment::run_observed(&Process, args, output, &mut events);
+                let result =
+                    crate::deployment::run_observed(&Process::new(args), args, output, &mut events);
                 let preview =
                     args.get_flag("plan") || args.get_flag("diff") || args.get_flag("dry-run");
                 if !preview && result.is_ok() && events.deployment_completion().is_none() {
@@ -178,14 +187,23 @@ impl Providers for BaseDistribution<'_> {
             }
             ["local", "halt"] => {
                 let mut events = crate::events::AppEvents::default();
-                let result = crate::deployment::halt_observed(&Process, args, output, &mut events);
+                let result = crate::deployment::halt_observed(
+                    &Process::new(args),
+                    args,
+                    output,
+                    &mut events,
+                );
                 let _completion = events.deployment_completion();
                 result
             }
             ["local", "release", "remove"] => {
                 let mut events = crate::events::AppEvents::default();
-                let result =
-                    crate::deployment::remove_observed(&Process, args, output, &mut events);
+                let result = crate::deployment::remove_observed(
+                    &Process::new(args),
+                    args,
+                    output,
+                    &mut events,
+                );
                 if result.is_ok() && events.deployment_completion().is_none() {
                     return Err(HostError::InvalidInvocation(
                         "Release removal did not emit a terminal event.",
@@ -197,8 +215,10 @@ impl Providers for BaseDistribution<'_> {
                 let mut events = crate::events::AppEvents::default();
                 cluster::run_observed(ClusterRoute::Status, args, output, &mut events)
             }
-            ["local", "catalog" | "list"] => crate::deployment::list(&Process, args, output),
-            ["local", "refresh"] => crate::deployment::refresh(&Process, args, output),
+            ["local", "catalog" | "list"] => {
+                crate::deployment::list(&Process::new(args), args, output)
+            }
+            ["local", "refresh"] => crate::deployment::refresh(&Process::new(args), args, output),
             ["local", "admin-reset"] => {
                 let mut events = crate::events::AppEvents::default();
                 let result =
@@ -303,6 +323,14 @@ impl Providers for BaseDistribution<'_> {
         crate::update::automatic(args, self.catalog_fetcher, output);
     }
 
+    fn ignored_settings(
+        &self,
+        args: &ArgMatches,
+        output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    ) {
+        crate::config::report_ignored(args, output);
+    }
+
     fn unconfirmed_settings(
         &self,
         args: &ArgMatches,
@@ -353,6 +381,15 @@ impl<'a> Selection<'a> {
         )
     }
 
+    /// The arguments of a built-in command that uses the cluster settings.
+    #[implements("FR-075-AC-7")]
+    pub(crate) fn cluster_settings(&self) -> Option<&'a ArgMatches> {
+        let Operation::Builtin(invocation) = &self.0 else {
+            return None;
+        };
+        matches!(*invocation.route.0, ["local" | "tunnel", ..]).then_some(invocation.args)
+    }
+
     /// The arguments of a built-in command after which doubtful settings are reported.
     ///
     /// A doctor always reports them. Another command does so where a person reads stderr.
@@ -391,7 +428,7 @@ impl<'a> Selection<'a> {
             ["module", _] => Observed::ModuleAuthoring,
             ["modules", "authority" | "grant" | "revoke"] => Observed::ModuleAuthority,
             ["install" | "link" | "uninstall" | "rollback" | "modules"]
-            | ["modules", "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
+            | ["modules", "lock" | "repair" | "pin" | "unpin"] => Observed::ModuleLifecycle,
             ["local", "release", "remove"]
             | [
                 "local",

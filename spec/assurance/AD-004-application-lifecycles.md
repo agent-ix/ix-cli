@@ -292,13 +292,13 @@ Interrupted -> Updated, RolledBack or RestoreFailed
 | `Installing` | `Verifying` | The manager succeeded. | `Idle` with `update_failed` when the binary is byte-identical. `Restoring` when it changed. |
 | `Verifying` | `Updated` | Receipt, probe and revision agree. The journal and copy are removed. | `Restoring`. |
 | `Restoring` | `RolledBack` | The copy replaced the executable. The journal is removed. | `RestoreFailed`. The journal and copy stay, and the path is shown. |
-| `Interrupted` | `Updated` | `ix update`. The present executable passes verification. | `Restoring`. |
+| `Interrupted` | `Updated` | `ix update`. The present executable passes verification, or only the cleanup remained. | `Restoring`. |
 | `Interrupted` | `RolledBack` | The present executable is the former one, or the copy replaced it. | `RestoreFailed`. |
 | `RestoreFailed` | `Interrupted` | The updating process ended. | None. |
 
 The journal names the phase, executable, copy and former revision. A journal whose lock is free is an `Interrupted` update in every phase. `ix doctor` reports it. `ix update` resolves it before it proves the owner, because a rejected replacement can make the owner unconfirmed. An executable that cannot start cannot resolve it. The operator then moves the copy back, as [FR-141](../functional/host/FR-141-restore-previous-binary.md) states.
 
-The owner is `Cargo`, `Pinned` or `Unconfirmed(reason)`. Only `Cargo` can leave `Checked`.
+The owner is `Cargo`, `Npm`, `Pinned` or `Unconfirmed(reason)`. Only `Cargo` and `Npm` can leave `Checked`.
 
 ### Telemetry consent
 

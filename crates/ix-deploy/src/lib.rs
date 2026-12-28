@@ -10,6 +10,7 @@ mod credentials;
 mod effects;
 mod error;
 mod gate;
+mod grant;
 mod helm;
 mod image;
 mod kube;
@@ -19,11 +20,13 @@ mod local_image;
 mod makefile;
 mod materialize;
 mod module;
+mod operator;
 mod patch;
 mod plan;
 mod render;
 mod revision;
 mod rollout;
+mod scalars;
 mod source;
 mod source_image;
 mod values;
@@ -50,7 +53,7 @@ pub use local_image::{
     LocalImageRuntime, NodeImage, NodeLoad, NodeLoadReport, reconcile_local_image,
 };
 pub use materialize::CredentialSource;
-pub use module::{ModuleAuthority, ModulePlanError, ModuleReceipts, ModuleServers};
+pub use module::{ModuleAuthority, ModulePlanError, ModuleReceipts, ModuleServers, ProfilePin};
 pub use plan::{
     ApplyReport, ApplySession, Change, ChildPreview, DesiredRelease, ImageChange, Intent, Outcome,
     Plan, PreparedImage, Preview, ReleaseKey, ReleaseName, ReleaseObservation, Stage,
@@ -69,3 +72,6 @@ pub use workload::{
 pub mod synthetic;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "windows_tests.rs"]
+mod windows_tests;

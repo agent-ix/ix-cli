@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Explicit updates and automatic notices for the running binary (FR-139 through FR-142).
+//! Explicit updates and automatic notices for the running binary (FR-139 through FR-142, FR-205).
 
 pub(crate) mod check;
 mod install;
 mod journal;
+mod npm;
 pub(crate) mod owner;
 
 use std::io::Write;
@@ -26,6 +27,7 @@ use crate::dispatch::{InvocationOutput, write_output};
 use check::{CacheError, CheckCache, CheckRecord, ClockError, Policy, now};
 pub(crate) use install::UpdateError;
 use install::{RELEASES, install_command, reinstall_command};
+use npm::NpmInstall;
 use owner::{CargoInstall, Owner};
 
 #[derive(Debug)]
@@ -63,7 +65,8 @@ type Rows = Vec<(String, String)>;
     "FR-140-AC-4",
     "FR-141-AC-4",
     "FR-047-AC-13",
-    "FR-057-AC-1"
+    "FR-057-AC-1",
+    "FR-205-AC-3"
 )]
 pub(crate) fn run(
     args: &ArgMatches,
@@ -80,11 +83,13 @@ pub(crate) fn run(
             );
         }
     } else if let Some(recovery) = install::recover_current()? {
-        return report_recovery(output, recovery);
+        let rows = vec![("Update recovery".into(), recovery.into())];
+        return print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(recovery));
     }
     let mut rows = vec![("Installed".to_owned(), format!("ix {LONG_VERSION}"))];
     let install = match owner::current() {
         Owner::Cargo(install) => install,
+        Owner::Npm(install) => return npm_package(args, &install, rows, output),
         Owner::Pinned(_, pin) => {
             rows.push(("Owner".into(), format!("Cargo, pinned to {pin}")));
             return manual(output, &rows, "This installation keeps its pin.");
@@ -92,7 +97,16 @@ pub(crate) fn run(
         Owner::Unconfirmed(reason) => {
             rows.push(("Owner".into(), format!("unconfirmed, because {reason}")));
             rows.push(("Releases".into(), RELEASES.into()));
-            return manual(output, &rows, "Update this installation manually.");
+            let summary = "Update this installation manually.";
+            if reason.is_npm() {
+                print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary))?;
+                return command_line(
+                    output,
+                    "Install the latest version",
+                    &npm::install_command(),
+                );
+            }
+            return manual(output, &rows, summary);
         }
     };
     rows.push(("Commit".into(), install.revision.as_str().into()));
@@ -114,7 +128,7 @@ pub(crate) fn run(
             Some("IX is up to date."),
         );
     }
-    let updated = install::install(&install)?;
+    let updated = install::install(&install, |copy| announce_copy(output.stdout, copy))?;
     rows.push(("Updated commit".into(), updated.as_str().into()));
     print_listing(
         output,
@@ -128,6 +142,68 @@ pub(crate) fn run(
         "Return to the previous commit",
         &reinstall_command(&install.revision),
     )
+}
+
+/// Check or update a global npm installation (FR-205).
+///
+/// A tag can name an older version, such as the last TypeScript one. Only a newer version
+/// is installed.
+#[implements("FR-205-AC-3")]
+fn npm_package(
+    args: &ArgMatches,
+    install: &NpmInstall,
+    mut rows: Rows,
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+) -> Result<ExitCode, HostError> {
+    let check = args.get_flag("check");
+    rows.push((
+        "Owner".into(),
+        format!("npm, in {}", install.prefix.display()),
+    ));
+    if check::offline(args) {
+        if !check {
+            return Err(UpdateError::Offline.into());
+        }
+        let summary = "Offline. The registry was not contacted.";
+        return print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary));
+    }
+    let latest = match install.latest(EXPLICIT_LIMIT) {
+        Ok(latest) => latest,
+        Err(error) if check => {
+            return check_failed(
+                output,
+                &rows,
+                "Could not read the latest IX version.",
+                &error.to_string(),
+            );
+        }
+        Err(error) => return Err(UpdateError::Lookup(error).into()),
+    };
+    if check {
+        rows.push(("Latest version".into(), latest.to_string()));
+    }
+    if latest <= install.version {
+        let summary = "IX is up to date.";
+        return print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary));
+    }
+    if check {
+        let summary = "An update is available. Run `ix update`.";
+        return print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary));
+    }
+    install::install_npm(install, &latest, |copy| announce_copy(output.stdout, copy))?;
+    rows.push(("Updated version".into(), latest.to_string()));
+    let summary = "IX is updated.";
+    print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary))?;
+    command_line(
+        output,
+        "Return to the previous version",
+        &install.command(&install.version),
+    )
+}
+
+fn announce_copy(stdout: &mut impl Write, copy: &std::path::Path) -> std::io::Result<()> {
+    writeln!(stdout, "Recovery copy:\n  {}", copy.display())?;
+    stdout.flush()
 }
 
 fn report_recovery_inspection(
@@ -153,23 +229,6 @@ fn report_recovery_inspection(
         &rows,
         Some("No files were changed. Run `ix update` to recover when no update is running."),
     )
-}
-
-fn report_recovery(
-    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
-    recovery: install::Recovery,
-) -> Result<ExitCode, HostError> {
-    let summary = match recovery {
-        install::Recovery::FormerRevision => {
-            "The former IX was already restored; recovery is complete."
-        }
-        install::Recovery::VerifiedCandidate => {
-            "The verified candidate is installed; recovery is complete."
-        }
-        install::Recovery::RolledBack => "The previous IX was restored; recovery is complete.",
-    };
-    let rows = vec![("Update recovery".into(), summary.into())];
-    print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary))
 }
 
 fn manual(
@@ -277,23 +336,12 @@ fn live_check(
     let head = match check::head(EXPLICIT_LIMIT) {
         Ok(head) => head,
         Err(error) => {
-            output
-                .terminal
-                .diagnostic(
-                    Record::error(
-                        "update_check_failed",
-                        "Could not read the latest IX commit.",
-                    )
-                    .with_fields(DiagnosticFields {
-                        subject: Some("update"),
-                        reason: Some(error.code().as_str()),
-                        remedy: Some("Check the network and run `ix doctor update`."),
-                        ..DiagnosticFields::default()
-                    }),
-                )
-                .map_err(HostError::OutputWrite)?;
-            print_listing(output, TITLE, FrameStatus::Failed, &rows, None)?;
-            return Ok(Outcome::Partial.into());
+            return check_failed(
+                output,
+                &rows,
+                "Could not read the latest IX commit.",
+                error.code().as_str(),
+            );
         }
     };
     let summary = if head == install.revision {
@@ -303,6 +351,28 @@ fn live_check(
     };
     rows.push(("Available commit".into(), head.as_str().into()));
     print_listing(output, TITLE, FrameStatus::Passed, &rows, Some(summary))
+}
+
+/// Complete a check whose source could not be read.
+fn check_failed(
+    output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
+    rows: &[(String, String)],
+    message: &str,
+    reason: &str,
+) -> Result<ExitCode, HostError> {
+    output
+        .terminal
+        .diagnostic(
+            Record::error("update_check_failed", message).with_fields(DiagnosticFields {
+                subject: Some("update"),
+                reason: Some(reason),
+                remedy: Some("Check the network and run `ix doctor update`."),
+                ..DiagnosticFields::default()
+            }),
+        )
+        .map_err(HostError::OutputWrite)?;
+    print_listing(output, TITLE, FrameStatus::Failed, rows, None)?;
+    Ok(Outcome::Partial.into())
 }
 
 /// Report an available update after a successful command, and install it by opt-in.
@@ -363,7 +433,20 @@ pub(crate) fn automatic(
     if !(live && policy.opt_in && policy.operator_checks) {
         return;
     }
-    let _ = match install::install(&install) {
+    let announce = |copy: &std::path::Path| {
+        let message = format!(
+            "Installing IX commit {}. The recovery copy is {}.",
+            candidate.as_str(),
+            copy.display()
+        );
+        output.terminal.diagnostic(
+            Record::warning("update_recovery_copy", &message).with_fields(DiagnosticFields {
+                subject: Some("update"),
+                ..DiagnosticFields::default()
+            }),
+        )
+    };
+    let _ = match install::install(&install, announce) {
         Ok(updated) => output.terminal.diagnostic(Record::warning(
             "update_installed",
             &format!("IX is updated to commit {}.", updated.as_str()),

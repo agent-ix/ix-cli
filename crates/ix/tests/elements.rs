@@ -16,12 +16,17 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ix_cli_kit::Outcome;
+#[cfg(unix)]
+use ix_marketplace::CatalogSources;
 use ix_trace_rs::trace;
 use serde_json::{Value, json};
 
 #[cfg(unix)]
 #[path = "support/approval.rs"]
 mod approval;
+#[cfg(unix)]
+#[path = "support/package.rs"]
+mod package;
 #[path = "../../ix-elements/tests/support/repositories.rs"]
 mod repositories;
 
@@ -491,15 +496,9 @@ fn marketplace_elements_are_denied_without_an_installed_module() {
     assert_eq!(entries(&host.work()), [""; 0]);
 }
 
+/// Commit the worker template and return the manifest of a module that pins it.
 #[cfg(unix)]
-#[test]
-#[trace("FR-146-AC-4", "FR-146-AC-1", "FR-133-AC-4")]
-fn an_installed_module_supplies_its_element_until_trust_is_revoked() {
-    let host = Host::new();
-    let approve = |arguments: &[&str]| {
-        let output = approval::answer(host.command(&host.root(), arguments), "y");
-        assert!(output.status.success(), "{output:?}");
-    };
+fn kit(host: &Host, publisher: &str) -> String {
     let files = TEMPLATE.map(|(path, content)| (format!("templates/worker/{path}"), content));
     let files: Vec<_> = files
         .iter()
@@ -509,26 +508,62 @@ fn an_installed_module_supplies_its_element_until_trust_is_revoked() {
     // The declared revision stays selected when the default branch moves.
     host.repositories
         .commit("vendor/templates", &[("README.md", "moved")]);
+    format!(
+        r#"
+        manifest_version = 1
+        id = "{publisher}/kit"
+        version = "1.0.0"
+        [compatibility]
+        host = "*"
+        [[elements]]
+        name = "worker"
+        repository = "https://github.com/vendor/templates"
+        revision = "{revision}"
+        directory = "templates/worker"
+        "#
+    )
+}
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-146-AC-4")]
+fn a_module_from_a_marketplace_supplies_its_element() {
+    let host = Host::new();
+    let catalog = host.repositories.path("catalog");
+    fs::create_dir(&catalog).unwrap();
+    package::publish_files(&catalog, &kit(&host, "agent-ix"), &[], &[]).unwrap();
+    CatalogSources::new(host.root().join("marketplace"))
+        .add(package::source(&catalog).unwrap())
+        .unwrap();
+    host.success(&["marketplace", "refresh"]);
+    let init = ["elements", "init", "agent-ix/kit:worker", "My App"];
+    let init = [&init[..], &["--no-git", "--org", "acme"]].concat();
+    host.refused(&init, Outcome::Refused, "receipt_missing");
+
+    let installed = approval::answer(
+        host.command(&host.root(), &["install", "agent-ix/kit"]),
+        "y",
+    );
+    assert!(installed.status.success(), "{installed:?}");
+    host.success(&init);
+    assert_eq!(
+        fs::read_to_string(host.work().join("my-app/README.md")).unwrap(),
+        "# My App by acme\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[trace("FR-146-AC-4", "FR-146-AC-1", "FR-133-AC-4")]
+fn an_installed_module_supplies_its_element_until_trust_is_revoked() {
+    let host = Host::new();
+    let approve = |arguments: &[&str]| {
+        let output = approval::answer(host.command(&host.root(), arguments), "y");
+        assert!(output.status.success(), "{output:?}");
+    };
     let module = host.repositories.path("kit");
     fs::create_dir(&module).unwrap();
-    fs::write(
-        module.join("ix-module.toml"),
-        format!(
-            r#"
-            manifest_version = 1
-            id = "fixture/kit"
-            version = "1.0.0"
-            [compatibility]
-            host = "*"
-            [[elements]]
-            name = "worker"
-            repository = "https://github.com/vendor/templates"
-            revision = "{revision}"
-            directory = "templates/worker"
-            "#
-        ),
-    )
-    .unwrap();
+    fs::write(module.join("ix-module.toml"), kit(&host, "fixture")).unwrap();
     let link = ["link", module.to_str().unwrap()];
     let init = |name, options: &[&'static str]| {
         let command = ["elements", "init", "fixture/kit:worker", name, "--no-git"];

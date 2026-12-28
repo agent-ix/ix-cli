@@ -16,7 +16,7 @@ fn rule(group: &str, resource: &str, name: Option<&str>, verbs: &[&str]) -> Valu
     })
 }
 
-fn profile_rules(namespace: &str) -> Vec<Value> {
+pub(in crate::identity) fn profile_rules(namespace: &str) -> Vec<Value> {
     let proxy = |name: &str, verbs: &[&str]| rule("", "services/proxy", Some(name), verbs);
     // `system:basic-user` binds these reviews to every authenticated principal.
     let mut rules = vec![
@@ -76,29 +76,32 @@ fn default_paths() -> Value {
 type Rules = fn(&str) -> (Vec<Value>, bool);
 
 fn cluster(rules: Rules) -> Fake {
-    Fake::new(move |call: &Call| {
-        if call.path.ends_with("/selfsubjectreviews") {
-            return Some(subject_reply(if call.bearer.is_some() {
-                OPERATOR
-            } else {
-                "kubernetes-admin"
-            }));
-        }
-        let body: Value = serde_json::from_str(&call.body).ok()?;
-        let (resources, incomplete) = rules(body.pointer("/spec/namespace")?.as_str()?);
-        Some((
-            201,
-            json!({
-                "apiVersion":"authorization.k8s.io/v1", "kind":"SelfSubjectRulesReview",
-                "status":{
-                    "resourceRules":resources,
-                    "nonResourceRules":default_paths(),
-                    "incomplete":incomplete,
-                }
-            })
-            .to_string(),
-        ))
-    })
+    Fake::new(move |call: &Call| review(call, rules))
+}
+
+/// The reply to one self review, where a candidate bearer is the operator.
+pub(in crate::identity) fn review(call: &Call, rules: Rules) -> Option<(u16, String)> {
+    if call.path.ends_with("/selfsubjectreviews") {
+        return Some(subject_reply(if call.bearer.is_some() {
+            OPERATOR
+        } else {
+            "kubernetes-admin"
+        }));
+    }
+    let body: Value = serde_json::from_str(&call.body).ok()?;
+    let (resources, incomplete) = rules(body.pointer("/spec/namespace")?.as_str()?);
+    Some((
+        201,
+        json!({
+            "apiVersion":"authorization.k8s.io/v1", "kind":"SelfSubjectRulesReview",
+            "status":{
+                "resourceRules":resources,
+                "nonResourceRules":default_paths(),
+                "incomplete":incomplete,
+            }
+        })
+        .to_string(),
+    ))
 }
 
 /// Issue over an existing file with force, and report the result and what the file holds.

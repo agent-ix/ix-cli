@@ -27,6 +27,9 @@ as the persisted `local` plugin config (`$XDG_CONFIG_HOME/ix/`, falling back
 to `~/.config/ix/`, or the runtime config-root override). `<app>` is the name
 given to `ix local up`. The file is optional; no other location is read.
 
+A named cluster with its own host data has its own `values.d` directory, which
+[FR-184](./FR-184-cluster-host-ports.md) defines.
+
 ### Shape
 
 The file is a YAML mapping in the shape of the app's umbrella chart values:

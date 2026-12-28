@@ -1,19 +1,34 @@
 # Update the Rust `ix` and check its environment
 
-The Rust `ix` updates itself only when Cargo installed it from
+The Rust `ix` updates itself through the package manager that installed it: npm for
+the global package `@agent-ix/ix`, or Cargo for
 `https://github.com/agent-ix/ix-cli`. For any other installation, it prints the
 command to run and changes nothing.
 
 ```sh
-ix update --check            # report the available commit
-ix update --check --offline  # report the last cached check
-ix update                    # update through Cargo
+ix update --check            # report the available version or commit
+ix update --check --offline  # report the last cached check of a Cargo installation
+ix update                    # update through npm or Cargo
 ix doctor                    # check the installation and its external tools
 ```
 
-## Ownership and pins
+## npm installations
 
-`ix update` compares three facts: the path of the running binary, Cargo's install
+`ix update` installs the version behind the `latest` tag on
+`https://registry.npmjs.org/` if it is newer than yours. It uses the npm of the same
+prefix, or else the first one on `PATH`. It ignores another registry that npm has
+for the `@agent-ix` scope. An installation in a project directory is not updated.
+
+`ix` keeps a copy of the package until the new `ix` command runs. If it does not run, `ix`
+restores the copy and returns `update_rolled_back`. After an update, the report
+shows the command that returns to the previous version.
+
+If npm's global directory belongs to another user, for example root, then `ix update`
+returns `update_failed` and changes nothing. Update with the rights of that user.
+
+## Ownership and pins of a Cargo installation
+
+For Cargo, `ix update` compares three facts: the path of the running binary, Cargo's install
 root and Cargo's receipt. If they do not agree, the owner is unconfirmed and the
 report names the fact that failed.
 
@@ -24,7 +39,7 @@ replaces a pinned binary. To drop the pin, install without a selector:
 cargo install --git https://github.com/agent-ix/ix-cli --locked --force ix
 ```
 
-## Rollback
+## Rollback of a Cargo installation
 
 `ix` keeps the previous binary until the new one reports the commit in Cargo's
 receipt. If the new binary fails that check, `ix` restores the previous one and
@@ -36,9 +51,10 @@ previous commit. That command pins the installation.
 
 ## Notices and automatic installation
 
-After a successful command in a terminal, `ix` can report a newer commit. It reads
-the repository at most once per `updateCheck.intervalHours` and caches the result.
-Scripts, CI and `--offline` commands get no check and no notice.
+After a successful command in a terminal, a Cargo installation of `ix` can report a newer
+commit. It reads the repository at most once per `updateCheck.intervalHours` and caches
+the result. Scripts, CI and `--offline` commands get no check and no notice. An npm
+installation checks only when you run `ix update --check`.
 
 | Setting | Default | Effect |
 |---|---|---|
@@ -53,7 +69,9 @@ configuration root cannot enable installation.
 
 ## Installed modules
 
-`ix update` alone updates `ix`. These commands update modules:
+`ix update` alone updates `ix`. These commands update modules from a marketplace. To
+move a linked module to another version, run `ix link` on the directory of that
+version.
 
 ```sh
 ix modules --outdated            # list modules with a newer version
@@ -76,19 +94,74 @@ already marks it if the catalog states the requirement. Run `ix update`, then tr
 again. After an update, `ix` prints the `ix rollback` command that restores the
 earlier versions.
 
-To install without a terminal, name one exact catalog release:
+Installing from a catalog needs an approval at a terminal, because you approve the
+exact files and their source. Without a terminal, `ix` can only install
+[a module in the download](#install-without-a-terminal) that you approved in advance.
+It refuses every other install and changes nothing. `ix link` always asks.
+
+After a later `ix` changes your modules, `rust-v0.1.0` can no longer read them. A
+module that `rust-v0.1.0` installed from a catalog is listed as `trust_denied` after
+you update `ix`. Run `ix install` again to approve and start it.
+
+### Lock exact versions
 
 ```sh
-IX_APPROVED_RELEASE=agent-ix/quire@1.2.0 ix install agent-ix/quire
+ix modules lock agent-ix/quire agent-ix/flow --output ix.lock
+ix install --lock ix.lock
 ```
 
-The variable has no effect on `ix link`, which always asks.
+The lockfile names the exact version and digest of each module and of everything it
+needs. Writing it installs nothing. It belongs to one configuration root, and with
+`--project` to one project, so another computer cannot use it. Run the first command
+again to move the lock to newer versions.
+
+### Catalogs
 
 `ix` reads the official catalog and your registered sources. While the official
-catalog has no index, `ix` skips it with a note. A download that carries modules in
-the directory `ix-catalog` beside `ix` can install them without a network, for
-example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off`
-leaves the official catalog and this directory out.
+catalog has no index, `ix` skips it with a note. A download can also carry modules in
+the directory `ix-catalog` beside `ix`. You can install them without a network, for
+example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves
+the official catalog and these modules out.
+
+#### Install without a terminal
+
+On an unattended machine, `IX_APPROVED_RELEASE` approves one exact version of a
+module that the download carries in `ix-catalog`:
+
+```sh
+IX_APPROVED_RELEASE=agent-ix/starter@0.1.0 ix install agent-ix/starter --offline
+```
+
+`ix` still prints the plan. It refuses the install and changes nothing if:
+
+- the plan has another version
+- `ix-catalog` does not hold every file of the plan with the digest in its index
+- a file does not match its digest
+- a module of the plan is already installed in another version
+- you removed some modules of the set, but not all
+- you revoked the trust of a module of the plan after it was installed
+
+You can repeat the command: it changes nothing if the same version is active. It installs
+the set again if you removed the whole set. A script that runs this command at each start
+therefore undoes such a removal.
+
+A revocation does not count for a module that was never installed, for example because its
+first install failed.
+
+The variable never approves modules from a registered source, `ix update --modules` or
+`ix link`. To update or repair an installed set, use a terminal.
+
+The variable trusts the `ix-catalog` beside `ix`. Keep `ix` in a directory that other
+users cannot write to, so not directly in `/tmp`.
+
+#### Specification modules
+
+The standard download also carries the default specification modules of Quoin, in
+`ix-catalog/spec-modules`. `ix quire validate` uses them while you have installed none.
+With the small download, the first `ix quire validate` installs them with the Quoin of
+the set, which needs a network. `ix quoin module ensure-defaults` does the same at any
+time, and from then on Quire uses the installed ones. With `--config-root` or
+`IX_CONFIG_ROOT`, both programs use the modules in that directory.
 
 ## Doctor
 

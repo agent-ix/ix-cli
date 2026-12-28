@@ -28,7 +28,7 @@ use ix_cluster::{
 };
 use serde_json::json;
 
-pub use helm::{Client, with_state};
+pub use helm::{Client, with_record, with_state};
 pub use kube::Api;
 
 /// Image identities that the synthetic Docker daemon and kind nodes report.
@@ -139,11 +139,14 @@ impl Host {
             return Ok(CommandResult {
                 code: output.status.code(),
                 stdout: output.stdout,
+                stderr: Vec::new(),
             });
         }
         let config = Path::new(config.unwrap_or_default());
         let result = match args {
             ["version", ..] => Ok("v3.19.0+fixture".to_owned()),
+            // This client keeps no list of releases, so a preview sees an install.
+            ["list", ..] => Ok("[]".to_owned()),
             ["template", _, chart, ..] => helm::template(Path::new(chart)),
             ["upgrade", ..] => helm::upgrade(args, config).map(|()| String::new()),
             ["uninstall", ..] => helm::uninstall(args, config).map(|()| String::new()),
@@ -152,6 +155,7 @@ impl Host {
         Ok(CommandResult {
             code: Some(i32::from(result.is_err())),
             stdout: result.unwrap_or_default().into_bytes(),
+            stderr: Vec::new(),
         })
     }
 
@@ -230,6 +234,7 @@ impl Executor for Host {
         Ok(CommandResult {
             code: Some(i32::from(reply.is_none())),
             stdout: reply.unwrap_or_default().into_bytes(),
+            stderr: Vec::new(),
         })
     }
 

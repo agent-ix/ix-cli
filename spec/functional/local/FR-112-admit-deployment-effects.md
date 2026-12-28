@@ -26,7 +26,10 @@ mutations. Render an install and an upgrade in their own Helm release context.
 Classify every hook phase and deletion policy, exclude hooks that the selected
 operation does not run, and refuse an unknown phase or policy. A cluster-scoped object or an additional namespace requires a
 specific admitted local deployment capability. An ordinary local app selection
-grants only its validated release and workload scope.
+grants only its validated release and workload scope. The only such capabilities are
+the scoped operator profile of [FR-215](./FR-215-admit-scoped-operator-chart-objects.md)
+and the shared objects of the default charts of
+[FR-217](./FR-217-admit-shared-objects-of-default-charts.md).
 
 Enumerate the full write set before starting effects. Include namespace and
 release storage writes, rendered resource creates and updates, hook resources

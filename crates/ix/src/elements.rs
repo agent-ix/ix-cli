@@ -227,7 +227,7 @@ impl<'a> Elements<'a> {
         now: Duration,
     ) -> Result<ContributionSearchReport, CatalogError> {
         let sources = configured_sources(self.roots.user())?;
-        let cache = catalog_cache(&self.roots);
+        let cache = catalog_cache(&self.roots)?;
         let credentials = CatalogCredentials::new(&self.roots);
         let fetcher = (self.fetcher)().with_credentials(&credentials);
         Marketplace::try_new(sources, cache, fetcher)?.search_elements(SearchRequest {

@@ -7,13 +7,25 @@
 //! path of a Helm 3 or Helm 4 binary to run the ignored test, which repeats them with
 //! the real client.
 
+#[cfg(unix)]
 mod events;
+#[cfg(unix)]
 mod halt;
+#[cfg(unix)]
 mod inputs;
+#[cfg(unix)]
+mod operator;
+#[cfg(unix)]
 mod preflight;
+#[cfg(unix)]
 mod restart_identity;
+#[cfg(unix)]
+mod shared;
+#[cfg(unix)]
 mod state;
+#[cfg(unix)]
 mod tunnel;
+mod unsupported;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,6 +50,12 @@ const APPS: &str = "/api/v1/namespaces/apps";
 const DEPLOYMENT: &str = "/apis/apps/v1/namespaces/apps/deployments/demo";
 const REVISION: &str = "/api/v1/namespaces/apps/secrets/sh.helm.release.v1.demo";
 const HELM: &str = "IX_TEST_HELM";
+/// A local socket whose path is absolute on the test platform.
+const DOCKER: &str = if cfg!(windows) {
+    "unix://C:/synthetic/docker.sock"
+} else {
+    "unix:///synthetic/docker.sock"
+};
 
 #[derive(Default)]
 struct Sources {
@@ -120,7 +138,7 @@ impl Fixture {
             Target::try_new(Some("example".as_ref()))?,
             Environment {
                 docker_context: None,
-                docker_host: Some("unix:///synthetic/docker.sock".as_ref()),
+                docker_host: Some(DOCKER.as_ref()),
                 kubeconfig: None,
                 lock_root: &locks,
             },
@@ -444,6 +462,59 @@ fn a_status_update_does_not_refuse_the_write(helm: Option<&Path>) -> Test {
     Ok(())
 }
 
+/// Templates with unquoted scalars that YAML 1.2 reads differently from Helm.
+fn unquoted(mode: &str, cpu: &str, immutable: &str) -> [(&'static str, String); 2] {
+    let workload = workload("demo", "demo:1");
+    [
+        ("config", format!("{CONFIG}{immutable}")),
+        (
+            "workload",
+            format!(
+                "{workload}          resources:\n            limits:\n              cpu: {cpu}\n      volumes:\n        - name: settings\n          configMap:\n            name: settings\n            defaultMode: {mode}\n"
+            ),
+        ),
+    ]
+}
+
+fn installs_and_upgrades_unquoted_scalars(helm: Option<&Path>) -> Test {
+    const MODE: &str = "/spec/template/spec/volumes/0/configMap/defaultMode";
+    const CPU: &str = "/spec/template/spec/containers/0/resources/limits/cpu";
+    let mut fixture = Fixture::new(helm)?;
+    let mut apply = |mode, cpu, immutable| -> Result<_, Box<dyn std::error::Error>> {
+        let templates = unquoted(mode, cpu, immutable);
+        fixture.chart(
+            "demo",
+            &templates.each_ref().map(|(name, text)| (*name, &**text)),
+        )?;
+        let outcomes = outcomes(&fixture.apply(&["demo"])?);
+        let state = fixture.api.state();
+        let read = |path: &str, field| state.get(path)?.pointer(field).cloned();
+        let settings = format!("{APPS}/configmaps/settings");
+        Ok((
+            outcomes,
+            [
+                read(DEPLOYMENT, MODE),
+                read(DEPLOYMENT, CPU),
+                read(&settings, "/immutable"),
+            ],
+        ))
+    };
+    let installed = apply("0755", "1.0", "")?;
+    assert_eq!(installed.0, [Outcome::Converged]);
+    assert_eq!(installed.1, [Some(json!(493)), Some(json!(1)), None]);
+    let upgraded = apply("0644", "2.0", "immutable: yes\n")?;
+    assert_eq!(upgraded.0, [Outcome::Converged]);
+    let current = [Some(json!(420)), Some(json!(2)), Some(json!(true))];
+    assert_eq!(upgraded.1, current);
+    if helm.is_none() {
+        // The synthetic client sends another mode than this one.
+        let refused = apply("0700", "2.0", "immutable: yes\n")?;
+        assert_eq!(refused.0, [Outcome::Failed]);
+        assert_eq!(refused.1, current);
+    }
+    Ok(())
+}
+
 fn refuses_a_render_that_differs_in_the_live_cluster(helm: Option<&Path>) -> Test {
     let mut fixture = Fixture::new(helm)?;
     fixture.chart(
@@ -699,24 +770,28 @@ fn recovers_failed_and_unfinished_revisions(helm: Option<&Path>) -> Test {
 type Scenario = fn(Option<&Path>) -> Test;
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-2", "FR-110-AC-1", "FR-112-AC-2", "FR-112-AC-4")]
 fn a_release_installs_then_matches_then_upgrades_with_a_prune() -> Test {
     converges_and_upgrades(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-4", "FR-112-AC-2", "FR-112-AC-4")]
 fn a_changed_or_occupied_object_survives_the_apply() -> Test {
     keeps_objects_that_changed_after_their_observation(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-4")]
 fn an_object_with_only_a_new_status_is_still_written() -> Test {
     a_status_update_does_not_refuse_the_write(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-110-AC-6", "FR-210-AC-5")]
 fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Test {
     const INTENT: &str = "/metadata/labels/ix.agent-ix.org~1intent";
@@ -771,43 +846,58 @@ fn a_release_without_an_intent_is_upgraded_once_and_a_foreign_one_never() -> Tes
 }
 
 #[test]
+#[cfg(unix)]
+#[trace("FR-160-AC-11")]
+fn unquoted_scalars_pass_the_gate_with_the_value_of_helm_and_no_other() -> Test {
+    installs_and_upgrades_unquoted_scalars(None)
+}
+
+#[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-5")]
 fn another_live_render_writes_no_object() -> Test {
     refuses_a_render_that_differs_in_the_live_cluster(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-160-AC-6", "FR-112-AC-3")]
 fn hooks_are_cleaned_up_only_under_their_own_identity() -> Test {
     runs_and_cleans_up_hooks(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-161-AC-3", "FR-161-AC-5")]
 fn halt_removes_owned_objects_and_the_claims_of_its_namespaces() -> Test {
     halts_only_owned_objects(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[trace("FR-110-AC-2", "FR-161-AC-3", "FR-210-AC-3")]
 fn failed_and_unfinished_revisions_have_a_recovery() -> Test {
     recovers_failed_and_unfinished_revisions(None)
 }
 
 #[test]
+#[cfg(unix)]
 #[ignore = "needs a Helm binary in IX_TEST_HELM"]
 #[trace(
     "FR-160-AC-2",
     "FR-160-AC-4",
     "FR-160-AC-5",
     "FR-160-AC-6",
-    "FR-161-AC-3"
+    "FR-160-AC-11",
+    "FR-161-AC-3",
+    "FR-215-AC-1",
+    "FR-217-AC-1"
 )]
 fn real_helm_passes_every_live_scenario() -> Test {
     let helm = std::env::var_os(HELM)
         .map(PathBuf::from)
         .ok_or("set IX_TEST_HELM to a Helm binary")?;
-    let scenarios: [(&str, Scenario); 8] = [
+    let scenarios: [(&str, Scenario); 11] = [
         ("upgrade", converges_and_upgrades),
         (
             "conflicts",
@@ -816,9 +906,12 @@ fn real_helm_passes_every_live_scenario() -> Test {
         ("status", a_status_update_does_not_refuse_the_write),
         ("former", halt::removes_objects_of_the_former_revision),
         ("render", refuses_a_render_that_differs_in_the_live_cluster),
+        ("scalars", installs_and_upgrades_unquoted_scalars),
         ("hooks", runs_and_cleans_up_hooks),
         ("halt", halts_only_owned_objects),
         ("recovery", recovers_failed_and_unfinished_revisions),
+        ("operator", operator::installs_and_halts_the_whole_profile),
+        ("shared", shared::installs_and_halts_the_shared_objects),
     ];
     for (name, scenario) in scenarios {
         scenario(Some(&helm)).map_err(|error| format!("{name}: {error}"))?;

@@ -14,10 +14,9 @@ use ix_cli_kit::streams::{DiagnosticFields, Record};
 use ix_config::ConfigRoots;
 use ix_marketplace::lifecycle::{
     ArtifactAccess, ArtifactLimits, AuthorityStore, CanonicalAdmission, CatalogArtifacts,
-    InstallApproval, InstallPlan, Installer, LifecycleCause, LifecycleCode, LifecycleError,
-    LocalArtifacts, ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate,
-    ReceiptId, Resolve, ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for,
-    plan_update, standings,
+    InstallApproval, Installer, LifecycleCause, LifecycleCode, LifecycleError, LocalArtifacts,
+    ModuleListing, ModulePins, ModuleStanding, ModuleStatus, ModuleUpdate, ReceiptId, Resolve,
+    ScopePlan, Uninterrupted, UpdatePlanning, UpdateSelection, held_for, plan_update, standings,
 };
 use ix_marketplace::{
     ArtifactIdentity, CatalogError, InstallScope, Marketplace, ModuleId, ModuleName, ModuleRequest,
@@ -106,14 +105,18 @@ fn installed(scope: &InstallScope) -> Result<Vec<ModuleListing>, LifecycleError>
 }
 
 /// Fetch every source once, so that later resolutions read one set of snapshots.
+#[implements("FR-133-AC-6")]
 fn refresh(
     marketplace: &Marketplace<NativeFetcher<'_>>,
+    authority: &AuthorityStore,
     offline: bool,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<SearchMode, HostError> {
     if offline {
         return Ok(SearchMode::Offline);
     }
+    // Reading a catalog publishes to the same state and cannot name what is damaged.
+    authority.check_approval()?;
     let found = marketplace.search(SearchRequest {
         query: None,
         source: None,
@@ -218,10 +221,11 @@ pub(crate) fn outdated(
         let credentials = CatalogCredentials::new(&roots);
         let marketplace = Marketplace::try_new(
             configured_sources(roots.user())?,
-            catalog_cache(&roots),
+            catalog_cache(&roots)?,
             fetcher().with_credentials(&credentials),
         )?;
-        let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
+        let authority = AuthorityStore::new(&scope);
+        let mode = refresh(&marketplace, &authority, args.get_flag("offline"), output)?;
         let admission = crate::installed::admission()?;
         let pins = ModulePins::new(&scope).read()?;
         let select = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
@@ -376,7 +380,7 @@ pub(crate) fn update(
     };
     let authority = AuthorityStore::new(&scope);
     let sources = configured_sources(roots.user())?;
-    let cache = catalog_cache(&roots);
+    let cache = catalog_cache(&roots)?;
     let credentials = CatalogCredentials::new(&roots);
     let packages = fetcher().with_credentials(&credentials);
     let artifacts = CatalogArtifacts::new(
@@ -407,22 +411,12 @@ pub(crate) fn update(
     if before.is_empty() {
         return report(&UpdateEvent::NothingToMove, output);
     }
-    if before.iter().any(|row| {
-        row.activation.is_some()
-            && row.party != ix_marketplace::ModuleOrigin::Linked
-            && match &selection {
-                UpdateSelection::All => true,
-                UpdateSelection::One(module) => row.artifact.module == *module,
-            }
-    }) {
-        InstallPlan::check_catalog_install(roots.user())?;
-    }
     let marketplace = Marketplace::try_new(
         sources.clone(),
         cache.clone(),
         fetcher().with_credentials(&credentials),
     )?;
-    let mode = refresh(&marketplace, args.get_flag("offline"), output)?;
+    let mode = refresh(&marketplace, &authority, args.get_flag("offline"), output)?;
     let pins = ModulePins::new(&scope).read()?;
     let resolver = |wanted: &[ModuleRequest], held: &[ArtifactIdentity]| {
         select(
@@ -511,7 +505,7 @@ impl Change<'_> {
             let approval = if let Some(approval) = reused {
                 approval
             } else {
-                confirm_install(output, &plan, self.authority, &heading(&update), None)?
+                confirm_install(output, &plan, self.authority, &heading(&update), false)?
             };
             let Err(error) =
                 self.installer
@@ -612,7 +606,7 @@ pub(crate) fn cached_behind(roots: &ConfigRoots, fetcher: Fetcher) -> Option<usi
     let rows = installed(&scope).ok()?;
     let marketplace = Marketplace::try_new(
         configured_sources(roots.user()).ok()?,
-        catalog_cache(roots),
+        catalog_cache(roots).ok()?,
         fetcher(),
     )
     .ok()?;

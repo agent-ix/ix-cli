@@ -9,7 +9,9 @@
 )]
 
 mod apply;
+#[cfg(unix)]
 mod binary;
+#[cfg(unix)]
 mod gate;
 mod images;
 mod live;
@@ -368,10 +370,12 @@ impl Executor for Provider {
             || CommandResult {
                 code: Some(1),
                 stdout: SENTINEL.as_bytes().to_vec(),
+                stderr: Vec::new(),
             },
             |text| CommandResult {
                 code: Some(0),
                 stdout: text.into_bytes(),
+                stderr: Vec::new(),
             },
         ))
     }

@@ -15,15 +15,18 @@ use std::time::{Duration, Instant};
 use clap::ArgMatches;
 use ix_cli_kit::streams::DiagnosticsFormat;
 use ix_cluster::{
-    ApiConnection, ApiReadiness, CertificateReport, ClusterState, CommandRequest, CommandResult,
-    Context, Environment, Error, ErrorCode, Executor, LocalReport, Program,
+    ApiConnection, ApiReadiness, CertificateReport, ClusterCompletion, ClusterEvent, ClusterState,
+    CommandRequest, CommandResult, Context, Environment, Error, ErrorCode, Executor, LocalReport,
+    PowerCompletion, PowerReport, Program,
 };
+use ix_lifecycle::EventSink as _;
 use ix_trace_rs::trace;
 use serde_json::json;
 
 use super::{InvocationOutput, ListingRow, Route, render_power_failure, render_refresh, run_on};
 use crate::diagnostics::HostError;
 use crate::dispatch::{BaseDistribution, BuiltinRoute, Providers};
+use crate::events::AppEvents;
 use crate::terminal::Terminal;
 
 const NAME: &str = "fixture";
@@ -127,7 +130,7 @@ impl SyntheticKind {
                 lock_root,
             },
             self,
-            &mut |_| {},
+            &mut AppEvents::default(),
         )
     }
 
@@ -162,6 +165,7 @@ fn reply(code: i32, stdout: impl Into<Vec<u8>>) -> CommandResult {
     CommandResult {
         code: Some(code),
         stdout: stdout.into(),
+        stderr: Vec::new(),
     }
 }
 
@@ -900,4 +904,25 @@ fn interrupted_power_renders_all_rows_and_keeps_interrupt_exit()
         assert!(text.contains(field), "{field} missing from {text:?}");
     }
     Ok(())
+}
+
+#[trace("FR-207-AC-1")]
+#[test]
+fn a_power_result_without_its_exact_terminal_event_is_refused() {
+    let finished = |code| {
+        let mut events = AppEvents::default();
+        events.emit(ClusterEvent::Finished(ClusterCompletion::Power(
+            PowerCompletion {
+                nodes: Vec::new(),
+                api_ready: None,
+                code,
+            },
+        )));
+        events
+    };
+    let outcome = Ok(PowerReport::default());
+    assert!(super::validate_power_completion(&finished(None), &outcome).is_ok());
+    for events in [AppEvents::default(), finished(Some(ErrorCode::Failed))] {
+        assert!(super::validate_power_completion(&events, &outcome).is_err());
+    }
 }

@@ -3,6 +3,8 @@
 
 //! Tunnel exposure of the releases of one deployment (FR-129 and FR-162).
 
+use std::collections::BTreeSet;
+
 use ix_cluster::{DeploymentContext, Executor};
 use ix_config::{ConfigRoots, ConfigStore, LOCAL};
 use ix_deploy::{ApplyReport, Plan, ReleaseKey};
@@ -30,6 +32,9 @@ pub(super) fn admit(selected: &Selected<'_>, authority: &impl Authority) -> Resu
 pub(super) trait Routes {
     /// Exposure values that the release needs in its next Helm call.
     fn prepare(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<Option<Value>, Error>;
+
+    /// Exposure values that the next Helm call would carry, without a state change.
+    fn preview(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<Option<Value>, Error>;
 
     /// Confirm the observed exposure after the Helm call.
     fn finish(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<(), Error>;
@@ -80,6 +85,10 @@ impl<E: Executor, A: Authority> Routes for TunnelRoutes<'_, E, A> {
         self.on_tunnel(bound, |tunnel| tunnel.prepare_deployment(&bind(bound, key)))
     }
 
+    fn preview(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<Option<Value>, Error> {
+        self.on_tunnel(bound, |tunnel| tunnel.preview_deployment(&bind(bound, key)))
+    }
+
     fn finish(&self, bound: &DeploymentContext, key: &ReleaseKey) -> Result<(), Error> {
         self.on_tunnel(bound, |tunnel| tunnel.finish_deployment(&bind(bound, key)))
     }
@@ -93,6 +102,32 @@ impl<E: Executor, A: Authority> Routes for TunnelRoutes<'_, E, A> {
         self.on_tunnel(bound, |tunnel| tunnel.expose(&selector, None))
             .map(|exposed| exposed.host)
     }
+}
+
+/// Add the exposure values that a deployment would carry now, and name their releases.
+///
+/// A preview changes nothing, so it holds no deployment guard and records nothing.
+#[implements("FR-129-AC-5")]
+pub(super) fn preview(
+    routes: &impl Routes,
+    bound: &DeploymentContext,
+    plan: &mut Plan,
+) -> Result<BTreeSet<ReleaseKey>, HostError> {
+    let mut exposed = BTreeSet::new();
+    for key in keys(plan) {
+        if let Some(values) = routes.preview(bound, &key)? {
+            plan.add_values(&key, &values)?;
+            exposed.insert(key);
+        }
+    }
+    Ok(exposed)
+}
+
+fn keys(plan: &Plan) -> Vec<ReleaseKey> {
+    plan.releases()
+        .iter()
+        .map(|release| release.key().clone())
+        .collect()
 }
 
 /// Exposures that one deployment carries from its plan to its observed result.
@@ -115,12 +150,7 @@ impl<'a, R: Routes> Exposures<'a, R> {
     /// Add the recorded exposure of each release to its values.
     #[implements("FR-129-AC-3", "FR-129-AC-4")]
     pub(super) fn prepare(&mut self, plan: &mut Plan) -> Result<(), HostError> {
-        let keys = plan
-            .releases()
-            .iter()
-            .map(|release| release.key().clone())
-            .collect::<Vec<_>>();
-        for key in keys {
+        for key in keys(plan) {
             if let Some(values) = self.routes.prepare(self.bound, &key)? {
                 self.pending.push(key.clone());
                 plan.add_values(&key, &values)?;

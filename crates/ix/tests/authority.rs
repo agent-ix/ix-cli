@@ -115,6 +115,21 @@ impl Site {
         .unwrap();
     }
 
+    /// Write a module directory for `id` that an operator can link.
+    fn module(&self, name: &str, id: &str, root: &str) -> PathBuf {
+        let directory = self.path(name);
+        fs::create_dir_all(directory.join("bin")).unwrap();
+        fs::hard_link(executable(), directory.join("bin/demo")).unwrap();
+        fs::write(directory.join("ix-module.toml"), manifest(id, root)).unwrap();
+        directory
+    }
+
+    /// Publish `id` and return the command that installs it.
+    fn installable(&self, id: &str, root: &str) -> [String; 2] {
+        self.publish(id, root, &[]);
+        ["install".to_owned(), id.to_owned()]
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ix"));
         command
@@ -193,27 +208,67 @@ fn an_approved_install_trusts_every_planned_artifact_and_dispatches_it() {
     let site = Site::new();
     site.publish(DEMO, "demo", &[EXTRA]);
     site.publish(EXTRA, "extra", &[]);
-    let install = &["install", DEMO];
+    let origin = json!({"kind": "catalog"});
+    check_approved_install(
+        &site,
+        &["install", DEMO],
+        &[(DEMO, "demo"), (EXTRA, "extra")],
+        ("catalog fixture", &origin),
+    );
+}
+
+#[test]
+#[trace("FR-133-AC-1", "FR-131-AC-1", "FR-131-AC-4")]
+fn an_approved_link_trusts_its_artifact_and_dispatches_it() {
+    let site = Site::new();
+    let directory = site.module("linked", DEMO, "demo").canonicalize().unwrap();
+    let directory = directory.to_str().unwrap();
+    let origin = json!({"kind": "link", "directory": directory});
+    check_approved_install(
+        &site,
+        &["link", directory],
+        &[(DEMO, "demo")],
+        (directory, &origin),
+    );
+}
+
+/// Approve `install` once and require trust and dispatch for exactly `modules`.
+///
+/// `source` and `origin` are the presented and the recorded provenance.
+fn check_approved_install(
+    site: &Site,
+    install: &[&str],
+    modules: &[(&str, &str)],
+    (source, origin): (&str, &Value),
+) {
     let report = site.unapproved(install, "module_install_plan");
-    for module in [DEMO, EXTRA] {
-        assert!(report.contains(&format!("{module} 1.0.0 from catalog fixture")));
+    for (module, _) in modules {
+        assert!(
+            report.contains(&format!("{module} 1.0.0 from {source}")),
+            "{report}"
+        );
     }
-    assert_eq!(report.matches("newly trusted").count(), 2, "{report}");
+    assert_eq!(
+        report.matches("newly trusted").count(),
+        modules.len(),
+        "{report}"
+    );
     let declined = answer(site.command(install), "n");
     assert!(!declined.status.success());
     assert!(!site.record().exists());
 
     site.approve(install);
     let approved = site.authority();
-    assert_eq!(trust_ids(&approved), [1, 2]);
+    let ids: Vec<_> = (1..).take(modules.len()).collect();
+    assert_eq!(trust_ids(&approved), ids);
     for decision in approved.get("trust").and_then(Value::as_array).unwrap() {
         assert_eq!(decision.get("project"), Some(&Value::Null));
-        assert_eq!(decision.pointer("/origin/kind"), Some(&json!("catalog")));
+        assert_eq!(decision.get("origin"), Some(origin));
     }
     site.approve(install);
     assert_eq!(site.authority(), approved);
 
-    for root in ["demo", "extra"] {
+    for (_, root) in modules {
         let exported = site.run(&[root, "export", "exit", "7"]);
         assert_eq!(exported.status.code(), Some(7), "{exported:?}");
     }
@@ -244,10 +299,7 @@ fn an_approved_install_trusts_every_planned_artifact_and_dispatches_it() {
 #[trace("FR-131-AC-2", "FR-133-AC-1")]
 fn a_project_link_dispatches_only_with_project_configuration() {
     let site = Site::new();
-    let directory = site.path("linked");
-    fs::create_dir_all(directory.join("bin")).unwrap();
-    fs::hard_link(executable(), directory.join("bin/demo")).unwrap();
-    fs::write(directory.join("ix-module.toml"), manifest(EXTRA, "extra")).unwrap();
+    let directory = site.module("linked", EXTRA, "extra");
     site.approve(&["link", directory.to_str().unwrap(), "--project"]);
     let authority = site.authority();
     assert_eq!(
@@ -275,10 +327,10 @@ fn a_project_link_dispatches_only_with_project_configuration() {
 #[trace("FR-133-AC-2", "FR-133-AC-3", "FR-133-AC-4")]
 fn grants_need_approval_and_a_declared_active_command() {
     let site = Site::new();
-    site.publish(DEMO, "demo", &[]);
-    site.publish(EXTRA, "extra", &[]);
-    site.approve(&["install", DEMO]);
-    site.approve(&["install", EXTRA, "--inactive"]);
+    let demo = site.installable(DEMO, "demo");
+    site.approve(&demo.each_ref().map(String::as_str));
+    let [action, extra] = &site.installable(EXTRA, "extra");
+    site.approve(&[action, extra, "--inactive"]);
     let before = fs::read(site.record()).unwrap();
 
     let altered = |from: &str, to: &str| -> Vec<Value> {
@@ -440,26 +492,21 @@ fn a_module_packaged_by_its_author_installs_and_runs_through_the_command() {
 #[trace("FR-133-AC-4", "FR-133-AC-5", "FR-131-AC-3")]
 fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
     let site = Site::new();
-    site.publish(DEMO, "demo", &[]);
-    let directory = site.path("linked");
-    fs::create_dir_all(directory.join("bin")).unwrap();
-    fs::hard_link(executable(), directory.join("bin/demo")).unwrap();
-    fs::write(
-        directory.join("ix-module.toml"),
-        manifest(PARTNER, "linked"),
-    )
-    .unwrap();
+    let demo_source = site.installable(DEMO, "demo");
+    let install = demo_source.each_ref().map(String::as_str);
+    let directory = site.module("linked", PARTNER, "linked");
     site.approve(&["link", directory.to_str().unwrap()]);
     let kept = site.authority();
     let demo = &["demo", "export", "exit", "6"];
     let linked = &["linked", "export", "exit", "9"];
 
-    for (option, member) in [
-        ("--source", "/artifact/source"),
+    let selectors = [
         ("--publisher", ""),
         ("--artifact", "/artifact/digest"),
-    ] {
-        site.approve(&["install", DEMO]);
+        ("--source", "/artifact/source"),
+    ];
+    for (option, member) in selectors {
+        site.approve(&install);
         assert_eq!(site.run(demo).status.code(), Some(6), "{option}");
         let before = site.authority();
         let trust = before.get("trust").and_then(Value::as_array).unwrap();
@@ -487,14 +534,29 @@ fn an_approved_revocation_by_each_selector_refuses_the_next_command() {
             "{option}: {kept_module:?}"
         );
     }
+
+    // Every linked module has the same source, so that source selects all of them.
+    let second = site.module("second", DEMO, "demo");
+    site.approve(&["link", second.to_str().unwrap()]);
+    let revoke = &["modules", "revoke", "--source", "local-link"];
+    let report = site.unapproved(revoke, "module_revocation_plan");
+    assert!(
+        report.contains(DEMO) && report.contains(PARTNER),
+        "{report}"
+    );
+    site.approve(revoke);
+    assert_eq!(trust_ids(&site.authority()), [0; 0]);
+    for command in [demo, linked] {
+        assert_eq!(last_kind(&site.refused(command)), Some("trust_denied"));
+    }
 }
 
 #[test]
 #[trace("FR-115-AC-1", "FR-115-AC-4")]
 fn an_approved_rollback_activates_a_retained_receipt_under_its_recorded_trust() {
     let site = Site::new();
-    site.publish(DEMO, "demo", &[]);
-    site.approve(&["install", DEMO, "--inactive"]);
+    let [action, demo] = &site.installable(DEMO, "demo");
+    site.approve(&[action, demo, "--inactive"]);
     let run = &["demo", "export", "exit", "4"];
     assert_eq!(last_kind(&site.refused(run)), Some("command_not_found"));
     let authority = site.authority();
@@ -514,8 +576,8 @@ fn an_approved_rollback_activates_a_retained_receipt_under_its_recorded_trust() 
 #[trace("FR-133-AC-6", "FR-130-AC-7")]
 fn repair_restores_a_lost_authority_lock_and_revocation_works_again() {
     let site = Site::new();
-    site.publish(DEMO, "demo", &[]);
-    site.approve(&["install", DEMO]);
+    let demo = site.installable(DEMO, "demo");
+    site.approve(&demo.each_ref().map(String::as_str));
     let run = &["demo", "export", "exit", "6"];
     let revoke = &["modules", "revoke", "--publisher", "agent-ix"];
     let lock = site.record().with_extension("lock");
@@ -590,8 +652,8 @@ fn repair_restores_a_lost_authority_lock_and_revocation_works_again() {
 #[trace("FR-130-AC-9", "FR-133-AC-1", "FR-133-AC-6")]
 fn a_removed_damaged_record_is_replaced_by_a_new_approval() {
     let site = Site::new();
-    site.publish(DEMO, "demo", &[]);
-    let install = &["install", DEMO];
+    let demo = site.installable(DEMO, "demo");
+    let install = &demo.each_ref().map(String::as_str);
     let run = &["demo", "export", "exit", "6"];
     site.approve(install);
     fs::write(site.record(), b"{}").unwrap();

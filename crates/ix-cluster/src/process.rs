@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use ix_trace_rs::implements;
 use zeroize::Zeroizing;
 
+use crate::tools::Limits;
 use crate::{Context, Error, ErrorCode};
 
 /// A supervised provider executable.
@@ -35,7 +36,7 @@ pub enum Program {
 }
 
 impl Program {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Docker => "docker",
             Self::Kind => "kind",
@@ -64,12 +65,15 @@ pub struct CommandRequest<'a> {
     pub timeout: Duration,
 }
 
-/// Provider exit status and bounded standard output. Stderr is withheld.
+/// Provider exit status and bounded output.
 pub struct CommandResult {
     /// Zero if the provider confirmed success.
     pub code: Option<i32>,
     /// Output for protocol decoding, which may contain protected material.
     pub stdout: Vec<u8>,
+    /// Error text of `kubectl`, which may contain protected material. Empty for every other
+    /// provider, whose error text is withheld.
+    pub stderr: Vec<u8>,
 }
 
 /// Privately captured output for a structured identity-management command.
@@ -142,6 +146,14 @@ pub trait Executor {
     /// Returns an interruption diagnostic.
     fn check_cancelled(&self) -> Result<(), Error>;
 
+    /// Make one program available, so that its absence is reported before any effect.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the program is neither installed nor obtainable.
+    fn obtain(&self, _program: Program) -> Result<(), Error> {
+        Ok(())
+    }
+
     /// Read the monotonic clock that bounds waits between provider requests.
     fn now(&self) -> Instant {
         Instant::now()
@@ -163,7 +175,7 @@ impl Cancellation {
         self.0.store(true, Ordering::Relaxed);
     }
 
-    fn check(&self) -> Result<(), Error> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         if self.0.load(Ordering::Relaxed) {
             Err(Error::interrupted())
         } else {
@@ -175,6 +187,7 @@ impl Cancellation {
 /// Native supervised process executor.
 pub struct SystemExecutor {
     cancelled: Cancellation,
+    offline: bool,
     #[cfg(unix)]
     signals: Vec<signal_hook::SigId>,
 }
@@ -185,6 +198,7 @@ impl SystemExecutor {
     pub const fn new(cancelled: Cancellation) -> Self {
         Self {
             cancelled,
+            offline: false,
             #[cfg(unix)]
             signals: Vec::new(),
         }
@@ -209,6 +223,34 @@ impl SystemExecutor {
         }
         Ok(executor)
     }
+
+    /// Whether to refuse the download of a cluster program that the machine lacks.
+    #[must_use]
+    pub const fn offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    fn executable(&self, program: Program) -> Result<OsString, Error> {
+        crate::tools::executable(program, self.offline, self.limits(None))
+    }
+
+    const fn limits(&self, deadline: Option<Instant>) -> Limits<'_> {
+        Limits {
+            cancelled: &self.cancelled,
+            deadline,
+            download: None,
+        }
+    }
+
+    /// The search path of this process, extended so that it has every cluster program.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if a program is neither installed nor obtainable, and a timeout at
+    /// `deadline`.
+    pub fn search_path(&self, deadline: Option<Instant>) -> Result<OsString, Error> {
+        crate::tools::search_path(self.offline, self.limits(deadline))
+    }
 }
 
 #[cfg(unix)]
@@ -221,15 +263,18 @@ impl Drop for SystemExecutor {
 }
 
 impl Executor for SystemExecutor {
-    #[implements("FR-065-AC-4")]
+    #[implements("FR-065-AC-4", "FR-065-AC-6")]
     fn execute(&self, request: CommandRequest<'_>) -> Result<CommandResult, Error> {
         self.check_cancelled()?;
         #[cfg(unix)]
         {
-            let mut capture = unix::execute(&self.cancelled, request, false)?;
+            let capture_errors = request.program == Program::Kubectl;
+            let program = self.executable(request.program)?;
+            let mut capture = unix::execute(&self.cancelled, &program, request, capture_errors)?;
             Ok(CommandResult {
                 code: capture.code,
                 stdout: std::mem::take(&mut *capture.stdout),
+                stderr: std::mem::take(&mut *capture.stderr),
             })
         }
         #[cfg(not(unix))]
@@ -249,7 +294,8 @@ impl Executor for SystemExecutor {
         self.check_cancelled()?;
         #[cfg(unix)]
         {
-            unix::execute(&self.cancelled, request, true)
+            let program = self.executable(request.program)?;
+            unix::execute(&self.cancelled, &program, request, true)
         }
         #[cfg(not(unix))]
         {
@@ -280,6 +326,11 @@ impl Executor for SystemExecutor {
         self.cancelled.check()
     }
 
+    #[implements("FR-216-AC-4")]
+    fn obtain(&self, program: Program) -> Result<(), Error> {
+        self.executable(program).map(drop)
+    }
+
     #[implements("FR-068-AC-4")]
     fn api_readiness(&self, context: &Context, timeout: Duration) -> Result<ApiReadiness, Error> {
         self.check_cancelled()?;
@@ -292,6 +343,7 @@ impl Executor for SystemExecutor {
 
 #[cfg(unix)]
 mod unix {
+    use std::ffi::OsStr;
     use std::io::{self, Read, Write};
     use std::os::unix::process::CommandExt as _;
     use std::process::{Child, Command, Stdio};
@@ -310,22 +362,25 @@ mod unix {
 
     pub(super) fn execute(
         cancelled: &Cancellation,
+        program: &OsStr,
         request: CommandRequest<'_>,
         capture_errors: bool,
     ) -> Result<ProtectedCommandResult, Error> {
-        let mut child = command(&request, capture_errors).spawn().map_err(|_| {
-            Error::new(
-                ErrorCode::Provider,
-                format!("Could not start {}.", request.program.name()),
-            )
-        })?;
+        let mut child = command(program, &request, capture_errors)
+            .spawn()
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Provider,
+                    format!("Could not start {}.", request.program.name()),
+                )
+            })?;
         supervise_and_reap(cancelled, &mut child, &request)
     }
 
     /// Program, arguments and environment of one request.
     #[implements("FR-106-AC-3")]
-    fn command(request: &CommandRequest<'_>, capture_errors: bool) -> Command {
-        let mut command = Command::new(request.program.name());
+    fn command(program: &OsStr, request: &CommandRequest<'_>, capture_errors: bool) -> Command {
+        let mut command = Command::new(program);
         command
             .args(request.args)
             .process_group(0)
@@ -512,14 +567,17 @@ mod unix {
 
     #[cfg(test)]
     mod tests {
+        use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::process::CommandExt as _;
         use std::thread;
 
         use ix_trace_rs::trace;
 
+        use crate::{Executor as _, SystemExecutor};
+
         use super::{
-            Cancellation, Command, CommandRequest, Duration, ErrorCode, Program, Stdio, command,
-            supervise_and_reap,
+            Cancellation, Command, CommandRequest, Duration, ErrorCode, OsStr, Program, Stdio,
+            command, supervise_and_reap,
         };
 
         #[test]
@@ -533,8 +591,8 @@ mod unix {
                 kubeconfig: None,
                 timeout: Duration::from_secs(1),
             };
-            let removed = |program| {
-                command(&request(program), false)
+            let removed = |program: Program| {
+                command(OsStr::new(program.name()), &request(program), false)
                     .get_envs()
                     .filter(|(_, value)| value.is_none())
                     .filter_map(|(name, _)| name.to_str().map(str::to_owned))
@@ -545,6 +603,61 @@ mod unix {
                 ["GNUMAKEFLAGS", "MAKEFILES", "MAKEFLAGS", "MFLAGS"]
             );
             assert_eq!(removed(Program::Kind), [] as [String; 0]);
+        }
+
+        const PROVIDER_ERRORS: &str = "process::unix::tests::provider_errors_fixture";
+
+        #[test]
+        #[ignore = "spawned only by the test of the provider error text"]
+        fn provider_errors_fixture() {
+            if !std::env::args().any(|argument| argument == PROVIDER_ERRORS) {
+                return;
+            }
+            for (program, expected) in [
+                (Program::Kubectl, b"refused by kubectl\n".as_slice()),
+                (Program::Kind, b""),
+                (Program::Docker, b""),
+                (Program::Helm, b""),
+            ] {
+                let result = SystemExecutor::new(Cancellation::default()).execute(CommandRequest {
+                    program,
+                    args: &[],
+                    input: &[],
+                    docker_host: None,
+                    kubeconfig: None,
+                    timeout: Duration::from_secs(10),
+                });
+                let result = result.map(|result| (result.code, result.stdout, result.stderr));
+                assert_eq!(
+                    result.map_err(|error| error.code()),
+                    Ok((Some(3), b"reply\n".to_vec(), expected.to_vec())),
+                    "{program:?}"
+                );
+            }
+        }
+
+        #[test]
+        #[trace("FR-065-AC-6")]
+        fn only_the_error_text_of_kubectl_is_kept() -> Result<(), Box<dyn std::error::Error>> {
+            let programs = tempfile::tempdir()?;
+            for name in ["kubectl", "kind", "docker", "helm"] {
+                let path = programs.path().join(name);
+                std::fs::write(
+                    &path,
+                    format!("#!/bin/sh\necho reply\necho refused by {name} >&2\nexit 3\n"),
+                )?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+            }
+            let output = Command::new(std::env::current_exe()?)
+                .args(["--ignored", "--exact", PROVIDER_ERRORS])
+                .env("PATH", programs.path())
+                .output()?;
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && report.contains("1 passed"),
+                "{report}"
+            );
+            Ok(())
         }
 
         #[test]

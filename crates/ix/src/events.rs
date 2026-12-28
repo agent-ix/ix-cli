@@ -86,7 +86,7 @@ impl AppEvents {
     #[implements("FR-207-AC-3")]
     pub(crate) fn tunnel_report(&self) -> Option<&TunnelReport> {
         self.0.iter().rev().find_map(|event| match event {
-            AppEvent::Tunnel(TunnelEvent::Finished(report)) => Some(report),
+            AppEvent::Tunnel(TunnelEvent::Finished(report)) => Some(report.as_ref()),
             _ => None,
         })
     }

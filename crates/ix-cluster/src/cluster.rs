@@ -19,7 +19,7 @@ use tempfile::NamedTempFile;
 use crate::{
     ApiConnection, ApiReadiness, ClusterCompletion, ClusterEvent, ClusterState, CommandRequest,
     CommandResult, Error, ErrorCode, Executor, Holder, HostPorts, PowerCompletion, PowerState,
-    Program,
+    Program, Redactor,
 };
 
 pub(crate) const PROVIDER_LIMIT: Duration = Duration::from_secs(30);
@@ -459,6 +459,8 @@ impl<E: Executor> Cluster<'_, E> {
                     timeout: PROVIDER_LIMIT,
                 })?,
                 "resolve Docker context",
+                &[],
+                &serde_json::Value::Null,
             )
         };
         let endpoint = if let Some(host) = env.docker_host.filter(|_| env.docker_context.is_none())
@@ -712,6 +714,8 @@ impl<E: Executor> Cluster<'_, E> {
                 Program::Make => "source build",
                 Program::Browser => "browser vault",
             },
+            input,
+            &serde_json::Value::Null,
         )
     }
 
@@ -925,7 +929,7 @@ impl<E: Executor> Cluster<'_, E> {
             kubeconfig: Some(context.kubeconfig().as_os_str()),
             timeout,
         })?;
-        Ok(require(response, "Kubernetes request")?.stdout)
+        Ok(require(response, "Kubernetes request", input, &context.user)?.stdout)
     }
 
     /// Start or stop only the selected cluster's verified member containers.
@@ -1202,19 +1206,18 @@ impl<E: Executor> Cluster<'_, E> {
     #[implements("FR-162-AC-12")]
     pub fn create_ready(&self) -> Result<CreateOutcome, Error> {
         let _lease = self.lease()?;
-        let (before, outcome) = match self.observe()? {
-            Some(instance) => (instance, CreateOutcome::AlreadyExists),
-            None => {
-                let config = br#"{"kind":"Cluster","apiVersion":"kind.x-k8s.io/v1alpha4","networking":{"apiServerAddress":"127.0.0.1"}}"#;
-                let instance = self.create_kind(config)?;
-                self.provider(
-                    Program::Kind,
-                    &argv(["export", "kubeconfig", "--name", self.target.name()]),
-                    &[],
-                    PROVIDER_LIMIT,
-                )?;
-                (instance, CreateOutcome::Created)
-            }
+        let (before, outcome) = if let Some(instance) = self.observe()? {
+            (instance, CreateOutcome::AlreadyExists)
+        } else {
+            let config = br#"{"kind":"Cluster","apiVersion":"kind.x-k8s.io/v1alpha4","networking":{"apiServerAddress":"127.0.0.1"}}"#;
+            let instance = self.create_kind(config)?;
+            self.provider(
+                Program::Kind,
+                &argv(["export", "kubeconfig", "--name", self.target.name()]),
+                &[],
+                PROVIDER_LIMIT,
+            )?;
+            (instance, CreateOutcome::Created)
         };
         let context = self.context()?;
         let ready = match self.wait_api(&context) {
@@ -1343,20 +1346,37 @@ pub(crate) fn argv<const N: usize>(parts: [&str; N]) -> Vec<OsString> {
     parts.into_iter().map(OsString::from).collect()
 }
 
-fn require(result: CommandResult, action: &str) -> Result<CommandResult, Error> {
+/// Accept a successful result, or report the action, its status and the redacted error text.
+///
+/// `input` is the submitted manifest and `user` the selected principal. Both hold secrets that
+/// the provider may repeat.
+#[implements("FR-065-AC-6")]
+fn require(
+    result: CommandResult,
+    action: &str,
+    input: &[u8],
+    user: &serde_json::Value,
+) -> Result<CommandResult, Error> {
     if result.code == Some(0) {
-        Ok(result)
-    } else {
-        Err(Error::new(
-            ErrorCode::Provider,
-            format!(
-                "{action} failed (status {}).",
-                result
-                    .code
-                    .map_or_else(|| "unknown".into(), |code| code.to_string())
-            ),
-        ))
+        return Ok(result);
     }
+    let status = result
+        .code
+        .map_or_else(|| "unknown".into(), |code| code.to_string());
+    let failure = format!("{action} failed (status {status})");
+    let text = if result.stderr.is_empty() {
+        String::new()
+    } else {
+        Redactor::from_request(input, user)
+            .map(|known| known.diagnostic(&String::from_utf8_lossy(&result.stderr)))
+            .unwrap_or_default()
+    };
+    let message = if text.is_empty() {
+        format!("{failure}.")
+    } else {
+        format!("{failure}: {text}")
+    };
+    Err(Error::new(ErrorCode::Provider, message))
 }
 
 fn output_text(result: CommandResult) -> Result<String, Error> {

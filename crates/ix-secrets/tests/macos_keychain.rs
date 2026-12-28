@@ -2,6 +2,16 @@
 // Copyright (C) 2026 Agent-IX
 
 //! Bidirectional npm and Rust credential interoperability on an isolated macOS Keychain.
+//!
+//! The test runs in two processes. The first reads and prints the account's real
+//! default Keychain and user search list. Before writing anything, it reads the
+//! selection of a private `HOME` and refuses to continue if a real path appears there.
+//! It then creates and selects a disposable Keychain under that `HOME` and checks that
+//! the real settings are unchanged. The second process is this executable again under
+//! the private `HOME`; it runs the credential roundtrip. The first process checks the
+//! real settings again on exit and writes them back only if they differ or cannot be
+//! read. A killed run does not reach that check; it relies on the private `HOME`
+//! keeping every selection away from the real settings.
 
 #![cfg(target_os = "macos")]
 
@@ -20,7 +30,13 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const SERVICE: &str = "ix-cli";
 const SECURITY: &str = "/usr/bin/security";
-const NAPI: &str = r#"
+const ID: &str = "/usr/bin/id";
+const TEST_NAME: &str = "macos_keychain_npm_rust_interop";
+/// Set only for the second process, to the private `HOME` the first one built.
+const PRIVATE_HOME: &str = "IX_TEST_KEYCHAIN_HOME";
+/// Protects nothing: the Keychain holds synthetic items and is deleted after the run.
+const PASSWORD: &str = "disposable";
+const NAPI: &str = r"
 const [modulePath, service, account, op, value] = process.argv.slice(1);
 const { Entry } = require(modulePath);
 const entry = new Entry(service, account);
@@ -31,7 +47,185 @@ try {
 } catch (error) {
   process.stdout.write(JSON.stringify({ code: error.code ?? null, message: error.message }));
 }
-"#;
+";
+
+/// The user-domain default Keychain and search list selected by one `HOME`.
+#[derive(Debug, PartialEq, Eq)]
+struct Selection {
+    default: String,
+    search: Vec<String>,
+}
+
+impl Selection {
+    fn read(home: &Path) -> Result<Self> {
+        let mut default = keychain_paths(home, "default-keychain")?;
+        if default.len() != 1 {
+            return Err(io::Error::other("There is no single default Keychain to restore.").into());
+        }
+        Ok(Self {
+            default: default.remove(0),
+            search: keychain_paths(home, "list-keychains")?,
+        })
+    }
+
+    /// Writes this selection and reads it back. Both writes are attempted.
+    fn restore(&self, home: &Path) -> Result<()> {
+        let mut search = vec!["list-keychains", "-d", "user", "-s"];
+        search.extend(self.search.iter().map(String::as_str));
+        let listed = security_in(home, &search);
+        let selected = security_in(
+            home,
+            &["default-keychain", "-d", "user", "-s", &self.default],
+        );
+        listed?;
+        selected?;
+        if Self::read(home)? != *self {
+            return Err(io::Error::other(format!("Could not restore {self:?}")).into());
+        }
+        Ok(())
+    }
+}
+
+/// Holds the real selection and puts it back if anything changed it.
+struct RealSelection {
+    home: PathBuf,
+    saved: Selection,
+}
+
+impl RealSelection {
+    fn record() -> Result<Self> {
+        let home = account_home()?;
+        if current_home()? != home {
+            return Err(io::Error::other("Start this test with the account's own HOME.").into());
+        }
+        let saved = Selection::read(&home)?;
+        eprintln!("Real Keychain selection to keep: {saved:?}");
+        Ok(Self { home, saved })
+    }
+
+    /// Reads only. Refuses a private `HOME` whose selection names a real path.
+    fn verify_isolated(&self, private_home: &Path) -> Result<()> {
+        let mut seen = keychain_paths(private_home, "list-keychains")?;
+        // A fresh HOME may have no default, which `security` reports as a failure.
+        seen.extend(keychain_paths(private_home, "default-keychain").unwrap_or_default());
+        if seen
+            .iter()
+            .any(|path| *path == self.saved.default || self.saved.search.contains(path))
+        {
+            return Err(io::Error::other(format!(
+                "The private HOME does not isolate the real Keychain selection: {seen:?}"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Restores if the selection differs or cannot be read, and reports either.
+    fn verify_unchanged(&self) -> Result<()> {
+        let found = match Selection::read(&self.home) {
+            Ok(now) if now == self.saved => return Ok(()),
+            Ok(now) => format!("changed to {now:?}"),
+            Err(error) => format!("could not be read ({error})"),
+        };
+        self.saved.restore(&self.home)?;
+        Err(io::Error::other(format!(
+            "The real Keychain selection {found}; it has been restored."
+        ))
+        .into())
+    }
+}
+
+impl Drop for RealSelection {
+    fn drop(&mut self) {
+        if let Err(error) = self.verify_unchanged() {
+            eprintln!(
+                "KEYCHAIN RESTORE CHECK FAILED: {error} Expected {:?}",
+                self.saved
+            );
+        }
+    }
+}
+
+fn security_in(home: &Path, arguments: &[&str]) -> Result<String> {
+    let output = Command::new(SECURITY)
+        .args(arguments)
+        .env("HOME", home)
+        .output()?;
+    Ok(checked(&output, &arguments.join(" "))?.to_owned())
+}
+
+fn keychain_paths(home: &Path, command: &str) -> Result<Vec<String>> {
+    security_in(home, &[command, "-d", "user"])?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.strip_prefix('"')
+                .and_then(|line| line.strip_suffix('"'))
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other(format!("Unreadable {command}: {line}")).into())
+        })
+        .collect()
+}
+
+/// The home directory in the account record, which `HOME` cannot redirect.
+fn account_home() -> Result<PathBuf> {
+    let output = Command::new(ID).arg("-P").output()?;
+    let home = checked(&output, "id -P")?
+        .trim()
+        .split(':')
+        .nth(8)
+        .ok_or_else(|| io::Error::other("No home directory in the account record."))?;
+    Ok(Path::new(home).canonicalize()?)
+}
+
+fn current_home() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set."))?;
+    Ok(Path::new(&home).canonicalize()?)
+}
+
+/// Builds the disposable Keychain, proves isolation and runs the second process.
+fn run_isolated() -> Result<()> {
+    if std::env::var("IX_TEST_PLATFORM_KEYRING").as_deref() != Ok("disposable") {
+        return Err(io::Error::other("This test requires a disposable Keychain session.").into());
+    }
+    // Refuse missing fixtures before any Keychain setting is read or written.
+    absolute_fixture("IX_TEST_KEYCHAIN_NODE")?;
+    absolute_fixture("IX_TEST_NPM_KEYRING_MODULE")?;
+    let real = RealSelection::record()?;
+    let scratch = tempfile::Builder::new().prefix("ix-test-home-").tempdir()?;
+    let home = scratch.path().canonicalize()?;
+    std::fs::create_dir_all(home.join("Library/Preferences"))?;
+    std::fs::create_dir_all(home.join("Library/Keychains"))?;
+    let keychain = home.join("Library/Keychains/ix-test-interop.keychain-db");
+    let path = keychain
+        .to_str()
+        .ok_or_else(|| io::Error::other("The scratch path is not UTF-8."))?;
+
+    real.verify_isolated(&home)?;
+    security_in(&home, &["create-keychain", "-p", PASSWORD, path])?;
+    security_in(&home, &["set-keychain-settings", path])?;
+    security_in(&home, &["unlock-keychain", "-p", PASSWORD, path])?;
+    security_in(&home, &["list-keychains", "-d", "user", "-s", path])?;
+    security_in(&home, &["default-keychain", "-d", "user", "-s", path])?;
+    // Fails, and restores, if the private HOME did not contain those selections.
+    real.verify_unchanged()?;
+
+    let status = Command::new(std::env::current_exe()?)
+        .args(["--ignored", "--exact", TEST_NAME, "--nocapture"])
+        .env("HOME", &home)
+        .env(PRIVATE_HOME, &home)
+        .env("IX_TEST_KEYCHAIN_PATH", &keychain)
+        .status();
+    let deleted = security_in(&home, &["delete-keychain", path]);
+    real.verify_unchanged()?;
+    deleted?;
+    let status = status?;
+    if !status.success() {
+        return Err(io::Error::other(format!("The isolated roundtrip failed: {status}")).into());
+    }
+    Ok(())
+}
 
 struct Fixture {
     keychain: PathBuf,
@@ -43,14 +237,14 @@ struct Fixture {
 
 impl Fixture {
     fn open() -> Result<Self> {
-        if std::env::var("IX_TEST_PLATFORM_KEYRING").as_deref() != Ok("disposable") {
-            return Err(
-                io::Error::other("This test requires a disposable Keychain session.").into(),
-            );
+        let home = absolute_fixture(PRIVATE_HOME)?;
+        if home == account_home()? || current_home()? != home {
+            return Err(io::Error::other("The roundtrip runs only under a private HOME.").into());
         }
         let keychain = absolute_fixture("IX_TEST_KEYCHAIN_PATH")?;
         let metadata = keychain.metadata()?;
-        if !metadata.is_file()
+        if !keychain.starts_with(&home)
+            || !metadata.is_file()
             || metadata.nlink() != 1
             || metadata.uid() != rustix::process::geteuid().as_raw()
             || !keychain
@@ -62,7 +256,9 @@ impl Fixture {
         let node = absolute_fixture("IX_TEST_KEYCHAIN_NODE")?;
         let npm = absolute_fixture("IX_TEST_NPM_KEYRING_MODULE")?;
         let metadata: Value = serde_json::from_slice(&std::fs::read(npm.join("package.json"))?)?;
-        if metadata["name"] != "@napi-rs/keyring" || metadata["version"] != "1.3.0" {
+        if metadata.get("name").and_then(Value::as_str) != Some("@napi-rs/keyring")
+            || metadata.get("version").and_then(Value::as_str) != Some("1.3.0")
+        {
             return Err(io::Error::other(
                 "The fixture requires the locked @napi-rs/keyring 1.3.0.",
             )
@@ -186,7 +382,8 @@ impl Fixture {
         SystemKeyring.set(&address, &SecretValue::new("test-from-rust"))?;
         let updated = self.npm(account, "get", "")?;
         assert_eq!(
-            updated["result"], "test-from-rust",
+            updated.get("result").and_then(Value::as_str),
+            Some("test-from-rust"),
             "NAPI read after Rust update: {updated}"
         );
         self.verify_scope()?;
@@ -213,7 +410,8 @@ impl Fixture {
             Some("test-sibling")
         );
         assert_eq!(
-            read_control["result"], "test-tool-control",
+            read_control.get("result").and_then(Value::as_str),
+            Some("test-tool-control"),
             "npm/Rust roundtrip passed; NAPI explicit Keychain control: {read_control}"
         );
         Ok(())
@@ -257,8 +455,12 @@ fn checked<'a>(output: &'a Output, operation: &str) -> Result<&'a str> {
 }
 
 #[test]
-#[ignore = "requires pinned Node and npm Keychain binding and a disposable macOS Keychain session"]
+#[ignore = "requires pinned Node and npm Keychain binding and a macOS account; creates its own disposable Keychain"]
 #[trace("FR-079-AC-1", "FR-047-AC-4")]
 fn macos_keychain_npm_rust_interop() -> Result<()> {
-    Fixture::open()?.roundtrip()
+    if std::env::var_os(PRIVATE_HOME).is_some() {
+        Fixture::open()?.roundtrip()
+    } else {
+        run_isolated()
+    }
 }

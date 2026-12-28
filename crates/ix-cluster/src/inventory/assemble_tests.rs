@@ -108,6 +108,33 @@ fn an_observed_app_reports_every_part_and_no_values() -> Result<(), serde_json::
 }
 
 #[test]
+#[trace("FR-190-AC-7")]
+fn a_workload_that_selects_by_expressions_reports_its_pods() -> Result<(), serde_json::Error> {
+    let expected = serde_json::to_value(apps(&observed()))?;
+    let mut responses = observed();
+    for workload in responses.workloads.iter_mut().flatten() {
+        if let Some(selector) = workload.pointer_mut("/spec/selector") {
+            *selector = json!({"matchExpressions": [
+                {"key": "app.kubernetes.io/instance", "operator": "In", "values": ["turbine"]},
+            ]});
+        }
+    }
+    assert_eq!(serde_json::to_value(apps(&responses))?, expected);
+    // A pod outside the expressions is not a pod of the workload.
+    for pod in responses.pods.iter_mut().flatten() {
+        if let Some(labels) = pod.pointer_mut("/metadata/labels") {
+            *labels = json!({"app.kubernetes.io/instance": "other"});
+        }
+    }
+    let report = serde_json::to_value(apps(&responses))?;
+    assert_eq!(
+        *at(&report, "/value/0/images/0/digest"),
+        json!({"state": "not_stated", "reason": "not_reported"})
+    );
+    Ok(())
+}
+
+#[test]
 #[trace("FR-190-AC-4")]
 fn a_failed_read_marks_its_parts_unreadable() -> Result<(), serde_json::Error> {
     let mut responses = observed();

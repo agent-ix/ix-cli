@@ -21,6 +21,7 @@ mod identity;
 mod installed;
 mod lifecycle;
 mod marketplace;
+mod module_lock;
 #[cfg(all(test, unix))]
 mod module_tests;
 mod module_updates;
@@ -179,6 +180,9 @@ fn execute_with_telemetry(
     };
     let result = match plan {
         Plan::Dispatch(selected) => {
+            if let Some(args) = selected.cluster_settings() {
+                providers.ignored_settings(args, &mut output);
+            }
             dispatch::run(selected, providers, || &*modules, &supervision, &mut output)
         }
         Plan::Rejected(error) => Err(error),

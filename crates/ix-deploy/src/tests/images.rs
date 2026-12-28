@@ -21,6 +21,7 @@ use ix_trace_rs::trace;
 use tempfile::TempDir;
 
 mod public_credentials;
+mod shared;
 
 use super::*;
 
@@ -258,7 +259,7 @@ fn one_umbrella_release_reports_enabled_rows_and_keeps_filtered_prerequisites() 
     assert_eq!(
         plan.secret_destinations(&BTreeSet::new())?
             .iter()
-            .map(|secret| (secret.key.namespace().as_str(), secret.key.name()))
+            .filter_map(|secret| Some((secret.key.namespace()?.as_str(), secret.key.name())))
             .collect::<Vec<_>>(),
         [("preview", "shadow-creds")]
     );
@@ -365,7 +366,7 @@ fn one_registry_secret_serves_each_image_namespace_and_none_serves_source() -> T
     assert_eq!(
         images
             .iter()
-            .map(|secret| (secret.key.namespace().as_str(), secret.key.name()))
+            .filter_map(|secret| Some((secret.key.namespace()?.as_str(), secret.key.name())))
             .collect::<Vec<_>>(),
         [("apps", "ghcr-creds")]
     );
@@ -482,11 +483,11 @@ fn a_service_installs_its_verified_chart_in_the_override_namespace() -> Test {
     );
     let scope = Helm::new(&Provider::rendering(deployment("demo", "demo")))
         .render(release, RenderMode::Install)?;
-    assert!(
-        scope
-            .objects()
-            .all(|object| object.namespace().as_str() == "preview")
-    );
+    assert!(scope.objects().all(|object| {
+        object
+            .namespace()
+            .is_some_and(|namespace| namespace.as_str() == "preview")
+    }));
     assert_eq!(
         code(
             Helm::new(&Provider::rendering(object(

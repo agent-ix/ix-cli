@@ -10,14 +10,14 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ix_cluster::{Cancellation, CommandRequest, Executor, Program, SystemExecutor};
+use ix_cluster::{CommandRequest, Executor, Program};
 use ix_trace_rs::implements;
 
 use super::record::Claim;
-use super::redact::Redactor;
 use super::session::{Environment, Failure, Remaining};
 use super::teardown::{self, Places};
 use crate::deployment::DATA_VARIABLES;
+use ix_cluster::Redactor;
 
 const STEP: Duration = Duration::from_millis(100);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -41,6 +41,8 @@ pub(super) struct System<'a, E: Executor> {
     pub(super) command: Vec<OsString>,
     pub(super) deadline: Option<Instant>,
     pub(super) interrupts: &'a E,
+    /// Reads the cluster for the diagnostics. No interrupt of the run cancels it.
+    pub(super) reader: &'a dyn Executor,
     pub(super) logs: PathBuf,
 }
 
@@ -81,11 +83,12 @@ impl<E: Executor> System<'_, E> {
         })
     }
 
-    /// Read from the cluster. An interrupt that already ended the run does not stop it.
+    /// Read from the cluster.
     fn kubectl(&self, arguments: &[&str]) -> Result<Vec<u8>, Failure> {
         let mut args = vec![OsString::from("--request-timeout=30s")];
         args.extend(arguments.iter().map(OsString::from));
-        let result = SystemExecutor::new(Cancellation::default())
+        let result = self
+            .reader
             .execute(CommandRequest {
                 program: Program::Kubectl,
                 args: &args,
@@ -124,6 +127,7 @@ impl<E: Executor> Environment for System<'_, E> {
         self.bounded(command)
     }
 
+    #[implements("FR-185-AC-5")]
     fn collect(&mut self) -> Result<(), Failure> {
         // Without the Secret values nothing can be cleaned, so nothing is saved.
         let secrets = self.kubectl(&["get", "secrets", "-A", "-o", "json"])?;

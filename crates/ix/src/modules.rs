@@ -74,6 +74,7 @@ impl ModuleError {
         match &self.failure {
             Failure::Execution(error) => match error.code() {
                 ExecutionErrorCode::Denied(reason) => denial_reason(reason),
+                ExecutionErrorCode::Withdrawn => "release_withdrawn",
                 ExecutionErrorCode::Protocol(_) => "protocol_error",
                 ExecutionErrorCode::InvocationTooLarge => "invalid_invocation",
                 ExecutionErrorCode::Spawn | ExecutionErrorCode::Wait => "provider_failed",
@@ -97,7 +98,7 @@ impl ModuleError {
                     | BrokerFailure::StateInvalid
                     | BrokerFailure::StorageUnavailable,
                 ) => Outcome::Internal,
-                ExecutionErrorCode::Denied(_) => Outcome::Refused,
+                ExecutionErrorCode::Denied(_) | ExecutionErrorCode::Withdrawn => Outcome::Refused,
                 ExecutionErrorCode::InvocationTooLarge => Outcome::Invalid,
                 _ => Outcome::Internal,
             },
@@ -438,7 +439,9 @@ pub(crate) fn run(
             .diagnostic(Record::warning("release_withdrawn", &message));
     }
     let supervision = supervision.map_err(|error| fail(Failure::Supervision(error)))?;
-    let environment = optional::environment(route, config_root);
+    let mut environment = optional::environment(route, config_root);
+    // Quire can start this program until it exits.
+    let _quoin = optional::supply_quoin(route, registry, &mut environment);
     match invocation {
         ModuleInvocation::Passthrough { route, args } => {
             let status = route

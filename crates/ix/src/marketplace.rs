@@ -212,7 +212,7 @@ impl RegistryAction<'_> {
                 mode,
                 json,
             } => {
-                let cache = catalog_cache(&roots);
+                let cache = catalog_cache(&roots)?;
                 let credentials = CatalogCredentials::new(&roots);
                 let marketplace = Marketplace::try_new(
                     configured_sources(roots.user())?,

@@ -27,6 +27,7 @@ use tempfile::TempDir;
 
 use super::{AutoStart, ConnectorReleaseRemover, HostError, Request, SetupInput, Vault, perform};
 use crate::dispatch::{BuiltinRoute, InvocationOutput, Providers};
+use crate::events::AppEvents;
 use crate::terminal::Terminal;
 
 #[path = "../../ix-tunnel/tests/support/mod.rs"]
@@ -367,7 +368,7 @@ impl Providers for TunnelRoutes<'_> {
             self.profile,
             &target,
             &mut connector_removal,
-            &mut |_| {},
+            &mut AppEvents::default(),
         )
     }
 }
@@ -755,4 +756,91 @@ fn auto_start_is_silent_and_never_fails_the_cluster_start() -> TestResult {
         .any(|call| call.program == ix_cluster::Program::Helm);
     assert!(!helm);
     Ok(())
+}
+
+#[test]
+#[trace("FR-127-AC-4", "FR-207-AC-1")]
+fn a_retry_that_confirms_a_pending_exposure_succeeds() -> TestResult {
+    let world = World::new()?;
+    world.cluster.install("apps", "docs", Release::service());
+    world.cluster.helm_fault.set(support::HelmFault::LostReply);
+    let lost = world.run(&["expose", "docs"])?;
+    assert_eq!(lost.exit, ExitCode::FAILURE, "{}", lost.stdout);
+    world.cluster.helm_fault.set(support::HelmFault::None);
+
+    let confirmed = world.run(&["expose", "docs"])?;
+    assert_eq!(confirmed.exit, ExitCode::SUCCESS, "{}", confirmed.stderr);
+    assert!(
+        confirmed.stdout.contains("already routes this host"),
+        "{}",
+        confirmed.stdout
+    );
+    let status = world.run(&["status"])?;
+    assert!(
+        status.stdout.contains("active and proven"),
+        "{}",
+        status.stdout
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-126-AC-2", "FR-207-AC-1")]
+fn a_legacy_exposure_whose_route_is_served_is_adopted() -> TestResult {
+    let world = World::new()?;
+    let namespaces = [LOCAL];
+    ConfigStore::new(world.roots()?, &namespaces)?.set(
+        "local",
+        "tunnel.exposed",
+        r#"{"docs":{"hostname":null}}"#,
+    )?;
+    let applied = Release::service()
+        .set(
+            "/global/tunnelBaseDomains",
+            serde_json::json!(["example.dev"]),
+        )
+        .set(
+            "/ix-service/ingress/exposeOnTunnel",
+            serde_json::json!(true),
+        );
+    world.cluster.install("apps", "docs", applied);
+
+    let adopted = world.run(&["expose", "docs", "--resolve-legacy", "dev/apps"])?;
+    assert_eq!(adopted.exit, ExitCode::SUCCESS, "{}", adopted.stderr);
+    assert!(
+        adopted.stdout.contains("already routes this host"),
+        "{}",
+        adopted.stdout
+    );
+    Ok(())
+}
+
+#[test]
+#[trace("FR-207-AC-1")]
+fn a_tunnel_result_without_its_exact_terminal_event_is_refused() {
+    use ix_lifecycle::EventSink as _;
+
+    let finished = |error: Option<&str>| {
+        ix_tunnel::TunnelEvent::Finished(Box::new(ix_tunnel::TunnelReport {
+            operation: ix_tunnel::TunnelOperation::Expose,
+            release: None,
+            exposure: None,
+            host: None,
+            withdrawn_hosts: Vec::new(),
+            outcome: None,
+            status: None,
+            error: error.map(str::to_owned),
+        }))
+    };
+    let report = |events: Vec<ix_tunnel::TunnelEvent>| {
+        let mut recorded = AppEvents::default();
+        for event in events {
+            recorded.emit(event);
+        }
+        super::terminal_tunnel_report(&recorded, ix_tunnel::TunnelOperation::Expose, None).is_ok()
+    };
+    assert!(report(vec![finished(None)]));
+    assert!(!report(Vec::new()));
+    assert!(!report(vec![finished(None), finished(None)]));
+    assert!(!report(vec![finished(Some("failed"))]));
 }

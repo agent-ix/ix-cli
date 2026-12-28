@@ -397,16 +397,8 @@ impl Lab {
             id(book)?,
             digest(folder)?
         )?;
-        writeln!(
-            record,
-            "| Cluster that was lost | {}, node {} |",
-            self.name, times.old
-        )?;
-        writeln!(
-            record,
-            "| Cluster that was made | {}, node {} |",
-            self.name, times.new
-        )?;
+        writeln!(record, "| Cluster that was lost | {} |", times.old)?;
+        writeln!(record, "| Cluster that was made | {} |", times.new)?;
         for row in steps {
             let system = id(row["system"].as_str().ok_or("system")?)?;
             let backup = &row["last_good_backup"];

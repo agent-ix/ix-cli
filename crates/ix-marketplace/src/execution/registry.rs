@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ix_module::manifest::{
     AdmittedModule, CommandContribution, CommandRoute, DispatchMode, ModuleId,
@@ -13,11 +13,20 @@ use ix_module::manifest::{
 use ix_module::protocol::{BrokerFailure, Operation};
 use ix_trace_rs::implements;
 
-use super::authority::{self, RouteAuthority};
+use super::authority::{self, RetainedArtifact, RouteAuthority};
 use super::broker::OperationProvider;
 use super::error::ExecutionError;
 use super::supervise::Supervised;
 use crate::ModuleOrigin;
+
+/// Why an installed root cannot run.
+#[derive(Clone)]
+pub(crate) enum Ineligibility {
+    /// Current authority or state denies the module.
+    Denied(BrokerFailure),
+    /// The catalog withdrew the release. The text is the operator's notice.
+    Withdrawn(String),
+}
 
 /// Active command roots, roots that cannot run, and mediated operations.
 ///
@@ -27,7 +36,7 @@ pub struct ModuleRegistry<'a> {
     reserved: BTreeSet<String>,
     assignments: BTreeMap<String, ModuleId>,
     commands: BTreeMap<String, ModuleCommand<'a>>,
-    ineligible: BTreeMap<String, BrokerFailure>,
+    ineligible: BTreeMap<String, Ineligibility>,
     unavailable: Option<BrokerFailure>,
     operations: Vec<&'a dyn OperationProvider>,
 }
@@ -103,6 +112,14 @@ impl<'a> ModuleRegistry<'a> {
         root: &str,
         reason: BrokerFailure,
     ) -> Result<(), ExecutionError> {
+        self.exclude(root, Ineligibility::Denied(reason))
+    }
+
+    pub(crate) fn exclude(
+        &mut self,
+        root: &str,
+        reason: Ineligibility,
+    ) -> Result<(), ExecutionError> {
         self.claim(root)?;
         self.ineligible.insert(root.to_owned(), reason);
         Ok(())
@@ -124,14 +141,21 @@ impl<'a> ModuleRegistry<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::Denied`] for an ineligible root.
+    /// Returns [`ExecutionError::Withdrawn`] for a root of a withdrawn release and
+    /// [`ExecutionError::Denied`] for any other ineligible root.
+    #[implements("FR-203-AC-2", "FR-203-AC-5")]
     pub fn command(&self, root: &str) -> Result<Option<ModuleCommand<'a>>, ExecutionError> {
         if let Some(command) = self.commands.get(root) {
             return Ok(Some(*command));
         }
-        match self.ineligible.get(root).copied().or(self.unavailable) {
-            Some(reason) => Err(ExecutionError::Denied(reason)),
-            None => Ok(None),
+        match (self.ineligible.get(root), self.unavailable.as_ref()) {
+            (Some(Ineligibility::Withdrawn(notice)), _) => {
+                Err(ExecutionError::Withdrawn(notice.clone()))
+            }
+            (Some(Ineligibility::Denied(reason)), _) | (None, Some(reason)) => {
+                Err(ExecutionError::Denied(*reason))
+            }
+            (None, None) => Ok(None),
         }
     }
 
@@ -217,6 +241,20 @@ impl<'a> ModuleCommand<'a> {
     }
 }
 
+/// The executable of an admitted route. Its artifact stays pinned until this is dropped.
+pub struct PinnedProgram {
+    path: PathBuf,
+    _artifact: Box<dyn RetainedArtifact>,
+}
+
+impl PinnedProgram {
+    /// Return the path of the executable in the retained artifact.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// One admitted executable route.
 #[derive(Clone, Copy)]
 pub struct ModuleRoute<'a> {
@@ -264,12 +302,36 @@ impl<'a> ModuleRoute<'a> {
         &self,
         spawn: impl FnOnce(&Path) -> Result<Supervised, ExecutionError>,
     ) -> Result<Supervised, ExecutionError> {
-        let entrypoint = self
-            .command
+        authority::launch(
+            self.command.authority,
+            self.route,
+            self.entrypoint()?,
+            spawn,
+        )
+    }
+
+    /// Pin the route's executable for a program that starts it by path.
+    ///
+    /// The authority checks the route as for a start of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns the authority's denial.
+    #[implements("FR-187-AC-6")]
+    pub fn pin(&self) -> Result<PinnedProgram, ExecutionError> {
+        let program = self.entrypoint()?;
+        let artifact = authority::pin(self.command.authority, self.route, program)?;
+        Ok(PinnedProgram {
+            path: program.to_owned(),
+            _artifact: artifact,
+        })
+    }
+
+    fn entrypoint(&self) -> Result<&'a Path, ExecutionError> {
+        self.command
             .module
             .entrypoint(&self.route.executable.entrypoint)
-            .ok_or(ExecutionError::Denied(BrokerFailure::ArtifactMismatch))?;
-        authority::launch(self.command.authority, self.route, entrypoint, spawn)
+            .ok_or(ExecutionError::Denied(BrokerFailure::ArtifactMismatch))
     }
 
     pub(super) fn protocol(&self) -> Option<u32> {

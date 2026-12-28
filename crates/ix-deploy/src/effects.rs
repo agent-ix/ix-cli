@@ -16,8 +16,10 @@ use crate::{Content, DeployError, ReleaseKey};
 /// Name prefix of the Secrets in which Helm records release revisions.
 pub(crate) const HELM_STORAGE: &str = "sh.helm.release.v1.";
 
-/// Supported API version, kind and plural of each admitted object.
-pub(crate) const KINDS: [(&str, &str, &str); 14] = [
+/// API version, kind and plural of each namespaced object that a render can hold.
+///
+/// A `Role` or `RoleBinding` also needs the exact profile of `crate::operator`.
+pub(crate) const KINDS: [(&str, &str, &str); 16] = [
     ("v1", "ConfigMap", "configmaps"),
     ("v1", "Secret", "secrets"),
     ("v1", "Service", "services"),
@@ -36,14 +38,37 @@ pub(crate) const KINDS: [(&str, &str, &str); 14] = [
         "HorizontalPodAutoscaler",
         "horizontalpodautoscalers",
     ),
+    ("rbac.authorization.k8s.io/v1", "Role", "roles"),
+    (
+        "rbac.authorization.k8s.io/v1",
+        "RoleBinding",
+        "rolebindings",
+    ),
 ];
 
-/// Exact namespaced API object exposed by deployment rendering.
+/// Cluster-scoped kinds. Each object needs a capability of `crate::grant`.
+pub(crate) const CLUSTER_KINDS: [(&str, &str, &str); 3] = [
+    ("v1", "PersistentVolume", "persistentvolumes"),
+    (
+        "rbac.authorization.k8s.io/v1",
+        "ClusterRole",
+        "clusterroles",
+    ),
+    (
+        "rbac.authorization.k8s.io/v1",
+        "ClusterRoleBinding",
+        "clusterrolebindings",
+    ),
+];
+
+/// Exact API object exposed by deployment rendering.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ObjectKey {
     api_version: String,
     kind: String,
-    namespace: Namespace,
+    /// Absent for a cluster-scoped object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespace: Option<Namespace>,
     name: String,
 }
 
@@ -62,16 +87,36 @@ impl ObjectKey {
             .iter()
             .any(|(version, served, _)| *version == api_version && *served == kind);
         if !supported || !dns_subdomain(name) {
-            return Err(invalid(
-                "Chart requests a resource outside the admitted namespaced API.",
-            ));
+            return Err(unclassified());
         }
         Ok(Self {
             api_version: api_version.to_owned(),
             kind: kind.to_owned(),
-            namespace,
+            namespace: Some(namespace),
             name: name.to_owned(),
         })
+    }
+
+    /// Bind a name to a cluster-scoped kind. Only a capability admits the object.
+    pub(crate) fn cluster_scoped(api_version: &str, kind: &str, name: &str) -> Option<Self> {
+        let supported = CLUSTER_KINDS
+            .iter()
+            .any(|(version, served, _)| *version == api_version && *served == kind);
+        (supported && dns_subdomain(name)).then(|| Self {
+            api_version: api_version.to_owned(),
+            kind: kind.to_owned(),
+            namespace: None,
+            name: name.to_owned(),
+        })
+    }
+
+    /// Whether this object grants Kubernetes rights.
+    pub(crate) fn is_access(&self) -> bool {
+        self.api_version.starts_with("rbac.authorization.k8s.io/")
+    }
+
+    pub(crate) fn api_version(&self) -> &str {
+        &self.api_version
     }
 
     /// API name of the object.
@@ -80,10 +125,19 @@ impl ObjectKey {
         &self.name
     }
 
-    /// Namespace of this object.
+    /// Namespace of this object, or `None` for a cluster-scoped object.
     #[must_use]
-    pub const fn namespace(&self) -> &Namespace {
-        &self.namespace
+    pub const fn namespace(&self) -> Option<&Namespace> {
+        self.namespace.as_ref()
+    }
+
+    /// Name for a message, after the namespace of a namespaced object.
+    #[must_use]
+    pub fn qualified_name(&self) -> String {
+        self.namespace.as_ref().map_or_else(
+            || self.name.clone(),
+            |namespace| format!("{namespace}/{}", self.name),
+        )
     }
 
     /// Kind from the admitted API group.
@@ -92,7 +146,7 @@ impl ObjectKey {
         &self.kind
     }
 
-    /// Collection path of this kind in one namespace of the Kubernetes API.
+    /// Collection path of this kind in its scope of the Kubernetes API.
     pub(crate) fn collection(&self) -> String {
         let root = if self.api_version == "v1" {
             "api"
@@ -101,15 +155,17 @@ impl ObjectKey {
         };
         let plural = KINDS
             .iter()
+            .chain(&CLUSTER_KINDS)
             .find(|(_, kind, _)| *kind == self.kind)
             .map_or("", |(_, _, plural)| *plural);
-        format!(
-            "/{root}/{}/namespaces/{}/{plural}",
-            self.api_version, self.namespace
+        let version = &self.api_version;
+        self.namespace.as_ref().map_or_else(
+            || format!("/{root}/{version}/{plural}"),
+            |namespace| format!("/{root}/{version}/namespaces/{namespace}/{plural}"),
         )
     }
 
-    /// The object of the same kind and namespace with another name.
+    /// The object of the same kind and scope with another name.
     pub(crate) fn named(&self, name: &str) -> Option<Self> {
         dns_subdomain(name).then(|| Self {
             name: name.to_owned(),
@@ -134,6 +190,18 @@ impl ObjectKey {
             .find(|(version, _, served)| *version == api_version && *served == plural)?;
         Self::try_new(api_version, kind, Namespace::try_new(namespace).ok()?, name).ok()
     }
+
+    /// Bind a name to the cluster-scoped kind that an API group serves under one plural.
+    pub(crate) fn from_cluster_plural(api_version: &str, plural: &str, name: &str) -> Option<Self> {
+        let (_, kind, _) = CLUSTER_KINDS
+            .iter()
+            .find(|(version, _, served)| *version == api_version && *served == plural)?;
+        Self::cluster_scoped(api_version, kind, name)
+    }
+}
+
+pub(crate) fn unclassified() -> DeployError {
+    invalid("Chart requests a resource outside the admitted namespaced API.")
 }
 
 fn dns_subdomain(value: &str) -> bool {

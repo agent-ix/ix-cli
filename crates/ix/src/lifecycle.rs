@@ -43,7 +43,7 @@ pub(crate) fn selected(path: &[&str]) -> bool {
         ["modules" | "install" | "link" | "rollback" | "uninstall"]
             | [
                 "modules",
-                "authority" | "grant" | "pin" | "repair" | "revoke" | "unpin"
+                "authority" | "grant" | "lock" | "pin" | "repair" | "revoke" | "unpin"
             ]
     )
 }
@@ -65,17 +65,13 @@ pub(crate) fn run(
         ["modules"] if args.get_flag("outdated") => {
             return crate::module_updates::outdated(args, fetcher, output);
         }
+        ["modules", "lock"] => return crate::module_lock::run(args, fetcher, output),
         ["modules", "pin"] => return crate::module_updates::pin(args, true, output),
         ["modules", "unpin"] => return crate::module_updates::pin(args, false, output),
         _ => {}
     }
     let roots = crate::config::invocation_roots(args)?;
     let project = project_directory(args, &roots)?;
-    if path == ["install"]
-        || (path == ["link"] && args.get_one::<PathBuf>("dependency-lock").is_some())
-    {
-        InstallPlan::check_catalog_install(roots.user())?;
-    }
     if matches!(path, ["install" | "link"]) {
         std::fs::create_dir_all(roots.user()).map_err(|_| inaccessible())?;
     }
@@ -202,11 +198,13 @@ fn change(
 ) -> Result<ExitCode, HostError> {
     let authority = AuthorityStore::new(scope);
     let sources = if matches!(path, ["install" | "link"]) {
+        // Reading a catalog publishes to the same state and cannot name what is damaged.
+        authority.check_approval()?;
         configured_sources(roots.user())?
     } else {
         Vec::new()
     };
-    let cache = catalog_cache(roots);
+    let cache = catalog_cache(roots)?;
     let credentials = CatalogCredentials::new(roots);
     let packages = fetcher().with_credentials(&credentials);
     let access = artifact_access(path == ["install"] && args.get_flag("offline"));
@@ -260,8 +258,11 @@ fn change(
                 )?
             };
             let plan = installer.plan(lock, activate(), None)?;
-            let approval =
-                confirm_install(output, &plan, &authority, "", approved_release()?.as_ref())?;
+            let preapproved = match approved_release()? {
+                Some(release) => installer.approved_in_advance(&plan, &release)?,
+                None => false,
+            };
+            let approval = confirm_install(output, &plan, &authority, "", preapproved)?;
             let mut events = AppEvents::default();
             let result = installer.observed(&mut events).install(
                 &plan,
@@ -284,7 +285,7 @@ fn change(
             let lock = admission.link_lock(scope, &link, dependencies.as_ref())?;
             let plan = installer.plan(lock, activate(), Some(&link))?;
             // A directory can claim any release, so no advance approval applies to it.
-            let approval = confirm_install(output, &plan, &authority, "", None)?;
+            let approval = confirm_install(output, &plan, &authority, "", false)?;
             let mut events = AppEvents::default();
             let result = installer.observed(&mut events).install(
                 &plan,
@@ -336,8 +337,8 @@ fn catalog_install_report(
         return result.map(|_| exit).map_err(HostError::from);
     }
     match (report, result) {
-        (ModuleReport::Installed(_) | ModuleReport::Published(_), Ok(value)) => {
-            publication(&value, false, stdout)
+        (ModuleReport::Installed(report), Ok(_)) => {
+            publication(report.publication(), false, stdout)
         }
         (ModuleReport::Failed { .. }, Err(error)) => Err(error.into()),
         (_, Err(error)) => Err(error.into()),
@@ -347,7 +348,7 @@ fn catalog_install_report(
     }
 }
 
-const fn artifact_access(offline: bool) -> ArtifactAccess {
+pub(crate) const fn artifact_access(offline: bool) -> ArtifactAccess {
     if offline {
         ArtifactAccess::Offline
     } else {
@@ -367,8 +368,8 @@ fn receipt_ids(args: &ArgMatches) -> Result<Vec<ReceiptId>, HostError> {
         .collect()
 }
 
-/// Resolve `[publisher/]name[@requirement]` from the configured catalogs.
-fn resolve(
+/// Resolve each `[publisher/]name[@requirement]` together from the configured catalogs.
+pub(crate) fn resolve(
     args: &ArgMatches,
     scope: &InstallScope,
     platform: &TargetPlatform,
@@ -376,9 +377,13 @@ fn resolve(
     access: ArtifactAccess,
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
 ) -> Result<ResolutionLock, HostError> {
-    let request = args
-        .get_one::<String>("module")
-        .and_then(|value| module_request(value))
+    let requests = args
+        .get_many::<String>("module")
+        .into_iter()
+        .flatten()
+        .map(|value| module_request(value))
+        .collect::<Option<Vec<_>>>()
+        .filter(|requests| !requests.is_empty())
         .ok_or(HostError::InvalidInvocation(
             "Expected a module as [publisher/]name[@version].",
         ))?;
@@ -393,7 +398,7 @@ fn resolve(
         ResolutionRequest {
             scope,
             platform,
-            roots: &[request],
+            roots: &requests,
             pins: &[],
         },
         mode,
@@ -420,17 +425,17 @@ fn module_request(value: &str) -> Option<ModuleRequest> {
 /// Present an install and record trust for the artifacts it newly covers.
 #[implements("FR-115-AC-2", "FR-133-AC-1")]
 #[implements("FR-202-AC-1", "FR-202-AC-3", "FR-202-AC-4")]
+#[implements("FR-060-AC-11", "FR-187-AC-2")]
 pub(crate) fn confirm_install(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     plan: &InstallPlan,
     store: &AuthorityStore,
     heading: &str,
-    preapproved: Option<&ApprovedRelease>,
+    preapproved: bool,
 ) -> Result<InstallApproval, HostError> {
-    plan.check_rollback()?;
+    plan.check_provenance()?;
     store.check_approval()?;
     let mut needs_trust = false;
-    let mut uses_catalog = false;
     let mut report = format!(
         "{heading}Install in {} at generation {}{}.",
         scope_directory(plan.scope()).display(),
@@ -444,7 +449,6 @@ pub(crate) fn confirm_install(
     {
         let current = store.read()?;
         for request in plan.requests() {
-            uses_catalog |= matches!(request.origin, ArtifactOrigin::Catalog);
             let trust = match plan.authorization(current.as_ref(), request) {
                 Ok(_) => "already trusted",
                 Err(error) if error.code() == LifecycleCode::TrustDenied => {
@@ -500,10 +504,7 @@ pub(crate) fn confirm_install(
             found.display()
         );
     }
-    let approved = if !uses_catalog
-        && plan.assignments().is_empty()
-        && preapproved.is_some_and(|release| release.covers(plan.lock()))
-    {
+    let approved = if preapproved {
         output
             .terminal
             .diagnostic(Record::warning("module_install_preapproved", &report))
@@ -546,7 +547,7 @@ fn describe_grants(report: &mut String, plan: &InstallPlan, module: &ix_marketpl
     }
 }
 
-/// The release approved in advance for unattended machines.
+/// The release that the setting approves in advance.
 #[implements("FR-187-AC-2")]
 fn approved_release() -> Result<Option<ApprovedRelease>, HostError> {
     let Some(value) = std::env::var_os(APPROVED_RELEASE_VARIABLE) else {
@@ -581,6 +582,7 @@ fn scope_directory(plan: &ScopePlan) -> &Path {
 }
 
 /// Show one exact change and ask for the operator's decision.
+#[implements("FR-115-AC-7")]
 pub(crate) fn approve(
     output: &mut InvocationOutput<'_, '_, impl Write, impl Write>,
     code: &str,

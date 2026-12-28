@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Agent-IX
 
-//! Cached discovery, exact approval and activation publication during the rollback window.
+//! Cached discovery, exact approval and activation publication.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
@@ -26,8 +26,8 @@ use ix_marketplace::lifecycle::{
 };
 use ix_marketplace::{
     CatalogCache, CatalogError, CatalogFetcher, CatalogSource, Marketplace, MetadataOrigin,
-    ModuleName, ModuleRequest, PackageFetcher, PackageLocation, ResolutionRequest, SearchMode,
-    SearchRequest, TargetPlatform,
+    ModuleName, ModuleRequest, PackageFetcher, PackageLocation, PackageRelease, ResolutionRequest,
+    SearchMode, SearchRequest, TargetPlatform,
 };
 use ix_trace_rs::trace;
 use serde_json::json;
@@ -52,6 +52,15 @@ impl PackageFetcher for Disconnected {
     fn fetch_package(
         &self,
         _: &CatalogSource,
+        _: &PackageLocation,
+        _: usize,
+    ) -> Result<Vec<u8>, CatalogError> {
+        panic!("offline artifact reached the network")
+    }
+
+    fn fetch_release_asset(
+        &self,
+        _: &PackageRelease,
         _: &PackageLocation,
         _: usize,
     ) -> Result<Vec<u8>, CatalogError> {
@@ -152,17 +161,12 @@ fn a_cached_match_without_bytes_cannot_secure_approval_or_write_state() {
         denied.err().unwrap().code(),
         LifecycleCode::ApprovalRequired
     );
-    #[cfg(not(feature = "catalog-writer-draft"))]
-    assert_eq!(
-        plan.check_rollback().unwrap_err().code(),
-        LifecycleCode::RollbackIncompatible
-    );
     assert_eq!(
         authority
             .trust(&plan.requests().collect::<Vec<_>>())
             .unwrap_err()
             .code(),
-        LifecycleCode::RollbackIncompatible
+        LifecycleCode::ApprovalRequired
     );
     assert_eq!(files(&fixture.root), before);
 }

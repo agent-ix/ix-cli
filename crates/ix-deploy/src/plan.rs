@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::error::{conflict, invalid, unavailable};
+use crate::grant::Grant;
 use crate::makefile::LoadedImages;
 use crate::render::Binding;
 use crate::{
@@ -115,6 +116,8 @@ pub struct DesiredRelease {
     pub(crate) local_build: Option<LocalBuild>,
     pub(crate) refresh_dependencies: bool,
     pub(crate) source: bool,
+    /// Objects that this release with this chart may hold beside its workload namespace.
+    pub(crate) grant: Option<Grant>,
     pub(crate) provenance: String,
     pub(crate) workload_namespace: Namespace,
     pub(crate) child_rows: Vec<ChildPreview>,
@@ -175,6 +178,7 @@ impl DesiredRelease {
             release: self.key.clone(),
             workload: Some(self.workload_namespace.clone()),
             bundled: !self.source,
+            grant: self.grant.filter(|_| self.authority.is_none()),
         }
     }
 
@@ -182,6 +186,16 @@ impl DesiredRelease {
     #[must_use]
     pub const fn requires_dependency_resolution(&self) -> bool {
         self.refresh_dependencies
+    }
+
+    /// Text that the last values layer with this path gives, unless it is empty.
+    #[must_use]
+    pub fn value_text(&self, path: &[&str]) -> Option<&str> {
+        self.layers
+            .iter()
+            .rev()
+            .find_map(|layer| layer.text(path))
+            .filter(|text| !text.is_empty())
     }
 
     /// Credential declarations scoped to the selected workload namespace.
@@ -389,6 +403,8 @@ pub struct Preview {
     pub children: Vec<ChildPreview>,
     /// Capabilities requiring work or evidence before apply.
     pub prerequisites: Vec<&'static str>,
+    /// Whether the recorded tunnel exposure adds values to this release.
+    pub tunnel_values: bool,
 }
 
 /// An exact cluster selection and dependency-ordered invocation.
@@ -575,6 +591,7 @@ impl Plan {
                         Vec::new()
                     },
                     prerequisites,
+                    tunnel_values: false,
                 })
             })
             .collect()
@@ -667,11 +684,33 @@ impl Plan {
         result
     }
 
+    /// Finish every release with one failed report for a refusal before the preflight.
+    fn refused(&self, provider: &mut impl ApplySession, error: &DeployError) -> Vec<ApplyReport> {
+        self.releases
+            .iter()
+            .map(|release| {
+                let mut report = ApplyReport::diagnostic(
+                    release,
+                    UNREADABLE,
+                    Stage::Preflight,
+                    error,
+                    Outcome::Failed,
+                );
+                report.message = Some(error.to_string());
+                provider.finished(&report);
+                report
+            })
+            .collect()
+    }
+
     fn apply_releases(
         &self,
         provider: &mut impl ApplySession,
         continue_on_error: bool,
     ) -> Result<Vec<ApplyReport>, DeployError> {
+        if let Err(error) = provider.apply_available() {
+            return Ok(self.refused(provider, &error));
+        }
         if self.releases.iter().any(|release| release.scope.is_none()) {
             return Err(unavailable(
                 "Every release requires a classified render before apply.",
@@ -725,10 +764,9 @@ impl Plan {
         for requirement in &required {
             if !provider.credential_available(requirement)? {
                 return Err(unavailable(format!(
-                    "Required key {} of Secret {}/{} has no available source.",
+                    "Required key {} of Secret {} has no available source.",
                     requirement.key,
-                    requirement.secret.namespace(),
-                    requirement.secret.name()
+                    requirement.secret.qualified_name()
                 )));
             }
         }
@@ -1043,6 +1081,17 @@ pub trait ApplySession {
     /// Name of the only context in the provider's guarded client configuration.
     fn context(&self) -> &str;
 
+    /// Check whether this provider can safely start guarded apply operations.
+    ///
+    /// Portable providers may keep the default. The live Kubernetes provider uses this
+    /// boundary to refuse before preflight or any mutation when guarded Helm is unavailable.
+    ///
+    /// # Errors
+    /// Returns the refusal that every release of the plan then reports.
+    fn apply_available(&self) -> Result<(), DeployError> {
+        Ok(())
+    }
+
     /// Reobserve the bound target, reauthorize each handoff and verify all admitted effects.
     ///
     /// This runs before the first credential lookup and returns the observed state of every
@@ -1223,10 +1272,9 @@ impl fmt::Display for ApplyReport {
         for row in &self.workloads {
             write!(
                 formatter,
-                "\n  {} {}/{}: {}",
+                "\n  {} {}: {}",
                 row.workload.kind(),
-                row.workload.namespace(),
-                row.workload.name(),
+                row.workload.qualified_name(),
                 label(&row.state)?
             )?;
             if let Some(child) = &row.child {

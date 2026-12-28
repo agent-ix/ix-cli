@@ -427,7 +427,7 @@ fn clean_up(site: &Site, profile: &Path) -> TestResult {
         .get(SECRET)
         .cloned()
         .ok_or("credential Secret missing")?;
-    let removed = site.world.down()??;
+    let removed = site.world.down_as(&site.authority)??;
     assert!(removed.removed);
     assert_eq!(removed.deferred, Some(DeferredCleanup::Unfenced));
     assert!(cluster.connector.borrow().is_none());
@@ -453,10 +453,10 @@ fn clean_up(site: &Site, profile: &Path) -> TestResult {
     assert_eq!(down.hosts.len(), 2, "down must keep application routes");
 
     cluster.reset_calls();
-    let retried = site.world.down()??;
+    let retried = site.world.down_as(&site.authority)??;
     assert!(!retried.removed);
     assert_eq!(retried.deferred, Some(DeferredCleanup::Unfenced));
-    assert!(cluster.writes().is_empty());
+    assert_eq!(cluster.writes(), Vec::new());
     assert!(cluster.secrets.borrow().contains_key(SECRET));
 
     fs::remove_file(profile)?;
