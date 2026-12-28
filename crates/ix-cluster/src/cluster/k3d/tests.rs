@@ -191,9 +191,13 @@ fn k3d_refuses_absent_stopped_foreign_and_ambiguous_members()
     let docker = DockerFixture::running();
     let lab = docker.selected(directory.path(), &path)?;
     let mut stopped = container("server-0", 'a', "server", Some(41627));
-    stopped["State"]["Running"] = json!(false);
+    *stopped
+        .pointer_mut("/State/Running")
+        .ok_or("missing fixture running state")? = json!(false);
     let mut foreign = container("server-0", 'a', "server", Some(41627));
-    foreign["Config"]["Labels"]["k3d.cluster"] = json!("other");
+    *foreign
+        .pointer_mut("/Config/Labels/k3d.cluster")
+        .ok_or("missing fixture cluster label")? = json!("other");
     let duplicate = vec![
         container("server-0", 'a', "server", Some(41627)),
         container("serverlb", 'c', "loadbalancer", Some(41628)),
@@ -233,7 +237,9 @@ fn k3d_refuses_an_unmatched_endpoint_ca_or_principal() -> Result<(), Box<dyn std
         );
     }
     let mut script = config("k3d-lab", "https://127.0.0.1:41627", TEST_CA);
-    script["users"][0]["user"] = json!({"exec":{"command":"candidate-plugin"}});
+    *script
+        .pointer_mut("/users/0/user")
+        .ok_or("missing fixture principal")? = json!({"exec":{"command":"candidate-plugin"}});
     fs::write(&path, serde_json::to_vec(&script)?)?;
     assert_eq!(
         lab.deployment_context().err().map(|error| error.code()),
