@@ -367,6 +367,12 @@ pub trait ArtifactProvider {
     #[must_use]
     fn registration(&self, request: ArtifactRequest<'_>) -> Option<[u8; 32]>;
 
+    /// Whether the distribution itself carries the package of this exact artifact.
+    #[must_use]
+    fn is_bundled(&self, _request: ArtifactRequest<'_>) -> bool {
+        false
+    }
+
     /// Find the authoritative release declaration for the entire artifact identity.
     ///
     /// # Errors

@@ -760,6 +760,23 @@ impl Store {
         Ok(scopes)
     }
 
+    /// Every receipt of every retained generation, in each scope of this root.
+    #[implements("FR-060-AC-12")]
+    pub(super) fn retained_receipts(&self) -> Result<Vec<(InstallScope, Receipt)>> {
+        let mut receipts = Vec::new();
+        for store in self.enrolled()? {
+            for path in children(&store.directory.join("generations"))? {
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let snapshot: Snapshot = read(&path)?.ok_or_else(invalid)?;
+                let retained = snapshot.receipts.into_iter();
+                receipts.extend(retained.map(|receipt| (store.scope.clone(), receipt)));
+            }
+        }
+        Ok(receipts)
+    }
+
     /// Inspect every retained generation without repairing, pinning or publishing it.
     #[implements("FR-060-AC-4", "FR-060-AC-8", "FR-214-AC-11")]
     pub(super) fn retained(

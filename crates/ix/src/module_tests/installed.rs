@@ -552,6 +552,7 @@ fn an_assigned_module_needs_its_own_approval_and_dispatches_after_it() -> Result
     let plan = installer.plan(lock.clone(), true, None)?;
     let release = format!("{DEMO}@1.0.0").parse::<ix_marketplace::ApprovedRelease>()?;
     assert!(release.covers(&lock));
+    assert!(!installer.approved_in_advance(&plan, &release)?);
     assert_eq!(
         plan.party(
             lock.artifacts()
@@ -574,10 +575,7 @@ fn an_assigned_module_needs_its_own_approval_and_dispatches_after_it() -> Result
             terminal: &mut session,
             command_failed: false,
         };
-        assert!(
-            crate::lifecycle::confirm_install(&mut output, &plan, &store, "", Some(&release))
-                .is_err()
-        );
+        assert!(crate::lifecycle::confirm_install(&mut output, &plan, &store, "", false).is_err());
     }
     let report = String::from_utf8(diagnostics)?;
     assert!(

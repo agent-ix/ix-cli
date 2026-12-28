@@ -505,7 +505,7 @@ impl Change<'_> {
             let approval = if let Some(approval) = reused {
                 approval
             } else {
-                confirm_install(output, &plan, self.authority, &heading(&update), None)?
+                confirm_install(output, &plan, self.authority, &heading(&update), false)?
             };
             let Err(error) =
                 self.installer

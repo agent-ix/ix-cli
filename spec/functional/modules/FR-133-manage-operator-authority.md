@@ -49,7 +49,7 @@ shall refuse the command with the cause, and not with a catalog error.
 
 | ID | Criteria | Verification |
 |---|---|---|
-| FR-133-AC-1 | An approved install records trust for each planned artifact in the planned scope. A declined and a noninteractive install record nothing. A second install of the same lock keeps the recorded IDs. | Test |
+| FR-133-AC-1 | An approved install records trust for each planned artifact in the planned scope. A declined install, and a noninteractive one without a matching [approval in advance](./FR-060-scoped-module-receipts.md), record nothing. A second install of the same lock keeps the recorded IDs. | Test |
 | FR-133-AC-2 | An approved grant appears in the listing with its exact binding and authorizes the command's next operation. Revoking its ID denies the following operation and keeps the module's trust. | Test |
 | FR-133-AC-3 | A grant for an inactive module, an undeclared command path or an undeclared secret changes nothing. | Test |
 | FR-133-AC-4 | Noninteractive grant and revocation requests present the change, return `approval_required` and preserve the record. | Test |

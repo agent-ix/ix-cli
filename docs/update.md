@@ -94,10 +94,10 @@ already marks it if the catalog states the requirement. Run `ix update`, then tr
 again. After an update, `ix` prints the `ix rollback` command that restores the
 earlier versions.
 
-Installing from a catalog always needs an approval at a terminal, because you
-approve the exact files and their source. The variable `IX_APPROVED_RELEASE` names
-only a version and does not replace this approval. An install without a terminal is
-refused and changes nothing. `ix link` also always asks.
+Installing from a catalog needs an approval at a terminal, because you approve the
+exact files and their source. Without a terminal, `ix` can only install
+[a module in the download](#install-without-a-terminal) that you approved in advance.
+It refuses every other install and changes nothing. `ix link` always asks.
 
 After a later `ix` changes your modules, `rust-v0.1.0` can no longer read them. A
 module that `rust-v0.1.0` installed from a catalog is listed as `trust_denied` after
@@ -123,11 +123,45 @@ the directory `ix-catalog` beside `ix`. You can install them without a network, 
 example with `ix install agent-ix/starter --offline`. `IX_OFFICIAL_CATALOG=off` leaves
 the official catalog and these modules out.
 
+#### Install without a terminal
+
+On an unattended machine, `IX_APPROVED_RELEASE` approves one exact version of a
+module that the download carries in `ix-catalog`:
+
+```sh
+IX_APPROVED_RELEASE=agent-ix/starter@0.1.0 ix install agent-ix/starter --offline
+```
+
+`ix` still prints the plan. It refuses the install and changes nothing if:
+
+- the plan has another version
+- `ix-catalog` does not hold every file of the plan with the digest in its index
+- a file does not match its digest
+- a module of the plan is already installed in another version
+- you removed some modules of the set, but not all
+- you revoked the trust of a module of the plan after it was installed
+
+You can repeat the command: it changes nothing if the same version is active. It installs
+the set again if you removed the whole set. A script that runs this command at each start
+therefore undoes such a removal.
+
+A revocation does not count for a module that was never installed, for example because its
+first install failed.
+
+The variable never approves modules from a registered source, `ix update --modules` or
+`ix link`. To update or repair an installed set, use a terminal.
+
+The variable trusts the `ix-catalog` beside `ix`. Keep `ix` in a directory that other
+users cannot write to, so not directly in `/tmp`.
+
+#### Specification modules
+
 The standard download also carries the default specification modules of Quoin, in
 `ix-catalog/spec-modules`. `ix quire validate` uses them while you have installed none.
 With the small download, the first `ix quire validate` installs them with the Quoin of
 the set, which needs a network. `ix quoin module ensure-defaults` does the same at any
-time, and from then on Quire uses the installed ones.
+time, and from then on Quire uses the installed ones. With `--config-root` or
+`IX_CONFIG_ROOT`, both programs use the modules in that directory.
 
 ## Doctor
 

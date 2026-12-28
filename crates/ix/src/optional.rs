@@ -24,6 +24,8 @@ const PATH: &str = "PATH";
 
 /// Config root of Quire and Quoin, below which specification modules are installed.
 const IX_HOME: &str = "IX_HOME";
+/// Config root of the invocation, which Quoin prefers to `IX_HOME` and Quire does not read.
+const CONFIG_ROOT: &str = "IX_CONFIG_ROOT";
 /// Search paths of Quire and Quoin for specification modules.
 const MODULES_PATH: &str = "IX_FILAMENT_MODULES_PATH";
 const SCHEMA_PATH: &str = "IX_SCHEMA_PATH";
@@ -287,7 +289,7 @@ pub(crate) fn reserved_routes() -> BTreeMap<Vec<String>, ModuleId> {
 }
 
 /// Select the variables that the child of an admitted route receives.
-#[implements("FR-170-AC-3", "FR-201-AC-1", "FR-201-AC-2")]
+#[implements("FR-170-AC-3", "FR-187-AC-7", "FR-201-AC-1", "FR-201-AC-2")]
 pub(crate) fn environment(
     route: &ModuleRoute<'_>,
     config_root: Option<&OsStr>,
@@ -312,11 +314,15 @@ pub(crate) fn environment(
             .map(ix_marketplace::VariablePattern::as_str),
     );
     let mut environment = child_environment(std::env::vars_os(), config_root, &settings);
-    if is_tool(&route.command(), QUIRE)
-        && lacks_specifications(&environment)
-        && let Some(carried) = carried_specifications()
-    {
-        set(&mut environment, MODULES_PATH, carried.into());
+    if is_tool(&route.command(), QUIRE) {
+        if let Some(root) = value(&environment, CONFIG_ROOT).map(OsStr::to_owned) {
+            set(&mut environment, IX_HOME, root);
+        }
+        if lacks_specifications(&environment)
+            && let Some(carried) = carried_specifications()
+        {
+            set(&mut environment, MODULES_PATH, carried.into());
+        }
     }
     environment
 }
