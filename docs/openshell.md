@@ -220,3 +220,25 @@ chart-owned resources are gone, and confirm that the old profile is
 unavailable. Retire a dedicated gateway or its controller only under its
 own removal procedure. Remove the lab directory, including its kubeconfig
 and isolated ix state, and close the dedicated shell.
+
+## Evidence boundary
+
+This runbook describes procedures; the commands here are not evidence that
+they have been run. The ticket's recorded local evidence covers ix profile
+receipt lifecycle and synthetic Helm rendering. It does not establish that
+the workstation OpenShell service and sandbox steps above, or a live
+Kubernetes workload, have been exercised.
+
+| Environment or behavior | Evidence status |
+| --- | --- |
+| Local profile lifecycle and policy fixtures | Recorded for the local Rust ix implementation; not a live OpenShell run. |
+| Workstation OpenShell gateway and sandbox | No execution evidence is recorded here. |
+| Disposable Kubernetes workload | The runbook is available, but no live deployment and health result is recorded here. |
+| Cloud and on-premises Kubernetes | No authorized target or execution evidence is identified in the ticket record. |
+| Managed lead and reviewer under enforced controls | No live managed-agent run, observed decision, adverse case, recovery, and independent receipt are recorded here. |
+
+Do not treat the local profile and Helm fixture results as proof for an
+unlisted environment. Record the target, role, configuration, observed
+decision, adverse case, recovery, and independent verification with the
+private ticket evidence when an authorized environment is available. The
+ticket does not grant deployment authority.
