@@ -35,9 +35,10 @@ from the bundled catalog of this distribution, under the conditions of
 standard download therefore needs no terminal. An online setup needs none either while
 the network catalog selects the same artifacts. The setting approves no other version
 and no artifact that the bundled catalog lacks. It only approves a first installation,
-and an install that changes nothing because the set is already active. It never replaces,
-downgrades or restores a module, and never trusts one again after a revocation. Without a
-terminal, such a request is refused and changes nothing. `ix link` ignores the setting, and a lock that contains linked content
+and an install that changes nothing because the set is already active. It never replaces
+or downgrades a module, never adds a removed member to a set of which other modules
+remain, and never trusts a module again that was installed and then revoked. After the
+whole set is removed, it approves a new first installation. Without a terminal, such a request is refused and changes nothing. `ix link` ignores the setting, and a lock that contains linked content
 still needs an approval, because a directory can claim any name and version. A
 malformed value is refused when an install reads the setting.
 

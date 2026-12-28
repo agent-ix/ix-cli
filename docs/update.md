@@ -137,12 +137,19 @@ IX_APPROVED_RELEASE=agent-ix/starter@0.1.0 ix install agent-ix/starter --offline
 - the plan has another version
 - `ix-catalog` does not hold every file of the plan with the digest in its index
 - a file does not match its digest
-- a module of the plan is already installed in another version or was removed from the set
-- you revoked the trust of a module of the plan
+- a module of the plan is already installed in another version
+- you removed some modules of the set, but not all
+- you revoked the trust of a module of the plan after it was installed
 
-You can repeat the command: it changes nothing if the same version is active. The variable
-never approves modules from a registered source, `ix update --modules` or `ix link`. To
-update or repair an installed set, use a terminal.
+You can repeat the command: it changes nothing if the same version is active. It installs
+the set again if you removed the whole set. A script that runs this command at each start
+therefore undoes such a removal.
+
+A revocation does not count for a module that was never installed, for example because its
+first install failed.
+
+The variable never approves modules from a registered source, `ix update --modules` or
+`ix link`. To update or repair an installed set, use a terminal.
 
 The variable trusts the `ix-catalog` beside `ix`. Keep `ix` in a directory that other
 users cannot write to, so not directly in `/tmp`.

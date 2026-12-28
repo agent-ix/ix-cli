@@ -162,15 +162,21 @@ everything else, which requires all of these:
   module, version, platform and digest, and holds its package file.
 - The plan contains no linked content and no root assignment.
 - The plan is a first installation, or every module of it is already active exactly as
-  planned. It is a first installation if the scope retains no receipt of a planned
-  module, active or not, no scope of the root retains a receipt of one whose trust was
-  withdrawn, and no other active module owns a planned command.
+  planned. It is a first installation if all of these hold:
+  - The current generation of the scope holds no receipt of a planned module, active or
+    not. After the whole set is removed, an install is therefore a first installation
+    again.
+  - No generation of any scope of the root, current or earlier, recorded a receipt of a
+    planned module whose trust is now withdrawn.
+  - No other active module owns a planned command.
 - For a first installation, every carried package has the planned digest and passes
   admission, and the lock agrees with each release and manifest.
 
 The operator chose the distribution, and its index names the exact digests. An approval
-in advance therefore never updates, downgrades, completes or restores an installed set,
-and never trusts a module again after a revocation. The host shall verify all conditions
+in advance therefore never updates, downgrades or completes an installed set, and never
+trusts a module again whose recorded receipt lost its trust. A revocation leaves no other
+trace: if a module was trusted and revoked but never installed, then an approval in
+advance can trust it. The host shall verify all conditions
 before it records trust, and shall still present the full plan. If one condition fails, then the host shall ask for approval as if nothing
 was approved in advance.
 
@@ -221,7 +227,7 @@ mistaken decision is a `lifted` record with a higher revision under
 | FR-060-AC-9 | Start from a version 1 scope with an original catalog receipt and its version 1 authority. The receipt is listed as `trust_denied` and cannot start. Repair and reclaim succeed, and so do an install of another catalog module, a link and a removal. The original receipt keeps its members in each new generation. A fresh approved install of the same release makes the module start, and the original receipt can then be uninstalled. | Test |
 | FR-060-AC-10 | Refresh a catalog that withdraws an installed release. The ledger of that registration holds the decision and the release is blocked offline, before and after the source is removed. A higher `lifted` revision permits its use again. An index that conflicts with a recorded revision changes neither the ledger nor the snapshot. | Test |
 | FR-060-AC-11 | An approval in advance of a bundled release installs it without a terminal. The authority record equals the one after an approval at a terminal, with the same registration, party and exact digest of each artifact. The approval authorizes no plan with another root version, a second root, linked content, or an artifact or dependency that the bundled catalog does not list with the planned digest or whose package it lacks. A refused plan returns `approval_required` and changes no state. | Test |
-| FR-060-AC-12 | An approval in advance of the active release, in its exact state, succeeds and changes no generation and no trust decision. It is refused for a newer and an older version of the set, for a set of which a member was removed, for a module whose trust was revoked, also after its removal, and for a command that another active module owns. Each refusal returns `approval_required` and keeps all modules and trust decisions. | Test |
+| FR-060-AC-12 | An approval in advance of the active release, in its exact state, succeeds and changes no generation and no trust decision. It is refused for a newer and an older version of the set, for a set of which a member was removed, for an installed module whose trust was revoked, also after its removal, and for a command that another active module owns. Each refusal returns `approval_required` and keeps all modules and trust decisions. | Test |
 | FR-060-AC-13 | An approval in advance is refused with `approval_required` when a carried package has other bytes than its digest, when the lock names a dependency or contribution that the release does not, and when a manifest disagrees with the index. No receipt and no trust decision is recorded. | Test |
 
 ## Dependencies
