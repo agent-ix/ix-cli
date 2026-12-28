@@ -618,23 +618,18 @@ fn a_module_with_its_own_commands_still_keeps_what_it_needs() -> Test {
 
 #[trace("FR-187-AC-2", "FR-060-AC-7")]
 #[test]
-fn an_approval_in_advance_covers_neither_a_directory_nor_an_unbound_catalog_plan() -> Test {
+fn an_approval_in_advance_covers_neither_a_directory_nor_a_registered_catalog() -> Test {
     let site = Site::new()?;
     site.publish("alpha", "1.0.0", "*", &[])?;
     let directory = site.linkable("alpha", "1.0.0")?;
     let directory = directory.to_str().ok_or("path")?;
     let install = ["install", "agent-ix/alpha"];
-    // The setting names a release. A catalog plan also needs approval of its registration.
-    let catalog = "approval_required";
-    for (args, release, kind) in [
-        (&install[..], "agent-ix/alpha@1.0.1", catalog),
-        (&install, "agent-ix/beta@1.0.0", catalog),
-        (&install, "agent-ix/alpha@1.0.0", catalog),
-        (
-            &["link", directory],
-            "agent-ix/alpha@1.0.0",
-            "approval_required",
-        ),
+    // The setting names a release, but nothing fixes the content of a registered source.
+    for (args, release) in [
+        (&install[..], "agent-ix/alpha@1.0.1"),
+        (&install, "agent-ix/beta@1.0.0"),
+        (&install, "agent-ix/alpha@1.0.0"),
+        (&["link", directory], "agent-ix/alpha@1.0.0"),
     ] {
         let refused = site
             .command(&[&["--diagnostics-format=json"], args].concat())
@@ -644,7 +639,11 @@ fn an_approval_in_advance_covers_neither_a_directory_nor_an_unbound_catalog_plan
         assert!(!refused.status.success(), "{args:?} {release}: {refused:?}");
         let diagnostics = String::from_utf8(refused.stderr)?;
         let last: Value = serde_json::from_str(diagnostics.lines().last().ok_or("no error")?)?;
-        assert_eq!(last.get("kind"), Some(&json!(kind)), "{args:?} {release}");
+        assert_eq!(
+            last.get("kind"),
+            Some(&json!("approval_required")),
+            "{args:?} {release}"
+        );
         assert_eq!(site.active()?, BTreeMap::new(), "{args:?} {release}");
     }
 
@@ -744,73 +743,251 @@ fn a_malformed_unattended_setting_is_refused() -> Test {
     Ok(())
 }
 
-#[trace("FR-187-AC-1", "FR-186-AC-6")]
-#[test]
-fn the_bundled_starter_set_installs_without_a_network() -> Test {
-    let site = Site::new()?;
-    let distribution = site.0.path().join("distribution");
-    let catalog = distribution.join("ix-catalog");
-    fs::create_dir_all(&catalog)?;
-    let host = distribution.join("ix");
-    if fs::hard_link(IX, &host).is_err() {
-        fs::copy(IX, &host)?;
-    }
-    let tools = ["flow", "quire", "quoin"];
-    for name in tools {
-        let program = format!("#!/bin/sh\necho \"{name} 1.0.0 $1\"\n");
+/// The modules of the bundled starter set.
+const TOOLS: [&str; 3] = ["flow", "quire", "quoin"];
+
+/// A host with `ix-catalog` beside it and a fresh state, as after unpacking a download.
+struct Download<'a> {
+    site: &'a Site,
+    state: PathBuf,
+}
+
+impl<'a> Download<'a> {
+    /// Carry `agent-ix/starter`, which also needs `extra`, at version 1.0.0.
+    fn new(site: &'a Site, extra: &[&str]) -> Result<Self, Box<dyn Error>> {
+        let download = Self {
+            site,
+            state: site.0.path().join("fresh"),
+        };
+        fs::create_dir_all(download.catalog())?;
+        fs::create_dir(&download.state)?;
+        if fs::hard_link(IX, download.host()).is_err() {
+            fs::copy(IX, download.host())?;
+        }
+        for name in TOOLS {
+            download.carry(name, "")?;
+        }
+        let members = TOOLS.map(|name| {
+            format!("{{ module = \"agent-ix/{name}\", kind = \"command\", name = \"{name}\" }}")
+        });
+        let starter = format!(
+            "manifest_version = 1\nid = \"agent-ix/starter\"\nversion = \"1.0.0\"\n\
+             [compatibility]\nhost = \"*\"\n\
+             [[bundles]]\nname = \"starter\"\nmembers = [{}]\n",
+            members.join(", ")
+        );
+        let exact = TOOLS.map(|name| format!("agent-ix/{name}@=1.0.0"));
+        let needs: Vec<_> = exact.iter().map(String::as_str).collect();
         package::publish_files(
-            &catalog,
+            &download.catalog(),
+            &starter,
+            &[],
+            &[&needs[..], extra].concat(),
+        )?;
+        Ok(download)
+    }
+
+    fn host(&self) -> PathBuf {
+        self.site.0.path().join("distribution/ix")
+    }
+
+    fn catalog(&self) -> PathBuf {
+        self.host().with_file_name("ix-catalog")
+    }
+
+    /// Add version 1.0.0 of a tool, whose program ends with `comment`.
+    fn carry(&self, name: &str, comment: &str) -> Test {
+        let program = format!("#!/bin/sh\necho \"{name} 1.0.0 $1\"\n{comment}");
+        package::publish_files(
+            &self.catalog(),
             &manifest(name, "1.0.0", "*"),
             &[("bin/run", program.as_bytes(), 0o500)],
             &[],
         )?;
+        Ok(())
     }
-    let members = tools.map(|name| {
-        format!("{{ module = \"agent-ix/{name}\", kind = \"command\", name = \"{name}\" }}")
-    });
-    let starter = format!(
-        "manifest_version = 1\nid = \"agent-ix/starter\"\nversion = \"1.0.0\"\n\
-         [compatibility]\nhost = \"*\"\n\
-         [[bundles]]\nname = \"starter\"\nmembers = [{}]\n",
-        members.join(", ")
-    );
-    let exact = tools.map(|name| format!("agent-ix/{name}@=1.0.0"));
-    package::publish_files(
-        &catalog,
-        &starter,
-        &[],
-        &exact.each_ref().map(|item| &**item),
-    )?;
 
-    let state = site.0.path().join("fresh");
-    fs::create_dir_all(&state)?;
-    let command = |args: &[&str]| {
-        let mut command = Command::new(&host);
+    /// A command without a terminal.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(self.host());
         command
-            .current_dir(site.0.path().join("project"))
+            .current_dir(self.site.0.path().join("project"))
             .env_remove("IX_CONFIG_ROOT")
+            .env_remove("IX_APPROVED_RELEASE")
             .env("IX_UPDATE_CHECK", "false")
             .env("IX_OFFICIAL_CATALOG", "on")
             .arg("--config-root")
-            .arg(&state)
+            .arg(&self.state)
             .args(args)
             .stdin(Stdio::null());
         command
-    };
-    let run = |args: &[&str]| command(args).output();
-    let found = run(&["search", "starter", "--offline", "--json"])?;
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+        Ok(self.command(args).output()?)
+    }
+
+    fn assert_tools_answer(&self) -> Test {
+        for name in TOOLS {
+            let answer = self.run(&[name, "--version"])?;
+            assert!(answer.status.success(), "{answer:?}");
+            assert_eq!(
+                String::from_utf8(answer.stdout)?,
+                format!("{name} 1.0.0 --version\n")
+            );
+        }
+        Ok(())
+    }
+
+    /// The trust decisions and their registrations, without the root that holds them.
+    fn decisions(&self) -> Result<Value, Box<dyn Error>> {
+        let file = self.state.join("module-lifecycle/v1/authority.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(file)?)?;
+        record
+            .as_object_mut()
+            .and_then(|record| record.remove("root"))
+            .ok_or("no root")?;
+        Ok(record)
+    }
+
+    /// Assert that `args` with `release` approved in advance is refused without an effect.
+    fn assert_refused(&self, args: &[&str], release: &str) -> Test {
+        let refused = self
+            .command(&[&["--diagnostics-format=json"], args].concat())
+            .env("IX_APPROVED_RELEASE", release)
+            .output()?;
+        assert_eq!(
+            refused.status.code(),
+            Some(i32::from(Outcome::Refused.code())),
+            "{args:?} {release}: {refused:?}"
+        );
+        let diagnostics = String::from_utf8(refused.stderr)?;
+        let last: Value = serde_json::from_str(diagnostics.lines().last().ok_or("no error")?)?;
+        assert_eq!(
+            last.get("kind"),
+            Some(&json!("approval_required")),
+            "{args:?} {release}"
+        );
+        let modules: Value = serde_json::from_slice(&self.run(&["modules", "--json"])?.stdout)?;
+        assert_eq!(modules, json!([]), "{args:?} {release}");
+        let authority = self.run(&["modules", "authority", "--json"])?;
+        let authority: Value = serde_json::from_slice(&authority.stdout)?;
+        assert_eq!(
+            authority.get("trust"),
+            Some(&json!([])),
+            "{args:?} {release}"
+        );
+        Ok(())
+    }
+}
+
+const SETUP: [&str; 3] = ["install", "agent-ix/starter", "--offline"];
+const STARTER: &str = "agent-ix/starter@1.0.0";
+
+#[trace("FR-187-AC-1", "FR-186-AC-6")]
+#[test]
+fn the_bundled_starter_set_installs_without_a_network() -> Test {
+    let site = Site::new()?;
+    let download = Download::new(&site, &[])?;
+    let found = download.run(&["search", "starter", "--offline", "--json"])?;
     let rows: Value = serde_json::from_slice(&found.stdout)?;
     assert_eq!(rows.pointer("/0/origin"), Some(&json!("bundled")));
-    let installed = answer(command(&["install", "agent-ix/starter", "--offline"]), "y");
+    let installed = answer(download.command(&SETUP), "y");
     assert!(installed.status.success(), "{installed:?}");
-    for name in tools {
-        let answer = run(&[name, "--version"])?;
-        assert!(answer.status.success(), "{answer:?}");
-        assert_eq!(
-            String::from_utf8(answer.stdout)?,
-            format!("{name} 1.0.0 --version\n")
-        );
+    download.assert_tools_answer()
+}
+
+#[trace("FR-187-AC-1", "FR-187-AC-2", "FR-060-AC-11", "FR-133-AC-1")]
+#[test]
+fn the_exact_bundled_release_installs_without_a_terminal() -> Test {
+    let site = Site::new()?;
+    let mut download = Download::new(&site, &[])?;
+    let installed = download
+        .command(&SETUP)
+        .env("IX_APPROVED_RELEASE", STARTER)
+        .output()?;
+    assert!(installed.status.success(), "{installed:?}");
+    let plan = words(&installed.stderr);
+    for name in TOOLS {
+        assert!(plan.contains(&format!("agent-ix/{name} 1.0.0")), "{plan}");
     }
+    assert!(!plan.contains("Install and trust"), "{plan}");
+    download.assert_tools_answer()?;
+    let unattended = download.decisions()?;
+
+    // An operator at a terminal records the same decisions for the same download.
+    download.state = site.0.path().join("attended");
+    fs::create_dir(&download.state)?;
+    let installed = answer(download.command(&SETUP), "y");
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(download.decisions()?, unattended);
+    let count = |pointer| {
+        let decisions = unattended.pointer(pointer);
+        decisions.and_then(|value| {
+            let list = value.as_array().map(Vec::len);
+            list.or_else(|| value.as_object().map(serde_json::Map::len))
+        })
+    };
+    assert_eq!(count("/trust"), Some(4));
+    assert_eq!(count("/registrations"), Some(4));
+    Ok(())
+}
+
+#[trace("FR-187-AC-2", "FR-060-AC-11")]
+#[test]
+fn an_approval_in_advance_covers_only_the_named_release_of_the_bundled_catalog() -> Test {
+    let site = Site::new()?;
+    let download = Download::new(&site, &[])?;
+    for other in ["agent-ix/starter@1.0.1", "agent-ix/flow@1.0.0"] {
+        download.assert_refused(&SETUP, other)?;
+    }
+    let two = ["install", "agent-ix/starter", "agent-ix/flow", "--offline"];
+    download.assert_refused(&two, STARTER)?;
+
+    // The index still lists the member, but the download has no package for it.
+    let package = download.catalog().join("quoin-1.0.0.tar");
+    let kept = package.with_extension("kept");
+    fs::rename(&package, &kept)?;
+    download.assert_refused(&SETUP, STARTER)?;
+    fs::rename(&kept, &package)?;
+
+    // The lock names other content than this download carries for the same version.
+    let output = ["--output", "ix.lock", "--offline"];
+    let locked = download.run(&[&["modules", "lock", "agent-ix/starter"], &output[..]].concat())?;
+    assert!(locked.status.success(), "{locked:?}");
+    let index = download.catalog().join("ix-index.json");
+    let original = fs::read(&index)?;
+    let mut changed: Value = serde_json::from_slice(&original)?;
+    changed
+        .get_mut("entries")
+        .and_then(Value::as_array_mut)
+        .ok_or("no entries")?
+        .retain(|entry| entry.get("name") != Some(&json!("quoin")));
+    fs::write(&index, changed.to_string())?;
+    download.carry("quoin", "# rebuilt\n")?;
+    download.assert_refused(&["install", "--lock", "ix.lock", "--offline"], STARTER)?;
+
+    // The rebuilt set itself is what this download carries.
+    let installed = download
+        .command(&SETUP)
+        .env("IX_APPROVED_RELEASE", STARTER)
+        .output()?;
+    assert!(installed.status.success(), "{installed:?}");
+    Ok(())
+}
+
+#[trace("FR-187-AC-2", "FR-060-AC-11")]
+#[test]
+fn an_approval_in_advance_covers_no_dependency_from_a_registered_source() -> Test {
+    let site = Site::new()?;
+    site.publish("alpha", "1.0.0", "*", &[])?;
+    let download = Download::new(&site, &["agent-ix/alpha"])?;
+    CatalogSources::new(download.state.join("marketplace")).add(package::source(site.0.path())?)?;
+    download.assert_refused(&SETUP, STARTER)?;
+
+    // The plan is refused for its missing approval, not for its content.
+    let installed = answer(download.command(&SETUP), "y");
+    assert!(installed.status.success(), "{installed:?}");
     Ok(())
 }
 

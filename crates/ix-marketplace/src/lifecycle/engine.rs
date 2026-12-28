@@ -131,6 +131,7 @@ pub struct InstallPlan {
     lock: ResolutionLock,
     activate: bool,
     origin: ArtifactOrigin,
+    bundled: bool,
 }
 
 impl InstallPlan {
@@ -300,6 +301,15 @@ impl InstallPlan {
     #[must_use]
     pub fn origin(&self) -> &ArtifactOrigin {
         &self.origin
+    }
+
+    /// Whether an operator's approval of `release` in advance covers this exact plan.
+    ///
+    /// The approval names only the root, so the distribution must carry every artifact.
+    #[must_use]
+    #[implements("FR-060-AC-11", "FR-187-AC-2")]
+    pub fn approved_in_advance(&self, release: &crate::ApprovedRelease) -> bool {
+        self.bundled && self.assignments.is_empty() && release.covers(&self.lock)
     }
 
     /// Records the host's decision about this exact plan, after presentation.
@@ -693,6 +703,7 @@ impl<'a, A: Admission> Installer<'a, A> {
             lock,
             activate,
             origin,
+            bundled: false,
         };
         plan.origins = plan
             .requests()
@@ -719,6 +730,9 @@ impl<'a, A: Admission> Installer<'a, A> {
                     .map(|review| (request.identity.module.clone(), review))
             })
             .collect();
+        plan.bundled = plan
+            .requests()
+            .all(|request| self.artifacts.is_bundled(request));
         for request in plan.requests() {
             self.check_release(&plan, request)?;
         }
