@@ -236,6 +236,8 @@ mod native {
     #[cfg(target_os = "macos")]
     use ix_trace_rs::implements;
     #[cfg(target_os = "macos")]
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+    #[cfg(target_os = "macos")]
     use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
 
     pub(super) struct Native;
@@ -275,7 +277,11 @@ mod native {
         }
 
         fn delete(&self, scope: &AppScope, key: &SecretKey) -> Result<DeleteStatus, SecretError> {
-            match entry(scope, key)?.delete_credential() {
+            #[cfg(target_os = "macos")]
+            let deleted = remove(scope, key).map_err(keyring::macos::decode_error);
+            #[cfg(target_os = "windows")]
+            let deleted = entry(scope, key)?.delete_credential();
+            match deleted {
                 Ok(()) => Ok(DeleteStatus::Deleted),
                 Err(keyring::Error::NoEntry) => Ok(DeleteStatus::AlreadyAbsent),
                 Err(error) => Err(map(&error)),
@@ -310,6 +316,24 @@ mod native {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Deletes the item once macOS has let this program read it.
+    ///
+    /// The crate's own deletion discards the status of the deletion itself, and so reports
+    /// an item as deleted that a read-only Keychain keeps.
+    #[cfg(target_os = "macos")]
+    #[implements("FR-079-AC-4")]
+    fn remove(scope: &AppScope, key: &SecretKey) -> security_framework::base::Result<()> {
+        let (service, account) = (scope.as_str(), key.as_str());
+        let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User)?;
+        keychain.find_generic_password(service, account)?;
+        ItemSearchOptions::new()
+            .keychains(&[keychain])
+            .class(ItemClass::generic_password())
+            .service(service)
+            .account(account)
+            .delete()
     }
 
     pub(super) fn map(error: &keyring::Error) -> SecretError {
