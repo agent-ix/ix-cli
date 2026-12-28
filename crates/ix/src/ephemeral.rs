@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use clap::ArgMatches;
 use ix_cluster::{
-    Cluster, Error, ErrorCode, Executor as _, HostPorts, Program, SystemExecutor, Target,
+    Cancellation, Cluster, Error, ErrorCode, Executor as _, HostPorts, Program, SystemExecutor,
+    Target,
 };
 use ix_config::{ConfigRoots, Origin};
 use ix_trace_rs::implements;
@@ -180,6 +181,7 @@ pub(crate) fn run(
         command,
         deadline,
         interrupts: &interrupts,
+        reader: &SystemExecutor::new(Cancellation::default()),
         logs,
     };
     let outcome = Session::new(environment, args.get_flag("keep"), |event| {

@@ -48,11 +48,12 @@ Deletion is complete only when the recorded daemon answers with the recorded ID,
 | FR-185-AC-2 | A failure in creating, deploying or running, a time limit and an interrupt each collect diagnostics and delete the cluster once. A panic in a stage still deletes it. The time limit and an interrupt also end the descendants of the command, and the run exits 124 and 130. | Test |
 | FR-185-AC-3 | `--keep` leaves the cluster and its record. A failed deletion reports `Leftover` and keeps the record. | Test |
 | FR-185-AC-4 | Cleanup selects only records with an `ix-e2e-` name whose lock is free. | Test |
-| FR-185-AC-5 | Saved diagnostics contain neither a cluster Secret value nor a password, token or authorization value. A secret shorter than four Unicode characters is removed where it is not immediately adjacent to a Unicode letter or digit; an underscore does not make it part of a word, and an adjacent letter or digit preserves the surrounding word. JSON-escaped and percent-encoded forms are removed too. | Test |
+| FR-185-AC-5 | The log folder holds the pod status and the log of each pod whose log can be read. If the Secrets cannot be read, then nothing is saved. Saved diagnostics contain neither a cluster Secret value nor a password, token or authorization value. A secret shorter than four Unicode characters is removed where it is not immediately adjacent to a Unicode letter or digit; an underscore does not make it part of a word, and an adjacent letter or digit preserves the surrounding word. JSON-escaped and percent-encoded forms are removed too. | Test |
 | FR-185-AC-6 | With another daemon at the recorded endpoint, cleanup reports the cluster as not deleted, exits nonzero and keeps the record. With another Docker variable in its environment, it still uses the recorded endpoint. | Test |
 | FR-185-AC-7 | Host data that remains after the cluster is gone keeps the record, and the report names its path. | Test |
 | FR-185-AC-8 | The children receive the selected configuration root and `--no-project-config`, the init stage receives `--skip-auth`, and none of the four data directory variables. | Test |
 | FR-185-AC-9 | Two runs at the same time each reach their own cluster, and the end of one leaves the cluster of the other answering. | Test |
+| FR-185-AC-10 | Without `--skip-auth`, the default releases and the identity service come from the registry, and the command gets an answer from the identity service at the HTTPS port of `IX_CLUSTER_HTTPS_URL`. | Test |
 
 ## Dependencies
 

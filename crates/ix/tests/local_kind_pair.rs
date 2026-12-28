@@ -704,6 +704,51 @@ fn a_given_suite_passes_in_a_throwaway_cluster() -> Test {
     Ok(())
 }
 
+/// Asks the identity service of its own cluster for its health, and names its image.
+const HEALTH: &str = r#"set -eu
+port="${IX_CLUSTER_HTTPS_URL##*:}"
+curl --silent --show-error --fail --insecure --max-time 30 --retry 10 --retry-all-errors \
+  --resolve "identity.pair.test:$port:127.0.0.1" "https://identity.pair.test:$port/health" > "$ANSWER"
+kubectl --context "$IX_KUBE_CONTEXT" -n auth get pods -l app.kubernetes.io/instance=identity \
+  -o jsonpath='{.items[*].status.containerStatuses[*].imageID}' > "$ANSWER.image""#;
+
+/// The default releases and identity come from the registry, as on the machine of an operator.
+#[test]
+#[ignore = "needs a token that can read the packages of agent-ix in IX_TEST_GHCR_TOKEN, Docker and curl; creates one throwaway cluster"]
+#[trace("FR-185-AC-10")]
+fn a_throwaway_run_serves_the_identity_service_of_the_registry() -> Test {
+    let _turn = CLUSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let token = std::env::var_os("IX_TEST_GHCR_TOKEN").ok_or("set IX_TEST_GHCR_TOKEN")?;
+    let operator = stack_operator()?;
+    fs::remove_dir_all(operator.path("state/cache/deployments"))?;
+    operator.settings(
+        "local.yaml",
+        "domain:\n  publicBaseUrl: https://identity.pair.test\n",
+    )?;
+    let (answer, logs) = (operator.path("answer"), operator.path("logs"));
+    let status = operator
+        .ix(&["local", "ephemeral", "run", "--logs-dir"])
+        .arg(&logs)
+        .args(["--profile", &format!("{}:development", stack::STACK)])
+        .args(["--", "/bin/sh", "-c", HEALTH])
+        .env("IX_GHCR_TOKEN", token)
+        .env("ANSWER", &answer)
+        .status()?;
+    if !status.success() {
+        for entry in fs::read_dir(&logs)? {
+            let file = entry?.path();
+            // ix removed the secrets of the cluster from these files.
+            eprintln!("{}:\n{}", file.display(), fs::read_to_string(&file)?);
+        }
+    }
+    run(&mut operator.ix(&["local", "ephemeral", "cleanup"]))?;
+    assert!(status.success(), "{status}");
+    let image = fs::read_to_string(answer.with_extension("image"))?;
+    eprintln!("{} from {image}", fs::read_to_string(&answer)?);
+    assert!(image.contains("ghcr.io/agent-ix/identity@"), "{image}");
+    Ok(())
+}
+
 /// The kind clusters of this host that a throwaway run made.
 fn throwaway_clusters() -> Test<Vec<String>> {
     Ok(run(Command::new("kind").args(["get", "clusters"]))?
