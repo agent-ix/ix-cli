@@ -31,12 +31,11 @@ Setup shows the install plan and asks once. The setting
 `IX_APPROVED_RELEASE=<publisher>/<name>@<version>` names one exact release for an
 unattended machine. It approves the plan of `ix install` only if every artifact comes
 from the bundled catalog of this distribution, under the conditions of
-[FR-060](../modules/FR-060-scoped-module-receipts.md). The offline
-setup from the standard download therefore needs no terminal. An online one needs none
-either while the network catalog selects the same artifacts. The setting
-approves no other version, no artifact from a network catalog or a registered source,
-and no update of installed modules. Without a terminal, such a request is refused and
-changes nothing. `ix link` ignores the setting, and a lock that contains linked content
+[FR-060](../modules/FR-060-scoped-module-receipts.md). The offline setup from the
+standard download therefore needs no terminal. An online setup needs none either while
+the network catalog selects the same artifacts. The setting approves no other version,
+no artifact that the bundled catalog lacks and no update of installed modules. Without
+a terminal, such a request is refused and changes nothing. `ix link` ignores the setting, and a lock that contains linked content
 still needs an approval, because a directory can claim any name and version. A
 malformed value is refused when an install reads the setting.
 
