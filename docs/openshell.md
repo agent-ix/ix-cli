@@ -75,10 +75,50 @@ then confirm both directions are blocked. Use the
 to install the Agent Sandbox controller and CRDs first, then the OpenShell
 chart at version `0.1.9` in the `openshell` namespace.
 
-Kubernetes runs the gateway as a StatefulSet. Use a loopback port-forward for
-local access and follow upstream instructions for the TLS bundle and user
-authentication. Register the gateway as `openshell-k8s` to keep it distinct
-from the workstation gateway.
+Kubernetes runs the gateway as a StatefulSet. Keep user authentication on
+mTLS and explicitly reject unauthenticated user requests. The chart generates
+the TLS secrets on first install. For the default shared gateway certificate
+setup, install with these explicit authentication values:
+
+```sh
+helm upgrade --install openshell \
+  oci://ghcr.io/nvidia/openshell/helm-chart \
+  --version 0.1.9 \
+  --namespace openshell \
+  --set server.auth.allowUnauthenticatedUsers=false \
+  --set server.tls.enableMtls=true \
+  --set 'gatewayConfig.openshell\.gateway\.auth.allow_unauthenticated_users=false' \
+  --set 'gatewayConfig.openshell\.gateway\.mtls_auth.enabled=true'
+```
+
+Do not set `allowUnauthenticatedUsers` to true on a shared gateway. After the
+gateway is ready, use a loopback port-forward and make an actual OpenShell
+API call without a client certificate or bearer token. The request below calls
+`GetCurrentUser`, which requires authentication. First copy the generated
+server CA to the private lab directory and create an empty gRPC request frame:
+
+```sh
+kubectl -n openshell get secret openshell-server-tls \
+  -o jsonpath='{.data.ca\.crt}' | base64 -d > "$LAB/server-ca.crt"
+printf '\000\000\000\000\000' > "$LAB/empty-grpc-frame.bin"
+kubectl -n openshell port-forward svc/openshell 17671:8080
+curl --silent --show-error --http2 --cacert "$LAB/server-ca.crt" \
+  -D "$LAB/anonymous-response.headers" -o "$LAB/anonymous-response.body" \
+  -H 'content-type: application/grpc' -H 'te: trailers' \
+  --data-binary @"$LAB/empty-grpc-frame.bin" \
+  https://127.0.0.1:17671/openshell.v1.OpenShell/GetCurrentUser
+grep -qi '^grpc-status: 16' "$LAB/anonymous-response.headers"
+grep -qi '^grpc-message: missing%20authorization%20header' \
+  "$LAB/anonymous-response.headers"
+```
+
+The response must include `grpc-status: 16` and `missing authorization header`;
+that proves the no-certificate call was refused. A successful user identity
+response means anonymous users are enabled and the install must not be
+accepted. Then register the gateway with the generated client credentials and
+confirm `openshell status --gateway openshell-k8s` succeeds. The authenticated
+status call is the positive control. Register the gateway as `openshell-k8s`
+to keep it distinct from the workstation gateway.
 
 ## Install an opt-in workload profile
 
