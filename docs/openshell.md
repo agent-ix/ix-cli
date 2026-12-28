@@ -81,9 +81,14 @@ the TLS secrets on first install. For the default shared gateway certificate
 setup, install with these explicit authentication values:
 
 ```sh
+KUBECONFIG=/path/to/disposable/kubeconfig
+KUBE_CONTEXT=the-disposable-cluster-context
+kubectl --kubeconfig "$KUBECONFIG" config get-contexts "$KUBE_CONTEXT"
 helm upgrade --install openshell \
   oci://ghcr.io/nvidia/openshell/helm-chart \
   --version 0.1.9 \
+  --kubeconfig "$KUBECONFIG" \
+  --kube-context "$KUBE_CONTEXT" \
   --namespace openshell \
   --set server.auth.allowUnauthenticatedUsers=false \
   --set server.tls.enableMtls=true \
@@ -91,34 +96,61 @@ helm upgrade --install openshell \
   --set 'gatewayConfig.openshell\.gateway\.mtls_auth.enabled=true'
 ```
 
-Do not set `allowUnauthenticatedUsers` to true on a shared gateway. After the
-gateway is ready, use a loopback port-forward and make an actual OpenShell
-API call without a client certificate or bearer token. The request below calls
-`GetCurrentUser`, which requires authentication. First copy the generated
-server CA to the private lab directory and create an empty gRPC request frame:
+Do not set `allowUnauthenticatedUsers` to true on a shared gateway.
+Create a private lab directory and use the same path in both terminals. In
+terminal one, copy the generated server CA and client certificate bundle, then
+leave the port-forward running:
 
 ```sh
-kubectl -n openshell get secret openshell-server-tls \
-  -o jsonpath='{.data.ca\.crt}' | base64 -d > "$LAB/server-ca.crt"
+LAB="$(mktemp -d)"
+chmod 700 "$LAB"
+printf 'Set LAB=%s in terminal two\n' "$LAB"
+kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
+  get secret openshell-server-tls -o jsonpath='{.data.ca\.crt}' \
+  | base64 -d > "$LAB/server-ca.crt"
+kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
+  get secret openshell-client-tls -o jsonpath='{.data.tls\.crt}' \
+  | base64 -d > "$LAB/client-tls.crt"
+kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
+  get secret openshell-client-tls -o jsonpath='{.data.tls\.key}' \
+  | base64 -d > "$LAB/client-tls.key"
+chmod 600 "$LAB"/client-tls.*
+kubectl --kubeconfig "$KUBECONFIG" --context "$KUBE_CONTEXT" -n openshell \
+  port-forward --address 127.0.0.1 svc/openshell 17671:8080
+```
+
+In terminal two, set `LAB`, `KUBECONFIG`, and `KUBE_CONTEXT` to those same
+values. `GetCurrentUser` is a protected OpenShell gRPC method. Send it without
+a client certificate or bearer token, then send the same call with the
+generated client certificate. Disable curl configuration and proxies for
+both requests:
+
+```sh
+set -eu
 printf '\000\000\000\000\000' > "$LAB/empty-grpc-frame.bin"
-kubectl -n openshell port-forward svc/openshell 17671:8080
-curl --silent --show-error --http2 --cacert "$LAB/server-ca.crt" \
-  -D "$LAB/anonymous-response.headers" -o "$LAB/anonymous-response.body" \
+curl --disable --noproxy '*' --silent --show-error --http2 \
+  --cacert "$LAB/server-ca.crt" \
+  -D "$LAB/anonymous.headers" -o "$LAB/anonymous.body" \
   -H 'content-type: application/grpc' -H 'te: trailers' \
   --data-binary @"$LAB/empty-grpc-frame.bin" \
   https://127.0.0.1:17671/openshell.v1.OpenShell/GetCurrentUser
-grep -qi '^grpc-status: 16' "$LAB/anonymous-response.headers"
-grep -qi '^grpc-message: missing%20authorization%20header' \
-  "$LAB/anonymous-response.headers"
+cat "$LAB/anonymous.headers"
+grep -qiE '^grpc-status:[[:space:]]*16[[:space:]]*$' "$LAB/anonymous.headers"
+
+curl --disable --noproxy '*' --silent --show-error --http2 \
+  --cacert "$LAB/server-ca.crt" --cert "$LAB/client-tls.crt" \
+  --key "$LAB/client-tls.key" \
+  -D "$LAB/authenticated.headers" -o "$LAB/authenticated.body" \
+  -H 'content-type: application/grpc' -H 'te: trailers' \
+  --data-binary @"$LAB/empty-grpc-frame.bin" \
+  https://127.0.0.1:17671/openshell.v1.OpenShell/GetCurrentUser
+grep -qiE '^grpc-status:[[:space:]]*0[[:space:]]*$' "$LAB/authenticated.headers"
 ```
 
-The response must include `grpc-status: 16` and `missing authorization header`;
-that proves the no-certificate call was refused. A successful user identity
-response means anonymous users are enabled and the install must not be
-accepted. Then register the gateway with the generated client credentials and
-confirm `openshell status --gateway openshell-k8s` succeeds. The authenticated
-status call is the positive control. Register the gateway as `openshell-k8s`
-to keep it distinct from the workstation gateway.
+The anonymous call must return gRPC status 16, and the same call with the
+client certificate must return status 0. This pair fails if anonymous user
+calls are enabled or mTLS user authentication is not working. Register the
+gateway as `openshell-k8s` to keep it distinct from the workstation gateway.
 
 ## Install an opt-in workload profile
 
