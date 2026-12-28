@@ -391,9 +391,9 @@ impl Fixture {
             .output()
     }
 
-    /// Admits Rust and Node to one item in place of a person, after checking that macOS
-    /// refuses it to Rust. Without a headless run, the next read asks the person.
-    fn approve(&self, account: &str) -> Result<()> {
+    /// Checks that macOS refuses Rust an item of another program, then admits it.
+    /// Outside a headless run the next read asks the person instead.
+    fn approve_rust(&self, account: &str) -> Result<()> {
         if !self.headless {
             return Ok(());
         }
@@ -406,6 +406,14 @@ impl Fixture {
             Some(SecretsErrorCode::KeyringLocked),
             "macOS must refuse Rust the item of another program before approval"
         );
+        self.admit(account)
+    }
+
+    /// Adds Rust and Node to the partition list of one item, in place of a person.
+    fn admit(&self, account: &str) -> Result<()> {
+        if !self.headless {
+            return Ok(());
+        }
         let partitions = format!(
             "{},{}",
             partition(&self.node)?,
@@ -417,7 +425,7 @@ impl Fixture {
             &["-S", &partitions, "-k", PASSWORD],
         )?;
         checked(&output, "admit Rust and Node")?;
-        eprintln!("{account}: refused to Rust, then admitted for {partitions}");
+        eprintln!("{account}: admitted {partitions}");
         Ok(())
     }
 
@@ -440,7 +448,7 @@ impl Fixture {
         )?;
         checked(&control_output, "seed explicit control item")?;
         // Its partition list still admits only Apple tools.
-        self.approve(control)?;
+        self.approve_rust(control)?;
         let control_address = CredentialAddress::Legacy(LegacyId::try_new(control)?);
         self.verify_scope()?;
         assert_eq!(
@@ -467,8 +475,8 @@ impl Fixture {
             "npm-created item is absent in the named Keychain: {}",
             String::from_utf8_lossy(&physical.stderr)
         );
-        self.approve(account)?;
-        self.approve(sibling)?;
+        self.approve_rust(account)?;
+        self.approve_rust(sibling)?;
         self.verify_scope()?;
         assert_eq!(
             SystemKeyring
@@ -479,6 +487,8 @@ impl Fixture {
         );
         self.verify_scope()?;
         SystemKeyring.set(&address, &SecretValue::new("test-from-rust"))?;
+        // An update resets the partition list to the program that made it.
+        self.admit(account)?;
         let updated = self.npm(account, "get", "")?;
         assert_eq!(
             updated.get("result").and_then(Value::as_str),
